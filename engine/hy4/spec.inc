@@ -5,11 +5,28 @@
 // proposals change only speed. Ported from the Flash-Next engine's hybrid chain (engine/step.inc).
 // joint(): the same per lane for 2+ concurrent requests, all lanes' rows verified in one step_lanes().
 #include <functional>
+#include "../core/sam_lookup.h"
 #include "../lookup.h"
 
 namespace hy4spec {
 
-using Lookup = opus_lookup::Lookup;
+// Unified lookup wrapper dispatching to 3-gram opus_lookup::Lookup (default) or Suffix Automaton (HY4_SAM=1).
+struct Lookup {
+  static constexpr uint32_t NONE = opus_lookup::Lookup::NONE;
+  static constexpr uint32_t MAXLEN = opus_lookup::Lookup::MAXLEN;
+  static constexpr uint32_t NB = opus_lookup::Lookup::NB;
+  opus_lookup::Lookup lk3;
+  dankattn::SamLookup sam;
+  double rate[NB] = {0.30, 0.50, 0.70, 0.85};
+  static uint32_t bucket(uint32_t len) { return opus_lookup::Lookup::bucket(len); }
+  void sync(const std::vector<uint32_t>& hist, bool check) {
+    if (hy4::cfg().sam_lookup) sam.sync(hist, check);
+    else lk3.sync(hist, check);
+  }
+  uint32_t find(const std::vector<uint32_t>& hist, const std::vector<uint32_t>& tail, uint32_t* len) const {
+    return hy4::cfg().sam_lookup ? sam.find(hist, tail, len) : lk3.find(hist, tail, len);
+  }
+};
 
 struct Stats {
   uint32_t rounds = 0, accepted = 0, rows = 0, drafts = 0, lk_only = 0, lk_proposed = 0, lk_tested = 0, lk_accepted = 0;
