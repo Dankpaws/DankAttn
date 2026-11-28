@@ -10,7 +10,10 @@
 #include "../mtl.h"
 #include "env.h"
 #include <cstring>
+#include <map>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 @interface DankMTL4Encoder : NSObject {
  @public
@@ -169,8 +172,17 @@
 
 namespace dankattn {
 
+struct BakedTableKey {
+  uint64_t h1 = 0, h2 = 0;
+  bool operator==(const BakedTableKey& o) const { return h1 == o.h1 && h2 == o.h2; }
+};
+struct BakedTableKeyHash {
+  size_t operator()(const BakedTableKey& k) const { return size_t(k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ull)); }
+};
+
 struct Mtl4Runtime {
   static constexpr uint32_t MAX_CBS = 16;
+  static constexpr uint32_t MAX_TS = 4096;
 
   bool enabled = false;
   id<MTLDevice> dev = nil;
@@ -184,9 +196,18 @@ struct Mtl4Runtime {
   id<MTLBuffer> cbuf = nil;
   id<MTLResidencySet> own_rs = nil;
   id<MTLResidencySet> unwired_rs = nil;
+  id<MTL4CounterHeap> ts_heap = nil;
+  double ts_ms_per_tick = 0.0;
+  bool ts_step_active = false;
+  bool prof_active = false;
+  bool prof_open = false;
+  bool pending_async = false;
+  uint32_t prof_idx = 2;
+  std::vector<std::string> prof_names;
   uint64_t ev_val = 0;
+  id<MTL4ComputeCommandEncoder> cur_enc = nil;
   DankMTL4Encoder* proxy = nil;
-  std::unordered_map<uint64_t, id<MTL4ArgumentTable>> baked_tables;
+  std::unordered_map<BakedTableKey, id<MTL4ArgumentTable>, BakedTableKeyHash> baked_tables;
 
   void init(id<MTLDevice> d, size_t cbuf_bytes = 4u << 20, uint32_t max_bufs = 32) {
     enabled = true;
@@ -205,6 +226,14 @@ struct Mtl4Runtime {
     if (!at) mtl::die("newArgumentTable failed", err);
     cbuf = [dev newBufferWithLength:cbuf_bytes options:MTLResourceStorageModeShared];
     if (!cbuf) mtl::die("MTL4 cbuf alloc failed");
+    MTL4CounterHeapDescriptor* chd = [MTL4CounterHeapDescriptor new];
+    chd.type = MTL4CounterHeapTypeTimestamp;
+    chd.count = MAX_TS;
+    ts_heap = [dev newCounterHeapWithDescriptor:chd error:&err];
+    if (ts_heap) {
+      const uint64_t freq = [dev queryTimestampFrequency];
+      ts_ms_per_tick = (freq > 0) ? (1000.0 / double(freq)) : 0.0;
+    }
     MTLResidencySetDescriptor* rsd = [MTLResidencySetDescriptor new];
     rsd.label = @"dankattn-mtl4-internal";
     own_rs = [dev newResidencySetWithDescriptor:rsd error:&err];
@@ -231,6 +260,44 @@ struct Mtl4Runtime {
     if (!tbl) mtl::die("bake_table newArgumentTable failed", err);
     for (uint32_t i = 0; i < count; i++) [tbl setAddress:addrs[i] atIndex:i];
     return tbl;
+  }
+
+  // Bind a pre-baked static MTL4ArgumentTable with a single dynamic setBytes slot.
+  // Hashes buffer pointers + offsets in pure C++ (0 Obj-C calls on cache hit), copies `bytes`
+  // into the bump constant buffer, updates only `bytes_idx`, and stages the table on `proxy`.
+  void bind_baked(const id<MTLBuffer>* bufs, const NSUInteger* offs, uint32_t count,
+                  uint32_t bytes_idx, const void* bytes, size_t bytes_len) {
+    uint64_t h1 = 1469598103934665603ull ^ (uint64_t(count) << 8) ^ uint64_t(bytes_idx);
+    uint64_t h2 = 0x9E3779B97F4A7C15ull ^ uint64_t(count);
+    for (uint32_t i = 0; i < count; i++) {
+      if (i == bytes_idx) continue;
+      const uint64_t p = (uint64_t)(uintptr_t)(__bridge const void*)bufs[i];
+      const uint64_t o = uint64_t(offs ? offs[i] : 0u);
+      h1 ^= p; h1 *= 1099511628211ull;
+      h1 ^= o; h1 *= 1099511628211ull;
+      h2 = (h2 ^ (p + 0x9E3779B97F4A7C15ull + (h2 << 6) + (h2 >> 2))) ^ (o * 0xBF58476D1CE4E5B9ull);
+    }
+    BakedTableKey key{h1, h2};
+    id<MTL4ArgumentTable> tbl = nil;
+    auto it = baked_tables.find(key);
+    if (it != baked_tables.end()) {
+      tbl = it->second;
+    } else {
+      uint64_t addrs[32] = {};
+      for (uint32_t i = 0; i < count && i < 32u; i++) {
+        if (i == bytes_idx) continue;
+        addrs[i] = bufs[i] ? (bufs[i].gpuAddress + (offs ? offs[i] : 0u)) : 0ull;
+      }
+      tbl = bake_table(addrs, count);
+      baked_tables.emplace(key, tbl);
+    }
+    const size_t aligned = (bytes_len + 15u) & ~size_t(15u);
+    if (proxy->_cbuf_off + aligned > proxy->_cbuf_cap) mtl::die("MTL4 constant bump buffer overflow");
+    memcpy(proxy->_cbuf_ptr + proxy->_cbuf_off, bytes, bytes_len);
+    const uint64_t caddr = proxy->_cbuf_gpu + proxy->_cbuf_off;
+    proxy->_cbuf_off += aligned;
+    [tbl setAddress:caddr atIndex:bytes_idx];
+    [proxy setBakedTable:tbl];
   }
 
   void add_residency_set(id<MTLResidencySet> rs) {
@@ -267,18 +334,70 @@ struct Mtl4Runtime {
     [own_rs requestResidency];
   }
 
+  void wait_pending() {
+    if (!pending_async) return;
+    while (ev.signaledValue < ev_val) {
+      [ev waitUntilSignaledValue:ev_val timeoutMS:100];
+    }
+    pending_async = false;
+  }
+
   id<MTLComputeCommandEncoder> begin(bool auto_barrier,
-                                     MTL4VisibilityOptions vis = MTL4VisibilityOptionNone) {
+                                     MTL4VisibilityOptions vis = MTL4VisibilityOptionNone,
+                                     bool record_ts = false,
+                                     bool prof = false) {
+    wait_pending();
     for (uint32_t i = 0; i <= max_used_cb && i < MAX_CBS; i++) [allocs[i] reset];
     cb_idx = 0;
     max_used_cb = 0;
+    ts_step_active = (record_ts || prof) && ts_heap != nil && ts_ms_per_tick > 0.0;
+    prof_active = prof && ts_step_active;
+    prof_open = false;
+    prof_idx = 2u;
+    prof_names.clear();
     [cbs[0] beginCommandBufferWithAllocator:allocs[0]];
-    proxy->_enc = [cbs[0] computeCommandEncoder];
+    if (ts_step_active) [cbs[0] writeTimestampIntoHeap:ts_heap atIndex:0];
+    cur_enc = [cbs[0] computeCommandEncoder];
+    proxy->_enc = cur_enc;
     proxy->_cbuf_off = 0;
     proxy->_auto_barrier = auto_barrier;
     proxy->_vis = vis;
     [proxy resetState];
     return (id<MTLComputeCommandEncoder>)proxy;
+  }
+
+  void prof_end_op() {
+    if (prof_open && cur_enc && ts_heap) {
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                    intoHeap:ts_heap
+                                     atIndex:(prof_idx - 1u)];
+      prof_open = false;
+    }
+  }
+
+  void prof_begin_op(const char* name) {
+    if (!prof_active || !cur_enc || !ts_heap) return;
+    prof_end_op();
+    if (prof_idx + 2u > MAX_TS) return;
+    [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                  intoHeap:ts_heap
+                                   atIndex:prof_idx];
+    prof_idx += 2u;
+    prof_names.emplace_back(name);
+    prof_open = true;
+  }
+
+  void resolve_prof(std::map<std::string, double>& out) const {
+    if (!prof_active || prof_names.empty() || !ts_heap) return;
+    const size_t n = prof_names.size();
+    NSData* d = [ts_heap resolveCounterRange:NSMakeRange(2, n * 2)];
+    if (!d || d.length < n * 2 * sizeof(MTL4TimestampHeapEntry)) return;
+    const MTL4TimestampHeapEntry* ts = (const MTL4TimestampHeapEntry*)d.bytes;
+    for (size_t i = 0; i < n; i++) {
+      const uint64_t t0 = ts[2 * i].timestamp;
+      const uint64_t t1 = ts[2 * i + 1].timestamp;
+      if (t1 >= t0) out[prof_names[i]] += double(t1 - t0) * ts_ms_per_tick;
+    }
   }
 
   // Early-commit the current MTL4CommandBuffer and open the next one in the ring, inserting
@@ -287,6 +406,7 @@ struct Mtl4Runtime {
   id<MTLComputeCommandEncoder> flush() {
     if (!enabled || cb_idx + 1u >= MAX_CBS) return (id<MTLComputeCommandEncoder>)proxy;
     const bool ab = proxy->_auto_barrier;
+    prof_end_op();
     [proxy endEncoding];
     [cbs[cb_idx] endCommandBuffer];
     id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
@@ -297,25 +417,42 @@ struct Mtl4Runtime {
     cb_idx++;
     if (cb_idx > max_used_cb) max_used_cb = cb_idx;
     [cbs[cb_idx] beginCommandBufferWithAllocator:allocs[cb_idx]];
-    proxy->_enc = [cbs[cb_idx] computeCommandEncoder];
+    cur_enc = [cbs[cb_idx] computeCommandEncoder];
+    proxy->_enc = cur_enc;
     proxy->_auto_barrier = ab;
     [proxy resetState];
     return (id<MTLComputeCommandEncoder>)proxy;
   }
 
   void copy_buffer(id<MTLBuffer> src, size_t soff, id<MTLBuffer> dst, size_t doff, size_t sz) {
-    if (!proxy->_enc) return;
-    [proxy->_enc barrierAfterEncoderStages:MTLStageDispatch
-                       beforeEncoderStages:MTLStageBlit
-                         visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
-    [proxy->_enc copyFromBuffer:src sourceOffset:soff toBuffer:dst destinationOffset:doff size:sz];
-    [proxy->_enc barrierAfterEncoderStages:MTLStageBlit
-                       beforeEncoderStages:MTLStageDispatch
-                         visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    if (!cur_enc) return;
+    [cur_enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageBlit
+                     visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    [cur_enc copyFromBuffer:src sourceOffset:soff toBuffer:dst destinationOffset:doff size:sz];
+    [cur_enc barrierAfterEncoderStages:MTLStageBlit
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
   }
 
-  void commit_and_wait() {
+  void commit_async() {
+    prof_end_op();
     [proxy endEncoding];
+    cur_enc = nil;
+    if (ts_step_active) [cbs[cb_idx] writeTimestampIntoHeap:ts_heap atIndex:1];
+    [cbs[cb_idx] endCommandBuffer];
+    id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
+    [q4 commit:one count:1];
+    const uint64_t target = ++ev_val;
+    [q4 signalEvent:ev value:target];
+    pending_async = true;
+  }
+
+  void commit_and_wait(double* out_gpu_ms = nullptr) {
+    prof_end_op();
+    [proxy endEncoding];
+    cur_enc = nil;
+    if (ts_step_active) [cbs[cb_idx] writeTimestampIntoHeap:ts_heap atIndex:1];
     [cbs[cb_idx] endCommandBuffer];
     id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
     [q4 commit:one count:1];
@@ -323,6 +460,15 @@ struct Mtl4Runtime {
     [q4 signalEvent:ev value:target];
     while (ev.signaledValue < target) {
       [ev waitUntilSignaledValue:target timeoutMS:100];
+    }
+    pending_async = false;
+    if (out_gpu_ms && ts_step_active && ts_heap) {
+      NSData* d = [ts_heap resolveCounterRange:NSMakeRange(0, 2)];
+      if (d && d.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {
+        const MTL4TimestampHeapEntry* ts = (const MTL4TimestampHeapEntry*)d.bytes;
+        *out_gpu_ms = (ts[1].timestamp >= ts[0].timestamp)
+            ? double(ts[1].timestamp - ts[0].timestamp) * ts_ms_per_tick : 0.0;
+      }
     }
   }
 };

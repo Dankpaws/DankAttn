@@ -115,6 +115,7 @@ struct SampRow { uint32_t N, ld, pos, s0, s1; float inv_t, lmin, top_p; uint32_t
 // mm2's reduce, allocated at load.
 static id<MTLBuffer> g_mmpart = nil, g_mmcnt = nil;
 static bool g_big_gpu = false;
+static dankattn::Mtl4Runtime* g_mtl4 = nullptr;
 static constexpr size_t kSplitPartBytes = size_t(16) * 16u * 8192u * sizeof(float);  // per pslot: ksplit <= 16, N <= 8192
 static constexpr size_t kSplitCntBytes = size_t(1) << 14;                            // per pslot
 
@@ -159,22 +160,34 @@ void enc_mm2(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipe,
   }
 
   [enc setComputePipelineState:pipe];
-  [enc setBuffer:lin.w offset:lin.woff atIndex:0];
-  [enc setBuffer:lin.s offset:lin.soff atIndex:1];
-  [enc setBuffer:X offset:xoff atIndex:2];
-  [enc setBuffer:(ks > 1u ? g_mmpart : dummy) offset:(ks > 1u ? lin.pslot * kSplitPartBytes : 0) atIndex:3];
-  [enc setBuffer:Y offset:yoff atIndex:4];
-  [enc setBytes:&a length:sizeof(a) atIndex:5];
-  [enc setBuffer:(grouped ? slots : dummy) offset:0 atIndex:6];
-  [enc setBuffer:(grouped ? nslots : dummy) offset:0 atIndex:7];
-  [enc setBuffer:(ks > 1u ? g_mmcnt : dummy) offset:(ks > 1u ? lin.pslot * kSplitCntBytes : 0) atIndex:8];
-  [enc setBuffer:(E0 ? E0 : dummy) offset:0 atIndex:9];
-  [enc setBuffer:dummy offset:0 atIndex:10];
-  [enc setBuffer:dummy offset:0 atIndex:11];
-  [enc setBuffer:dummy offset:0 atIndex:12];
-  [enc setBuffer:dummy offset:0 atIndex:13];
-  [enc setBuffer:dummy offset:0 atIndex:14];
-  [enc setBuffer:(grouped ? rmask : dummy) offset:0 atIndex:15];
+  if (g_mtl4 && g_mtl4->enabled && enc == (id<MTLComputeCommandEncoder>)g_mtl4->proxy) {
+    id<MTLBuffer> bufs[16] = {
+        lin.w, lin.s, X, (ks > 1u ? g_mmpart : dummy), Y, nil,
+        (grouped ? slots : dummy), (grouped ? nslots : dummy),
+        (ks > 1u ? g_mmcnt : dummy), (E0 ? E0 : dummy), dummy, dummy, dummy, dummy, dummy,
+        (grouped ? rmask : dummy)};
+    NSUInteger offs[16] = {
+        lin.woff, lin.soff, xoff, (ks > 1u ? lin.pslot * kSplitPartBytes : 0), yoff, 0,
+        0, 0, (ks > 1u ? lin.pslot * kSplitCntBytes : 0), 0, 0, 0, 0, 0, 0, 0};
+    g_mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
+  } else {
+    [enc setBuffer:lin.w offset:lin.woff atIndex:0];
+    [enc setBuffer:lin.s offset:lin.soff atIndex:1];
+    [enc setBuffer:X offset:xoff atIndex:2];
+    [enc setBuffer:(ks > 1u ? g_mmpart : dummy) offset:(ks > 1u ? lin.pslot * kSplitPartBytes : 0) atIndex:3];
+    [enc setBuffer:Y offset:yoff atIndex:4];
+    [enc setBytes:&a length:sizeof(a) atIndex:5];
+    [enc setBuffer:(grouped ? slots : dummy) offset:0 atIndex:6];
+    [enc setBuffer:(grouped ? nslots : dummy) offset:0 atIndex:7];
+    [enc setBuffer:(ks > 1u ? g_mmcnt : dummy) offset:(ks > 1u ? lin.pslot * kSplitCntBytes : 0) atIndex:8];
+    [enc setBuffer:(E0 ? E0 : dummy) offset:0 atIndex:9];
+    [enc setBuffer:dummy offset:0 atIndex:10];
+    [enc setBuffer:dummy offset:0 atIndex:11];
+    [enc setBuffer:dummy offset:0 atIndex:12];
+    [enc setBuffer:dummy offset:0 atIndex:13];
+    [enc setBuffer:dummy offset:0 atIndex:14];
+    [enc setBuffer:(grouped ? rmask : dummy) offset:0 atIndex:15];
+  }
   [enc setThreadgroupMemoryLength:size_t(nsg) * 16u * 32u * sizeof(float) atIndex:0];
   [enc dispatchThreadgroups:MTLSizeMake(gx, ks, gz) threadsPerThreadgroup:MTLSizeMake(nsg * 32u, 1, 1)];
 }
@@ -192,18 +205,24 @@ void enc_mmp(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipe,
   const uint32_t gx = (lin.N / 32u + 1u) / 2u;       // MMP_NF = 2
   const uint32_t gy = (M + 127u) / 128u;             // MMP_CH = 8 -> 128 rows/TG
   [enc setComputePipelineState:pipe];
-  [enc setBuffer:lin.w offset:lin.woff atIndex:0];
-  [enc setBuffer:lin.s offset:lin.soff atIndex:1];
-  [enc setBuffer:X offset:xoff atIndex:2];
-  [enc setBuffer:dummy offset:0 atIndex:3];
-  [enc setBuffer:Y offset:yoff atIndex:4];
-  [enc setBytes:&a length:sizeof(a) atIndex:5];
-  [enc setBuffer:dummy offset:0 atIndex:6];
-  [enc setBuffer:dummy offset:0 atIndex:7];
-  [enc setBuffer:dummy offset:0 atIndex:8];
-  [enc setBuffer:dummy offset:0 atIndex:9];
-  [enc setBuffer:dummy offset:0 atIndex:10];
-  [enc setBuffer:dummy offset:0 atIndex:11];
+  if (g_mtl4 && g_mtl4->enabled && enc == (id<MTLComputeCommandEncoder>)g_mtl4->proxy) {
+    id<MTLBuffer> bufs[12] = {lin.w, lin.s, X, dummy, Y, nil, dummy, dummy, dummy, dummy, dummy, dummy};
+    NSUInteger offs[12] = {lin.woff, lin.soff, xoff, 0, yoff, 0, 0, 0, 0, 0, 0, 0};
+    g_mtl4->bind_baked(bufs, offs, 12u, 5u, &a, sizeof(a));
+  } else {
+    [enc setBuffer:lin.w offset:lin.woff atIndex:0];
+    [enc setBuffer:lin.s offset:lin.soff atIndex:1];
+    [enc setBuffer:X offset:xoff atIndex:2];
+    [enc setBuffer:dummy offset:0 atIndex:3];
+    [enc setBuffer:Y offset:yoff atIndex:4];
+    [enc setBytes:&a length:sizeof(a) atIndex:5];
+    [enc setBuffer:dummy offset:0 atIndex:6];
+    [enc setBuffer:dummy offset:0 atIndex:7];
+    [enc setBuffer:dummy offset:0 atIndex:8];
+    [enc setBuffer:dummy offset:0 atIndex:9];
+    [enc setBuffer:dummy offset:0 atIndex:10];
+    [enc setBuffer:dummy offset:0 atIndex:11];
+  }
   [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(8u * 32u, 1, 1)];
 }
 
@@ -221,18 +240,24 @@ void enc_mmp_nf1(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p
   const uint32_t gx = lin.N / 32u;
   const uint32_t gy = (M + 63u) / 64u;
   [enc setComputePipelineState:pipe];
-  [enc setBuffer:lin.w offset:lin.woff atIndex:0];
-  [enc setBuffer:lin.s offset:lin.soff atIndex:1];
-  [enc setBuffer:X offset:xoff atIndex:2];
-  [enc setBuffer:dummy offset:0 atIndex:3];
-  [enc setBuffer:Y offset:yoff atIndex:4];
-  [enc setBytes:&a length:sizeof(a) atIndex:5];
-  [enc setBuffer:dummy offset:0 atIndex:6];
-  [enc setBuffer:dummy offset:0 atIndex:7];
-  [enc setBuffer:dummy offset:0 atIndex:8];
-  [enc setBuffer:(E0 ? E0 : dummy) offset:0 atIndex:9];
-  [enc setBuffer:dummy offset:0 atIndex:10];
-  [enc setBuffer:dummy offset:0 atIndex:11];
+  if (g_mtl4 && g_mtl4->enabled && enc == (id<MTLComputeCommandEncoder>)g_mtl4->proxy) {
+    id<MTLBuffer> bufs[12] = {lin.w, lin.s, X, dummy, Y, nil, dummy, dummy, dummy, (E0 ? E0 : dummy), dummy, dummy};
+    NSUInteger offs[12] = {lin.woff, lin.soff, xoff, 0, yoff, 0, 0, 0, 0, 0, 0, 0};
+    g_mtl4->bind_baked(bufs, offs, 12u, 5u, &a, sizeof(a));
+  } else {
+    [enc setBuffer:lin.w offset:lin.woff atIndex:0];
+    [enc setBuffer:lin.s offset:lin.soff atIndex:1];
+    [enc setBuffer:X offset:xoff atIndex:2];
+    [enc setBuffer:dummy offset:0 atIndex:3];
+    [enc setBuffer:Y offset:yoff atIndex:4];
+    [enc setBytes:&a length:sizeof(a) atIndex:5];
+    [enc setBuffer:dummy offset:0 atIndex:6];
+    [enc setBuffer:dummy offset:0 atIndex:7];
+    [enc setBuffer:dummy offset:0 atIndex:8];
+    [enc setBuffer:(E0 ? E0 : dummy) offset:0 atIndex:9];
+    [enc setBuffer:dummy offset:0 atIndex:10];
+    [enc setBuffer:dummy offset:0 atIndex:11];
+  }
   [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(4u * 32u, 1, 1)];
 }
 
@@ -281,7 +306,7 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
   dir = pack_dir;
   cap = max_cap;
   use_kv8 = kv8;
-  if (dankattn::env_b("DANKATTN_MTL4", false)) C.track = true;
+  if (dankattn::env_b("DANKATTN_MTL4", true)) C.track = true;
   {
     NSString* dname = [C.dev name];
     big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
@@ -933,9 +958,11 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
       [C.q addResidencySet:rs];
     }
   }
-  if (dankattn::env_b("DANKATTN_MTL4", false)) {
+  if (dankattn::env_b("DANKATTN_MTL4", true)) {
     mtl4.init(C.dev);
+    g_mtl4 = &mtl4;
     mtl4.add_residency_set(rs);
+    mtl4.add_unwired_buffers(files);
     mtl4.add_heap(scratch_heap);
     mtl4.add_buffers(C.made);
     fprintf(stderr, "inkling2: Metal 4 command encoding enabled (DANKATTN_MTL4=1, %zu tracked bufs)\n", C.made.size());
@@ -1398,7 +1425,9 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
     return conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
                 : [cb computeCommandEncoder];
   };
-  id<MTLComputeCommandEncoder> enc = use_m4 ? mtl4.begin(/*auto_barrier=*/false) : new_enc();
+  id<MTLComputeCommandEncoder> enc = use_m4
+      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+      : new_enc();
   // INK_XBAR=n (screen only): n extra empty dispatch + barrier phases after every barrier, to price one phase.
   static const uint32_t xbar = getenv("INK_XBAR") ? uint32_t(atoi(getenv("INK_XBAR"))) : 0u;
   // INK_SKIP=mask (screen only, wrong output): drop op groups + their barriers from the stream to time them.
@@ -2583,8 +2612,9 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
   }
 
   if (use_m4) {
-    mtl4.commit_and_wait();
-    if (gpu_ms) *gpu_ms = (dankattn::host_now() - m4_t0) * 1000.0;
+    double m4_gpu_ms = -1.0;
+    mtl4.commit_and_wait(&m4_gpu_ms);
+    if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
   } else {
     [enc endEncoding];
     [cb commit];
@@ -2637,9 +2667,26 @@ struct Df2SelArgs {
 
 void Model::mtp_commit(uint32_t n_commit, double* gpu_ms) {
   if (!has_mtp || n_commit == 0) return;
-  id<MTLCommandBuffer> cb = [C.q commandBuffer];
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+  const bool use_m4 = mtl4.enabled;
+  const double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
+  id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
+  id<MTLComputeCommandEncoder> enc = use_m4
+      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+      : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
   auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+  auto finish_commit = [&](const char* err_tag) {
+    if (use_m4) {
+      double m4_gpu_ms = -1.0;
+      mtl4.commit_and_wait(&m4_gpu_ms);
+      if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
+    } else {
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) mtl::die(err_tag, cb.error);
+      if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+  };
 
   if (is_dflash2) {
     Df2CatArgs ca{H, MP, tap_row0};
@@ -2686,11 +2733,7 @@ void Model::mtp_commit(uint32_t n_commit, double* gpu_ms) {
       [enc dispatchThreadgroups:MTLSizeMake(n_commit, mtp_nkv, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
       barrier();
     }
-    [enc endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.error) mtl::die("GPU df2_commit error", cb.error);
-    if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    finish_commit("GPU df2_commit error");
     mtp_ctx_pos += n_commit;
     return;
   }
@@ -2739,11 +2782,7 @@ void Model::mtp_commit(uint32_t n_commit, double* gpu_ms) {
   [enc setBytes:&rma length:sizeof(rma) atIndex:5];
   [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-  [enc endEncoding];
-  [cb commit];
-  [cb waitUntilCompleted];
-  if (cb.error) mtl::die("GPU mtp_commit error", cb.error);
-  if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+  finish_commit("GPU mtp_commit error");
   mtp_ctx_pos += n_commit;
 }
 
@@ -2758,8 +2797,12 @@ std::vector<uint32_t> Model::draft(uint32_t anchor_tok, uint32_t max_drafts,
     idp[0] = anchor_tok;
     for (uint32_t i = 1; i < B; i++) idp[i] = df2_mask_id;
 
-    id<MTLCommandBuffer> cb = [C.q commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    const bool use_m4 = mtl4.enabled;
+    const double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
+    id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = use_m4
+        ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+        : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
     if (n_commit > 0u) {
@@ -2996,11 +3039,17 @@ std::vector<uint32_t> Model::draft(uint32_t anchor_tok, uint32_t max_drafts,
     [enc setBytes:&sa length:sizeof(sa) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    [enc endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.error) mtl::die("GPU df2_draft error", cb.error);
-    if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    if (use_m4) {
+      double m4_gpu_ms = -1.0;
+      mtl4.commit_and_wait(&m4_gpu_ms);
+      if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
+    } else {
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) mtl::die("GPU df2_draft error", cb.error);
+      if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
 
     std::vector<uint32_t> out(gamma);
     memcpy(out.data(), [b_mtp_draft_out contents], gamma * sizeof(uint32_t));
@@ -3013,8 +3062,12 @@ std::vector<uint32_t> Model::draft(uint32_t anchor_tok, uint32_t max_drafts,
   *(uint32_t*)[b_mtp_prev_tok contents] = anchor_tok;
   memset([b_mtp_rnn_state contents], 0, size_t(mtp_rank) * sizeof(float));
 
-  id<MTLCommandBuffer> cb = [C.q commandBuffer];
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+  const bool use_m4 = mtl4.enabled;
+  const double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
+  id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
+  id<MTLComputeCommandEncoder> enc = use_m4
+      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+      : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
   auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
   // Optional fused mtp_commit(n_commit) inside the same command buffer (eliminates 1 GPU sync round-trip!)
@@ -3231,11 +3284,17 @@ std::vector<uint32_t> Model::draft(uint32_t anchor_tok, uint32_t max_drafts,
     barrier();
   }
 
-  [enc endEncoding];
-  [cb commit];
-  [cb waitUntilCompleted];
-  if (cb.error) mtl::die("GPU draft error", cb.error);
-  if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+  if (use_m4) {
+    double m4_gpu_ms = -1.0;
+    mtl4.commit_and_wait(&m4_gpu_ms);
+    if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
+  } else {
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) mtl::die("GPU draft error", cb.error);
+    if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+  }
 
   std::vector<uint32_t> out(gamma);
   memcpy(out.data(), [b_mtp_draft_out contents], gamma * sizeof(uint32_t));
@@ -3256,9 +3315,33 @@ void Model::mtp_commit_lanes(const std::vector<MtpCommitReq>& reqs, uint32_t tot
     return;
   }
   if (total_tap_rows > MAXM) mtl::die("mtp_commit_lanes: total_tap_rows > MAXM");
-  id<MTLCommandBuffer> cb = [C.q commandBuffer];
-  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+  const bool use_m4 = mtl4.enabled;
+  const double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
+  id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
+  id<MTLComputeCommandEncoder> enc = use_m4
+      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+      : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
   auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+  auto finish_commit_lanes = [&](const char* err_tag) {
+    static const bool sync_commit = getenv("INK_SYNC_COMMIT") && atoi(getenv("INK_SYNC_COMMIT")) != 0;
+    if (use_m4) {
+      if (gpu_ms || sync_commit) {
+        double m4_gpu_ms = -1.0;
+        mtl4.commit_and_wait(&m4_gpu_ms);
+        if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
+      } else {
+        mtl4.commit_async();
+      }
+    } else {
+      [enc endEncoding];
+      [cb commit];
+      if (gpu_ms || sync_commit) {
+        [cb waitUntilCompleted];
+        if (cb.error) mtl::die(err_tag, cb.error);
+        if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+      }
+    }
+  };
 
   if (is_dflash2) {
     // 1. Batched cat_taps + fc + hidden_norm over all total_tap_rows in ONE pass
@@ -3306,14 +3389,7 @@ void Model::mtp_commit_lanes(const std::vector<MtpCommitReq>& reqs, uint32_t tot
       }
       barrier();
     }
-    [enc endEncoding];
-    [cb commit];
-    static const bool sync_commit = getenv("INK_SYNC_COMMIT") && atoi(getenv("INK_SYNC_COMMIT")) != 0;
-    if (gpu_ms || sync_commit) {
-      [cb waitUntilCompleted];
-      if (cb.error) mtl::die("GPU df2_commit_lanes error", cb.error);
-      if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-    }
+    finish_commit_lanes("GPU df2_commit_lanes error");
     for (const auto& rq : reqs) {
       if (rq.lane == active_lane) mtp_ctx_pos += rq.n_commit;
       else lanes_[rq.lane].mtp_ctx_pos += rq.n_commit;
@@ -3376,14 +3452,7 @@ void Model::mtp_commit_lanes(const std::vector<MtpCommitReq>& reqs, uint32_t tot
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
 
-  [enc endEncoding];
-  [cb commit];
-  static const bool sync_commit = getenv("INK_SYNC_COMMIT") && atoi(getenv("INK_SYNC_COMMIT")) != 0;
-  if (gpu_ms || sync_commit) {
-    [cb waitUntilCompleted];
-    if (cb.error) mtl::die("GPU mtp_commit_lanes error", cb.error);
-    if (gpu_ms) *gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-  }
+  finish_commit_lanes("GPU mtp_commit_lanes error");
   for (const auto& rq : reqs) {
     if (rq.lane == active_lane) mtp_ctx_pos += rq.n_commit;
     else lanes_[rq.lane].mtp_ctx_pos += rq.n_commit;
@@ -3427,8 +3496,12 @@ void Model::draft_lanes(const std::vector<MtpDraftReq>& reqs, uint32_t max_draft
         idp[i * B + 0u] = reqs[off + i].anchor_tok;
         for (uint32_t b = 1; b < B; b++) idp[i * B + b] = df2_mask_id;
       }
-      id<MTLCommandBuffer> cb = [C.q commandBuffer];
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+      const bool use_m4 = mtl4.enabled;
+      const double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
+      id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
+      id<MTLComputeCommandEncoder> enc = use_m4
+          ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+          : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
       auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
       auto enc_df2_lin = [&](id<MTLComputePipelineState> p_mm, id<MTLComputePipelineState> p_mmp, const Lin& ln,
                              id<MTLBuffer> X, id<MTLBuffer> Y, id<MTLBuffer> epi = nil, uint32_t R = 0u) {
@@ -3668,11 +3741,17 @@ void Model::draft_lanes(const std::vector<MtpDraftReq>& reqs, uint32_t max_draft
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
 
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
-      if (cb.error) mtl::die("GPU df2_draft_lanes error", cb.error);
-      tot_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+      if (use_m4) {
+        double m4_gpu_ms = -1.0;
+        mtl4.commit_and_wait(&m4_gpu_ms);
+        tot_ms += (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
+      } else {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) mtl::die("GPU df2_draft_lanes error", cb.error);
+        tot_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+      }
 
       for (uint32_t i = 0; i < L; i++) {
         out_drafts[off + i].resize(gamma);
@@ -3708,8 +3787,12 @@ void Model::draft_lanes(const std::vector<MtpDraftReq>& reqs, uint32_t max_draft
     }
     memset([b_mtp_rnn_state contents], 0, size_t(L) * mtp_rank * sizeof(float));
 
-    id<MTLCommandBuffer> cb = [C.q commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    const bool use_m4 = mtl4.enabled;
+    const double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
+    id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = use_m4
+        ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+        : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     const uint32_t zero_u = 0, one_u = 1;
 
@@ -3923,11 +4006,17 @@ void Model::draft_lanes(const std::vector<MtpDraftReq>& reqs, uint32_t max_draft
       barrier();
     }
 
-    [enc endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.error) mtl::die("GPU draft_lanes error", cb.error);
-    tot_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    if (use_m4) {
+      double m4_gpu_ms = -1.0;
+      mtl4.commit_and_wait(&m4_gpu_ms);
+      tot_ms += (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
+    } else {
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) mtl::die("GPU draft_lanes error", cb.error);
+      tot_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
 
     for (uint32_t i = 0; i < L; i++) {
       out_drafts[off + i].resize(gamma);

@@ -165,7 +165,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   hadamard = man[@"hadamard"] ? [man[@"hadamard"] boolValue] : false;
 
   if (cap % 128) mtl::die("capacity must be a multiple of 128");
-  const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", false);
+  const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
   if (want_mtl4) C.track = true;
 
   // Load weight shards (mmap locally, or HTTP stream into unified RAM)
@@ -467,17 +467,23 @@ void Model::dispatch_mm1(id<MTLComputeCommandEncoder> e, const Lin& w, id<MTLBuf
   a.ystride = ystride_f32;
   a.sgs = sgs1;
   [e setComputePipelineState:mm1_pipe(w.bits, w.gs, grouped, fuse)];
-  [e setBuffer:w.w offset:w.woff atIndex:0];
-  [e setBuffer:w.s offset:w.soff atIndex:1];
-  [e setBuffer:X offset:0 atIndex:2];
-  [e setBuffer:Y offset:0 atIndex:3];
-  [e setBytes:&a length:sizeof(a) atIndex:4];
-  [e setBuffer:(grouped ? sl : slots_buf) offset:(grouped ? sl_off : 0) atIndex:5];
-  if (fuse == 1u) {
-    [e setBuffer:extra_buf offset:extra_off atIndex:6];
-  } else if (fuse == 2u) {
-    float situ_p[2] = {situ_beta, situ_lbeta};
-    [e setBytes:situ_p length:sizeof(situ_p) atIndex:6];
+  if (mtl4.enabled && e == (id<MTLComputeCommandEncoder>)mtl4.proxy && fuse != 2u) {
+    id<MTLBuffer> bufs[7] = {w.w, w.s, X, Y, nil, (grouped ? sl : slots_buf), (fuse == 1u ? extra_buf : nil)};
+    NSUInteger offs[7] = {w.woff, w.soff, 0, 0, 0, (grouped ? sl_off : 0), (fuse == 1u ? extra_off : 0)};
+    mtl4.bind_baked(bufs, offs, fuse == 1u ? 7u : 6u, 4u, &a, sizeof(a));
+  } else {
+    [e setBuffer:w.w offset:w.woff atIndex:0];
+    [e setBuffer:w.s offset:w.soff atIndex:1];
+    [e setBuffer:X offset:0 atIndex:2];
+    [e setBuffer:Y offset:0 atIndex:3];
+    [e setBytes:&a length:sizeof(a) atIndex:4];
+    [e setBuffer:(grouped ? sl : slots_buf) offset:(grouped ? sl_off : 0) atIndex:5];
+    if (fuse == 1u) {
+      [e setBuffer:extra_buf offset:extra_off atIndex:6];
+    } else if (fuse == 2u) {
+      float situ_p[2] = {situ_beta, situ_lbeta};
+      [e setBytes:situ_p length:sizeof(situ_p) atIndex:6];
+    }
   }
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32u / nft1, 1, grouped ? nz : 1)
     threadsPerThreadgroup:MTLSizeMake(32u * sgs1 * nft1, 1, 1)];
@@ -583,22 +589,30 @@ void Model::dispatch_mm(id<MTLComputeCommandEncoder> e, const Lin& w, id<MTLBuff
     a.H = epi_H;
     a.HC = epi_HC;
     [e setComputePipelineState:(grouped ? mmpg_pipe(w.bits, w.gs, true, CH, epi, NF) : mmp_pipe(w.bits, w.gs, epi))];
-    [e setBuffer:w.w offset:w.woff atIndex:0];
-    [e setBuffer:w.s offset:w.soff atIndex:1];
-    [e setBuffer:X offset:0 atIndex:2];
-    [e setBuffer:mmpart offset:0 atIndex:3];
-    [e setBuffer:Y offset:0 atIndex:4];
-    [e setBytes:&a length:sizeof(a) atIndex:5];
-    [e setBuffer:(grouped ? sl : slots_buf) offset:0 atIndex:6];
-    [e setBuffer:nslots_buf offset:0 atIndex:7];
-    [e setBuffer:counters offset:0 atIndex:8];
-    [e setBuffer:(E0 ? E0 : mmpart) offset:0 atIndex:9];
-    [e setBuffer:(E1 ? E1 : mmpart) offset:0 atIndex:10];
-    [e setBuffer:mmpart offset:0 atIndex:11];
-    [e setBuffer:roff offset:0 atIndex:12];
-    [e setBuffer:rcnt offset:0 atIndex:13];
-    [e setBuffer:rlist offset:0 atIndex:14];
-    [e setBuffer:wtile offset:0 atIndex:15];
+    if (mtl4.enabled && e == (id<MTLComputeCommandEncoder>)mtl4.proxy) {
+      id<MTLBuffer> bufs[16] = {
+          w.w, w.s, X, mmpart, Y, nil, (grouped ? sl : slots_buf), nslots_buf,
+          counters, (E0 ? E0 : mmpart), (E1 ? E1 : mmpart), mmpart, roff, rcnt, rlist, wtile};
+      NSUInteger offs[16] = {w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+      mtl4.bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
+    } else {
+      [e setBuffer:w.w offset:w.woff atIndex:0];
+      [e setBuffer:w.s offset:w.soff atIndex:1];
+      [e setBuffer:X offset:0 atIndex:2];
+      [e setBuffer:mmpart offset:0 atIndex:3];
+      [e setBuffer:Y offset:0 atIndex:4];
+      [e setBytes:&a length:sizeof(a) atIndex:5];
+      [e setBuffer:(grouped ? sl : slots_buf) offset:0 atIndex:6];
+      [e setBuffer:nslots_buf offset:0 atIndex:7];
+      [e setBuffer:counters offset:0 atIndex:8];
+      [e setBuffer:(E0 ? E0 : mmpart) offset:0 atIndex:9];
+      [e setBuffer:(E1 ? E1 : mmpart) offset:0 atIndex:10];
+      [e setBuffer:mmpart offset:0 atIndex:11];
+      [e setBuffer:roff offset:0 atIndex:12];
+      [e setBuffer:rcnt offset:0 atIndex:13];
+      [e setBuffer:rlist offset:0 atIndex:14];
+      [e setBuffer:wtile offset:0 atIndex:15];
+    }
     [e dispatchThreadgroups:MTLSizeMake(gx, (M + 16 * CH - 1) / (16 * CH), grouped ? nz : 1)
       threadsPerThreadgroup:MTLSizeMake(32 * CH, 1, 1)];
     return;
@@ -619,22 +633,31 @@ void Model::dispatch_mm(id<MTLComputeCommandEncoder> e, const Lin& w, id<MTLBuff
   a.H = epi_H;
   a.HC = epi_HC;
   [e setComputePipelineState:mm2_pipe(w.bits, w.gs, grouped, false, epi)];
-  [e setBuffer:w.w offset:w.woff atIndex:0];
-  [e setBuffer:w.s offset:w.soff atIndex:1];
-  [e setBuffer:X offset:0 atIndex:2];
-  [e setBuffer:mmpart offset:0 atIndex:3];
-  [e setBuffer:Y offset:0 atIndex:4];
-  [e setBytes:&a length:sizeof(a) atIndex:5];
-  [e setBuffer:(grouped ? sl : slots_buf) offset:0 atIndex:6];
-  [e setBuffer:nslots_buf offset:0 atIndex:7];
-  [e setBuffer:counters offset:0 atIndex:8];
-  [e setBuffer:(E0 ? E0 : mmpart) offset:0 atIndex:9];
-  [e setBuffer:(E1 ? E1 : mmpart) offset:0 atIndex:10];
-  [e setBuffer:mmpart offset:0 atIndex:11];
-  [e setBuffer:mmpart offset:0 atIndex:12];
-  [e setBuffer:counters offset:0 atIndex:13];
-  [e setBuffer:counters offset:0 atIndex:14];
-  [e setBuffer:counters offset:0 atIndex:15];
+  if (mtl4.enabled && e == (id<MTLComputeCommandEncoder>)mtl4.proxy) {
+    id<MTLBuffer> bufs[16] = {
+        w.w, w.s, X, mmpart, Y, nil, (grouped ? sl : slots_buf), nslots_buf,
+        counters, (E0 ? E0 : mmpart), (E1 ? E1 : mmpart), mmpart, mmpart,
+        counters, counters, counters};
+    NSUInteger offs[16] = {w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    mtl4.bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
+  } else {
+    [e setBuffer:w.w offset:w.woff atIndex:0];
+    [e setBuffer:w.s offset:w.soff atIndex:1];
+    [e setBuffer:X offset:0 atIndex:2];
+    [e setBuffer:mmpart offset:0 atIndex:3];
+    [e setBuffer:Y offset:0 atIndex:4];
+    [e setBytes:&a length:sizeof(a) atIndex:5];
+    [e setBuffer:(grouped ? sl : slots_buf) offset:0 atIndex:6];
+    [e setBuffer:nslots_buf offset:0 atIndex:7];
+    [e setBuffer:counters offset:0 atIndex:8];
+    [e setBuffer:(E0 ? E0 : mmpart) offset:0 atIndex:9];
+    [e setBuffer:(E1 ? E1 : mmpart) offset:0 atIndex:10];
+    [e setBuffer:mmpart offset:0 atIndex:11];
+    [e setBuffer:mmpart offset:0 atIndex:12];
+    [e setBuffer:counters offset:0 atIndex:13];
+    [e setBuffer:counters offset:0 atIndex:14];
+    [e setBuffer:counters offset:0 atIndex:15];
+  }
   uint32_t nft = 1u;
   while (w.sgs * nft < 4u && (w.N / 32u) % (nft * 2u) == 0) nft *= 2u;
   [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * 16 * 4 : 16) atIndex:0];
@@ -664,22 +687,30 @@ void Model::dispatch_mmpg_moe(id<MTLComputeCommandEncoder> e, const Lin& w, id<M
   a.rm = 1u;
   a.R = R;
   [e setComputePipelineState:mmpg_pipe(w.bits, w.gs, false, CH, epi, NF)];
-  [e setBuffer:w.w offset:w.woff atIndex:0];
-  [e setBuffer:w.s offset:w.soff atIndex:1];
-  [e setBuffer:X offset:0 atIndex:2];
-  [e setBuffer:mmpart offset:0 atIndex:3];
-  [e setBuffer:Y offset:0 atIndex:4];
-  [e setBytes:&a length:sizeof(a) atIndex:5];
-  [e setBuffer:moe_slots offset:0 atIndex:6];
-  [e setBuffer:moe_nslots offset:0 atIndex:7];
-  [e setBuffer:counters offset:0 atIndex:8];
-  [e setBuffer:(E0 ? E0 : mmpart) offset:0 atIndex:9];
-  [e setBuffer:mmpart offset:0 atIndex:10];
-  [e setBuffer:mmpart offset:0 atIndex:11];
-  [e setBuffer:roff offset:0 atIndex:12];
-  [e setBuffer:rcnt offset:0 atIndex:13];
-  [e setBuffer:rlist offset:0 atIndex:14];
-  [e setBuffer:wtile offset:0 atIndex:15];
+  if (mtl4.enabled && e == (id<MTLComputeCommandEncoder>)mtl4.proxy) {
+    id<MTLBuffer> bufs[16] = {
+        w.w, w.s, X, mmpart, Y, nil, moe_slots, moe_nslots,
+        counters, (E0 ? E0 : mmpart), mmpart, mmpart, roff, rcnt, rlist, wtile};
+    NSUInteger offs[16] = {w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    mtl4.bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
+  } else {
+    [e setBuffer:w.w offset:w.woff atIndex:0];
+    [e setBuffer:w.s offset:w.soff atIndex:1];
+    [e setBuffer:X offset:0 atIndex:2];
+    [e setBuffer:mmpart offset:0 atIndex:3];
+    [e setBuffer:Y offset:0 atIndex:4];
+    [e setBytes:&a length:sizeof(a) atIndex:5];
+    [e setBuffer:moe_slots offset:0 atIndex:6];
+    [e setBuffer:moe_nslots offset:0 atIndex:7];
+    [e setBuffer:counters offset:0 atIndex:8];
+    [e setBuffer:(E0 ? E0 : mmpart) offset:0 atIndex:9];
+    [e setBuffer:mmpart offset:0 atIndex:10];
+    [e setBuffer:mmpart offset:0 atIndex:11];
+    [e setBuffer:roff offset:0 atIndex:12];
+    [e setBuffer:rcnt offset:0 atIndex:13];
+    [e setBuffer:rlist offset:0 atIndex:14];
+    [e setBuffer:wtile offset:0 atIndex:15];
+  }
   [e dispatchThreadgroupsWithIndirectBuffer:moe_ind indirectBufferOffset:ind_off
                       threadsPerThreadgroup:MTLSizeMake(32u * nsg, 1, 1)];
 }
@@ -699,10 +730,12 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
   std::vector<id<MTLCommandBuffer>> cbs;
   id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
   double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
-  id<MTLComputeCommandEncoder> e = use_m4 ? mtl4.begin(/*auto_barrier=*/true) : [cb computeCommandEncoder];
+  id<MTLComputeCommandEncoder> e = use_m4
+      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+      : [cb computeCommandEncoder];
 
   static const bool no_barr = getenv("E5_NO_BARR") && atoi(getenv("E5_NO_BARR")) != 0;
-  auto barr = [&]() { if (!use_m4 && !no_barr) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+  auto barr = [&]() { if (!no_barr) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
   auto flush_cb = [&]() {
     if (use_m4) {
       e = mtl4.flush();
@@ -864,7 +897,7 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
         [e setBuffer:comp_kv_tmp offset:0 atIndex:7];
         [e setBuffer:comp_sc_tmp offset:0 atIndex:8];
         [e dispatchThreadgroups:MTLSizeMake(b_end - b_start, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-        barr();
+        if (!use_m4) barr();  // independent of attn_qb (frag_a -> big_a); synchronized by barr() after attn_qb
       }
       mark("hca_prep", 2);
       // attn_qb: frag_a [M, 1024] -> big_a [M, 40960] = q(32768) | gate(8192)
@@ -1317,7 +1350,7 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
           [e setBuffer:frag_a offset:0 atIndex:1];
           [e setBytes:&pa length:sizeof(pa) atIndex:2];
           [e dispatchThreads:MTLSizeMake(2048, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-          barr();
+          if (!use_m4) barr();  // independent of e5_plan_lists (reads top_ids); synchronized by barr() after plan_lists
         }
         {
           static const int mmpg_mode = getenv("E5_MMPG_MODE") ? atoi(getenv("E5_MMPG_MODE")) : 0;
@@ -1408,8 +1441,9 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
   }
 
   if (use_m4) {
-    mtl4.commit_and_wait();
-    if (gpu_ms) *gpu_ms = (dankattn::host_now() - m4_t0) * 1e3;
+    double m4_gpu_ms = -1.0;
+    mtl4.commit_and_wait(&m4_gpu_ms);
+    if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1e3);
     pos += M;
     return need_logits ? (const float*)[logits_buf contents] : nullptr;
   }

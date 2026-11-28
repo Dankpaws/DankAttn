@@ -1,6 +1,7 @@
 // Shared Metal command-buffer recorder and per-op GPU timestamp profiler for DankAttn engines.
 #pragma once
 #include "../mtl.h"
+#include "mtl4.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -32,6 +33,7 @@ struct Rec {
   id<MTLCommandBuffer> cb = nil;
   id<MTLComputeCommandEncoder> e = nil;
   id<MTLComputeCommandEncoder> mtl4_e = nil;
+  Mtl4Runtime* mtl4 = nullptr;
   bool prof = false;
   bool conc = true;
   std::vector<id<MTLCounterSampleBuffer>> pool;
@@ -64,11 +66,12 @@ struct Rec {
       }
       return de;
     }
+    if (mtl4_e) {
+      if (barrier) [mtl4_e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      if (prof && mtl4) mtl4->prof_begin_op(name);
+      return mtl4_e;
+    }
     if (!prof) {
-      if (mtl4_e) {
-        if (barrier) [mtl4_e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        return mtl4_e;
-      }
       if (chunk0 && e && (++nops == chunk0 || (chunk && nops > chunk0 && (nops - chunk0) % chunk == 0))) flush();
       if (!e) {
         e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
