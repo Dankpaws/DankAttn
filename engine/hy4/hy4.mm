@@ -531,7 +531,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     const char* e = grp && getenv("HY4_PF_GRP") ? getenv("HY4_PF_GRP") : getenv("HY4_PF");
     if (e) d["PF"] = e;
     if (getenv("HY4_XFIRST") && atoi(getenv("HY4_XFIRST"))) d["XFIRST"] = "1";  // load order only: bits unchanged
-    if (getenv("HY4_XMASK") && atoi(getenv("HY4_XMASK"))) d["XMASK"] = "1";     // dead rows zero-filled: stored bits unchanged
+    if (hy4::cfg().xmask) d["XMASK"] = "1";  // dead rows zero-filled: stored bits unchanged
     return d;
   };
   for (auto bg : need_dec)
@@ -2171,7 +2171,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
   {
     RouteArgs a{M, E, topk, l.moe_in.N, LAT, I, rscale};
     // probe: bit 64 dups the full route; 2048/4096/8192 dup only its top-k / latent frag / shared act part
-    static const bool route2 = getenv("HY4_ROUTE2") && atoi(getenv("HY4_ROUTE2"));
+    const bool route2 = cfg().route2;
     const char* rprobe = (moe_probe & 64) ? (route2 ? "h4_route_m" : "h4_route") : (moe_probe & 2048) ? "h4_route_p1" : (moe_probe & 4096) ? "h4_route_p2"
                        : (moe_probe & 8192) ? "h4_route_p4" : (moe_probe & 16384) ? "h4_route_p6" : (moe_probe & 32768) ? "h4_route_p9"
                        : (moe_probe & 65536) ? "h4_route_p17" : nullptr;

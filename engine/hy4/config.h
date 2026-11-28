@@ -23,6 +23,10 @@ struct Config {
   bool dense_attn = env_set("HY4_DENSE");
   uint32_t gch = env_u("HY4_GCH", 4);
   uint32_t commit_layers = env_u("HY4_COMMIT_LAYERS", 6);
+  // bit-identical decode speedups (2026-11-28, gate: calib2048 byte-identical): mm2 zero-fills operand rows past M /
+  // not routed instead of loading them; route's top-k as a merge tree with a one-simdgroup tail. 0 = previous path.
+  bool xmask = env_b("HY4_XMASK", true);
+  bool route2 = env_b("HY4_ROUTE2", true);
 
   // Attention splits, concurrency & matmul split overrides
   uint32_t as_swa = env_u("HY4_AS_SWA", 8);
