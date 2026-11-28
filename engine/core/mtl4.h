@@ -356,8 +356,10 @@ struct Mtl4Runtime {
     prof_idx = 2u;
     prof_names.clear();
     [cbs[0] beginCommandBufferWithAllocator:allocs[0]];
-    if (ts_step_active) [cbs[0] writeTimestampIntoHeap:ts_heap atIndex:0];
     cur_enc = [cbs[0] computeCommandEncoder];
+    if (ts_step_active) {
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:0];
+    }
     proxy->_enc = cur_enc;
     proxy->_cbuf_off = 0;
     proxy->_auto_barrier = auto_barrier;
@@ -437,9 +439,11 @@ struct Mtl4Runtime {
 
   void commit_async() {
     prof_end_op();
+    if (ts_step_active && cur_enc) {
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:1];
+    }
     [proxy endEncoding];
     cur_enc = nil;
-    if (ts_step_active) [cbs[cb_idx] writeTimestampIntoHeap:ts_heap atIndex:1];
     [cbs[cb_idx] endCommandBuffer];
     id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
     [q4 commit:one count:1];
@@ -450,9 +454,11 @@ struct Mtl4Runtime {
 
   void commit_and_wait(double* out_gpu_ms = nullptr) {
     prof_end_op();
+    if (ts_step_active && cur_enc) {
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:1];
+    }
     [proxy endEncoding];
     cur_enc = nil;
-    if (ts_step_active) [cbs[cb_idx] writeTimestampIntoHeap:ts_heap atIndex:1];
     [cbs[cb_idx] endCommandBuffer];
     id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
     [q4 commit:one count:1];
@@ -466,8 +472,9 @@ struct Mtl4Runtime {
       NSData* d = [ts_heap resolveCounterRange:NSMakeRange(0, 2)];
       if (d && d.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {
         const MTL4TimestampHeapEntry* ts = (const MTL4TimestampHeapEntry*)d.bytes;
-        *out_gpu_ms = (ts[1].timestamp >= ts[0].timestamp)
-            ? double(ts[1].timestamp - ts[0].timestamp) * ts_ms_per_tick : 0.0;
+        if (ts[0].timestamp > 0 && ts[1].timestamp >= ts[0].timestamp) {
+          *out_gpu_ms = double(ts[1].timestamp - ts[0].timestamp) * ts_ms_per_tick;
+        }
       }
     }
   }

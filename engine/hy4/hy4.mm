@@ -823,9 +823,10 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     if (iv > 0) {
       static dispatch_source_t tm;
       id<MTLResidencySet> srs = slot_rs;
+      id<MTLResidencySet> m4rs = mtl4.own_rs;
       tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
       dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, iv), uint64_t(iv), uint64_t(iv / 10));
-      dispatch_source_set_event_handler(tm, ^{ if (mtl::keep_warm()) { [rs requestResidency]; if (srs) [srs requestResidency]; } });
+      dispatch_source_set_event_handler(tm, ^{ if (mtl::keep_warm()) { [rs requestResidency]; if (srs) [srs requestResidency]; if (m4rs) [m4rs requestResidency]; } });
       dispatch_resume(tm);
     }
   }
@@ -1670,6 +1671,7 @@ void Model::release_kv_blocks(int slot) {
 
 int Model::add_slot(uint32_t capacity) {
   if (capacity > slots_[0].cap || capacity % 128) mtl::die("add_slot: capacity must be <= slot 0's and a multiple of 128");
+  const size_t prev_made = C.made.size();
   Slot s;
   s.cap = capacity;
   for (size_t li = 0; li < L.size(); li++) {
@@ -1703,6 +1705,9 @@ int Model::add_slot(uint32_t capacity) {
     }
   }
   if (slot_rs) { [slot_rs commit]; [slot_rs requestResidency]; }
+  if (mtl4.enabled && C.made.size() > prev_made) {
+    mtl4.add_buffers(std::vector<id<MTLBuffer>>(C.made.begin() + long(prev_made), C.made.end()));
+  }
   slots_.push_back(s);
   if (!lane_tab.empty()) rebuild_lane_tables();
   return int(slots_.size()) - 1;
@@ -1853,6 +1858,7 @@ void Model::rebuild_lane_tables() {
       t[s].kv_tab = slots_[s].kv_tab ? slots_[s].kv_tab.gpuAddress : 0;
     }
   }
+  if (mtl4.enabled) mtl4.add_buffers(lane_tab);
 }
 
 void Model::engram_fetch_lanes(const std::vector<const std::vector<uint32_t>*>& rhist, const std::vector<size_t>& rpos,
