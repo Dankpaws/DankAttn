@@ -1002,22 +1002,22 @@ kernel void h4_gate(device const float* vb [[buffer(0)]], device const float* ga
 // Router (sigmoid + correction bias, top-k, renormalised, scaled), the latent input frag and the
 // shared expert's activation. One threadgroup (512) per row. moe.in rows: router | ldn | sgu.
 struct RouteArgs { uint M, E, topk, Nin, lat, I; float scale; };
-kernel void h4_route(device const float* Y [[buffer(0)]], device const float* bias [[buffer(1)]],
-                     device uint* topi [[buffer(2)]], device float* topw [[buffer(3)]],
-                     device bfloat* lat_frag [[buffer(4)]], device bfloat* mo_frag [[buffer(5)]],
-                     constant RouteArgs& a [[buffer(6)]],
-                     uint m [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                     ushort ntg [[threads_per_threadgroup]]) {
-  threadgroup float sc[512], ch[512];
-  threadgroup uint pick[32];
+// PARTS (moegap probe variants only; production is 7): 1 router sigmoid + top-k, 2 latent frag, 4 shared-expert act
+template <uint PARTS>
+static inline void route_body(device const float* Y, device const float* bias, device uint* topi, device float* topw,
+                              device bfloat* lat_frag, device bfloat* mo_frag, constant RouteArgs& a, uint m, ushort tid,
+                              ushort ntg, threadgroup float* sc, threadgroup float* ch, threadgroup uint* pick,
+                              threadgroup float* cv, threadgroup uint* ce, threadgroup uint* cr,
+                              threadgroup float* cv2, threadgroup uint* ce2) {
   device const float* yr = Y + size_t(m) * a.Nin;
-  for (uint e = tid; e < a.E; e += ntg) { const float s = sigm(yr[e]); sc[e] = s; ch[e] = s + bias[e]; }
-  for (uint i = tid; i < a.lat; i += ntg) lat_frag[frag_off(m, i, a.lat)] = bfloat(yr[a.E + i]);
+  if (PARTS & 1) for (uint e = tid; e < a.E; e += ntg) { const float s = sigm(yr[e]); sc[e] = s; ch[e] = s + bias[e]; }
+  if (PARTS & 2) for (uint i = tid; i < a.lat; i += ntg) lat_frag[frag_off(m, i, a.lat)] = bfloat(yr[a.E + i]);
   device const float* sg = yr + a.E + a.lat;
-  for (uint c = tid; c < a.I; c += ntg) {
+  if (PARTS & 4) for (uint c = tid; c < a.I; c += ntg) {
     const uint f = c / 16, j = c % 16;
     mo_frag[frag_off(m, a.lat + c, a.lat + a.I)] = bfloat(silu(sg[32 * f + j]) * sg[32 * f + 16 + j]);
   }
+  if (!(PARTS & 1)) return;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // top-k by rank: expert e's rank = experts scoring higher, ties to the lower index; ranks < k are picked
   // in rank order, the same picks and order as repeated argmax
@@ -1025,8 +1025,6 @@ kernel void h4_route(device const float* Y [[buffer(0)]], device const float* bi
     // two stages, same picks: each simdgroup ranks its 32 experts and keeps its top 16 (every global top-16
     // expert is in its simdgroup's top 16), then a candidate's rank among the 256 candidates is its global
     // rank whenever that is < 16, and >= 16 otherwise
-    threadgroup float cv[256];
-    threadgroup uint ce[256], cr[512];
     const uint sgi = tid / 32;
     const float v = ch[tid];
     uint r = 0;
@@ -1036,6 +1034,49 @@ kernel void h4_route(device const float* Y [[buffer(0)]], device const float* bi
     }
     if (r < 16) { cv[sgi * 16 + r] = v; ce[sgi * 16 + r] = tid; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (PARTS & 8) return;
+    if (PARTS & 32) {
+      // merge tree (same picks and order): the 16 lists cv/ce[16 L ..] are sorted best first under the strict
+      // order (value desc, then index asc). Each round, simdgroup s merges lists 2s and 2s + 1 in registers: an
+      // element's merged position is its index plus the other list's elements that beat it; positions < 16 stay.
+      const ushort lane = tid & 31, i = lane & 15;
+      threadgroup float* sv = cv;
+      threadgroup uint* se = ce;
+      threadgroup float* dv = cv2;
+      threadgroup uint* de = ce2;
+      for (uint nl = 16; nl > 1; nl >>= 1) {
+        if (sgi < nl / 2) {
+          const uint lst = 2 * sgi + (lane >> 4);
+          const float x = sv[lst * 16 + i];
+          const uint xe = se[lst * 16 + i];
+          uint cnt = 0;
+          for (ushort j = 0; j < 16; j++) {
+            const ushort o = (lane < 16) ? ushort(16 + j) : j;
+            const float u = simd_shuffle(x, o);
+            const uint ue = simd_shuffle(xe, o);
+            cnt += (u > x) || (u == x && ue < xe);
+          }
+          const uint pos = i + cnt;
+          if (pos < 16) { dv[sgi * 16 + pos] = x; de[sgi * 16 + pos] = xe; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* tv = sv; sv = dv; dv = tv;
+        threadgroup uint* te = se; se = de; de = te;
+      }
+      // tail on simdgroup 0: lane k holds pick k; the sum is the same left fold in k order, then each weight is
+      // the same expression as the serial tail
+      if (sgi == 0) {
+        const uint ek = se[lane < 16 ? lane : 0];
+        const float vk = sc[ek];
+        float s = 0.0f;
+        for (ushort k = 0; k < 16; k++) if (k < a.topk) s += simd_shuffle(vk, k);
+        if (lane < a.topk) {
+          topi[m * a.topk + lane] = ek;
+          topw[m * a.topk + lane] = vk / (s + 1e-20f) * a.scale;
+        }
+      }
+      return;
+    }
     const uint c = tid & 255, h = tid >> 8;
     const float vc = cv[c];
     const uint ec = ce[c];
@@ -1052,6 +1093,7 @@ kernel void h4_route(device const float* Y [[buffer(0)]], device const float* bi
     if (r < a.topk) pick[r] = e;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (PARTS & 16) return;
   if (tid == 0) {
     float s = 0.0f;
     for (uint k = 0; k < a.topk; k++) s += sc[pick[k]];
@@ -1062,8 +1104,31 @@ kernel void h4_route(device const float* Y [[buffer(0)]], device const float* bi
   }
 }
 
+#define ROUTE_KERNEL(NAME, PARTS)                                                                          \
+kernel void NAME(device const float* Y [[buffer(0)]], device const float* bias [[buffer(1)]],                \
+                 device uint* topi [[buffer(2)]], device float* topw [[buffer(3)]],                          \
+                 device bfloat* lat_frag [[buffer(4)]], device bfloat* mo_frag [[buffer(5)]],                \
+                 constant RouteArgs& a [[buffer(6)]],                                                        \
+                 uint m [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],        \
+                 ushort ntg [[threads_per_threadgroup]]) {                                                   \
+  threadgroup float sc[512], ch[512], cv[256], cv2[128];                                                     \
+  threadgroup uint pick[32], ce[256], cr[512], ce2[128];                                                     \
+  route_body<PARTS>(Y, bias, topi, topw, lat_frag, mo_frag, a, m, tid, ntg, sc, ch, pick, cv, ce, cr, cv2, ce2); \
+}
+ROUTE_KERNEL(h4_route, 7)
+ROUTE_KERNEL(h4_route_p1, 1)
+ROUTE_KERNEL(h4_route_p2, 2)
+ROUTE_KERNEL(h4_route_p4, 4)
+ROUTE_KERNEL(h4_route_p6, 6)
+ROUTE_KERNEL(h4_route_p9, 9)
+ROUTE_KERNEL(h4_route_p17, 17)
+ROUTE_KERNEL(h4_route_m, 39)  // HY4_ROUTE2: merge-tree top-k + simdgroup tail, same bits
+
 // distinct experts of the step's rows, ascending -> slots, nslots; slot_of[e] for the combine;
 // rmask[slot * 4] = 16-bit bitmask of rows routed to that expert (for mm2 a.rm)
+// moegap probe: dst[i] = src[0]
+kernel void h4_u32cp(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]], constant uint& i [[buffer(2)]]) { dst[i] = src[0]; }
+
 struct PlanArgs { uint M, topk, E; };
 kernel void h4_plan(device const uint* topi [[buffer(0)]], device uint* slots [[buffer(1)]],
                     device uint* nslots [[buffer(2)]], device uint* slot_of [[buffer(3)]],

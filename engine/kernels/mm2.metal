@@ -348,27 +348,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     c3[i] = 0.0f;
 #endif
   }
-  // PF k-steps of weights in flight; the ring index is a compile-time constant after
-  // unrolling, so the ring stays in registers.
-  WLOAD ring[PF][WV];
-#pragma clang loop unroll(full)
-  for (uint u = 0; u < PF; u++)
-    if (u < nks)
-      for (int v = 0; v < WV; v++) ring[u][v] = Wp[size_t(ks0 + u) * 32 * WV + v];
-  for (uint t = 0; t < nks; t += PF) {
-#pragma clang loop unroll(full)
-    for (uint u = 0; u < PF; u++) {
-      if (t + u >= nks) break;
-      const uint ks = ks0 + t + u;
-      // unpack straight into the operand (no int8 temporary: fewer live registers), once for every tile
-#if WBITS == 40
-      unpack_w(ring[u], wb, Sp + (2 * ks) * 32, Sp + (2 * ks + 1) * 32, m0);
-#else
-      unpack_w(ring[u], wb);
-#endif
-      if (t + u + PF < nks)
-        for (int v = 0; v < WV; v++) ring[u][v] = Wp[size_t(ks + PF) * 32 * WV + v];
-      // tile tt's left operand, then its multiply into c
+  // tile tt's left operand (expanded in the k-loop below)
 #if XMODE == 0 && defined(GATHER)
 #define LOAD_X(tt)                                                                                         \
       for (int h = 0; h < 2; h++)                                                                          \
@@ -378,6 +358,22 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           const bfloat4 b4 = as_type<bfloat4>(w);                                                          \
           for (int e = 0; e < 4; e++) xa[h * 8 + r * 4 + e] = b4[e];                                       \
         }
+#elif XMODE == 0 && defined(XMASK) && TILES == 1
+  // XMASK: lane l holds rows m0 (elements 0-3, 8-11) and m0 + 8 (4-7, 12-15). A row past M or (grouped) not
+  // routed to this expert is never stored, and matmul rows are independent, so its operand is zero-filled in
+  // registers instead of loaded: every stored bit is unchanged, and the dead rows cost no load traffic.
+  uint xlive = 0xFFFFu;
+#ifdef GROUPED
+  if (a.rm) xlive = rmask[tg.z * 4];
+#endif
+  const bool xl0 = m0 < Mloc[0] && ((xlive >> m0) & 1u), xl1 = m0 + 8 < Mloc[0] && ((xlive >> (m0 + 8)) & 1u);
+#define LOAD_X(tt)                                                                                         \
+      {                                                                                                    \
+        const device uint2* xp2 = (const device uint2*)(X + size_t(tt) * KF + (ks * 32 + l) * 2);          \
+        const bfloat4 q0 = as_type<bfloat4>(xl0 ? xp2[0] : uint2(0)), q1 = as_type<bfloat4>(xl1 ? xp2[1] : uint2(0)); \
+        const bfloat4 q2 = as_type<bfloat4>(xl0 ? xp2[2] : uint2(0)), q3 = as_type<bfloat4>(xl1 ? xp2[3] : uint2(0)); \
+        for (int e = 0; e < 4; e++) { xa[e] = q0[e]; xa[4 + e] = q1[e]; xa[8 + e] = q2[e]; xa[12 + e] = q3[e]; } \
+      }
 #elif XMODE == 0
 #define LOAD_X(tt)                                                                                         \
       {                                                                                                    \
@@ -400,7 +396,41 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         }                                                                                                  \
       }
 #endif
+  // PF k-steps of weights in flight; the ring index is a compile-time constant after
+  // unrolling, so the ring stays in registers.
+  WLOAD ring[PF][WV];
+#pragma clang loop unroll(full)
+  for (uint u = 0; u < PF; u++)
+    if (u < nks)
+      for (int v = 0; v < WV; v++) ring[u][v] = Wp[size_t(ks0 + u) * 32 * WV + v];
+  for (uint t = 0; t < nks; t += PF) {
+#pragma clang loop unroll(full)
+    for (uint u = 0; u < PF; u++) {
+      if (t + u >= nks) break;
+      const uint ks = ks0 + t + u;
+#ifdef XFIRST
+      // XFIRST: issue this k-step's left operand (and its group's scales) before the weight refill, so waiting on
+      // them never waits on the refill
       LOAD_X(0)
+#if WBITS != 40
+      float s8x[8];
+      if ((ks + 1) % KPG == 0) {
+        const device half* sp = Sp + (ks / KPG) * 32;
+        for (int q4 = 0; q4 < 4; q4++) { s8x[q4] = float(sp[n0 + q4]); s8x[4 + q4] = float(sp[n0 + 16 + q4]); }
+      }
+#endif
+#endif
+      // unpack straight into the operand (no int8 temporary: fewer live registers), once for every tile
+#if WBITS == 40
+      unpack_w(ring[u], wb, Sp + (2 * ks) * 32, Sp + (2 * ks + 1) * 32, m0);
+#else
+      unpack_w(ring[u], wb);
+#endif
+      if (t + u + PF < nks)
+        for (int v = 0; v < WV; v++) ring[u][v] = Wp[size_t(ks + PF) * 32 * WV + v];
+#ifndef XFIRST
+      LOAD_X(0)
+#endif
       op.run(xa, wb, c0);
 #if TILES > 1
       if (Mloc[1]) { LOAD_X(1) op.run(xa, wb, c1); }
@@ -412,9 +442,13 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #undef LOAD_X
 #if WBITS != 40
       if ((ks + 1) % KPG == 0) {
+#ifdef XFIRST
+        const thread float* s8 = s8x;
+#else
         const device half* sp = Sp + (ks / KPG) * 32;
         float s8[8];
         for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp[n0 + q4]); s8[4 + q4] = float(sp[n0 + 16 + q4]); }
+#endif
         for (int i = 0; i < 16; i++) {
           const float sc = s8[(i & 3) + 4 * (i >> 3)];
           acc[0][i] = fma(c0[i], sc, acc[0][i]); c0[i] = 0.0f;

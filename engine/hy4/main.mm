@@ -165,6 +165,72 @@ int main(int argc, char** argv) {
       std::sort(v.rbegin(), v.rend());
       for (auto& [ms, k] : v) fprintf(stderr, "%-16s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
       fprintf(stderr, "sum of ops %.3f ms (profiled step)\n", tot);
+    } else if (mode == "moegap") {
+      // opus-hy4 <pack> moegap <ids.bin> [rows,...] [rounds]: MoE gap probe (Model::moe_probe). Per row count:
+      // routed experts per layer, then unprofiled GPU ms of a verify step with a duplicate gu / dn encoded before
+      // the real one (cold = another layer's weights, hot = the same, nop = same grid, nslots 0), interleaved.
+      std::vector<uint32_t> pre(ids.begin(), ids.end() - 16);
+      prefill(m, pre, nullptr);
+      const std::string rl = argc > 4 ? argv[4] : "1,2,4,8,16";
+      const int rounds = argc > 5 ? atoi(argv[5]) : 6;
+      const uint32_t p = m.pos;
+      const std::vector<std::pair<const char*, uint32_t>> cf = {
+          {"base", 0}, {"gu.cold", 1 | 4}, {"gu.hot", 1}, {"gu.nop", 1 | 8}, {"dn.cold", 2 | 4},
+          {"dn.hot", 2}, {"dn.nop", 2 | 8}, {"gudn.cold", 3 | 4}, {"gudn.nop", 3 | 8},
+          {"route", 64}, {"route.topk", 2048}, {"route.lat", 4096}, {"route.sact", 8192}, {"route.frags", 16384}, {"route.stage1", 32768}, {"route.stage2", 65536}, {"plan", 128}, {"combine", 256}, {"moe_in", 512}, {"moe_out", 1024}};
+      // HY4_MOEGAP_CF="base,gu.cold,...": run only these configs (base always first)
+      std::vector<std::pair<const char*, uint32_t>> cfs;
+      const std::string cfsel = getenv("HY4_MOEGAP_CF") ? "," + std::string(getenv("HY4_MOEGAP_CF")) + "," : "";
+      for (auto& c : cf)
+        if (cfsel.empty() || c.second == 0 || cfsel.find("," + std::string(c.first) + ",") != std::string::npos) cfs.push_back(c);
+      for (size_t s = 0; s < rl.size();) {
+        size_t e = rl.find(',', s);
+        if (e == std::string::npos) e = rl.size();
+        const uint32_t R = atoi(rl.substr(s, e - s).c_str());
+        s = e + 1;
+        const std::vector<uint32_t> rows(ids.end() - 16, ids.end() - 16 + R);
+        m.moe_probe = 16;
+        std::vector<float> lg;
+        const std::vector<uint32_t> ref = m.step(rows, nullptr, &lg);
+        m.truncate(p);
+        uint64_t lh = 1469598103934665603ull;
+        for (unsigned char c : std::string((const char*)lg.data(), lg.size() * sizeof(float))) { lh ^= c; lh *= 1099511628211ull; }
+        fprintf(stderr, "moegap rows %u logits hash %016llx (%zu floats)\n", R, (unsigned long long)lh, lg.size());
+        const uint32_t* st = (const uint32_t*)m.moestat.contents;
+        uint32_t mn = ~0u, mx = 0, nmoe = 0;
+        double sum = 0;
+        std::string per;
+        for (uint32_t li = 0; li < m.nL; li++) {
+          if (m.L[li].dense) continue;
+          mn = std::min(mn, st[li]); mx = std::max(mx, st[li]); sum += st[li]; nmoe++;
+          per += " " + std::to_string(st[li]);
+        }
+        fprintf(stderr, "moegap rows %u: routed experts per layer mean %.1f min %u max %u over %u MoE layers (sum %.0f):%s\n",
+                R, sum / nmoe, mn, mx, nmoe, sum, per.c_str());
+        std::vector<std::vector<double>> smp(cfs.size());
+        bool same = true;
+        for (int r = -1; r < rounds; r++)
+          for (size_t j = 0; j < cfs.size(); j++) {
+            const size_t c = (r & 1) ? cfs.size() - 1 - j : j;
+            m.moe_probe = cfs[c].second;
+            for (int k = 0; k < 3; k++) {
+              double g = 0;
+              const std::vector<uint32_t> t = m.step(rows, &g);
+              m.truncate(p);
+              if (t != ref) same = false;
+              if (r >= 0) smp[c].push_back(g);
+            }
+          }
+        m.moe_probe = 0;
+        auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+        const double b = med(smp[0]);
+        for (size_t c = 0; c < cfs.size(); c++) {
+          const double md = med(smp[c]), lo = *std::min_element(smp[c].begin(), smp[c].end());
+          fprintf(stderr, "moegap rows %u %-10s med %7.3f ms  min %7.3f  delta %+7.3f ms  (%+.1f us/MoE layer)\n", R,
+                  cfs[c].first, md, lo, md - b, 1e3 * (md - b) / nmoe);
+        }
+        fprintf(stderr, "moegap rows %u tokens %s\n", R, same ? "identical under every probe" : "DIFFER");
+      }
     } else if (mode == "spec") {
       // DFly2 speculation vs plain greedy decoding from the same prompt: tokens must be identical
       const uint32_t n = argc > 4 ? atoi(argv[4]) : 128;

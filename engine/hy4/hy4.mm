@@ -530,6 +530,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   auto pfd = [](std::map<std::string, std::string> d, bool grp) {
     const char* e = grp && getenv("HY4_PF_GRP") ? getenv("HY4_PF_GRP") : getenv("HY4_PF");
     if (e) d["PF"] = e;
+    if (getenv("HY4_XFIRST") && atoi(getenv("HY4_XFIRST"))) d["XFIRST"] = "1";  // load order only: bits unchanged
+    if (getenv("HY4_XMASK") && atoi(getenv("HY4_XMASK"))) d["XMASK"] = "1";     // dead rows zero-filled: stored bits unchanged
     return d;
   };
   for (auto bg : need_dec)
@@ -573,7 +575,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   for (const char* k : {"h4_embed", "h4_embed_vis", "h4_hc_1pass", "h4_hc_part", "h4_hc_fin", "h4_rms", "h4_q_prep",
                         "h4_idx_topk", "h4_attn_merge", "h4_gate", "h4_route", "h4_plan", "h4_combine",
                         "h4_eng_rows", "h4_eng_rows_q4", "h4_eng_mix", "h4_argmax", "h4_plan_lists", "h4_combine_c",
-                        "h4_wht128_pf", "h4_wht128_dec",
+                        "h4_wht128_pf", "h4_wht128_dec", "h4_u32cp", "h4_route_p1", "h4_route_p2", "h4_route_p4", "h4_route_p6", "h4_route_p9", "h4_route_p17", "h4_route_m",
                         "h4_add", "h4_dsel", "h4_add_frag", "h4_add_frag2", "h4_d_post_add_ln", "h4_draft_hc_in",
                         "h4_ac_block_attn", "h4_yv_to_frag", "h4_ac_gate_nsel",
                         "h4_ac_blk0_in", "h4_ac_in_lanes", "h4_ac_sel_lanes", "h4_draft_corr2",
@@ -771,6 +773,10 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   nslots64 = B(16);
   ((uint32_t*)nslots32.contents)[0] = 32;
   ((uint32_t*)nslots64.contents)[0] = 64;
+  nslots0 = B(16);
+  memset(nslots0.contents, 0, 16);
+  moestat = B(size_t(nL) * 4);
+  memset(moestat.contents, 0, size_t(nL) * 4);
   {  // slot 0: the buffers just allocated
     Slot s0;
     s0.cap = cap;
@@ -1002,7 +1008,10 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:(a.rm ? rmask : counters) offset:0 atIndex:15];
   }
   uint32_t nft = 1;
-  while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
+  // HY4_GRP_TGSG: minimum simdgroups per threadgroup for grouped (MoE) decode matmuls (default 4); grouping only
+  static const uint32_t grp_tgsg = getenv("HY4_GRP_TGSG") ? uint32_t(atoi(getenv("HY4_GRP_TGSG"))) : 4u;
+  const uint32_t tgsg = grouped ? grp_tgsg : 4u;
+  while (w.sgs * nft < tgsg && (w.N / 32) % (nft * 2) == 0) nft *= 2;
   [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * 16 * 4 : 16) atIndex:0];
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ) threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
 }
@@ -2157,11 +2166,18 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     rms(Yo, l.mlp_post, y, H, H, 0, "mlp_post_norm");
     return;
   }
+  if (moe_probe & 512) mm(rc, "probe.moe_in", l.moe_in, xn_frag, Ym, M);
   mm(rc, "mm.moe_in", l.moe_in, xn_frag, Ym, M);
   {
     RouteArgs a{M, E, topk, l.moe_in.N, LAT, I, rscale};
-    e = rc.op("route");
-    [e setComputePipelineState:pipe("h4_route")];
+    // probe: bit 64 dups the full route; 2048/4096/8192 dup only its top-k / latent frag / shared act part
+    static const bool route2 = getenv("HY4_ROUTE2") && atoi(getenv("HY4_ROUTE2"));
+    const char* rprobe = (moe_probe & 64) ? (route2 ? "h4_route_m" : "h4_route") : (moe_probe & 2048) ? "h4_route_p1" : (moe_probe & 4096) ? "h4_route_p2"
+                       : (moe_probe & 8192) ? "h4_route_p4" : (moe_probe & 16384) ? "h4_route_p6" : (moe_probe & 32768) ? "h4_route_p9"
+                       : (moe_probe & 65536) ? "h4_route_p17" : nullptr;
+    for (int rep = rprobe ? 0 : 1; rep < 2; rep++) {
+    e = rc.op(rep ? "route" : "probe.route");
+    [e setComputePipelineState:pipe(rep ? (route2 ? "h4_route_m" : "h4_route") : rprobe)];
     [e setBuffer:Ym offset:0 atIndex:0];
     setb(e, l.moe_bias, 1);
     [e setBuffer:topi offset:0 atIndex:2];
@@ -2170,6 +2186,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     [e setBuffer:mo_frag offset:0 atIndex:5];
     [e setBytes:&a length:sizeof a atIndex:6];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+    }
     if (pf) {
       const uint32_t gx_gu = (l.moe_gu.N / 32 + grpmmp_nf_ - 1) / grpmmp_nf_;
       const uint32_t gx_dn = (l.moe_dn.N / 32 + grpmmp_nf_ - 1) / grpmmp_nf_;
@@ -2189,7 +2206,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     } else {
       PlanArgs pa{M, topk, E};
-      e = rc.op("plan");
+      for (int rep = (moe_probe & 128) ? 0 : 1; rep < 2; rep++) {
+      e = rc.op(rep ? "plan" : "probe.plan");
       [e setComputePipelineState:pipe("h4_plan")];
       [e setBuffer:topi offset:0 atIndex:0];
       [e setBuffer:slots offset:0 atIndex:1];
@@ -2198,8 +2216,30 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBytes:&pa length:sizeof pa atIndex:4];
       [e setBuffer:rmask offset:0 atIndex:5];
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+      }
+    }
+    if (moe_probe & 16) {
+      const uint32_t idx = li;
+      e = rc.op("probe.stat");
+      [e setComputePipelineState:pipe("h4_u32cp")];
+      [e setBuffer:nslots offset:0 atIndex:0];
+      [e setBuffer:moestat offset:0 atIndex:1];
+      [e setBytes:&idx length:sizeof idx atIndex:2];
+      [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     }
   }
+  // probe weights: the next MoE layer whose tensor has the same format (cold), else this layer's (hot)
+  auto probe_w = [&](const Lin& cur, Lin Layer::*f) -> const Lin& {
+    if (!(moe_probe & 4)) return cur;
+    for (uint32_t d = 1; d < nL; d++) {
+      const Layer& o = L[(li + d) % nL];
+      if (o.dense) continue;
+      const Lin& c = o.*f;
+      if (c.bits == cur.bits && c.gs == cur.gs && c.N == cur.N && c.K == cur.K) return c;
+    }
+    return cur;
+  };
+  id<MTLBuffer> probe_ns = (moe_probe & 8) ? nslots0 : nslots;
   if (pf) {
     // experts over per-expert row lists: gate|up (clamped SwiGLU into compact frags), optional WHT128, then down
     mm(rc, "mm.moe_gu", l.moe_gu, lat_frag, Ygu, M, slots, nslots, E, 0, 0, true, act, I, 0, true);
@@ -2223,6 +2263,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     [e dispatchThreads:MTLSizeMake(LAT, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   } else {
     const uint32_t smax = std::min(E, M * topk);
+    if (moe_probe & 1)
+      mm(rc, "probe.gu", probe_w(l.moe_gu, &Layer::moe_gu), lat_frag, Ygu, M, slots, probe_ns, smax, 0, 16 * 2 * I, true, act, I, 1, true);
     mm(rc, "mm.moe_gu", l.moe_gu, lat_frag, Ygu, M, slots, nslots, smax, 0, 16 * 2 * I, true, act, I, 1, true);
     if (moe_dn_had == 128) {
       WhtArgs wa{M, I};
@@ -2234,9 +2276,12 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBytes:&wa length:sizeof wa atIndex:3];
       [e dispatchThreadgroups:MTLSizeMake(I / 128, smax, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
+    if (moe_probe & 2)
+      mm(rc, "probe.dn", probe_w(l.moe_dn, &Layer::moe_dn), act, yd, M, slots, probe_ns, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true);
     mm(rc, "mm.moe_dn", l.moe_dn, act, yd, M, slots, nslots, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true);
     CombArgs a{M, topk, LAT, 16 * LAT};
-    e = rc.op("combine");
+    for (int rep = (moe_probe & 256) ? 0 : 1; rep < 2; rep++) {
+    e = rc.op(rep ? "combine" : "probe.combine");
     [e setComputePipelineState:pipe("h4_combine")];
     [e setBuffer:yd offset:0 atIndex:0];
     [e setBuffer:topi offset:0 atIndex:1];
@@ -2245,7 +2290,9 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     [e setBuffer:mo_frag offset:0 atIndex:4];
     [e setBytes:&a length:sizeof a atIndex:5];
     [e dispatchThreads:MTLSizeMake(LAT, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
   }
+  if (moe_probe & 1024) mm(rc, "probe.moe_out", l.moe_out, mo_frag, Yo, M);
   mm(rc, "mm.moe_out", l.moe_out, mo_frag, Yo, M);
   rms(Yo, l.moe_norm, y, H, H, 0, "moe_norm");
   (void)li;

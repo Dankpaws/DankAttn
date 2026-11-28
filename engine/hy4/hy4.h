@@ -228,6 +228,11 @@ struct Model {
       ofrag, yv, gfrag, Ym, topi, topw, lat_frag, mo_frag, slots, nslots, slot_of, Ygu, act, yd, Ymlp, mlp_frag,
       eng_rows_b, eng_frag, Ye, eng_live, logits, amax, rope_swa, rope_dsa, rope_pool, scores, mark, sel, nsel, mmpart,
       counters, head_slots, nslots32, nslots64, hcpart, roff, rcnt, rlist, cidx, rmask, wtile, moe_ind;
+  // MoE gap probe (CLI `moegap` only; 0 in serving): 1 dup gu, 2 dup dn before the real op (which then overwrites
+  // its outputs, so results are unchanged); 4 dup reads another MoE layer's weights (cold); 8 dup gets nslots 0
+  // (same grid, every threadgroup exits); 16 record each layer's routed-expert count into moestat.
+  id<MTLBuffer> nslots0, moestat;
+  uint32_t moe_probe = 0;
   uint32_t MR = 1024;
   uint32_t gch_ = cfg().gch;  // prefill grouped matmul: simdgroups per threadgroup
   uint32_t mmp_nf_ = 2u;
