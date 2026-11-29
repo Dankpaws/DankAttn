@@ -6,6 +6,7 @@
 #include "hy4.h"
 #include "../core/cli.h"
 #include <map>
+#include <tuple>
 #include "spec.inc"
 #include "serve.inc"
 #include <algorithm>
@@ -165,6 +166,71 @@ int main(int argc, char** argv) {
       std::sort(v.rbegin(), v.rend());
       for (auto& [ms, k] : v) fprintf(stderr, "%-16s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
       fprintf(stderr, "sum of ops %.3f ms (profiled step)\n", tot);
+    } else if (mode == "opgap") {
+      // opus-hy4 <pack> opgap <ids.bin> [rows,...] [rounds]: every op of a verify step, ranked by what removing it
+      // saves (unprofiled GPU ms, interleaved with the base). At 1 row the cost is value-independent (always 16
+      // experts / layer); at more rows a skip perturbs routing, so the delta is also given corrected for the change in
+      // routed experts at the measured MoE slope (gu + dn = 3.95 us per expert per layer, 2026-11-28).
+      std::vector<uint32_t> pre(ids.begin(), ids.end() - 16);
+      prefill(m, pre, nullptr);
+      const std::string rl = argc > 4 ? argv[4] : "1,8";
+      const int rounds = argc > 5 ? atoi(argv[5]) : 4;
+      const uint32_t p = m.pos;
+      for (size_t s = 0; s < rl.size();) {
+        size_t e = rl.find(',', s);
+        if (e == std::string::npos) e = rl.size();
+        const uint32_t R = atoi(rl.substr(s, e - s).c_str());
+        s = e + 1;
+        const std::vector<uint32_t> rows(ids.end() - 16, ids.end() - 16 + R);
+        std::map<std::string, double> pr;
+        double g0 = 0;
+        m.step(rows, &g0, nullptr, &pr);
+        m.truncate(p);
+        {
+          const uint64_t c0 = hy4::ops_encoded();
+          m.step(rows);
+          m.truncate(p);
+          fprintf(stderr, "opgap rows %u ops encoded per step %llu\n", R, (unsigned long long)(hy4::ops_encoded() - c0));
+        }
+        if (rounds == 0) continue;  // counts only
+        std::vector<std::string> ops{""};
+        for (auto& [k, ms] : pr) if (k.rfind("probe.", 0) != 0) ops.push_back(k);
+        m.moe_probe = 16;
+        auto experts = [&]() { double t = 0; const uint32_t* st = (const uint32_t*)m.moestat.contents;
+                               for (uint32_t li = 0; li < m.nL; li++) if (!m.L[li].dense) t += st[li]; return t; };
+        std::vector<std::vector<double>> smp(ops.size());
+        std::vector<double> ex(ops.size(), 0);
+        for (int r = -1; r < rounds; r++)
+          for (size_t j = 0; j < ops.size(); j++) {
+            const size_t c = (r & 1) ? ops.size() - 1 - j : j;
+            hy4::skip_override() = ops[c].empty() ? std::string() : "," + ops[c] + ",";
+            for (int k = 0; k < 2; k++) {
+              double g = 0;
+              memset(m.moestat.contents, 0, m.moestat.length);
+              m.step(rows, &g);
+              m.truncate(p);
+              if (r >= 0) { smp[c].push_back(g); ex[c] += experts(); }
+            }
+          }
+        hy4::skip_override().clear();
+        m.moe_probe = 0;
+        auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+        const double b = med(smp[0]), eb = ex[0] / smp[0].size();
+        fprintf(stderr, "opgap rows %u base %.3f ms GPU, %.0f routed experts summed over layers\n", R, b, eb);
+        std::vector<std::tuple<double, double, double, double, std::string>> v;
+        for (size_t c = 1; c < ops.size(); c++) {
+          const double d = b - med(smp[c]), de = ex[c] / smp[c].size() - eb, corr = d + 3.95e-3 * de;
+          v.push_back({corr, d, de, pr[ops[c]], ops[c]});
+        }
+        std::sort(v.rbegin(), v.rend());
+        double tot = 0;
+        for (auto& [corr, d, de, pms, name] : v) {
+          tot += corr;
+          fprintf(stderr, "opgap rows %u %-16s saves %7.3f ms (raw %7.3f, routed experts %+6.0f)  profiled %6.3f ms\n", R,
+                  name.c_str(), corr, d, de, pms);
+        }
+        fprintf(stderr, "opgap rows %u sum of savings %.3f ms of %.3f\n", R, tot, b);
+      }
     } else if (mode == "moegap") {
       // opus-hy4 <pack> moegap <ids.bin> [rows,...] [rounds]: MoE gap probe (Model::moe_probe). Per row count:
       // routed experts per layer, then unprofiled GPU ms of a verify step with a duplicate gu / dn encoded before

@@ -107,6 +107,9 @@ struct VLayer {  // one SigLIP2-adapted ViT block (H=1152, nh=16, hd=72, I=4304-
 
 struct Rec;
 
+uint64_t ops_encoded();         // opgap CLI: ops encoded so far (Rec::op calls)
+std::string& skip_override();  // opgap CLI: per-step skip list (",op,"), empty = HY4_SKIP
+
 struct Model {
   mtl::Ctx C;
   std::string dir;

@@ -55,7 +55,9 @@ struct Rec {
     cb = [cb.commandQueue commandBuffer];
   }
 
+  static uint64_t& op_count() { static uint64_t c = 0; return c; }  // ops encoded (skipped ones included)
   id<MTLComputeCommandEncoder> op(const char* name, bool barrier = true) {
+    ++op_count();
     if (skip_csv && !skip_csv->empty() && !prof &&
         skip_csv->find("," + std::string(name) + ",") != std::string::npos) {
       static id<MTLCommandBuffer> dcb = nil;

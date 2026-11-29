@@ -23,11 +23,15 @@ namespace hy4 {
 using dankattn::host_now;
 using dankattn::jload;
 
+// opgap CLI: a skip list that can change between steps (",op," form); empty = HY4_SKIP
+std::string& skip_override() { static std::string s; return s; }
+uint64_t ops_encoded() { return dankattn::Rec::op_count(); }
+
 struct Rec : dankattn::Rec {
   Rec() {
     conc = cfg().conc;
     static const std::string skip = getenv("HY4_SKIP") ? "," + std::string(getenv("HY4_SKIP")) + "," : "";
-    skip_csv = &skip;
+    skip_csv = skip_override().empty() ? &skip : &skip_override();
   }
 };
 
