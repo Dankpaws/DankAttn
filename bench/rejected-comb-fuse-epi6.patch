@@ -1,0 +1,184 @@
+# REJECTED 2026-11-28: routed combine fused into moe_dn split-K reduce (EPI 6, HY4_COMB_FUSE). Bit-identical but
+# +1.36 ms/step at 8 rows (+2.8 at 16): the per-fragment last-arrival combine serializes behind the slowest slot
+# and makes every partial an atomic round trip. Kept for reference; see hy4/ARCHITECTURE_AND_PERF.md.
+diff --git a/engine/hy4/config.h b/engine/hy4/config.h
+index 856e8b1..989fe74 100644
+--- a/engine/hy4/config.h
++++ b/engine/hy4/config.h
+@@ -27,6 +27,7 @@ struct Config {
+   // not routed instead of loading them; route's top-k as a merge tree with a one-simdgroup tail. 0 = previous path.
+   bool xmask = env_b("HY4_XMASK", true);
+   bool route2 = env_b("HY4_ROUTE2", true);
++  bool comb_fuse = env_b("HY4_COMB_FUSE", false);  // decode: routed combine fused into moe_dn's split-K reduce (EPI 6)
+ 
+   // Attention splits, concurrency & matmul split overrides
+   uint32_t as_swa = env_u("HY4_AS_SWA", 8);
+diff --git a/engine/hy4/hy4.h b/engine/hy4/hy4.h
+index c2e5697..28bdad3 100644
+--- a/engine/hy4/hy4.h
++++ b/engine/hy4/hy4.h
+@@ -233,6 +233,7 @@ struct Model {
+   // (same grid, every threadgroup exits); 16 record each layer's routed-expert count into moestat.
+   id<MTLBuffer> nslots0, moestat;
+   uint32_t moe_probe = 0;
++  bool comb_next_ = false;  // the next grouped decode mm() runs EPI 6 (fused combine) when it can
+   uint32_t MR = 1024;
+   uint32_t gch_ = cfg().gch;  // prefill grouped matmul: simdgroups per threadgroup
+   uint32_t mmp_nf_ = 2u;
+diff --git a/engine/hy4/hy4.mm b/engine/hy4/hy4.mm
+index 76a01d0..1d7a73f 100644
+--- a/engine/hy4/hy4.mm
++++ b/engine/hy4/hy4.mm
+@@ -528,8 +528,11 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
+     P[mk(bg)] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}}, false));
+   for (auto bg : need_dec_epi3)
+     P[mk(bg) + "_epi3"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"EPI", "3"}}, false));
+-  for (auto bg : need_grp)
++  for (auto bg : need_grp) {
+     P[mk(bg) + "grp"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}}, true));
++    if (hy4::cfg().comb_fuse)
++      P[mk(bg) + "grp_epi6"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"EPI", "6"}}, true));
++  }
+   for (auto bg : need_grp_epi3)
+     P[mk(bg) + "grp_epi3"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"EPI", "3"}, {"SWIGLU_LIMIT", lim}}, true));
+   for (auto bg : need_grp_epi3_nc)
+@@ -849,6 +852,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
+ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t M,
+                id<MTLBuffer> sl, id<MTLBuffer> ns, uint32_t nz, uint32_t xstride, uint32_t ystride, bool epi3,
+                id<MTLBuffer> e0, uint32_t epiR, uint32_t ldx, bool rm, bool barrier, id<MTLBuffer> e1) {
++  const bool want_comb = comb_next_;  // consumed by this call whatever path it takes
++  comb_next_ = false;
+   const bool grouped = sl != nil;
+   const bool epi5 = !epi3 && e1 != nil;
+   if (M > MAXM) {
+@@ -951,8 +956,9 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
+       threadsPerThreadgroup:MTLSizeMake(32u * sgs1, 1, 1)];
+     return;
+   }
++  const bool comb = want_comb && grouped && !epi3 && !epi5 && w.ksplit > 1;
+   std::string k = "w" + std::to_string(w.bits) + "g" + std::to_string(w.gs) + (grouped ? "grp" : "") +
+-                  (epi3 ? (grouped && ldx == 3 ? "_epi3_nc" : "_epi3") : (epi5 ? "_epi5" : ""));
++                  (epi3 ? (grouped && ldx == 3 ? "_epi3_nc" : "_epi3") : (epi5 ? "_epi5" : (comb ? "_epi6" : "")));
+   id<MTLComputePipelineState> p = pipe(k);
+   const uint32_t RB = grouped ? 1 : (M + 15) / 16;
+   const uint32_t NZ = grouped ? nz : RB;
+@@ -964,14 +970,15 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
+     a.wstride = uint32_t(size_t(w.N) * w.K * w.bits / 8 / wunit);
+     a.sstride = uint32_t(size_t(w.N) * (w.K / w.gs));
+   }
++  if (comb) { a.ldx = topk; a.pf_n = 1u << 19; }  // EPI 6: top-k, second counter region (uints into counters)
+   if (size_t(NZ) * w.ksplit * (grouped ? M : RB * 16) * w.N * 4 > mmpart.length) mtl::die("mm: partials buffer too small");
+   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
+   [e setComputePipelineState:p];
+   if (rc.mtl4_e) {
+     id<MTLBuffer> bufs[16] = {
+         w.w, w.s, X, mmpart, Y, nil, (grouped ? sl : slots), (grouped ? ns : nslots),
+-        counters, (e0 ? e0 : mmpart), (e1 ? e1 : mmpart), mmpart, mmpart,
+-        counters, counters, (a.rm ? rmask : counters)};
++        counters, (comb ? mo_frag : (e0 ? e0 : mmpart)), (comb ? topw : (e1 ? e1 : mmpart)), mmpart,
++        (comb ? topi : mmpart), counters, (comb ? slot_of : counters), (a.rm ? rmask : counters)};
+     NSUInteger offs[16] = {w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+     mtl4.bind_baked(bufs, offs, 16u, 5u, &a, sizeof a);
+   } else {
+@@ -984,12 +991,12 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
+     [e setBuffer:(grouped ? sl : slots) offset:0 atIndex:6];
+     [e setBuffer:(grouped ? ns : nslots) offset:0 atIndex:7];
+     [e setBuffer:counters offset:0 atIndex:8];
+-    [e setBuffer:(e0 ? e0 : mmpart) offset:0 atIndex:9];
+-    [e setBuffer:(e1 ? e1 : mmpart) offset:0 atIndex:10];
++    [e setBuffer:(comb ? mo_frag : (e0 ? e0 : mmpart)) offset:0 atIndex:9];
++    [e setBuffer:(comb ? topw : (e1 ? e1 : mmpart)) offset:0 atIndex:10];
+     [e setBuffer:mmpart offset:0 atIndex:11];
+-    [e setBuffer:mmpart offset:0 atIndex:12];
++    [e setBuffer:(comb ? topi : mmpart) offset:0 atIndex:12];
+     [e setBuffer:counters offset:0 atIndex:13];
+-    [e setBuffer:counters offset:0 atIndex:14];
++    [e setBuffer:(comb ? slot_of : counters) offset:0 atIndex:14];
+     [e setBuffer:(a.rm ? rmask : counters) offset:0 atIndex:15];
+   }
+   uint32_t nft = 1;
+@@ -2245,11 +2252,15 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
+       [e setBytes:&wa length:sizeof wa atIndex:3];
+       [e dispatchThreadgroups:MTLSizeMake(I / 128, smax, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+     }
+-    if (moe_probe & 2)
++    const bool fuse = cfg().comb_fuse && l.moe_dn.ksplit > 1;
++    if (moe_probe & 2) {
++      comb_next_ = fuse;
+       mm(rc, "probe.dn", probe_w(l.moe_dn, &Layer::moe_dn), act, yd, M, slots, probe_ns, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true);
++    }
++    comb_next_ = fuse;
+     mm(rc, "mm.moe_dn", l.moe_dn, act, yd, M, slots, nslots, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true);
+     CombArgs a{M, topk, LAT, 16 * LAT};
+-    for (int rep = (moe_probe & 256) ? 0 : 1; rep < 2; rep++) {
++    for (int rep = (moe_probe & 256) ? 0 : 1; rep < (fuse ? 0 : 2); rep++) {
+     e = rc.op(rep ? "combine" : "probe.combine");
+     [e setComputePipelineState:pipe("h4_combine")];
+     [e setBuffer:yd offset:0 atIndex:0];
+diff --git a/engine/kernels/mm2.metal b/engine/kernels/mm2.metal
+index 46fe15c..f8eb5d3 100644
+--- a/engine/kernels/mm2.metal
++++ b/engine/kernels/mm2.metal
+@@ -252,6 +252,10 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
+   const uint KF = (a.K / 32) * 64;                   // uint4 per 16-row block of a bf16 frag
+ #ifdef GROUPED
+   if (tg.z >= nslots[0]) return;
++#if EPI == 6
++  device atomic_uint* const cnt0 = cnt;  // slot-independent bases for the fused combine
++  device float* const Y0 = Y;
++#endif
+   {
+     const uint e = slots[tg.z];
+     W += size_t(e) * a.wstride;
+@@ -262,7 +266,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
+     P += size_t(tg.z) * a.pstride;
+     Y += size_t(tg.z) * a.ystride;
+     cnt += tg.z * (a.N / 32);
+-#if EPI != 5
++#if EPI != 5 && EPI != 6
+     E0 += size_t(tg.z) * 16 * TILES * a.R;
+ #endif
+   }
+@@ -563,7 +567,11 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
+       float s = 0.0f;
+ #pragma clang loop unroll(full)
+       for (uint p = 0; p < 16; p++) if (p < a.ksplit) s += v[p];
++#if EPI == 6
++      atomic_store_explicit((device atomic_float*)&Yt[m * a.N + n], s, memory_order_relaxed);  // read by the combine
++#else
+       Yt[m * a.N + n] = s;
++#endif
+     }
+   }
+   simdgroup_barrier(mem_flags::mem_device);  // every lane's acquiring RMW precedes the reset
+@@ -579,6 +587,30 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
+       epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live);
+ #endif
+     }
++#if EPI == 6 && defined(GROUPED) && TILES == 1
++  // EPI 6 (Hy4 routed down, HY4_COMB_FUSE): the fused combine. The last slot to finish fragment nf sums the routed
++  // experts' rows of its 32 columns exactly as h4_combine does (s = fma(w_k, y[slot(e_k)], s) in top-k order) into
++  // the mo frag (E0, width 2N). E1 = topw, trows = topi, pfsink = slot_of, a.ldx = top-k, a.pf_n = counter offset.
++  // Same release/acquire as the split-K reduce above: every lane releases through its own increment.
++  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
++  device atomic_uint* const c2 = cnt0 + a.pf_n + nf;
++  const bool last = atomic_fetch_add_explicit(c2, 1u, memory_order_relaxed) == 32u * nslots[0] - 1u;
++  if (!simd_any(last)) return;
++  (void)atomic_fetch_add_explicit(c2, 0u, memory_order_relaxed);
++  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
++  device const atomic_float* const Ya = (device const atomic_float*)Y0;
++  for (uint idx = l; idx < a.M * 32; idx += 32) {
++    const uint m = idx >> 5, c = nb + (idx & 31);
++    float s = 0.0f;
++    for (uint k = 0; k < a.ldx; k++) {
++      const uint sl = pfsink[trows[m * a.ldx + k]];
++      s = fma(E1[m * a.ldx + k], atomic_load_explicit(&Ya[size_t(sl) * a.ystride + size_t(m) * a.N + c], memory_order_relaxed), s);
++    }
++    E0[frag_off(m, c, 2 * a.N)] = bfloat(s);
++  }
++  simdgroup_barrier(mem_flags::mem_device);
++  if (l == 0) atomic_store_explicit(c2, 0u, memory_order_relaxed);
++#endif
+ }
+ 
+ // mmp: prefill twin of mm2 for dense tensors (XMODE 0). A threadgroup owns one 32-column
