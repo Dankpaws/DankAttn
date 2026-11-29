@@ -75,7 +75,9 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots,
                        const std::vector<std::array<uint32_t, 6>>& tab, uint32_t& sgs, uint32_t& ksplit) {
   const uint32_t G = K / gs, nf = N / 32 * slots;
   for (auto& r : tab)
-    if (r[0] == N && r[1] == K && r[2] == gs && (r[3] != 0) == (slots > 1) && G % (r[4] * r[5]) == 0 && r[5] <= 16) {
+    // r[3]: 0 dense, 1 any grouped, > 1 grouped with exactly that many slots (e.g. heads)
+    if (r[0] == N && r[1] == K && r[2] == gs && (r[3] != 0) == (slots > 1) && (r[3] <= 1 || r[3] == slots) &&
+        G % (r[4] * r[5]) == 0 && r[5] <= 16) {
       sgs = r[4]; ksplit = r[5];
       return;
     }
@@ -534,6 +536,17 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   auto pfd = [](std::map<std::string, std::string> d, bool grp) {
     const char* e = grp && getenv("HY4_PF_GRP") ? getenv("HY4_PF_GRP") : getenv("HY4_PF");
     if (e) d["PF"] = e;
+    // HY4_PF_BG="bits:gs:pf,...": prefetch depth for grouped pipelines of one format (load order only)
+    if (grp && getenv("HY4_PF_BG")) {
+      const std::string sp = getenv("HY4_PF_BG");
+      for (size_t a0 = 0; a0 < sp.size();) {
+        size_t a1 = sp.find(',', a0); if (a1 == std::string::npos) a1 = sp.size();
+        unsigned b = 0, g = 0, f = 0;
+        if (sscanf(sp.substr(a0, a1 - a0).c_str(), "%u:%u:%u", &b, &g, &f) == 3 && d.count("WBITS") && d.count("GS") &&
+            d["WBITS"] == std::to_string(b) && d["GS"] == std::to_string(g)) d["PF"] = std::to_string(f);
+        a0 = a1 + 1;
+      }
+    }
     if (getenv("HY4_XFIRST") && atoi(getenv("HY4_XFIRST"))) d["XFIRST"] = "1";  // load order only: bits unchanged
     if (hy4::cfg().xmask) d["XMASK"] = "1";  // dead rows zero-filled: stored bits unchanged
     return d;
@@ -1014,7 +1027,22 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   uint32_t nft = 1;
   // HY4_GRP_TGSG: minimum simdgroups per threadgroup for grouped (MoE) decode matmuls (default 4); grouping only
   static const uint32_t grp_tgsg = getenv("HY4_GRP_TGSG") ? uint32_t(atoi(getenv("HY4_GRP_TGSG"))) : 4u;
-  const uint32_t tgsg = grouped ? grp_tgsg : 4u;
+  uint32_t tgsg = grouped ? grp_tgsg : 4u;
+  // HY4_TGSG_BG="bits:gs:n,...": minimum simdgroups per threadgroup for grouped decode matmuls of one format
+  static const std::vector<std::array<uint32_t, 3>> tgsg_bg = [] {
+    std::vector<std::array<uint32_t, 3>> v;
+    if (const char* e = getenv("HY4_TGSG_BG")) {
+      const std::string sp = e;
+      for (size_t a0 = 0; a0 < sp.size();) {
+        size_t a1 = sp.find(',', a0); if (a1 == std::string::npos) a1 = sp.size();
+        std::array<uint32_t, 3> r{};
+        if (sscanf(sp.substr(a0, a1 - a0).c_str(), "%u:%u:%u", &r[0], &r[1], &r[2]) == 3) v.push_back(r);
+        a0 = a1 + 1;
+      }
+    }
+    return v;
+  }();
+  if (grouped) for (auto& r : tgsg_bg) if (r[0] == w.bits && r[1] == w.gs) tgsg = r[2];
   while (w.sgs * nft < tgsg && (w.N / 32) % (nft * 2) == 0) nft *= 2;
   [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * 16 * 4 : 16) atIndex:0];
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ) threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
