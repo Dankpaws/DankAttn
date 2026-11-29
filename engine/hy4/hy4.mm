@@ -2265,6 +2265,12 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     const uint32_t smax = std::min(E, M * topk);
     if (moe_probe & 1)
       mm(rc, "probe.gu", probe_w(l.moe_gu, &Layer::moe_gu), lat_frag, Ygu, M, slots, probe_ns, smax, 0, 16 * 2 * I, true, act, I, 1, true);
+    if (moe_probe & 131072) {
+      // overlap bound: cold gu and cold dn duplicates with no barrier between them (they run concurrently; their
+      // outputs race but the real gu / wht / dn below rewrite everything they touch)
+      mm(rc, "probe.gu", probe_w(l.moe_gu, &Layer::moe_gu), lat_frag, Ygu, M, slots, probe_ns, smax, 0, 16 * 2 * I, true, act, I, 1, true);
+      mm(rc, "probe.dn", probe_w(l.moe_dn, &Layer::moe_dn), act, yd, M, slots, probe_ns, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true, false);
+    }
     mm(rc, "mm.moe_gu", l.moe_gu, lat_frag, Ygu, M, slots, nslots, smax, 0, 16 * 2 * I, true, act, I, 1, true);
     if (moe_dn_had == 128) {
       WhtArgs wa{M, I};
