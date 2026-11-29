@@ -811,9 +811,9 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
 
   // Compile Metal 4 kernels
   std::string kdir = mtl::tree_root() + "/engine/kernels/";
-  std::string ink_src = read_text(kdir + "inkling2.metal");
-  std::string attn_src = read_text(kdir + "inkling2_attn.metal");
-  std::string mm_src = read_text(kdir + "mm2.metal");
+  std::string ink_src = mtl::slurp(kdir + "inkling2.metal");  // resolves #include "sampling.metal"
+  std::string attn_src = mtl::slurp(kdir + "inkling2_attn.metal");
+  std::string mm_src = mtl::slurp(kdir + "mm2.metal");
 
   const char* pf_fast = (getenv("INK_PF_FAST") && atoi(getenv("INK_PF_FAST")) == 0) ? "0" : "1";
   p_attn_pf_local = C.pipe(attn_src, "ink_attn_pf_mma", {{"ATT_LOCAL", "1"}, {"ATT_KV8", "0"}, {"ATT_FAST", pf_fast}});
