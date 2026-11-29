@@ -150,8 +150,13 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   // Identify files referenced ONLY by vision tensors (V.* / V{i}.*) — and optionally DFly2 tensors when
   // HY4_DFLY_UNWIRED=1 — so they stay mmap'd in unified page cache without pushing permanent wired residency.
   const bool is_moe_dfly = man[@"dfly"] && man[@"dfly"][@"mlp_type"] && [man[@"dfly"][@"mlp_type"] isEqualToString:@"moe"];
-  const bool dfly_unwired = hy4::cfg().dfly_unwired >= 0 ? (hy4::cfg().dfly_unwired != 0) : is_moe_dfly;
-  std::set<uint32_t> text_files;
+  // Metal 4 has no implicit residency: an unwired drafter has to sit in a queue-attached residency set, and making
+  // it resident at submit stalled the queue ~1 s about once a second, with MTL4CommandQueueErrorTimeout failures
+  // (2026-11-28, B6 pack, 12-smoke A/B). So under Metal 4 the auto default wires the drafter.
+  const bool dfly_unwired = hy4::cfg().dfly_unwired >= 0 ? (hy4::cfg().dfly_unwired != 0) : (is_moe_dfly && !want_mtl4);
+  if (dfly_unwired && want_mtl4)
+    fprintf(stderr, "hy4: warning: HY4_DFLY_UNWIRED=1 with Metal 4 stalls submits (~1 s); use 0 or DANKATTN_MTL4=0\n");
+  std::set<uint32_t> text_files, dfly_files;
   NSDictionary* ts_map = man[@"tensors"];
   for (NSString* k in ts_map) {
     const std::string ks = [k UTF8String];
@@ -161,7 +166,12 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       const bool is_df = (ks.size() >= 3 && ks[0] == 'D' && ks[1] == 'F' && ks[2] == '.') ||
                          (ks.size() >= 2 && ks[0] == 'D' && ks[1] >= '0' && ks[1] <= '9') ||
                          ks == "lm_head_w4";
-      if (is_df) continue;
+      if (is_df) {
+        NSDictionary* dtd = ts_map[k];
+        if (dtd[@"file"]) dfly_files.insert([dtd[@"file"] unsignedIntValue]);
+        if (dtd[@"sfile"]) dfly_files.insert([dtd[@"sfile"] unsignedIntValue]);
+        continue;
+      }
     }
     NSDictionary* td = ts_map[k];
     if (td[@"file"]) text_files.insert([td[@"file"] unsignedIntValue]);
@@ -813,7 +823,12 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     mtl4.init(C.dev);
     mtl4.add_residency_set(rs);
     mtl4.add_residency_set(slot_rs);
-    mtl4.add_unwired_buffers(files);
+    {  // only the unwired drafter needs a Metal 4 residency set; vision-only files are used on the Metal 3 queue
+      std::vector<id<MTLBuffer>> uw;
+      for (uint32_t i = 0; i < uint32_t(files.size()); i++)
+        if (!text_files.empty() && !text_files.count(i) && dfly_files.count(i)) uw.push_back(files[i]);
+      mtl4.add_unwired_buffers(uw);
+    }
     mtl4.add_heap(scratch_heap);
     mtl4.add_buffers(C.made);
     fprintf(stderr, "hy4: Metal 4 command encoding enabled (DANKATTN_MTL4=1, %zu tracked bufs)\n", C.made.size());
@@ -2283,6 +2298,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   if (use_m4) {
     m4_t0 = host_now();
     rc.mtl4 = &mtl4;
+    mtl4.fb_tag = "step";
     rc.mtl4_e = mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone,
                            /*record_ts=*/(gpu_ms != nullptr), /*prof=*/(profile != nullptr));
   } else {
@@ -2620,6 +2636,7 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
   rc.prof = profile != nullptr;
   if (use_m4) {
     rc.mtl4 = &mtl4;
+    mtl4.fb_tag = "draft";
     rc.mtl4_e = mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone,
                            /*record_ts=*/true, /*prof=*/(profile != nullptr));
   } else {

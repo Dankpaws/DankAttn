@@ -1,5 +1,9 @@
 # Changelog
 
+## v2026.11.28.1 (fix)
+
+- **Metal 4 stalls and silent GPU errors with MoE drafters (`engine/core/mtl4.h`, `engine/hy4/hy4.mm`):** with the `dfly2-b6` drafter, `HY4_DFLY_UNWIRED` defaulted on and every pack file went into a queue-attached residency set that is not kept resident. Under the Metal 4 default this made one submit roughly every second wait 0.7–1.0 s before the GPU started it, and some drafts failed with `MTL4CommandQueueErrorTimeout`. The logged `verify ms` (GPU time) did not show the waits. Under Metal 4 the auto default now wires the drafter (about 1.9 GB more wired memory); `HY4_DFLY_UNWIRED=1` still forces it, with a warning. Only an explicitly unwired drafter goes into that set; vision-only files run on the Metal 3 queue. Metal 4 command-buffer errors were silent (Metal 4 reports them only to a commit feedback handler): every commit now carries one, and a failed command buffer stops the engine like the Metal 3 `cb.error` path. `DANKATTN_MTL4_FB=1` logs submits that waited more than 50 ms to start, `=2` every one (timing metadata only). Logits are unchanged: calib2048 score bytes identical before/after on both packs. `DANKATTN_MTL4=0` remains the Metal 3 fallback.
+
 ## v2026.11.28
 
 ### Engine Core & Refactoring

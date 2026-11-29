@@ -9,7 +9,12 @@
 #pragma once
 #include "../mtl.h"
 #include "env.h"
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mach/mach_time.h>
+#include <mutex>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -202,6 +207,69 @@ struct Mtl4Runtime {
   bool prof_active = false;
   bool prof_open = false;
   bool pending_async = false;
+
+  // ---- Commit feedback. Metal 4 reports a failed command buffer only to a commit feedback handler (there is no
+  // cb.error), so every commit carries one; commit_and_wait()/wait_pending() wait for the feedback of the current
+  // group and die on an error, like the Metal 3 paths do on cb.error. The handler only sees an NSError and GPU
+  // start/end host times, never buffer contents. DANKATTN_MTL4_FB=1 also logs groups that waited > 50 ms to start,
+  // 2 logs every group. One group = every commit between begin() and commit_and_wait()/commit_async().
+  struct FbGroup {
+    double t_commit0 = 0, s0 = 1e300, e1 = 0, busy = 0, cmax = 0;
+    int sent = 0, got = 0;
+    NSError* err = nil;
+  };
+  int fb_level = 0;
+  const char* fb_tag = "mtl4";
+  uint64_t fb_id = 0;
+  FbGroup fb_g;
+  std::mutex fb_mu;
+  std::condition_variable fb_cv;
+  static double fb_now() {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return double(mach_absolute_time()) * tb.numer / tb.denom * 1e-9;
+  }
+  void fb_commit(id<MTL4CommandBuffer> cb) {
+    id<MTL4CommandBuffer> one[1] = {cb};
+    {
+      std::lock_guard<std::mutex> lk(fb_mu);
+      if (fb_g.sent == 0) fb_g.t_commit0 = fb_now();
+      fb_g.sent++;
+    }
+    Mtl4Runtime* self_ = this;
+    MTL4CommitOptions* o = [MTL4CommitOptions new];
+    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+      std::lock_guard<std::mutex> lk(self_->fb_mu);
+      FbGroup& g = self_->fb_g;
+      const double s = f.GPUStartTime, e = f.GPUEndTime;
+      if (s > 0 && s < g.s0) g.s0 = s;
+      if (e > g.e1) g.e1 = e;
+      if (s > 0 && e > s) { g.busy += e - s; if (e - s > g.cmax) g.cmax = e - s; }
+      if (f.error && !g.err) g.err = f.error;
+      g.got++;
+      self_->fb_cv.notify_all();
+    }];
+    [q4 commit:one count:1 options:o];
+  }
+  // Wait for every feedback of the current group (they arrive just after the GPU signals), then report and reset.
+  void fb_finish(double t_wake) {
+    std::unique_lock<std::mutex> lk(fb_mu);
+    FbGroup& g = fb_g;
+    if (g.sent == 0) return;
+    if (!fb_cv.wait_for(lk, std::chrono::seconds(10), [&] { return g.got >= g.sent; }))
+      fprintf(stderr, "%s: MTL4 commit feedback missing after 10 s (%d of %d)\n", fb_tag, g.got, g.sent);
+    fb_id++;
+    const double queue = (g.s0 - g.t_commit0) * 1e3, span = (g.e1 - g.s0) * 1e3;
+    const double wall = t_wake > 0 ? (t_wake - g.t_commit0) * 1e3 : -1.0;
+    if (g.err || fb_level >= 2 || (fb_level >= 1 && queue > 50.0))
+      fprintf(stderr, "mtl4-fb #%llu %s n=%d queue=%.2f span=%.2f busy=%.2f maxcb=%.2f wall=%.2f err=%s\n",
+              (unsigned long long)fb_id, fb_tag, g.got, queue, span, g.busy * 1e3, g.cmax * 1e3, wall,
+              g.err ? [[NSString stringWithFormat:@"%@/%ld", g.err.domain, (long)g.err.code] UTF8String] : "none");
+    NSError* err = g.err;
+    g = FbGroup{};
+    lk.unlock();
+    if (err) mtl::die((std::string(fb_tag) + ": MTL4 command buffer failed").c_str(), err);
+  }
   uint32_t prof_idx = 2;
   std::vector<std::string> prof_names;
   uint64_t ev_val = 0;
@@ -212,6 +280,7 @@ struct Mtl4Runtime {
   void init(id<MTLDevice> d, size_t cbuf_bytes = 4u << 20, uint32_t max_bufs = 32) {
     enabled = true;
     dev = d;
+    if (const char* fe = getenv("DANKATTN_MTL4_FB")) fb_level = atoi(fe);
     q4 = [dev newMTL4CommandQueue];
     if (!q4) mtl::die("newMTL4CommandQueue failed");
     for (uint32_t i = 0; i < MAX_CBS; i++) {
@@ -340,6 +409,7 @@ struct Mtl4Runtime {
       [ev waitUntilSignaledValue:ev_val timeoutMS:100];
     }
     pending_async = false;
+    fb_finish(0);
   }
 
   id<MTLComputeCommandEncoder> begin(bool auto_barrier,
@@ -411,8 +481,7 @@ struct Mtl4Runtime {
     prof_end_op();
     [proxy endEncoding];
     [cbs[cb_idx] endCommandBuffer];
-    id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
-    [q4 commit:one count:1];
+    fb_commit(cbs[cb_idx]);
     const uint64_t mid = ++ev_val;
     [q4 signalEvent:ev value:mid];
     [q4 waitForEvent:ev value:mid];
@@ -445,8 +514,7 @@ struct Mtl4Runtime {
     [proxy endEncoding];
     cur_enc = nil;
     [cbs[cb_idx] endCommandBuffer];
-    id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
-    [q4 commit:one count:1];
+    fb_commit(cbs[cb_idx]);
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
     pending_async = true;
@@ -460,14 +528,14 @@ struct Mtl4Runtime {
     [proxy endEncoding];
     cur_enc = nil;
     [cbs[cb_idx] endCommandBuffer];
-    id<MTL4CommandBuffer> one[1] = {cbs[cb_idx]};
-    [q4 commit:one count:1];
+    fb_commit(cbs[cb_idx]);
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
     while (ev.signaledValue < target) {
       [ev waitUntilSignaledValue:target timeoutMS:100];
     }
     pending_async = false;
+    fb_finish(fb_now());
     if (out_gpu_ms && ts_step_active && ts_heap) {
       NSData* d = [ts_heap resolveCounterRange:NSMakeRange(0, 2)];
       if (d && d.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {
