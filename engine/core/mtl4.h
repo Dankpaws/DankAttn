@@ -37,7 +37,14 @@
   bool _barrier_done;  // true if an explicit barrier was already emitted since the last dispatch
   bool _at_dirty;
   MTL4VisibilityOptions _vis;
+  // barrier audit (DANKATTN_AUDIT): bound ranges of the plain table and of the staged baked table
+  uint64_t _rng_end[32];
+  uint32_t _rng_const;  // indices bound with setBytes (constants)
+  uint64_t _bk_a[32], _bk_b[32];
+  uint32_t _bk_mask;
 }
+- (void)auditBaked:(const id<MTLBuffer>*)bufs offsets:(const NSUInteger*)offs count:(uint32_t)count bytesIndex:(uint32_t)bi;
+- (void)auditDispatch;
 - (void)resetState;
 - (void)setBakedTable:(id<MTL4ArgumentTable>)table;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
@@ -59,6 +66,8 @@
   _baked_at = nil;
   _bound_pso = nil;
   _bound_mask = 0u;
+  _rng_const = 0u;
+  _bk_mask = 0u;
   _dispatched = false;
   _barrier_done = false;
   _at_dirty = true;
@@ -76,6 +85,8 @@
   _baked_at = nil;
   const uint64_t addr = buffer ? (buffer.gpuAddress + offset) : 0ull;
   if (index < 32u) {
+    _rng_end[index] = buffer ? (buffer.gpuAddress + buffer.length) : 0ull;
+    _rng_const &= ~(1u << index);
     const uint32_t bit = 1u << index;
     if ((_bound_mask & bit) && _bound_addr[index] == addr) return;
     _bound_mask |= bit;
@@ -94,9 +105,42 @@
   if (index < 32u) {
     _bound_mask |= (1u << index);
     _bound_addr[index] = addr;
+    _rng_const |= (1u << index);
   }
   [_at setAddress:addr atIndex:index];
   _at_dirty = true;
+}
+- (void)auditBaked:(const id<MTLBuffer>*)bufs offsets:(const NSUInteger*)offs count:(uint32_t)count bytesIndex:(uint32_t)bi {
+  _bk_mask = 0u;
+  for (uint32_t i = 0; i < count && i < 32u; i++) {
+    if (i == bi || !bufs[i]) continue;
+    _bk_a[i] = bufs[i].gpuAddress + (offs ? offs[i] : 0u);
+    _bk_b[i] = bufs[i].gpuAddress + bufs[i].length;
+    _bk_mask |= 1u << i;
+  }
+}
+- (void)auditDispatch {
+  if (!dankattn::audit::recording()) return;
+  dankattn::audit::Disp d;
+  d.op = dankattn::audit::cur_op();
+  d.barrier = _dispatched && (_barrier_done || _auto_barrier);
+  d.forced = !_dispatched;  // first dispatch of an encoder: ordered by the command buffer boundary
+  auto it = dankattn::audit::psos().find((__bridge const void*)_bound_pso);
+  if (it == dankattn::audit::psos().end()) { d.fn = "?"; d.all = true; }
+  else {
+    d.fn = it->second.fn;
+    d.all = it->second.all;
+    for (uint32_t i = 0; i < 32u; i++) {
+      const uint8_t acc = it->second.acc[i];
+      if (!acc) continue;
+      if (_baked_at) {
+        if (_bk_mask & (1u << i)) d.r.push_back({_bk_a[i], _bk_b[i], acc});
+      } else if ((_bound_mask & (1u << i)) && !(_rng_const & (1u << i)) && _bound_addr[i]) {
+        d.r.push_back({_bound_addr[i], _rng_end[i], acc});
+      }
+    }
+  }
+  dankattn::audit::log().push_back(std::move(d));
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
   [_enc setThreadgroupMemoryLength:length atIndex:index];
@@ -110,6 +154,7 @@
   _barrier_done = true;
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
+  if (dankattn::audit::on()) [self auditDispatch];
   if (_auto_barrier && _dispatched && !_barrier_done) {
     [_enc barrierAfterEncoderStages:MTLStageDispatch
                 beforeEncoderStages:MTLStageDispatch
@@ -128,6 +173,7 @@
   _barrier_done = false;
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
+  if (dankattn::audit::on()) [self auditDispatch];
   if (_auto_barrier && _dispatched && !_barrier_done) {
     [_enc barrierAfterEncoderStages:MTLStageDispatch
                 beforeEncoderStages:MTLStageDispatch
@@ -148,6 +194,7 @@
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf
                           indirectBufferOffset:(NSUInteger)off
                          threadsPerThreadgroup:(MTLSize)tg {
+  if (dankattn::audit::on()) [self auditDispatch];
   if (_auto_barrier && _dispatched && !_barrier_done) {
     [_enc barrierAfterEncoderStages:MTLStageDispatch
                 beforeEncoderStages:MTLStageDispatch
@@ -367,6 +414,7 @@ struct Mtl4Runtime {
     proxy->_cbuf_off += aligned;
     [tbl setAddress:caddr atIndex:bytes_idx];
     [proxy setBakedTable:tbl];
+    if (audit::on()) [proxy auditBaked:bufs offsets:offs count:count bytesIndex:bytes_idx];
   }
 
   void add_residency_set(id<MTLResidencySet> rs) {

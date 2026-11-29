@@ -1,0 +1,184 @@
+# REJECTED 2026-11-28: decode hc part+fin fused in one dispatch (h4_hc_pf, HY4_HC_FUSE), last slice per row runs fin.
+# Plain stores: nondeterministic wrong bits (not visible across threadgroups). Atomic stores/loads: bit-identical but
+# +6.3 ms/step at 1 row, +8.2 at 8. Also measured: HY4_HC_1PASS_DEC (single-pass hc in decode) +0.77 ms and changes bits.
+diff --git a/engine/hy4/config.h b/engine/hy4/config.h
+index 856e8b1..8b37291 100644
+--- a/engine/hy4/config.h
++++ b/engine/hy4/config.h
+@@ -27,6 +27,7 @@ struct Config {
+   // not routed instead of loading them; route's top-k as a merge tree with a one-simdgroup tail. 0 = previous path.
+   bool xmask = env_b("HY4_XMASK", true);
+   bool route2 = env_b("HY4_ROUTE2", true);
++  bool hc_fuse = env_b("HY4_HC_FUSE", false);  // decode hc: part + fin in one dispatch (h4_hc_pf), same bits
+ 
+   // Attention splits, concurrency & matmul split overrides
+   uint32_t as_swa = env_u("HY4_AS_SWA", 8);
+diff --git a/engine/hy4/hy4.mm b/engine/hy4/hy4.mm
+index 5acb2cb..55c966d 100644
+--- a/engine/hy4/hy4.mm
++++ b/engine/hy4/hy4.mm
+@@ -569,7 +569,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
+   for (const char* k : {"h4_embed", "h4_embed_vis", "h4_hc_1pass", "h4_hc_part", "h4_hc_fin", "h4_rms", "h4_q_prep",
+                         "h4_idx_topk", "h4_attn_merge", "h4_gate", "h4_route", "h4_plan", "h4_combine",
+                         "h4_eng_rows", "h4_eng_rows_q4", "h4_eng_mix", "h4_argmax", "h4_plan_lists", "h4_combine_c",
+-                        "h4_wht128_pf", "h4_wht128_dec", "h4_u32cp", "h4_route_p1", "h4_route_p2", "h4_route_p4", "h4_route_p6", "h4_route_p9", "h4_route_p17", "h4_route_m",
++                        "h4_wht128_pf", "h4_wht128_dec", "h4_u32cp", "h4_route_p1", "h4_route_p2", "h4_route_p4", "h4_route_p6", "h4_route_p9", "h4_route_p17", "h4_route_m", "h4_hc_pf",
+                         "h4_add", "h4_dsel", "h4_add_frag", "h4_add_frag2", "h4_d_post_add_ln", "h4_draft_hc_in",
+                         "h4_ac_block_attn", "h4_yv_to_frag", "h4_ac_gate_nsel",
+                         "h4_ac_blk0_in", "h4_ac_in_lanes", "h4_ac_sel_lanes", "h4_draft_corr2",
+@@ -1793,7 +1793,8 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
+   const Raw* yn = inject ? ynorm_pending : nullptr;
+   ynorm_pending = nullptr;
+   a.ynorm = yn ? 1u : 0u;
+-  if (M > MAXM && H <= 4096) {
++  static const bool one_dec = getenv("HY4_HC_1PASS_DEC") && atoi(getenv("HY4_HC_1PASS_DEC"));  // speed probe: changes bits
++  if ((M > MAXM || (one_dec && mode != 2)) && H <= 4096) {
+     e = rc.op(tag);
+     [e setComputePipelineState:pipe("h4_hc_1pass")];
+     [e setBuffer:h offset:0 atIndex:0];
+@@ -1809,6 +1810,24 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
+     return;
+   }
+   const uint32_t np = HC_NP;
++  if (cfg().hc_fuse && mode != 2) {
++    e = rc.op(tag);
++    [e setComputePipelineState:pipe("h4_hc_pf")];
++    [e setBuffer:h offset:0 atIndex:0];
++    [e setBuffer:(yn ? Yo : y) offset:0 atIndex:1];
++    [e setBuffer:postp offset:0 atIndex:2];
++    setb(e, fn, 3);
++    [e setBuffer:hcpart offset:0 atIndex:4];
++    [e setBytes:&a length:sizeof a atIndex:5];
++    if (yn) setb(e, *yn, 6); else [e setBuffer:y offset:0 atIndex:6];
++    setb(e, base, 7); setb(e, scale, 8); setb(e, nw, 9);
++    [e setBuffer:xn_frag offset:0 atIndex:10];
++    [e setBuffer:xf offset:0 atIndex:11];
++    [e setBuffer:post offset:0 atIndex:12];
++    [e setBuffer:counters offset:size_t(3u << 18) * 4 atIndex:13];  // per-row arrival counters, a region no matmul uses
++    [e dispatchThreadgroups:MTLSizeMake(np, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++    return;
++  }
+   e = rc.op(tag);
+   [e setComputePipelineState:pipe("h4_hc_part")];
+   [e setBuffer:h offset:0 atIndex:0];
+@@ -1820,7 +1839,8 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
+   if (yn) setb(e, *yn, 6); else [e setBuffer:y offset:0 atIndex:6];
+   [e dispatchThreadgroups:MTLSizeMake(np, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+   if (mode == 2) return;
+-  e = rc.op(tag);
++  for (int rep = (moe_probe & (1u << 18)) ? 0 : 1; rep < 2; rep++) {
++  e = rc.op(rep ? tag : "probe.hcfin");
+   [e setComputePipelineState:pipe("h4_hc_fin")];
+   [e setBuffer:h offset:0 atIndex:0];
+   [e setBuffer:hcpart offset:0 atIndex:1];
+@@ -1831,6 +1851,7 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
+   [e setBytes:&a length:sizeof a atIndex:8];
+   [e setBytes:&np length:4 atIndex:9];
+   [e dispatchThreadgroups:MTLSizeMake(np, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++  }
+ }
+ 
+ void Model::ensure_lane_pipes() {
+diff --git a/engine/kernels/hy4.metal b/engine/kernels/hy4.metal
+index a23db01..42f711b 100644
+--- a/engine/kernels/hy4.metal
++++ b/engine/kernels/hy4.metal
+@@ -247,6 +247,98 @@ kernel void h4_hc_fin(device const float* h [[buffer(0)]], device const float* p
+   }
+ }
+ 
++// HY4_HC_FUSE: h4_hc_part and h4_hc_fin in one dispatch, same bits. Every slice runs h4_hc_part's body; every
++// thread then releases its stores (its h injection, and the partial for tid < 18) through its own increment of the
++// row's counter; the last slice of the row acquires and runs h4_hc_fin's arithmetic for every channel of the row
++// (each channel's value depends only on its own column, so the thread mapping does not change any bit).
++kernel void h4_hc_pf(device float* h [[buffer(0)]], device const float* y [[buffer(1)]],
++                     device const float* postp [[buffer(2)]], device const float* fn [[buffer(3)]],
++                     device float* part [[buffer(4)]], constant HcArgs& a [[buffer(5)]],
++                     device const float* yw [[buffer(6)]], device const float* base [[buffer(7)]],
++                     device const float* scale [[buffer(8)]], device const float* nw [[buffer(9)]],
++                     device bfloat* xfrag [[buffer(10)]], device float* xf [[buffer(11)]],
++                     device float* post [[buffer(12)]], device atomic_uint* cnt [[buffer(13)]],
++                     uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
++                     uint2 ntg2 [[threads_per_threadgroup]], uint2 ng [[threadgroups_per_grid]]) {
++  const ushort ntg = ushort(ntg2.x);
++  threadgroup float sh[32];
++  threadgroup uint last_tg;
++  const uint m = tg.y, H = a.H, W = 4 * H, per = H / ng.x, c0 = tg.x * per, np = ng.x;
++  device float* hr = h + size_t(m) * W;
++  const uint nmix = a.mode == 0 ? 8 : 4;
++  float yr = 1.0f;
++  if (a.inject && a.ynorm) {
++    device const float* xr = y + size_t(m) * H;
++    float ss = 0.0f;
++    for (uint i = tid; i < H; i += ntg) ss = fma(xr[i], xr[i], ss);
++    yr = rsqrt(tg_sum(ss, sh, tid, ntg) / float(H) + a.eps);
++  }
++  float acc[18];
++  for (uint i = 0; i < 18; i++) acc[i] = 0.0f;
++  for (uint c = c0 + tid; c < c0 + per; c += ntg) {
++    float v[4];
++    const float yc = a.inject ? (a.ynorm ? y[size_t(m) * H + c] * yr * yw[c] : y[size_t(m) * H + c]) : 0.0f;
++    for (uint s = 0; s < 4; s++) {
++      v[s] = hr[s * H + c];
++      if (a.inject) { v[s] = fma(postp[m * 4 + s], yc, v[s]); atomic_store_explicit((device atomic_float*)&hr[s * H + c], v[s], memory_order_relaxed); }
++    }
++    for (uint j = 0; j < nmix; j++)
++      for (uint s = 0; s < 4; s++) acc[j] = fma(fn[size_t(j) * W + s * H + c], v[s], acc[j]);
++    uint q = 8;
++    for (uint s = 0; s < 4; s++)
++      for (uint t = s; t < 4; t++) { acc[q] = fma(v[s], v[t], acc[q]); q++; }
++  }
++  threadgroup float shp[18][32];
++  const ushort sgi = tid / 32, ns = (ntg + 31) / 32;
++  for (uint i = 0; i < 18; i++) {
++    const float t = simd_sum(acc[i]);
++    if ((tid & 31) == 0) shp[i][sgi] = t;
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (tid < 18) {
++    float t = 0.0f;
++    for (ushort k = 0; k < ns; k++) t += shp[tid][k];
++    atomic_store_explicit((device atomic_float*)&part[(size_t(m) * np + tg.x) * 18 + tid], t, memory_order_relaxed);
++  }
++  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
++  const uint arrivals = uint(ntg) * np;
++  const bool mine = atomic_fetch_add_explicit(&cnt[m], 1u, memory_order_relaxed) == arrivals - 1u;
++  if (tid == 0) last_tg = 0u;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (mine) last_tg = 1u;
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (!last_tg) return;
++  (void)atomic_fetch_add_explicit(&cnt[m], 0u, memory_order_relaxed);
++  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
++  // ---- h4_hc_fin, every channel of row m
++  float t[18];
++  for (uint i = 0; i < 18; i++) t[i] = 0.0f;
++  for (uint p = 0; p < np; p++)
++    for (uint i = 0; i < 18; i++) t[i] += atomic_load_explicit((device atomic_float*)&part[(size_t(m) * np + p) * 18 + i], memory_order_relaxed);
++  float G[4][4];
++  uint q = 8;
++  for (uint s = 0; s < 4; s++)
++    for (uint u = s; u < 4; u++) { G[s][u] = t[q]; G[u][s] = t[q]; q++; }
++  const float tr = G[0][0] + G[1][1] + G[2][2] + G[3][3];
++  const float r = rsqrt(tr / float(W) + a.eps);
++  float pre[4];
++  for (uint s = 0; s < 4; s++) pre[s] = sigm(t[s] * r * scale[0] + base[s]) + a.hc_eps;
++  if (a.mode == 0 && tid < 4) post[m * 4 + tid] = a.mag * sigm(t[4 + tid] * r * scale[1] + base[4 + tid]) + a.hc_eps;
++  float x2 = 0.0f;
++  for (uint s = 0; s < 4; s++)
++    for (uint u = 0; u < 4; u++) x2 = fma(pre[s] * pre[u], G[s][u], x2);
++  const float xr = rsqrt(x2 / float(H) + a.eps);
++  for (uint c = tid; c < H; c += ntg) {
++    float x = 0.0f;
++    for (uint s = 0; s < 4; s++) x = fma(pre[s], atomic_load_explicit((device atomic_float*)&hr[s * H + c], memory_order_relaxed), x);
++    const float v = x * xr * nw[c];
++    xf[size_t(m) * H + c] = v;
++    xfrag[frag_off(m, c, H)] = bfloat(v);
++  }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++  if (tid == 0) atomic_store_explicit(&cnt[m], 0u, memory_order_relaxed);
++}
++
+ // ------------------------------------------------------------------ generic RMSNorm of a row slice
+ // out f32 rows [M][D] (stride ldo) and/or a bf16 frag [M][D]; eps per call. One threadgroup per row.
+ struct RmsArgs { uint M, D, ldi, off, ldo, want_f, want_frag; float eps; uint fo, fk; };  // frag column offset / width (0: D)

@@ -1851,7 +1851,8 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
   if (yn) setb(e, *yn, 6); else [e setBuffer:y offset:0 atIndex:6];
   [e dispatchThreadgroups:MTLSizeMake(np, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   if (mode == 2) return;
-  e = rc.op(tag);
+  for (int rep = (moe_probe & (1u << 18)) ? 0 : 1; rep < 2; rep++) {
+  e = rc.op(rep ? tag : "probe.hcfin");
   [e setComputePipelineState:pipe("h4_hc_fin")];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:hcpart offset:0 atIndex:1];
@@ -1862,6 +1863,7 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
   [e setBytes:&a length:sizeof a atIndex:8];
   [e setBytes:&np length:4 atIndex:9];
   [e dispatchThreadgroups:MTLSizeMake(np, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
 }
 
 void Model::ensure_lane_pipes() {

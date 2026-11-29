@@ -192,6 +192,14 @@ int main(int argc, char** argv) {
           m.truncate(p);
           fprintf(stderr, "opgap rows %u ops encoded per step %llu\n", R, (unsigned long long)(hy4::ops_encoded() - c0));
         }
+        if (dankattn::audit::on()) {
+          dankattn::audit::log().clear();
+          dankattn::audit::recording() = true;
+          m.step(rows);
+          dankattn::audit::recording() = false;
+          m.truncate(p);
+          dankattn::audit::report(stderr, ("rows " + std::to_string(R)).c_str());
+        }
         if (rounds == 0) continue;  // counts only
         std::vector<std::string> ops{""};
         for (auto& [k, ms] : pr) if (k.rfind("probe.", 0) != 0) ops.push_back(k);
@@ -243,7 +251,7 @@ int main(int argc, char** argv) {
       const std::vector<std::pair<const char*, uint32_t>> cf = {
           {"base", 0}, {"gu.cold", 1 | 4}, {"gu.hot", 1}, {"gu.nop", 1 | 8}, {"dn.cold", 2 | 4},
           {"dn.hot", 2}, {"dn.nop", 2 | 8}, {"gudn.cold", 3 | 4}, {"gudn.conc", 131072 | 4}, {"gudn.nop", 3 | 8},
-          {"route", 64}, {"route.topk", 2048}, {"route.lat", 4096}, {"route.sact", 8192}, {"route.frags", 16384}, {"route.stage1", 32768}, {"route.stage2", 65536}, {"plan", 128}, {"combine", 256}, {"moe_in", 512}, {"moe_out", 1024}};
+          {"route", 64}, {"route.topk", 2048}, {"route.lat", 4096}, {"route.sact", 8192}, {"route.frags", 16384}, {"route.stage1", 32768}, {"route.stage2", 65536}, {"plan", 128}, {"combine", 256}, {"moe_in", 512}, {"moe_out", 1024}, {"hcfin", 1u << 18}};
       // HY4_MOEGAP_CF="base,gu.cold,...": run only these configs (base always first)
       std::vector<std::pair<const char*, uint32_t>> cfs;
       const std::string cfsel = getenv("HY4_MOEGAP_CF") ? "," + std::string(getenv("HY4_MOEGAP_CF")) + "," : "";

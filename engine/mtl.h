@@ -3,6 +3,7 @@
 // numeric contract does not depend on fast-math reassociation.
 #pragma once
 #include <atomic>
+#include "core/barrier_audit.h"
 #include <chrono>
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
@@ -190,6 +191,36 @@ struct Ctx {
     } else {
       p = [dev newComputePipelineStateWithFunction:f error:&e];
       if (!p) die(("pipeline " + fn).c_str(), e);
+    }
+    if (dankattn::audit::on()) {  // access per buffer index, for the barrier audit only
+      // A library served from Metal's shader cache carries no reflection, so reflect on a fresh compile: a
+      // per-process nonce macro forces the cache miss (same code otherwise).
+      static std::map<std::string, id<MTLLibrary>> rlibs;
+      static const std::string nonce = std::to_string(getpid()) + "_" + std::to_string(time(nullptr));
+      __strong id<MTLLibrary>& rl = rlibs[lib_key];
+      if (!rl) {
+        MTLCompileOptions* o = [MTLCompileOptions new];
+        o.languageVersion = MTLLanguageVersion4_0;
+        o.mathMode = MTLMathModeSafe;
+        o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        NSMutableDictionary* m = [NSMutableDictionary new];
+        for (auto& [k, v] : defs) m[@(k.c_str())] = @(v.c_str());
+        m[@"DANKATTN_AUDIT_NONCE"] = @(nonce.c_str());
+        o.preprocessorMacros = m;
+        NSError* le = nil;
+        rl = [dev newLibraryWithSource:@(src.c_str()) options:o error:&le];
+      }
+      id<MTLFunction> rf = rl ? [rl newFunctionWithName:@(fn.c_str())] : nil;
+      MTLComputePipelineReflection* refl = nil;
+      NSError* rerr = nil;
+      if (rf) (void)[dev newComputePipelineStateWithFunction:rf options:MTLPipelineOptionBindingInfo reflection:&refl error:&rerr];
+      auto& pi = dankattn::audit::psos()[(__bridge const void*)p];
+      pi.fn = fn;
+      pi.all = fn.find("lanes") != std::string::npos || !refl || refl.bindings.count == 0;
+      if (getenv("DANKATTN_AUDIT_DEBUG")) fprintf(stderr, "audit pipe %s refl %d bindings %lu err %s\n", fn.c_str(), refl != nil, (unsigned long)refl.bindings.count, rerr ? rerr.localizedDescription.UTF8String : "-");
+      for (id<MTLBinding> b in refl.bindings)
+        if (b.type == MTLBindingTypeBuffer && b.index < 32)
+          pi.acc[b.index] = b.access == MTLBindingAccessReadOnly ? 1 : b.access == MTLBindingAccessWriteOnly ? 2 : 3;
     }
     cache[key] = p;
     return p;
