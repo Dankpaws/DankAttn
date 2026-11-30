@@ -280,7 +280,7 @@ struct Model {
     if (anchor_lanes_job.valid()) anchor_lanes_job.wait();
     anchor_p0 = ~size_t(0);
     anchor_lanes_meta.clear();
-    pos = 0; history.clear(); pos3d.clear(); mrope_delta = 0; ckpts.clear(); ring_floor = 0;
+    pos = 0; history.clear(); pos3d.clear(); mrope_delta = 0; drop_all_ckpts(); ring_floor = 0;
     if (paged_kv && cur_slot >= 0 && cur_slot < int(slots_.size())) release_kv_blocks(cur_slot);
     if (cur_slot >= 0 && cur_slot < int(slots_.size())) slots_[cur_slot].has_df_src = false;
   }
@@ -299,6 +299,17 @@ struct Model {
   std::vector<Ckpt> ckpts;
   size_t max_ckpts = 8;
   void save_ckpt();
+  // Checkpoint buffers (~17.7 MB each) are recycled through ckpt_free instead of reallocated: under Metal 4
+  // C.track keeps every C.buf() alive in C.made, so a fresh buffer per checkpoint leaked one per request
+  // (2026-11-30: +0.3 GB/min of GPU allocation under load, the wired-memory cliff, swap and OOMs).
+  std::vector<id<MTLBuffer>> ckpt_free;
+  void drop_ckpts_above(uint32_t n) {  // drop checkpoints with pos > n, keep their buffers for reuse
+    while (!ckpts.empty() && ckpts.back().pos > n) { ckpt_free.push_back(ckpts.back().b); ckpts.pop_back(); }
+  }
+  void drop_all_ckpts() {
+    for (const Ckpt& c : ckpts) ckpt_free.push_back(c.b);
+    ckpts.clear();
+  }
   // Make the cache hold the longest prefix of `prompt` it can (at most prompt.size() - 1 tokens, so the
   // last one is always fed): truncate, else restore the newest usable checkpoint, else start over.
   // Returns the tokens kept.

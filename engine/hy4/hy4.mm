@@ -1353,7 +1353,7 @@ void Model::truncate(uint32_t n) {
     const Pos3D& b = pos3d.back();
     mrope_delta = int32_t(std::max({b.t, b.h, b.w}) + 1u) - int32_t(n);
   }
-  while (!ckpts.empty() && ckpts.back().pos > n) ckpts.pop_back();
+  drop_ckpts_above(n);
   if (paged_kv && cur_slot >= 0 && cur_slot < int(slots_.size())) {
     const uint32_t keep_blks = (n + 127u) / 128u;
     auto& blks = slots_[cur_slot].kv_blocks;
@@ -1381,7 +1381,23 @@ void Model::save_ckpt() {
   const uint32_t nw = std::min(pos, window), nt = std::min(pos, 4u);
   size_t bytes = 0;
   for (auto& l : L) bytes += l.sparse ? size_t(4) * 128 * 4 : size_t(window) * 1152;
-  Ckpt c{pos, ckpts.size() >= max_ckpts ? ckpts.front().b : C.buf(bytes)};
+  id<MTLBuffer> cb_buf = nil;
+  if (ckpts.size() >= max_ckpts) {
+    cb_buf = ckpts.front().b;
+  } else {
+    while (!ckpt_free.empty() && !cb_buf) {
+      id<MTLBuffer> f = ckpt_free.back();
+      ckpt_free.pop_back();
+      if (f.length >= bytes) cb_buf = f;
+    }
+    if (!cb_buf) {  // untracked: checkpoints are only blitted on the Metal 3 queue, which tracks them itself
+      const bool tr = C.track;
+      C.track = false;
+      cb_buf = C.buf(bytes);
+      C.track = tr;
+    }
+  }
+  Ckpt c{pos, cb_buf};
   if (ckpts.size() >= max_ckpts) ckpts.erase(ckpts.begin());
   id<MTLCommandBuffer> cb = [C.q commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -1400,7 +1416,7 @@ uint32_t Model::resume(const std::vector<uint32_t>& prompt) {
   const uint32_t lim = std::min<uint32_t>(uint32_t(history.size()), uint32_t(prompt.size()) - 1);
   while (common < lim && history[common] == prompt[common]) common++;
   if (can_truncate(common)) { truncate(common); return common; }
-  while (!ckpts.empty() && ckpts.back().pos > common) ckpts.pop_back();
+  drop_ckpts_above(common);
   if (ckpts.empty()) { reset(); return 0; }
   const Ckpt c = ckpts.back();
   restore_rings(c);
@@ -1646,7 +1662,7 @@ uint32_t Model::apply_prefix_load(int slot, PrefixLoad&& pl) {
   history = std::move(pl.history);
   pos = pl.pos;
   ring_floor = pl.ring_floor;
-  ckpts.clear();
+  drop_all_ckpts();
   slots_[cur_slot].has_df_src = false;
   if (paged_kv) commit_kv_blocks(cur_slot);
   return pl.pos;
