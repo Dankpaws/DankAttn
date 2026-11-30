@@ -1506,6 +1506,60 @@ kernel void h4_sample(device const float* y [[buffer(0)]], device uint* out [[bu
   }
 }
 
+// EXPERIMENT (HY4_TOL, branch spec-tol): verify-row sampling that accepts a near-tie draft. Same draw as
+// h4_sample / h4_argmax; then, if row m+1's input token (the draft this row verifies) survives the same
+// truncation and its score is within tol of the winner's, it is emitted instead. NOT exact: output differs
+// from plain decoding wherever a substitution happens. tol is in score units (logit / T, Gumbel added).
+struct TolArgs { uint M, N, p0, s0, s1; float inv_t; float lmin; float top_p; uint top_k; float tol; uint samp; };
+kernel void h4_sample_tol(device const float* y [[buffer(0)]], device uint* out [[buffer(1)]],
+                          constant TolArgs& a [[buffer(2)]], device const uint* ids [[buffer(3)]],
+                          device uint* nsub [[buffer(4)]],
+                          uint m [[threadgroup_position_in_grid]],
+                          ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
+  threadgroup float bv[32], bm[32];
+  threadgroup uint bi[32], pn[2];
+  threadgroup atomic_uint hist[256];
+  device const float* r = y + size_t(m) * a.N;
+  const uint pos = a.p0 + m;
+  const float it = a.samp ? a.inv_t : 1.0f;
+  float mx = -INFINITY;
+  for (uint i = tid; i < a.N; i += ntg) mx = max(mx, r[i] * it);
+  mx = simd_max(mx);
+  if ((tid & 31) == 0) bm[tid / 32] = mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float M_ = bm[0];
+  for (uint s = 1; s < ntg / 32; s++) M_ = max(M_, bm[s]);
+  const float floor_ = a.samp ? trunc_floor(r, a.N, it, M_, a.lmin, a.top_p, a.top_k, bm, hist, pn, tid, ntg) : -INFINITY;
+  float v = -INFINITY;
+  uint idx = 0;
+  for (uint i = tid; i < a.N; i += ntg) {
+    const float l = r[i] * it;
+    if (l < floor_) continue;
+    const float s = a.samp ? l + gumbel(a.s0, a.s1, pos, i) : l;
+    if (s > v) { v = s; idx = i; }
+  }
+  for (ushort off = 16; off > 0; off >>= 1) {
+    const float ov = simd_shuffle_down(v, off);
+    const uint oi = simd_shuffle_down(idx, off);
+    if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
+  }
+  if ((tid & 31) == 0) { bv[tid / 32] = v; bi[tid / 32] = idx; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float b = bv[0]; uint bix = bi[0];
+    for (uint s = 1; s < ntg / 32; s++) if (bv[s] > b || (bv[s] == b && bi[s] < bix)) { b = bv[s]; bix = bi[s]; }
+    if (m + 1 < a.M && a.tol > 0.0f) {
+      const uint c = ids[m + 1];
+      if (c < a.N && c != bix) {
+        const float lc = r[c] * it;
+        const float sc = a.samp ? lc + gumbel(a.s0, a.s1, pos, c) : lc;
+        if (lc >= floor_ && b - sc <= a.tol) { bix = c; atomic_fetch_add_explicit((device atomic_uint*)nsub, 1u, memory_order_relaxed); }
+      }
+    }
+    out[m] = bix;
+  }
+}
+
 // argmax / Gumbel draw that also writes the chosen token's softmax probability at temperature 1 (or T):
 // the drafter's confidence, which decides how many drafts a round verifies
 kernel void h4_pick_p(device const float* y [[buffer(0)]], device uint* out [[buffer(1)]],

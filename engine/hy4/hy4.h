@@ -305,6 +305,8 @@ struct Model {
   // layer's last `window` latent rows and each sparse layer's last 4 indexer token keys.
   struct Ckpt { uint32_t pos; id<MTLBuffer> b; };
   std::vector<Ckpt> ckpts;
+  id<MTLBuffer> tol_sub = nil;  // EXPERIMENT HY4_TOL: cumulative near-tie substitutions (uint32 at [0])
+  uint32_t tol_subs() const { return tol_sub ? ((const uint32_t*)tol_sub.contents)[0] : 0u; }
   size_t max_ckpts = 8;
   void save_ckpt();
   // Checkpoint buffers (~17.7 MB each) are recycled through ckpt_free instead of reallocated: under Metal 4

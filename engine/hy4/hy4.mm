@@ -596,7 +596,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
                         "h4_add", "h4_dsel", "h4_add_frag", "h4_add_frag2", "h4_d_post_add_ln", "h4_draft_hc_in",
                         "h4_ac_block_attn", "h4_yv_to_frag", "h4_ac_gate_nsel",
                         "h4_ac_blk0_in", "h4_ac_in_lanes", "h4_ac_sel_lanes", "h4_draft_corr2",
-                        "h4_sample", "h4_pick_p", "h4_dgate"})
+                        "h4_sample", "h4_sample_tol", "h4_pick_p", "h4_dgate"})
     P[k] = C.pipe(hk, k);
   {
     std::map<std::string, std::string> pdefs;
@@ -748,6 +748,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   eng_live = B(MRp * 4);
   logits = B(size_t(MAXM) * lm_head.N * 4);
   amax = B(MAXM * 4);
+  tol_sub = B(16);
+  memset(tol_sub.contents, 0, 16);
   rope_swa = B(MRp * 64 * 4);
   rope_dsa = B(MRp * 64 * 4);
   rope_pool = B(MRp * 64 * 4);
@@ -2499,10 +2501,21 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
     ArgArgs a{MH, lm_head.N};
     SampArgs sa{MH, lm_head.N, p0 + M - MH, uint32_t(seed), uint32_t(seed >> 32), temp > 0 ? 1.0f / temp : 1.0f, min_p > 0 ? logf(min_p) : -INFINITY, top_p, top_k};
     e = rc.op("argmax");
-    [e setComputePipelineState:pipe(temp > 0 ? "h4_sample" : "h4_argmax")];
-    [e setBuffer:logits offset:0 atIndex:0];
-    [e setBuffer:amax offset:0 atIndex:1];
-    if (temp > 0) [e setBytes:&sa length:sizeof sa atIndex:2]; else [e setBytes:&a length:sizeof a atIndex:2];
+    if (cfg().tol > 0.0f && M > 1 && M <= MAXM) {  // EXPERIMENT HY4_TOL: near-tie draft acceptance (not exact)
+      struct TolArgs { uint32_t M, N, p0, s0, s1; float inv_t, lmin, top_p; uint32_t top_k; float tol; uint32_t samp; };
+      TolArgs ta{MH, lm_head.N, sa.p0, sa.s0, sa.s1, sa.inv_t, sa.lmin, sa.top_p, sa.top_k, cfg().tol, temp > 0 ? 1u : 0u};
+      [e setComputePipelineState:pipe("h4_sample_tol")];
+      [e setBuffer:logits offset:0 atIndex:0];
+      [e setBuffer:amax offset:0 atIndex:1];
+      [e setBytes:&ta length:sizeof ta atIndex:2];
+      [e setBuffer:ids offset:0 atIndex:3];
+      [e setBuffer:tol_sub offset:0 atIndex:4];
+    } else {
+      [e setComputePipelineState:pipe(temp > 0 ? "h4_sample" : "h4_argmax")];
+      [e setBuffer:logits offset:0 atIndex:0];
+      [e setBuffer:amax offset:0 atIndex:1];
+      if (temp > 0) [e setBytes:&sa length:sizeof sa atIndex:2]; else [e setBytes:&a length:sizeof a atIndex:2];
+    }
     [e dispatchThreadgroups:MTLSizeMake(MH, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   }
   if (use_m4) {

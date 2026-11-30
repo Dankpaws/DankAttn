@@ -376,6 +376,18 @@ int main(int argc, char** argv) {
               "%.1f tok/s wall vs plain %.1f tok/s (GPU); %zu / %zu tokens match plain greedy\n",
               rounds, double(acc) / rounds, double(acc + rounds) / rounds, st.draft_ms / rounds, st.verify_ms / rounds,
               (acc + rounds) / (wall / 1e3), (n - 1) / (plain / 1e3), same, std::min<size_t>(ref.size(), out.size()));
+      fprintf(stderr, "spec: tol %.3f, near-tie substitutions %u (cumulative incl. reference pass: 0 there, plain steps are 1 row)\n",
+              hy4::cfg().tol, m.tol_subs());
+      if (const char* so = getenv("HY4_SPEC_OUT")) {  // EXPERIMENT: both token streams for side-by-side text
+        if (FILE* f = fopen(so, "a")) {
+          fprintf(f, "{\"tol\": %.3f, \"subs\": %u, \"ref\": [", hy4::cfg().tol, m.tol_subs());
+          for (size_t i = 0; i < ref.size(); i++) fprintf(f, "%s%u", i ? "," : "", ref[i]);
+          fprintf(f, "], \"out\": [");
+          for (size_t i = 0; i < out.size(); i++) fprintf(f, "%s%u", i ? "," : "", out[i]);
+          fprintf(f, "]}\n");
+          fclose(f);
+        }
+      }
       fprintf(stderr, "spec: wall %.2f ms / round (other %.2f); all-candidates-accepted %u rounds; accepted hist", wall / rounds,
               wall / rounds - (st.draft_ms + st.verify_ms) / rounds, st.full);
       for (uint32_t i = 0; i <= hy4::MAXM; i++) fprintf(stderr, " %u", st.acc_hist[i]);

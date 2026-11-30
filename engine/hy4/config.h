@@ -63,6 +63,7 @@ struct Config {
 
   // Sampling
   float min_p = float(env_f("HY4_MIN_P", 0.02));
+  float tol = float(env_f("HY4_TOL", 0.0));  // EXPERIMENT: near-tie draft acceptance on verify rows (not exact)
 
   // Engram I/O & residency
   bool eng_warm = env_b("HY4_ENG_WARM", true);
