@@ -25,8 +25,9 @@ int main(int argc, char** argv) {
               "  %s <pack> vtest                  # verify M=1 vs M=5 bit-exactness\n"
               "  %s <pack> bench <n_ctx> <n_gen>  # decode speed benchmark\n"
               "  %s <pack> gen <ids.bin> <n_gen>  # greedy generation from int32 ids.bin\n"
+              "  %s <pack> score <ids.bin> <out.f16> [n_prefill]  # every position's logits (f16), for KL\n"
               "Env: INK_CAP=32768  INK_PASSES=3\n",
-              argv[0], argv[0], argv[0], argv[0]);
+              argv[0], argv[0], argv[0], argv[0], argv[0]);
       return 1;
     }
     std::string pack = argv[1];
@@ -485,6 +486,46 @@ int main(int argc, char** argv) {
       if (check) printf("jspec exact check: %u/%u tokens match plain single-lane decode (%s)\n", match, nl * n_gen,
                         match == nl * n_gen ? "100% EXACT" : "MISMATCH");
       return (!check || match == nl * n_gen) ? 0 : 1;
+    }
+
+    if (cmd == "score") {
+      // score <ids.bin> <out.f16> [n_prefill]: logits for every position, f16 [T][vocab_valid], for KL against
+      // the f32 reference (inkling2/ref). Positions < n_prefill go through chunked prefill exactly as serving
+      // does (MP-row chunks; their rows are written as zeros so the file keeps one row per position); the rest
+      // go through the decode/verify path, MAXM rows per step, on the KV cache that prefill built.
+      if (argc < 5) mtl::die("score <ids.bin> <out.f16> [n_prefill]");
+      const auto ids = read_ids_bin(argv[3]);
+      const size_t np = argc > 5 ? std::min<size_t>(size_t(atoi(argv[5])), ids.size()) : 0;
+      FILE* f = fopen(argv[4], "wb");
+      if (!f) mtl::die("score: cannot open output");
+      M.reset();
+      const size_t V = M.vocab_valid;
+      double pf_ms = 0;
+      for (size_t i = 0; i < np; i += ink2::MP) {
+        const std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(np, i + ink2::MP));
+        double ms = 0;
+        M.step(c, &ms);
+        pf_ms += ms;
+      }
+      const std::vector<__fp16> zero(V, __fp16(0.0f));
+      for (size_t i = 0; i < np; i++) fwrite(zero.data(), 2, V, f);
+      unsigned long long xh = 1469598103934665603ull;  // FNV-1a over the f32 logits, for bit-identity checks
+      std::vector<float> lg;
+      std::vector<__fp16> h;
+      for (size_t i = np; i < ids.size(); i += ink2::MAXM) {
+        const std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(ids.size(), i + ink2::MAXM));
+        lg.clear();
+        M.step_all(c, &lg);
+        if (lg.size() != c.size() * V) mtl::die("score: unexpected logits size");
+        for (size_t j = 0; j < lg.size() * 4; j++) { xh ^= ((const unsigned char*)lg.data())[j]; xh *= 1099511628211ull; }
+        h.resize(lg.size());
+        for (size_t j = 0; j < lg.size(); j++) h[j] = __fp16(lg[j]);
+        fwrite(h.data(), 2, h.size(), f);
+      }
+      fclose(f);
+      fprintf(stderr, "scored %zu tokens (%zu by chunked prefill, %.1f ms GPU), vocab %zu, logits hash %016llx\n",
+              ids.size(), np, pf_ms, V, xh);
+      return 0;
     }
 
     if (cmd == "lgdump") {
