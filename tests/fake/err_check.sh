@@ -5,7 +5,7 @@ PACK=${2:-${OPUS_PACK:-$HOME/opus/pack}}
 PY=${PYTHON:-python3}
 mkdir -p /tmp/hcb/fake/bin /tmp/hcb/fake/src
 cp "$(dirname "$0")/fake_engine.py" /tmp/hcb/fake/bin/opus && chmod +x /tmp/hcb/fake/bin/opus
-"$PY" "$S" --pack "$PACK" \
+DANKATTN_CRASH_MAX=${DANKATTN_CRASH_MAX:-10} "$PY" "$S" --pack "$PACK" \
   --engine /tmp/hcb/fake/bin/opus --port 8399 --cap 4096 > /tmp/hcb/fake/server.log 2>&1 < /dev/null &
 fe=$!
 for i in $(seq 1 60); do curl -sf -m 1 localhost:8399/v1/models >/dev/null && break; sleep 0.5; done
@@ -29,11 +29,27 @@ req "bad max_tokens -> 400"          "{$M,\"max_tokens\":-5}"
 req "bad top_p -> 400"               "{$M,\"top_p\":1.5}"
 req "negative seed ok"               "{$M,\"max_tokens\":20,\"seed\":-1}"
 req "no messages -> 400"             "{\"max_tokens\":20}"
-req "engine crash -> 503"            "{$M,\"max_tokens\":9}"
-printf '%-34s ' "health right after";  curl -s localhost:8399/health; echo
+# engine crashes mid-request: held, resumed on the restarted engine, same text as "plain ok" (see fake_engine.py)
+req "crash -> resumed (non-stream)"  "{$M,\"max_tokens\":9}"
+req "crash -> resumed (stream)"      "{$M,\"max_tokens\":9,\"stream\":true}"
+req "crashes twice -> error"         "{$M,\"max_tokens\":11}"
+req "arrives during restart -> waits" "{$M,\"max_tokens\":20}"
+printf '%-34s ' "resumed usage"; curl -s -m 20 localhost:8399/v1/chat/completions -H 'content-type: application/json' -d "{$M,\"max_tokens\":9}" | grep -o '"usage".*'
+printf '%-34s ' "client leaves while held"
+curl -s -m 1 -o /dev/null -w '%{http_code}\n' localhost:8399/v1/chat/completions -H 'content-type: application/json' -d "{$M,\"max_tokens\":9}"
 for i in $(seq 1 20); do curl -sf -m 1 localhost:8399/v1/models >/dev/null && break; sleep 0.5; done
-printf '%-34s ' "health after restart"; curl -s localhost:8399/health; echo
-req "plain ok after restart"         "{$M,\"max_tokens\":20}"
-printf '%-34s ' "load after"; curl -s localhost:8399/v1/load | grep -o '"running":[0-9]*'
+sleep 1
+printf '%-34s ' "health after restarts"; curl -s localhost:8399/health; echo
+req "plain ok after restarts"        "{$M,\"max_tokens\":20}"
+printf '%-34s ' "load after"; curl -s localhost:8399/v1/load | grep -o '"running":[0-9]*,"waiting":[0-9]*'; echo
+printf '%-34s ' "resumed counter"; curl -s localhost:8399/metrics | grep -E '^dankattn_requests_(resumed|errors)'| tr '\n' ' '; echo
 kill $fe; wait $fe 2>/dev/null
 grep -iE "Traceback|Error" /tmp/hcb/fake/server.log | head -5
+grep -E "holding|resuming" /tmp/hcb/fake/server.log
+# resume off: the old behaviour (crash -> 503)
+DANKATTN_RESUME=0 "$PY" "$S" --pack "$PACK" \
+  --engine /tmp/hcb/fake/bin/opus --port 8399 --cap 4096 > /tmp/hcb/fake/server0.log 2>&1 < /dev/null &
+fe=$!
+for i in $(seq 1 60); do curl -sf -m 1 localhost:8399/v1/models >/dev/null && break; sleep 0.5; done
+req "DANKATTN_RESUME=0: crash -> 503" "{$M,\"max_tokens\":9}"
+kill $fe; wait $fe 2>/dev/null

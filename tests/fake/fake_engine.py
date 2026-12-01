@@ -4,13 +4,18 @@ opus_server.py's error handling without a GPU. Behaviour by request:
   prompt + 8 > cap        -> refused like the engine: "prompt of N tokens exceeds the context capacity of CAP"
   start_group flag        -> refused: "group 1: 1 of 2 members arrived"
   max_tokens == 7         -> two tokens, then an error record (engine failure mid-stream)
-  max_tokens == 9         -> one token, then the process exits (engine crash: the front end restarts it)
+  max_tokens == 9         -> one token, then the process exits (engine crash: the front end restarts it
+                             and resumes the request with max_new 8 and the token appended to the prompt)
+  max_tokens == 11 / 10   -> one token, then exit; the resumed request (max_new 10) exits again (a request
+                             that crashes the engine every time: it must fail, not loop)
+  prompt ends with TOKENS[0] (a resumed request) -> the rest of TOKENS, so a crash + resume streams the
+                             same text as an uninterrupted request
   max_tokens == 3         -> three tokens, END with the length flag (reply cut at the capacity)
   otherwise               -> three tokens, then the END stats record
 Sends the ready record first, as the engine does after its warm-up."""
-import struct, sys
+import os, struct, sys
 
-cap = int(sys.argv[3])
+cap = int(sys.argv[3]) if len(sys.argv) > 3 else int(os.environ.get("HY4_CAP", "4096"))  # opus: argv; hy4: env
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 TOKENS = [9707, 11, 1879]  # any ids; the front end only decodes them
 
@@ -56,14 +61,17 @@ while True:
         err(rid, f"prompt of {n} tokens exceeds the context capacity of {cap}")
     elif flags & 2:
         err(rid, "group 1: 1 of 2 members arrived")
-    elif max_new == 9:
+    elif max_new == 9 or max_new == 11:
         tok(rid, TOKENS[0]); out.flush()
+        sys.exit(3)
+    elif max_new == 10:
         sys.exit(3)
     elif max_new == 7:
         tok(rid, TOKENS[0]); tok(rid, TOKENS[1]); out.flush()
         err(rid, "engine exited")
     else:
-        for t in TOKENS:
+        toks = TOKENS[1:] if n and ids[-1] == TOKENS[0] else TOKENS
+        for t in toks:
             tok(rid, t)
-        out.write(struct.pack("<II6I2f", rid, 0xFFFFFFFF, 0, n, len(TOKENS), 1, 0, 1 if max_new == 3 else 0, 1.0, 2.0))
+        out.write(struct.pack("<II6I2f", rid, 0xFFFFFFFF, 0, n, len(toks), 1, 0, 1 if max_new == 3 else 0, 1.0, 2.0))
         out.flush()

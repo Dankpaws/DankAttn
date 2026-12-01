@@ -80,10 +80,20 @@ def read_exact(f, n):
 
 
 class EngineProc:
-    """Supervises a DankAttn engine subprocess and multiplexes its OPUS/OPCX binary stream."""
+    """Supervises a DankAttn engine subprocess and multiplexes its OPUS/OPCX binary stream.
+
+    Stream resume: when the engine exits mid-request, a plain request (no group, no constrained decoding)
+    is not failed. The front end keeps its prompt and the tokens already streamed, and once the restarted
+    engine is ready it resubmits prompt + streamed tokens under the same rid, with the same seed and the
+    remaining max_new / thinking budget. The client sees a pause, then the stream continues. Sampling is
+    keyed by (seed, position), so the continuation draws from the same distribution; it is not guaranteed
+    byte-identical to the uninterrupted run, because the streamed tokens are re-prefilled (prefill and
+    decode kernels differ in the last bits). Each request resumes at most DANKATTN_RESUME times (default 1,
+    0 = off), so a request that crashes the engine on its own fails on the second crash instead of looping."""
 
     CRASH_WINDOW_S = 300
-    CRASH_MAX = 3
+    CRASH_MAX = max(1, int(os.environ.get("DANKATTN_CRASH_MAX", "3")))
+    RESUME_MAX = max(0, int(os.environ.get("DANKATTN_RESUME", "1")))
 
     def __init__(self, cmd, env=None, default_stops=(), think_end=0, think_force=(), idle_unload_s=0):
         self.cmd = list(cmd)
@@ -100,6 +110,8 @@ class EngineProc:
         self._wake_req = False
         self.last_active = time.monotonic()
         self.streams = {}
+        self.reqs = {}        # rid -> resumable request record (guarded by streams_lock)
+        self.pending = []     # rids waiting for the restarted engine (guarded by streams_lock)
         self.rids = itertools.count(1)
         self.engine = None
         self.state = {"state": "starting", "restarts": 0, "pid": 0, "since": time.time(), "idle_unload_s": self.idle_unload_s}
@@ -110,6 +122,7 @@ class EngineProc:
             "generated_tokens_total": 0, "spec_rounds_total": 0, "accepted_drafts_total": 0,
             "prefill_ms_total": 0.0, "wall_ms_total": 0.0,
             "last_decode_tps": 0.0, "last_prefill_tps": 0.0,
+            "requests_resumed_total": 0,
         }
         threading.Thread(target=self._supervise, daemon=True).start()
         if self.idle_unload_s > 0:
@@ -173,6 +186,10 @@ class EngineProc:
                         self.last_active = time.monotonic()
                         self.state_cv.notify_all()
                     print(f"dankattn: engine pid {proc.pid} ready", file=sys.stderr, flush=True)
+                    with self.streams_lock:
+                        resume = bool(self.pending)
+                    if resume:
+                        threading.Thread(target=self._resume_pending, daemon=True).start()
                     continue
                 final = w >= 0xFFFFFFFE
                 if w == 0xFFFFFFFF:
@@ -198,8 +215,18 @@ class EngineProc:
                     item = w
                 with self.streams_lock:
                     cb = self.streams.pop(rid, None) if final else self.streams.get(rid)
+                    rec = self.reqs.pop(rid, None) if final else self.reqs.get(rid)
+                    if rec is not None and isinstance(item, int):
+                        rec["gen"].append(item)
+                        if rec["thinking"]:
+                            if item == self.think_end:
+                                rec["thinking"] = False
+                            else:
+                                rec["nthink"] += 1
                 if final:
                     self.last_active = time.monotonic()
+                    if rec is not None and rec["resumes"] and "prompt" in item:
+                        item = self._resumed_stats(rec, item)
                 if cb:
                     cb(item)
         except (EOFError, struct.error, OSError, ValueError):
@@ -208,11 +235,71 @@ class EngineProc:
             if not self._sleep_req:
                 self.state["state"] = "down"
             self.state_cv.notify_all()
+        dead, held = [], []
         with self.streams_lock:
-            dead = list(self.streams.values())
-            self.streams.clear()
+            for rid, cb in list(self.streams.items()):
+                rec = self.reqs.get(rid)
+                if (rec is not None and not self._sleep_req and rec["resumes"] < self.RESUME_MAX
+                        and len(rec["gen"]) < rec["max_new"]):
+                    if rid not in self.pending:
+                        self.pending.append(rid)
+                    held.append(rid)
+                else:
+                    dead.append(cb)
+                    del self.streams[rid]
+                    self.reqs.pop(rid, None)
+        if held:
+            print(f"dankattn: engine exited with {len(held)} request(s) in flight; holding them to resume "
+                  f"after the restart (rids {held})", file=sys.stderr, flush=True)
         for cb in dead:
             cb({"error": "engine exited"})
+
+    def _resumed_stats(self, rec, item):
+        """Final stats of a resumed request, counted from its original submission."""
+        item = dict(item)
+        n_prompt = len(rec["ids"])
+        item["generated"] = len(rec["gen"])
+        item["prompt"] = n_prompt
+        item["reused"] = min(item["reused"], n_prompt)
+        item["wall_ms"] = (time.monotonic() - rec["t0"]) * 1000.0
+        item["resumed"] = rec["resumes"]
+        return item
+
+    def _resume_pending(self):
+        """Resubmit the requests held when the engine exited, to the restarted engine."""
+        while True:
+            with self.streams_lock:
+                if not self.pending:
+                    return
+                rid = self.pending.pop(0)
+                rec = self.reqs.get(rid)
+                cb = self.streams.get(rid)
+                if rec is None or cb is None:
+                    continue
+                rec["resumes"] += 1
+                gen = list(rec["gen"])
+                budget = 0
+                if rec["think_budget"] and rec["thinking"]:
+                    # the engine counts the budget per submission; 1 is the floor so the flag stays meaningful
+                    budget = max(1, rec["think_budget"] - rec["nthink"])
+                pkt = self._pack(
+                    rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
+                    rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
+                    rec["min_p"], rec["vision_imgs"], rec["top_logprobs"],
+                )
+            with self.load_lock:
+                self.metrics["requests_resumed_total"] += 1
+            print(f"dankattn: resuming rid {rid} after {len(gen)} streamed tokens "
+                  f"(prompt {len(rec['ids'])}, remaining {rec['max_new'] - len(gen)})", file=sys.stderr, flush=True)
+            try:
+                with self.write_lock:
+                    self.engine.stdin.write(pkt)
+                    self.engine.stdin.flush()
+            except (OSError, ValueError):
+                with self.streams_lock:
+                    self.streams.pop(rid, None)
+                    self.reqs.pop(rid, None)
+                cb({"error": "engine exited"})
 
     def _idle_watchdog(self):
         poll = min(5.0, max(0.5, self.idle_unload_s / 4.0))
@@ -251,8 +338,9 @@ class EngineProc:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise Unavailable(self.state["state"])
-                if self.state["state"] == "down" and not self._wake_req:
+                if self.state["state"] == "down" and not self._wake_req and not self.RESUME_MAX:
                     raise Unavailable("down")
+                # with resume on, "down" is the supervisor's restart gap: wait for it like for "starting"
                 self.state_cv.wait(timeout=min(rem, 1.0))
             self.last_active = time.monotonic()
 
@@ -301,17 +389,41 @@ class EngineProc:
         for t in extra_stops:
             if t not in stops:
                 stops.append(t)
-        req = struct.pack("<III", 0x5355504F, rid, len(ids)) + struct.pack(f"<{len(ids)}I", *ids)
-        flags = (
+        flags_base = (
             (1 if (spec and not constrained) else 0)
             | (2 if group else 0)
-            | (4 if think_budget else 0)
             | (8 if strict else 0)
             | (16 if min_p is not None else 0)
             | (32 if vision_imgs else 0)
             | (64 if constrained else 0)
             | (128 if top_logprobs is not None else 0)
         )
+        req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
+                         group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs)
+        with self.streams_lock:
+            self.streams[rid] = cb
+            if self.RESUME_MAX and not group and not constrained:
+                self.reqs[rid] = dict(
+                    ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
+                    top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
+                    top_logprobs=top_logprobs, gen=[], thinking=bool(think_budget), nthink=0, resumes=0,
+                    t0=time.monotonic(),
+                )
+        try:
+            with self.write_lock:
+                self.engine.stdin.write(req)
+                self.engine.stdin.flush()
+        except (OSError, ValueError):
+            with self.streams_lock:
+                self.streams.pop(rid, None)
+                self.reqs.pop(rid, None)
+            raise Unavailable("engine exited")
+        return rid
+
+    def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
+              group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs):
+        """Encode one OPUS request record."""
+        req = struct.pack("<III", 0x5355504F, rid, len(ids)) + struct.pack(f"<{len(ids)}I", *ids)
         req += struct.pack("<III", max_new, flags, len(stops)) + struct.pack(f"<{len(stops)}I", *stops)
         req += struct.pack("<ffIQ", temp, top_p, top_k, seed)
         if group:
@@ -332,17 +444,7 @@ class EngineProc:
             req = b"".join(parts)
         if top_logprobs is not None:
             req += struct.pack("<I", max(0, min(20, int(top_logprobs))))
-        with self.streams_lock:
-            self.streams[rid] = cb
-        try:
-            with self.write_lock:
-                self.engine.stdin.write(req)
-                self.engine.stdin.flush()
-        except (OSError, ValueError):
-            with self.streams_lock:
-                self.streams.pop(rid, None)
-            raise Unavailable("engine exited")
-        return rid
+        return req
 
     def send_mask(self, rid, allowed_ids):
         """Send an OPMK allowed-token-ID list for a constrained-decoding request."""
@@ -372,6 +474,17 @@ class EngineProc:
         with self.streams_lock:
             if rid not in self.streams:
                 return
+            if rid in self.pending:
+                # held for resume: nothing in the engine to cancel; end the request here
+                self.pending.remove(rid)
+                cb = self.streams.pop(rid)
+                rec = self.reqs.pop(rid)
+            else:
+                cb = None
+        if cb is not None:
+            cb(self._resumed_stats(rec, dict(reused=0, prompt=0, generated=0, rounds=0, accepted=0,
+                                             length=False, prefill_ms=0.0, wall_ms=0.0)))
+            return
         try:
             with self.write_lock:
                 self.engine.stdin.write(struct.pack("<II", 0x5843504F, rid))
@@ -748,6 +861,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             f'dankattn_requests_waiting{{model="{model_id}"}} {snap["requests_waiting"]}',
             f'dankattn_requests_total{{model="{model_id}"}} {snap["requests_total"]}',
             f'dankattn_requests_errors_total{{model="{model_id}"}} {snap["requests_errors"]}',
+            f'dankattn_requests_resumed_total{{model="{model_id}"}} {snap["requests_resumed_total"]}',
             f'dankattn_prompt_tokens_total{{model="{model_id}"}} {snap["prompt_tokens_total"]}',
             f'dankattn_reused_prompt_tokens_total{{model="{model_id}"}} {snap["reused_prompt_tokens_total"]}',
             f'dankattn_generated_tokens_total{{model="{model_id}"}} {snap["generated_tokens_total"]}',
@@ -942,6 +1056,7 @@ def make_usage(st: dict, n_reasoning: int) -> dict:
             "wall_ms": round(st["wall_ms"], 1),
             "spec_rounds": st["rounds"],
             "accepted_drafts": st["accepted"],
+            **({"resumed": st["resumed"]} if st.get("resumed") else {}),
         },
     }
 
