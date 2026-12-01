@@ -1,0 +1,77 @@
+# Install and tuning
+
+Back to the [README](../README.md).
+
+## Quick Install (Apple Silicon)
+
+Install the `dankattn` CLI, Python front-end environment, and Metal 4 engine binaries (~4 seconds to compile locally with Xcode Command Line Tools):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
+```
+
+Then pull a pre-packed model from Hugging Face and start the OpenAI-compatible server:
+
+```sh
+# Inkling-2-Mini (~19 GB, runs on 32 GB+ Apple Silicon)
+dankattn pull inkling2
+dankattn run inkling2            # foreground (Ctrl-C to stop)
+# or background daemon:
+dankattn serve inkling2 start
+dankattn serve inkling2 smoke
+
+# Hy4-flash (220B MoE, 96 GB+ Apple Silicon)
+dankattn pull hy4
+dankattn run hy4
+
+# ERNIE-5.5-Flash-Preview (512-expert MoE, 256k ctx, 96 GB+ Apple Silicon)
+dankattn pull ernie55
+dankattn run ernie55
+```
+
+`dankattn` inspects your Mac's unified memory and prints the exact profile it selects at startup — it never throttles speed, and any explicit flag or `INK_*` / `HY4_*` / `E5_*` env var overrides it:
+
+| Unified RAM | Auto-sized `inkling2` profile | Notes |
+| :--- | :--- | :--- |
+| **64 GB+** | `cap=131072`, `lanes=8`, `side_cap=16384` | Full 8-lane Studio profile (`:8x-fast`, `:4x-select`, ~33.4 GB) |
+| **48 GB** | `cap=131072`, `lanes=4`, `side_cap=16384` | 4-lane Split-KV (`:4x-fast`, `:4x-select`, ~29 GB) |
+| **32 GB** | `cap=131072`, `lanes=1` | Full 128k context (~23.8 GB); for 4-lane `:4x-fast` pass `--lanes 4 --cap 32768 --side-cap 8192` |
+
+Useful commands:
+- `dankattn doctor` — verify chip, RAM, `iogpu.wired_limit_mb`, toolchain, downloaded packs, and auto-sized profiles.
+- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request.
+- `dankattn update` — pull the latest release and rebuild installed binaries (~4 seconds).
+
+## Requirements
+
+- **Hardware**: Apple Silicon with Metal 4 / `MetalPerformancePrimitives` (`mpp::tensor_ops` cooperative `matmul2d`). Developed and benchmarked on an **M5 Ultra Mac Studio (96 GB)** and **Base M5 MacBook Pro (32 GB)**. Other Apple Silicon chips with Metal 4 support should work.
+- **OS & toolchain**: macOS with Metal 4.0 support and Xcode Command Line Tools (`clang++` with C++20 and Objective-C++ ARC).
+- **Memory**:
+  - For **Inkling-2-Mini (`pack-inkling2-mini-w8`)**: ~20.1 GB mapped weights (including the DFlash2 overlay; ~19.9 GB with DSpark) plus ~1.30 GB GPU state at `cap=32k` (~3.3 GB at `cap=128k`), fitting comfortably on a **32 GB MacBook Pro**.
+  - For **Hy4 (`pack-v4-h128-w6`)**: ~87.4 GB mapped weights (`86.6 GB` wired with optional `--revision dfly2-b6` + `HY4_DFLY_UNWIRED=1`) plus ~5.0–6.5 GB wired GPU state for 4 concurrent lanes, plus fast local NVMe for the 36.9 GiB `u4_g32` Engram table (~119 GB total on disk; legacy `pack-g64-gptq-v3` with 59.0 GiB FP8 Engram remains available as `hy4-v3`).
+  - For **ERNIE-5.5-Flash-Preview (`pack-ernie55-w2-g32-w8attn`)**: `85.51 GiB` mapped weights plus `2.03 GiB` wired GPU state at `cap=262144` (`87.54 GiB` total; requires `iogpu.wired_limit_mb=90112` on 96 GB Apple Silicon).
+- **Wired memory limit**: macOS defaults can cap wired GPU memory below what a 90+ GB model needs. The engine checks `iogpu.wired_limit_mb` at startup and prints the exact `sysctl` command if your limit is too low:
+  ```sh
+  sudo sysctl iogpu.wired_limit_mb=<MB>
+  ```
+- **Python (front end only)**: Python 3.11+ with the packages in `requirements.txt`.
+
+
+## Pre-packed weights
+
+`dankattn pull` downloads these for you:
+
+- Inkling-2-Mini: [`Dankpaws/Inkling-2-Mini-DankAttn-w8`](https://huggingface.co/Dankpaws/Inkling-2-Mini-DankAttn-w8)
+- Hy4-flash: [`Dankpaws/Hy4-flash-DankAttn-v4-h128-w6`](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-v4-h128-w6) (optional `--revision dfly2-b6` drafter branch; legacy [`Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3`](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3))
+- ERNIE-5.5-Flash-Preview: [`Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32`](https://huggingface.co/Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32)
+
+## Updating
+
+```sh
+dankattn update
+# or inside a git clone:
+sh update.sh
+```
+
+`dankattn update` (wrapping `update.sh`) runs `git pull --ff-only`, updates `.venv` if `requirements.txt` changed, and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
+
