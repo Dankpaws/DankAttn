@@ -1,5 +1,5 @@
 """Shared engine supervision, binary framing, prefix splicing, and OpenAI HTTP helpers for DankAttn front ends."""
-import asyncio, hmac, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
+import asyncio, collections, concurrent.futures, hmac, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
 import jinja2
 import numpy as np
@@ -527,6 +527,10 @@ class EngineProc:
             raise Unavailable("engine exited")
         return rid
 
+    async def submit_async(self, *args, **kwargs):
+        """Offload ensure_awake(), packet packing, and stdin.write() off the asyncio event loop."""
+        return await asyncio.to_thread(self.submit, *args, **kwargs)
+
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
               group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None):
         """Encode one OPUS request record."""
@@ -996,7 +1000,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
             return bad_request("messages must be a non-empty list")
         try:
-            ids = tok.encode(render_fn(body), add_special_tokens=False).ids
+            ids = await asyncio.to_thread(lambda: tok.encode(render_fn(body), add_special_tokens=False).ids)
         except BadRequest as e:
             return bad_request(str(e))
         except jinja2.exceptions.TemplateError as e:
@@ -1020,13 +1024,13 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         prompt_text = None
         if isinstance(raw_prompt, str):
             prompt_text = raw_prompt
-            ids = tok.encode(raw_prompt, add_special_tokens=False).ids
+            ids = await asyncio.to_thread(lambda: tok.encode(raw_prompt, add_special_tokens=False).ids)
         elif isinstance(raw_prompt, list) and raw_prompt:
             if all(isinstance(x, int) and not isinstance(x, bool) for x in raw_prompt):
                 ids = list(raw_prompt)
             elif len(raw_prompt) == 1 and isinstance(raw_prompt[0], str):
                 prompt_text = raw_prompt[0]
-                ids = tok.encode(raw_prompt[0], add_special_tokens=False).ids
+                ids = await asyncio.to_thread(lambda: tok.encode(raw_prompt[0], add_special_tokens=False).ids)
             elif len(raw_prompt) == 1 and isinstance(raw_prompt[0], list) and all(isinstance(x, int) and not isinstance(x, bool) for x in raw_prompt[0]):
                 ids = list(raw_prompt[0])
             else:
@@ -1094,11 +1098,17 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             )
             return eid, q
 
+        lanes = []
         try:
-            lanes = [_submit_one(i) for i in range(n_choices)]
+            for i in range(n_choices):
+                lanes.append(await asyncio.to_thread(_submit_one, i))
         except Unavailable as e:
+            for eid, _ in lanes:
+                eng.cancel(eid)
             return unavailable(str(e))
         except struct.error as e:
+            for eid, _ in lanes:
+                eng.cancel(eid)
             return bad_request(f"request does not fit the engine protocol: {e}")
 
         def _cmpl_chunk(choice_obj, usage=None):
@@ -1310,10 +1320,14 @@ def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_t
 
 _MASKER_CACHE: dict[int, VocabMasker] = {}
 _MASKER_LOCK = threading.Lock()
+_MASK_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="dankattn-mask")
 
 
 def get_vocab_masker(tok) -> VocabMasker:
     key = id(tok)
+    m = _MASKER_CACHE.get(key)
+    if m is not None:
+        return m
     with _MASKER_LOCK:
         m = _MASKER_CACHE.get(key)
         if m is None:
@@ -1322,14 +1336,26 @@ def get_vocab_masker(tok) -> VocabMasker:
         return m
 
 
+async def get_vocab_masker_async(tok) -> VocabMasker:
+    """Return the cached VocabMasker without blocking the asyncio event loop on cold build."""
+    m = _MASKER_CACHE.get(id(tok))
+    if m is not None:
+        return m
+    return await asyncio.to_thread(get_vocab_masker, tok)
+
+
 class ConstrainedDriver:
-    """Drives OPMK token-level JSON-schema masks and OPFF jump-forward spans from the demux thread."""
+    """Drives OPMK token-level JSON-schema masks and OPFF jump-forward spans off the demux thread.
+
+    Events from start() and on_token() are queued per driver and drained in strict FIFO order on
+    _MASK_POOL so expensive VocabMasker scans never stall _demux for other concurrent lanes.
+    """
 
     def __init__(self, eng: EngineProc, tok, rf: dict, eos_ids: tuple[int, ...], thinking: bool = False,
-                 think_close: str = "", allow_ff: bool = True):
+                 think_close: str = "", allow_ff: bool = True, masker: VocabMasker | None = None):
         self.eng = eng
         self.tok = tok
-        self.masker = get_vocab_masker(tok)
+        self.masker = masker if masker is not None else get_vocab_masker(tok)
         self.dfa = JsonSchemaDFA(rf.get("schema"))
         self.eos_ids = tuple(int(x) for x in eos_ids if x is not None)
         self.in_think = bool(thinking and think_close)
@@ -1338,9 +1364,13 @@ class ConstrainedDriver:
         self._think_buf = ""
         self._skip_ff = 0
         self.rid: int | None = None
+        self._q: collections.deque = collections.deque()
+        self._qlock = threading.Lock()
+        self._running = False
+        self._closed = False
 
     def _send_next(self):
-        if self.rid is None:
+        if self.rid is None or self._closed:
             return
         if self.allow_ff:
             fp = self.dfa.forced_prefix()
@@ -1354,17 +1384,18 @@ class ConstrainedDriver:
                     self.dfa.feed(fp)
                     self._skip_ff += len(ff_ids)
                     self.eng.send_ff(self.rid, ff_ids)
-        self.eng.send_mask(self.rid, self.masker.allowed_ids(self.dfa, self.eos_ids))
+        if not self._closed:
+            self.eng.send_mask(self.rid, self.masker.allowed_ids(self.dfa, self.eos_ids))
 
-    def start(self, rid: int):
+    def _handle_start(self, rid: int):
         self.rid = rid
         if self.in_think:
             self.eng.send_mask(rid, ())
         else:
             self._send_next()
 
-    def on_token(self, tok_id: int):
-        if self.rid is None:
+    def _handle_token(self, tok_id: int):
+        if self.rid is None or self._closed:
             return
         if self._skip_ff > 0:
             self._skip_ff -= 1
@@ -1387,6 +1418,45 @@ class ConstrainedDriver:
             return
         self.dfa.feed(piece)
         self._send_next()
+
+    def _drain(self):
+        while True:
+            with self._qlock:
+                if self._closed or not self._q:
+                    self._q.clear()
+                    self._running = False
+                    return
+                kind, val = self._q.popleft()
+            try:
+                if kind == 0:
+                    self._handle_start(val)
+                else:
+                    self._handle_token(val)
+            except Exception as e:
+                print(f"dankattn: constrained driver error on rid {self.rid}: {e}", file=sys.stderr, flush=True)
+                self.close()
+                return
+
+    def _enqueue(self, kind: int, val: int):
+        with self._qlock:
+            if self._closed:
+                return
+            self._q.append((kind, val))
+            if self._running:
+                return
+            self._running = True
+        _MASK_POOL.submit(self._drain)
+
+    def start(self, rid: int):
+        self._enqueue(0, rid)
+
+    def on_token(self, tok_id: int):
+        self._enqueue(1, tok_id)
+
+    def close(self):
+        with self._qlock:
+            self._closed = True
+            self._q.clear()
 
 
 def format_logprob_entry(tok, tok_id: int, lp: float, tops) -> dict:

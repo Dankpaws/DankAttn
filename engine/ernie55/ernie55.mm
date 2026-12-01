@@ -187,16 +187,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       b = http_get_buffer(C.dev, dir + "/" + fn, len);
     } else {
       std::string p = dir + "/" + fn;
-      int fd = open(p.c_str(), O_RDONLY);
-      if (fd < 0) mtl::die(("open " + p).c_str());
-      struct stat st;
-      fstat(fd, &st);
-      len = (size_t(st.st_size) + 16383) & ~size_t(16383);
-      void* m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
-      close(fd);
-      if (m == MAP_FAILED) mtl::die(("mmap " + p).c_str());
-      b = [C.dev newBufferWithBytesNoCopy:m length:len options:MTLResourceStorageModeShared deallocator:nil];
-      if (!b) mtl::die(("nocopy " + p).c_str());
+      b = dankattn::mmap_file(C.dev, p, len, MAP_SHARED);
     }
     [rs addAllocation:b];
     files.push_back(b);
@@ -399,6 +390,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     mtl4.add_buffers(C.made);
     fprintf(stderr, "ernie55: Metal 4 command encoding enabled (DANKATTN_MTL4=1, %zu tracked bufs)\n", C.made.size());
   }
+  residency.start({rs, mtl4.own_rs}, dankattn::env_i("E5_RESIDENCY_MS", 1000));
 
   // Load Metal sources
   const std::string root = mtl::tree_root();
@@ -409,6 +401,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   fprintf(stderr, "ernie55 loaded: %u layers, cap=%u, weights=%.2f GiB, state=%.2f GiB (%.0f ms)\n",
           nL, cap, mapped_bytes / double(1024.0 * 1024 * 1024),
           state_bytes / double(1024.0 * 1024 * 1024), ms);
+  mtl::check_wired_limit(mapped_bytes + C.allocated, C.dev);
 }
 
 id<MTLComputePipelineState> Model::e5_pipe(const std::string& fn) {
@@ -717,6 +710,7 @@ void Model::dispatch_mmpg_moe(id<MTLComputeCommandEncoder> e, const Lin& w, id<M
 
 const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
                          bool need_logits, bool last_only) {
+  mtl::last_use() = mtl::now_s();
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > PREFILL_M) mtl::die("step M out of range");
   if (need_logits && !last_only && M > MAXM) mtl::die("all_logits requires M <= MAXM");
@@ -725,13 +719,13 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
   memcpy([ids_buf contents], toks.data(), M * 4);
 
   static const int prof = getenv("E5_PROF") ? atoi(getenv("E5_PROF")) : 0;
-  const bool use_m4 = mtl4.enabled && !prof;
+  const bool use_m4 = mtl4.enabled;
   std::map<std::string, double> pt;
   std::vector<id<MTLCommandBuffer>> cbs;
   id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
   double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
   id<MTLComputeCommandEncoder> e = use_m4
-      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr), /*prof=*/(prof > 0))
       : [cb computeCommandEncoder];
 
   static const bool no_barr = getenv("E5_NO_BARR") && atoi(getenv("E5_NO_BARR")) != 0;
@@ -749,6 +743,10 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
   };
   auto mark = [&](const char* tag, int lvl = 1) {
     if (prof < lvl) return;
+    if (use_m4) {
+      mtl4.prof_mark(tag);
+      return;
+    }
     [e endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -1441,9 +1439,24 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
   }
 
   if (use_m4) {
+    if (prof) mtl4.prof_mark("tail");
     double m4_gpu_ms = -1.0;
     mtl4.commit_and_wait(&m4_gpu_ms);
-    if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1e3);
+    if (prof) {
+      mtl4.resolve_prof_marks(pt);
+      double tot = 0;
+      for (auto& kv : pt) tot += kv.second;
+      if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : tot;
+      static int printed = 0;
+      if (printed < 4 || (M == 1 && printed < 6)) {
+        printed++;
+        fprintf(stderr, "[PROF M=%u pos=%u tot=%.2fms]", M, pos, tot);
+        for (auto& kv : pt) fprintf(stderr, " %s=%.1f", kv.first.c_str(), kv.second);
+        fprintf(stderr, "\n");
+      }
+    } else if (gpu_ms) {
+      *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1e3);
+    }
     pos += M;
     return need_logits ? (const float*)[logits_buf contents] : nullptr;
   }

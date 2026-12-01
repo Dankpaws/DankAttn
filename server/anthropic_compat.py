@@ -6,6 +6,7 @@ without any external proxy.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from fastapi import Request
@@ -203,7 +204,7 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             return _anthropic_err(400, "invalid_request_error", "messages must be a list")
         oai = anthropic_to_openai(body, model_id)
         try:
-            ids = tok.encode(render_fn(oai), add_special_tokens=False).ids
+            ids = await asyncio.to_thread(lambda: tok.encode(render_fn(oai), add_special_tokens=False).ids)
         except Exception as e:
             return _anthropic_err(400, "invalid_request_error", str(e))
         return {"input_tokens": len(ids)}

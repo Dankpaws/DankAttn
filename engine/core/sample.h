@@ -21,7 +21,7 @@ inline uint32_t hmix(uint32_t x) {
 inline float gumbel_noise(uint64_t seed, uint32_t pos, uint32_t tok) {
   const uint32_t s0 = uint32_t(seed & 0xFFFFFFFFu), s1 = uint32_t(seed >> 32);
   const uint32_t h = hmix(hmix(hmix(s0 ^ 0x9E3779B9u) ^ s1) ^ hmix(pos * 0x85EBCA6Bu + 0x27d4eb2fu) ^ (tok * 0xC2B2AE35u));
-  const float u = (float(h >> 8) + 0.5f) * (1.0f / 16777216.0f);
+  const float u = (float(h >> 9) + 0.5f) * (1.0f / 8388608.0f);
   return -std::log(-std::log(u));
 }
 

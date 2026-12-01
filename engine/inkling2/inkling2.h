@@ -259,6 +259,7 @@ struct Model {
   std::vector<id<MTLBuffer>> files;
   std::vector<id<MTLBuffer>> mtp_files;
   size_t mapped_bytes = 0;
+  dankattn::ResidencyKeeper residency;
   uint64_t fingerprint = 0;  // pack/layout fingerprint for SSD prefix cache validation
 
   // Weights
@@ -321,9 +322,27 @@ struct Model {
   void save_conv(std::vector<uint8_t>& out) const;
   void rewind(uint32_t c, const std::vector<uint8_t>& conv);
   uint32_t rewind_slack() const { return MP + ring_extra; }
-  // Persistent SSD prefix cache for the active lane (exact KV + sconv + DSpark state, atomic write via .tmp).
+  // Persistent SSD prefix cache for Lane 0 / active lane (exact KV + sconv + DSpark state, atomic write via .tmp).
+  struct PrefixSnap {
+    uint32_t pos = 0, fork_pos = 0, mtp_ctx_pos = 0, cap = 0;
+    std::vector<uint32_t> history;
+    std::vector<LogicalState> S;
+    std::vector<MtpLayer> MtpL;
+    id<MTLBuffer> b_mtp_f_rnn = nil;
+  };
+  struct PrefixLoad {
+    uint32_t pos = 0, mtp_ctx_pos = 0;
+    double ms = 0.0;
+    std::vector<uint32_t> toks;
+    bool ok = false;
+  };
+  PrefixSnap snapshot_prefix(int lane, const std::vector<uint32_t>& history);
+  bool save_prefix_snap(const PrefixSnap& snap, const std::string& path,
+                        double* ms = nullptr, size_t* out_bytes = nullptr) const;
+  void load_prefix_into(const PrefixSnap& target, const std::string& path, PrefixLoad& out) const;
+  uint32_t apply_prefix_load(int lane, PrefixLoad&& lr, std::vector<uint32_t>* out_toks = nullptr);
   bool save_prefix(const std::string& path, const std::vector<uint32_t>& history,
-                   double* ms = nullptr, size_t* out_bytes = nullptr) const;
+                   double* ms = nullptr, size_t* out_bytes = nullptr);
   uint32_t load_prefix(const std::string& path, std::vector<uint32_t>* out_toks = nullptr, double* ms = nullptr);
   static bool prefix_tokens(const std::string& path, uint64_t fp, std::vector<uint32_t>& toks, size_t* bytes = nullptr);
   struct LaneRef {

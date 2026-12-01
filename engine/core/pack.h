@@ -3,6 +3,7 @@
 #include "../mtl.h"
 #import <Foundation/Foundation.h>
 #include <cstdint>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <map>
@@ -11,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace dankattn {
 
@@ -59,6 +61,10 @@ inline id<MTLBuffer> mmap_file(id<MTLDevice> dev, const std::string& path, size_
     mtl::die(("stat " + path).c_str());
   }
   const size_t sz = size_t(st.st_size);
+  if (sz == 0) {
+    close(fd);
+    mtl::die(("empty file " + path).c_str());
+  }
   const size_t pg = size_t(getpagesize());
   const size_t msz = (sz + pg - 1) & ~(pg - 1);
   void* ptr = mmap(nullptr, msz, PROT_READ, map_flags, fd, 0);
@@ -82,5 +88,38 @@ inline double host_now() {
   if (!tb.denom) mach_timebase_info(&tb);
   return double(mach_absolute_time()) * tb.numer / tb.denom / 1e9;
 }
+
+// Periodically refreshes Metal residency sets while the engine is recently active (mtl::keep_warm()).
+// Always guards interval_ms > 0 and cancels timers cleanly on teardown.
+struct ResidencyKeeper {
+  std::vector<dispatch_source_t> timers;
+
+  void start(std::vector<id<MTLResidencySet>> sets, int64_t interval_ms) {
+    const int64_t iv = interval_ms * int64_t(NSEC_PER_MSEC);
+    if (iv <= 0 || sets.empty()) return;
+    std::vector<id<MTLResidencySet>> active;
+    active.reserve(sets.size());
+    for (id<MTLResidencySet> s : sets) if (s) active.push_back(s);
+    if (active.empty()) return;
+    NSArray<id<MTLResidencySet>>* ns_sets = [NSArray arrayWithObjects:active.data() count:active.size()];
+    dispatch_source_t tm = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, iv), uint64_t(iv), uint64_t(iv / 10));
+    dispatch_source_set_event_handler(tm, ^{
+      if (mtl::keep_warm()) {
+        for (id<MTLResidencySet> s in ns_sets) [s requestResidency];
+      }
+    });
+    dispatch_resume(tm);
+    timers.push_back(tm);
+  }
+
+  void stop() {
+    for (dispatch_source_t tm : timers) dispatch_source_cancel(tm);
+    timers.clear();
+  }
+
+  ~ResidencyKeeper() { stop(); }
+};
 
 }  // namespace dankattn

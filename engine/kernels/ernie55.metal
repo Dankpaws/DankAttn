@@ -755,6 +755,7 @@ kernel void e5_dsa_idx_score(device const float* iq_h [[buffer(0)]],
 }
 
 static inline uint e5_fkey(float x) {
+  if (isnan(x)) return 0u;
   uint b = as_type<uint>(x);
   return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
 }

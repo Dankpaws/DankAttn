@@ -250,7 +250,7 @@ struct Model {
   size_t ckpt_bytes() const;
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
-  std::vector<dispatch_source_t> state_timers;  // residency refresh (OPUS_RESIDENCY_MS)
+  dankattn::ResidencyKeeper residency;  // residency refresh (OPUS_RESIDENCY_MS)
   uint32_t cap = 0;        // KV capacity (tokens)
   uint32_t pos = 0;        // tokens already in the cache
   uint32_t conv_par = 0, ple_par = 0;

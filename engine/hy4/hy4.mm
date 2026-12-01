@@ -188,19 +188,11 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     std::string fn = [f UTF8String];
     mtl::check_pack_filename(fn);
     std::string p = dir + "/" + fn;
-    int fd = open(p.c_str(), O_RDONLY);
-    if (fd < 0) mtl::die(("open " + p).c_str());
-    struct stat st;
-    fstat(fd, &st);
-    size_t len = (size_t(st.st_size) + 16383) & ~size_t(16383);
-    void* m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) mtl::die(("mmap " + p).c_str());
-    id<MTLBuffer> b = [C.dev newBufferWithBytesNoCopy:m length:len options:MTLResourceStorageModeShared deallocator:nil];
-    if (!b) mtl::die(("nocopy buffer " + p).c_str());
+    size_t fsz = 0;
+    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, fsz, MAP_SHARED);
     if (text_files.empty() || text_files.count(fi)) {
       [rs addAllocation:b];
-      total += len;
+      total += fsz;
     }
     files.push_back(b);
     fi++;
@@ -858,18 +850,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     mtl4.add_buffers(C.made);
     fprintf(stderr, "hy4: Metal 4 command encoding enabled (DANKATTN_MTL4=1, %zu tracked bufs)\n", C.made.size());
   }
-  {  // macOS drops the wiring soon after the GPU idles; ask again every second while recently used (mtl::keep_warm)
-    const int64_t iv = hy4::cfg().residency_ms * int64_t(NSEC_PER_MSEC);
-    if (iv > 0) {
-      static dispatch_source_t tm;
-      id<MTLResidencySet> srs = slot_rs;
-      id<MTLResidencySet> m4rs = mtl4.own_rs;
-      tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-      dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, iv), uint64_t(iv), uint64_t(iv / 10));
-      dispatch_source_set_event_handler(tm, ^{ if (mtl::keep_warm()) { [rs requestResidency]; if (srs) [srs requestResidency]; if (m4rs) [m4rs requestResidency]; } });
-      dispatch_resume(tm);
-    }
-  }
+  residency.start({rs, slot_rs, mtl4.own_rs}, hy4::cfg().residency_ms);
   for (uint64_t v : {uint64_t(PREFIX_LAYOUT), uint64_t(kv_mode), uint64_t(window), uint64_t(RING), uint64_t(TOKR), uint64_t(nL)}) {
     fingerprint ^= v + 0x9E3779B97F4A7C15ull + (fingerprint << 6) + (fingerprint >> 2);
   }
@@ -2124,8 +2105,10 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     }
     if (l.lsel && pf && !lanes) {  // DFly2 only needs the last prefill row's selection (at row 0 of the 16-row l.lsel)
       if (rc.mtl4_e) {
-        mtl4.copy_buffer(sel, size_t(M - 1) * selmax * 4, l.lsel, 0, size_t(selmax) * 4);
-        mtl4.copy_buffer(nsel, size_t(M - 1) * 4, l.lnsel, 0, 4);
+        mtl4.copy_buffers({
+            {sel, size_t(M - 1) * selmax * 4, l.lsel, 0, size_t(selmax) * 4},
+            {nsel, size_t(M - 1) * 4, l.lnsel, 0, 4},
+        });
       } else {
         if (rc.e) { [rc.e endEncoding]; rc.e = nil; }
         id<MTLBlitCommandEncoder> bl = [rc.cb blitCommandEncoder];
@@ -2482,9 +2465,11 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   const uint32_t MH = M > MAXM ? 1 : M;
   if (M > MAXM) {
     if (use_m4) {
-      mtl4.copy_buffer(h, size_t(M - 1) * HC * H * 4, h, 0, size_t(HC) * H * 4);
-      mtl4.copy_buffer(ynorm_pending ? Yo : y, size_t(M - 1) * H * 4, ynorm_pending ? Yo : y, 0, size_t(H) * 4);
-      mtl4.copy_buffer(post_f, size_t(M - 1) * 16, post_f, 0, 16);
+      mtl4.copy_buffers({
+          {h, size_t(M - 1) * HC * H * 4, h, 0, size_t(HC) * H * 4},
+          {ynorm_pending ? Yo : y, size_t(M - 1) * H * 4, ynorm_pending ? Yo : y, 0, size_t(H) * 4},
+          {post_f, size_t(M - 1) * 16, post_f, 0, 16},
+      });
     } else {
       id<MTLBlitCommandEncoder> bl;
       if (rc.e) { [rc.e endEncoding]; rc.e = nil; }

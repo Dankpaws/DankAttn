@@ -962,11 +962,12 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
     mtl4.init(C.dev);
     g_mtl4 = &mtl4;
     mtl4.add_residency_set(rs);
-    mtl4.add_unwired_buffers(files);
     mtl4.add_heap(scratch_heap);
     mtl4.add_buffers(C.made);
     fprintf(stderr, "inkling2: Metal 4 command encoding enabled (DANKATTN_MTL4=1, %zu tracked bufs)\n", C.made.size());
   }
+  residency.start({rs, mtl4.own_rs}, dankattn::env_i("INK_RESIDENCY_MS", 1000));
+  mtl::check_wired_limit(mapped_bytes + C.allocated, C.dev);
 
   reset();
   // Compute 64-bit FNV-1a fingerprint of pack & KV layout for SSD prefix cache validation.
@@ -1414,19 +1415,20 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
   const bool pf = (M > MAXM);
   if (lanes.empty() || (pf && lanes.size() != 1u)) mtl::die("step: chunked prefill runs one lane at a time");
   // Single-lane paths (prefill) and per-step structural args use lane 0; per-lane ops use lr.pos / lr.S.
+  mtl::last_use() = mtl::now_s();
   const uint32_t pos = *lanes[0].pos;
   memcpy([b_ids contents], ids.data(), M * sizeof(uint32_t));
 
-  const bool use_m4 = mtl4.enabled && (prof == nullptr);
+  const bool use_m4 = mtl4.enabled;
   id<MTLCommandBuffer> cb = use_m4 ? nil : [C.q commandBuffer];
   const double m4_t0 = use_m4 ? dankattn::host_now() : 0.0;
-  const bool conc = (prof == nullptr);
+  const bool conc = use_m4 || (prof == nullptr);
   auto new_enc = [&]() -> id<MTLComputeCommandEncoder> {
     return conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
                 : [cb computeCommandEncoder];
   };
   id<MTLComputeCommandEncoder> enc = use_m4
-      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr))
+      ? mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/(gpu_ms != nullptr), /*prof=*/(prof != nullptr))
       : new_enc();
   // INK_XBAR=n (screen only): n extra empty dispatch + barrier phases after every barrier, to price one phase.
   static const uint32_t xbar = getenv("INK_XBAR") ? uint32_t(atoi(getenv("INK_XBAR"))) : 0u;
@@ -1451,6 +1453,10 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
 
   auto flush_prof = [&](const char* tag) {
     if (!prof) return;
+    if (use_m4) {
+      mtl4.prof_mark(tag);
+      return;
+    }
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -2614,6 +2620,7 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
   if (use_m4) {
     double m4_gpu_ms = -1.0;
     mtl4.commit_and_wait(&m4_gpu_ms);
+    if (prof) mtl4.resolve_prof_marks(*prof);
     if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1000.0);
   } else {
     [enc endEncoding];
@@ -4072,9 +4079,24 @@ bool Model::prefix_tokens(const std::string& path, uint64_t fp, std::vector<uint
   return ok;
 }
 
-bool Model::save_prefix(const std::string& path, const std::vector<uint32_t>& history,
-                        double* ms, size_t* out_bytes) const {
-  if (pos == 0 || fork_pos != 0 || history.size() < pos) return false;
+Model::PrefixSnap Model::snapshot_prefix(int lane, const std::vector<uint32_t>& history) {
+  if (mtl4.enabled) mtl4.wait_pending();
+  use_lane(lane);
+  PrefixSnap snap;
+  snap.pos = pos;
+  snap.fork_pos = fork_pos;
+  snap.mtp_ctx_pos = mtp_ctx_pos;
+  snap.cap = cap;
+  snap.history = history;
+  snap.S = S;
+  snap.MtpL = MtpL;
+  snap.b_mtp_f_rnn = b_mtp_f_rnn;
+  return snap;
+}
+
+bool Model::save_prefix_snap(const PrefixSnap& snap, const std::string& path,
+                             double* ms, size_t* out_bytes) const {
+  if (snap.pos == 0 || snap.fork_pos != 0 || snap.history.size() < snap.pos) return false;
   const double t0 = CFAbsoluteTimeGetCurrent();
   const std::string tmp = path + ".tmp";
   int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
@@ -4082,10 +4104,10 @@ bool Model::save_prefix(const std::string& path, const std::vector<uint32_t>& hi
   FILE* f = fdopen(fd, "wb");
   if (!f) { close(fd); return false; }
 
-  InkPrefixHdr hdr{kInkPrefixMagic, kInkPrefixVer, fingerprint, pos, uint32_t(S.size()),
-                   use_kv8 ? 1u : 0u, has_mtp ? 1u : 0u, mtp_ctx_pos, window};
+  InkPrefixHdr hdr{kInkPrefixMagic, kInkPrefixVer, fingerprint, snap.pos, uint32_t(snap.S.size()),
+                   use_kv8 ? 1u : 0u, has_mtp ? 1u : 0u, snap.mtp_ctx_pos, window};
   bool ok = write_all(f, &hdr, sizeof(hdr)) &&
-            write_all(f, history.data(), size_t(pos) * sizeof(uint32_t));
+            write_all(f, snap.history.data(), size_t(snap.pos) * sizeof(uint32_t));
 
   const size_t c_kv = size_t(nkv) * hd;
   const size_t kv_conv_bytes = 3u * c_kv * sizeof(float);
@@ -4105,37 +4127,37 @@ bool Model::save_prefix(const std::string& path, const std::vector<uint32_t>& hi
     return true;
   };
 
-  for (size_t i = 0; ok && i < S.size(); i++) {
-    const auto& st = S[i];
+  for (size_t i = 0; ok && i < snap.S.size(); i++) {
+    const auto& st = snap.S[i];
     ok = write_all(f, [st.k_conv contents], kv_conv_bytes) &&
          write_all(f, [st.v_conv contents], kv_conv_bytes) &&
          write_all(f, [st.attn_conv contents], h_conv_bytes) &&
          write_all(f, [st.mlp_conv contents], h_conv_bytes);
     if (!ok) break;
     if (L[st.phys_idx].is_local) {
-      ok = write_ring(st.k_cache, pos, st.cap, kv_row_bf16, window) &&
-           write_ring(st.v_cache, pos, st.cap, kv_row_bf16, window);
+      ok = write_ring(st.k_cache, snap.pos, st.cap, kv_row_bf16, window) &&
+           write_ring(st.v_cache, snap.pos, st.cap, kv_row_bf16, window);
     } else if (st.kv8) {
-      ok = write_all(f, [st.k_i8 contents], size_t(pos) * kv_row_i8) &&
-           write_all(f, [st.k_sc contents], size_t(pos) * kv_row_sc) &&
-           write_all(f, [st.v_i8 contents], size_t(pos) * kv_row_i8) &&
-           write_all(f, [st.v_sc contents], size_t(pos) * kv_row_sc);
+      ok = write_all(f, [st.k_i8 contents], size_t(snap.pos) * kv_row_i8) &&
+           write_all(f, [st.k_sc contents], size_t(snap.pos) * kv_row_sc) &&
+           write_all(f, [st.v_i8 contents], size_t(snap.pos) * kv_row_i8) &&
+           write_all(f, [st.v_sc contents], size_t(snap.pos) * kv_row_sc);
     } else {
-      ok = write_all(f, [st.k_cache contents], size_t(pos) * kv_row_bf16) &&
-           write_all(f, [st.v_cache contents], size_t(pos) * kv_row_bf16);
+      ok = write_all(f, [st.k_cache contents], size_t(snap.pos) * kv_row_bf16) &&
+           write_all(f, [st.v_cache contents], size_t(snap.pos) * kv_row_bf16);
     }
   }
 
   if (ok && has_mtp) {
-    ok = write_all(f, [b_mtp_f_rnn contents], size_t(H) * sizeof(float));
-    for (size_t l = 0; ok && l < MtpL.size(); l++) {
-      const auto& ml = MtpL[l];
+    ok = write_all(f, [snap.b_mtp_f_rnn contents], size_t(H) * sizeof(float));
+    for (size_t l = 0; ok && l < snap.MtpL.size(); l++) {
+      const auto& ml = snap.MtpL[l];
       if (ml.is_local) {
-        ok = write_ring(ml.k_cache, mtp_ctx_pos, ml.cap, kv_row_bf16, mtp_window) &&
-             write_ring(ml.v_cache, mtp_ctx_pos, ml.cap, kv_row_bf16, mtp_window);
+        ok = write_ring(ml.k_cache, snap.mtp_ctx_pos, ml.cap, kv_row_bf16, mtp_window) &&
+             write_ring(ml.v_cache, snap.mtp_ctx_pos, ml.cap, kv_row_bf16, mtp_window);
       } else {
-        ok = write_all(f, [ml.k_cache contents], size_t(mtp_ctx_pos) * kv_row_bf16) &&
-             write_all(f, [ml.v_cache contents], size_t(mtp_ctx_pos) * kv_row_bf16);
+        ok = write_all(f, [ml.k_cache contents], size_t(snap.mtp_ctx_pos) * kv_row_bf16) &&
+             write_all(f, [ml.v_cache contents], size_t(snap.mtp_ctx_pos) * kv_row_bf16);
       }
     }
   }
@@ -4154,14 +4176,15 @@ bool Model::save_prefix(const std::string& path, const std::vector<uint32_t>& hi
   return ok;
 }
 
-uint32_t Model::load_prefix(const std::string& path, std::vector<uint32_t>* out_toks, double* ms) {
+void Model::load_prefix_into(const PrefixSnap& target, const std::string& path, PrefixLoad& out) const {
+  out = PrefixLoad{};
   const double t0 = CFAbsoluteTimeGetCurrent();
   FILE* f = fopen(path.c_str(), "rb");
-  if (!f) return 0;
+  if (!f) return;
   InkPrefixHdr hdr{};
   bool ok = read_all(f, &hdr, sizeof(hdr)) && hdr.magic == kInkPrefixMagic &&
             hdr.version == kInkPrefixVer && hdr.fingerprint == fingerprint &&
-            hdr.n_log == S.size() && hdr.pos > 0 && hdr.pos <= cap &&
+            hdr.n_log == target.S.size() && hdr.pos > 0 && hdr.pos <= target.cap &&
             hdr.use_kv8 == (use_kv8 ? 1u : 0u) && hdr.has_mtp == (has_mtp ? 1u : 0u) &&
             hdr.window == window;
   std::vector<uint32_t> toks;
@@ -4188,8 +4211,8 @@ uint32_t Model::load_prefix(const std::string& path, std::vector<uint32_t>* out_
     return true;
   };
 
-  for (size_t i = 0; ok && i < S.size(); i++) {
-    auto& st = S[i];
+  for (size_t i = 0; ok && i < target.S.size(); i++) {
+    const auto& st = target.S[i];
     ok = read_all(f, [st.k_conv contents], kv_conv_bytes) &&
          read_all(f, [st.v_conv contents], kv_conv_bytes) &&
          read_all(f, [st.attn_conv contents], h_conv_bytes) &&
@@ -4210,9 +4233,9 @@ uint32_t Model::load_prefix(const std::string& path, std::vector<uint32_t>* out_
   }
 
   if (ok && has_mtp) {
-    ok = read_all(f, [b_mtp_f_rnn contents], size_t(H) * sizeof(float));
-    for (size_t l = 0; ok && l < MtpL.size(); l++) {
-      auto& ml = MtpL[l];
+    ok = read_all(f, [target.b_mtp_f_rnn contents], size_t(H) * sizeof(float));
+    for (size_t l = 0; ok && l < target.MtpL.size(); l++) {
+      const auto& ml = target.MtpL[l];
       if (ml.is_local) {
         ok = read_ring(ml.k_cache, hdr.mtp_ctx_pos, ml.cap, kv_row_bf16, mtp_window) &&
              read_ring(ml.v_cache, hdr.mtp_ctx_pos, ml.cap, kv_row_bf16, mtp_window);
@@ -4223,17 +4246,40 @@ uint32_t Model::load_prefix(const std::string& path, std::vector<uint32_t>* out_
     }
   }
   fclose(f);
-  if (!ok) {
+  out.ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+  if (!ok) return;
+  out.ok = true;
+  out.pos = hdr.pos;
+  out.mtp_ctx_pos = hdr.mtp_ctx_pos;
+  out.toks = std::move(toks);
+}
+
+uint32_t Model::apply_prefix_load(int lane, PrefixLoad&& lr, std::vector<uint32_t>* out_toks) {
+  use_lane(lane);
+  if (!lr.ok) {
     reset();
     return 0;
   }
-  pos = hdr.pos;
+  pos = lr.pos;
   fork_pos = 0;
   fork_src = -1;
-  mtp_ctx_pos = hdr.mtp_ctx_pos;
-  if (out_toks) *out_toks = std::move(toks);
-  if (ms) *ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+  mtp_ctx_pos = lr.mtp_ctx_pos;
+  if (out_toks) *out_toks = std::move(lr.toks);
   return pos;
+}
+
+bool Model::save_prefix(const std::string& path, const std::vector<uint32_t>& history,
+                        double* ms, size_t* out_bytes) {
+  PrefixSnap snap = snapshot_prefix(cur_lane, history);
+  return save_prefix_snap(snap, path, ms, out_bytes);
+}
+
+uint32_t Model::load_prefix(const std::string& path, std::vector<uint32_t>* out_toks, double* ms) {
+  PrefixSnap target = snapshot_prefix(cur_lane, {});
+  PrefixLoad lr;
+  load_prefix_into(target, path, lr);
+  if (ms) *ms = lr.ms;
+  return apply_prefix_load(cur_lane, std::move(lr), out_toks);
 }
 
 }  // namespace ink2

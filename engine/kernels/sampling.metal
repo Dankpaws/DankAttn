@@ -20,6 +20,7 @@ static inline float tg_sum(float v, threadgroup float* sh, ushort tid, ushort nt
 }
 
 static inline uint fkey(float f) {
+  if (isnan(f)) return 0u;
   const uint u = as_type<uint>(f);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -38,7 +39,8 @@ static inline uint hmix(uint x) {
 // Deterministic Gumbel noise fixed by (seed, position, token): exact categorical sampling at temperature T.
 static inline float gumbel(uint s0, uint s1, uint pos, uint t) {
   const uint h = hmix(hmix(hmix(s0 ^ 0x9E3779B9u) ^ s1) ^ hmix(pos * 0x85EBCA6Bu + 0x27d4eb2fu) ^ (t * 0xC2B2AE35u));
-  const float u = (float(h >> 8) + 0.5f) * (1.0f / 16777216.0f);  // (0, 1)
+  // 23 bits: x + 0.5 is exact in f32, so u stays strictly inside (0, 1) (24 bits rounded 2^24 - 0.5 up to 1.0 -> +inf).
+  const float u = (float(h >> 9) + 0.5f) * (1.0f / 8388608.0f);
   return -log(-log(u));
 }
 

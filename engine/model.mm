@@ -135,36 +135,16 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::string fn = [f UTF8String];
     mtl::check_pack_filename(fn);
     std::string p = dir + "/" + fn;
-    int fd = open(p.c_str(), O_RDONLY);
-    if (fd < 0) mtl::die(("open " + p).c_str());
-    struct stat st;
-    fstat(fd, &st);
-    size_t len = (size_t(st.st_size) + 16383) & ~size_t(16383);
-    void* m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) mtl::die(("mmap " + p).c_str());
-    id<MTLBuffer> b = [C.dev newBufferWithBytesNoCopy:m length:len options:MTLResourceStorageModeShared deallocator:nil];
-    if (!b) mtl::die(("nocopy buffer " + p).c_str());
+    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, total, MAP_SHARED);
     [rs addAllocation:b];
     files.push_back(b);
-    total += len;
   }
   [rs commit];
   [rs requestResidency];
   [C.q addResidencySet:rs];
   // macOS drops the wiring a few seconds after the GPU goes idle, so the first step of the next
-  // request pays for wiring the pack again. OPUS_RESIDENCY_MS > 0 asks again on a timer.
-  {  // default 1000 ms; OPUS_RESIDENCY_MS=0 turns the refresh off
-    const char* ms = getenv("OPUS_RESIDENCY_MS");
-    const int64_t iv = (ms ? atoll(ms) : 1000) * int64_t(NSEC_PER_MSEC);
-    if (iv > 0) {
-      static dispatch_source_t tm;
-      tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-      dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, iv), uint64_t(iv), uint64_t(iv / 10));
-      dispatch_source_set_event_handler(tm, ^{ if (mtl::keep_warm()) [rs requestResidency]; });
-      dispatch_resume(tm);
-    }
-  }
+  // request pays for wiring the pack again. OPUS_RESIDENCY_MS > 0 asks again on a timer (0 = off).
+  residency.start({rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
   }
 
   NSDictionary* T = man[@"tensors"];
@@ -534,12 +514,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     [ss commit];
     [ss requestResidency];
     [C.q addResidencySet:ss];
-    const int64_t iv = (getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000) * int64_t(NSEC_PER_MSEC);
-    dispatch_source_t tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, iv), uint64_t(iv), uint64_t(iv / 10));
-    dispatch_source_set_event_handler(tm, ^{ if (mtl::keep_warm()) [ss requestResidency]; });
-    dispatch_resume(tm);
-    state_timers.push_back(tm);
+    residency.start({ss}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
     C.track = false;
     C.made.clear();
   }
@@ -547,6 +522,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr, "opus: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
           files.size(), nL, cap, secs, kdir.c_str());
+  mtl::check_wired_limit(total + C.allocated, C.dev);
 }
 
 void Model::reset() {

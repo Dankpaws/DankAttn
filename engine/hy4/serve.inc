@@ -52,150 +52,52 @@ static uint32_t feed(hy4::Model& m, const std::vector<uint32_t>& toks, uint32_t&
 // token); a request whose prompt continues a file's history restores it and prefills only the rest.
 // HY4_PCACHE=<dir> (default <tree>/pcache, 0 = off), HY4_PCACHE_GB (LRU budget, default 40), HY4_PCACHE_FREE_GB
 // (the disk keeps at least this much free, default 15: the Mac had 21 GiB free on 2026-11-19).
-struct PrefixCache {
+struct PrefixCache : dankattn::pcache::AsyncCache {
   static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
-  struct Entry { std::string path; std::vector<uint32_t> toks; size_t bytes = 0; uint64_t used = 0; uint32_t floor = 0; };
-  std::string dir;
-  size_t budget = 0, reserve = 0;
-  bool on = false;
-  uint64_t clock = 0;
-  std::vector<Entry> ents;
-  std::mutex pc_mu;
-  std::atomic<bool> saving{false};
-  std::thread save_th;
-  std::atomic<bool> loading{false};
-  std::thread load_th;
   hy4::Model::PrefixLoad load_res;
-  std::string load_path;
-  uint32_t load_rid = 0, load_c0 = 0;
-  void wait_save() {
-    if (save_th.joinable()) save_th.join();
+
+  static void notify_inbox() {
+    { std::lock_guard<std::mutex> g(inbox_state().mu); }
+    inbox_state().notify_all();
   }
-  void wait_load() {
-    if (load_th.joinable()) load_th.join();
-  }
-  bool start_load(hy4::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async) {
-    wait_save();
-    wait_load();
-    load_path = path;
-    load_rid = rid;
-    load_c0 = c0;
-    load_res = hy4::Model::PrefixLoad{};
-    auto do_read = [this, &m, path]() {
-      m.load_prefix_into(0, path, load_res);
-      { std::lock_guard<std::mutex> g(inbox_state().mu); loading.store(false); }
-      inbox_state().notify_all();
-    };
-    if (async) {
-      loading.store(true);
-      load_th = std::thread(do_read);
-      return true;
-    }
-    do_read();
-    finish_load(m);
-    return false;
-  }
-  uint32_t finish_load(hy4::Model& m) {
-    wait_load();
-    const double ms = load_res.ms;
-    const uint32_t got = m.apply_prefix_load(0, std::move(load_res));
-    if (got) {
-      std::lock_guard<std::mutex> lg(pc_mu);
-      for (auto& e : ents) if (e.path == load_path) { e.used = ++clock; break; }
-    }
-    fprintf(stderr, "hy4: rid %u pcache: %s %u tokens in %.0f ms (slot kept %u)\n", load_rid,
-            got ? "restored" : "restore failed", got, ms, load_c0);
-    return got;
-  }
-  static uint32_t common(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, size_t n) {
-    return dankattn::proto::common_prefix(a, b, n);
-  }
+
   void init(const hy4::Model& m, const std::string& def) {
-    dir = hy4::cfg().pcache_set ? hy4::cfg().pcache_dir : def;
-    on = !dir.empty() && dir != "0";
-    budget = size_t(hy4::cfg().pcache_gb * 1e9);
-    reserve = size_t(hy4::cfg().pcache_free_gb * 1e9);
-    if (!on) return;
-    size_t tot = 0;
-    if (!dankattn::pcache::scan_dir(dir, ".hy4p", ents, clock, tot, [&](const std::string& p, Entry& en) {
-          return hy4::Model::prefix_tokens(p, m.fingerprint, en.toks, &en.bytes, &en.floor);
-        })) {
-      on = false;
-      fprintf(stderr, "hy4: pcache: cannot open %s, off\n", dir.c_str());
-      return;
-    }
-    fprintf(stderr, "hy4: pcache %s: %zu files, %.2f GB, budget %.0f GB\n", dir.c_str(), ents.size(), tot / 1e9, budget / 1e9);
+    const std::string d = hy4::cfg().pcache_set ? hy4::cfg().pcache_dir : def;
+    AsyncCache::init("hy4", ".hy4p", d, size_t(hy4::cfg().pcache_gb * 1e9),
+                     size_t(hy4::cfg().pcache_free_gb * 1e9), PC_MIN, PC_GAIN,
+                     [&](const std::string& p, Entry& en) {
+                       return hy4::Model::prefix_tokens(p, m.fingerprint, en.toks, &en.bytes, &en.floor);
+                     });
   }
-  // the file a prompt can restore (the prompt continues its history at least to the file's floor) and the
-  // tokens that would be kept; -1 none
-  int best(const std::vector<uint32_t>& ids, uint32_t* keep) const {
-    int bi = -1;
-    *keep = 0;
-    for (int i = 0; i < int(ents.size()); i++) {
-      const uint32_t c = common(ents[i].toks, ids, ids.size() - 1);
-      if (c >= ents[i].floor && c > *keep) { *keep = c; bi = i; }
-    }
-    return bi;
+
+  bool start_load(hy4::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async) {
+    load_res = hy4::Model::PrefixLoad{};
+    return AsyncCache::start_load(
+        path, rid, c0, async, notify_inbox,
+        [this, &m](const std::string& p) { m.load_prefix_into(0, p, load_res); },
+        [this, &m](double* ms) -> uint32_t {
+          if (ms) *ms = load_res.ms;
+          return m.apply_prefix_load(0, std::move(load_res));
+        });
   }
-  // Prepare save of slot 0 (already saved -> false; evicts oldest to make room -> false if no room).
-  // When async is true, launches a background writer thread reading slot 0's immutable buffers while
-  // slot_busy[0] stays true so active side lanes never stall. Returns true iff an async save was started.
+
+  uint32_t finish_load(hy4::Model& m) {
+    return AsyncCache::finish_load([this, &m](double* ms) -> uint32_t {
+      if (ms) *ms = load_res.ms;
+      return m.apply_prefix_load(0, std::move(load_res));
+    });
+  }
+
   bool save(hy4::Model& m, const std::string& protect = "", bool async = false) {
-    wait_save();
     if (!on) return false;
     auto snap = std::make_shared<hy4::Model::PrefixSnap>(m.snapshot_prefix(0));
     if (snap->pos < PC_MIN) return false;
-    std::string path;
-    {
-      std::lock_guard<std::mutex> lg(pc_mu);
-      for (auto& e : ents)
-        if (e.toks.size() == snap->pos && common(e.toks, snap->history, snap->pos) == snap->pos) {
-          e.used = ++clock;
-          return false;
-        }
-      const size_t need = size_t(snap->pos) * 8600 + (size_t(140) << 20);
-      if (!dankattn::pcache::make_room(ents, dir, need, budget, reserve, protect)) {
-        fprintf(stderr, "hy4: pcache: no room for %u tokens (%.1f GB free, reserve %.0f GB), not saved\n",
-                snap->pos, dankattn::pcache::free_disk_bytes(dir) / 1e9, reserve / 1e9);
-        return false;
-      }
-      const uint64_t h = dankattn::proto::fnv1a_tokens(snap->history.data(), snap->pos);
-      char nm[64];
-      snprintf(nm, sizeof nm, "/%016llx-%u.hy4p", (unsigned long long)h, snap->pos);
-      path = dir + nm;
-    }
-    auto do_write = [this, &m, snap, path]() {
-      Entry en;
-      en.path = path;
-      double ms = 0;
-      const bool ok = m.save_prefix_snap(*snap, en.path, &ms, &en.bytes, &en.floor);
-      if (!ok) {
-        fprintf(stderr, "hy4: pcache: save of %u tokens failed\n", snap->pos);
-      } else {
-        en.toks = std::move(snap->history);
-        size_t nfiles = 0, tot = 0;
-        {
-          std::lock_guard<std::mutex> lg(pc_mu);
-          en.used = ++clock;
-          dankattn::pcache::prune_subprefixes(ents, en);
-          ents.push_back(std::move(en));
-          nfiles = ents.size();
-          tot = dankattn::pcache::total_bytes(ents);
-        }
-        const size_t fdsk = dankattn::pcache::free_disk_bytes(dir);
-        fprintf(stderr, "hy4: pcache: saved %u tokens (%.2f GB) in %.0f ms; %zu files, %.2f GB, %.1f GB free\n",
-                snap->pos, en.bytes / 1e9, ms, nfiles, tot / 1e9, fdsk / 1e9);
-      }
-      { std::lock_guard<std::mutex> g(inbox_state().mu); saving.store(false); }
-      inbox_state().notify_all();
-    };
-    if (async) {
-      saving.store(true);
-      save_th = std::thread(do_write);
-      return true;
-    }
-    do_write();
-    return false;
+    const size_t need = size_t(snap->pos) * 8600 + (size_t(140) << 20);
+    return AsyncCache::start_save(
+        snap->pos, snap->history, need, protect, async, notify_inbox,
+        [&m, snap](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
+          return m.save_prefix_snap(*snap, p, ms, bytes, floor);
+        });
   }
 };
 

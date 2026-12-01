@@ -71,6 +71,7 @@ struct Model {
   std::vector<id<MTLBuffer>> files;
   size_t mapped_bytes = 0;
   size_t state_bytes = 0;
+  dankattn::ResidencyKeeper residency;
 
   Raw embed, hch_fn, hch_base, hch_scale, norm, mm_r, mm_t;
   Lin lm_head;

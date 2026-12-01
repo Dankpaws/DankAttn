@@ -22,98 +22,69 @@
 
 namespace iserve {
 
-// Persistent SSD prefix cache for Lane 0 (mirrors Hy4's PrefixCache: atomic .tmp writes, pack fingerprint, LRU + free-disk guard).
-// Env: INK_PCACHE=<dir> (default <tree>/pcache_ink, 0 = off), INK_PCACHE_GB (default 20), INK_PCACHE_FREE_GB (default 15).
-struct PrefixCache {
-  static constexpr uint32_t PC_MIN = 2048, PC_GAIN = 1024;
-  struct Entry { std::string path; std::vector<uint32_t> toks; size_t bytes = 0; uint64_t used = 0; };
-  std::string dir;
-  size_t budget = 0, reserve = 0;
-  bool on = false;
-  uint64_t clock = 0;
-  std::vector<Entry> ents;
+static dankattn::sched::Inbox& inbox_state();
 
-  static uint32_t common(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, size_t n) {
-    return dankattn::proto::common_prefix(a, b, n);
+// Persistent SSD prefix cache for Lane 0 (shared AsyncCache: atomic .tmp writes, pack fingerprint, LRU + free-disk
+// guard, and non-blocking background save/load while side lanes decode).
+// Env: INK_PCACHE=<dir> (default <tree>/pcache_ink, 0 = off), INK_PCACHE_GB (default 20), INK_PCACHE_FREE_GB (default 15).
+struct PrefixCache : dankattn::pcache::AsyncCache {
+  static constexpr uint32_t PC_MIN = 2048, PC_GAIN = 1024;
+  ink2::Model::PrefixLoad load_res;
+
+  static void notify_inbox() {
+    { std::lock_guard<std::mutex> g(inbox_state().mu); }
+    inbox_state().notify_all();
   }
 
   void init(const ink2::Model& m, const std::string& def) {
-    dir = dankattn::env_s("INK_PCACHE", def);
-    on = !dir.empty() && dir != "0";
-    budget = size_t(std::max(0.0, dankattn::env_f("INK_PCACHE_GB", 20.0)) * 1e9);
-    reserve = size_t(std::max(0.0, dankattn::env_f("INK_PCACHE_FREE_GB", 15.0)) * 1e9);
-    if (!on) return;
-    size_t tot = 0;
-    if (!dankattn::pcache::scan_dir(dir, ".inkp", ents, clock, tot, [&](const std::string& p, Entry& en) {
-          return ink2::Model::prefix_tokens(p, m.fingerprint, en.toks, &en.bytes);
-        })) {
-      on = false;
-      fprintf(stderr, "inkling2: pcache: cannot open %s, off\n", dir.c_str());
-      return;
-    }
-    fprintf(stderr, "inkling2: pcache %s: %zu files, %.2f GB, budget %.0f GB\n", dir.c_str(), ents.size(), tot / 1e9, budget / 1e9);
+    AsyncCache::init("inkling2", ".inkp", dankattn::env_s("INK_PCACHE", def),
+                     size_t(std::max(0.0, dankattn::env_f("INK_PCACHE_GB", 20.0)) * 1e9),
+                     size_t(std::max(0.0, dankattn::env_f("INK_PCACHE_FREE_GB", 15.0)) * 1e9),
+                     PC_MIN, PC_GAIN,
+                     [&](const std::string& p, Entry& en) {
+                       if (!ink2::Model::prefix_tokens(p, m.fingerprint, en.toks, &en.bytes)) return false;
+                       en.floor = uint32_t(en.toks.size());
+                       return true;
+                     });
   }
 
-  // Find longest exact-prefix file on disk (ids.size() > file.pos && prefix matches all file.pos tokens).
-  int best(const std::vector<uint32_t>& ids, uint32_t* keep) const {
-    int bi = -1;
-    *keep = 0;
-    if (!on || ids.size() <= 1) return -1;
-    for (int i = 0; i < int(ents.size()); i++) {
-      const uint32_t p = uint32_t(ents[i].toks.size());
-      if (p < ids.size() && p > *keep && common(ents[i].toks, ids, p) == p) {
-        *keep = p;
-        bi = i;
-      }
-    }
-    return bi;
+  bool save(ink2::Model& m, const std::vector<uint32_t>& hist, const std::string& protect = "", bool async = false) {
+    if (!on) return false;
+    auto snap = std::make_shared<ink2::Model::PrefixSnap>(m.snapshot_prefix(0, hist));
+    if (snap->pos < PC_MIN || snap->fork_pos != 0 || snap->history.size() < snap->pos) return false;
+    const size_t need = size_t(snap->pos) * 22000u + (size_t(190) << 20);
+    return AsyncCache::start_save(
+        snap->pos, snap->history, need, protect, async, notify_inbox,
+        [&m, snap](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
+          if (floor) *floor = snap->pos;
+          return m.save_prefix_snap(*snap, p, ms, bytes);
+        });
   }
 
-  bool save(ink2::Model& m, const std::vector<uint32_t>& hist, const std::string& protect = "") {
-    if (!on || m.pos < PC_MIN || m.fork_pos != 0 || hist.size() < m.pos) return false;
-    for (auto& e : ents) {
-      if (e.toks.size() == m.pos && common(e.toks, hist, m.pos) == m.pos) {
-        e.used = ++clock;
-        return false;
-      }
-    }
-    const size_t need = size_t(m.pos) * 22000u + (size_t(190) << 20);
-    if (!dankattn::pcache::make_room(ents, dir, need, budget, reserve, protect)) {
-      fprintf(stderr, "inkling2: pcache: no room for %u tokens (%.1f GB free, reserve %.0f GB)\n",
-              m.pos, dankattn::pcache::free_disk_bytes(dir) / 1e9, reserve / 1e9);
-      return false;
-    }
-    const uint64_t h = dankattn::proto::fnv1a_tokens(hist.data(), m.pos);
-    char nm[64];
-    snprintf(nm, sizeof nm, "/%016llx-%u.inkp", (unsigned long long)h, m.pos);
-    Entry en;
-    en.path = dir + nm;
-    double ms = 0;
-    if (!m.save_prefix(en.path, hist, &ms, &en.bytes)) {
-      fprintf(stderr, "inkling2: pcache: save of %u tokens failed\n", m.pos);
-      return false;
-    }
-    en.toks.assign(hist.begin(), hist.begin() + m.pos);
-    en.used = ++clock;
-    dankattn::pcache::prune_subprefixes(ents, en);
-    ents.push_back(std::move(en));
-    fprintf(stderr, "inkling2: pcache: saved %u tokens (%.2f GB) in %.0f ms (%zu files, %.2f GB)\n",
-            m.pos, ents.back().bytes / 1e9, ms, ents.size(), dankattn::pcache::total_bytes(ents) / 1e9);
-    return true;
+  bool start_load(ink2::Model& m, const std::string& path, std::vector<uint32_t>& hist0,
+                  uint32_t rid, uint32_t c0, bool async) {
+    auto target = std::make_shared<ink2::Model::PrefixSnap>(m.snapshot_prefix(0, {}));
+    load_res = ink2::Model::PrefixLoad{};
+    return AsyncCache::start_load(
+        path, rid, c0, async, notify_inbox,
+        [this, &m, target](const std::string& p) { m.load_prefix_into(*target, p, load_res); },
+        [this, &m, &hist0](double* ms) -> uint32_t {
+          if (ms) *ms = load_res.ms;
+          return m.apply_prefix_load(0, std::move(load_res), &hist0);
+        });
   }
 
-  uint32_t restore(ink2::Model& m, int idx, std::vector<uint32_t>& hist, uint32_t rid, uint32_t c0) {
+  uint32_t finish_load(ink2::Model& m, std::vector<uint32_t>& hist0) {
+    return AsyncCache::finish_load([this, &m, &hist0](double* ms) -> uint32_t {
+      if (ms) *ms = load_res.ms;
+      return m.apply_prefix_load(0, std::move(load_res), &hist0);
+    });
+  }
+
+  uint32_t restore(ink2::Model& m, int idx, std::vector<uint32_t>& hist0, uint32_t rid, uint32_t c0) {
     if (idx < 0 || idx >= int(ents.size())) return 0;
-    double ms = 0;
-    std::vector<uint32_t> toks;
-    const uint32_t got = m.load_prefix(ents[idx].path, &toks, &ms);
-    if (got) {
-      ents[idx].used = ++clock;
-      hist = std::move(toks);
-    }
-    fprintf(stderr, "inkling2: rid %u pcache: %s %u tokens in %.0f ms (slot kept %u)\n",
-            rid, got ? "restored" : "restore failed", got, ms, c0);
-    return got;
+    start_load(m, ents[idx].path, hist0, rid, c0, /*async=*/false);
+    return m.pos;
   }
 };
 
@@ -748,15 +719,27 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
         uint32_t dkeep = 0;
         const int di = pcache().best(q->ids, &dkeep);
         const bool want_disk = (di >= 0 && dkeep > reuse + PrefixCache::PC_GAIN);
+        const bool use_async = !active.empty();
         if (reuse == 0 || want_disk) {
-          pcache().save(m, h, want_disk ? pcache().ents[di].path : "");
+          if (pcache().save(m, h, want_disk ? pcache().ents[di].path : "", use_async)) {
+            busy[0] = true;
+            in.push_front(q);
+            return;
+          }
         }
         if (want_disk) {
-          const uint32_t got = pcache().restore(m, di, h, q->rid, reuse);
-          if (got) {
-            invalidate_stale_forks(m, busy, 0u);
-            reuse = got;
-            rw = false;
+          const int di2 = pcache().best(q->ids, &dkeep);
+          if (di2 >= 0) {
+            if (pcache().start_load(m, pcache().ents[di2].path, h, q->rid, reuse, use_async)) {
+              busy[0] = true;
+              in.push_front(q);
+              return;
+            }
+            if (m.pos > 0) {
+              invalidate_stale_forks(m, busy, 0u);
+              reuse = m.pos;
+              rw = false;
+            }
           }
         }
       }
@@ -832,9 +815,21 @@ int main(ink2::Model& m) {
   std::vector<bool> busy(n_lanes, false);
 
   for (;;) {
+    // Release Lane 0 if an async prefix-cache save or load finished (and no Active request owns Lane 0)
+    if (busy[0] && !pcache().busy()) {
+      bool owned = false;
+      for (const auto& a : active) if (a.lane == 0) { owned = true; break; }
+      if (!owned) {
+        if (pcache().save_th.joinable()) pcache().wait_save();
+        if (pcache().load_th.joinable()) {
+          if (pcache().finish_load(m, lane_hist()[0]) > 0) invalidate_stale_forks(m, busy, 0u);
+        }
+        busy[0] = false;
+      }
+    }
     admit_requests(m, active, busy, n_lanes, draft_k, draft_cut, use_lookup);
     if (active.empty()) {
-      if (!in.wait_for_work()) break;
+      if (!in.wait_for_work([&] { return !pcache().busy(); })) break;
       continue;
     }
     @autoreleasepool {
@@ -1014,6 +1009,8 @@ int main(ink2::Model& m) {
       }
     }
   }
+  pcache().wait_save();
+  pcache().wait_load();
   m.use_lane(0);
   pcache().save(m, lane_hist()[0]);
   in.join();

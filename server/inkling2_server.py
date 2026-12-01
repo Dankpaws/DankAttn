@@ -22,8 +22,9 @@ import uvicorn
 from engine_frontend import (
     BadRequest, ClientGone, ConstrainedDriver, EngineProc, PayloadTooLarge, PrefixSplicer, Unavailable, Watch,
     add_security_args, api_error, bad_request, effective_tools, error_response, format_logprob_entry,
-    install_security_middleware, json_body, make_jinja_env, make_sse_usage_chunk, normalize_messages, num,
-    parse_chat_params, payload_too_large, register_common_routes, safe_template_kwargs, unavailable,
+    get_vocab_masker_async, install_security_middleware, json_body, make_jinja_env, make_sse_usage_chunk,
+    normalize_messages, num, parse_chat_params, payload_too_large, register_common_routes, safe_template_kwargs,
+    unavailable,
 )
 
 ap = argparse.ArgumentParser()
@@ -712,7 +713,7 @@ async def chat(request: Request):
             f"(including any tool calls if appropriate).\n\n{cand_block}"
             f"<|end_message|><|message_model|>"
         )
-        ids = ids + tok.encode(suffix_txt, add_special_tokens=False).ids
+        ids = ids + await asyncio.to_thread(lambda: tok.encode(suffix_txt, add_special_tokens=False).ids)
         fpr = None  # fall through to normal streaming decode on Lane 0 (reusing 100% of original prompt!)
 
     loop = asyncio.get_running_loop()
@@ -722,11 +723,12 @@ async def chat(request: Request):
     rf = p["response_format"]
     top_lp = p["top_logprobs"]
     group_arg = (fpr["lanes"], fpr["quorum"], 0 | (fpr["prune"] << 4)) if (fpr and fpr["mode"] == "select") else None
+    masker = await get_vocab_masker_async(tok) if (rf and group_arg is None) else None
     cdrv = (
         ConstrainedDriver(
             eng, tok, rf, tuple(STOPS) + tuple(extra_stops),
             prompt.endswith("<|content_thinking|>"), "<|content_text|>",
-            allow_ff=(top_lp is None),
+            allow_ff=(top_lp is None), masker=masker,
         )
         if (rf and group_arg is None) else None
     )
@@ -736,22 +738,29 @@ async def chat(request: Request):
             held_ids.append(item)
             if cdrv is not None:
                 cdrv.on_token(item)
-        elif isinstance(item, dict) and "error" not in item:
-            splicer.hold(held_ids)
+        elif isinstance(item, dict):
+            if cdrv is not None:
+                cdrv.close()
+            if "error" not in item:
+                splicer.hold(held_ids)
         loop.call_soon_threadsafe(q.put_nowait, item)
 
     cb = eng.metered(track)
     try:
-        eid = eng.submit(ids, max_new, not args.no_spec, temp, top_p, top_k, seed, cb,
-                         group=group_arg, think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                         constrained=(cdrv is not None), top_logprobs=(top_lp if group_arg is None else None),
-                         penalties=(p["penalties"] if group_arg is None else None))
+        eid = await eng.submit_async(ids, max_new, not args.no_spec, temp, top_p, top_k, seed, cb,
+                                     group=group_arg, think_budget=budget, min_p=min_p, extra_stops=extra_stops,
+                                     constrained=(cdrv is not None), top_logprobs=(top_lp if group_arg is None else None),
+                                     penalties=(p["penalties"] if group_arg is None else None))
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:
+        if cdrv is not None:
+            cdrv.close()
         cb({"error": str(e)})
         return unavailable(str(e))
     except struct.error as e:
+        if cdrv is not None:
+            cdrv.close()
         cb({"error": str(e)})
         return bad_request(f"request does not fit the engine protocol: {e}")
     ps = InkParser()

@@ -132,7 +132,7 @@ async def chat(request: Request):
         return bad_request(str(e))
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
-    ids = tok.encode(prompt, add_special_tokens=False).ids
+    ids = await asyncio.to_thread(lambda: tok.encode(prompt, add_special_tokens=False).ids)
     thinking = prompt.rstrip().endswith("<think>")
     _, use_tools, _, _ = effective_tools(body)
     stream_usage_mode = parse_stream_options(body)
@@ -154,8 +154,8 @@ async def chat(request: Request):
         return bad_request("start_group must be {id, count, index} with integer count and index")
     cb = eng.metered(lambda item: loop.call_soon_threadsafe(q.put_nowait, item))
     try:
-        eid = eng.submit(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                         group=grp, think_budget=budget, strict=body.get("opus_strict") is True)
+        eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
+                                     group=grp, think_budget=budget, strict=body.get("opus_strict") is True)
     except Unavailable as e:
         cb({"error": str(e)})
         return unavailable(str(e))

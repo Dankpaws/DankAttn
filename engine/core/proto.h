@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -78,7 +79,7 @@ struct OpusReq {
   uint32_t top_logprobs = 0;  // flags & 128: emit per-token logprobs + top_logprobs (0..20)
   float freq_pen = 0.0f, pres_pen = 0.0f, rep_pen = 1.0f;  // flags & 256: sampling penalties
   std::vector<std::pair<uint32_t, float>> logit_bias;      // flags & 256: per-token logit bias
-  mutable std::vector<uint32_t> seen_toks;                 // generated tokens for penalty tracking
+  mutable std::unordered_map<uint32_t, uint32_t> seen_counts;  // incremental generated-token counts for penalties
   std::atomic<bool> cancel{false};
   std::chrono::steady_clock::time_point arrived = std::chrono::steady_clock::now();
 };

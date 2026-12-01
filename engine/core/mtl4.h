@@ -9,11 +9,13 @@
 #pragma once
 #include "../mtl.h"
 #include "env.h"
+#include "pack.h"
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mach/mach_time.h>
+#include <initializer_list>
 #include <mutex>
 #include <map>
 #include <string>
@@ -232,20 +234,37 @@ struct BakedTableKeyHash {
   size_t operator()(const BakedTableKey& k) const { return size_t(k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ull)); }
 };
 
+struct BlitCopy {
+  id<MTLBuffer> src = nil;
+  size_t soff = 0;
+  id<MTLBuffer> dst = nil;
+  size_t doff = 0;
+  size_t sz = 0;
+};
+
 struct Mtl4Runtime {
   static constexpr uint32_t MAX_CBS = 16;
+  static constexpr uint32_t SLOTS = 2;
   static constexpr uint32_t MAX_TS = 4096;
+
+  struct StepSlot {
+    id<MTL4CommandAllocator> allocs[MAX_CBS] = {};
+    id<MTL4CommandBuffer> cbs[MAX_CBS] = {};
+    id<MTLBuffer> cbuf = nil;
+    uint32_t max_used_cb = 0;
+    uint64_t pending_ev = 0;  // 0 if idle; >0 if committed async and not yet awaited
+  };
 
   bool enabled = false;
   id<MTLDevice> dev = nil;
   id<MTL4CommandQueue> q4 = nil;
-  id<MTL4CommandAllocator> allocs[MAX_CBS] = {};
-  id<MTL4CommandBuffer> cbs[MAX_CBS] = {};
+  StepSlot slots[SLOTS];
+  uint32_t cur_slot = 0;
   uint32_t cb_idx = 0;
-  uint32_t max_used_cb = 0;
+  size_t cbuf_cap = 0;
   id<MTL4ArgumentTable> at = nil;
   id<MTLSharedEvent> ev = nil;
-  id<MTLBuffer> cbuf = nil;
+  id<MTLEvent> gpu_ev = nil;
   id<MTLResidencySet> own_rs = nil;
   id<MTLResidencySet> unwired_rs = nil;
   id<MTL4CounterHeap> ts_heap = nil;
@@ -256,10 +275,10 @@ struct Mtl4Runtime {
   bool pending_async = false;
 
   // ---- Commit feedback. Metal 4 reports a failed command buffer only to a commit feedback handler (there is no
-  // cb.error), so every commit carries one; commit_and_wait()/wait_pending() wait for the feedback of the current
-  // group and die on an error, like the Metal 3 paths do on cb.error. The handler only sees an NSError and GPU
-  // start/end host times, never buffer contents. DANKATTN_MTL4_FB=1 also logs groups that waited > 50 ms to start,
-  // 2 logs every group. One group = every commit between begin() and commit_and_wait()/commit_async().
+  // cb.error), so every commit carries one. On the default path (fb_level == 0), a single pre-allocated
+  // MTL4CommitOptions handler sets an atomic error flag on failure with zero per-commit allocations, zero mutex
+  // locks, and zero host-side fb_cv tail wait on commit_and_wait(). When DANKATTN_MTL4_FB=1/2 is set, the timed
+  // handler collects GPU start/end/busy timing and logs slow or all groups.
   struct FbGroup {
     double t_commit0 = 0, s0 = 1e300, e1 = 0, busy = 0, cmax = 0;
     int sent = 0, got = 0;
@@ -271,35 +290,45 @@ struct Mtl4Runtime {
   FbGroup fb_g;
   std::mutex fb_mu;
   std::condition_variable fb_cv;
-  static double fb_now() {
-    static mach_timebase_info_data_t tb;
-    if (!tb.denom) mach_timebase_info(&tb);
-    return double(mach_absolute_time()) * tb.numer / tb.denom * 1e-9;
+  std::atomic<bool> fb_has_err{false};
+  NSError* fb_err = nil;
+  MTL4CommitOptions* fb_opts_fast = nil;
+  MTL4CommitOptions* fb_opts_timed = nil;
+
+  ~Mtl4Runtime() {
+    if (enabled) wait_pending();
+  }
+
+  void check_fb_error() {
+    if (!fb_has_err.load(std::memory_order_acquire)) return;
+    NSError* err = nil;
+    {
+      std::lock_guard<std::mutex> lk(fb_mu);
+      err = fb_err;
+      fb_err = nil;
+      fb_has_err.store(false, std::memory_order_release);
+    }
+    if (err) mtl::die((std::string(fb_tag) + ": MTL4 command buffer failed").c_str(), err);
   }
   void fb_commit(id<MTL4CommandBuffer> cb) {
     id<MTL4CommandBuffer> one[1] = {cb};
+    if (fb_level == 0) {
+      [q4 commit:one count:1 options:fb_opts_fast];
+      return;
+    }
     {
       std::lock_guard<std::mutex> lk(fb_mu);
-      if (fb_g.sent == 0) fb_g.t_commit0 = fb_now();
+      if (fb_g.sent == 0) fb_g.t_commit0 = dankattn::host_now();
       fb_g.sent++;
     }
-    Mtl4Runtime* self_ = this;
-    MTL4CommitOptions* o = [MTL4CommitOptions new];
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-      std::lock_guard<std::mutex> lk(self_->fb_mu);
-      FbGroup& g = self_->fb_g;
-      const double s = f.GPUStartTime, e = f.GPUEndTime;
-      if (s > 0 && s < g.s0) g.s0 = s;
-      if (e > g.e1) g.e1 = e;
-      if (s > 0 && e > s) { g.busy += e - s; if (e - s > g.cmax) g.cmax = e - s; }
-      if (f.error && !g.err) g.err = f.error;
-      g.got++;
-      self_->fb_cv.notify_all();
-    }];
-    [q4 commit:one count:1 options:o];
+    [q4 commit:one count:1 options:fb_opts_timed];
   }
-  // Wait for every feedback of the current group (they arrive just after the GPU signals), then report and reset.
+  // Wait for feedback when timed logging is enabled; on the default fast path only check the atomic error flag.
   void fb_finish(double t_wake) {
+    if (fb_level == 0) {
+      check_fb_error();
+      return;
+    }
     std::unique_lock<std::mutex> lk(fb_mu);
     FbGroup& g = fb_g;
     if (g.sent == 0) return;
@@ -318,8 +347,10 @@ struct Mtl4Runtime {
     if (err) mtl::die((std::string(fb_tag) + ": MTL4 command buffer failed").c_str(), err);
   }
   uint32_t prof_idx = 2;
+  bool prof_mark_started = false;
   std::vector<std::string> prof_names;
   uint64_t ev_val = 0;
+  uint64_t gpu_ev_val = 0;
   id<MTL4ComputeCommandEncoder> cur_enc = nil;
   DankMTL4Encoder* proxy = nil;
   std::unordered_map<BakedTableKey, id<MTL4ArgumentTable>, BakedTableKeyHash> baked_tables;
@@ -327,21 +358,55 @@ struct Mtl4Runtime {
   void init(id<MTLDevice> d, size_t cbuf_bytes = 4u << 20, uint32_t max_bufs = 32) {
     enabled = true;
     dev = d;
+    cbuf_cap = cbuf_bytes;
     if (const char* fe = getenv("DANKATTN_MTL4_FB")) fb_level = atoi(fe);
     q4 = [dev newMTL4CommandQueue];
     if (!q4) mtl::die("newMTL4CommandQueue failed");
-    for (uint32_t i = 0; i < MAX_CBS; i++) {
-      allocs[i] = [dev newCommandAllocator];
-      cbs[i] = [dev newCommandBuffer];
+    for (uint32_t s = 0; s < SLOTS; s++) {
+      for (uint32_t i = 0; i < MAX_CBS; i++) {
+        slots[s].allocs[i] = [dev newCommandAllocator];
+        slots[s].cbs[i] = [dev newCommandBuffer];
+        if (!slots[s].allocs[i] || !slots[s].cbs[i]) mtl::die("MTL4 allocator/commandBuffer alloc failed");
+      }
+      slots[s].cbuf = [dev newBufferWithLength:cbuf_bytes options:MTLResourceStorageModeShared];
+      if (!slots[s].cbuf) mtl::die("MTL4 cbuf alloc failed");
     }
     ev = [dev newSharedEvent];
+    if (!ev) mtl::die("MTL4 newSharedEvent failed");
+    gpu_ev = [dev newEvent];
+    if (!gpu_ev) mtl::die("MTL4 newEvent failed");
+
+    Mtl4Runtime* self_ = this;
+    fb_opts_fast = [MTL4CommitOptions new];
+    [fb_opts_fast addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+      if (f.error) {
+        std::lock_guard<std::mutex> lk(self_->fb_mu);
+        if (!self_->fb_err) self_->fb_err = f.error;
+        self_->fb_has_err.store(true, std::memory_order_release);
+      }
+    }];
+    fb_opts_timed = [MTL4CommitOptions new];
+    [fb_opts_timed addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+      std::lock_guard<std::mutex> lk(self_->fb_mu);
+      FbGroup& g = self_->fb_g;
+      const double s = f.GPUStartTime, e = f.GPUEndTime;
+      if (s > 0 && s < g.s0) g.s0 = s;
+      if (e > g.e1) g.e1 = e;
+      if (s > 0 && e > s) { g.busy += e - s; if (e - s > g.cmax) g.cmax = e - s; }
+      if (f.error && !g.err) {
+        g.err = f.error;
+        self_->fb_err = f.error;
+        self_->fb_has_err.store(true, std::memory_order_release);
+      }
+      g.got++;
+      self_->fb_cv.notify_all();
+    }];
+
     NSError* err = nil;
     MTL4ArgumentTableDescriptor* atd = [MTL4ArgumentTableDescriptor new];
     atd.maxBufferBindCount = max_bufs;
     at = [dev newArgumentTableWithDescriptor:atd error:&err];
     if (!at) mtl::die("newArgumentTable failed", err);
-    cbuf = [dev newBufferWithLength:cbuf_bytes options:MTLResourceStorageModeShared];
-    if (!cbuf) mtl::die("MTL4 cbuf alloc failed");
     MTL4CounterHeapDescriptor* chd = [MTL4CounterHeapDescriptor new];
     chd.type = MTL4CounterHeapTypeTimestamp;
     chd.count = MAX_TS;
@@ -354,14 +419,14 @@ struct Mtl4Runtime {
     rsd.label = @"dankattn-mtl4-internal";
     own_rs = [dev newResidencySetWithDescriptor:rsd error:&err];
     if (!own_rs) mtl::die("MTL4 own_rs failed", err);
-    [own_rs addAllocation:cbuf];
+    for (uint32_t s = 0; s < SLOTS; s++) [own_rs addAllocation:slots[s].cbuf];
     [own_rs commit];
     [own_rs requestResidency];
     [q4 addResidencySet:own_rs];
     proxy = [DankMTL4Encoder new];
     proxy->_at = at;
-    proxy->_cbuf_ptr = (uint8_t*)cbuf.contents;
-    proxy->_cbuf_gpu = cbuf.gpuAddress;
+    proxy->_cbuf_ptr = (uint8_t*)slots[0].cbuf.contents;
+    proxy->_cbuf_gpu = slots[0].cbuf.gpuAddress;
     proxy->_cbuf_cap = cbuf_bytes;
     [proxy resetState];
   }
@@ -451,11 +516,22 @@ struct Mtl4Runtime {
     [own_rs requestResidency];
   }
 
+  void wait_event(uint64_t target) {
+    while (ev.signaledValue < target) {
+      check_fb_error();
+      [ev waitUntilSignaledValue:target timeoutMS:100];
+    }
+    check_fb_error();
+  }
+
   void wait_pending() {
     if (!pending_async) return;
-    while (ev.signaledValue < ev_val) {
-      [ev waitUntilSignaledValue:ev_val timeoutMS:100];
+    uint64_t target = 0;
+    for (uint32_t s = 0; s < SLOTS; s++) {
+      if (slots[s].pending_ev > target) target = slots[s].pending_ev;
     }
+    if (target > 0) wait_event(target);
+    for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;
     pending_async = false;
     fb_finish(0);
   }
@@ -464,21 +540,41 @@ struct Mtl4Runtime {
                                      MTL4VisibilityOptions vis = MTL4VisibilityOptionNone,
                                      bool record_ts = false,
                                      bool prof = false) {
-    wait_pending();
-    for (uint32_t i = 0; i <= max_used_cb && i < MAX_CBS; i++) [allocs[i] reset];
+    // Only stall if the target slot is itself still in flight (or if timed feedback / shared ts_heap is active).
+    if (pending_async && (record_ts || prof || fb_level > 0)) {
+      wait_pending();
+    } else if (slots[cur_slot].pending_ev > 0) {
+      wait_event(slots[cur_slot].pending_ev);
+      slots[cur_slot].pending_ev = 0;
+      bool any = false;
+      for (uint32_t s = 0; s < SLOTS; s++) if (slots[s].pending_ev > 0) any = true;
+      pending_async = any;
+    } else {
+      check_fb_error();
+    }
+    StepSlot& sl = slots[cur_slot];
+    for (uint32_t i = 0; i <= sl.max_used_cb && i < MAX_CBS; i++) [sl.allocs[i] reset];
     cb_idx = 0;
-    max_used_cb = 0;
+    sl.max_used_cb = 0;
     ts_step_active = (record_ts || prof) && ts_heap != nil && ts_ms_per_tick > 0.0;
     prof_active = prof && ts_step_active;
     prof_open = false;
+    prof_mark_started = false;
     prof_idx = 2u;
     prof_names.clear();
-    [cbs[0] beginCommandBufferWithAllocator:allocs[0]];
-    cur_enc = [cbs[0] computeCommandEncoder];
+    [sl.cbs[0] beginCommandBufferWithAllocator:sl.allocs[0]];
+    cur_enc = [sl.cbs[0] computeCommandEncoder];
     if (ts_step_active) {
       [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:0];
     }
+    if (prof_active) {
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ts_heap atIndex:2];
+      prof_mark_started = true;
+    }
     proxy->_enc = cur_enc;
+    proxy->_cbuf_ptr = (uint8_t*)sl.cbuf.contents;
+    proxy->_cbuf_gpu = sl.cbuf.gpuAddress;
+    proxy->_cbuf_cap = cbuf_cap;
     proxy->_cbuf_off = 0;
     proxy->_auto_barrier = auto_barrier;
     proxy->_vis = vis;
@@ -507,6 +603,30 @@ struct Mtl4Runtime {
     prof_open = true;
   }
 
+  // Post-op timestamp marker for engines that attribute each span after its dispatches (Inkling2, ERNIE-5.5).
+  void prof_mark(const char* name) {
+    if (!prof_active || !cur_enc || !ts_heap || !prof_mark_started) return;
+    if (prof_idx + 1u >= MAX_TS) return;
+    prof_idx++;
+    [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                  intoHeap:ts_heap
+                                   atIndex:prof_idx];
+    prof_names.emplace_back(name);
+  }
+
+  void resolve_prof_marks(std::map<std::string, double>& out) const {
+    if (!prof_active || prof_names.empty() || !ts_heap || !prof_mark_started) return;
+    const size_t n = prof_names.size();
+    NSData* d = [ts_heap resolveCounterRange:NSMakeRange(2, n + 1)];
+    if (!d || d.length < (n + 1) * sizeof(MTL4TimestampHeapEntry)) return;
+    const MTL4TimestampHeapEntry* ts = (const MTL4TimestampHeapEntry*)d.bytes;
+    for (size_t i = 0; i < n; i++) {
+      const uint64_t t0 = ts[i].timestamp;
+      const uint64_t t1 = ts[i + 1].timestamp;
+      if (t1 >= t0) out[prof_names[i]] += double(t1 - t0) * ts_ms_per_tick;
+    }
+  }
+
   void resolve_prof(std::map<std::string, double>& out) const {
     if (!prof_active || prof_names.empty() || !ts_heap) return;
     const size_t n = prof_names.size();
@@ -521,69 +641,87 @@ struct Mtl4Runtime {
   }
 
   // Early-commit the current MTL4CommandBuffer and open the next one in the ring, inserting
-  // an explicit queue event barrier so GPU execution stays strictly in-order while CPU encoding
+  // a GPU-only MTLEvent barrier so GPU execution stays strictly in-order while CPU encoding
   // overlaps with GPU execution of earlier layers.
   id<MTLComputeCommandEncoder> flush() {
     if (!enabled || cb_idx + 1u >= MAX_CBS) return (id<MTLComputeCommandEncoder>)proxy;
+    StepSlot& sl = slots[cur_slot];
     const bool ab = proxy->_auto_barrier;
     prof_end_op();
     [proxy endEncoding];
-    [cbs[cb_idx] endCommandBuffer];
-    fb_commit(cbs[cb_idx]);
-    const uint64_t mid = ++ev_val;
-    [q4 signalEvent:ev value:mid];
-    [q4 waitForEvent:ev value:mid];
+    [sl.cbs[cb_idx] endCommandBuffer];
+    fb_commit(sl.cbs[cb_idx]);
+    const uint64_t mid = ++gpu_ev_val;
+    [q4 signalEvent:gpu_ev value:mid];
+    [q4 waitForEvent:gpu_ev value:mid];
     cb_idx++;
-    if (cb_idx > max_used_cb) max_used_cb = cb_idx;
-    [cbs[cb_idx] beginCommandBufferWithAllocator:allocs[cb_idx]];
-    cur_enc = [cbs[cb_idx] computeCommandEncoder];
+    if (cb_idx > sl.max_used_cb) sl.max_used_cb = cb_idx;
+    [sl.cbs[cb_idx] beginCommandBufferWithAllocator:sl.allocs[cb_idx]];
+    cur_enc = [sl.cbs[cb_idx] computeCommandEncoder];
     proxy->_enc = cur_enc;
     proxy->_auto_barrier = ab;
     [proxy resetState];
     return (id<MTLComputeCommandEncoder>)proxy;
   }
 
-  void copy_buffer(id<MTLBuffer> src, size_t soff, id<MTLBuffer> dst, size_t doff, size_t sz) {
-    if (!cur_enc) return;
-    [cur_enc barrierAfterEncoderStages:MTLStageDispatch
-                   beforeEncoderStages:MTLStageBlit
-                     visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
-    [cur_enc copyFromBuffer:src sourceOffset:soff toBuffer:dst destinationOffset:doff size:sz];
+  void copy_buffers(std::initializer_list<BlitCopy> copies) {
+    if (!cur_enc || copies.size() == 0) return;
+    if (proxy->_dispatched) {
+      [cur_enc barrierAfterEncoderStages:MTLStageDispatch
+                     beforeEncoderStages:MTLStageBlit
+                       visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    }
+    for (const auto& c : copies) {
+      [cur_enc copyFromBuffer:c.src sourceOffset:c.soff toBuffer:c.dst destinationOffset:c.doff size:c.sz];
+    }
     [cur_enc barrierAfterEncoderStages:MTLStageBlit
                    beforeEncoderStages:MTLStageDispatch
                      visibilityOptions:(MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)];
+    // The Blit->Dispatch barrier above already orders prior dispatches and these blits before the next dispatch.
+    proxy->_barrier_done = true;
+  }
+
+  void copy_buffer(id<MTLBuffer> src, size_t soff, id<MTLBuffer> dst, size_t doff, size_t sz) {
+    copy_buffers({{src, soff, dst, doff, sz}});
   }
 
   void commit_async() {
+    StepSlot& sl = slots[cur_slot];
     prof_end_op();
     if (ts_step_active && cur_enc) {
       [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:1];
     }
     [proxy endEncoding];
     cur_enc = nil;
-    [cbs[cb_idx] endCommandBuffer];
-    fb_commit(cbs[cb_idx]);
+    [sl.cbs[cb_idx] endCommandBuffer];
+    fb_commit(sl.cbs[cb_idx]);
+    // Order the next step's GPU work after this async commit on q4 without stalling the CPU.
+    const uint64_t gmid = ++gpu_ev_val;
+    [q4 signalEvent:gpu_ev value:gmid];
+    [q4 waitForEvent:gpu_ev value:gmid];
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
+    sl.pending_ev = target;
     pending_async = true;
+    cur_slot = (cur_slot + 1u) % SLOTS;
   }
 
   void commit_and_wait(double* out_gpu_ms = nullptr) {
+    StepSlot& sl = slots[cur_slot];
     prof_end_op();
     if (ts_step_active && cur_enc) {
       [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:1];
     }
     [proxy endEncoding];
     cur_enc = nil;
-    [cbs[cb_idx] endCommandBuffer];
-    fb_commit(cbs[cb_idx]);
+    [sl.cbs[cb_idx] endCommandBuffer];
+    fb_commit(sl.cbs[cb_idx]);
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
-    while (ev.signaledValue < target) {
-      [ev waitUntilSignaledValue:target timeoutMS:100];
-    }
+    wait_event(target);
+    for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;
     pending_async = false;
-    fb_finish(fb_now());
+    fb_finish(fb_level > 0 ? dankattn::host_now() : 0.0);
     if (out_gpu_ms && ts_step_active && ts_heap) {
       NSData* d = [ts_heap resolveCounterRange:NSMakeRange(0, 2)];
       if (d && d.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {

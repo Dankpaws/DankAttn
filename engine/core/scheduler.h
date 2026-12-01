@@ -10,6 +10,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
@@ -139,81 +140,12 @@ inline uint32_t adaptive_pf_chunk(uint32_t max_pf, uint32_t dec_chunk, uint32_t 
   return std::min(max_pf, std::max(min_chunk, aligned));
 }
 
-// CPU masked-logit sampling (OPMK, flags & 64) and/or exact logprobs (flags & 128).
-// Returns false if constrained decoding was cancelled/closed before a mask arrived.
-inline bool sample_masked_or_logprobs(
-    Inbox& inbox, const Req& req, const float* logits, uint32_t vocab,
-    float default_min_p, uint32_t pos, uint32_t& out_tok, float logit_softcap = 0.0f) {
-  const bool constrained = (req.flags & 64u) != 0u;
-  const bool want_lp = (req.flags & 128u) != 0u;
-  std::vector<uint32_t> allowed;
-  if (constrained && !inbox.pop_mask(req.rid, req.cancel, allowed)) return false;
-
-  const float* lg = logits;
-  std::vector<float> capped;
-  if (logit_softcap > 0.0f) {
-    capped.resize(vocab);
-    const float inv_sc = 1.0f / logit_softcap;
-    for (uint32_t i = 0; i < vocab; i++) capped[i] = logit_softcap * std::tanh(logits[i] * inv_sc);
-    lg = capped.data();
-  }
-
-  float lp_val = 0.0f;
-  std::vector<std::pair<uint32_t, float>> tops;
-  out_tok = sample::sample_and_logprobs(
-      lg, vocab, constrained ? &allowed : nullptr,
-      req.temp > 0.0f ? req.temp : 0.0f,
-      (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f,
-      req.top_k, req.min_p >= 0.0f ? req.min_p : default_min_p,
-      req.seed, pos, want_lp, req.top_logprobs, lp_val, tops);
-  if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
-  return true;
-}
-
-// Zero-copy UMA fast-path masked-logit sampling (OPMK, flags & 64) and/or exact logprobs (flags & 128).
-// Reads directly from the engine's shared GPU logits buffer (zero 800 KB memcpy, zero extra prefill row).
-// Defaults to zero-copy UMA CPU scan (~5 us sparse OPMK, ~0.3-0.6 ms full V=200k logprobs, avoiding the
-// ~0.2-0.3 ms separate Metal command-buffer round-trip); set DANKATTN_GPU_SAMPLE=1 to run the GPU kernel.
-inline bool sample_masked_or_logprobs_gpu(
-    Inbox& inbox, const Req& req, GpuSampler& gs, mtl::Ctx& C,
-    id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
-    float default_min_p, uint32_t pos, uint32_t& out_tok) {
-  const bool constrained = (req.flags & 64u) != 0u;
-  const bool want_lp = (req.flags & 128u) != 0u;
-  std::vector<uint32_t> allowed;
-  if (constrained && !inbox.pop_mask(req.rid, req.cancel, allowed)) return false;
-
-  static const bool use_gpu = getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) != 0;
-  float lp_val = 0.0f;
-  std::vector<std::pair<uint32_t, float>> tops;
-  const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
-  const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
-  const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
-  if (use_gpu) {
-    out_tok = gs.sample(
-        C, logits_buf, logits_byte_off, vocab,
-        constrained ? &allowed : nullptr,
-        eff_temp, eff_top_p, req.top_k, eff_min_p,
-        req.seed, pos, want_lp, req.top_logprobs, lp_val, tops);
-  } else {
-    const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
-    out_tok = sample::sample_and_logprobs(
-        lg, vocab, constrained ? &allowed : nullptr,
-        eff_temp, eff_top_p, req.top_k, eff_min_p,
-        req.seed, pos, want_lp, req.top_logprobs, lp_val, tops);
-  }
-  if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
-  return true;
-}
-
-// Apply frequency_penalty, presence_penalty, repetition_penalty, and logit_bias to a local copy of logits.
+// Apply frequency_penalty, presence_penalty, repetition_penalty, and logit_bias into a reusable scratch buffer.
 inline void apply_penalties(const Req& req, const float* src, uint32_t vocab, std::vector<float>& dst) {
-  dst.assign(src, src + vocab);
-  if ((req.freq_pen != 0.0f || req.pres_pen != 0.0f || req.rep_pen != 1.0f) && !req.seen_toks.empty()) {
-    std::unordered_map<uint32_t, uint32_t> counts;
-    counts.reserve(req.seen_toks.size());
-    for (uint32_t tid : req.seen_toks) counts[tid]++;
-    for (const auto& [tid, cnt] : counts) {
+  dst.resize(vocab);
+  if (vocab > 0) std::memcpy(dst.data(), src, size_t(vocab) * sizeof(float));
+  if ((req.freq_pen != 0.0f || req.pres_pen != 0.0f || req.rep_pen != 1.0f) && !req.seen_counts.empty()) {
+    for (const auto& [tid, cnt] : req.seen_counts) {
       if (tid >= vocab) continue;
       float v = dst[tid];
       if (req.rep_pen != 1.0f) v = (v > 0.0f) ? (v / req.rep_pen) : (v * req.rep_pen);
@@ -253,7 +185,7 @@ inline bool sample_or_jump_forward_gpu(
         bool stopped = false;
         for (uint32_t t : ctrl_ids) {
           fed.push_back(t);
-          if (has_pen) req.seen_toks.push_back(t);
+          if (has_pen) req.seen_counts[t]++;
           if (emit_fn(t)) { stopped = true; break; }
         }
         fflush(stdout);
@@ -277,7 +209,7 @@ inline bool sample_or_jump_forward_gpu(
           req.seed, pos_ref, want_lp, req.top_logprobs, lp_val, tops);
     } else {
       const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
-      std::vector<float> adj;
+      static thread_local std::vector<float> adj;
       if (has_pen) {
         apply_penalties(req, lg, vocab, adj);
         lg = adj.data();
@@ -287,7 +219,7 @@ inline bool sample_or_jump_forward_gpu(
           eff_temp, eff_top_p, req.top_k, eff_min_p,
           req.seed, pos_ref, want_lp, req.top_logprobs, lp_val, tops);
     }
-    if (has_pen) req.seen_toks.push_back(out_tok);
+    if (has_pen) req.seen_counts[out_tok]++;
     if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
     return true;
   }

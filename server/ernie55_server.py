@@ -21,7 +21,7 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable,
-    add_security_args, bad_request, effective_tools, install_security_middleware,
+    add_security_args, bad_request, effective_tools, get_vocab_masker_async, install_security_middleware,
     json_body, normalize_messages, parse_chat_params, payload_too_large,
     register_common_routes, run_chat_completion, unavailable,
 )
@@ -415,28 +415,36 @@ async def chat(request: Request):
 
     rf = p["response_format"]
     top_lp = p["top_logprobs"]
-    cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None)) if rf else None
+    masker = await get_vocab_masker_async(tok) if rf else None
+    cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
 
     def track(item):
         if isinstance(item, int):
             held_ids.append(item)
             if cdrv is not None:
                 cdrv.on_token(item)
-        elif isinstance(item, dict) and "error" not in item:
-            splicer.hold(held_ids)
+        elif isinstance(item, dict):
+            if cdrv is not None:
+                cdrv.close()
+            if "error" not in item:
+                splicer.hold(held_ids)
         loop.call_soon_threadsafe(q.put_nowait, item)
 
     cb = eng.metered(track)
     try:
-        eid = eng.submit(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                         think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"])
+        eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
+                                     think_budget=budget, min_p=min_p, extra_stops=extra_stops,
+                                     constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"])
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:
+        if cdrv is not None:
+            cdrv.close()
         cb({"error": str(e)})
         return unavailable(str(e))
     except struct.error as e:
+        if cdrv is not None:
+            cdrv.close()
         cb({"error": str(e)})
         return bad_request(f"request does not fit the engine protocol: {e}")
 

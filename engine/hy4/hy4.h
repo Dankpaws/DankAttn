@@ -120,6 +120,7 @@ struct Model {
   double inv_swa[32] = {}, inv_dsa[32] = {};
   std::vector<id<MTLBuffer>> files;
   size_t mapped_bytes = 0;
+  dankattn::ResidencyKeeper residency;
   std::vector<Layer> L;
   Raw embed, hch_fn, hch_base, hch_scale, norm;
   Lin lm_head;

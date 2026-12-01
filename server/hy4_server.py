@@ -19,7 +19,7 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, Hy4StreamToolParser, PayloadTooLarge, PrefixSplicer, Splitter, Unavailable,
-    add_security_args, bad_request, effective_tools, install_security_middleware,
+    add_security_args, bad_request, effective_tools, get_vocab_masker_async, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, parse_chat_params, payload_too_large,
     register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
@@ -191,12 +191,14 @@ async def chat(request: Request):
     top_lp = p["top_logprobs"]
     penalties = p["penalties"]
     n_choices = p["n"]
+    masker = await get_vocab_masker_async(tok) if rf else None
     lanes = []
+    cdrvs = []
     try:
         for i in range(n_choices):
             q: asyncio.Queue = asyncio.Queue()
             held_ids = list(ids)
-            cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None)) if rf else None
+            cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
 
             def _make_track(q_ref, h_ref, c_ref):
                 def track(item):
@@ -204,25 +206,33 @@ async def chat(request: Request):
                         h_ref.append(item)
                         if c_ref is not None:
                             c_ref.on_token(item)
-                    elif isinstance(item, dict) and "error" not in item:
-                        splicer.hold(h_ref)
+                    elif isinstance(item, dict):
+                        if c_ref is not None:
+                            c_ref.close()
+                        if "error" not in item:
+                            splicer.hold(h_ref)
                     loop.call_soon_threadsafe(q_ref.put_nowait, item)
                 return track
 
             cb = eng.metered(_make_track(q, held_ids, cdrv))
             c_seed = (seed + i) & ((1 << 64) - 1)
-            eid = eng.submit(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
-                             think_budget=budget, min_p=min_p, extra_stops=extra_stops, vision_imgs=vision_imgs,
-                             constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties)
+            eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
+                                         think_budget=budget, min_p=min_p, extra_stops=extra_stops, vision_imgs=vision_imgs,
+                                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties)
             if cdrv is not None:
+                cdrvs.append(cdrv)
                 cdrv.start(eid)
             sp = Splitter(tok, thinking, THINK_CLOSE, (HY_END, THINK_OPEN))
             lanes.append((eid, q, sp))
     except Unavailable as e:
+        for c in cdrvs:
+            c.close()
         for eid, _, _ in lanes:
             eng.cancel(eid)
         return unavailable(str(e))
     except struct.error as e:
+        for c in cdrvs:
+            c.close()
         for eid, _, _ in lanes:
             eng.cancel(eid)
         return bad_request(f"request does not fit the engine protocol: {e}")
