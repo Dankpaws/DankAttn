@@ -4270,16 +4270,16 @@ uint32_t Model::apply_prefix_load(int lane, PrefixLoad&& lr, std::vector<uint32_
 
 bool Model::save_prefix(const std::string& path, const std::vector<uint32_t>& history,
                         double* ms, size_t* out_bytes) {
-  PrefixSnap snap = snapshot_prefix(cur_lane, history);
+  PrefixSnap snap = snapshot_prefix(active_lane, history);
   return save_prefix_snap(snap, path, ms, out_bytes);
 }
 
 uint32_t Model::load_prefix(const std::string& path, std::vector<uint32_t>* out_toks, double* ms) {
-  PrefixSnap target = snapshot_prefix(cur_lane, {});
+  PrefixSnap target = snapshot_prefix(active_lane, {});
   PrefixLoad lr;
   load_prefix_into(target, path, lr);
   if (ms) *ms = lr.ms;
-  return apply_prefix_load(cur_lane, std::move(lr), out_toks);
+  return apply_prefix_load(active_lane, std::move(lr), out_toks);
 }
 
 }  // namespace ink2
