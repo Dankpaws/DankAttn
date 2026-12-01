@@ -21,9 +21,9 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ClientGone, ConstrainedDriver, EngineProc, PayloadTooLarge, PrefixSplicer, Unavailable, Watch,
-    add_security_args, api_error, bad_request, error_response, format_logprob_entry, install_security_middleware,
-    json_body, make_jinja_env, normalize_messages, num, parse_chat_params, payload_too_large,
-    register_common_routes, safe_template_kwargs, unavailable,
+    add_security_args, api_error, bad_request, effective_tools, error_response, format_logprob_entry,
+    install_security_middleware, json_body, make_jinja_env, make_sse_usage_chunk, normalize_messages, num,
+    parse_chat_params, payload_too_large, register_common_routes, safe_template_kwargs, unavailable,
 )
 
 ap = argparse.ArgumentParser()
@@ -95,7 +95,8 @@ def render(body):
         kw["reasoning_effort"] = "none"
     elif et is False and "reasoning_effort" not in kw:
         kw["reasoning_effort"] = "none"
-    rendered = template.render(messages=normalize_messages(body), tools=body.get("tools"), **kw)
+    eff_tools, _, _, _ = effective_tools(body)
+    rendered = template.render(messages=normalize_messages(body), tools=eff_tools, **kw)
     if disable_thinking:
         # Inkling's template sets effort=0 for "none" but the model still emits a short thinking
         # block unless we close thinking (with tools) or open <|content_text|> directly.
@@ -743,7 +744,8 @@ async def chat(request: Request):
     try:
         eid = eng.submit(ids, max_new, not args.no_spec, temp, top_p, top_k, seed, cb,
                          group=group_arg, think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                         constrained=(cdrv is not None), top_logprobs=(top_lp if group_arg is None else None))
+                         constrained=(cdrv is not None), top_logprobs=(top_lp if group_arg is None else None),
+                         penalties=(p["penalties"] if group_arg is None else None))
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:
@@ -761,6 +763,7 @@ async def chat(request: Request):
     def usage_of(st):
         return {"prompt_tokens": st["prompt"], "completion_tokens": st["generated"],
                 "total_tokens": st["prompt"] + st["generated"],
+                "prompt_tokens_details": {"cached_tokens": st["reused"]},
                 "completion_tokens_details": {"reasoning_tokens": ps.n_reasoning},
                 "dankattn": {"reused_prompt_tokens": st["reused"], "prefill_ms": round(st["prefill_ms"], 1),
                              "wall_ms": round(st["wall_ms"], 1), "spec_rounds": st["rounds"], "accepted": st["accepted"]}}
@@ -811,7 +814,11 @@ async def chat(request: Request):
                             break
                         if held and not stopped:
                             yield chunk({"content": held})
-                        yield chunk({}, "stop" if stopped else finish_of(item), usage_of(item))
+                        u = usage_of(item)
+                        sumode = p["stream_usage_mode"]
+                        yield chunk({}, "stop" if stopped else finish_of(item), u if sumode == "inline" else None)
+                        if sumode == "separate":
+                            yield make_sse_usage_chunk(rid, created, resp_model, u)
                         yield "data: [DONE]\n\n"
                         break
                     if isinstance(item, tuple) and item[0] == "logprob":

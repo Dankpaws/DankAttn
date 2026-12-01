@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -205,8 +206,29 @@ inline bool sample_masked_or_logprobs_gpu(
   return true;
 }
 
-// Jump-forward + masked/logprobs sampler: handles any queued OPFF forced-token spans in a single
-// batched forward pass (`feed_ff_fn`) before sampling the next branching token under OPMK.
+// Apply frequency_penalty, presence_penalty, repetition_penalty, and logit_bias to a local copy of logits.
+inline void apply_penalties(const Req& req, const float* src, uint32_t vocab, std::vector<float>& dst) {
+  dst.assign(src, src + vocab);
+  if ((req.freq_pen != 0.0f || req.pres_pen != 0.0f || req.rep_pen != 1.0f) && !req.seen_toks.empty()) {
+    std::unordered_map<uint32_t, uint32_t> counts;
+    counts.reserve(req.seen_toks.size());
+    for (uint32_t tid : req.seen_toks) counts[tid]++;
+    for (const auto& [tid, cnt] : counts) {
+      if (tid >= vocab) continue;
+      float v = dst[tid];
+      if (req.rep_pen != 1.0f) v = (v > 0.0f) ? (v / req.rep_pen) : (v * req.rep_pen);
+      if (req.freq_pen != 0.0f) v -= req.freq_pen * float(cnt);
+      if (req.pres_pen != 0.0f) v -= req.pres_pen;
+      dst[tid] = v;
+    }
+  }
+  for (const auto& [tid, bias] : req.logit_bias) {
+    if (tid < vocab) dst[tid] += bias;
+  }
+}
+
+// Jump-forward + masked/logprobs/penalty sampler: handles any queued OPFF forced-token spans in a single
+// batched forward pass (`feed_ff_fn`) before sampling the next branching token under OPMK/logprobs/penalties.
 // `emit_fn(tok)` returns true if the request should stop (EOS/stop/max_new/cap/cancel).
 // `feed_ff_fn(toks)` feeds `toks` into the model and returns the byte offset of the final row in `logits_buf`.
 // Returns false if the request ended or was cancelled during jump-forward / waiting for a mask.
@@ -218,6 +240,7 @@ inline bool sample_or_jump_forward_gpu(
     EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn) {
   const bool constrained = (req.flags & 64u) != 0u;
   const bool want_lp = (req.flags & 128u) != 0u;
+  const bool has_pen = (req.flags & 256u) != 0u;
   std::vector<uint32_t> ctrl_ids;
   for (;;) {
     if (constrained) {
@@ -230,6 +253,7 @@ inline bool sample_or_jump_forward_gpu(
         bool stopped = false;
         for (uint32_t t : ctrl_ids) {
           fed.push_back(t);
+          if (has_pen) req.seen_toks.push_back(t);
           if (emit_fn(t)) { stopped = true; break; }
         }
         fflush(stdout);
@@ -245,7 +269,7 @@ inline bool sample_or_jump_forward_gpu(
     const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
     const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
     const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
-    if (use_gpu) {
+    if (use_gpu && !has_pen) {
       out_tok = gs.sample(
           C, logits_buf, logits_byte_off, vocab,
           constrained ? &ctrl_ids : nullptr,
@@ -253,11 +277,17 @@ inline bool sample_or_jump_forward_gpu(
           req.seed, pos_ref, want_lp, req.top_logprobs, lp_val, tops);
     } else {
       const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
+      std::vector<float> adj;
+      if (has_pen) {
+        apply_penalties(req, lg, vocab, adj);
+        lg = adj.data();
+      }
       out_tok = sample::sample_and_logprobs(
           lg, vocab, constrained ? &ctrl_ids : nullptr,
           eff_temp, eff_top_p, req.top_k, eff_min_p,
           req.seed, pos_ref, want_lp, req.top_logprobs, lp_val, tops);
     }
+    if (has_pen) req.seen_toks.push_back(out_tok);
     if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
     return true;
   }

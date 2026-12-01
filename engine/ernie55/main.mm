@@ -262,7 +262,8 @@ static int run_serve(ernie55::Model& m) {
     Rng rng(r.seed);
     const bool constrained = (r.flags & 64u) != 0u;
     const bool want_lp = (r.flags & 128u) != 0u;
-    const bool use_spec = (r.flags & 1u) != 0 && !constrained && !want_lp && k_draft > 0;
+    const bool has_pen = (r.flags & 256u) != 0u;
+    const bool use_spec = (r.flags & 1u) != 0 && !constrained && !want_lp && !has_pen && k_draft > 0;
     ngram.clear();
     if (use_spec && cached_ids.size() >= 3) {
       ngram.index_range(cached_ids, 2, cached_ids.size() - 1);
@@ -286,7 +287,7 @@ static int run_serve(ernie55::Model& m) {
 
     auto sample_step = [&](const float* logits_ptr, bool& ok_out) -> uint32_t {
       ok_out = true;
-      if (!constrained && !want_lp) return sample_logits(logits_ptr, m.vocab, sc, rng, cand);
+      if (!constrained && !want_lp && !has_pen) return sample_logits(logits_ptr, m.vocab, sc, rng, cand);
       uint32_t t = m.eos;
       auto emit_ff = [&](uint32_t ft) -> bool {
         if (!emit_tok(ft)) return true;

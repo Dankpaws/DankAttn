@@ -21,7 +21,7 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable,
-    add_security_args, bad_request, install_security_middleware,
+    add_security_args, bad_request, effective_tools, install_security_middleware,
     json_body, normalize_messages, parse_chat_params, payload_too_large,
     register_common_routes, run_chat_completion, unavailable,
 )
@@ -303,9 +303,10 @@ def render(body):
         eff = E_ENC.MISSING
     elif eff not in EFFORTS:
         eff = "medium"
+    eff_tools, _, _, _ = effective_tools(body)
     return E_ENC.render_chat(
         msgs,
-        tools=body.get("tools"),
+        tools=eff_tools,
         add_generation_prompt=True,
         enable_thinking=enable_thinking,
         reasoning_effort=eff,
@@ -404,8 +405,7 @@ async def chat(request: Request):
             extra_stops.append(sids[0])
     max_stop_len = max((len(s) for s in stop_strs), default=0)
     thinking = bool(rendered.generation_prefix) and rendered.generation_prefix[-1].text.endswith(THINK_OPEN)
-    tools = body.get("tools")
-    use_tools = bool(tools)
+    tools, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec
     budget = (tb if tb is not None else args.thinking_budget) if thinking else 0
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
@@ -430,7 +430,7 @@ async def chat(request: Request):
     try:
         eid = eng.submit(ids, max_new, spec, temp, top_p, top_k, seed, cb,
                          think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                         constrained=(cdrv is not None), top_logprobs=top_lp)
+                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"])
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:
@@ -445,7 +445,7 @@ async def chat(request: Request):
         request, body, eng, eid, q, sp,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,
         stop_strs=stop_strs, parse_tools_fn=lambda: parse_tools_from_ids(sp, rendered, tools, use_tools),
-        use_tools=use_tools,
+        use_tools=use_tools, stream_usage_mode=p["stream_usage_mode"],
     )
 
 

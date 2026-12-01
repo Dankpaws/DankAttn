@@ -408,7 +408,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
     slot_imgs()[sl].clear();
     for (const auto& im : q->imgs) slot_imgs()[sl].push_back({im.tok_off, im.hash});
     a.rest.assign(q->ids.begin() + a.reused, q->ids.end());
-    a.spec = (q->flags & 1) && !(q->flags & (64 | 128)) && m.has_dfly;
+    a.spec = (q->flags & 1) && !(q->flags & (64 | 128 | 256)) && m.has_dfly;
     a.thinking = (q->flags & 4) != 0;
     slot_busy[sl] = true;
     active.push_back(std::move(a));
@@ -513,7 +513,7 @@ int main(hy4::Model& m) {
           }
           a.vis_ready = true;
         }
-        const bool need_logits = (a.q->flags & (64u | 128u)) != 0u;
+        const bool need_logits = (a.q->flags & (64u | 128u | 256u)) != 0u;
         const size_t end = std::min(a.rest.size(), a.pref_off + pf_chunk);
         std::vector<uint32_t> c(a.rest.begin() + long(a.pref_off), a.rest.begin() + long(end));
         if (end < a.rest.size())
@@ -597,7 +597,7 @@ int main(hy4::Model& m) {
           stop = emit_tok(m, a, a.b);
           fflush(stdout);
           if (!stop) {
-            const bool need_lg = (a.q->flags & (64u | 128u)) != 0u;
+            const bool need_lg = (a.q->flags & (64u | 128u | 256u)) != 0u;
             if (need_lg) {
               a.b = m.step({a.b}).back();
               auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };

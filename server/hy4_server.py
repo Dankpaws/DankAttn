@@ -18,10 +18,10 @@ from fastapi.responses import Response, StreamingResponse
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, PrefixSplicer, Splitter, Unavailable,
-    add_security_args, bad_request, install_security_middleware,
+    BadRequest, ConstrainedDriver, EngineProc, Hy4StreamToolParser, PayloadTooLarge, PrefixSplicer, Splitter, Unavailable,
+    add_security_args, bad_request, effective_tools, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, parse_chat_params, payload_too_large,
-    register_common_routes, run_chat_completion, safe_template_kwargs, unavailable,
+    register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image
 
@@ -70,6 +70,7 @@ splicer = PrefixSplicer(tok, max_held=16)
 def render(body):
     kw = safe_template_kwargs(body)
     msgs = normalize_messages(body, keep_vision=True)
+    eff_tools, _, _, _ = effective_tools(body)
     et_kw = kw.pop("enable_thinking", None)
     et_top = body.get("enable_thinking", None)
     et = et_kw if et_kw is not None else et_top
@@ -82,7 +83,7 @@ def render(body):
             kw["reasoning_effort"] = EFFORT_MAP[eff]
     if et is False and "reasoning_effort" not in kw:
         kw["reasoning_effort"] = "no_think"
-    return template.render(messages=msgs, tools=body.get("tools"), add_generation_prompt=True, **kw)
+    return template.render(messages=msgs, tools=eff_tools, add_generation_prompt=True, **kw)
 
 
 TOOL_RE = re.compile(r"<tool_call:opensource>\s*([^<\s]+)\s*(.*?)</tool_call:opensource>", re.S)
@@ -180,46 +181,58 @@ async def chat(request: Request):
             extra_stops.append(sids[0])
     max_stop_len = max((len(s) for s in stop_strs), default=0)
     thinking = prompt.endswith(THINK_OPEN)
-    use_tools = bool(body.get("tools"))
+    _, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec
     budget = (tb if tb is not None else args.thinking_budget) if thinking else 0
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
-    held_ids = list(ids)
 
     rf = p["response_format"]
     top_lp = p["top_logprobs"]
-    cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None)) if rf else None
-
-    def track(item):
-        if isinstance(item, int):
-            held_ids.append(item)
-            if cdrv is not None:
-                cdrv.on_token(item)
-        elif isinstance(item, dict) and "error" not in item:
-            splicer.hold(held_ids)
-        loop.call_soon_threadsafe(q.put_nowait, item)
-
-    cb = eng.metered(track)
+    penalties = p["penalties"]
+    n_choices = p["n"]
+    lanes = []
     try:
-        eid = eng.submit(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                         think_budget=budget, min_p=min_p, extra_stops=extra_stops, vision_imgs=vision_imgs,
-                         constrained=(cdrv is not None), top_logprobs=top_lp)
-        if cdrv is not None:
-            cdrv.start(eid)
+        for i in range(n_choices):
+            q: asyncio.Queue = asyncio.Queue()
+            held_ids = list(ids)
+            cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None)) if rf else None
+
+            def _make_track(q_ref, h_ref, c_ref):
+                def track(item):
+                    if isinstance(item, int):
+                        h_ref.append(item)
+                        if c_ref is not None:
+                            c_ref.on_token(item)
+                    elif isinstance(item, dict) and "error" not in item:
+                        splicer.hold(h_ref)
+                    loop.call_soon_threadsafe(q_ref.put_nowait, item)
+                return track
+
+            cb = eng.metered(_make_track(q, held_ids, cdrv))
+            c_seed = (seed + i) & ((1 << 64) - 1)
+            eid = eng.submit(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
+                             think_budget=budget, min_p=min_p, extra_stops=extra_stops, vision_imgs=vision_imgs,
+                             constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties)
+            if cdrv is not None:
+                cdrv.start(eid)
+            sp = Splitter(tok, thinking, THINK_CLOSE, (HY_END, THINK_OPEN))
+            lanes.append((eid, q, sp))
     except Unavailable as e:
-        cb({"error": str(e)})
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return unavailable(str(e))
     except struct.error as e:
-        cb({"error": str(e)})
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return bad_request(f"request does not fit the engine protocol: {e}")
-    sp = Splitter(tok, thinking, THINK_CLOSE, (HY_END, THINK_OPEN))
-    return await run_chat_completion(
-        request, body, eng, eid, q, sp,
+    return await run_chat_completion_n(
+        request, body, eng, lanes,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,
-        stop_strs=stop_strs, parse_tools_fn=lambda: parse_tools(sp.content, use_tools),
+        stop_strs=stop_strs, parse_tools_for_sp=lambda sp_i: parse_tools(sp_i.content, use_tools),
         use_tools=use_tools, tool_start=TOOL_START, tool_strip_re=CALLS_RE, tool_lookback=24,
+        tool_stream_parser_factory=Hy4StreamToolParser,
+        stream_usage_mode=p["stream_usage_mode"],
     )
 
 

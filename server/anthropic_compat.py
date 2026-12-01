@@ -91,6 +91,8 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
         "max_tokens": body.get("max_tokens", 4096),
         "stream": bool(body.get("stream", False)),
     }
+    if oai["stream"]:
+        oai["stream_options"] = {"include_usage": True}
     for k in ("temperature", "top_p", "top_k", "seed"):
         if k in body and body[k] is not None:
             oai[k] = body[k]
@@ -109,6 +111,17 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
             for t in body["tools"]
             if isinstance(t, dict)
         ]
+    tc = body.get("tool_choice")
+    if isinstance(tc, dict):
+        ttype = tc.get("type")
+        if ttype == "auto":
+            oai["tool_choice"] = "auto"
+        elif ttype == "any":
+            oai["tool_choice"] = "required"
+        elif ttype == "none":
+            oai["tool_choice"] = "none"
+        elif ttype == "tool" and isinstance(tc.get("name"), str):
+            oai["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
     thinking = body.get("thinking")
     if isinstance(thinking, dict):
         if thinking.get("type") == "disabled":
@@ -153,6 +166,9 @@ def openai_to_anthropic(resp: dict, model_id: str) -> dict:
     if not blocks:
         blocks.append({"type": "text", "text": ""})
     usage = resp.get("usage") or {}
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    if cached is None:
+        cached = (usage.get("dankattn") or {}).get("reused_prompt_tokens", 0)
     return {
         "id": "msg_" + uuid.uuid4().hex[:20],
         "type": "message",
@@ -163,6 +179,8 @@ def openai_to_anthropic(resp: dict, model_id: str) -> dict:
         "stop_sequence": None,
         "usage": {
             "input_tokens": usage.get("prompt_tokens", 0),
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": cached,
             "output_tokens": usage.get("completion_tokens", 0),
         },
     }
@@ -233,10 +251,11 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
         async def _translate_sse():
             started = False
             blk_idx = -1
-            cur_kind = None  # "thinking" | "text"
+            cur_kind = None  # "thinking" | "text" | ("tool", tool_index)
             stop_reason = "end_turn"
             out_tokens = 0
             in_tokens = 0
+            cached_tokens = 0
 
             async for raw in res.body_iterator:
                 chunk_s = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
@@ -261,13 +280,21 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
                                 "id": msg_id, "type": "message", "role": "assistant",
                                 "model": ev.get("model") or model_id, "content": [],
                                 "stop_reason": None, "stop_sequence": None,
-                                "usage": {"input_tokens": 0, "output_tokens": 0},
+                                "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0},
                             },
                         })
                     if ev.get("usage"):
-                        in_tokens = ev["usage"].get("prompt_tokens", in_tokens)
-                        out_tokens = ev["usage"].get("completion_tokens", out_tokens)
-                    ch = (ev.get("choices") or [{}])[0]
+                        u = ev["usage"]
+                        in_tokens = u.get("prompt_tokens", in_tokens)
+                        out_tokens = u.get("completion_tokens", out_tokens)
+                        c = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+                        if c is None:
+                            c = (u.get("dankattn") or {}).get("reused_prompt_tokens", cached_tokens)
+                        cached_tokens = c
+                    choices = ev.get("choices") or []
+                    if not choices:
+                        continue
+                    ch = choices[0]
                     delta = ch.get("delta") or {}
                     if delta.get("reasoning_content"):
                         if cur_kind != "thinking":
@@ -298,26 +325,30 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
                             "delta": {"type": "text_delta", "text": delta["content"]},
                         })
                     if delta.get("tool_calls"):
-                        if cur_kind is not None:
-                            yield _sse("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
-                            cur_kind = None
                         for tc in delta["tool_calls"]:
+                            t_idx = int(tc.get("index", 0))
                             fn = tc.get("function") or {}
-                            blk_idx += 1
-                            yield _sse("content_block_start", {
-                                "type": "content_block_start", "index": blk_idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": tc.get("id") or ("toolu_" + uuid.uuid4().hex[:12]),
-                                    "name": fn.get("name", ""),
-                                    "input": {},
-                                },
-                            })
-                            yield _sse("content_block_delta", {
-                                "type": "content_block_delta", "index": blk_idx,
-                                "delta": {"type": "input_json_delta", "partial_json": fn.get("arguments", "{}")},
-                            })
-                            yield _sse("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                            t_kind = ("tool", t_idx)
+                            if cur_kind != t_kind:
+                                if cur_kind is not None:
+                                    yield _sse("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
+                                blk_idx += 1
+                                cur_kind = t_kind
+                                yield _sse("content_block_start", {
+                                    "type": "content_block_start", "index": blk_idx,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": tc.get("id") or ("toolu_" + uuid.uuid4().hex[:12]),
+                                        "name": fn.get("name", ""),
+                                        "input": {},
+                                    },
+                                })
+                            arg_d = fn.get("arguments")
+                            if arg_d:
+                                yield _sse("content_block_delta", {
+                                    "type": "content_block_delta", "index": blk_idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": arg_d},
+                                })
                     if ch.get("finish_reason"):
                         stop_reason = _map_stop_reason(ch["finish_reason"])
 
@@ -326,7 +357,12 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             yield _sse("message_delta", {
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                "usage": {"input_tokens": in_tokens, "output_tokens": out_tokens},
+                "usage": {
+                    "input_tokens": in_tokens,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": cached_tokens,
+                    "output_tokens": out_tokens,
+                },
             })
             yield _sse("message_stop", {"type": "message_stop"})
 

@@ -19,8 +19,8 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, EngineProc, PayloadTooLarge, Splitter, Unavailable,
-    add_security_args, bad_request, install_security_middleware,
-    json_body, make_jinja_env, normalize_messages, num, payload_too_large,
+    add_security_args, bad_request, effective_tools, install_security_middleware,
+    json_body, make_jinja_env, normalize_messages, num, parse_stream_options, payload_too_large,
     register_common_routes, run_chat_completion, safe_template_kwargs, unavailable,
 )
 
@@ -71,7 +71,8 @@ def group_of(body):
 def render(body):
     kw = safe_template_kwargs(body)
     msgs = normalize_messages(body)
-    return template.render(messages=msgs, tools=body.get("tools"), add_generation_prompt=True, **kw)
+    eff_tools, _, _, _ = effective_tools(body)
+    return template.render(messages=msgs, tools=eff_tools, add_generation_prompt=True, **kw)
 
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*</tool_call>", re.S)
@@ -133,7 +134,8 @@ async def chat(request: Request):
         return bad_request(f"chat template: {e}")
     ids = tok.encode(prompt, add_special_tokens=False).ids
     thinking = prompt.rstrip().endswith("<think>")
-    use_tools = bool(body.get("tools"))
+    _, use_tools, _, _ = effective_tools(body)
+    stream_usage_mode = parse_stream_options(body)
     spec = not args.no_spec
     budget = 0
     if thinking:

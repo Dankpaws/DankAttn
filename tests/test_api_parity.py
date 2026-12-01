@@ -1,0 +1,529 @@
+"""Unit and integration tests for DankAttn API & Client Parity features.
+
+Run with:
+  python3 -m unittest tests/test_api_parity.py -v
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import struct
+import sys
+import unittest
+import uuid
+
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(_ROOT, "server"))
+
+from fastapi import FastAPI, Request
+
+import engine_frontend as ef
+import anthropic_compat as ac
+import responses_compat as rc
+
+
+class _ASGIResp:
+    def __init__(self, status_code: int, body: bytes):
+        self.status_code = status_code
+        self.content = body
+        self.text = body.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class TestClient:
+    """Zero-dependency synchronous ASGI test client (no httpx required)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def post(self, path: str, json: dict):
+        return asyncio.run(self._call("POST", path, json))
+
+    async def _call(self, method: str, path: str, payload: dict):
+        import json as _json
+        raw = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        sent = [False]
+        status = [500]
+        chunks = []
+
+        done_ev = asyncio.Event()
+
+        async def receive():
+            if not sent[0]:
+                sent[0] = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            await done_ev.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                status[0] = msg["status"]
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+                if not msg.get("more_body", False):
+                    done_ev.set()
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": method, "scheme": "http", "path": path, "raw_path": path.encode("ascii"),
+            "query_string": b"", "root_path": "", "server": ("127.0.0.1", 80), "client": ("127.0.0.1", 12345),
+            "headers": [
+                (b"host", b"127.0.0.1"),
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(raw)).encode("ascii")),
+            ],
+        }
+        await self.app(scope, receive, send)
+        return _ASGIResp(status[0], b"".join(chunks))
+
+
+# ── Fake Tokenizer & Engine for isolated HTTP tests ──────────────────────────
+
+class _Enc:
+    def __init__(self, ids):
+        self.ids = ids
+
+
+class FakeTokenizer:
+    """Byte-level reversible tokenizer for deterministic tests."""
+
+    def encode(self, text: str, add_special_tokens: bool = False):
+        return _Enc(list(text.encode("utf-8")))
+
+    def decode(self, ids, skip_special_tokens: bool = False):
+        return bytes(i & 0xFF for i in ids).decode("utf-8", "replace")
+
+
+class FakeEngineProc:
+    """Minimal EngineProc double that emits a scripted token sequence per request."""
+
+    def __init__(self, tok: FakeTokenizer, script_fn):
+        self.tok = tok
+        self.script_fn = script_fn
+        self.default_stops = []
+        self.state = {"state": "up", "restarts": 0, "pid": 1234, "since": 0.0, "idle_unload_s": 0.0}
+        self.load = {"instance": "fake", "running": 0, "waiting": 0, "decode": 0, "prefill": 0, "prefill_us": 0}
+        self.metrics = {
+            "requests_total": 0, "requests_errors": 0,
+            "prompt_tokens_total": 0, "reused_prompt_tokens_total": 0,
+            "generated_tokens_total": 0, "spec_rounds_total": 0, "accepted_drafts_total": 0,
+            "prefill_ms_total": 0.0, "wall_ms_total": 0.0,
+            "last_decode_tps": 0.0, "last_prefill_tps": 0.0,
+            "requests_resumed_total": 0,
+        }
+        import threading
+        self.load_lock = threading.Lock()
+        self.submitted = []
+        self._rid = 0
+
+    def ensure_awake(self, timeout=60.0):
+        return
+
+    def metered(self, cb):
+        return cb
+
+    def cancel(self, rid):
+        pass
+
+    def submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb, **kwargs):
+        self._rid += 1
+        rid = self._rid
+        self.submitted.append(dict(rid=rid, ids=list(ids), max_new=max_new, seed=seed, **kwargs))
+        text, reused = self.script_fn(rid, ids, seed, kwargs)
+        out_ids = self.tok.encode(text).ids[:max_new]
+        for t in out_ids:
+            cb(t)
+        cb(dict(
+            reused=reused, prompt=len(ids), generated=len(out_ids),
+            rounds=1, accepted=0, length=(len(out_ids) >= max_new),
+            prefill_ms=1.5, wall_ms=10.0,
+        ))
+        return rid
+
+
+TOOL_RE = re.compile(r"<tool_call:opensource>\s*([^<\s]+)\s*(.*?)</tool_call:opensource>", re.S)
+PARAM_RE = re.compile(r"<arg_key:opensource>(.*?)</arg_key:opensource>\s*<arg_value:opensource>(.*?)</arg_value:opensource>", re.S)
+CALLS_RE = re.compile(r"<tool_calls:opensource>.*?(</tool_calls:opensource>|$)", re.S)
+
+
+def _hy4_parse_tools(text, enabled=True):
+    calls = []
+    if not enabled:
+        return text.strip(), calls
+    for m in TOOL_RE.finditer(text):
+        a = {}
+        for p in PARAM_RE.finditer(m.group(2)):
+            k, v = p.group(1).strip(), p.group(2)
+            try:
+                a[k] = json.loads(v)
+            except Exception:
+                a[k] = v
+        calls.append({"id": "call_ref", "type": "function",
+                      "function": {"name": m.group(1), "arguments": json.dumps(a, ensure_ascii=False)}})
+    content = CALLS_RE.sub("", text).strip() if calls else text.strip()
+    return content, calls
+
+
+def _build_test_app(script_fn):
+    tok = FakeTokenizer()
+    eng = FakeEngineProc(tok, script_fn)
+    app = FastAPI()
+
+    def render(body):
+        msgs = ef.normalize_messages(body)
+        eff_tools, _, _, _ = ef.effective_tools(body)
+        parts = [f"[{m['role']}]{m.get('content', '')}" for m in msgs]
+        if eff_tools:
+            parts.append("[tools]" + ",".join((t.get("function") or {}).get("name", "") for t in eff_tools))
+        return "\n".join(parts)
+
+    ef.register_common_routes(app, eng, "hy4-flash", 262144, lambda: 4, render, tok)
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: Request):
+        body = await ef.json_body(request)
+        p = ef.parse_chat_params(body)
+        prompt = render(body)
+        ids = tok.encode(prompt).ids
+        _, use_tools, _, _ = ef.effective_tools(body)
+        loop = asyncio.get_running_loop()
+        lanes = []
+        for i in range(p["n"]):
+            q: asyncio.Queue = asyncio.Queue()
+            cb = eng.metered(lambda item, q_ref=q: loop.call_soon_threadsafe(q_ref.put_nowait, item))
+            eid = eng.submit(
+                ids, p["max_new"], True, p["temp"], p["top_p"], p["top_k"],
+                (p["seed"] + i) & ((1 << 64) - 1), cb,
+                penalties=p["penalties"], top_logprobs=p["top_logprobs"],
+            )
+            sp = ef.Splitter(tok, False, "</think:opensource>", ())
+            lanes.append((eid, q, sp))
+        return await ef.run_chat_completion_n(
+            request, body, eng, lanes,
+            rid="chatcmpl-test", created=1700000000, model_id="hy4-flash",
+            max_new=p["max_new"], stop_strs=p["stop_strs"],
+            parse_tools_for_sp=lambda sp_i: _hy4_parse_tools(sp_i.content, use_tools),
+            use_tools=use_tools, tool_start="<tool_calls:opensource>", tool_strip_re=CALLS_RE,
+            tool_stream_parser_factory=ef.Hy4StreamToolParser,
+            stream_usage_mode=p["stream_usage_mode"],
+        )
+
+    return app, eng
+
+
+# ── Tests ────────────────────────────────────────────────────────────────────
+
+class TestUsageAndStreamOptions(unittest.TestCase):
+    def test_make_usage_has_cached_tokens(self):
+        u = ef.make_usage(
+            dict(prompt=1000, reused=850, generated=42, rounds=10, accepted=30, prefill_ms=12.34, wall_ms=99.9),
+            n_reasoning=12,
+        )
+        self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], 850)
+        self.assertEqual(u["completion_tokens_details"]["reasoning_tokens"], 12)
+        self.assertEqual(u["dankattn"]["reused_prompt_tokens"], 850)
+
+    def test_stream_options_separate_and_none(self):
+        app, _ = _build_test_app(lambda rid, ids, seed, kw: ("hello world", 12))
+        client = TestClient(app)
+
+        # include_usage=True -> finish chunk has usage=None, trailing chunk has choices=[] and usage
+        r = client.post("/v1/chat/completions", json={
+            "model": "hy4-flash", "messages": [{"role": "user", "content": "hi"}],
+            "stream": True, "stream_options": {"include_usage": True},
+        })
+        self.assertEqual(r.status_code, 200)
+        evs = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+        finish_ev = [e for e in evs if e["choices"] and e["choices"][0]["finish_reason"] == "stop"][0]
+        self.assertNotIn("usage", finish_ev)
+        self.assertEqual(evs[-1]["choices"], [])
+        self.assertEqual(evs[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 12)
+
+        # include_usage=False -> no usage anywhere
+        r2 = client.post("/v1/chat/completions", json={
+            "model": "hy4-flash", "messages": [{"role": "user", "content": "hi"}],
+            "stream": True, "stream_options": {"include_usage": False},
+        })
+        evs2 = [json.loads(line[6:]) for line in r2.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+        self.assertTrue(all("usage" not in e for e in evs2))
+
+
+class TestToolChoice(unittest.TestCase):
+    TOOLS = [
+        {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}},
+    ]
+
+    def test_effective_tools_modes(self):
+        t, u, m, fn = ef.effective_tools({"tools": self.TOOLS, "tool_choice": "none"})
+        self.assertIsNone(t)
+        self.assertFalse(u)
+        self.assertEqual(m, "none")
+
+        t, u, m, fn = ef.effective_tools({
+            "tools": self.TOOLS,
+            "tool_choice": {"type": "function", "function": {"name": "write_file"}},
+        })
+        self.assertTrue(u)
+        self.assertEqual(len(t), 1)
+        self.assertEqual(t[0]["function"]["name"], "write_file")
+        self.assertEqual(fn, "write_file")
+
+        with self.assertRaises(ef.BadRequest):
+            ef.effective_tools({"tools": self.TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}})
+
+        with self.assertRaises(ef.BadRequest):
+            ef.effective_tools({"tool_choice": "required"})
+
+    def test_normalize_messages_injects_tool_choice_hint(self):
+        msgs = ef.normalize_messages({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": self.TOOLS,
+            "tool_choice": {"type": "function", "function": {"name": "read_file"}},
+        })
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertIn("read_file", msgs[0]["content"])
+
+
+class TestHy4StreamToolParser(unittest.TestCase):
+    def _assemble(self, deltas):
+        by_idx = {}
+        for d in deltas:
+            idx = d["index"]
+            rec = by_idx.setdefault(idx, {"id": None, "name": None, "arguments": ""})
+            if "id" in d:
+                rec["id"] = d["id"]
+            fn = d.get("function") or {}
+            if "name" in fn:
+                rec["name"] = fn["name"]
+            if "arguments" in fn:
+                rec["arguments"] += fn["arguments"]
+        return [by_idx[i] for i in sorted(by_idx)]
+
+    def test_char_by_char_parity_with_parse_tools(self):
+        xml = (
+            "<tool_calls:opensource>\n"
+            "<tool_call:opensource>write_file\n"
+            "<arg_key:opensource>path</arg_key:opensource>"
+            "<arg_value:opensource>/tmp/hello.py</arg_value:opensource>\n"
+            "<arg_key:opensource>content</arg_key:opensource>"
+            "<arg_value:opensource>def greet(name):\n    print(\"hello\\n\" + name)\n</arg_value:opensource>\n"
+            "<arg_key:opensource>line</arg_key:opensource>"
+            "<arg_value:opensource>42</arg_value:opensource>\n"
+            "<arg_key:opensource>overwrite</arg_key:opensource>"
+            "<arg_value:opensource>true</arg_value:opensource>\n"
+            "<arg_key:opensource>meta</arg_key:opensource>"
+            "<arg_value:opensource>{\"tags\": [\"a\", \"b\"], \"n\": null}</arg_value:opensource>\n"
+            "</tool_call:opensource>\n"
+            "<tool_call:opensource>get_time</tool_call:opensource>\n"
+            "</tool_calls:opensource>"
+        )
+        p = ef.Hy4StreamToolParser()
+        deltas = []
+        streamed_chunks_before_close = 0
+        for ch in xml:
+            ds = p.feed(ch)
+            deltas.extend(ds)
+            if p.state == "val" and p.val_mode == "stream_str" and ds:
+                streamed_chunks_before_close += 1
+        deltas.extend(p.finish())
+
+        # Verify large string argument actually streamed live before </arg_value:opensource>!
+        self.assertGreater(streamed_chunks_before_close, 10)
+
+        got = self._assemble(deltas)
+        _, ref = _hy4_parse_tools(xml, enabled=True)
+        self.assertEqual(len(got), len(ref))
+        for g, r in zip(got, ref):
+            self.assertEqual(g["name"], r["function"]["name"])
+            self.assertEqual(json.loads(g["arguments"]), json.loads(r["function"]["arguments"]))
+
+    def test_string_starting_with_true_prefix_streams_safely(self):
+        xml = (
+            "<tool_calls:opensource><tool_call:opensource>run\n"
+            "<arg_key:opensource>cmd</arg_key:opensource>"
+            "<arg_value:opensource>true && echo \"ok\"</arg_value:opensource>"
+            "</tool_call:opensource></tool_calls:opensource>"
+        )
+        p = ef.Hy4StreamToolParser()
+        deltas = []
+        for ch in xml:
+            deltas.extend(p.feed(ch))
+        deltas.extend(p.finish())
+        got = self._assemble(deltas)
+        self.assertEqual(json.loads(got[0]["arguments"]), {"cmd": 'true && echo "ok"'})
+
+    def test_streaming_http_with_prefix_text_and_tool_calls(self):
+        xml = (
+            "Let me check that file."
+            "<tool_calls:opensource><tool_call:opensource>read_file\n"
+            "<arg_key:opensource>path</arg_key:opensource>"
+            "<arg_value:opensource>README.md</arg_value:opensource>"
+            "</tool_call:opensource></tool_calls:opensource>"
+        )
+        app, _ = _build_test_app(lambda rid, ids, seed, kw: (xml, 5))
+        client = TestClient(app)
+        r = client.post("/v1/chat/completions", json={
+            "model": "hy4-flash",
+            "messages": [{"role": "user", "content": "read readme"}],
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+            "stream": True,
+        })
+        self.assertEqual(r.status_code, 200)
+        evs = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+        content_acc = "".join((e["choices"][0]["delta"].get("content") or "") for e in evs if e["choices"])
+        self.assertEqual(content_acc, "Let me check that file.")
+        tc_deltas = [tc for e in evs if e["choices"] for tc in (e["choices"][0]["delta"].get("tool_calls") or [])]
+        self.assertGreaterEqual(len(tc_deltas), 2)
+        args_acc = "".join((d.get("function") or {}).get("arguments", "") for d in tc_deltas)
+        self.assertEqual(json.loads(args_acc), {"path": "README.md"})
+        finish_reasons = [e["choices"][0]["finish_reason"] for e in evs if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(finish_reasons, ["tool_calls"])
+
+
+class TestMultiChoiceAndEndpoints(unittest.TestCase):
+    def test_chat_n_greater_than_one(self):
+        app, _ = _build_test_app(lambda rid, ids, seed, kw: (f"ans-{seed % 10}", 4))
+        client = TestClient(app)
+        r = client.post("/v1/chat/completions", json={
+            "model": "hy4-flash", "messages": [{"role": "user", "content": "hi"}],
+            "n": 3, "seed": 10,
+        })
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(len(data["choices"]), 3)
+        self.assertEqual([c["index"] for c in data["choices"]], [0, 1, 2])
+        self.assertEqual([c["message"]["content"] for c in data["choices"]], ["ans-0", "ans-1", "ans-2"])
+
+    def test_completions_endpoint_non_stream_and_stream(self):
+        app, _ = _build_test_app(lambda rid, ids, seed, kw: (" world!", 3))
+        client = TestClient(app)
+        r = client.post("/v1/completions", json={
+            "model": "hy4-flash", "prompt": "hello", "max_tokens": 16, "echo": True,
+        })
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["object"], "text_completion")
+        self.assertEqual(d["choices"][0]["text"], "hello world!")
+        self.assertEqual(d["usage"]["prompt_tokens_details"]["cached_tokens"], 3)
+
+        rs = client.post("/v1/completions", json={
+            "model": "hy4-flash", "prompt": "hello", "max_tokens": 16,
+            "stream": True, "stream_options": {"include_usage": True},
+        })
+        self.assertEqual(rs.status_code, 200)
+        evs = [json.loads(line[6:]) for line in rs.text.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
+        txt = "".join(e["choices"][0]["text"] for e in evs if e["choices"])
+        self.assertEqual(txt, " world!")
+        self.assertEqual(evs[-1]["choices"], [])
+        self.assertEqual(evs[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 3)
+
+    def test_responses_endpoint_non_stream_and_stream(self):
+        xml = (
+            "<tool_calls:opensource><tool_call:opensource>get_weather\n"
+            "<arg_key:opensource>city</arg_key:opensource>"
+            "<arg_value:opensource>Paris</arg_value:opensource>"
+            "</tool_call:opensource></tool_calls:opensource>"
+        )
+        app, _ = _build_test_app(lambda rid, ids, seed, kw: (xml, 9))
+        client = TestClient(app)
+        tools = [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]
+
+        # Non-streaming
+        r = client.post("/v1/responses", json={
+            "model": "hy4-flash", "input": "weather in paris", "tools": tools,
+        })
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["object"], "response")
+        self.assertEqual(d["status"], "completed")
+        self.assertEqual(d["usage"]["input_tokens_details"]["cached_tokens"], 9)
+        fcs = [it for it in d["output"] if it["type"] == "function_call"]
+        self.assertEqual(len(fcs), 1)
+        self.assertEqual(fcs[0]["name"], "get_weather")
+        self.assertEqual(json.loads(fcs[0]["arguments"]), {"city": "Paris"})
+
+        # Streaming
+        rs = client.post("/v1/responses", json={
+            "model": "hy4-flash", "input": "weather in paris", "tools": tools, "stream": True,
+        })
+        self.assertEqual(rs.status_code, 200)
+        events = []
+        for line in rs.text.splitlines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+        types = [e["type"] for e in events]
+        self.assertIn("response.created", types)
+        self.assertIn("response.function_call_arguments.delta", types)
+        self.assertIn("response.completed", types)
+        comp = [e for e in events if e["type"] == "response.completed"][0]
+        self.assertEqual(comp["response"]["usage"]["input_tokens_details"]["cached_tokens"], 9)
+
+    def test_anthropic_cached_tokens_and_streaming_tools(self):
+        xml = (
+            "<tool_calls:opensource><tool_call:opensource>read_file\n"
+            "<arg_key:opensource>path</arg_key:opensource>"
+            "<arg_value:opensource>src/app.py</arg_value:opensource>"
+            "</tool_call:opensource></tool_calls:opensource>"
+        )
+        app, _ = _build_test_app(lambda rid, ids, seed, kw: (xml, 7))
+        client = TestClient(app)
+        tools = [{"name": "read_file", "input_schema": {"type": "object"}}]
+
+        r = client.post("/v1/messages", json={
+            "model": "hy4-flash", "max_tokens": 512,
+            "messages": [{"role": "user", "content": "read"}],
+            "tools": tools, "tool_choice": {"type": "tool", "name": "read_file"},
+        })
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["usage"]["cache_read_input_tokens"], 7)
+        self.assertEqual(d["stop_reason"], "tool_use")
+
+        rs = client.post("/v1/messages", json={
+            "model": "hy4-flash", "max_tokens": 512,
+            "messages": [{"role": "user", "content": "read"}],
+            "tools": tools, "stream": True,
+        })
+        self.assertEqual(rs.status_code, 200)
+        evs = [json.loads(line[6:]) for line in rs.text.splitlines() if line.startswith("data: ")]
+        starts = [e for e in evs if e["type"] == "content_block_start" and e["content_block"]["type"] == "tool_use"]
+        self.assertEqual(len(starts), 1)
+        deltas = [e["delta"]["partial_json"] for e in evs if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta"]
+        self.assertEqual(json.loads("".join(deltas)), {"path": "src/app.py"})
+        md = [e for e in evs if e["type"] == "message_delta"][0]
+        self.assertEqual(md["usage"]["cache_read_input_tokens"], 7)
+
+
+class TestPenaltyBinaryPacking(unittest.TestCase):
+    def test_pack_penalties_flag_256(self):
+        # Construct an EngineProc without spawning a subprocess
+        ep = object.__new__(ef.EngineProc)
+        ep.think_end = 0
+        ep.think_force = []
+        pkt = ep._pack(
+            rid=1, ids=[10, 20], max_new=32, flags=256, stops=[],
+            temp=0.7, top_p=0.9, top_k=0, seed=42,
+            group=None, fpr_suffixes=None, think_budget=0, min_p=None,
+            vision_imgs=None, top_logprobs=None,
+            penalties=(0.5, 0.25, 1.1, ((100, -5.0), (200, 3.5))),
+        )
+        # Verify the trailing penalty + logit_bias block matches proto.h layout
+        tail_sz = 16 + 2 * 8
+        fp, pp, rp, nb = struct.unpack("<fffI", pkt[-tail_sz:-tail_sz + 16])
+        self.assertAlmostEqual(fp, 0.5, places=5)
+        self.assertAlmostEqual(pp, 0.25, places=5)
+        self.assertAlmostEqual(rp, 1.1, places=5)
+        self.assertEqual(nb, 2)
+        t0, b0, t1, b1 = struct.unpack("<IfIf", pkt[-16:])
+        self.assertEqual((t0, t1), (100, 200))
+        self.assertAlmostEqual(b0, -5.0, places=5)
+        self.assertAlmostEqual(b1, 3.5, places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

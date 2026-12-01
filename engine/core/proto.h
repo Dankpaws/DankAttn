@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dankattn::proto {
@@ -75,6 +76,9 @@ struct OpusReq {
   uint32_t top_k = 0;
   uint64_t seed = 0;
   uint32_t top_logprobs = 0;  // flags & 128: emit per-token logprobs + top_logprobs (0..20)
+  float freq_pen = 0.0f, pres_pen = 0.0f, rep_pen = 1.0f;  // flags & 256: sampling penalties
+  std::vector<std::pair<uint32_t, float>> logit_bias;      // flags & 256: per-token logit bias
+  mutable std::vector<uint32_t> seen_toks;                 // generated tokens for penalty tracking
   std::atomic<bool> cancel{false};
   std::chrono::steady_clock::time_point arrived = std::chrono::steady_clock::now();
 };
@@ -179,6 +183,19 @@ inline PacketKind read_packet(OpusReq& out_req, uint32_t& out_ctrl_rid,
   }
   if (out_req.flags & 128u) {
     if (!rd(&out_req.top_logprobs, 4, in)) return PacketKind::Eof;
+  }
+  if (out_req.flags & 256u) {
+    struct { float fp, pp, rp; uint32_t n_bias; } __attribute__((packed)) ph;
+    if (!rd(&ph, sizeof ph, in)) return PacketKind::Eof;
+    out_req.freq_pen = ph.fp;
+    out_req.pres_pen = ph.pp;
+    out_req.rep_pen = ph.rp;
+    out_req.logit_bias.resize(ph.n_bias);
+    for (uint32_t k = 0; k < ph.n_bias; k++) {
+      struct { uint32_t id; float bias; } __attribute__((packed)) eb;
+      if (!rd(&eb, sizeof eb, in)) return PacketKind::Eof;
+      out_req.logit_bias[k] = {eb.id, eb.bias};
+    }
   }
   return PacketKind::Request;
 }

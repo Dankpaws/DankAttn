@@ -252,6 +252,14 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
     async def chat(request: Request):
         return await _proxy(request, "/v1/chat/completions")
 
+    @app.post("/v1/completions")
+    async def completions(request: Request):
+        return await _proxy(request, "/v1/completions")
+
+    @app.post("/v1/responses")
+    async def responses(request: Request):
+        return await _proxy(request, "/v1/responses")
+
     @app.post("/v1/messages")
     async def messages(request: Request):
         return await _proxy(request, "/v1/messages")

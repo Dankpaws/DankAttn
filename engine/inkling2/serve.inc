@@ -783,7 +783,7 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
     a.t0 = std::chrono::steady_clock::now();
     a.reused = reuse;
     a.rest.assign(q->ids.begin() + reuse, q->ids.end());
-    a.spec = (q->flags & 1) && !(q->flags & (64u | 128u)) && m.has_mtp;
+    a.spec = (q->flags & 1) && !(q->flags & (64u | 128u | 256u)) && m.has_mtp;
     a.thinking = (q->flags & 4) != 0;
     a.lk = std::make_unique<opus_lookup::Lookup>();
     busy[ln] = true;
@@ -853,7 +853,7 @@ int main(ink2::Model& m) {
       const uint32_t chunk = dankattn::sched::adaptive_pf_chunk(max_pf, pf_dec_chunk, ink2::MAXM + 1u, n_decoding);
       for (auto& a : active) {
         if (!a.prefilling) continue;
-        const bool need_lg = (a.q->flags & (64u | 128u)) != 0u;
+        const bool need_lg = (a.q->flags & (64u | 128u | 256u)) != 0u;
         const size_t end = std::min(a.rest.size(), a.pref_off + chunk);
         std::vector<uint32_t> c(a.rest.begin() + long(a.pref_off), a.rest.begin() + long(end));
         a.b = feed(m, a, c, &a.pms);
@@ -909,7 +909,7 @@ int main(ink2::Model& m) {
       std::vector<size_t> step_idx, lg_idx;
       for (size_t i : dec) {
         if (emit_tok(m, active[i], active[i].b)) done[i] = true;
-        else if (active[i].q->flags & (64u | 128u)) lg_idx.push_back(i);
+        else if (active[i].q->flags & (64u | 128u | 256u)) lg_idx.push_back(i);
         else step_idx.push_back(i);
       }
       fflush(stdout);
