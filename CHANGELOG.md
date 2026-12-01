@@ -1,5 +1,20 @@
 # Changelog
 
+## v2026.12.01-rc1 (release candidate, not published)
+
+### Hy4 engine
+- **`HY4_XMASK` + `HY4_ROUTE2` on by default (`engine/hy4/config.h`, `engine/hy4/hy4.mm`):** `XMASK` zero-fills MoE operand rows past M or not routed; `ROUTE2` routes with a merge-tree top-k + simdgroup tail (same picks, order and weights; 15.6 → 6.9 µs per dispatch in isolation). Bit-identical to the previous kernels (calib2048 score bytes unchanged); in production since 2026-11-28. `HY4_XMASK=0 HY4_ROUTE2=0` restores the old path without a rebuild.
+- **Per-format `PF` / `TGSG` knobs and exact-slot split rows (`engine/hy4/hy4.mm`):** tuning knobs, defaults unchanged.
+- **Profiling modes (CLI only, off in serving):** `moegap` (MoE gap probes, overlap bound `gudn.conc`), `opgap` (per-op removal cost and ops per step), barrier audit `DANKATTN_AUDIT`. Microbenchmarks `bench/natp.mm`, `bench/natq.mm`, `bench/route_lat.mm`, `bench/audit_refl.mm`; rejected fusions kept as `bench/rejected-*.patch`. Findings in `hy4/ARCHITECTURE_AND_PERF.md`.
+- **Opt-in, off by default:** `HY4_SAM=1` suffix-automaton lookup drafts; benches `bench/moe_hybrid_bench.mm`, `bench/sam_vs_3gram.mm`, `tools/vq4_eval.py`.
+- **EXPERIMENT, off by default, not exact: `HY4_TOL`** near-tie draft acceptance on verify rows. Output departs from plain decoding at the first substitution. Not for default use or published benchmarks.
+
+### Inkling 2
+- **Score mode (`engine/inkling2/main.mm`):** every position's logits, for KL against the f32 reference.
+
+### Serving
+- **Crash resume (`server/engine_frontend.py`):** in-flight requests are held and resumed on the restarted engine after an engine crash; a second crash on the same request returns an error. `DANKATTN_RESUME=0` restores the old 503.
+
 ## v2026.11.28.1 (fix)
 
 - **Metal 4 stalls and silent GPU errors with MoE drafters (`engine/core/mtl4.h`, `engine/hy4/hy4.mm`):** with the `dfly2-b6` drafter, `HY4_DFLY_UNWIRED` defaulted on and every pack file went into a queue-attached residency set that is not kept resident. Under the Metal 4 default this made one submit roughly every second wait 0.7–1.0 s before the GPU started it, and some drafts failed with `MTL4CommandQueueErrorTimeout`. The logged `verify ms` (GPU time) did not show the waits. Under Metal 4 the auto default now wires the drafter (about 1.9 GB more wired memory); `HY4_DFLY_UNWIRED=1` still forces it, with a warning. Only an explicitly unwired drafter goes into that set; vision-only files run on the Metal 3 queue. Metal 4 command-buffer errors were silent (Metal 4 reports them only to a commit feedback handler): every commit now carries one, and a failed command buffer stops the engine like the Metal 3 `cb.error` path. `DANKATTN_MTL4_FB=1` logs submits that waited more than 50 ms to start, `=2` every one (timing metadata only). Logits are unchanged: calib2048 score bytes identical before/after on both packs. `DANKATTN_MTL4=0` remains the Metal 3 fallback.
