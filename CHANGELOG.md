@@ -1,5 +1,16 @@
 # Changelog
 
+## v2026.12.01-rc2 (release candidate, not published)
+
+### Engine Core & Metal 4
+- **Metal 4 runtime overlap & stall removal (`engine/core/mtl4.h`, `engine/hy4/hy4.mm`):** double-buffered `(cbuf, allocs, cbs)` into 2 step slots so `commit_async()` overlaps GPU execution with CPU encoding instead of stalling in `begin()`; switched intra-step `flush()` to GPU-only `id<MTLEvent>`; added batched `copy_buffers()` with post-blit barrier elision (cutting Hy4 prefill blit barriers from 4–6 to 2); pre-allocated `MTL4CommitOptions` and moved the default `fb_level == 0` error check to an atomic flag (zero per-commit allocations, zero mutex/CV tail wait on `commit_and_wait()`, and no hang on GPU fault).
+- **Sampling stability (`engine/kernels/sampling.metal`, `engine/core/sample.h`, `engine/kernels/ernie55.metal`):** switched GPU `gumbel()` and CPU `gumbel_noise()` to 23-bit rounding (eliminating the ~1-in-84 `+inf` draw at 200k vocab, matching `ops.metal`), and added `isnan()` guards to `fkey` and `e5_fkey`.
+- **Penalty sampling (`engine/core/proto.h`, `engine/core/scheduler.h`):** replaced $O(N_{\text{gen}}^2)$ per-token `seen_toks` map rebuilds and 800 KB vector allocations with incremental `seen_counts` and a `thread_local` scratch buffer.
+- **`engine/core/` consolidation:** migrated `model.mm`, `hy4.mm`, and `ernie55.mm` onto `dankattn::mmap_file()` + shared `ResidencyKeeper` (`iv > 0` guard, `mtl::last_use()`, `check_wired_limit()`, removing Inkling2's duplicate `unwired_rs`); extracted `dankattn::pcache::AsyncCache` into `engine/core/pcache.h` so Inkling2 gets non-blocking async SSD prefix save/restore while side lanes decode; enabled `MTL4CounterHeap` `prof_mark()` profiling in Inkling2 and ERNIE-5.5; removed dead `sched::sample_masked_or_logprobs*` and duplicate `Mtl4Runtime::fb_now()`.
+
+### Serving
+- **Non-blocking constrained decoding & I/O (`server/engine_frontend.py`, `server/*_server.py`, `server/anthropic_compat.py`):** added `get_vocab_masker_async()`, offloaded `ConstrainedDriver` mask/FF computation to a FIFO-serialized worker pool off `_demux`, and offloaded `eng.submit_async()` (`ensure_awake()` + `stdin.write()`) and `tok.encode()` off the asyncio event loop.
+
 ## v2026.12.01-rc1 (release candidate, not published)
 
 ### Hy4 engine
