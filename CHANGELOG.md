@@ -1,30 +1,40 @@
 # Changelog
 
-## v2026.12.01-rc2 (release candidate, not published)
+## v2026.12.01
+
+### Highlights
+- **True async Metal 4 pipeline:** double-buffered step slots overlap GPU execution with CPU encoding, GPU-only `MTLEvent` flushes, batched blits with barrier elision, and zero-allocation atomic error checks — eliminating commit tail waits and fixing the Metal 4 per-request checkpoint memory leak on Hy4.
+- **+26% faster Inkling 2 long-context prefill (default on):** new `ink_attn_pf_mma2` 64-row/TG FlashAttention kernel takes 128k prefill from `1,862 → 2,340 tok/s` on M5 Ultra with identical f32-reference quality (`INK_ATT_PF2=0` fallback).
+- **Bit-exact speculative decoding with JSON Schema, logprobs & penalties:** Inkling 2 now runs full speculative verification under structured outputs (`SPEC_PROBE`/`OPSM` overlapped with GPU verify), logprobs, and repetition/frequency/presence penalties.
+- **Full OpenAI & Anthropic API parity:** `cached_tokens`, `stream_options.include_usage`, `tool_choice` (`auto`/`none`/`required`/named), incremental streaming tool-call deltas, `/v1/completions`, `/v1/responses`, `n > 1` multi-choice, penalties + `logit_bias`, non-blocking constrained decoding, and automatic in-flight **crash resume** (`DANKATTN_RESUME=1`).
+- **Opt-in Hy4 NVMe KV Pager (`HY4_KV_PAGER=1`):** decouples sparse-layer latent KV from wired RAM via an indexer-driven 16-token LRU page arena + unlinked NVMe backing store — bit-exact to 128k context.
+- **Opt-in Inkling 2 LoopCD (`INK_LOOPCD=1`):** contrastive decoding between the 3-pass model and a 1-pass coda reference (`arXiv 2610.02185`), with automatic thinking-block skipping.
 
 ### Engine Core & Metal 4
 - **Metal 4 runtime overlap & stall removal (`engine/core/mtl4.h`, `engine/hy4/hy4.mm`):** double-buffered `(cbuf, allocs, cbs)` into 2 step slots so `commit_async()` overlaps GPU execution with CPU encoding instead of stalling in `begin()`; switched intra-step `flush()` to GPU-only `id<MTLEvent>`; added batched `copy_buffers()` with post-blit barrier elision (cutting Hy4 prefill blit barriers from 4–6 to 2); pre-allocated `MTL4CommitOptions` and moved the default `fb_level == 0` error check to an atomic flag (zero per-commit allocations, zero mutex/CV tail wait on `commit_and_wait()`, and no hang on GPU fault).
+- **Hy4 checkpoint buffer leak fix (`engine/hy4/hy4.{h,mm}`):** recycle sliding-ring checkpoint buffers instead of allocating a fresh 17.7 MB IOAccelerator buffer per request under Metal 4.
 - **Sampling stability (`engine/kernels/sampling.metal`, `engine/core/sample.h`, `engine/kernels/ernie55.metal`):** switched GPU `gumbel()` and CPU `gumbel_noise()` to 23-bit rounding (eliminating the ~1-in-84 `+inf` draw at 200k vocab, matching `ops.metal`), and added `isnan()` guards to `fkey` and `e5_fkey`.
 - **Penalty sampling (`engine/core/proto.h`, `engine/core/scheduler.h`):** replaced $O(N_{\text{gen}}^2)$ per-token `seen_toks` map rebuilds and 800 KB vector allocations with incremental `seen_counts` and a `thread_local` scratch buffer.
-- **`engine/core/` consolidation:** migrated `model.mm`, `hy4.mm`, and `ernie55.mm` onto `dankattn::mmap_file()` + shared `ResidencyKeeper` (`iv > 0` guard, `mtl::last_use()`, `check_wired_limit()`, removing Inkling2's duplicate `unwired_rs`); extracted `dankattn::pcache::AsyncCache` into `engine/core/pcache.h` so Inkling2 gets non-blocking async SSD prefix save/restore while side lanes decode; enabled `MTL4CounterHeap` `prof_mark()` profiling in Inkling2 and ERNIE-5.5; removed dead `sched::sample_masked_or_logprobs*` and duplicate `Mtl4Runtime::fb_now()`.
-
-### Serving
-- **Non-blocking constrained decoding & I/O (`server/engine_frontend.py`, `server/*_server.py`, `server/anthropic_compat.py`):** added `get_vocab_masker_async()`, offloaded `ConstrainedDriver` mask/FF computation to a FIFO-serialized worker pool off `_demux`, and offloaded `eng.submit_async()` (`ensure_awake()` + `stdin.write()`) and `tok.encode()` off the asyncio event loop.
-
-## v2026.12.01-rc1 (release candidate, not published)
+- **`engine/core/` consolidation:** migrated `model.mm`, `hy4.mm`, and `ernie55.mm` onto `dankattn::mmap_file()` + shared `ResidencyKeeper` (`iv > 0` guard, `mtl::last_use()`, `check_wired_limit()`, removing Inkling2's duplicate `unwired_rs`); extracted `dankattn::pcache::AsyncCache` into `engine/core/pcache.h` so Inkling2 gets non-blocking async SSD prefix save/restore while side lanes decode; enabled `MTL4CounterHeap` `prof_mark()` profiling in Inkling2 and ERNIE-5.5; fixed `save_prefix`/`load_prefix` active-lane wrappers in Inkling2; removed dead `sched::sample_masked_or_logprobs*` and duplicate `Mtl4Runtime::fb_now()`.
 
 ### Hy4 engine
-- **`HY4_XMASK` + `HY4_ROUTE2` on by default (`engine/hy4/config.h`, `engine/hy4/hy4.mm`):** `XMASK` zero-fills MoE operand rows past M or not routed; `ROUTE2` routes with a merge-tree top-k + simdgroup tail (same picks, order and weights; 15.6 → 6.9 µs per dispatch in isolation). Bit-identical to the previous kernels (calib2048 score bytes unchanged); in production since 2026-11-28. `HY4_XMASK=0 HY4_ROUTE2=0` restores the old path without a rebuild.
+- **`HY4_XMASK` + `HY4_ROUTE2` on by default (`engine/hy4/config.h`, `engine/hy4/hy4.mm`):** `XMASK` zero-fills MoE operand rows past M or not routed; `ROUTE2` routes with a merge-tree top-k + simdgroup tail (same picks, order and weights; 15.6 → 6.9 µs per dispatch in isolation). Bit-identical to the previous kernels (`calib2048` score bytes unchanged); `HY4_XMASK=0 HY4_ROUTE2=0` restores the old path without a rebuild.
+- **Indexer-driven on-demand KV pager, opt-in (`HY4_KV_PAGER=1`, `engine/core/kv_pager.h`, `engine/hy4/`):** keeps sparse layers' latent KV in a bounded wired arena (per-layer LRU pools + shared overflow region) backed by an unlinked NVMe file, paging 16-token pages (`HY4_KV_PAGE`, `HY4_KV_HOT_MB`) selected by the indexer's top-k while the host keeps encoding. Bit-exact on `calib2048`, `ids3k`, `vtest`, `ntest 4`, `ptest`, `ctest`, `spec`, `jtest`, and 128k greedy decode; at 128k (512 MB pools): prefill 1,692 → 1,183 tok/s, verify +3.0–3.2 ms.
 - **Per-format `PF` / `TGSG` knobs and exact-slot split rows (`engine/hy4/hy4.mm`):** tuning knobs, defaults unchanged.
-- **Profiling modes (CLI only, off in serving):** `moegap` (MoE gap probes, overlap bound `gudn.conc`), `opgap` (per-op removal cost and ops per step), barrier audit `DANKATTN_AUDIT`. Microbenchmarks `bench/natp.mm`, `bench/natq.mm`, `bench/route_lat.mm`, `bench/audit_refl.mm`; rejected fusions kept as `bench/rejected-*.patch`. Findings in `hy4/ARCHITECTURE_AND_PERF.md`.
-- **Opt-in, off by default:** `HY4_SAM=1` suffix-automaton lookup drafts; benches `bench/moe_hybrid_bench.mm`, `bench/sam_vs_3gram.mm`, `tools/vq4_eval.py`.
-- **EXPERIMENT, off by default, not exact: `HY4_TOL`** near-tie draft acceptance on verify rows. Output departs from plain decoding at the first substitution. Not for default use or published benchmarks.
+- **Profiling modes (CLI only, off in serving):** `moegap` (MoE gap probes, overlap bound `gudn.conc`), `opgap` (per-op removal cost and ops per step), barrier audit `DANKATTN_AUDIT`. Microbenchmarks `bench/natp.mm`, `bench/natq.mm`, `bench/route_lat.mm`, `bench/audit_refl.mm`, `bench/kv_pager_test.mm`; rejected fusions kept as `bench/rejected-*.patch`.
+- **Opt-in / experimental (off by default):** `HY4_SAM=1` suffix-automaton lookup drafts; `HY4_TOL` near-tie draft acceptance on verify rows (not exact; not for default use or published benchmarks).
 
 ### Inkling 2
-- **Score mode (`engine/inkling2/main.mm`):** every position's logits, for KL against the f32 reference.
+- **Faster prefill attention on by default (`ink_attn_pf_mma2`, `INK_ATT_PF2=1` default, `INK_ATT_PF2=0` fallback):** 64 rows/TG with per-simdgroup 16-row full-head accumulation — +5% at 8k, +12% at 32k, +26% at 128k prefill (1,862 → 2,340 tok/s on M5 Ultra), matching f32 reference quality (wikitext-2 KL 0.00274 → 0.00266).
+- **Bit-exact speculative decoding under constrained outputs, logprobs, and penalties (`engine/inkling2/serve.inc`, `engine/core/{proto,scheduler}.h`, `server/engine_frontend.py`):** overlaps `SPEC_PROBE`/`OPSM` mask batches with GPU verify steps and per-request `VocabMasker` caching (`DANKATTN_SPEC_CONSTRAINED=0` fallback).
+- **LoopCD contrastive decoding, opt-in (`INK_LOOPCD=1`, arXiv 2610.02185):** contrasts 3-pass final logits against a 1-pass coda reference (`INK_LOOPCD_STRENGTH`, `INK_LOOPCD_SKIP_THINK=1`, `INK_LOOPCD_OUT`).
+- **Score mode (`engine/inkling2/main.mm`):** every position's logits (`INK_SCORE_F32=1` for f32), for KL against the f32 reference.
 
-### Serving
-- **Crash resume (`server/engine_frontend.py`):** in-flight requests are held and resumed on the restarted engine after an engine crash; a second crash on the same request returns an error. `DANKATTN_RESUME=0` restores the old 503.
+### API & Serving
+- **OpenAI & Anthropic API parity (`server/engine_frontend.py`, `server/*_server.py`, `server/anthropic_compat.py`, `server/responses_compat.py`):** `prompt_tokens_details.cached_tokens`, `stream_options.include_usage`, `tool_choice` (`auto`/`none`/`required`/named), incremental streaming tool-call deltas, `/v1/completions`, `/v1/responses`, `n > 1` multi-choice, and `frequency_penalty`/`presence_penalty`/`repetition_penalty`/`logit_bias`.
+- **Non-blocking constrained decoding & I/O:** `get_vocab_masker_async()`, FIFO-serialized worker pool for `ConstrainedDriver` off `_demux`, and offloaded `eng.submit_async()` / `tok.encode()` off the asyncio event loop.
+- **Crash resume (`server/engine_frontend.py`):** in-flight requests are held and resumed on the restarted engine after an engine crash; a second crash on the same request returns an error (`DANKATTN_RESUME=0` restores the old 503).
+- **Docs:** rewrote `README.md` around the rails and moved install/dev details to `docs/`.
 
 ## v2026.11.28.1 (fix)
 
