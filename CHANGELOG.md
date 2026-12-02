@@ -1,5 +1,13 @@
 # Changelog
 
+## v2026.12.01.1 (fix)
+
+- **Metal 4 command-buffer errors were silent again after the first commit (`engine/core/mtl4.h`):** v2026.12.01 pre-allocated one `MTL4CommitOptions` per feedback path and reused it for every commit, but a reused options object calls its feedback handlers for the first commit only (macOS 27.0.1: 20 commits, 1 call). After the first command buffer, a failed one no longer stopped the engine (the v2026.11.28.1 bug), and `DANKATTN_MTL4_FB=1/2` waited 10 s per step for feedback that never came. Each commit now gets fresh options carrying a pre-built handler, and the default path waits for the feedback of the commits made before the event it waited on, so a failed step stops the engine before its logits are sampled. Hy4 on M5 Ultra: calib2048 and ids3k prefill score bytes identical to v2026.12.01; vtest, ntest 4, ctest, spec and jtest exact; decode step at 12k unchanged (19.15 vs 19.16 ms at 1 row, 44.4 vs 44.5 ms at 16).
+- **Prompt token IDs outside the vocabulary (`server/engine_frontend.py`, `engine/core/proto.h`, every engine):** `/v1/completions` passed client token-ID prompts to the engine unchecked, and the embedding kernels index their tables with them unbounded. The front end now answers 400 for IDs outside the tokenizer's vocabulary, and every engine refuses IDs outside its embedding table at admission.
+- **`/v1/responses` with `previous_response_id` (`server/responses_compat.py`):** now a 400. The server stores no responses, so a chained turn used to run without its earlier context and no error.
+- **ERNIE-5.5 `/v1/completions` (`server/ernie55_server.py`):** every request failed with a 500 since v2026.12.01 (the tokenizer shim took only rendered chat segments and had no `decode`). Plain-string prompts and stop strings now use the full tokenizer; chat keeps the source-aware segment encoder.
+- **`hy4/serve_hy4.sh` defaults:** `pack-v4-h128-w6` first, `HY4_CAP` 262144, `HY4_SIDE_CAP` 16384; `hy4_golden.py` honors `engram_fp8_embedding`.
+
 ## v2026.12.01
 
 ### Highlights
