@@ -463,6 +463,20 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         comp = [e for e in events if e["type"] == "response.completed"][0]
         self.assertEqual(comp["response"]["usage"]["input_tokens_details"]["cached_tokens"], 9)
 
+    def test_responses_rejects_previous_response_id(self):
+        app, eng = _build_test_app(lambda rid, ids, seed, kw: ("unused", 0))
+        client = TestClient(app)
+        r = client.post("/v1/responses", json={
+            "model": "hy4-flash", "input": "and then?", "previous_response_id": "resp_abc123",
+        })
+        self.assertEqual(r.status_code, 400)
+        err = r.json()["error"]
+        self.assertEqual(err["type"], "invalid_request_error")
+        self.assertIn("previous_response_id", err["message"])
+        # without it the same request still goes through
+        r2 = client.post("/v1/responses", json={"model": "hy4-flash", "input": "and then?"})
+        self.assertEqual(r2.status_code, 200)
+
     def test_anthropic_cached_tokens_and_streaming_tools(self):
         xml = (
             "<tool_calls:opensource><tool_call:opensource>read_file\n"

@@ -53,6 +53,12 @@ def _convert_content_parts(content):
 
 def responses_to_chat(body: dict, default_model: str) -> dict:
     """Translate an OpenAI /v1/responses request body into /v1/chat/completions."""
+    # Stateless: nothing is stored, so a chained turn would silently run without its earlier context.
+    if body.get("previous_response_id"):
+        raise ValueError(
+            "previous_response_id is not supported: this server does not store responses; "
+            "send the full conversation in `input`"
+        )
     msgs = []
     instructions = body.get("instructions")
     if isinstance(instructions, str) and instructions:
