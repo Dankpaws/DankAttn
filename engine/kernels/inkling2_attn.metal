@@ -910,3 +910,437 @@ kernel void ink_q_rel_mma(device const bfloat* rel_vec [[buffer(0)]],   // [R, 1
       *(device float4*)(rel_logits + size_t(qr1) * rel_extent + c_hi) = float4(cs[12], cs[13], cs[14], cs[15]);
   }
 }
+
+// ============================================================================
+// ink_attn_pf_mma2: prefill FlashAttention with 64 query rows x 1 head per TG (4 simdgroups x 16 rows).
+// Each simdgroup owns its 16 rows over the full head: S = sum over 4 dim chunks of Q_c K_c^T in one matmul2d
+// accumulator, so S never round-trips through threadgroup memory and no per-tile simdgroup reduction runs.
+// Q (bf16) is staged once in threadgroup memory; each 32-key V tile is staged once for all 4 simdgroups;
+// K is read straight into the right operand (the 4 simdgroups hit the same lines in L1).
+// Masking, band (rel_logits), sinks, kv8 scales and the sigmoid gate are ink_attn_pf_mma's; S adds its dim chunks
+// in order (not ((S0 + S1) + (S2 + S3))), so outputs differ from ink_attn_pf_mma by bf16 rounding only.
+// Grid: (ceil(M / 64), nh, 1), TG: 128 threads. Same buffers and AttnPfArgs as ink_attn_pf_mma.
+// PF2_QREG=1: Q stays in 4 left-operand registers instead of threadgroup memory.
+// PF2_KSTAGE=1 (needs PF2_QREG): the 32-key K tile is staged once per TG like V.
+// ============================================================================
+#ifndef PF2_QREG
+#define PF2_QREG 0
+#endif
+#ifndef PF2_KSTAGE
+#define PF2_KSTAGE 0
+#endif
+kernel void ink_attn_pf_mma2(device const float* Q [[buffer(0)]],
+                             device const bfloat* K_cache [[buffer(1)]],
+                             device const bfloat* V_cache [[buffer(2)]],
+                             device const float* rel_logits [[buffer(3)]],
+                             device const float* gate [[buffer(4)]],
+                             device const float* sinks [[buffer(5)]],
+                             device bfloat* out_frag [[buffer(6)]],
+                             device const char* K_i8 [[buffer(7)]],
+                             device const half* K_sc [[buffer(8)]],
+                             device const char* V_i8 [[buffer(9)]],
+                             device const half* V_sc [[buffer(10)]],
+                             constant AttnPfArgs& a [[buffer(11)]],
+#if ATT_FORK
+                             device const bfloat* pref_K_cache [[buffer(12)]],
+                             device const bfloat* pref_V_cache [[buffer(13)]],
+                             device const char* pref_K_i8 [[buffer(14)]],
+                             device const half* pref_K_sc [[buffer(15)]],
+                             device const char* pref_V_i8 [[buffer(16)]],
+                             device const half* pref_V_sc [[buffer(17)]],
+#endif
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]],
+                             ushort sg [[simdgroup_index_in_threadgroup]],
+                             ushort l [[thread_index_in_simdgroup]]) {
+  constexpr uint HD = 128u;
+  const uint h = tg.y;
+  const uint kvh = h / (a.nh / a.nkv);
+  const uint tg_row0 = tg.x * 64u;
+  const uint tg_m_end = min(a.M, tg_row0 + 64u);
+  const uint row0 = tg_row0 + uint(sg) * 16u;
+  const bool active = row0 < a.M;
+  const uint m_end = active ? min(a.M, row0 + 16u) : row0 + 1u;
+  const uint pos_lo = a.pos0 + row0;
+  const uint pos_hi = a.pos0 + m_end - 1u;
+  const uint tg_pos_lo = a.pos0 + tg_row0;
+  const uint tg_pos_hi = a.pos0 + tg_m_end - 1u;
+#if ATT_LOCAL
+  const uint t_start = (tg_pos_lo + 1u > a.window) ? (tg_pos_lo + 1u - a.window) : 0u;
+  const uint sg_t_start = (pos_lo + 1u > a.window) ? (pos_lo + 1u - a.window) : 0u;
+#else
+  const uint t_start = 0u;
+  const uint sg_t_start = 0u;
+#endif
+  const uint t_end = tg_pos_hi + 1u;
+  const float scale = rsqrt(float(HD));
+
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4);
+  const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto qh = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto cs = op.template get_destination_cooperative_tensor<decltype(qh), decltype(wb), float>();
+  auto oc0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto oc1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto oc2 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto oc3 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+
+  threadgroup bfloat Vt[32][HD + 4];
+#if PF2_KSTAGE
+  threadgroup bfloat Kt[32][HD + 4];
+#endif
+#if PF2_QREG
+  auto q0 = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto q1 = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto q2 = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto q3 = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  for (int i = 0; i < 16; i++) {
+    const uint qr = row0 + m0 + 8 * ((i >> 2) & 1);
+    const uint dd = n0 + (i & 3) + 16 * (i >> 3);
+    device const float* qp = Q + (size_t(qr) * a.nh + h) * HD + dd;
+    const bool ok = active && qr < a.M;
+    q0[i] = ok ? bfloat(qp[0]) : bfloat(0.0f);
+    q1[i] = ok ? bfloat(qp[32]) : bfloat(0.0f);
+    q2[i] = ok ? bfloat(qp[64]) : bfloat(0.0f);
+    q3[i] = ok ? bfloat(qp[96]) : bfloat(0.0f);
+  }
+#else
+  threadgroup bfloat Qs[64][HD + 8];
+  // Stage Q [64 rows, 128] (already bf16-rounded upstream) as bf16.
+  for (uint idx = tid; idx < 64u * (HD / 4u); idx += 128u) {
+    const uint r = idx / (HD / 4u), d4 = (idx % (HD / 4u)) * 4u;
+    const uint qr = tg_row0 + r;
+    float4 v = float4(0.0f);
+    if (qr < a.M) v = *(device const float4*)(Q + (size_t(qr) * a.nh + h) * HD + d4);
+    Qs[r][d4 + 0u] = bfloat(v.x);
+    Qs[r][d4 + 1u] = bfloat(v.y);
+    Qs[r][d4 + 2u] = bfloat(v.z);
+    Qs[r][d4 + 3u] = bfloat(v.w);
+  }
+#endif
+  for (int i = 0; i < 16; i++) { oc0[i] = 0.0f; oc1[i] = 0.0f; oc2[i] = 0.0f; oc3[i] = 0.0f; }
+
+  float m_max[2], l_sum[2];
+  for (int r = 0; r < 2; r++) {
+    const uint qr = row0 + m0 + 8 * r;
+    m_max[r] = (active && qr < a.M) ? sinks[size_t(qr) * a.nh + h] : -INFINITY;
+    l_sum[r] = 1.0f;
+  }
+
+  const size_t tstride = size_t(a.nkv) * HD;
+#if ATT_KV8
+  device const char* K8 = K_i8 + kvh * HD;
+  device const char* V8 = V_i8 + kvh * HD;
+#if ATT_FORK
+  device const char* pK8 = pref_K_i8 + kvh * HD;
+  device const char* pV8 = pref_V_i8 + kvh * HD;
+#endif
+#else
+  device const bfloat* Kh = K_cache + kvh * HD;
+  device const bfloat* Vh = V_cache + kvh * HD;
+#if ATT_FORK
+  device const bfloat* pKh = pref_K_cache + kvh * HD;
+  device const bfloat* pVh = pref_V_cache + kvh * HD;
+#endif
+#endif
+  const uint srow = uint(sg) * 16u;  // this simdgroup's first row in Qs
+
+  uint slot0 = t_start % a.cap;
+  for (uint j0 = t_start; j0 < t_end; j0 += 32u) {
+    // 1. Stage the V tile [32 keys, 128 dims] for all 4 simdgroups (after the previous tile's readers).
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d4 = uint(l) * 4u;
+    for (uint kk = uint(sg); kk < 32u; kk += 4u) {
+      bfloat4 v4 = bfloat4(bfloat(0.0f));
+      if (j0 + kk < t_end) {
+#if ATT_FORK
+        const uint t = j0 + kk;
+        const bool in_p = (t < a.fork_pos);
+        const uint sl = in_p ? t : (t - a.fork_pos);
+#if ATT_KV8
+        const char4 c4 = *(device const char4*)((in_p ? pV8 : V8) + size_t(sl) * tstride + d4);
+        v4 = bfloat4(float4(c4));
+#else
+        v4 = *(device const bfloat4*)((in_p ? pVh : Vh) + size_t(sl) * tstride + d4);
+#endif
+#else
+        uint sl = slot0 + kk;
+        if (sl >= a.cap) sl -= a.cap;
+#if ATT_KV8
+        const char4 c4 = *(device const char4*)(V8 + size_t(sl) * tstride + d4);
+        v4 = bfloat4(float4(c4));
+#else
+        v4 = *(device const bfloat4*)(Vh + size_t(sl) * tstride + d4);
+#endif
+#endif
+      }
+      Vt[kk][d4 + 0u] = v4.x;
+      Vt[kk][d4 + 1u] = v4.y;
+      Vt[kk][d4 + 2u] = v4.z;
+      Vt[kk][d4 + 3u] = v4.w;
+#if PF2_KSTAGE
+      bfloat4 k4 = bfloat4(bfloat(0.0f));
+      if (j0 + kk < t_end) {
+#if ATT_FORK
+        const uint t = j0 + kk;
+        const bool in_p = (t < a.fork_pos);
+        const uint sl = in_p ? t : (t - a.fork_pos);
+#if ATT_KV8
+        k4 = bfloat4(float4(*(device const char4*)((in_p ? pK8 : K8) + size_t(sl) * tstride + d4)));
+#else
+        k4 = *(device const bfloat4*)((in_p ? pKh : Kh) + size_t(sl) * tstride + d4);
+#endif
+#else
+        uint sl = slot0 + kk;
+        if (sl >= a.cap) sl -= a.cap;
+#if ATT_KV8
+        k4 = bfloat4(float4(*(device const char4*)(K8 + size_t(sl) * tstride + d4)));
+#else
+        k4 = *(device const bfloat4*)(Kh + size_t(sl) * tstride + d4);
+#endif
+#endif
+      }
+      Kt[kk][d4 + 0u] = k4.x;
+      Kt[kk][d4 + 1u] = k4.y;
+      Kt[kk][d4 + 2u] = k4.z;
+      Kt[kk][d4 + 3u] = k4.w;
+#endif
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Tiles entirely after this simdgroup's rows (causal) or before its window do nothing.
+    const bool skip = !active || (j0 > pos_hi) || (j0 + 31u < sg_t_start);
+    if (!skip) {
+      // 2. S = Q K^T over the 4 dim chunks, accumulated in one tensor.
+      uint tk[4];
+      for (int qq = 0; qq < 4; qq++) {
+        const uint off = m0 + 8u * uint(qq);
+#if ATT_FORK
+        tk[qq] = (j0 + off < t_end) ? (j0 + off) : 0xFFFFFFFFu;
+#else
+        if (j0 + off < t_end) {
+          uint sl = slot0 + off;
+          if (sl >= a.cap) sl -= a.cap;
+          tk[qq] = sl;
+        } else {
+          tk[qq] = 0xFFFFFFFFu;
+        }
+#endif
+      }
+      for (int i = 0; i < 16; i++) cs[i] = 0.0f;
+#if PF2_KSTAGE
+#define INK_QK_CHUNK(QT, DC)                                                   \
+      for (int qq = 0; qq < 4; qq++)                                           \
+        for (int hh = 0; hh < 2; hh++)                                         \
+          for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = Kt[m0 + 8 * qq][(DC) + n0 + 16 * hh + e]; \
+      op.run(QT, wb, cs);
+      INK_QK_CHUNK(q0, 0u)
+      INK_QK_CHUNK(q1, 32u)
+      INK_QK_CHUNK(q2, 64u)
+      INK_QK_CHUNK(q3, 96u)
+#undef INK_QK_CHUNK
+      (void)tk;
+#else
+      for (uint c = 0; c < 4u; c++) {
+        const uint dc = c * 32u;
+#if !PF2_QREG
+        for (int i = 0; i < 16; i++) {
+          const uint rr = m0 + 8 * ((i >> 2) & 1);
+          qh[i] = Qs[srow + rr][dc + n0 + (i & 3) + 16 * (i >> 3)];
+        }
+#endif
+        for (int qq = 0; qq < 4; qq++) {
+          const uint tt = tk[qq];
+          for (int hh = 0; hh < 2; hh++) {
+#if ATT_FORK
+            const bool in_p = (tt < a.fork_pos);
+            const uint sl = in_p ? tt : (tt - a.fork_pos);
+#else
+            const uint sl = tt;
+#endif
+#if ATT_KV8
+            uint w = 0u;
+#if ATT_FORK
+            if (tt != 0xFFFFFFFFu) w = *(device const uint*)((in_p ? pK8 : K8) + size_t(sl) * tstride + dc + n0 + 16 * hh);
+#else
+            if (tt != 0xFFFFFFFFu) w = *(device const uint*)(K8 + size_t(sl) * tstride + dc + n0 + 16 * hh);
+#endif
+            const char4 c4 = as_type<char4>(w);
+            for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]));
+#else
+            uint2 w = uint2(0u);
+#if ATT_FORK
+            if (tt != 0xFFFFFFFFu) w = *(device const uint2*)((in_p ? pKh : Kh) + size_t(sl) * tstride + dc + n0 + 16 * hh);
+#else
+            if (tt != 0xFFFFFFFFu) w = *(device const uint2*)(Kh + size_t(sl) * tstride + dc + n0 + 16 * hh);
+#endif
+            const bfloat4 b4 = as_type<bfloat4>(w);
+            for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
+#endif
+          }
+        }
+#if PF2_QREG
+        if (c == 0u) op.run(q0, wb, cs);
+        else if (c == 1u) op.run(q1, wb, cs);
+        else if (c == 2u) op.run(q2, wb, cs);
+        else op.run(q3, wb, cs);
+#else
+        op.run(qh, wb, cs);
+#endif
+      }
+#endif  // PF2_KSTAGE
+
+      // 3. kv8 scales, scale, causal / window mask, relative band.
+#if ATT_KV8
+      float ksc[8], vsc[8];
+      for (int hh = 0; hh < 2; hh++)
+        for (int e = 0; e < 4; e++) {
+          const uint off = n0 + uint(e) + 16u * uint(hh);
+          if (j0 + off < t_end) {
+#if ATT_FORK
+            const uint t = j0 + off;
+            const bool in_p = (t < a.fork_pos);
+            const uint sl = in_p ? t : (t - a.fork_pos);
+            const size_t soff = size_t(sl) * a.nkv + kvh;
+            ksc[hh * 4 + e] = float((in_p ? pref_K_sc : K_sc)[soff]);
+            vsc[hh * 4 + e] = float((in_p ? pref_V_sc : V_sc)[soff]);
+#else
+            uint sl = slot0 + off;
+            if (sl >= a.cap) sl -= a.cap;
+            const size_t soff = size_t(sl) * a.nkv + kvh;
+            ksc[hh * 4 + e] = float(K_sc[soff]);
+            vsc[hh * 4 + e] = float(V_sc[soff]);
+#endif
+          } else {
+            ksc[hh * 4 + e] = 0.0f;
+            vsc[hh * 4 + e] = 0.0f;
+          }
+        }
+#endif
+      const bool maybe_rel = (pos_hi >= j0) && ((pos_lo < j0 + a.rel_extent) || (pos_hi - j0 < a.rel_extent));
+#if ATT_LOCAL
+      const bool full_tile = ATT_FAST && (j0 + 31u <= pos_lo) && (pos_hi - j0 < a.window) &&
+                             (pos_hi - j0 < a.rel_extent) && (row0 + 16u <= a.M);
+#else
+      const bool full_tile = ATT_FAST && (!maybe_rel) && (j0 + 31u <= pos_lo) && (row0 + 16u <= a.M);
+#endif
+      float s[16];
+      if (full_tile) {
+#if ATT_LOCAL
+        const size_t rbase0 = (size_t(row0 + m0) * a.nh + h) * a.rel_extent;
+        const size_t rbase1 = (size_t(row0 + m0 + 8u) * a.nh + h) * a.rel_extent;
+        const uint dd0 = a.pos0 + row0 + m0 - j0 - n0;
+        const uint dd1 = dd0 + 8u;
+#endif
+        for (int i = 0; i < 16; i++) {
+          float sv = cs[i] * scale;
+#if ATT_KV8
+          sv *= ksc[(i >> 3) * 4 + (i & 3)];
+#endif
+#if ATT_LOCAL
+          const uint sub = uint((i & 3) + 16 * (i >> 3));
+          sv += ((i >> 2) & 1) ? rel_logits[rbase1 + (dd1 - sub)] : rel_logits[rbase0 + (dd0 - sub)];
+#endif
+          s[i] = sv;
+        }
+      } else {
+        for (int i = 0; i < 16; i++) {
+          const uint rr = m0 + 8 * ((i >> 2) & 1);
+          const uint qr = row0 + rr;
+          const uint qpos = a.pos0 + qr;
+          const uint kpos = j0 + n0 + (i & 3) + 16 * (i >> 3);
+          bool ok = (qr < a.M) && (kpos <= qpos);
+#if ATT_LOCAL
+          ok = ok && ((qpos - kpos) < a.window);
+#endif
+          if (ok) {
+            float sv = cs[i] * scale;
+#if ATT_KV8
+            sv *= ksc[(i >> 3) * 4 + (i & 3)];
+#endif
+            if (maybe_rel) {
+              const uint dist = qpos - kpos;
+              if (dist < a.rel_extent) sv += rel_logits[(size_t(qr) * a.nh + h) * a.rel_extent + dist];
+            }
+            s[i] = sv;
+          } else {
+            s[i] = -INFINITY;
+          }
+        }
+      }
+
+      // 4. Online softmax per row r in {0, 1}.
+      float c[2];
+      for (int r = 0; r < 2; r++) {
+        float mb = -INFINITY;
+        for (int i = 0; i < 16; i++) if (((i >> 2) & 1) == r) mb = max(mb, s[i]);
+        mb = max(mb, simd_shuffle_xor(mb, 1));
+        mb = max(mb, simd_shuffle_xor(mb, 8));
+        const float mn = max(m_max[r], mb);
+        c[r] = exp(m_max[r] - mn);
+        float bs = 0.0f;
+        for (int i = 0; i < 16; i++) {
+          if (((i >> 2) & 1) == r) {
+            const float p = (s[i] > -1e29f) ? exp(s[i] - mn) : 0.0f;
+            s[i] = p;
+            bs += p;
+          }
+        }
+        bs += simd_shuffle_xor(bs, 1);
+        bs += simd_shuffle_xor(bs, 8);
+        l_sum[r] = l_sum[r] * c[r] + bs;
+        m_max[r] = mn;
+      }
+      for (int i = 0; i < 16; i++) {
+        const float cr = c[(i >> 2) & 1];
+        oc0[i] *= cr; oc1[i] *= cr; oc2[i] *= cr; oc3[i] *= cr;
+      }
+
+      // 5. O_c += P V_c for the 4 dim chunks.
+      for (int i = 0; i < 16; i++) {
+#if ATT_KV8
+        xa[i] = bfloat(s[i] * vsc[(i >> 3) * 4 + (i & 3)]);
+#else
+        xa[i] = bfloat(s[i]);
+#endif
+      }
+#define INK_PV_CHUNK(OC, DC)                                                   \
+      for (int hh = 0; hh < 2; hh++)                                           \
+        for (int e = 0; e < 4; e++) {                                          \
+          const uint k_loc = n0 + e + 16 * hh;                                 \
+          for (int qq = 0; qq < 4; qq++) wb[hh * 16 + qq * 4 + e] = Vt[k_loc][(DC) + m0 + 8 * qq]; \
+        }                                                                      \
+      op.run(xa, wb, OC);
+      INK_PV_CHUNK(oc0, 0u)
+      INK_PV_CHUNK(oc1, 32u)
+      INK_PV_CHUNK(oc2, 64u)
+      INK_PV_CHUNK(oc3, 96u)
+#undef INK_PV_CHUNK
+    }
+    slot0 += 32u;
+    if (slot0 >= a.cap) slot0 -= a.cap;
+  }
+
+  // 6. Finalize: divide by l_sum, sigmoid gate, write the bf16 fragment.
+  if (!active) return;
+  const uint K_tot = a.nh * HD;
+#define INK_PF_OUT(OC, DC)                                                     \
+  for (int i = 0; i < 16; i++) {                                               \
+    const uint rr = m0 + 8 * ((i >> 2) & 1);                                   \
+    const uint qr = row0 + rr;                                                 \
+    if (qr >= a.M) continue;                                                   \
+    const uint dd = (DC) + n0 + (i & 3) + 16 * (i >> 3);                       \
+    const float g = gate[(size_t(qr) * a.nh + h) * HD + dd];                   \
+    out_frag[frag_off(qr, h * HD + dd, K_tot)] = bfloat((OC[i] / l_sum[(i >> 2) & 1]) * g); \
+  }
+  INK_PF_OUT(oc0, 0u)
+  INK_PF_OUT(oc1, 32u)
+  INK_PF_OUT(oc2, 64u)
+  INK_PF_OUT(oc3, 96u)
+#undef INK_PF_OUT
+}

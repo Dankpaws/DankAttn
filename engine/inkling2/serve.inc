@@ -799,6 +799,10 @@ int main(ink2::Model& m) {
   while (m.lanes_.size() < n_lanes) m.add_lane(side_cap);
   lane_hist().assign(n_lanes, {});
   lane_ckpt().assign(n_lanes, {});
+  m.lcd_hist = &lane_hist();  // LoopCD: thinking-block detection starts from each lane's history
+  if (m.loopcd)
+    fprintf(stderr, "inkling2: LoopCD on (strength %.2f, skip thinking %d, out %d)\n", m.lcd_strength,
+            int(m.lcd_skip_think), m.lcd_out);
   const uint32_t draft_k = getenv("INK_DRAFT_K") ? uint32_t(atoi(getenv("INK_DRAFT_K"))) : 7u;
   const float draft_cut = getenv("INK_DRAFT_CUT") ? float(atof(getenv("INK_DRAFT_CUT"))) : 0.50f;
   const bool use_lookup = getenv("INK_LOOKUP") ? (atoi(getenv("INK_LOOKUP")) != 0) : true;

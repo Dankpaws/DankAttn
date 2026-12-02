@@ -352,7 +352,24 @@ struct Model {
     uint32_t fork_pos;
     uint32_t r0, m;  // rows [r0, r0 + m) of the step belong to this lane
     const Samp* sp;
+    int lane = -1;   // lane id (LoopCD looks up its token history to know whether a row sits in a thinking block)
   };
+
+  // LoopCD (arXiv 2610.02185; INK_LOOPCD=1): contrast the final (3-pass) logits with a one-pass reference: the
+  // state after loop pass 0 runs the coda again through 6 extra logical visits with their own KV / sconv state
+  // (S[n_main_logical ..)), the final norm and lm_head. guided = f + w (f - r) on softcapped logits, with
+  // w = strength * (1 - (p_top1 - p_top2)) from the final distribution; inside a thinking block (last control token
+  // <|content_thinking|>) w = 0, and control tokens keep the final distribution's mass (INK_LOOPCD_SKIP_THINK=1).
+  // The reference visits run on every step (prefill too) so their caches cover the whole context.
+  bool loopcd = false;
+  int lcd_out = 0;              // INK_LOOPCD_OUT: 0 guided, 1 main (reference computed, not applied), 2 reference
+  bool lcd_skip_think = true;
+  float lcd_strength = 0.5f;
+  uint32_t lcd_first_ctrl = 199998u, lcd_think_tok = 200008u;
+  uint32_t n_main_logical = 0;  // logical visits of the model itself (48 for Mini); LoopCD visits follow
+  const std::vector<std::vector<uint32_t>>* lcd_hist = nullptr;  // per-lane token history before the step (serve)
+  id<MTLBuffer> b_lcd_h = nil, b_lcd_blocks = nil, b_lcd_main = nil, b_lcd_think = nil;
+  id<MTLComputePipelineState> p_lcd_guide = nil;
 
   // DSpark / DFlash 2 drafter (optional overlay: mtp_manifest.json or dflash2_manifest.json)
   bool has_mtp = false;
@@ -380,6 +397,11 @@ struct Model {
   id<MTLComputePipelineState> p_q_rel, p_q_rel_prep, p_q_rel_mma, p_kv_conv, p_attn_split, p_attn_reduce, p_post_conv;
   id<MTLComputePipelineState> p_attn_pf_local, p_attn_pf_global_bf16, p_attn_pf_global_kv8;
   id<MTLComputePipelineState> p_attn_pf_global_bf16_fork, p_attn_pf_global_kv8_fork;
+  // ink_attn_pf_mma2 (64 rows / TG, each simdgroup 16 rows over the full head) for prefill attention; default on,
+  // INK_ATT_PF2=0 falls back to ink_attn_pf_mma
+  bool att_pf2 = true;
+  id<MTLComputePipelineState> p2_attn_pf_local, p2_attn_pf_global_bf16, p2_attn_pf_global_kv8;
+  id<MTLComputePipelineState> p2_attn_pf_global_bf16_fork, p2_attn_pf_global_kv8_fork;
   id<MTLComputePipelineState> p_attn_dec_local, p_attn_dec_global_bf16, p_attn_dec_global_kv8;
   id<MTLComputePipelineState> p_scores, p_scores_mma, p_route, p_pack_dec, p_moe_accum, p_softcap_argmax_p1, p_softcap_argmax_p2, p_copy;
   id<MTLComputePipelineState> p_topk_pf, p_plan_pf, p_moe_accum_pf;

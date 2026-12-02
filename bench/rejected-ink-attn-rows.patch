@@ -1,0 +1,252 @@
+# Rejected 2026-12-01: ink_attn_rows_gqa (INK_ATT_ROWS=1). Exact (vtest, spec greedy + T1, jspec, forktest, ctest) but slower.
+# M5 Ultra dprof unprofiled ms, current split kernel -> rows R=4 / R=2: ctx 131072 M=8 44.4 -> 101.2 / 51.9,
+# M=1 14.5 -> 19.2; ctx 32768 M=8 23.7 -> 38.1; ctx 4096 M=8 18.4 -> 20.4. Verify attention cost is per-key
+# compute (one simd_sum per key per head, serial per TG), not duplicate KV reads. Next: MMA verify kernel.
+commit 093bc74fcb4082792811f8330d2a814cd482b17e
+Author: Dankpaws <contact@dankpaws.com>
+Date:   Tue Dec 1 18:29:39 2026 -0600
+
+    Revert ink_attn_rows_gqa (5ab29d5): exact but slower
+    
+    M5 Ultra 2026-12-01, dprof unprofiled ms, split (current) -> rows R=4 / R=2:
+    ctx 131072 M=8 44.4 -> 101.2 / 51.9; M=1 14.5 -> 19.2; ctx 32768 M=8 23.7 -> 38.1; ctx 4096 M=8 18.4 -> 20.4.
+    Exact everywhere (vtest, spec greedy + T1, jspec, forktest, ctest). The 8-row verify's attention cost
+    is per-key compute (one simd_sum per key per head, serial in the TG), not duplicate KV reads: more
+    rows per TG lengthens that chain and cuts occupancy. Next lever: an MMA decode/verify kernel with
+    rows x 3 heads as the M operand.
+
+diff --git a/bench/lcd_guide_test.mm b/bench/lcd_guide_test.mm
+index ece7665..50de8bb 100644
+--- a/bench/lcd_guide_test.mm
++++ b/bench/lcd_guide_test.mm
+@@ -58,6 +58,8 @@ int main(int argc, char** argv) {
+           C.pipe(att, "ink_attn_pf_mma2", {{"ATT_LOCAL", loc}, {"ATT_KV8", kv8}, {"ATT_FORK", fork}});
+           C.pipe(att, "ink_attn_split_gqa", {{"ATT_LOCAL", loc}, {"ATT_KV8", kv8}, {"ATT_FORK", fork}});
+         }
++    for (const char* kv8 : {"0", "1"})
++      for (const char* rr : {"1", "2", "4"}) C.pipe(att, "ink_attn_rows_gqa", {{"ATT_KV8", kv8}, {"ATT_ROWS", rr}});
+     printf("compile: inkling2.metal + inkling2_attn.metal (8 macro sets, incl. ink_attn_pf_mma2) OK\n");
+ 
+     // 2. Guide vs CPU.
+diff --git a/engine/inkling2/inkling2.h b/engine/inkling2/inkling2.h
+index 0087dbf..cacc2c3 100644
+--- a/engine/inkling2/inkling2.h
++++ b/engine/inkling2/inkling2.h
+@@ -397,6 +397,10 @@ struct Model {
+   id<MTLComputePipelineState> p_q_rel, p_q_rel_prep, p_q_rel_mma, p_kv_conv, p_attn_split, p_attn_reduce, p_post_conv;
+   id<MTLComputePipelineState> p_attn_pf_local, p_attn_pf_global_bf16, p_attn_pf_global_kv8;
+   id<MTLComputePipelineState> p_attn_pf_global_bf16_fork, p_attn_pf_global_kv8_fork;
++  // INK_ATT_ROWS=1: ink_attn_rows_gqa for global-layer decode / verify (verify rows share each key read)
++  bool att_rows = false;
++  uint32_t att_rows_r = 4;
++  id<MTLComputePipelineState> p_attn_rows_kv8, p_attn_rows_bf16;
+   // INK_ATT_PF2=1: ink_attn_pf_mma2 (64 rows / TG, each simdgroup 16 rows over the full head) for prefill attention
+   bool att_pf2 = false;
+   id<MTLComputePipelineState> p2_attn_pf_local, p2_attn_pf_global_bf16, p2_attn_pf_global_kv8;
+diff --git a/engine/inkling2/inkling2.mm b/engine/inkling2/inkling2.mm
+index 68fb965..4b1cfcd 100644
+--- a/engine/inkling2/inkling2.mm
++++ b/engine/inkling2/inkling2.mm
+@@ -843,6 +843,13 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
+   p_attn_pf_global_kv8 = C.pipe(attn_src, "ink_attn_pf_mma", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}, {"ATT_FAST", pf_fast}});
+   p_attn_pf_global_bf16_fork = C.pipe(attn_src, "ink_attn_pf_mma", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "0"}, {"ATT_FAST", pf_fast}, {"ATT_FORK", "1"}});
+   p_attn_pf_global_kv8_fork = C.pipe(attn_src, "ink_attn_pf_mma", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}, {"ATT_FAST", pf_fast}, {"ATT_FORK", "1"}});
++  att_rows = getenv("INK_ATT_ROWS") && atoi(getenv("INK_ATT_ROWS")) != 0;
++  if (att_rows) {
++    if (getenv("INK_ATT_ROWS_R")) att_rows_r = std::clamp<uint32_t>(uint32_t(atoi(getenv("INK_ATT_ROWS_R"))), 1u, 8u);
++    const std::string rr = std::to_string(att_rows_r);
++    p_attn_rows_kv8 = C.pipe(attn_src, "ink_attn_rows_gqa", {{"ATT_KV8", "1"}, {"ATT_ROWS", rr}});
++    p_attn_rows_bf16 = C.pipe(attn_src, "ink_attn_rows_gqa", {{"ATT_KV8", "0"}, {"ATT_ROWS", rr}});
++  }
+   att_pf2 = getenv("INK_ATT_PF2") && atoi(getenv("INK_ATT_PF2")) != 0;
+   if (att_pf2) {
+     p2_attn_pf_local = C.pipe(attn_src, "ink_attn_pf_mma2", {{"ATT_LOCAL", "1"}, {"ATT_KV8", "0"}, {"ATT_FAST", pf_fast}});
+@@ -1945,6 +1952,50 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
+       const uint32_t nsp = ly.is_local ? nsp_local : nsp_global;
+       id<MTLComputePipelineState> p_dec = ly.is_local ? p_attn_dec_local
+                                                       : (st.kv8 ? p_attn_dec_global_kv8 : p_attn_dec_global_bf16);
++      if (att_rows && !ly.is_local) {
++        // Fixed-length splits from key 0; L per row = smallest power of two >= ceil(total_k / nsp), so a row's
++        // arithmetic depends only on its own key count. Rows that share L run together (normally the whole block).
++        struct AttnRowsArgs { uint32_t M, nh, nkv, hd, rel_extent, pos0, cap, n_splits, fork_pos, L; };
++        auto row_L = [&](uint32_t total_k) {
++          uint32_t need = (total_k + nsp - 1u) / nsp, L = 1u;
++          while (L < need) L <<= 1;
++          return L;
++        };
++        id<MTLComputePipelineState> p_rows = st.kv8 ? p_attn_rows_kv8 : p_attn_rows_bf16;
++        for (const auto& lr : lanes) {
++          auto& sl = (*lr.S)[log_idx];
++          const auto* pl = lr.pref_S ? &(*lr.pref_S)[log_idx] : nullptr;
++          const uint32_t fpos = pl ? lr.fork_pos : 0u;
++          const uint32_t p0 = *lr.pos;
++          for (uint32_t i = 0; i < lr.m;) {
++            const uint32_t L = row_L(p0 + i + 1u);
++            uint32_t j = i + 1u;
++            while (j < lr.m && row_L(p0 + j + 1u) == L) j++;
++            const size_t r0 = lr.r0 + i;
++            AttnRowsArgs ra{j - i, nh, nkv, hd, rel_extent, p0 + i, sl.cap, nsp, fpos, L};
++            [enc setComputePipelineState:p_rows];
++            [enc setBuffer:b_Q offset:r0 * nh * hd * sizeof(float) atIndex:0];
++            [enc setBuffer:(sl.k_cache ? sl.k_cache : b_dummy) offset:0 atIndex:1];
++            [enc setBuffer:(sl.v_cache ? sl.v_cache : b_dummy) offset:0 atIndex:2];
++            [enc setBuffer:b_rel_logits offset:r0 * nh * rel_extent * sizeof(float) atIndex:3];
++            [enc setBuffer:b_attn_part offset:r0 * nh * nsp * 130u * sizeof(float) atIndex:4];
++            [enc setBuffer:(sl.k_i8 ? sl.k_i8 : b_dummy) offset:0 atIndex:5];
++            [enc setBuffer:(sl.k_sc ? sl.k_sc : b_dummy) offset:0 atIndex:6];
++            [enc setBuffer:(sl.v_i8 ? sl.v_i8 : b_dummy) offset:0 atIndex:7];
++            [enc setBuffer:(sl.v_sc ? sl.v_sc : b_dummy) offset:0 atIndex:8];
++            [enc setBytes:&ra length:sizeof(ra) atIndex:9];
++            [enc setBuffer:(pl && pl->k_cache ? pl->k_cache : b_dummy) offset:0 atIndex:10];
++            [enc setBuffer:(pl && pl->v_cache ? pl->v_cache : b_dummy) offset:0 atIndex:11];
++            [enc setBuffer:(pl && pl->k_i8 ? pl->k_i8 : b_dummy) offset:0 atIndex:12];
++            [enc setBuffer:(pl && pl->k_sc ? pl->k_sc : b_dummy) offset:0 atIndex:13];
++            [enc setBuffer:(pl && pl->v_i8 ? pl->v_i8 : b_dummy) offset:0 atIndex:14];
++            [enc setBuffer:(pl && pl->v_sc ? pl->v_sc : b_dummy) offset:0 atIndex:15];
++            [enc dispatchThreadgroups:MTLSizeMake((j - i + att_rows_r - 1u) / att_rows_r, nkv, nsp)
++                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
++            i = j;
++          }
++        }
++      } else
+       for (const auto& lr : lanes) {
+         auto& sl = (*lr.S)[log_idx];
+         const auto* pl = (!ly.is_local && lr.pref_S) ? &(*lr.pref_S)[log_idx] : nullptr;
+diff --git a/engine/kernels/inkling2_attn.metal b/engine/kernels/inkling2_attn.metal
+index f6bae3c..3f3c79b 100644
+--- a/engine/kernels/inkling2_attn.metal
++++ b/engine/kernels/inkling2_attn.metal
+@@ -1344,3 +1344,133 @@ kernel void ink_attn_pf_mma2(device const float* Q [[buffer(0)]],
+   INK_PF_OUT(oc3, 96u)
+ #undef INK_PF_OUT
+ }
++
++// ============================================================================
++// ink_attn_rows_gqa: global-layer decode / verify attention where one TG serves up to ATT_ROWS consecutive rows of a
++// lane x 1 KV head (3 Q heads) x 1 key split, so each key is read once for all of them.
++// Splits have a fixed length L counted from key 0: split sp covers [sp L, min((sp + 1) L, pos_r + 1)) for row r.
++// The host picks L per row from that row's own key count (power of two >= total_k / n_splits) and dispatches runs of
++// rows that share L, so a row's arithmetic depends only on its own keys: verify rows equal their decode steps.
++// Per-row math is ink_attn_split_gqa's (scale on q, kv8 scales, band, online softmax, 4-simdgroup merge).
++// Grid: (ceil(M / ATT_ROWS), nkv, n_splits), TG: 128 threads. Output: part_out [M, nh, n_splits, 130] like the split kernel.
++// ============================================================================
++#ifndef ATT_ROWS
++#define ATT_ROWS 4
++#endif
++struct AttnRowsArgs {
++  uint M, nh, nkv, hd, rel_extent, pos0, cap, n_splits, fork_pos, L;
++};
++kernel void ink_attn_rows_gqa(device const float4* Q [[buffer(0)]],
++                              device const bfloat4* K_cache [[buffer(1)]],
++                              device const bfloat4* V_cache [[buffer(2)]],
++                              device const float* rel_logits [[buffer(3)]],
++                              device float* part_out [[buffer(4)]],
++                              device const char4* K_i8 [[buffer(5)]],
++                              device const half* K_sc [[buffer(6)]],
++                              device const char4* V_i8 [[buffer(7)]],
++                              device const half* V_sc [[buffer(8)]],
++                              constant AttnRowsArgs& a [[buffer(9)]],
++                              device const bfloat4* K_pref_cache [[buffer(10)]],
++                              device const bfloat4* V_pref_cache [[buffer(11)]],
++                              device const char4* K_pref_i8 [[buffer(12)]],
++                              device const half* K_pref_sc [[buffer(13)]],
++                              device const char4* V_pref_i8 [[buffer(14)]],
++                              device const half* V_pref_sc [[buffer(15)]],
++                              uint3 tg [[threadgroup_position_in_grid]],
++                              ushort tid [[thread_index_in_threadgroup]]) {
++  const uint g0 = tg.x * ATT_ROWS, kvh = tg.y, sp = tg.z;
++  const uint sg = tid >> 5, lane = tid & 31u;
++  const uint h0 = kvh * 3u;
++  const uint nr = min(uint(ATT_ROWS), a.M - g0);
++  const uint t_lo = sp * a.L;
++  const uint pos_first = a.pos0 + g0;
++  const uint t_hi = min(pos_first + nr, t_lo + a.L);  // past the last row's last key or the split end
++  const float scale = rsqrt(float(a.hd));
++
++  float4 q[ATT_ROWS][3], o[ATT_ROWS][3];
++  float mm[ATT_ROWS][3], ll[ATT_ROWS][3];
++  for (uint r = 0; r < uint(ATT_ROWS); r++)
++    for (uint g = 0; g < 3u; g++) {
++      const bool ok = r < nr;
++      q[r][g] = ok ? Q[((size_t(g0 + r)) * a.nh + h0 + g) * 32u + lane] * scale : float4(0.0f);
++      o[r][g] = float4(0.0f);
++      mm[r][g] = -1e30f;
++      ll[r][g] = 0.0f;
++    }
++
++  for (uint t = t_lo + sg; t < t_hi; t += 4u) {
++    size_t sc_off, kv_off;
++    bool in_pref = false;
++    if (a.fork_pos > 0u) {
++      in_pref = (t < a.fork_pos);
++      const uint sl = in_pref ? t : ((t - a.fork_pos) % a.cap);
++      sc_off = size_t(sl) * a.nkv + kvh;
++    } else {
++      sc_off = size_t(t % a.cap) * a.nkv + kvh;
++    }
++    kv_off = sc_off * 32u + lane;
++#if ATT_KV8
++    const float4 k4 = float4(in_pref ? K_pref_i8[kv_off] : K_i8[kv_off]);
++    const float ksc = float(in_pref ? K_pref_sc[sc_off] : K_sc[sc_off]);
++    const float4 v4 = float4(in_pref ? V_pref_i8[kv_off] : V_i8[kv_off]);
++    const float vsc = float(in_pref ? V_pref_sc[sc_off] : V_sc[sc_off]);
++#else
++    const float4 k4 = float4(in_pref ? K_pref_cache[kv_off] : K_cache[kv_off]);
++    const float4 v4 = float4(in_pref ? V_pref_cache[kv_off] : V_cache[kv_off]);
++#endif
++    for (uint r = 0; r < uint(ATT_ROWS); r++) {
++      const uint pos = pos_first + r;
++      if (r >= nr || t > pos) continue;  // uniform across the simdgroup
++      const uint dist = pos - t;
++      for (uint g = 0; g < 3u; g++) {
++#if ATT_KV8
++        float s = simd_sum(dot(q[r][g], k4)) * ksc;
++#else
++        float s = simd_sum(dot(q[r][g], k4));
++#endif
++        if (dist < a.rel_extent) s += rel_logits[((size_t(g0 + r)) * a.nh + h0 + g) * a.rel_extent + dist];
++        const float mn = max(mm[r][g], s);
++        const float al = (ll[r][g] > 0.0f) ? exp(mm[r][g] - mn) : 0.0f;
++        const float p = exp(s - mn);
++#if ATT_KV8
++        o[r][g] = fma(p * vsc, v4, o[r][g] * al);
++#else
++        o[r][g] = fma(p, v4, o[r][g] * al);
++#endif
++        ll[r][g] = ll[r][g] * al + p;
++        mm[r][g] = mn;
++      }
++    }
++  }
++
++  threadgroup float sm_m[ATT_ROWS][3][4], sm_l[ATT_ROWS][3][4];
++  threadgroup float4 sm_o[ATT_ROWS][3][4][32];
++  for (uint r = 0; r < uint(ATT_ROWS); r++)
++    for (uint g = 0; g < 3u; g++) {
++      if (lane == 0u) { sm_m[r][g][sg] = mm[r][g]; sm_l[r][g][sg] = ll[r][g]; }
++      sm_o[r][g][sg][lane] = o[r][g];
++    }
++  threadgroup_barrier(mem_flags::mem_threadgroup);
++
++  if (sg < 3u) {
++    const uint g = sg;
++    for (uint r = 0; r < nr; r++) {
++      float fm = -1e30f, fl = 0.0f;
++      float4 fo = float4(0.0f);
++      for (uint s = 0; s < 4u; s++) {
++        const float sl = sm_l[r][g][s];
++        if (sl <= 0.0f) continue;
++        const float smv = sm_m[r][g][s];
++        const float mn = max(fm, smv);
++        const float a0 = (fl > 0.0f) ? exp(fm - mn) : 0.0f;
++        const float a1 = exp(smv - mn);
++        fo = fo * a0 + sm_o[r][g][s][lane] * a1;
++        fl = fl * a0 + sl * a1;
++        fm = mn;
++      }
++      device float* dst = part_out + ((size_t(g0 + r) * a.nh + h0 + g) * a.n_splits + sp) * 130u;
++      if (lane == 0u) { dst[0] = fm; dst[1] = fl; }
++      ((device float4*)(dst + 2u))[lane] = fo;
++    }
++  }
++}

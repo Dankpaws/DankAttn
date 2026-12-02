@@ -495,6 +495,22 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
   }
 
   ring_extra = getenv("INK_RING_SLACK") ? uint32_t(atoi(getenv("INK_RING_SLACK"))) : 0u;
+  // LoopCD (see inkling2.h): needs a looped core run more than once and a coda after it.
+  loopcd = getenv("INK_LOOPCD") && atoi(getenv("INK_LOOPCD")) != 0;
+  if (loopcd && (num_passes < 2u || core_end >= nL)) {
+    fprintf(stderr, "inkling2: INK_LOOPCD needs >= 2 loop passes and a coda; LoopCD off\n");
+    loopcd = false;
+  }
+  if (loopcd) {
+    if (const char* e = getenv("INK_LOOPCD_OUT")) {
+      const std::string s(e);
+      lcd_out = (s == "main" || s == "1") ? 1 : (s == "ref" || s == "2") ? 2 : 0;
+    }
+    lcd_skip_think = !(getenv("INK_LOOPCD_SKIP_THINK") && atoi(getenv("INK_LOOPCD_SKIP_THINK")) == 0);
+    if (getenv("INK_LOOPCD_STRENGTH")) lcd_strength = float(atof(getenv("INK_LOOPCD_STRENGTH")));
+  }
+  n_main_logical = nL + (num_passes - 1u) * (core_end - core_start);
+
   // Allocate per-logical-layer KV + sconv + rollback history (lane 0)
   alloc_state(S);
   lanes_.assign(1, Lane{});
@@ -614,6 +630,12 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
   b_conf_out = C.buf(MAXM * sizeof(float));
   b_samp_rows = C.buf(MAXM * sizeof(SampRow));
   b_dummy = C.buf(64);
+  if (loopcd) {
+    b_lcd_h = C.buf(size_t(MP) * H * sizeof(float));
+    b_lcd_blocks = C.buf(size_t(MAX_BLOCKS) * MP * H * sizeof(float));
+    b_lcd_main = C.buf(size_t(MAXM) * vocab_pad * sizeof(float));
+    b_lcd_think = C.buf(MAXM * sizeof(uint32_t));
+  }
   b_moe_act = C.buf(size_t(128) * MAXM * 1152u * sizeof(uint16_t));  // [slot][MAXM][I] bf16 (NVFP4 GEMV)
   g_mmpart = C.buf(4u * kSplitPartBytes);  // pslots 0..3
   g_mmcnt = C.buf(4u * kSplitCntBytes);
@@ -821,6 +843,15 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
   p_attn_pf_global_kv8 = C.pipe(attn_src, "ink_attn_pf_mma", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}, {"ATT_FAST", pf_fast}});
   p_attn_pf_global_bf16_fork = C.pipe(attn_src, "ink_attn_pf_mma", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "0"}, {"ATT_FAST", pf_fast}, {"ATT_FORK", "1"}});
   p_attn_pf_global_kv8_fork = C.pipe(attn_src, "ink_attn_pf_mma", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}, {"ATT_FAST", pf_fast}, {"ATT_FORK", "1"}});
+  // Default on since 2026-12-01 (128k prefill +26%); INK_ATT_PF2=0 restores ink_attn_pf_mma.
+  att_pf2 = !(getenv("INK_ATT_PF2") && atoi(getenv("INK_ATT_PF2")) == 0);
+  if (att_pf2) {
+    p2_attn_pf_local = C.pipe(attn_src, "ink_attn_pf_mma2", {{"ATT_LOCAL", "1"}, {"ATT_KV8", "0"}, {"ATT_FAST", pf_fast}});
+    p2_attn_pf_global_bf16 = C.pipe(attn_src, "ink_attn_pf_mma2", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "0"}, {"ATT_FAST", pf_fast}});
+    p2_attn_pf_global_kv8 = C.pipe(attn_src, "ink_attn_pf_mma2", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}, {"ATT_FAST", pf_fast}});
+    p2_attn_pf_global_bf16_fork = C.pipe(attn_src, "ink_attn_pf_mma2", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "0"}, {"ATT_FAST", pf_fast}, {"ATT_FORK", "1"}});
+    p2_attn_pf_global_kv8_fork = C.pipe(attn_src, "ink_attn_pf_mma2", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}, {"ATT_FAST", pf_fast}, {"ATT_FORK", "1"}});
+  }
   p_attn_dec_local = C.pipe(attn_src, "ink_attn_split_gqa", {{"ATT_LOCAL", "1"}, {"ATT_KV8", "0"}});
   p_attn_dec_global_bf16 = C.pipe(attn_src, "ink_attn_split_gqa", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "0"}});
   p_attn_dec_global_kv8 = C.pipe(attn_src, "ink_attn_split_gqa", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}});
@@ -865,6 +896,7 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
   p_softcap_argmax_p1 = C.pipe(ink_src, "ink_softcap_argmax_p1");
   p_softcap_argmax_p2 = C.pipe(ink_src, "ink_softcap_argmax_p2");
   p_copy = C.pipe(ink_src, "ink_copy_f32");
+  if (loopcd) p_lcd_guide = C.pipe(ink_src, "ink_loopcd_guide");
   p_topk_pf = C.pipe(ink_src, "ink_moe_topk_pf");
   p_plan_pf = C.pipe(ink_src, "ink_moe_plan_pf");
   p_moe_accum_pf = C.pipe(ink_src, "ink_moe_accum_pf");
@@ -987,7 +1019,7 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
 void Model::alloc_state(std::vector<LogicalState>& SS, uint32_t global_cap) {
   const uint32_t gcap = global_cap ? global_cap : cap;
   const uint32_t n_core = core_end - core_start;
-  const uint32_t n_logical = nL + (num_passes - 1u) * n_core;
+  const uint32_t n_logical = nL + (num_passes - 1u) * n_core + (loopcd ? (nL - core_end) : 0u);
   SS.resize(n_logical);
   auto init_logical = [&](uint32_t log_idx, uint32_t phys_idx) {
     auto& st = SS[log_idx];
@@ -1022,6 +1054,9 @@ void Model::alloc_state(std::vector<LogicalState>& SS, uint32_t global_cap) {
   for (uint32_t p = 0; p < num_passes; p++)
     for (uint32_t l = core_start; l < core_end; l++) init_logical(li++, l);
   for (uint32_t l = core_end; l < nL; l++) init_logical(li++, l);
+  // LoopCD reference coda: the one-pass model's coda visits, after every visit of the model itself.
+  if (loopcd)
+    for (uint32_t l = core_end; l < nL; l++) init_logical(li++, l);
 }
 
 int Model::add_lane(uint32_t global_cap) {
@@ -1340,7 +1375,7 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<std::pair<int, std::ve
     const uint32_t fpos = (k == active_lane ? fork_pos : lanes_[k].fork_pos);
     auto* pS = (fsrc >= 0) ? (fsrc == active_lane ? &S : &lanes_[fsrc].S) : nullptr;
     refs.push_back({kS, pS, k == active_lane ? &pos : &lanes_[k].pos, fpos,
-                    uint32_t(ids.size()), uint32_t(toks.size()), k == active_lane ? &samp : &lanes_[k].samp});
+                    uint32_t(ids.size()), uint32_t(toks.size()), k == active_lane ? &samp : &lanes_[k].samp, k});
     ids.insert(ids.end(), toks.begin(), toks.end());
   }
   if (ids.empty() || ids.size() > MAXM) mtl::die("step_lanes: total rows must be in 1..MAXM");
@@ -1396,7 +1431,8 @@ void Model::rollback(uint32_t accepted, uint32_t M_step) {
 std::vector<uint32_t> Model::step_all(const std::vector<uint32_t>& ids, std::vector<float>* all_logits) {
   tap_row0 = 0;
   auto* pS = (fork_src >= 0) ? (fork_src == active_lane ? &S : &lanes_[fork_src].S) : nullptr;
-  return step_core(ids, {{&S, pS, &pos, fork_pos, 0u, uint32_t(ids.size()), &samp}}, nullptr, nullptr, all_logits, nullptr);
+  return step_core(ids, {{&S, pS, &pos, fork_pos, 0u, uint32_t(ids.size()), &samp, active_lane}}, nullptr, nullptr,
+                   all_logits, nullptr);
 }
 
 std::vector<uint32_t> Model::step(const std::vector<uint32_t>& ids, double* gpu_ms,
@@ -1404,7 +1440,8 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& ids, double* gpu_
                                   std::map<std::string, double>* prof) {
   tap_row0 = 0;
   auto* pS = (fork_src >= 0) ? (fork_src == active_lane ? &S : &lanes_[fork_src].S) : nullptr;
-  return step_core(ids, {{&S, pS, &pos, fork_pos, 0u, uint32_t(ids.size()), &samp}}, gpu_ms, last_logits, nullptr, prof);
+  return step_core(ids, {{&S, pS, &pos, fork_pos, 0u, uint32_t(ids.size()), &samp, active_lane}}, gpu_ms, last_logits,
+                   nullptr, prof);
 }
 
 std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const std::vector<LaneRef>& lanes,
@@ -1873,10 +1910,14 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
       const auto* pl = (!ly.is_local && lanes[0].pref_S) ? &(*lanes[0].pref_S)[log_idx] : nullptr;
       const uint32_t fpos = pl ? lanes[0].fork_pos : 0u;
       AttnPfArgs pfa{M, nh, nkv, hd, rel_extent, pos, st.cap, window, fpos};
-      id<MTLComputePipelineState> p_pf = ly.is_local ? p_attn_pf_local
-                                                     : (fpos > 0u
-                                                            ? (st.kv8 ? p_attn_pf_global_kv8_fork : p_attn_pf_global_bf16_fork)
-                                                            : (st.kv8 ? p_attn_pf_global_kv8 : p_attn_pf_global_bf16));
+      id<MTLComputePipelineState> p_pf = att_pf2
+          ? (ly.is_local ? p2_attn_pf_local
+                         : (fpos > 0u ? (st.kv8 ? p2_attn_pf_global_kv8_fork : p2_attn_pf_global_bf16_fork)
+                                      : (st.kv8 ? p2_attn_pf_global_kv8 : p2_attn_pf_global_bf16)))
+          : (ly.is_local ? p_attn_pf_local
+                         : (fpos > 0u ? (st.kv8 ? p_attn_pf_global_kv8_fork : p_attn_pf_global_bf16_fork)
+                                      : (st.kv8 ? p_attn_pf_global_kv8 : p_attn_pf_global_bf16)));
+      const uint32_t pf_rows = att_pf2 ? 64u : 16u;
       [enc setComputePipelineState:p_pf];
       [enc setBuffer:b_Q offset:0 atIndex:0];
       [enc setBuffer:(st.k_cache ? st.k_cache : b_dummy) offset:0 atIndex:1];
@@ -1898,7 +1939,7 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
         [enc setBuffer:(pl->v_i8 ? pl->v_i8 : b_dummy) offset:0 atIndex:16];
         [enc setBuffer:(pl->v_sc ? pl->v_sc : b_dummy) offset:0 atIndex:17];
       }
-      [enc dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, nh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake((M + pf_rows - 1u) / pf_rows, nh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       barrier();
       flush_prof("attn");
     } else {
@@ -2453,6 +2494,15 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
   early_commit();
   // 3. Pass 0 over core
   for (uint32_t l = core_start; l < core_end; l++) run_layer(log_idx++, l, n_blocks, false);
+  // LoopCD: keep the one-pass state (h + finished blocks after pass 0) for the reference coda.
+  const uint32_t lcd_nb = n_blocks;
+  if (loopcd) {
+    copy_f32(b_h, 0, b_lcd_h, 0, size_t(M) * H * sizeof(float));
+    for (uint32_t bi = 0; bi < lcd_nb; bi++)
+      copy_f32(b_blocks, size_t(bi) * b_stride * sizeof(float), b_lcd_blocks, size_t(bi) * b_stride * sizeof(float),
+               size_t(M) * H * sizeof(float));
+    barrier();
+  }
   early_commit();
 
   // 4. Passes 1 .. num_passes - 1
@@ -2556,6 +2606,7 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
     [enc setBytes:&logit_softcap length:4 atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(1, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier();
+    if (!loopcd) {
     [enc setComputePipelineState:p_softcap_argmax_p2];
     [enc setBuffer:b_argmax_v offset:0 atIndex:0];
     [enc setBuffer:b_argmax_i offset:0 atIndex:1];
@@ -2563,6 +2614,7 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     flush_prof("argmax");
     enc_sample(1u, pos + M - 1u);
+    }
   } else {
     if (batch_msg) {
       AttnResRmsArgs far{H, M, n_blocks, b_stride, wf32_final, eps};
@@ -2607,6 +2659,7 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
     [enc setBytes:&logit_softcap length:4 atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(M, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier();
+    if (!loopcd) {
     [enc setComputePipelineState:p_softcap_argmax_p2];
     [enc setBuffer:b_argmax_v offset:0 atIndex:0];
     [enc setBuffer:b_argmax_i offset:0 atIndex:1];
@@ -2614,7 +2667,130 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     flush_prof("argmax");
     }
-    enc_sample(M, 0u);
+    }
+    if (!loopcd) enc_sample(M, 0u);
+  }
+
+  // LoopCD tail: the main logits (softcapped in place above) move aside, the one-pass reference runs the coda from
+  // the pass-0 snapshot through visits n_main_logical.., then guide -> argmax -> sample over the guided rows.
+  if (loopcd) {
+    const uint32_t n_out = pf ? 1u : M;
+    const size_t lrow = size_t(vocab_pad) * sizeof(float);
+    copy_f32(b_logits, 0, b_lcd_main, 0, n_out * lrow);
+    copy_f32(b_lcd_h, 0, b_h, 0, size_t(M) * H * sizeof(float));
+    for (uint32_t bi = 0; bi < lcd_nb; bi++)
+      copy_f32(b_lcd_blocks, size_t(bi) * b_stride * sizeof(float), b_blocks, size_t(bi) * b_stride * sizeof(float),
+               size_t(M) * H * sizeof(float));
+    barrier();
+    uint32_t nb = lcd_nb;
+    uint32_t rlog = n_main_logical;
+    for (uint32_t l = core_end; l < nL; l++) run_layer(rlog++, l, nb, false);
+
+    // Reference readout: the main readout's kernels, without the drafter taps.
+    const uint32_t zero_u = 0u;
+    if (pf || !batch_msg) {
+      AttnResArgs rara{H, M, nb, b_stride, eps};
+      [enc setComputePipelineState:p_attn_res];
+      [enc setBuffer:b_blocks offset:0 atIndex:0];
+      [enc setBuffer:b_h offset:0 atIndex:1];
+      [enc setBuffer:ar_out_q.b offset:ar_out_q.off atIndex:2];
+      [enc setBuffer:b_mh offset:0 atIndex:3];
+      [enc setBytes:&rara length:sizeof(rara) atIndex:4];
+      [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      barrier();
+      [enc setComputePipelineState:p_rms_frag];
+      [enc setBuffer:b_mh offset:(pf ? size_t(M - 1u) * H * sizeof(float) : 0) atIndex:0];
+      [enc setBuffer:norm.b offset:norm.off atIndex:1];
+      [enc setBuffer:(pf ? b_frag_q : b_frag_m) offset:0 atIndex:2];
+      [enc setBuffer:b_dummy offset:0 atIndex:3];
+      [enc setBytes:&H length:4 atIndex:4];
+      [enc setBytes:&eps length:4 atIndex:5];
+      [enc setBytes:&zero_u length:4 atIndex:6];
+      [enc dispatchThreadgroups:MTLSizeMake(n_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+      AttnResRmsArgs rar{H, M, nb, b_stride, 0u, eps};
+      [enc setComputePipelineState:p_attn_res_rms];
+      [enc setBuffer:b_blocks offset:0 atIndex:0];
+      [enc setBuffer:b_h offset:0 atIndex:1];
+      [enc setBuffer:ar_out_q.b offset:ar_out_q.off atIndex:2];
+      [enc setBuffer:norm.b offset:norm.off atIndex:3];
+      [enc setBuffer:norm.b offset:norm.off atIndex:4];
+      [enc setBuffer:norm.b offset:norm.off atIndex:5];
+      [enc setBuffer:b_frag_m offset:0 atIndex:6];
+      [enc setBuffer:b_frag_m offset:0 atIndex:7];
+      [enc setBuffer:b_frag_m offset:0 atIndex:8];
+      [enc setBuffer:b_dummy offset:0 atIndex:9];
+      [enc setBytes:&rar length:sizeof(rar) atIndex:10];
+      [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    barrier();
+    enc_mm2(enc, p_mm_w8, lm_head, pf ? b_frag_q : b_frag_m, 0, b_logits, 0, n_out, nil, b_dummy, nil, nil, nil, false);
+    barrier();
+    [enc setComputePipelineState:p_softcap_argmax_p1];
+    [enc setBuffer:b_logits offset:0 atIndex:0];
+    [enc setBuffer:b_argmax_v offset:0 atIndex:1];
+    [enc setBuffer:b_argmax_i offset:0 atIndex:2];
+    [enc setBytes:&vocab_valid length:4 atIndex:3];
+    [enc setBytes:&vocab_pad length:4 atIndex:4];
+    [enc setBytes:&logit_softcap length:4 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(n_out, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    barrier();
+    flush_prof("lcd_ref");
+
+    // Guide (or keep main / reference for the A/B and oracle checks): result in b_logits, softcapped domain.
+    if (lcd_out == 1) {
+      copy_f32(b_lcd_main, 0, b_logits, 0, n_out * lrow);
+    } else if (lcd_out == 0) {
+      // Thinking flag per output row: the last control token at or before the row's input token, starting from the
+      // lane's token history before this step. Only serve wires lcd_hist; without it (CLI modes) the skip is off,
+      // because a flag seen only inside one step would make a verify row differ from its decode step.
+      const bool skip = lcd_skip_think && lcd_hist != nullptr;
+      std::vector<uint32_t> think(n_out, 0u);
+      if (skip) {
+        for (const auto& lr : lanes) {
+          bool st = false;
+          if (lcd_hist && lr.lane >= 0 && size_t(lr.lane) < lcd_hist->size()) {
+            const auto& hh = (*lcd_hist)[size_t(lr.lane)];
+            for (size_t i = hh.size(); i-- > 0;)
+              if (hh[i] >= lcd_first_ctrl) { st = (hh[i] == lcd_think_tok); break; }
+          }
+          for (uint32_t i = 0; i < lr.m; i++) {
+            const uint32_t t = ids[lr.r0 + i];
+            if (t >= lcd_first_ctrl) st = (t == lcd_think_tok);
+            if (pf) { if (i + 1u == lr.m) think[0] = st ? 1u : 0u; }
+            else think[lr.r0 + i] = st ? 1u : 0u;
+          }
+        }
+      }
+      memcpy([b_lcd_think contents], think.data(), n_out * sizeof(uint32_t));
+      struct LcdGuideArgs { uint32_t V_valid, V_pad, first_ctrl, skip; float strength; };
+      LcdGuideArgs ga{vocab_valid, vocab_pad, lcd_first_ctrl, skip ? 1u : 0u, lcd_strength};
+      [enc setComputePipelineState:p_lcd_guide];
+      [enc setBuffer:b_lcd_main offset:0 atIndex:0];
+      [enc setBuffer:b_logits offset:0 atIndex:1];
+      [enc setBuffer:b_lcd_think offset:0 atIndex:2];
+      [enc setBytes:&ga length:sizeof(ga) atIndex:3];
+      [enc dispatchThreadgroups:MTLSizeMake(n_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    }
+    barrier();
+    // Argmax only (cap 0: the rows are already softcapped / guided), then the usual sampler.
+    const float no_cap = 0.0f;
+    [enc setComputePipelineState:p_softcap_argmax_p1];
+    [enc setBuffer:b_logits offset:0 atIndex:0];
+    [enc setBuffer:b_argmax_v offset:0 atIndex:1];
+    [enc setBuffer:b_argmax_i offset:0 atIndex:2];
+    [enc setBytes:&vocab_valid length:4 atIndex:3];
+    [enc setBytes:&vocab_pad length:4 atIndex:4];
+    [enc setBytes:&no_cap length:4 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(n_out, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    barrier();
+    [enc setComputePipelineState:p_softcap_argmax_p2];
+    [enc setBuffer:b_argmax_v offset:0 atIndex:0];
+    [enc setBuffer:b_argmax_i offset:0 atIndex:1];
+    [enc setBuffer:b_tok_out offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(n_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    flush_prof("lcd_guide");
+    enc_sample(n_out, pf ? pos + M - 1u : 0u);
   }
 
   if (use_m4) {

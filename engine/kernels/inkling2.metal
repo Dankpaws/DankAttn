@@ -2251,9 +2251,13 @@ kernel void ink_softcap_argmax_p1(device float* logits [[buffer(0)]],
   uint bi = 0u;
   const float inv_cap = 1.0f / cap;
   const uint stride = 64u * 256u;
+  const bool capped = (cap > 0.0f);  // cap <= 0: argmax only over rows that are already softcapped (LoopCD)
   for (uint v = blk * 256u + tid; v < V_valid; v += stride) {
-    const float val = tanh(lr[v] * inv_cap) * cap;
-    lr[v] = val;
+    float val = lr[v];
+    if (capped) {
+      val = tanh(val * inv_cap) * cap;
+      lr[v] = val;
+    }
     if (val > bv || (val == bv && v < bi)) { bv = val; bi = v; }
   }
   for (ushort d = 16; d > 0; d >>= 1) {
@@ -3623,5 +3627,118 @@ kernel void ink_df2_select(device const float* unary [[buffer(0)]],       // [ga
       prev_tok = tok;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// ============================================================================
+// LoopCD guide (arXiv 2610.02185, oMLX #5640 guide()): one 1024-thread TG per row, f32, fixed reduction order
+// (each row's result depends only on its own inputs, so verify rows equal their decode steps bit for bit).
+// fin: softcapped final logits; io: softcapped one-pass reference in, guided logits out (softcapped domain).
+//   w = strength * (1 - (p1 - p2)), p from softmax(fin) over the valid vocab; skip && think[row]: w = 0.
+//   skip == 0: out = f + w (f - r) everywhere.
+//   skip == 1: ordinary tokens (< first_ctrl) get f + w (f - r) shifted so their total mass equals the final
+//   distribution's; control tokens keep f.
+// ============================================================================
+struct LcdGuideArgs { uint V_valid, V_pad, first_ctrl, skip; float strength; };
+
+static inline float lcd_tg_max(float x, threadgroup float* sm, ushort tid, ushort nsg) {
+  x = simd_max(x);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((tid & 31u) == 0u) sm[tid >> 5] = x;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float r = sm[0];
+  for (ushort i = 1; i < nsg; i++) r = max(r, sm[i]);
+  return r;
+}
+
+static inline float lcd_tg_sum(float x, threadgroup float* sm, ushort tid, ushort nsg) {
+  x = simd_sum(x);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if ((tid & 31u) == 0u) sm[tid >> 5] = x;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float r = sm[0];
+  for (ushort i = 1; i < nsg; i++) r += sm[i];
+  return r;
+}
+
+kernel void ink_loopcd_guide(device const float* fin [[buffer(0)]], device float* io [[buffer(1)]],
+                             device const uint* think [[buffer(2)]], constant LcdGuideArgs& a [[buffer(3)]],
+                             uint m [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                             ushort ntg [[threads_per_threadgroup]]) {
+  threadgroup float sm[32];
+  threadgroup float smv[32];
+  threadgroup uint smi[32];
+  const ushort nsg = (ntg + 31u) >> 5;
+  device const float* f = fin + size_t(m) * a.V_pad;
+  device float* g = io + size_t(m) * a.V_pad;
+
+  // 1. Top-1 of the final row (value, lowest index on ties).
+  float bv = -INFINITY;
+  uint bi = 0xFFFFFFFFu;
+  for (uint v = tid; v < a.V_valid; v += ntg) {
+    const float x = f[v];
+    if (x > bv) { bv = x; bi = v; }
+  }
+  for (ushort d = 16; d > 0; d >>= 1) {
+    const float ov = simd_shuffle_down(bv, d);
+    const uint oi = simd_shuffle_down(bi, d);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if ((tid & 31u) == 0u) { smv[tid >> 5] = bv; smi[tid >> 5] = bi; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float m1 = smv[0];
+  uint i1 = smi[0];
+  for (ushort i = 1; i < nsg; i++)
+    if (smv[i] > m1 || (smv[i] == m1 && smi[i] < i1)) { m1 = smv[i]; i1 = smi[i]; }
+
+  // 2. Second-highest logit (excluding that one index) and the softmax normaliser.
+  float s2 = -INFINITY, z = 0.0f;
+  for (uint v = tid; v < a.V_valid; v += ntg) {
+    const float x = f[v];
+    z += exp(x - m1);
+    if (v != i1) s2 = max(s2, x);
+  }
+  s2 = lcd_tg_max(s2, sm, tid, nsg);
+  z = lcd_tg_sum(z, sm, tid, nsg);
+  const float margin = (1.0f - exp(s2 - m1)) / z;  // p_top1 - p_top2
+  float w = a.strength * (1.0f - margin);
+  if (a.skip != 0u && think[m] != 0u) w = 0.0f;
+
+  if (a.skip == 0u) {
+    for (uint v = tid; v < a.V_valid; v += ntg) {
+      const float x = f[v];
+      g[v] = x + w * (x - g[v]);
+    }
+    return;
+  }
+  if (w == 0.0f) {
+    for (uint v = tid; v < a.V_valid; v += ntg) g[v] = f[v];
+    return;
+  }
+
+  // 3. Keep the control tokens' probability: log-sum-exp of the ordinary tokens before and after guiding.
+  const uint nord = min(a.first_ctrl, a.V_valid);
+  float mf = -INFINITY, mg = -INFINITY;
+  for (uint v = tid; v < nord; v += ntg) {
+    const float x = f[v];
+    const float y = x + w * (x - g[v]);
+    mf = max(mf, x);
+    mg = max(mg, y);
+  }
+  mf = lcd_tg_max(mf, sm, tid, nsg);
+  mg = lcd_tg_max(mg, sm, tid, nsg);
+  float sf = 0.0f, sg = 0.0f;
+  for (uint v = tid; v < nord; v += ntg) {
+    const float x = f[v];
+    const float y = x + w * (x - g[v]);
+    sf += exp(x - mf);
+    sg += exp(y - mg);
+  }
+  sf = lcd_tg_sum(sf, sm, tid, nsg);
+  sg = lcd_tg_sum(sg, sm, tid, nsg);
+  const float shift = (mf + log(sf)) - (mg + log(sg));
+  for (uint v = tid; v < a.V_valid; v += ntg) {
+    const float x = f[v];
+    g[v] = (v < nord) ? (x + w * (x - g[v]) + shift) : x;
   }
 }

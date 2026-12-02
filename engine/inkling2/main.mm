@@ -507,8 +507,10 @@ int main(int argc, char** argv) {
         M.step(c, &ms);
         pf_ms += ms;
       }
-      const std::vector<__fp16> zero(V, __fp16(0.0f));
-      for (size_t i = 0; i < np; i++) fwrite(zero.data(), 2, V, f);
+      // INK_SCORE_F32=1: f32 rows instead of f16 (exact checks, e.g. the LoopCD guide against its reference).
+      const bool score_f32 = getenv("INK_SCORE_F32") && atoi(getenv("INK_SCORE_F32")) != 0;
+      const std::vector<float> zero(V, 0.0f);
+      for (size_t i = 0; i < np; i++) fwrite(zero.data(), score_f32 ? 4 : 2, V, f);
       unsigned long long xh = 1469598103934665603ull;  // FNV-1a over the f32 logits, for bit-identity checks
       std::vector<float> lg;
       std::vector<__fp16> h;
@@ -518,9 +520,13 @@ int main(int argc, char** argv) {
         M.step_all(c, &lg);
         if (lg.size() != c.size() * V) mtl::die("score: unexpected logits size");
         for (size_t j = 0; j < lg.size() * 4; j++) { xh ^= ((const unsigned char*)lg.data())[j]; xh *= 1099511628211ull; }
-        h.resize(lg.size());
-        for (size_t j = 0; j < lg.size(); j++) h[j] = __fp16(lg[j]);
-        fwrite(h.data(), 2, h.size(), f);
+        if (score_f32) {
+          fwrite(lg.data(), 4, lg.size(), f);
+        } else {
+          h.resize(lg.size());
+          for (size_t j = 0; j < lg.size(); j++) h[j] = __fp16(lg[j]);
+          fwrite(h.data(), 2, h.size(), f);
+        }
       }
       fclose(f);
       fprintf(stderr, "scored %zu tokens (%zu by chunked prefill, %.1f ms GPU), vocab %zu, logits hash %016llx\n",
