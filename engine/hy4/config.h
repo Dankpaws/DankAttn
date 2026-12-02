@@ -20,6 +20,12 @@ struct Config {
   bool kv4 = env_b("HY4_KV4", false);  // TurboQuant 4-bit (Hadamard H_32 + Lloyd-Max Gaussian, 336 B/row)
   uint32_t kv_mode() const { return kv4 ? 2u : (kv8 ? 1u : 0u); }
   bool paged_kv = env_b("HY4_PAGED_KV", false);  // shared 128-token paged KV pool + radix prefix tree across slots
+  bool kv_pager = env_b("HY4_KV_PAGER", false);  // indexer-driven on-demand KV residency (wired bk + hot lat pool <-> NVMe)
+  uint32_t kv_hot_mb = env_u("HY4_KV_HOT_MB", 512);  // target for the per-layer LRU pools (MB, all sparse layers); a floor applies
+  uint32_t kv_page = env_u("HY4_KV_PAGE", 16);       // pager page in tokens (power of two, 8..128); smaller = less read per miss
+  uint32_t kv_pool_pages = env_u("HY4_KV_POOL_PAGES", 0);  // TESTING: force pool pages per layer, floor ignored (0 = auto)
+  uint32_t kv_pool_cap = env_u("HY4_KV_POOL_CAP", 0);  // total logical pooled tokens for bk/radix (0 = slot 0 cap)
+  std::string kv_pager_dir = env_s("HY4_KV_PAGER_DIR");  // cold NVMe backing directory (empty = TMPDIR)
   bool dense_attn = env_set("HY4_DENSE");
   uint32_t gch = env_u("HY4_GCH", 4);
   uint32_t commit_layers = env_u("HY4_COMMIT_LAYERS", 6);

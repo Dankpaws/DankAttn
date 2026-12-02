@@ -2,6 +2,7 @@
 // Shares the register-direct matmuls (kernels/mm2.metal) and the Metal runtime (mtl.h) with the
 // Flash-Next engine; everything model-specific is here and in kernels/hy4.metal.
 #pragma once
+#include "../core/kv_pager.h"
 #include "../core/kv_radix.h"
 #include "../core/mtl4.h"
 #include "../core/pack.h"
@@ -243,11 +244,47 @@ struct Model {
   uint32_t grpmmp_nf_ = gch_ >= 2 ? 2u : 1u;
   uint32_t selmax = SELMAX;  // selection list stride (HY4_DENSE: the capacity)
   uint32_t kv_mode = cfg().kv_mode();  // sparse layers' latent caches: 0=bf16, 1=kv8 (default), 2=tq4 (HY4_KV4=1)
-  bool paged_kv = cfg().paged_kv;  // shared 128-token paged KV block pool + radix prefix tree
+  bool paged_kv = cfg().paged_kv || cfg().kv_pager;  // shared 128-token paged KV block pool + radix prefix tree
+  bool kv_pager = cfg().kv_pager;                    // indexer-driven on-demand lat residency (wired bk + hot lat <-> NVMe)
+  uint32_t kv_pool_cap = 0;                          // total pooled bk/cold tokens across all slots
+  uint32_t n_sparse = 0;
+  std::vector<int> sparse_idx;                       // layer li -> 0..n_sparse-1 (or -1 for SWA)
   dankattn::KvRadixPool kv_pool;
+  std::mutex kv_pool_mu;  // kv_pool is shared with the prefix-cache load thread (load_prefix_into on slot 0)
+  dankattn::KvPager kv_pager_pool;
+  // KV pager (HY4_KV_PAGER): sparse layers' latent rows live in one wired arena (per-layer LRU pools + a shared
+  // overflow region) addressed by per-slot page tables of 2^pg_shift-token pages; the rest is on NVMe.
+  uint32_t pg_shift = 7;                             // lat page = 2^pg_shift tokens (HY4_KV_PAGE, pager only)
+  uint32_t pg_pool = 0, pg_ovf = 0;                  // pool pages per sparse layer, overflow pages
+  id<MTLBuffer> pg_arena = nil;                      // the shared latent arena (bound as every sparse layer's lat)
+  id<MTLBuffer> pg_bits = nil;                       // [slots][pg_words] page-mark bitmap (h4_pg_mark)
+  uint32_t pg_words = 0;                             // bitmap words per slot
+  id<MTLSharedEvent> pg_ev = nil;                    // GPU -> host "selection ready" / host -> GPU "pages ready"
+  uint64_t pg_val = 0;
+  struct PgPending {                                 // a sparse layer whose selection the host has not resolved yet
+    bool on = false;
+    uint32_t li = 0, M = 0;
+    bool lanes = false;
+    uint64_t sig = 0, ack = 0;
+  } pg_pend;
+  std::vector<id<MTLCommandBuffer>> pg_sent;         // Metal 3: command buffers the pager split off this step
+  double pg_wait_ms = 0, pg_resolve_ms = 0;          // per-process totals (host waits for the GPU / resolves)
+  uint64_t pg_resolves = 0;
+  std::vector<uint32_t> pg_scratch_c, pg_scratch_g;
+  std::vector<std::pair<int, uint32_t>> pg_scratch_r;
   void ensure_kv_blocks(int slot, uint32_t need_pos);
   void commit_kv_blocks(int slot);
   void release_kv_blocks(int slot);
+  bool pager_run_io(std::vector<dankattn::KvPager::IoOp>& ops);
+  void pager_ensure_write(uint32_t li, bool lanes, uint32_t M, uint32_t p0);
+  // encode-time read of a selection the host already has (drafter): best effort, never overflow
+  void pager_ensure_sel(uint32_t li, int slot, const uint32_t* sel, uint32_t n);
+  void pager_split(Rec& rc, uint32_t li, bool lanes, uint32_t M, id<MTLBuffer> sel_b, id<MTLBuffer> nsel_b);
+  void pager_drain();                                // resolve the pending layer (before waiting on the step)
+  void pager_resolve(const PgPending& p);
+  void pager_check_sent();                           // Metal 3: errors / timing of split-off buffers
+  id<MTLBuffer> lat_tab_for(int slot, uint32_t li) const;
+  uint32_t lat_tab_len(uint32_t capacity) const { return (capacity + (1u << pg_shift) - 1u) >> pg_shift; }
   size_t lat_row(const Layer& l) const { return l.kv_mode == 2 ? 368 : (l.kv_mode == 1 ? 640 : 1152); }
   const Raw* ynorm_pending = nullptr;
   uint32_t cap = 0, pos = 0;
@@ -264,6 +301,7 @@ struct Model {
   int32_t mrope_delta = 0;
 
   Model(const std::string& pack, uint32_t capacity);
+  ~Model();  // KV pager: one stats line
   // Feed toks at positions pos..; returns argmax per row; logits_out gets [M][vocab] when given.
   // Optional multimodal inputs: vis_embeds [n_vis][H], vis_idx [M] (-1 for text, else row in vis_embeds),
   // pos3d_in [M] (3D interleaved MRoPE coords; nullptr uses 1D pos + mrope_delta).
@@ -334,8 +372,9 @@ struct Model {
     std::vector<Pos3D> pos3d;
     std::vector<Ckpt> ckpts;
     std::vector<id<MTLBuffer>> lat, tokring, bk;
-    std::vector<uint32_t> kv_blocks;  // physical block IDs in kv_pool when paged_kv is enabled
-    id<MTLBuffer> kv_tab = nil;       // [cap / 128] uint32 page table on GPU when paged_kv is enabled
+    std::vector<uint32_t> kv_blocks;    // physical block IDs in kv_pool when paged_kv is enabled
+    id<MTLBuffer> kv_tab = nil;         // [cap / 128] uint32 bk page table on GPU when paged_kv is enabled
+    std::vector<id<MTLBuffer>> lat_tab; // [n_sparse] per-sparse-layer hot lat page tables when kv_pager is enabled
     // Saved DFly2 source state (~52 KB/slot): last accepted xf row + target layers' lsel/lnsel rows,
     // so interleaved prefill chunks or other slots' steps never invalidate this slot's drafter source.
     id<MTLBuffer> df_xf = nil;

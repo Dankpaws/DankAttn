@@ -60,6 +60,7 @@ case "$target" in
   bench)
     build_one "build/quant_test"    "$@" bench/quant_test.mm $FRAMEWORKS
     build_one "build/kv_radix_test" "$@" bench/kv_radix_test.mm $FRAMEWORKS
+    build_one "build/kv_pager_test" "$@" bench/kv_pager_test.mm $FRAMEWORKS
     build_one "build/mtl4_floor"    "$@" bench/mtl4_floor.mm $FRAMEWORKS
     build_one "build/sample_test"   "$@" bench/sample_test.mm $FRAMEWORKS
     build_one "build/moe_bw"        "$@" bench/moe_bw.mm $FRAMEWORKS

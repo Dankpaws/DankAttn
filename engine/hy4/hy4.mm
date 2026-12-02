@@ -244,6 +244,46 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   NSArray* mt = cfg[@"mlp_layer_types"];
   NSDictionary* eng = man[@"engram"];
   L.resize(nL);
+  sparse_idx.assign(nL, -1);
+  n_sparse = 0;
+  for (uint32_t i = 0; i < nL; i++) {
+    if (![lt[i] isEqualToString:@"sliding_attention"]) sparse_idx[i] = int(n_sparse++);
+  }
+  kv_pool_cap = cap;
+  if (paged_kv && hy4::cfg().kv_pool_cap > cap) {
+    kv_pool_cap = (hy4::cfg().kv_pool_cap + 127u) & ~127u;
+  }
+  if (kv_pager && n_sparse > 0) {
+    // page size: a power of two in [8, 128] tokens
+    const uint32_t want = std::clamp<uint32_t>(hy4::cfg().kv_page, 8u, 128u);
+    pg_shift = 3;
+    while ((2u << pg_shift) <= want && pg_shift < 7) pg_shift++;
+    const uint32_t pt = 1u << pg_shift;
+    const size_t lr = (kv_mode == 2 ? 368 : (kv_mode == 1 ? 640 : 1152));
+    const size_t pbytes = size_t(pt) * lr;
+    const uint32_t total_pages = kv_pool_cap >> pg_shift;
+    // Floor per layer. Writes must always find room (every lane's new rows), and the drafter maps its source
+    // selection at encode time without a GPU sync, so it cannot use overflow: the floor covers slot 0's whole
+    // selection (<= SELMAX tokens, each in its own page at worst). Side lanes' drafts share what is left above
+    // it; a draft that finds no room reads stale pages, which costs acceptance, never exactness.
+    const uint32_t sel_tok = hy4::cfg().dense_attn ? cap : SELMAX;
+    const uint32_t nside = hy4::cfg().side_lanes;
+    const uint32_t wr_pages = (MAXM >> pg_shift) + 2u;
+    const uint32_t floor_pages = std::min(sel_tok, cap >> pg_shift) + (1u + nside) * wr_pages;
+    const size_t hot_bytes = size_t(hy4::cfg().kv_hot_mb) * 1024u * 1024u;
+    const uint32_t target = uint32_t(std::min<size_t>(hot_bytes / (size_t(n_sparse) * pbytes), 0xFFFFFFFFu));
+    pg_pool = std::min(total_pages, std::max(floor_pages, target));
+    if (hy4::cfg().kv_pool_pages)  // testing: a small pool pages and spills even at a short context
+      pg_pool = std::min(total_pages, std::max(hy4::cfg().kv_pool_pages, (1u + nside) * wr_pages + 16u));
+    // Overflow: the most pages one sparse layer can need in one synchronized resolve beyond its pool (a prefill
+    // chunk can select every page of the context; so can many verify rows across lanes).
+    pg_ovf = total_pages > pg_pool ? total_pages - pg_pool + wr_pages : 0u;
+    fprintf(stderr,
+            "hy4: kv_pager ON: %u-token pages, pool %u pages/layer x %u layers = %.1f MB (floor %u pages, HY4_KV_HOT_MB %u), "
+            "overflow %u pages = %.1f MB, backing %u pages/layer\n",
+            pt, pg_pool, n_sparse, double(n_sparse) * pg_pool * pbytes / 1048576.0, floor_pages, hy4::cfg().kv_hot_mb,
+            pg_ovf, double(pg_ovf) * pbytes / 1048576.0, total_pages);
+  }
   uint32_t eslot = 0;
   for (uint32_t i = 0; i < nL; i++) {
     Layer& l = L[i];
@@ -272,9 +312,19 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       l.idx_ape = raw(d + ".idx.ape");
       l.idx_key_norm = raw(d + ".idx.key_norm");
       l.kv_mode = kv_mode;
-      l.lat = C.buf(size_t(cap) * lat_row(l));
+      if (kv_pager) {
+        // every sparse layer binds the one pager arena; lat_tab entries are global arena pages
+        if (!pg_arena) {
+          const size_t pbytes = (size_t(1) << pg_shift) * lat_row(l);
+          pg_arena = C.buf(dankattn::KvPager::arena_bytes_for(n_sparse, pg_pool, pg_ovf, pbytes));
+          if (!pg_arena) mtl::die("kv_pager: arena allocation failed");
+        }
+        l.lat = pg_arena;
+      } else {
+        l.lat = C.buf(size_t(paged_kv ? kv_pool_cap : cap) * lat_row(l));
+      }
       l.tokring = C.buf(size_t(TOKR) * 128 * 4);
-      l.bk = C.buf(size_t(cap / 4) * 128 * 2);
+      l.bk = C.buf(size_t((paged_kv ? kv_pool_cap : cap) / 4) * 128 * 2);
     } else {
       l.lat = C.buf(size_t(RING) * 576 * 2);
     }
@@ -593,8 +643,10 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   {
     std::map<std::string, std::string> pdefs;
     if (paged_kv) pdefs["PAGED_KV"] = "1";
+    if (kv_pager) pdefs["LAT_SHIFT"] = std::to_string(pg_shift);
     for (const char* k : {"h4_attn_in", "h4_idx_pool", "h4_idx_score_mma"})
       P[k] = C.pipe(hk, k, pdefs);
+    if (kv_pager) P["h4_pg_mark"] = C.pipe(hk, "h4_pg_mark");
   }
   if (has_vision) {
     const std::string vk = mtl::slurp(kdir + "hy4_vit.metal");
@@ -606,6 +658,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   {
     std::map<std::string, std::string> ddefs = {{"ATT_SLIDING", "0"}, {"ATT_KV8", std::to_string(kv_mode)}};
     if (paged_kv) ddefs["PAGED_KV"] = "1";
+    if (kv_pager) ddefs["LAT_SHIFT"] = std::to_string(pg_shift);
     P["h4_attn_mma_dsa"] = C.pipe(hk, "h4_attn_mma", ddefs);
   }
 
@@ -793,9 +846,30 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     s0.cap = cap;
     for (auto& l : L) { s0.lat.push_back(l.lat); s0.tokring.push_back(l.tokring); s0.bk.push_back(l.bk); }
     if (paged_kv) {
-      kv_pool.init(cap / 128);
+      kv_pool.init(kv_pool_cap / 128);
       s0.kv_tab = B(size_t(cap / 128) * 4);
       memset(s0.kv_tab.contents, 0, size_t(cap / 128) * 4);
+      if (kv_pager && n_sparse > 0) {
+        size_t sparse_lr = 0;
+        for (uint32_t li = 0; li < nL; li++)
+          if (L[li].sparse) sparse_lr = lat_row(L[li]);
+        if (!kv_pager_pool.init(n_sparse, pg_shift, pg_pool, pg_ovf, kv_pool_cap / 128, sparse_lr,
+                                (uint8_t*)pg_arena.contents, hy4::cfg().kv_pager_dir)) {
+          mtl::die("kv_pager: failed to initialize the NVMe backing store");
+        }
+        s0.lat_tab.resize(n_sparse);
+        for (uint32_t si = 0; si < n_sparse; si++) {
+          s0.lat_tab[si] = B(size_t(lat_tab_len(cap)) * 4);
+          memset(s0.lat_tab[si].contents, 0, size_t(lat_tab_len(cap)) * 4);
+        }
+        // page-mark bitmap: slot 0 plus the configured side lanes; add_slot grows it
+        pg_words = (lat_tab_len(cap) + 31u) / 32u;
+        pg_bits = B(size_t(1 + hy4::cfg().side_lanes) * pg_words * 4);
+        memset(pg_bits.contents, 0, pg_bits.length);
+        pg_ev = [C.dev newSharedEvent];
+        if (!pg_ev) mtl::die("kv_pager: newSharedEvent failed");
+        pg_ev.signaledValue = 0;
+      }
     }
     if (has_dfly) {
       s0.df_xf = B(size_t(H) * 4);
@@ -832,6 +906,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       }
     }
     if (slots_[0].kv_tab) [slot_rs addAllocation:slots_[0].kv_tab];
+    for (id<MTLBuffer> lt_b : slots_[0].lat_tab) if (lt_b) [slot_rs addAllocation:lt_b];
+    if (pg_bits) [slot_rs addAllocation:pg_bits];
     [slot_rs commit];
     [slot_rs requestResidency];
     [C.q addResidencySet:slot_rs];
@@ -1381,6 +1457,7 @@ void Model::truncate(uint32_t n) {
   if (paged_kv && cur_slot >= 0 && cur_slot < int(slots_.size())) {
     const uint32_t keep_blks = (n + 127u) / 128u;
     auto& blks = slots_[cur_slot].kv_blocks;
+    std::lock_guard<std::mutex> g(kv_pool_mu);
     while (blks.size() > keep_blks) {
       kv_pool.release_block(blks.back());
       blks.pop_back();
@@ -1564,14 +1641,23 @@ bool Model::save_prefix_snap(const PrefixSnap& snap, const std::string& path, do
         const uint32_t ng = (sp + 3u) / 4u;
         off_t lat_off = off + off_t(size_t(h.nt) * 512);
         off_t bk_off = lat_off + off_t(a);
+        std::vector<uint8_t> tmp_blk;
+        if (kv_pager) tmp_blk.resize(128u * lr);
         for (uint32_t bi = 0; bi < nblk && ok; bi++) {
           const uint32_t phys = snap.kv_blocks[bi];
           const uint32_t rows = std::min<uint32_t>(128u, sp - bi * 128u);
           const uint32_t grps = std::min<uint32_t>(32u, ng - bi * 32u);
-          ok = xfer(fd, (uint8_t*)snap.lat[li].contents + size_t(phys) * 128u * lr, size_t(rows) * lr,
-                    lat_off + off_t(size_t(bi) * 128u * lr), true) &&
-               xfer(fd, (uint8_t*)snap.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
-                    bk_off + off_t(size_t(bi) * 32u * 256u), true);
+          if (kv_pager) {
+            ok = kv_pager_pool.read_block_bytes(uint32_t(sparse_idx[li]), phys, tmp_blk.data(), size_t(rows) * lr) &&
+                 xfer(fd, tmp_blk.data(), size_t(rows) * lr, lat_off + off_t(size_t(bi) * 128u * lr), true) &&
+                 xfer(fd, (uint8_t*)snap.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                      bk_off + off_t(size_t(bi) * 32u * 256u), true);
+          } else {
+            ok = xfer(fd, (uint8_t*)snap.lat[li].contents + size_t(phys) * 128u * lr, size_t(rows) * lr,
+                      lat_off + off_t(size_t(bi) * 128u * lr), true) &&
+                 xfer(fd, (uint8_t*)snap.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                      bk_off + off_t(size_t(bi) * 32u * 256u), true);
+          }
         }
       } else if (ok) {
         ok = xfer(fd, snap.lat[li].contents, a, off + off_t(size_t(h.nt) * 512), true) &&
@@ -1645,14 +1731,23 @@ bool Model::load_prefix_into(int slot, const std::string& path, PrefixLoad& out)
         const uint32_t ng = (h.pos + 3u) / 4u;
         off_t lat_off = off + off_t(size_t(h.nt) * 512);
         off_t bk_off = lat_off + off_t(a);
+        std::vector<uint8_t> tmp_blk;
+        if (kv_pager) tmp_blk.resize(128u * lr);
         for (uint32_t bi = 0; bi < nblk && ok; bi++) {
           const uint32_t phys = sl.kv_blocks[bi];
           const uint32_t rows = std::min<uint32_t>(128u, h.pos - bi * 128u);
           const uint32_t grps = std::min<uint32_t>(32u, ng - bi * 32u);
-          ok = xfer(fd, (uint8_t*)sl.lat[li].contents + size_t(phys) * 128u * lr, size_t(rows) * lr,
-                    lat_off + off_t(size_t(bi) * 128u * lr), false) &&
-               xfer(fd, (uint8_t*)sl.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
-                    bk_off + off_t(size_t(bi) * 32u * 256u), false);
+          if (kv_pager) {
+            ok = xfer(fd, tmp_blk.data(), size_t(rows) * lr, lat_off + off_t(size_t(bi) * 128u * lr), false) &&
+                 kv_pager_pool.write_block_bytes(uint32_t(sparse_idx[li]), phys, tmp_blk.data(), size_t(rows) * lr) &&
+                 xfer(fd, (uint8_t*)sl.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                      bk_off + off_t(size_t(bi) * 32u * 256u), false);
+          } else {
+            ok = xfer(fd, (uint8_t*)sl.lat[li].contents + size_t(phys) * 128u * lr, size_t(rows) * lr,
+                      lat_off + off_t(size_t(bi) * 128u * lr), false) &&
+                 xfer(fd, (uint8_t*)sl.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                      bk_off + off_t(size_t(bi) * 32u * 256u), false);
+          }
         }
       } else if (ok) {
         ok = xfer(fd, sl.lat[li].contents, a, off + off_t(size_t(h.nt) * 512), false) &&
@@ -1704,22 +1799,240 @@ void Model::ensure_kv_blocks(int slot, uint32_t need_pos) {
   Slot& s = slots_[slot];
   const uint32_t need_blks = (need_pos + 127u) / 128u;
   uint32_t* tab = (uint32_t*)s.kv_tab.contents;
+  std::lock_guard<std::mutex> g(kv_pool_mu);
   while (s.kv_blocks.size() < need_blks) {
     const uint32_t blk = kv_pool.alloc_block();
     if (blk == dankattn::KvRadixPool::INVALID_BLOCK) mtl::die("paged_kv: physical KV block pool exhausted");
+    if (kv_pager) kv_pager_pool.invalidate_block(blk);
     tab[s.kv_blocks.size()] = blk;
     s.kv_blocks.push_back(blk);
   }
 }
 
+id<MTLBuffer> Model::lat_tab_for(int slot, uint32_t li) const {
+  if (!paged_kv || slot < 0 || slot >= int(slots_.size())) return nil;
+  if (kv_pager && li < sparse_idx.size() && sparse_idx[li] >= 0) {
+    const size_t si = size_t(sparse_idx[li]);
+    if (si < slots_[slot].lat_tab.size()) return slots_[slot].lat_tab[si];
+  }
+  return slots_[slot].kv_tab;
+}
+
+Model::~Model() {
+  if (!kv_pager || !kv_pager_pool.active()) return;
+  const auto st = kv_pager_pool.stats();
+  fprintf(stderr,
+          "hy4: kv_pager stats: %llu resolves, host wait %.1f ms, resolve %.1f ms (%.3f ms each) | hits %llu misses %llu "
+          "overflow %llu (peak %u pages) evictions %llu | read %llu pages in %llu ops (%.1f MB), wrote %llu pages (%.1f MB)\n",
+          (unsigned long long)pg_resolves, pg_wait_ms, pg_resolve_ms, pg_resolves ? pg_resolve_ms / pg_resolves : 0.0,
+          (unsigned long long)st.hits, (unsigned long long)st.misses, (unsigned long long)st.overflow, st.overflow_peak,
+          (unsigned long long)st.evictions, (unsigned long long)st.pread_pages, (unsigned long long)st.pread_ops,
+          st.pread_bytes / 1e6, (unsigned long long)st.pwrite_pages, st.pwrite_bytes / 1e6);
+}
+
+bool Model::pager_run_io(std::vector<dankattn::KvPager::IoOp>& ops) {
+  if (ops.empty()) return true;
+  if (ops.size() == 1) return dankattn::KvPager::run_one(ops[0]);
+  static IoPool& pool = *new IoPool(std::min<uint32_t>(16u, std::max<uint32_t>(4u, hy4::cfg().io_pool)));
+  std::atomic<bool> ok{true};
+  pool.run(ops.size(), [&](size_t i) {
+    if (!dankattn::KvPager::run_one(ops[i])) ok.store(false, std::memory_order_relaxed);
+  });
+  return ok.load(std::memory_order_relaxed);
+}
+
+// Map the pages that this step's rows write (KV of the new tokens) in layer li's pool, dirty and pinned.
+// Encode time: the GPU is not using this layer's pool (earlier steps are done, this step has not reached it).
+void Model::pager_ensure_write(uint32_t li, bool lanes, uint32_t M, uint32_t p0) {
+  if (!kv_pager || li >= sparse_idx.size() || sparse_idx[li] < 0) return;
+  const uint32_t si = uint32_t(sparse_idx[li]);
+  const uint32_t ppb = kv_pager_pool.pages_per_block();
+  auto& reqs = pg_scratch_r;
+  auto& colds = pg_scratch_c;
+  reqs.clear();
+  colds.clear();
+  const uint32_t* rl = lanes ? (const uint32_t*)row_lane_b.contents : nullptr;
+  const uint32_t* rp = lanes ? (const uint32_t*)row_pos_b.contents : nullptr;
+  for (uint32_t m = 0; m < M; m++) {
+    const int sl = lanes ? int(rl[m]) : cur_slot;
+    const uint32_t pg = (lanes ? rp[m] : (p0 + m)) >> pg_shift;
+    if (sl < 0 || sl >= int(slots_.size())) continue;
+    if (!reqs.empty() && reqs.back().first == sl && reqs.back().second == pg) continue;
+    const auto& kvb = slots_[sl].kv_blocks;
+    const uint32_t blk = pg / ppb;
+    if (blk >= kvb.size()) continue;
+    reqs.push_back({sl, pg});
+    colds.push_back(kv_pager_pool.cold_page(kvb[blk], pg % ppb));
+  }
+  if (colds.empty()) return;
+  auto& gp = pg_scratch_g;
+  gp.resize(colds.size());
+  if (!kv_pager_pool.ensure(si, colds.data(), colds.size(), true, false, gp.data(),
+                            [&](auto& ops) { return pager_run_io(ops); }))
+    mtl::die("kv_pager: no pool room for the pages this step writes (raise HY4_KV_HOT_MB)");
+  for (size_t i = 0; i < reqs.size(); i++)
+    ((uint32_t*)slots_[reqs[i].first].lat_tab[si].contents)[reqs[i].second] = gp[i];
+}
+
+// Map a selection the host already holds (drafter: the source row's top-k from a finished step). Best effort
+// and pool only: a page that finds no room keeps a stale entry, which can only make a draft worse.
+void Model::pager_ensure_sel(uint32_t li, int slot, const uint32_t* sel, uint32_t n) {
+  if (!kv_pager || !sel || n == 0 || li >= sparse_idx.size() || sparse_idx[li] < 0) return;
+  if (slot < 0 || slot >= int(slots_.size())) return;
+  const uint32_t si = uint32_t(sparse_idx[li]);
+  const uint32_t ppb = kv_pager_pool.pages_per_block();
+  const auto& kvb = slots_[slot].kv_blocks;
+  auto& pages = pg_scratch_r;
+  auto& colds = pg_scratch_c;
+  pages.clear();
+  colds.clear();
+  uint32_t prev = 0xFFFFFFFFu;
+  for (uint32_t j = 0; j < n; j++) {
+    const uint32_t pg = sel[j] >> pg_shift;
+    if (pg == prev) continue;
+    prev = pg;
+    const uint32_t blk = pg / ppb;
+    if (blk >= kvb.size()) continue;
+    pages.push_back({slot, pg});
+    colds.push_back(kv_pager_pool.cold_page(kvb[blk], pg % ppb));
+  }
+  if (colds.empty()) return;
+  auto& gp = pg_scratch_g;
+  gp.resize(colds.size());
+  if (!kv_pager_pool.ensure(si, colds.data(), colds.size(), false, false, gp.data(),
+                            [&](auto& ops) { return pager_run_io(ops); }))
+    mtl::die("kv_pager: backing store I/O failed (drafter read)");
+  uint32_t* tab = (uint32_t*)slots_[slot].lat_tab[si].contents;
+  for (size_t i = 0; i < pages.size(); i++)
+    if (gp[i] != dankattn::KvPager::INVALID) tab[pages[i].second] = gp[i];
+}
+
+// After a sparse layer's top-k: mark the pages it selected, then split the step so the GPU waits for the host
+// to page them in. The host keeps encoding; it resolves this layer at the next split (or before waiting for the
+// step), by when the GPU has normally reached the split already.
+void Model::pager_split(Rec& rc, uint32_t li, bool lanes, uint32_t M, id<MTLBuffer> sel_b, id<MTLBuffer> nsel_b) {
+  struct { uint32_t M, selmax, shift, words, lanes, slot; } a{M, selmax, pg_shift, pg_words, lanes ? 1u : 0u,
+                                                             uint32_t(std::max(cur_slot, 0))};
+  id<MTLComputeCommandEncoder> e = rc.op("pg_mark");
+  [e setComputePipelineState:pipe("h4_pg_mark")];
+  [e setBuffer:sel_b offset:0 atIndex:0];
+  [e setBuffer:nsel_b offset:0 atIndex:1];
+  [e setBuffer:pg_bits offset:0 atIndex:2];
+  [e setBytes:&a length:sizeof a atIndex:3];
+  [e setBuffer:row_lane_b offset:0 atIndex:4];
+  [e dispatchThreads:MTLSizeMake(selmax, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  const uint64_t sig = ++pg_val, ack = ++pg_val;
+  if (rc.mtl4_e) {
+    rc.mtl4_e = mtl4.split_cpu_event(pg_ev, sig, ack);
+  } else {
+    if (rc.e) { [rc.e endEncoding]; rc.e = nil; }
+    [rc.cb encodeSignalEvent:pg_ev value:sig];
+    [rc.cb commit];
+    pg_sent.push_back(rc.cb);
+    rc.cb = [C.q commandBuffer];
+    [rc.cb encodeWaitForEvent:pg_ev value:ack];
+  }
+  pager_drain();  // the previous sparse layer
+  pg_pend.on = true;
+  pg_pend.li = li;
+  pg_pend.M = M;
+  pg_pend.lanes = lanes;
+  pg_pend.sig = sig;
+  pg_pend.ack = ack;
+}
+
+void Model::pager_drain() {
+  if (!pg_pend.on) return;
+  const PgPending p = pg_pend;
+  pg_pend.on = false;
+  const double t0 = host_now();
+  // spin briefly (the GPU is usually there already or about to be), then block with error checks
+  for (uint32_t spin = 0; pg_ev.signaledValue < p.sig; spin++) {
+    if (spin < 4096) continue;
+    if (mtl4.enabled) mtl4.check_fb_error();
+    for (id<MTLCommandBuffer> b : pg_sent)
+      if (b.status == MTLCommandBufferStatusError) mtl::die("kv_pager: command buffer failed", b.error);
+    [pg_ev waitUntilSignaledValue:p.sig timeoutMS:20];
+    if (host_now() - t0 > 30.0 && pg_ev.signaledValue < p.sig) mtl::die("kv_pager: GPU never reached the page split (30 s)");
+  }
+  const double t1 = host_now();
+  pager_resolve(p);
+  const double t2 = host_now();
+  pg_ev.signaledValue = p.ack;
+  pg_wait_ms += (t1 - t0) * 1e3;
+  pg_resolve_ms += (t2 - t1) * 1e3;
+  pg_resolves++;
+}
+
+// The GPU waits at this layer's split: every earlier layer's attention has finished, so the overflow region is
+// free again. Read the page bits of every slot in the step, map those pages (pool or overflow), clear the bits.
+void Model::pager_resolve(const PgPending& p) {
+  const uint32_t si = uint32_t(sparse_idx[p.li]);
+  const uint32_t ppb = kv_pager_pool.pages_per_block();
+  kv_pager_pool.begin_resolve();
+  int lane_list[MAXM];
+  uint32_t nl = 0;
+  if (p.lanes) {
+    const uint32_t* rl = (const uint32_t*)row_lane_b.contents;
+    for (uint32_t m = 0; m < p.M; m++) {
+      bool seen = false;
+      for (uint32_t k = 0; k < nl; k++) seen |= lane_list[k] == int(rl[m]);
+      if (!seen && nl < MAXM) lane_list[nl++] = int(rl[m]);
+    }
+  } else {
+    lane_list[nl++] = cur_slot;
+  }
+  auto& reqs = pg_scratch_r;
+  auto& colds = pg_scratch_c;
+  reqs.clear();
+  colds.clear();
+  uint32_t* bits = (uint32_t*)pg_bits.contents;
+  for (uint32_t k = 0; k < nl; k++) {
+    const int sl = lane_list[k];
+    if (sl < 0 || sl >= int(slots_.size())) continue;
+    const auto& kvb = slots_[sl].kv_blocks;
+    uint32_t* w = bits + size_t(sl) * pg_words;
+    for (uint32_t wi = 0; wi < pg_words; wi++) {
+      uint32_t x = w[wi];
+      if (!x) continue;
+      w[wi] = 0;
+      while (x) {
+        const uint32_t pg = wi * 32u + uint32_t(__builtin_ctz(x));
+        x &= x - 1u;
+        if (pg / ppb >= kvb.size()) mtl::die("kv_pager: a selection reads a page past the slot's blocks");
+        reqs.push_back({sl, pg});
+        colds.push_back(kv_pager_pool.cold_page(kvb[pg / ppb], pg % ppb));
+      }
+    }
+  }
+  if (colds.empty()) return;
+  auto& gp = pg_scratch_g;
+  gp.resize(colds.size());
+  if (!kv_pager_pool.ensure(si, colds.data(), colds.size(), false, true, gp.data(),
+                            [&](auto& ops) { return pager_run_io(ops); }))
+    mtl::die("kv_pager: backing store I/O failed");
+  for (size_t i = 0; i < reqs.size(); i++) {
+    if (gp[i] == dankattn::KvPager::INVALID)
+      mtl::die("kv_pager: overflow region exhausted (a selection needs more pages than the backing pool holds)");
+    ((uint32_t*)slots_[reqs[i].first].lat_tab[si].contents)[reqs[i].second] = gp[i];
+  }
+}
+
+void Model::pager_check_sent() {
+  for (id<MTLCommandBuffer> b : pg_sent)
+    if (b.error) mtl::die("kv_pager: command buffer failed", b.error);
+}
+
 void Model::commit_kv_blocks(int slot) {
   if (!paged_kv || slot < 0 || slot >= int(slots_.size())) return;
   const auto& sh = (slot == cur_slot) ? history : slots_[slot].history;
+  std::lock_guard<std::mutex> g(kv_pool_mu);
   kv_pool.insert_blocks(sh, slots_[slot].kv_blocks);
 }
 
 void Model::release_kv_blocks(int slot) {
   if (!paged_kv || slot < 0 || slot >= int(slots_.size())) return;
+  std::lock_guard<std::mutex> g(kv_pool_mu);
   kv_pool.release_blocks(slots_[slot].kv_blocks);
   slots_[slot].kv_blocks.clear();
 }
@@ -1747,6 +2060,23 @@ int Model::add_slot(uint32_t capacity) {
     s.kv_tab = C.buf(size_t(capacity / 128) * 4);
     memset(s.kv_tab.contents, 0, size_t(capacity / 128) * 4);
     if (slot_rs) [slot_rs addAllocation:s.kv_tab];
+    if (kv_pager && n_sparse > 0) {
+      s.lat_tab.resize(n_sparse);
+      for (uint32_t si = 0; si < n_sparse; si++) {
+        s.lat_tab[si] = C.buf(size_t(lat_tab_len(capacity)) * 4);
+        memset(s.lat_tab[si].contents, 0, size_t(lat_tab_len(capacity)) * 4);
+        if (slot_rs) [slot_rs addAllocation:s.lat_tab[si]];
+      }
+      // the page-mark bitmap needs a row for this slot (no GPU work is in flight between steps)
+      const size_t need = (slots_.size() + 1) * size_t(pg_words) * 4;
+      if (pg_bits.length < need) {
+        id<MTLBuffer> nb = C.buf(need);
+        memset(nb.contents, 0, need);
+        memcpy(nb.contents, pg_bits.contents, pg_bits.length);
+        if (slot_rs) { [slot_rs removeAllocation:pg_bits]; [slot_rs addAllocation:nb]; }
+        pg_bits = nb;
+      }
+    }
   }
   if (has_dfly) {
     s.df_xf = C.buf(size_t(H) * 4);
@@ -1765,6 +2095,19 @@ int Model::add_slot(uint32_t capacity) {
   }
   slots_.push_back(s);
   if (!lane_tab.empty()) rebuild_lane_tables();
+  if (kv_pager && n_sparse > 0) {
+    // the drafter maps every lane's selection without a GPU sync, so it needs this many pool pages per layer
+    const uint32_t sel_tok = hy4::cfg().dense_attn ? cap : SELMAX, wr = (MAXM >> pg_shift) + 2u;
+    uint32_t need = 0;
+    for (const Slot& x : slots_) need += std::min(sel_tok, x.cap >> pg_shift) + wr;
+    static bool warned = false;
+    if (need > pg_pool && !warned) {
+      warned = true;
+      fprintf(stderr, "hy4: kv_pager: note: %zu slots drafting at once can map up to %u pages per layer, the pool has %u; "
+              "past that, side-lane drafts read stale pages (lower acceptance, outputs stay exact). HY4_KV_HOT_MB raises it.\n",
+              slots_.size(), need, pg_pool);
+    }
+  }
   return int(slots_.size()) - 1;
 }
 
@@ -1882,6 +2225,7 @@ void Model::ensure_lane_pipes() {
   const std::string hk = mtl::slurp(mtl::tree_root() + "/engine/kernels/hy4.metal");
   std::map<std::string, std::string> ldefs = {{"LANES", "1"}};
   if (paged_kv) ldefs["PAGED_KV"] = "1";
+  if (kv_pager) ldefs["LAT_SHIFT"] = std::to_string(pg_shift);
   for (const char* k : {"h4_attn_in", "h4_idx_pool", "h4_idx_score_mma"})
     P[std::string(k) + "_lanes"] = C.pipe(hk, k, ldefs);
   P["h4_idx_topk_lanes"] = C.pipe(hk, "h4_idx_topk", {{"LANES", "1"}});
@@ -1889,6 +2233,7 @@ void Model::ensure_lane_pipes() {
   {
     std::map<std::string, std::string> ddefs = {{"LANES", "1"}, {"ATT_SLIDING", "0"}, {"ATT_KV8", std::to_string(kv_mode)}};
     if (paged_kv) ddefs["PAGED_KV"] = "1";
+    if (kv_pager) ddefs["LAT_SHIFT"] = std::to_string(pg_shift);
     P["h4_attn_mma_dsa_lanes"] = C.pipe(hk, "h4_attn_mma", ddefs);
   }
   P["h4_sample_lanes"] = C.pipe(hk, "h4_sample_lanes");
@@ -1902,7 +2247,7 @@ void Model::ensure_lane_pipes() {
 }
 
 void Model::rebuild_lane_tables() {
-  struct LaneStateHost { uint64_t lat, tokring, bk, kv_tab; };
+  struct LaneStateHost { uint64_t lat, tokring, bk, kv_tab, lat_tab; };
   lane_tab.resize(nL);
   const size_t ns = slots_.size();
   for (uint32_t li = 0; li < nL; li++) {
@@ -1913,6 +2258,8 @@ void Model::rebuild_lane_tables() {
       t[s].tokring = slots_[s].tokring[li] ? slots_[s].tokring[li].gpuAddress : 0;
       t[s].bk = slots_[s].bk[li] ? slots_[s].bk[li].gpuAddress : 0;
       t[s].kv_tab = slots_[s].kv_tab ? slots_[s].kv_tab.gpuAddress : 0;
+      id<MTLBuffer> ltb = lat_tab_for(int(s), li);
+      t[s].lat_tab = ltb ? ltb.gpuAddress : 0;
     }
   }
   if (mtl4.enabled) mtl4.add_buffers(lane_tab);
@@ -2002,6 +2349,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
   const bool ov_gate = pf || l.in.ksplit == 1 || l.gate.ksplit == 1;
   mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, !ov_gate);
   const uint32_t Nin = l.in.N, kvoff = l.in.rows.at("kva").first;
+  if (kv_pager && l.sparse) pager_ensure_write(li, lanes, M, p0);
   {
     KvArgs a{M, Nin, p0, l.sparse ? 0u : RING, l.sparse ? 1u : 0u, l.sparse ? l.in.rows.at("idxk").first : 0,
              l.sparse ? l.in.rows.at("idxw").first : 0, kvoff, eps, 1.0f / sqrtf(16.0f * 128.0f), l.kv_mode};
@@ -2021,7 +2369,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBuffer:row_lane_b offset:0 atIndex:13];
       [e setBuffer:row_pos_b offset:0 atIndex:14];
     } else if (paged_kv) {
-      [e setBuffer:slots_[cur_slot].kv_tab offset:0 atIndex:15];
+      [e setBuffer:lat_tab_for(cur_slot, li) offset:0 atIndex:15];
     }
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
@@ -2117,6 +2465,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
         [bl endEncoding];
       }
     }
+    // KV pager: the GPU waits here until the host has paged in what this layer selected; the host keeps encoding
+    if (kv_pager) pager_split(rc, li, lanes, M, (l.lsel && !pf) ? l.lsel : sel, (l.lnsel && !pf) ? l.lnsel : nsel);
   }
   {
     // fixed per layer type for every decode M (verify rows keep decode bits); sliding layers see <= 512 keys
@@ -2144,7 +2494,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBuffer:row_lane_b offset:0 atIndex:13];
       [e setBuffer:row_pos_b offset:0 atIndex:14];
     } else if (paged_kv && l.sparse) {
-      [e setBuffer:slots_[cur_slot].kv_tab offset:0 atIndex:15];
+      [e setBuffer:lat_tab_for(cur_slot, li) offset:0 atIndex:15];
     }
     [e dispatchThreadgroups:MTLSizeMake(l.nh / 16, M, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     if (!direct) {
@@ -2505,7 +2855,9 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   }
   if (use_m4) {
     double m4_gpu_ms = -1.0;
+    pager_drain();  // the last sparse layer's pages, or the GPU never finishes the step
     mtl4.commit_and_wait(&m4_gpu_ms);
+    if (kv_pager) kv_pager_pool.unpin_all();
     const double h_wake = host_now();
     if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((h_wake - m4_t0) * 1e3);
     if (profile) mtl4.resolve_prof(*profile);
@@ -2523,9 +2875,16 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   [rc.cb commit];
   const double h_commit1 = host_now();
   if (!h_commit0) h_commit0 = h_commit1;
+  pager_drain();
   [rc.cb waitUntilCompleted];
   const double h_wake = host_now();
   if (rc.cb.error) mtl::die("step: command buffer failed", rc.cb.error);
+  if (kv_pager) {
+    pager_check_sent();
+    sent.insert(sent.end(), pg_sent.begin(), pg_sent.end());
+    pg_sent.clear();
+    kv_pager_pool.unpin_all();
+  }
   {
     // GPU span from the first buffer's start to the last one's end (the buffers run back to back)
     double t0 = rc.cb.GPUStartTime, t1 = rc.cb.GPUEndTime;
@@ -2693,8 +3052,15 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
   }
   if (rc.e) [rc.e endEncoding];
   [rc.cb commit];
+  pager_drain();
   [rc.cb waitUntilCompleted];
   if (rc.cb.error) mtl::die("step_lanes: command buffer failed", rc.cb.error);
+  if (kv_pager) {
+    pager_check_sent();
+    sent.insert(sent.end(), pg_sent.begin(), pg_sent.end());
+    pg_sent.clear();
+    kv_pager_pool.unpin_all();
+  }
   if (gpu_ms) {
     double t0 = rc.cb.GPUStartTime, t1 = rc.cb.GPUEndTime;
     for (id<MTLCommandBuffer> b : sent) { t0 = std::min(t0, b.GPUStartTime); t1 = std::max(t1, b.GPUEndTime); }
@@ -2805,7 +3171,8 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
       [e setBuffer:iw offset:0 atIndex:7];
       [e setBuffer:iw offset:0 atIndex:8];
       [e setBytes:&a length:sizeof a atIndex:9];
-      if (paged_kv) [e setBuffer:slots_[cur_slot].kv_tab offset:0 atIndex:15];
+      if (kv_pager) pager_ensure_write(d.tl, false, W, p);
+      if (paged_kv) [e setBuffer:lat_tab_for(cur_slot, d.tl) offset:0 atIndex:15];
       [e dispatchThreadgroups:MTLSizeMake(W, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     mm(rc, "d_qb", d.qb, qa_frag, Yq, W);
@@ -2849,7 +3216,16 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
       [e setBytes:&a length:sizeof a atIndex:6];
       setb(e, d.sinks, 7);
       [e setBuffer:ofrag offset:0 atIndex:8];
-      if (paged_kv) [e setBuffer:slots_[cur_slot].kv_tab offset:0 atIndex:15];
+      if (kv_pager) {
+        // the block reads the source row's selection (its own rows were mapped as writes above)
+        const bool saved = (src_s == ~0u);
+        const uint32_t* ss = saved ? (const uint32_t*)slots_[cur_slot].df_lsel[di].contents
+                                   : (const uint32_t*)t.lsel.contents + size_t(src_s) * selmax;
+        const uint32_t sn = saved ? ((const uint32_t*)slots_[cur_slot].df_lnsel[di].contents)[0]
+                                  : ((const uint32_t*)t.lnsel.contents)[src_s];
+        pager_ensure_sel(d.tl, cur_slot, ss, std::min(sn, selmax));
+      }
+      if (paged_kv) [e setBuffer:lat_tab_for(cur_slot, d.tl) offset:0 atIndex:15];
       [e dispatchThreadgroups:MTLSizeMake(d.nh / 16, W, as_draft) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       MergeArgs ma{W, d.nh, as_draft, 16, t.kv_mode};
       e = rc.op("d_attn_merge");
@@ -3175,6 +3551,7 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
   if (use_m4) {
     double m4_gpu_ms = -1.0;
     mtl4.commit_and_wait(&m4_gpu_ms);
+    if (kv_pager) kv_pager_pool.unpin_all();
     const double h_wake = host_now();
     const double wall_ms = (h_wake - h_entry) * 1e3;
     const double ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : wall_ms;
@@ -3188,6 +3565,7 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
     [rc.cb waitUntilCompleted];
     const double h_wake = host_now();
     if (rc.cb.error) mtl::die("draft: command buffer failed", rc.cb.error);
+    if (kv_pager) kv_pager_pool.unpin_all();
     if (gpu_ms) *gpu_ms = mtl::gpu_seconds(rc.cb) * 1e3;
     last_dlat = {(h_commit - h_entry) * 1e3, (h_commit - h_entry) * 1e3, (rc.cb.GPUStartTime - h_commit) * 1e3,
                  (rc.cb.GPUEndTime - rc.cb.GPUStartTime) * 1e3, (h_wake - rc.cb.GPUEndTime) * 1e3};
@@ -3236,6 +3614,8 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
     const uint32_t scap = (rq.slot == cur_slot) ? cap : slots_[rq.slot].cap;
     const uint32_t md = (sp + 2 <= scap) ? std::min({rq.max_drafts, dblock - 1, scap - sp - 1}) : 0u;
     const uint32_t Wj = md + 1;
+    // the block's rows write latents at sp .. sp + md: their radix blocks must exist (paged KV), like draft()
+    if (paged_kv) ensure_kv_blocks(rq.slot, sp + Wj);
     row0[j] = uint32_t(dids_v.size());
     maxd[j] = md;
     anchors[j] = rq.anchor;
@@ -3299,6 +3679,25 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
         sp[j] = uint32_t(int64_t(lane_p[j] + slot) + sdelta);
       }
       rope_rows(inv_dsa, sp, (float*)dl_ac_rope.contents + size_t(slot) * n * 64);
+    }
+  }
+  // KV pager: the block rows write their latents into each target layer's cache, and read each lane's source
+  // selection there (AttentiveCorrection reads the same source of the same target layer). Nothing of this
+  // draft is on the GPU yet, so it is mapped here at once.
+  if (kv_pager) {
+    for (size_t di = 0; di < D.size(); di++) {
+      const uint32_t tl = D[di].tl;
+      const Layer& t = L[tl];
+      pager_ensure_write(tl, true, M, 0);
+      for (uint32_t j = 0; j < n; j++) {
+        const auto& rq = reqs[j];
+        const bool saved = (rq.src_s == ~0u);
+        const uint32_t* ss = saved ? (const uint32_t*)slots_[rq.slot].df_lsel[di].contents
+                                   : (const uint32_t*)t.lsel.contents + size_t(rq.src_s) * selmax;
+        const uint32_t sn = saved ? ((const uint32_t*)slots_[rq.slot].df_lnsel[di].contents)[0]
+                                  : ((const uint32_t*)t.lnsel.contents)[rq.src_s];
+        pager_ensure_sel(tl, rq.slot, ss, std::min(sn, selmax));
+      }
     }
   }
   // Per-(step, lane) SampRow descriptors
@@ -3771,6 +4170,7 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
   [rc.cb commit];
   [rc.cb waitUntilCompleted];
   if (rc.cb.error) mtl::die("draft_lanes: command buffer failed", rc.cb.error);
+  if (kv_pager) kv_pager_pool.unpin_all();
   if (gpu_ms) *gpu_ms = mtl::gpu_seconds(rc.cb) * 1e3;
 
   const uint32_t* po = (const uint32_t*)dout.contents;

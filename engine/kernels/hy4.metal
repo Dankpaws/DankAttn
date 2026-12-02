@@ -6,22 +6,31 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
+// Latent rows of the sparse layers are paged in 2^LAT_SHIFT-token pages: 128-token radix blocks (PAGED_KV) or
+// the KV pager's smaller arena pages (HY4_KV_PAGER, lat_tab entries are global arena pages).
+#ifndef LAT_SHIFT
+#define LAT_SHIFT 7
+#endif
+#define LAT_MASK ((1u << LAT_SHIFT) - 1u)
 #ifdef LANES
 struct LaneState {
   device uchar* lat;
   device float* tokring;
   device bfloat* bk;
   device const uint* kv_tab;
+  device const uint* lat_tab;
 };
 #define LANE_PARAMS , device const LaneState* lt [[buffer(12)]], device const uint* row_lane [[buffer(13)]], device const uint* row_pos [[buffer(14)]]
 #define ROW_POS(m) (row_pos[m])
 #ifdef PAGED_KV
 #define KV_TAB_PARAM
 #define PAGED_POS(t) ((kv_tab[(t) >> 7] << 7) | ((t) & 127u))
+#define LAT_POS(t) ((kv_tab[(t) >> LAT_SHIFT] << LAT_SHIFT) | ((t) & LAT_MASK))
 #define PAGED_GRP(g) ((kv_tab[(g) >> 5] << 5) | ((g) & 31u))
 #else
 #define KV_TAB_PARAM
 #define PAGED_POS(t) (t)
+#define LAT_POS(t) (t)
 #define PAGED_GRP(g) (g)
 #endif
 #else
@@ -30,10 +39,12 @@ struct LaneState {
 #ifdef PAGED_KV
 #define KV_TAB_PARAM , device const uint* kv_tab [[buffer(15)]]
 #define PAGED_POS(t) ((kv_tab[(t) >> 7] << 7) | ((t) & 127u))
+#define LAT_POS(t) ((kv_tab[(t) >> LAT_SHIFT] << LAT_SHIFT) | ((t) & LAT_MASK))
 #define PAGED_GRP(g) ((kv_tab[(g) >> 5] << 5) | ((g) & 31u))
 #else
 #define KV_TAB_PARAM
 #define PAGED_POS(t) (t)
+#define LAT_POS(t) (t)
 #define PAGED_GRP(g) (g)
 #endif
 #endif
@@ -371,7 +382,7 @@ kernel void h4_attn_in(device const float* Y [[buffer(0)]], device const float* 
   lat = lt[row_lane[m]].lat;
   if (a.sparse) tokring = lt[row_lane[m]].tokring;
 #ifdef PAGED_KV
-  device const uint* kv_tab = lt[row_lane[m]].kv_tab;
+  device const uint* kv_tab = lt[row_lane[m]].lat_tab;
 #endif
 #endif
   // the three norms' sums of squares (q_a, kv latent, indexer key) behind one barrier, each summed as
@@ -393,7 +404,7 @@ kernel void h4_attn_in(device const float* Y [[buffer(0)]], device const float* 
   for (uint i = tid; i < 1024; i += ntg) qa_frag[frag_off(m, i, 1024)] = bfloat(yr[i] * r * qa_w[i]);
   // kv latent
   r = rsqrt(s3[1] / 512.0f + a.eps);
-  const uint row = a.ring ? pos % a.ring : PAGED_POS(pos);
+  const uint row = a.ring ? pos % a.ring : LAT_POS(pos);
   for (uint i = tid; i < 512; i += ntg) lv[i] = kv[i] * r * kva_w[i];
   device const float* rp = rope + size_t(m) * 64;
   if (tid < 32) {
@@ -779,7 +790,7 @@ kernel void h4_attn_mma(device const float* qlat [[buffer(0)]], device const flo
 #ifdef LANES
   lat = lt[row_lane[m]].lat;
 #ifdef PAGED_KV
-  device const uint* kv_tab = lt[row_lane[m]].kv_tab;
+  device const uint* kv_tab = lt[row_lane[m]].lat_tab;
 #endif
 #endif
 #ifdef ATT_SLIDING
@@ -798,7 +809,7 @@ kernel void h4_attn_mma(device const float* qlat [[buffer(0)]], device const flo
   const uint per = (nk + a.splits - 1) / a.splits, j_begin = split * per, j_end = min(nk, j_begin + per);
   auto keyof = [&](uint j) -> uint {
     if (sliding) return (k0 + j) & (a.ring - 1u);
-    return PAGED_POS(sel[size_t(m) * a.selmax + j]);
+    return LAT_POS(sel[size_t(m) * a.selmax + j]);
   };
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
   constexpr auto desc =
@@ -2017,4 +2028,20 @@ kernel void h4_draft_corr2(device const float* dh [[buffer(0)]], device const fl
   if (c >= a.H || j >= a.n || gate[0] == 0 || a.s2 >= max_d[j]) return;
   const float v = dh[size_t(row0[j] + a.s2 + 1) * a.H + c] + y1[size_t(j) * a.H + c] + y2[size_t(j) * a.H + c];
   frag[frag_off(j, c, a.H)] = bfloat(v);
+}
+
+// KV pager: mark the latent pages a sparse layer's selection reads, one bit per (slot, page), so the host
+// resolves each page once instead of walking rows x selmax entries. Bits are set only if clear (fewer
+// atomics where prefill rows pick the same pages); the host clears the words it reads.
+struct PgMarkArgs { uint M, selmax, shift, words, lanes, slot; };
+kernel void h4_pg_mark(device const uint* sel [[buffer(0)]], device const uint* nsel [[buffer(1)]],
+                       device atomic_uint* bits [[buffer(2)]], constant PgMarkArgs& a [[buffer(3)]],
+                       device const uint* row_lane [[buffer(4)]], uint2 t [[thread_position_in_grid]]) {
+  const uint j = t.x, m = t.y;
+  if (m >= a.M || j >= nsel[m]) return;
+  const uint p = sel[size_t(m) * a.selmax + j] >> a.shift;
+  const uint lane = a.lanes ? row_lane[m] : a.slot;
+  device atomic_uint* w = bits + size_t(lane) * a.words + (p >> 5);
+  const uint bit = 1u << (p & 31u);
+  if ((atomic_load_explicit(w, memory_order_relaxed) & bit) == 0u) atomic_fetch_or_explicit(w, bit, memory_order_relaxed);
 }

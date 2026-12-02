@@ -243,7 +243,10 @@ struct BlitCopy {
 };
 
 struct Mtl4Runtime {
-  static constexpr uint32_t MAX_CBS = 16;
+  // MAX_CBS command buffers per step: up to FLUSH_CBS from flush() (early commits, unchanged cap) plus the
+  // KV pager's CPU-event splits (split_cpu_event), one per sparse layer.
+  static constexpr uint32_t MAX_CBS = 48;
+  static constexpr uint32_t FLUSH_CBS = 16;
   static constexpr uint32_t SLOTS = 2;
   static constexpr uint32_t MAX_TS = 4096;
 
@@ -261,6 +264,7 @@ struct Mtl4Runtime {
   StepSlot slots[SLOTS];
   uint32_t cur_slot = 0;
   uint32_t cb_idx = 0;
+  uint32_t n_flush = 0;  // flush() splits this step (capped at FLUSH_CBS - 1 like before)
   size_t cbuf_cap = 0;
   id<MTL4ArgumentTable> at = nil;
   id<MTLSharedEvent> ev = nil;
@@ -555,6 +559,7 @@ struct Mtl4Runtime {
     StepSlot& sl = slots[cur_slot];
     for (uint32_t i = 0; i <= sl.max_used_cb && i < MAX_CBS; i++) [sl.allocs[i] reset];
     cb_idx = 0;
+    n_flush = 0;
     sl.max_used_cb = 0;
     ts_step_active = (record_ts || prof) && ts_heap != nil && ts_ms_per_tick > 0.0;
     prof_active = prof && ts_step_active;
@@ -644,7 +649,8 @@ struct Mtl4Runtime {
   // a GPU-only MTLEvent barrier so GPU execution stays strictly in-order while CPU encoding
   // overlaps with GPU execution of earlier layers.
   id<MTLComputeCommandEncoder> flush() {
-    if (!enabled || cb_idx + 1u >= MAX_CBS) return (id<MTLComputeCommandEncoder>)proxy;
+    if (!enabled || n_flush + 1u >= FLUSH_CBS || cb_idx + 1u >= MAX_CBS) return (id<MTLComputeCommandEncoder>)proxy;
+    n_flush++;
     StepSlot& sl = slots[cur_slot];
     const bool ab = proxy->_auto_barrier;
     prof_end_op();
@@ -654,6 +660,30 @@ struct Mtl4Runtime {
     const uint64_t mid = ++gpu_ev_val;
     [q4 signalEvent:gpu_ev value:mid];
     [q4 waitForEvent:gpu_ev value:mid];
+    cb_idx++;
+    if (cb_idx > sl.max_used_cb) sl.max_used_cb = cb_idx;
+    [sl.cbs[cb_idx] beginCommandBufferWithAllocator:sl.allocs[cb_idx]];
+    cur_enc = [sl.cbs[cb_idx] computeCommandEncoder];
+    proxy->_enc = cur_enc;
+    proxy->_auto_barrier = ab;
+    [proxy resetState];
+    return (id<MTLComputeCommandEncoder>)proxy;
+  }
+
+  // Commit what is encoded, then make the GPU wait for the host: the queue signals `e` = sig once everything
+  // committed so far has finished, and later command buffers wait until the host sets `e` to ack. The host
+  // keeps encoding meanwhile (KV pager: page in what a sparse layer's top-k selected, then ack).
+  id<MTLComputeCommandEncoder> split_cpu_event(id<MTLSharedEvent> e, uint64_t sig, uint64_t ack) {
+    if (!enabled) return (id<MTLComputeCommandEncoder>)proxy;
+    if (cb_idx + 1u >= MAX_CBS) mtl::die("MTL4 split_cpu_event: out of command buffers for this step");
+    StepSlot& sl = slots[cur_slot];
+    const bool ab = proxy->_auto_barrier;
+    prof_end_op();
+    [proxy endEncoding];
+    [sl.cbs[cb_idx] endCommandBuffer];
+    fb_commit(sl.cbs[cb_idx]);
+    [q4 signalEvent:e value:sig];
+    [q4 waitForEvent:e value:ack];
     cb_idx++;
     if (cb_idx > sl.max_used_cb) sl.max_used_cb = cb_idx;
     [sl.cbs[cb_idx] beginCommandBufferWithAllocator:sl.allocs[cb_idx]];
