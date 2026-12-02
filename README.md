@@ -57,6 +57,8 @@ To update later, run `dankattn update`.
 
 ## How fast
 
+Results are publically available and most current at: https://bench.dankpaws.com/
+
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
 | Inkling-2-Mini | M5 Ultra, 96 GB       | 92 tok/s  | 166 tok/s        |
