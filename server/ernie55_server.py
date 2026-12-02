@@ -366,8 +366,17 @@ def parse_tools_from_ids(sp: ErnieTokenSplitter, rendered, tools, enabled=True):
 
 
 class _CommonTokShim:
-    def encode(self, rendered, add_special_tokens=False):
-        return SimpleNamespace(ids=ernie_tok.encode_segments(rendered.segments))
+    """Tokenizer for the shared routes. Rendered chat prompts keep the source-aware segment encoder (caller text
+    never becomes control tokens); plain strings, i.e. /v1/completions prompts and stop strings, use the full
+    tokenizer like the other engines' raw completions. decode serves echo, streamed text and logprobs."""
+
+    def encode(self, x, add_special_tokens=False):
+        if isinstance(x, str):
+            return tok.encode(x, add_special_tokens=add_special_tokens)
+        return SimpleNamespace(ids=ernie_tok.encode_segments(x.segments))
+
+    def decode(self, ids, skip_special_tokens=False):
+        return tok.decode(list(ids), skip_special_tokens=skip_special_tokens)
 
     def get_vocab_size(self, with_added_tokens=True):
         return tok.get_vocab_size(with_added_tokens=with_added_tokens)
