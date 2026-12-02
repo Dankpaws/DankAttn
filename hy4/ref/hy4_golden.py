@@ -133,6 +133,11 @@ class Hy4:
         self.eng_n = c["engram_max_ngram_size"]
         self.eng_heads = c["engram_n_head_per_ngram"]
         self.eng_pad = c["engram_pad_id"]
+        env_fp8 = os.environ.get("HY4_ENGRAM_FP8")
+        if env_fp8 is not None:
+            self.eng_fp8 = env_fp8 not in ("0", "", "false", "False")
+        else:
+            self.eng_fp8 = bool(c.get("engram_fp8_embedding", False))
         self.bases = {t: c["rope_parameters"][t]["rope_theta"] for t in c["rope_parameters"]}
         self.dump = {}
 
@@ -173,9 +178,10 @@ class Hy4:
         offs = torch.tensor([0] + sizes[:-1], dtype=torch.int64).cumsum(0)
         flat = (hid + offs).reshape(-1)
         emb = W.rows(p + "multi_head_embedding.embedding.weight", flat.tolist()).reshape(hid.shape[0], hid.shape[1], -1)
-        # fp8 round trip per vector, as the memory was trained to be read
-        amax = emb.abs().amax(-1, keepdim=True).clamp(min=1e-12) / 448.0
-        emb = (emb / amax).clamp(-448, 448).to(torch.float8_e4m3fn).float() * amax
+        if self.eng_fp8:
+            # fp8 round trip per vector (only when engram_fp8_embedding=true; disabled upstream in eccd3123)
+            amax = emb.abs().amax(-1, keepdim=True).clamp(min=1e-12) / 448.0
+            emb = (emb / amax).clamp(-448, 448).to(torch.float8_e4m3fn).float() * amax
         feps = torch.finfo(torch.float32).eps  # nn.RMSNorm(eps=None) in f32
         nh = emb.shape[1]
         emb = torch.stack([rms(emb[:, j], W.get(p + f"lookup_per_head_norms.{j}.weight"), feps) for j in range(nh)], 1)
