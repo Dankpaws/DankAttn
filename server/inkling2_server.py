@@ -734,6 +734,16 @@ async def chat(request: Request):
     )
 
     def track(item):
+        if isinstance(item, tuple) and item:
+            tag = item[0]
+            if tag == "spec_probe":
+                if cdrv is not None:
+                    cdrv.on_spec_probe(item[1])
+                return
+            if tag == "spec_accept":
+                if cdrv is not None:
+                    cdrv.on_spec_accept(item[1])
+                return
         if isinstance(item, int):
             held_ids.append(item)
             if cdrv is not None:

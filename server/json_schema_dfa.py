@@ -159,6 +159,46 @@ class JsonSchemaDFA:
         self.num_is_int: bool = False
         self.dead: bool = False
 
+    def cache_key(self) -> tuple:
+        """Exact, lossless state key for VocabMasker caching (scoped to one live schema tree)."""
+        need_str_buf = False
+        if self.str_is_key and self.stack:
+            top_sch = _resolve_ref(self.stack[-1].schema, self.root)
+            need_str_buf = (
+                top_sch.get("additionalProperties", True) is False
+                or bool(top_sch.get("properties"))
+                or bool(top_sch.get("required"))
+            )
+        stack_key = []
+        for f in self.stack:
+            if f.kind == "obj":
+                fsch = _resolve_ref(f.schema, self.root)
+                has_key_rules = (
+                    fsch.get("additionalProperties", True) is False
+                    or bool(fsch.get("required"))
+                    or bool(fsch.get("properties"))
+                )
+                stack_key.append((
+                    f.kind,
+                    id(f.schema),
+                    f.expect,
+                    frozenset(f.seen_keys) if has_key_rules else (),
+                    f.cur_key if has_key_rules else "",
+                ))
+            else:
+                stack_key.append((f.kind, id(f.schema), f.expect, (), ""))
+        return (
+            self.dead,
+            self.mode,
+            id(self.cur_schema),
+            self.str_is_key,
+            self.str_buf if need_str_buf else "",
+            self.lit_target,
+            self.lit_pos,
+            self.num_is_int,
+            tuple(stack_key),
+        )
+
     def clone(self) -> "JsonSchemaDFA":
         c = JsonSchemaDFA.__new__(JsonSchemaDFA)
         c.root = self.root
@@ -550,9 +590,19 @@ class VocabMasker:
             if dec:
                 self.by_first.setdefault(dec[0], []).append((tid, dec))
 
-    def allowed_ids(self, dfa: JsonSchemaDFA, eos_ids: tuple[int, ...] = ()) -> list[int]:
+    def allowed_ids(
+        self,
+        dfa: JsonSchemaDFA,
+        eos_ids: tuple[int, ...] = (),
+        cache: dict[tuple, list[int]] | None = None,
+    ) -> list[int]:
         if dfa.is_complete():
             return list(eos_ids)
+        if cache is not None:
+            key = (dfa.cache_key(), eos_ids)
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
         out: list[int] = []
         for ch, items in self.by_first.items():
             if not dfa.accepts_token(ch):
@@ -560,6 +610,10 @@ class VocabMasker:
             for tid, s in items:
                 if len(s) == 1 or dfa.accepts_token(s):
                     out.append(tid)
+        if cache is not None:
+            if len(cache) >= 256:
+                cache.clear()
+            cache[key] = out
         return out
 
 

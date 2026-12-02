@@ -311,6 +311,13 @@ class EngineProc:
                         tid, tlp = struct.unpack("<If", read_exact(out, 8))
                         tops.append((tid, tlp))
                     item = ("logprob", tok_id, lp, tops)
+                elif w == 0xFFFFFFFA:
+                    (n_drafts,) = struct.unpack("<I", read_exact(out, 4))
+                    drafts = list(struct.unpack(f"<{n_drafts}I", read_exact(out, 4 * n_drafts))) if n_drafts else []
+                    item = ("spec_probe", drafts)
+                elif w == 0xFFFFFFF9:
+                    (n_acc,) = struct.unpack("<I", read_exact(out, 4))
+                    item = ("spec_accept", n_acc)
                 else:
                     item = w
                 with self.streams_lock:
@@ -495,7 +502,7 @@ class EngineProc:
             fp, pp, rp, lb = penalties
             has_pen = (fp != 0.0) or (pp != 0.0) or (rp != 1.0) or bool(lb)
         flags_base = (
-            (1 if (spec and not constrained and not has_pen) else 0)
+            (1 if spec else 0)
             | (2 if group else 0)
             | (8 if strict else 0)
             | (16 if min_p is not None else 0)
@@ -580,6 +587,22 @@ class EngineProc:
         if not n:
             return
         pkt = struct.pack("<III", 0x4646504F, rid, n) + struct.pack(f"<{n}I", *tok_ids)
+        try:
+            with self.write_lock:
+                self.engine.stdin.write(pkt)
+                self.engine.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def send_spec_masks(self, rid, masks):
+        """Send an OPSM speculative verify allowed-token mask batch."""
+        parts = [struct.pack("<III", 0x4D53504F, rid, len(masks))]
+        for m in masks:
+            n = len(m)
+            parts.append(struct.pack("<I", n))
+            if n:
+                parts.append(struct.pack(f"<{n}I", *m))
+        pkt = b"".join(parts)
         try:
             with self.write_lock:
                 self.engine.stdin.write(pkt)
@@ -1363,6 +1386,8 @@ class ConstrainedDriver:
         self.allow_ff = bool(allow_ff)
         self._think_buf = ""
         self._skip_ff = 0
+        self._skip_send = 0
+        self._mask_cache: dict[tuple, list[int]] = {}
         self.rid: int | None = None
         self._q: collections.deque = collections.deque()
         self._qlock = threading.Lock()
@@ -1385,7 +1410,7 @@ class ConstrainedDriver:
                     self._skip_ff += len(ff_ids)
                     self.eng.send_ff(self.rid, ff_ids)
         if not self._closed:
-            self.eng.send_mask(self.rid, self.masker.allowed_ids(self.dfa, self.eos_ids))
+            self.eng.send_mask(self.rid, self.masker.allowed_ids(self.dfa, self.eos_ids, self._mask_cache))
 
     def _handle_start(self, rid: int):
         self.rid = rid
@@ -1394,12 +1419,30 @@ class ConstrainedDriver:
         else:
             self._send_next()
 
+    def _valid_ff(self, dfa: JsonSchemaDFA):
+        if not self.allow_ff:
+            return None
+        fp = dfa.forced_prefix()
+        if not fp:
+            return None
+        ff_ids = self.tok.encode(fp, add_special_tokens=False).ids
+        if (
+            ff_ids
+            and all(tid not in self.eos_ids for tid in ff_ids)
+            and self.tok.decode(ff_ids, skip_special_tokens=False) == fp
+        ):
+            return fp, ff_ids
+        return None
+
     def _handle_token(self, tok_id: int):
         if self.rid is None or self._closed:
             return
         if self._skip_ff > 0:
             self._skip_ff -= 1
             return
+        skip_send = self._skip_send > 0
+        if skip_send:
+            self._skip_send -= 1
         if tok_id in self.eos_ids:
             return
         piece = self.tok.decode([tok_id], skip_special_tokens=False)
@@ -1412,12 +1455,72 @@ class ConstrainedDriver:
                 self._think_buf = ""
                 if tail:
                     self.dfa.feed(tail)
-                self._send_next()
-            else:
+                if not skip_send:
+                    self._send_next()
+            elif not skip_send:
                 self.eng.send_mask(self.rid, ())
             return
         self.dfa.feed(piece)
-        self._send_next()
+        if not skip_send:
+            self._send_next()
+
+    def _handle_spec_probe(self, drafts):
+        if self.rid is None or self._closed:
+            return
+        c_dfa = self.dfa.clone()
+        c_think = self.in_think
+        c_buf = self._think_buf
+        masks = []
+        n = len(drafts)
+        i = 0
+        while i < n:
+            tid = drafts[i]
+            if tid in self.eos_ids:
+                break
+            piece = self.tok.decode([tid], skip_special_tokens=False)
+            if c_think:
+                c_buf += piece
+                if self.think_close in c_buf:
+                    idx = c_buf.find(self.think_close) + len(self.think_close)
+                    tail = c_buf[idx:]
+                    c_think = False
+                    c_buf = ""
+                    if tail and not c_dfa.feed(tail):
+                        break
+                else:
+                    masks.append(())
+                    i += 1
+                    continue
+            else:
+                if not c_dfa.feed(piece):
+                    break
+            # If OPFF would fire here, match the full forced span in-place against upcoming drafts.
+            ff_blocked = False
+            while True:
+                ff = self._valid_ff(c_dfa)
+                if ff is None:
+                    break
+                fp, ff_ids = ff
+                m = len(ff_ids)
+                if i + 1 + m <= n and drafts[i + 1 : i + 1 + m] == ff_ids:
+                    for fid in ff_ids:
+                        masks.append((fid,))
+                    c_dfa.feed(fp)
+                    i += m
+                else:
+                    ff_blocked = True
+                    break
+            if ff_blocked:
+                break
+            masks.append(self.masker.allowed_ids(c_dfa, self.eos_ids, self._mask_cache))
+            i += 1
+        if not self._closed:
+            self.eng.send_spec_masks(self.rid, masks)
+
+    def _handle_spec_accept(self, count: int):
+        if self.rid is None or self._closed:
+            return
+        self._skip_send += int(count)
 
     def _drain(self):
         while True:
@@ -1430,14 +1533,18 @@ class ConstrainedDriver:
             try:
                 if kind == 0:
                     self._handle_start(val)
-                else:
+                elif kind == 1:
                     self._handle_token(val)
+                elif kind == 2:
+                    self._handle_spec_probe(val)
+                elif kind == 3:
+                    self._handle_spec_accept(val)
             except Exception as e:
                 print(f"dankattn: constrained driver error on rid {self.rid}: {e}", file=sys.stderr, flush=True)
                 self.close()
                 return
 
-    def _enqueue(self, kind: int, val: int):
+    def _enqueue(self, kind: int, val):
         with self._qlock:
             if self._closed:
                 return
@@ -1452,6 +1559,12 @@ class ConstrainedDriver:
 
     def on_token(self, tok_id: int):
         self._enqueue(1, tok_id)
+
+    def on_spec_probe(self, drafts):
+        self._enqueue(2, drafts)
+
+    def on_spec_accept(self, count: int):
+        self._enqueue(3, count)
 
     def close(self):
         with self._qlock:

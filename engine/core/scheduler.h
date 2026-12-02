@@ -38,6 +38,7 @@ struct Inbox {
   std::deque<ReqP> queue;
   std::map<uint32_t, ReqP> live;
   std::map<uint32_t, std::deque<CtrlMsg>> mask_q;
+  std::map<uint32_t, std::deque<std::vector<std::vector<uint32_t>>>> spec_mask_q;
   bool closed = false;
   std::thread reader_th;
 
@@ -47,7 +48,8 @@ struct Inbox {
         auto q = std::make_shared<Req>();
         uint32_t ctrl_rid = 0;
         std::vector<uint32_t> mask_ids;
-        const auto kind = proto::read_packet(*q, ctrl_rid, opts, in, &mask_ids);
+        std::vector<std::vector<uint32_t>> spec_masks;
+        const auto kind = proto::read_packet(*q, ctrl_rid, opts, in, &mask_ids, &spec_masks);
         if (kind == proto::PacketKind::Eof) break;
         if (kind == proto::PacketKind::Cancel) {
           std::lock_guard<std::mutex> g(mu);
@@ -58,6 +60,12 @@ struct Inbox {
         if (kind == proto::PacketKind::Mask || kind == proto::PacketKind::FastForward) {
           std::lock_guard<std::mutex> g(mu);
           mask_q[ctrl_rid].push_back(CtrlMsg{kind == proto::PacketKind::FastForward, std::move(mask_ids)});
+          cv.notify_all();
+          continue;
+        }
+        if (kind == proto::PacketKind::SpecMasks) {
+          std::lock_guard<std::mutex> g(mu);
+          spec_mask_q[ctrl_rid].push_back(std::move(spec_masks));
           cv.notify_all();
           continue;
         }
@@ -84,6 +92,7 @@ struct Inbox {
     std::lock_guard<std::mutex> g(mu);
     live.erase(rid);
     mask_q.erase(rid);
+    spec_mask_q.erase(rid);
   }
 
   void push_front(ReqP q) {
@@ -103,6 +112,21 @@ struct Inbox {
     if (it == mask_q.end() || it->second.empty()) return false;
     out_is_ff = it->second.front().is_ff;
     out = std::move(it->second.front().ids);
+    it->second.pop_front();
+    return true;
+  }
+
+  // Block until an OPSM speculative mask batch arrives for `rid`, or until cancelled / EOF.
+  bool pop_spec_masks(uint32_t rid, const std::atomic<bool>& cancel, std::vector<std::vector<uint32_t>>& out) {
+    std::unique_lock<std::mutex> g(mu);
+    cv.wait(g, [&] {
+      if (closed || cancel.load()) return true;
+      auto it = spec_mask_q.find(rid);
+      return it != spec_mask_q.end() && !it->second.empty();
+    });
+    auto it = spec_mask_q.find(rid);
+    if (it == spec_mask_q.end() || it->second.empty()) return false;
+    out = std::move(it->second.front());
     it->second.pop_front();
     return true;
   }
@@ -159,6 +183,38 @@ inline void apply_penalties(const Req& req, const float* src, uint32_t vocab, st
   }
 }
 
+// Exact single-row sampler shared by both 1-row OPMK/logprobs/penalties and speculative verify rows.
+inline uint32_t sample_row_exact(
+    const Req& req, GpuSampler& gs, mtl::Ctx& C,
+    id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
+    const std::vector<uint32_t>* allowed, float default_min_p, uint32_t pos,
+    float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) {
+  const bool want_lp = (req.flags & 128u) != 0u;
+  const bool has_pen = (req.flags & 256u) != 0u;
+  static const bool use_gpu = getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) != 0;
+  out_lp = 0.0f;
+  out_tops.clear();
+  const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
+  const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
+  const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
+  if (use_gpu && !has_pen) {
+    return gs.sample(
+        C, logits_buf, logits_byte_off, vocab, allowed,
+        eff_temp, eff_top_p, req.top_k, eff_min_p,
+        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops);
+  }
+  const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
+  static thread_local std::vector<float> adj;
+  if (has_pen) {
+    apply_penalties(req, lg, vocab, adj);
+    lg = adj.data();
+  }
+  return sample::sample_and_logprobs(
+      lg, vocab, allowed,
+      eff_temp, eff_top_p, req.top_k, eff_min_p,
+      req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops);
+}
+
 // Jump-forward + masked/logprobs/penalty sampler: handles any queued OPFF forced-token spans in a single
 // batched forward pass (`feed_ff_fn`) before sampling the next branching token under OPMK/logprobs/penalties.
 // `emit_fn(tok)` returns true if the request should stop (EOS/stop/max_new/cap/cancel).
@@ -195,30 +251,11 @@ inline bool sample_or_jump_forward_gpu(
         continue;
       }
     }
-    static const bool use_gpu = getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) != 0;
     float lp_val = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
-    const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
-    const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
-    const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
-    if (use_gpu && !has_pen) {
-      out_tok = gs.sample(
-          C, logits_buf, logits_byte_off, vocab,
-          constrained ? &ctrl_ids : nullptr,
-          eff_temp, eff_top_p, req.top_k, eff_min_p,
-          req.seed, pos_ref, want_lp, req.top_logprobs, lp_val, tops);
-    } else {
-      const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
-      static thread_local std::vector<float> adj;
-      if (has_pen) {
-        apply_penalties(req, lg, vocab, adj);
-        lg = adj.data();
-      }
-      out_tok = sample::sample_and_logprobs(
-          lg, vocab, constrained ? &ctrl_ids : nullptr,
-          eff_temp, eff_top_p, req.top_k, eff_min_p,
-          req.seed, pos_ref, want_lp, req.top_logprobs, lp_val, tops);
-    }
+    out_tok = sample_row_exact(
+        req, gs, C, logits_buf, logits_byte_off, vocab,
+        constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops);
     if (has_pen) req.seen_counts[out_tok]++;
     if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
     return true;
