@@ -97,6 +97,9 @@ class FakeTokenizer:
     def decode(self, ids, skip_special_tokens: bool = False):
         return bytes(i & 0xFF for i in ids).decode("utf-8", "replace")
 
+    def get_vocab_size(self, with_added_tokens: bool = True):
+        return 256
+
 
 class FakeEngineProc:
     """Minimal EngineProc double that emits a scripted token sequence per request."""
@@ -398,6 +401,20 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         self.assertEqual(len(data["choices"]), 3)
         self.assertEqual([c["index"] for c in data["choices"]], [0, 1, 2])
         self.assertEqual([c["message"]["content"] for c in data["choices"]], ["ans-0", "ans-1", "ans-2"])
+
+    def test_completions_token_ids_bounded_by_vocab(self):
+        seen = []
+        app, _ = _build_test_app(lambda rid, ids, seed, kw: (seen.append(list(ids)) or "ok", 0))
+        client = TestClient(app)
+        for prompt in ([4294967295], [256], [104, 300], [-1], [[104, 256]]):
+            r = client.post("/v1/completions", json={"model": "hy4-flash", "prompt": prompt, "max_tokens": 4})
+            self.assertEqual(r.status_code, 400, prompt)
+            self.assertIn("[0, 256)", r.json()["error"]["message"])
+        self.assertEqual(seen, [], "an out-of-vocabulary prompt reached the engine")
+        for prompt in ([104, 105], [[0, 255]]):
+            r = client.post("/v1/completions", json={"model": "hy4-flash", "prompt": prompt, "max_tokens": 4})
+            self.assertEqual(r.status_code, 200, prompt)
+        self.assertEqual(seen, [[104, 105], [0, 255]])
 
     def test_completions_endpoint_non_stream_and_stream(self):
         app, _ = _build_test_app(lambda rid, ids, seed, kw: (" world!", 3))

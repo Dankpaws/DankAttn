@@ -131,6 +131,20 @@ struct Server {
   std::vector<std::unique_ptr<Run>> runs;
   uint64_t pool_steps = 0, pool_rows = 0;
 
+  // Requests feeding a token id outside the vocabulary are refused before anything embeds them. Collected while
+  // in.mu is held, refused after it is released (error() and forget() take their own locks).
+  using Refused = std::vector<std::pair<ReqP, std::string>>;
+  bool refuse_bad_ids(const ReqP& q, Refused& out) const {
+    std::string why = dankattn::proto::bad_token_ids(*q, slots[0]->vocab);
+    if (why.empty()) return false;
+    out.emplace_back(q, std::move(why));
+    return true;
+  }
+  static void send_refused(Refused& r) {
+    for (auto& [q, why] : r) { error(*q, why); forget(q->rid); }
+    r.clear();
+  }
+
   static size_t common(const std::vector<uint32_t>& h, const std::vector<uint32_t>& ids) {
     size_t c = 0;
     while (c < h.size() && c < ids.size() && h[c] == ids[c]) c++;
@@ -567,17 +581,20 @@ struct Server {
     auto drop = [](const ReqP& q) { end(*q, 0, 0, 0, 0, 0, 0); forget(q->rid); };
     for (;;) {
       std::vector<ReqP> fresh;
+      Refused refused;
       {
         std::unique_lock<std::mutex> lk(in.mu);
         const bool busy = !runs.empty() || !slot_q.empty() || !lane_q.empty();
         if (in.queue.empty() && !busy && !in.closed) in.cv.wait_for(lk, std::chrono::seconds(pending.empty() ? 3600 : 1));
         if (in.closed && in.queue.empty() && !busy) break;
         for (auto& q : in.queue) {
+          if (refuse_bad_ids(q, refused)) continue;
           if (q->flags & 2) pending[q->grp0].push_back(q);
           else fresh.push_back(q);
         }
         in.queue.clear();
       }
+      send_refused(refused);
       // several new requests at once (a lead's subagents): none takes the slot, which would hold the lanes
       // for its whole reply
       for (auto& q : fresh) {
@@ -645,17 +662,20 @@ struct Server {
     std::deque<ReqP> lone_q;
     std::map<uint32_t, std::vector<ReqP>> pending;  // group id -> members so far
     for (;;) {
+      Refused refused;
       {
         std::unique_lock<std::mutex> lk(in.mu);
         if (in.queue.empty() && lone_q.empty() && !in.closed)
           in.cv.wait_for(lk, std::chrono::seconds(pending.empty() ? 3600 : 1));
         if (in.closed && in.queue.empty() && lone_q.empty()) break;
         for (auto& q : in.queue) {
+          if (refuse_bad_ids(q, refused)) continue;
           if (q->flags & 2) pending[q->grp0].push_back(q);
           else lone_q.push_back(q);
         }
         in.queue.clear();
       }
+      send_refused(refused);
       // a complete group first: its members are all waiting; then one lone request
       bool ran = false;
       for (auto it = pending.begin(); it != pending.end(); ++it) {

@@ -236,6 +236,22 @@ inline PacketKind read_packet(OpusReq& out_req, uint32_t& out_ctrl_rid,
   return PacketKind::Request;
 }
 
+// Empty if every token the request feeds the model (prompt ids, fanout suffixes) is below `vocab`, else why not.
+// The embedding kernels (h4_embed, ink_embed, e5_embed, embed) index their tables with these ids unbounded, and
+// /v1/completions passes client token IDs through, so every engine checks this before admitting a request.
+inline std::string bad_token_ids(const OpusReq& q, uint32_t vocab) {
+  auto why = [&](const char* what, size_t i, uint32_t t) {
+    return std::string(what) + " token " + std::to_string(i) + " has id " + std::to_string(t) +
+           ", outside the vocabulary [0, " + std::to_string(vocab) + ")";
+  };
+  for (size_t i = 0; i < q.ids.size(); i++)
+    if (q.ids[i] >= vocab) return why("prompt", i, q.ids[i]);
+  for (const auto& s : q.fpr_suffixes)
+    for (size_t i = 0; i < s.size(); i++)
+      if (s[i] >= vocab) return why("suffix", i, s[i]);
+  return {};
+}
+
 inline uint32_t common_prefix(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, size_t n) {
   uint32_t c = 0;
   const size_t lim = std::min({a.size(), b.size(), n});

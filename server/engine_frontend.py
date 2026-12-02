@@ -934,6 +934,12 @@ class Watch:
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
                            extra_model_fields=None):
+    # Upper bound for client-supplied token IDs (/v1/completions); the engines check against their own vocab too.
+    try:
+        vocab_n = int(tok.get_vocab_size(with_added_tokens=True))
+    except (AttributeError, TypeError, ValueError):
+        vocab_n = 1 << 32  # tokenizer without a size: only the uint32 range here, the engine checks the rest
+
     @app.get("/health")
     def health():
         st = dict(eng.state, since=round(time.time() - eng.state["since"], 1))
@@ -1062,6 +1068,8 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             return bad_request("prompt must be a non-empty string or token-ID list")
         if not ids:
             return bad_request("empty prompt")
+        if prompt_text is None and not all(0 <= x < vocab_n for x in ids):
+            return bad_request(f"prompt token IDs must be integers in [0, {vocab_n})")
         try:
             max_new = num(body, "max_tokens", int, 16, 1, 0xFFFFFFFF)
             temp = num(body, "temperature", float, 1.0, 0.0, 100.0)

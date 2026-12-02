@@ -227,6 +227,13 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
           it = in.queue.erase(it);
           continue;
         }
+        if (const std::string why = dankattn::proto::bad_token_ids(*cand, m.vocab); !why.empty()) {
+          error(cand->rid, why);
+          in.live.erase(cand->rid);
+          in.mask_q.erase(cand->rid);
+          it = in.queue.erase(it);
+          continue;
+        }
         if (cand->ids.size() + 1 > m.slots_[0].cap) {
           error(cand->rid, "prompt of " + std::to_string(cand->ids.size()) + " tokens exceeds the context capacity of " +
                                std::to_string(m.slots_[0].cap));

@@ -369,6 +369,9 @@ class _CommonTokShim:
     def encode(self, rendered, add_special_tokens=False):
         return SimpleNamespace(ids=ernie_tok.encode_segments(rendered.segments))
 
+    def get_vocab_size(self, with_added_tokens=True):
+        return tok.get_vocab_size(with_added_tokens=with_added_tokens)
+
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)

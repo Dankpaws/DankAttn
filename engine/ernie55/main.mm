@@ -217,6 +217,11 @@ static int run_serve(ernie55::Model& m) {
       in.forget(r.rid);
       continue;
     }
+    if (const std::string why = dankattn::proto::bad_token_ids(r, m.vocab); !why.empty()) {
+      send_error(r.rid, why);
+      in.forget(r.rid);
+      continue;
+    }
     if (r.ids.size() >= m.cap) {
       send_error(r.rid, "prompt exceeds context capacity");
       in.forget(r.rid);
