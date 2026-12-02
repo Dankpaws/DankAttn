@@ -57,7 +57,7 @@ To update later, run `dankattn update`.
 
 ## How fast
 
-Results are publically available and most current at: https://bench.dankpaws.com/
+ Full runs and method are publically available and most current at: https://bench.dankpaws.com/
 
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
@@ -66,7 +66,7 @@ Results are publically available and most current at: https://bench.dankpaws.com
 | Inkling-2-Mini | M5 MacBook Pro, 32 GB | 25 tok/s  | 63 tok/s         |
 | ERNIE-5.5      | M5 Ultra, 96 GB       | 64 tok/s  | 80 tok/s         |
 
-Averaged over a mixed prompt set. Full runs and method are coming to bench.dankpaws.com.
+Averaged over a mixed prompt set.
 
 The speculation column produces the same output as the plain one. That's the point.
 
