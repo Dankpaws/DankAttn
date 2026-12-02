@@ -19,6 +19,7 @@
 #include <mutex>
 #include <map>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -256,6 +257,7 @@ struct Mtl4Runtime {
     id<MTLBuffer> cbuf = nil;
     uint32_t max_used_cb = 0;
     uint64_t pending_ev = 0;  // 0 if idle; >0 if committed async and not yet awaited
+    uint64_t fb_upto = 0;     // fast-path commits made before pending_ev was signaled (fb_wait_reported)
   };
 
   bool enabled = false;
@@ -279,10 +281,13 @@ struct Mtl4Runtime {
   bool pending_async = false;
 
   // ---- Commit feedback. Metal 4 reports a failed command buffer only to a commit feedback handler (there is no
-  // cb.error), so every commit carries one. On the default path (fb_level == 0), a single pre-allocated
-  // MTL4CommitOptions handler sets an atomic error flag on failure with zero per-commit allocations, zero mutex
-  // locks, and zero host-side fb_cv tail wait on commit_and_wait(). When DANKATTN_MTL4_FB=1/2 is set, the timed
-  // handler collects GPU start/end/busy timing and logs slow or all groups.
+  // cb.error), so every commit carries one. Each commit needs its own MTL4CommitOptions: a reused options object
+  // calls its handlers for the first commit only (measured 2026-12-02, macOS 27.0.1: 20 commits, 1 call; fresh
+  // options, 20 calls), which is how v2026.12.01's pre-allocated options went silent after the first command
+  // buffer. The handler blocks are built once (fb_fast_handler, fb_timed_handler). On the default path
+  // (fb_level == 0) the handler sets an atomic error flag on failure and counts the call; no mutex or fb_cv wait.
+  // When DANKATTN_MTL4_FB=1/2 is set, the timed handler collects GPU start/end/busy timing and logs slow or all
+  // groups.
   struct FbGroup {
     double t_commit0 = 0, s0 = 1e300, e1 = 0, busy = 0, cmax = 0;
     int sent = 0, got = 0;
@@ -295,9 +300,19 @@ struct Mtl4Runtime {
   std::mutex fb_mu;
   std::condition_variable fb_cv;
   std::atomic<bool> fb_has_err{false};
+  // Fast path: the feedback handler runs on a Metal callback thread, and nothing orders it before the host sees
+  // ev signaled. Checking fb_has_err right after the event wait could miss a failed command buffer for one step,
+  // so its logits were sampled and streamed before the engine stopped. Every fast commit is counted (fb_sent_n)
+  // and every handler call too (fb_done_n); waits for an event also wait for the commits made before it.
+  std::atomic<uint64_t> fb_sent_n{0}, fb_done_n{0};
   NSError* fb_err = nil;
-  MTL4CommitOptions* fb_opts_fast = nil;
-  MTL4CommitOptions* fb_opts_timed = nil;
+  void (^fb_fast_handler)(id<MTL4CommitFeedback>) = nil;
+  void (^fb_timed_handler)(id<MTL4CommitFeedback>) = nil;
+  MTL4CommitOptions* fb_options(void (^h)(id<MTL4CommitFeedback>)) {
+    MTL4CommitOptions* o = [MTL4CommitOptions new];
+    [o addFeedbackHandler:h];
+    return o;
+  }
 
   ~Mtl4Runtime() {
     if (enabled) wait_pending();
@@ -314,10 +329,31 @@ struct Mtl4Runtime {
     }
     if (err) mtl::die((std::string(fb_tag) + ": MTL4 command buffer failed").c_str(), err);
   }
+  // Fast path: wait until the first `upto` fast commits have reported (their command buffers already finished:
+  // the caller waited for an event signaled after them), then check the error flag.
+  uint64_t fb_skew = 0;  // handler calls given up on after a 10 s timeout (host thread only), so it is paid once
+  void fb_wait_reported(uint64_t upto) {
+    if (fb_level != 0) return;  // the timed path waits for its feedback in fb_finish
+    if (fb_done_n.load(std::memory_order_acquire) + fb_skew < upto) {
+      const double t0 = dankattn::host_now();
+      while (fb_done_n.load(std::memory_order_acquire) + fb_skew < upto) {
+        if (dankattn::host_now() - t0 > 10.0) {
+          const uint64_t done = fb_done_n.load(std::memory_order_acquire) + fb_skew;
+          fprintf(stderr, "%s: MTL4 commit feedback missing after 10 s (%llu of %llu)\n", fb_tag,
+                  (unsigned long long)done, (unsigned long long)upto);
+          if (done < upto) fb_skew += upto - done;
+          break;
+        }
+        std::this_thread::yield();
+      }
+    }
+    check_fb_error();
+  }
   void fb_commit(id<MTL4CommandBuffer> cb) {
     id<MTL4CommandBuffer> one[1] = {cb};
     if (fb_level == 0) {
-      [q4 commit:one count:1 options:fb_opts_fast];
+      fb_sent_n.fetch_add(1, std::memory_order_relaxed);
+      [q4 commit:one count:1 options:fb_options(fb_fast_handler)];
       return;
     }
     {
@@ -325,7 +361,7 @@ struct Mtl4Runtime {
       if (fb_g.sent == 0) fb_g.t_commit0 = dankattn::host_now();
       fb_g.sent++;
     }
-    [q4 commit:one count:1 options:fb_opts_timed];
+    [q4 commit:one count:1 options:fb_options(fb_timed_handler)];
   }
   // Wait for feedback when timed logging is enabled; on the default fast path only check the atomic error flag.
   void fb_finish(double t_wake) {
@@ -381,16 +417,16 @@ struct Mtl4Runtime {
     if (!gpu_ev) mtl::die("MTL4 newEvent failed");
 
     Mtl4Runtime* self_ = this;
-    fb_opts_fast = [MTL4CommitOptions new];
-    [fb_opts_fast addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+    fb_fast_handler = ^(id<MTL4CommitFeedback> f) {
       if (f.error) {
         std::lock_guard<std::mutex> lk(self_->fb_mu);
         if (!self_->fb_err) self_->fb_err = f.error;
         self_->fb_has_err.store(true, std::memory_order_release);
       }
-    }];
-    fb_opts_timed = [MTL4CommitOptions new];
-    [fb_opts_timed addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+      // after the error flag: a waiter that sees this count also sees the flag
+      self_->fb_done_n.fetch_add(1, std::memory_order_release);
+    };
+    fb_timed_handler = ^(id<MTL4CommitFeedback> f) {
       std::lock_guard<std::mutex> lk(self_->fb_mu);
       FbGroup& g = self_->fb_g;
       const double s = f.GPUStartTime, e = f.GPUEndTime;
@@ -404,7 +440,7 @@ struct Mtl4Runtime {
       }
       g.got++;
       self_->fb_cv.notify_all();
-    }];
+    };
 
     NSError* err = nil;
     MTL4ArgumentTableDescriptor* atd = [MTL4ArgumentTableDescriptor new];
@@ -530,11 +566,13 @@ struct Mtl4Runtime {
 
   void wait_pending() {
     if (!pending_async) return;
-    uint64_t target = 0;
+    uint64_t target = 0, upto = 0;
     for (uint32_t s = 0; s < SLOTS; s++) {
       if (slots[s].pending_ev > target) target = slots[s].pending_ev;
+      if (slots[s].pending_ev > 0 && slots[s].fb_upto > upto) upto = slots[s].fb_upto;
     }
     if (target > 0) wait_event(target);
+    fb_wait_reported(upto);
     for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;
     pending_async = false;
     fb_finish(0);
@@ -549,6 +587,7 @@ struct Mtl4Runtime {
       wait_pending();
     } else if (slots[cur_slot].pending_ev > 0) {
       wait_event(slots[cur_slot].pending_ev);
+      fb_wait_reported(slots[cur_slot].fb_upto);
       slots[cur_slot].pending_ev = 0;
       bool any = false;
       for (uint32_t s = 0; s < SLOTS; s++) if (slots[s].pending_ev > 0) any = true;
@@ -732,6 +771,7 @@ struct Mtl4Runtime {
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
     sl.pending_ev = target;
+    sl.fb_upto = fb_sent_n.load(std::memory_order_relaxed);
     pending_async = true;
     cur_slot = (cur_slot + 1u) % SLOTS;
   }
@@ -746,9 +786,11 @@ struct Mtl4Runtime {
     cur_enc = nil;
     [sl.cbs[cb_idx] endCommandBuffer];
     fb_commit(sl.cbs[cb_idx]);
+    const uint64_t upto = fb_sent_n.load(std::memory_order_relaxed);
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
     wait_event(target);
+    fb_wait_reported(upto);  // before the caller reads this step's logits
     for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;
     pending_async = false;
     fb_finish(fb_level > 0 ? dankattn::host_now() : 0.0);
