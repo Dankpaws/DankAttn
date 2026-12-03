@@ -1277,9 +1277,7 @@ void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint
       eng_cache_put(gr.row, d0);
       for (uint32_t k = 1; k < gr.count; k++) memcpy(at(misses[gr.start + k].i), d0, rb);
     };
-    const size_t maxth = cfg().io_threads;
-    const size_t th = std::min(maxth, std::max<size_t>(1, ng / 16));
-    if (th <= 1) { for (size_t g = 0; g < ng; g++) do_group(g); return; }
+    if (ng <= 1) { for (size_t g = 0; g < ng; g++) do_group(g); return; }
     if (ng <= 2048) {
       static IoPool& pool = *new IoPool(cfg().io_pool);
       static std::mutex pool_mu;
@@ -1287,6 +1285,8 @@ void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint
       pool.run(ng, [&](size_t i) { do_group(i); });
       return;
     }
+    const size_t maxth = cfg().io_threads;
+    const size_t th = std::min(maxth, std::max<size_t>(1, ng / 16));
     std::atomic<size_t> next{0};
     std::vector<std::thread> ws;
     for (size_t t = 0; t < th; t++)
@@ -1302,9 +1302,7 @@ void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint
     if (pread(rfd, d, rb, off_t(eng_off + rows[i] * rb)) != ssize_t(rb)) memcpy(d, eng_tab + rows[i] * rb, rb);
     eng_cache_put(rows[i], d);
   };
-  const size_t maxth = cfg().io_threads;
-  const size_t th = std::min(maxth, std::max<size_t>(1, n / 16));
-  if (th <= 1) { for (size_t i = 0; i < n; i++) one(i); return; }
+  if (n <= 1) { for (size_t i = 0; i < n; i++) one(i); return; }
   if (n <= 2048) {
     static IoPool& pool = *new IoPool(cfg().io_pool);
     static std::mutex pool_mu;
@@ -1312,6 +1310,8 @@ void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint
     pool.run(n, [&](size_t i) { one(i); });
     return;
   }
+  const size_t maxth = cfg().io_threads;
+  const size_t th = std::min(maxth, std::max<size_t>(1, n / 16));
   std::atomic<size_t> next{0};
   std::vector<std::thread> ws;
   for (size_t t = 0; t < th; t++)
