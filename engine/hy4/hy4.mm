@@ -2371,8 +2371,6 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
   // ---- attention read-in (inject the previous FFN output unless Engram already did)
   hc(l.ahc_fn, l.ahc_base, l.ahc_scale, l.attn_norm, post_f, post_a, (first || l.eng) ? 0 : 1, 0, "hc_attn");
   mm(rc, "mm.attn_in", l.in, xn_frag, Yin, M);
-  const bool ov_gate = pf || l.in.ksplit == 1 || l.gate.ksplit == 1;
-  mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, !ov_gate);
   const uint32_t Nin = l.in.N, kvoff = l.in.rows.at("kva").first;
   if (kv_pager && l.sparse) pager_ensure_write(li, lanes, M, p0);
   {
@@ -2522,6 +2520,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBuffer:lat_tab_for(cur_slot, li) offset:0 atIndex:15];
     }
     [e dispatchThreadgroups:MTLSizeMake(l.nh / 16, M, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    // Overlap mm.gate (reads xn_frag, writes Yg) with latency-bound attn instead of stalling attn_in behind it.
+    mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
     if (!direct) {
     MergeArgs ma{M, l.nh, splits, rsf, l.kv_mode};
     e = rc.op("attn_merge");
@@ -3204,8 +3204,6 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
     if (!xn_ready) rms(dx, W, H, 0, d.in_norm, nil, xn_frag, 0, 0);
     xn_ready = false;
     mm(rc, "d_attn_in", d.in, xn_frag, Yin, W);
-    const bool ov_dgate = d.in.ksplit == 1 || d.gate.ksplit == 1;
-    mm(rc, "d_gate", d.gate, xn_frag, Yg, W, nil, nil, 0, 0, 0, false, nil, 0, 1, false, !ov_dgate);
     {
       KvArgs a{W, d.in.N, p, 0, 0, 0, 0, d.in.rows.at("kva").first, eps, 1.0f, t.kv_mode};
       e = rc.op("d_attn_in_k");
@@ -3274,6 +3272,7 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
       }
       if (paged_kv) [e setBuffer:lat_tab_for(cur_slot, d.tl) offset:0 atIndex:15];
       [e dispatchThreadgroups:MTLSizeMake(d.nh / 16, W, as_draft) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      mm(rc, "d_gate", d.gate, xn_frag, Yg, W, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
       MergeArgs ma{W, d.nh, as_draft, 16, t.kv_mode};
       e = rc.op("d_attn_merge");
       [e setComputePipelineState:pipe("h4_attn_merge")];
@@ -3836,8 +3835,6 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
     if (!dl_xn_ready) rms(dx, M, d.in_norm, nil, xn_frag);
     dl_xn_ready = false;
     mm(rc, "dl_attn_in", d.in, xn_frag, Yin, M);
-    const bool ov_dgate = d.in.ksplit == 1 || d.gate.ksplit == 1;
-    mm(rc, "dl_gate", d.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, !ov_dgate);
     {
       KvArgs a{M, d.in.N, 0, 0, 0, 0, 0, d.in.rows.at("kva").first, eps, 1.0f, t.kv_mode};
       e = rc.op("dl_attn_in_k");
@@ -3898,6 +3895,7 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       [e setBuffer:row_lane_b offset:0 atIndex:13];
       [e setBuffer:row_pos_b offset:0 atIndex:14];
       [e dispatchThreadgroups:MTLSizeMake(d.nh / 16, M, as_draft) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      mm(rc, "dl_gate", d.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
       MergeArgs ma{M, d.nh, as_draft, 16, t.kv_mode};
       e = rc.op("dl_attn_merge");
       [e setComputePipelineState:pipe("h4_attn_merge")];
