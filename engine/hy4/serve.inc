@@ -317,11 +317,170 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
     slot_imgs()[sl].clear();
     for (const auto& im : q->imgs) slot_imgs()[sl].push_back({im.tok_off, im.hash});
     a.rest.assign(q->ids.begin() + a.reused, q->ids.end());
-    a.spec = (q->flags & 1) && !(q->flags & (64 | 128 | 256)) && m.has_dfly;
+    static const bool spec_constrained = !getenv("DANKATTN_SPEC_CONSTRAINED") || atoi(getenv("DANKATTN_SPEC_CONSTRAINED")) != 0;
+    a.spec = (q->flags & 1) && m.has_dfly && (spec_constrained || !(q->flags & (64u | 128u | 256u)));
     a.thinking = (q->flags & 4) != 0;
     slot_busy[sl] = true;
     active.push_back(std::move(a));
   }
+}
+
+// Bit-exact step for a request with constrained decoding (OPMK/OPFF), logprobs, or penalties (flags & (64|128|256)):
+// uses DFly2 + context-lookup speculation with overlapped SPEC_PROBE/OPSM when a.spec is on, else 1-row.
+// Caller has already emitted anchor a.b (and flushed stdout). Returns true if the request finished.
+static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Active& a) {
+  m.use_slot(a.slot);
+  apply_sampling(m, *a.q);
+  hy4spec::Spec& sp = spec_state();
+  const bool constrained = (a.q->flags & 64u) != 0u;
+  const bool want_lp = (a.q->flags & 128u) != 0u;
+  const bool has_pen = (a.q->flags & 256u) != 0u;
+  const uint32_t tok_in = a.b;
+  const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
+  const uint32_t cmax = std::min(sp.emax, room);
+  auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
+  auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
+    uint32_t sx = 0, ss = 0;
+    a.b = feed(m, ftoks, sx, ss, nullptr, &a.q->cancel);
+    const size_t r = (ftoks.size() > hy4::MAXM) ? 0u : (ftoks.size() - 1u);
+    return r * size_t(m.lm_head.N) * 4u;
+  };
+
+  if (!a.spec || !m.slots_[a.slot].has_df_src || cmax == 0u || m.pos + sp.max_rows(m) + 1u >= m.cap) {
+    a.b = m.step({tok_in}).back();
+    bool stop = !dankattn::sched::sample_or_jump_forward_gpu(
+        in, *a.q, gpu_sampler(), m.C, m.logits, 0u, m.vocab, m.default_min_p, m.pos, a.b,
+        emit_ff, feed_ff);
+    if (!stop) m.save_dfly_src(a.slot, 0);
+    return stop;
+  }
+
+  // 1) Draft from anchor (overlaps with frontend computing OPFF/OPMK_0 for tok_in)
+  if (!a.lk_synced) { sp.begin(m); a.lk_synced = true; }
+  sp.st = a.st;
+  const hy4spec::Prop pr = sp.propose(m, tok_in, ~0u, ~0u, true, cmax, true, [&](uint32_t t) { return a.is_stop(m, t); });
+  std::vector<uint32_t> drafts = pr.c;
+
+  // 2) Consume anchor's control message (OPFF jump-forward or OPMK_0 mask)
+  std::vector<uint32_t> mask0;
+  if (constrained) {
+    bool is_ff = false;
+    if (!in.pop_ctrl(a.q->rid, a.q->cancel, is_ff, mask0)) return true;
+    if (is_ff) {
+      std::vector<uint32_t> batch;
+      batch.reserve(1u + mask0.size());
+      batch.push_back(tok_in);
+      bool stopped = false;
+      for (uint32_t t : mask0) {
+        batch.push_back(t);
+        if (has_pen) a.q->seen_counts[t]++;
+        if (emit_tok(m, a, t)) { stopped = true; break; }
+      }
+      fflush(stdout);
+      if (stopped) return true;
+      uint32_t sx = 0, ss = 0;
+      a.b = feed(m, batch, sx, ss, nullptr, &a.q->cancel);
+      if (a.q->cancel.load()) return true;
+      const size_t r = (batch.size() > hy4::MAXM) ? 0u : (batch.size() - 1u);
+      if (!dankattn::sched::sample_or_jump_forward_gpu(
+              in, *a.q, gpu_sampler(), m.C, m.logits, r * size_t(m.lm_head.N) * 4u,
+              m.vocab, m.default_min_p, m.pos, a.b, emit_ff, feed_ff)) {
+        return true;
+      }
+      m.save_dfly_src(a.slot, sx);
+      a.st = sp.st;
+      return false;
+    }
+    if (!drafts.empty() && !mask0.empty() &&
+        std::find(mask0.begin(), mask0.end(), drafts[0]) == mask0.end()) {
+      drafts.clear();
+    }
+  }
+
+  // 3) Send SPEC_PROBE so frontend computes masks[1..k] while GPU executes m.step(v)
+  std::vector<uint32_t> v;
+  v.reserve(1u + drafts.size());
+  v.push_back(tok_in);
+  v.insert(v.end(), drafts.begin(), drafts.end());
+  const uint32_t mrows = uint32_t(v.size());
+  const uint32_t p0 = m.pos;
+  if (constrained && !drafts.empty()) dankattn::proto::send_spec_probe(a.q->rid, drafts);
+  double g2 = 0.0;
+  m.step(v, &g2);
+
+  // 4) Collect speculative masks (already computed during GPU step)
+  std::vector<std::vector<uint32_t>> spec_masks;
+  if (constrained && !drafts.empty()) {
+    if (!in.pop_spec_masks(a.q->rid, a.q->cancel, spec_masks)) {
+      m.truncate(p0 + 1u);
+      return true;
+    }
+  }
+
+  // 5) Bit-exact row-by-row verify over m.logits[0..mrows-1]
+  struct VerifiedTok {
+    uint32_t tok;
+    float lp;
+    std::vector<std::pair<uint32_t, float>> tops;
+  };
+  std::vector<VerifiedTok> verified;
+  verified.reserve(mrows);
+  for (uint32_t r = 0; r < mrows; r++) {
+    const std::vector<uint32_t>* allow = nullptr;
+    if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
+    const size_t lg_off = size_t(r) * size_t(m.lm_head.N) * 4u;
+    float lp_val = 0.0f;
+    std::vector<std::pair<uint32_t, float>> tops;
+    const uint32_t tok_r = dankattn::sched::sample_row_exact(
+        *a.q, gpu_sampler(), m.C, m.logits, lg_off, m.vocab,
+        allow, m.default_min_p, p0 + 1u + r, lp_val, tops);
+    if (has_pen) a.q->seen_counts[tok_r]++;
+    verified.push_back({tok_r, lp_val, std::move(tops)});
+    const bool can_cont =
+        (r + 1u < mrows) &&
+        (tok_r == v[r + 1u]) &&
+        (!constrained || r < spec_masks.size()) &&
+        !a.is_stop(m, tok_r) &&
+        (a.n + r + 1u < a.q->max_new) &&
+        !(a.thinking && a.nthink + r + 1u >= a.q->budget) &&
+        (p0 + r + 2u < m.cap);
+    if (!can_cont) break;
+  }
+
+  const uint32_t emitted = uint32_t(verified.size()) - 1u;
+  if (pr.L && !drafts.empty()) {
+    for (uint32_t i = 0; i < drafts.size() && i <= emitted; i++) {
+      if (i < pr.src.size() && pr.src[i] == 1) {
+        double& rate = pr.L->rate[hy4spec::Lookup::bucket(pr.clen[i])];
+        rate = 0.9 * rate + 0.1 * (i < emitted ? 1.0 : 0.0);
+        sp.st.lk_tested++;
+        sp.st.lk_accepted += i < emitted;
+      }
+    }
+    for (uint32_t i = 0; i < drafts.size() && i < pr.src.size(); i++) sp.st.lk_proposed += pr.src[i] == 1;
+  }
+  bool stop = false;
+  if (emitted > 0u) {
+    if (constrained) dankattn::proto::send_spec_accept(a.q->rid, emitted);
+    for (uint32_t j = 0; j < emitted && !stop; j++) {
+      if (want_lp) dankattn::proto::send_logprob(a.q->rid, verified[j].tok, verified[j].lp, verified[j].tops);
+      stop = emit_tok(m, a, verified[j].tok);
+    }
+  }
+  if (!stop && want_lp) {
+    dankattn::proto::send_logprob(a.q->rid, verified[emitted].tok, verified[emitted].lp, verified[emitted].tops);
+  }
+  a.b = verified[emitted].tok;
+  fflush(stdout);
+  m.truncate(p0 + emitted + 1u);
+  m.save_dfly_src(a.slot, emitted);
+  sp.st.rounds++;
+  sp.st.accepted += emitted;
+  sp.st.rows += mrows;
+  sp.st.draft_ms += pr.draft_ms;
+  sp.st.verify_ms += g2;
+  a.st = sp.st;
+  return stop;
 }
 
 int main(hy4::Model& m) {
@@ -501,29 +660,17 @@ int main(hy4::Model& m) {
         m.use_slot(a.slot);
         apply_sampling(m, *a.q);
         hy4spec::Spec& sp = spec_state();
+        const bool need_lg = (a.q->flags & (64u | 128u | 256u)) != 0u;
         bool stop = false;
-        if (!a.spec || !m.slots_[a.slot].has_df_src || m.pos + sp.max_rows(m) + 1 >= m.cap) {
+        if (need_lg) {
+          stop = emit_tok(m, a, a.b);
+          fflush(stdout);
+          if (!stop) stop = step_constrained_lane(m, in, a);
+        } else if (!a.spec || !m.slots_[a.slot].has_df_src || m.pos + sp.max_rows(m) + 1 >= m.cap) {
           stop = emit_tok(m, a, a.b);
           fflush(stdout);
           if (!stop) {
-            const bool need_lg = (a.q->flags & (64u | 128u | 256u)) != 0u;
-            if (need_lg) {
-              a.b = m.step({a.b}).back();
-              auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
-              auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
-                uint32_t sx = 0, ss = 0;
-                a.b = feed(m, ftoks, sx, ss, nullptr, &a.q->cancel);
-                const size_t r = (ftoks.size() > hy4::MAXM) ? 0u : (ftoks.size() - 1u);
-                return r * size_t(m.lm_head.N) * 4u;
-              };
-              if (!dankattn::sched::sample_or_jump_forward_gpu(
-                      in, *a.q, gpu_sampler(), m.C, m.logits, 0u, m.vocab, m.default_min_p, m.pos, a.b,
-                      emit_ff, feed_ff)) {
-                stop = true;
-              }
-            } else {
-              a.b = m.step({a.b}).back();
-            }
+            a.b = m.step({a.b}).back();
             m.save_dfly_src(a.slot, 0);
           }
         } else {
@@ -551,21 +698,27 @@ int main(hy4::Model& m) {
       }
 
       // 4b) 2..MAXM concurrent decoding requests: each anchor goes out first (a request that ends on it leaves
-      // the step), then one joint round over the rest: per-lane drafts, one step_lanes() verify, per-lane acceptance
+      // the step), constrained/logprobs/penalty lanes run bit-exact speculative verify via step_constrained_lane,
+      // and the rest run one joint round: per-lane drafts, one step_lanes() verify, per-lane acceptance.
       const bool js_on = hy4::cfg().js;
       const uint32_t js_rows = hy4::cfg().js_rows;
       const uint32_t js_lanes = hy4::cfg().js_lanes;
-      std::vector<size_t> step_idx;
+      std::vector<size_t> step_idx, lg_idx;
       std::vector<bool> done(active.size(), false);
       for (size_t idx : dec_idx) {
         Active& a = active[idx];
         if (emit_tok(m, a, a.b)) {
           done[idx] = true;
+        } else if ((a.q->flags & (64u | 128u | 256u)) != 0u) {
+          lg_idx.push_back(idx);
         } else {
           step_idx.push_back(idx);
         }
       }
       fflush(stdout);
+      for (size_t idx : lg_idx) {
+        if (step_constrained_lane(m, in, active[idx])) done[idx] = true;
+      }
       if (!step_idx.empty()) {
         hy4spec::Spec& sp = spec_state();
         const bool joint = js_on && m.has_dfly && step_idx.size() <= js_lanes;

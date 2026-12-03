@@ -202,6 +202,16 @@ async def chat(request: Request):
 
             def _make_track(q_ref, h_ref, c_ref):
                 def track(item):
+                    if isinstance(item, tuple) and item:
+                        tag = item[0]
+                        if tag == "spec_probe":
+                            if c_ref is not None:
+                                c_ref.on_spec_probe(item[1])
+                            return
+                        if tag == "spec_accept":
+                            if c_ref is not None:
+                                c_ref.on_spec_accept(item[1])
+                            return
                     if isinstance(item, int):
                         h_ref.append(item)
                         if c_ref is not None:
