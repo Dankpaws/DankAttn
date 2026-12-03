@@ -35,8 +35,8 @@ struct Config {
   bool route2 = env_b("HY4_ROUTE2", true);
 
   // Attention splits, concurrency & matmul split overrides
-  uint32_t as_swa = env_u("HY4_AS_SWA", 8);
-  uint32_t as_dsa = env_u("HY4_AS_DSA", 16);
+  uint32_t as_swa = env_u("HY4_AS_SWA", 2);
+  uint32_t as_dsa = env_u("HY4_AS_DSA", 8);
   uint32_t as_draft = env_u("HY4_AS_DRAFT", 8);
   bool fuse_gate = env_b("HY4_FUSE_GATE", true);
   bool mm1_draft = env_b("HY4_MM1_DRAFT", true);
