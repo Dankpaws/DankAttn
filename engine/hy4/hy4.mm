@@ -2371,6 +2371,13 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
   // ---- attention read-in (inject the previous FFN output unless Engram already did)
   hc(l.ahc_fn, l.ahc_base, l.ahc_scale, l.attn_norm, post_f, post_a, (first || l.eng) ? 0 : 1, 0, "hc_attn");
   mm(rc, "mm.attn_in", l.in, xn_frag, Yin, M);
+  // At M <= 8, defer mm.gate to overlap with latency-bound attn (instead of stalling attn_in behind it).
+  // At M > 8 (16-row verify / prefill), attn already saturates the GPU, so keep mm.gate paired with mm.attn_in.
+  const bool defer_gate = M <= 8u;
+  if (!defer_gate) {
+    const bool ov_gate = pf || l.in.ksplit == 1 || l.gate.ksplit == 1;
+    mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, !ov_gate);
+  }
   const uint32_t Nin = l.in.N, kvoff = l.in.rows.at("kva").first;
   if (kv_pager && l.sparse) pager_ensure_write(li, lanes, M, p0);
   {
@@ -2520,8 +2527,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBuffer:lat_tab_for(cur_slot, li) offset:0 atIndex:15];
     }
     [e dispatchThreadgroups:MTLSizeMake(l.nh / 16, M, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    // Overlap mm.gate (reads xn_frag, writes Yg) with latency-bound attn instead of stalling attn_in behind it.
-    mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
+    if (defer_gate)
+      mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
     if (!direct) {
     MergeArgs ma{M, l.nh, splits, rsf, l.kv_mode};
     e = rc.op("attn_merge");
