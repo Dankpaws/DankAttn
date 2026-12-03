@@ -2383,7 +2383,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
   if (l.eng) {
     if (!first) hc(l.ahc_fn, l.ahc_base, l.ahc_scale, l.attn_norm, post_f, post_a, 1, 2, "hc_inject");
     EngRowArgs ra{M, feps};
-    e = rc.op("eng_rows");
+    // eng_rows reads only eng_rows_b/eng_lnorm and writes eng_frag, so it overlaps with hc_inject.
+    e = rc.op("eng_rows", /*barrier=*/first);
     [e setComputePipelineState:pipe(eng_q4 ? "h4_eng_rows_q4" : "h4_eng_rows")];
     [e setBuffer:eng_rows_b offset:size_t(l.eng_slot) * MR * 16 * eng_row_bytes atIndex:0];
     setb(e, l.eng_lnorm, 1);
