@@ -4,6 +4,7 @@
 //   dankattn-ernie55 <pack_or_http_url> bench <ids.bin>
 //   dankattn-ernie55 <pack_or_http_url> suite <suite_dir>
 //   dankattn-ernie55 <pack_or_http_url> serve
+//   dankattn-ernie55 <pack> vtest <ids.bin> [K] | ctest <ids.bin> [n] | ptest <ids.bin> <file> [n] | ltest <idsA> <idsB> [K]
 #include "ernie55.h"
 #include "../core/cli.h"
 #include "../core/scheduler.h"
@@ -174,257 +175,165 @@ static const float* prefill_fast(ernie55::Model& m, const std::vector<uint32_t>&
 // Binary framing helpers for serve mode (matches server/engine_frontend.py)
 static void send_u32_pair(uint32_t a, uint32_t b) { dankattn::proto::put(a, b, true); }
 static void send_error(uint32_t rid, const std::string& msg) { dankattn::proto::send_err(rid, msg); }
-static void send_done(uint32_t rid, uint32_t reused, uint32_t prompt, uint32_t generated,
-                      uint32_t rounds, uint32_t accepted, uint32_t dflags, float prefill_ms, float wall_ms) {
-  dankattn::proto::send_end(rid, reused, prompt, generated, rounds, accepted, dflags, prefill_ms, wall_ms);
+
+#include "serve.inc"
+
+// ------------------------------------------------------------------ exactness tests (server stopped)
+// logits rows -> bit-exact comparison
+static size_t ndiff(const float* a, const float* b, size_t n, float* maxd = nullptr) {
+  size_t d = 0;
+  float mx = 0.0f;
+  for (size_t i = 0; i < n; i++) {
+    if (memcmp(&a[i], &b[i], 4) != 0) { d++; mx = std::max(mx, std::fabs(a[i] - b[i])); }
+  }
+  if (maxd) *maxd = mx;
+  return d;
 }
 
-static int run_serve(ernie55::Model& m) {
-  const uint32_t k_draft = getenv("E5_DRAFT_K") ? uint32_t(atoi(getenv("E5_DRAFT_K"))) : 7u;
-  dankattn::sched::Inbox in;
-  dankattn::GpuSampler gs;
-
-  // Signal ready to engine_frontend.py
-  send_u32_pair(0u, dankattn::proto::READY);
-  in.start_reader();
-
-  std::vector<uint32_t> cached_ids;
-  NgramTable ngram;
-  std::vector<uint32_t> draft_toks;
-  std::vector<std::pair<float, uint32_t>> cand;
-
-  while (true) {
-    if (!in.wait_for_work()) break;
-    dankattn::sched::ReqP qp;
-    {
-      std::lock_guard<std::mutex> lk(in.mu);
-      if (in.queue.empty()) continue;
-      qp = std::move(in.queue.front());
-      in.queue.pop_front();
-    }
-    auto& r = *qp;
-    if (r.cancel.load()) {
-      in.forget(r.rid);
-      continue;
-    }
-    if (r.flags & 32u) {
-      send_error(r.rid, "ERNIE-5.5 text engine does not support vision inputs");
-      in.forget(r.rid);
-      continue;
-    }
-    if (r.ids.empty()) {
-      send_error(r.rid, "empty prompt");
-      in.forget(r.rid);
-      continue;
-    }
-    if (const std::string why = dankattn::proto::bad_token_ids(r, m.vocab); !why.empty()) {
-      send_error(r.rid, why);
-      in.forget(r.rid);
-      continue;
-    }
-    if (r.ids.size() >= m.cap) {
-      send_error(r.rid, "prompt exceeds context capacity");
-      in.forget(r.rid);
-      continue;
-    }
-
-    SampleCfg sc;
-    sc.temp = r.temp;
-    sc.top_p = r.top_p;
-    sc.top_k = r.top_k;
-    sc.min_p = (r.flags & 16u) ? r.min_p : 0.0f;
-
-    auto tw0 = std::chrono::steady_clock::now();
-    // Exact prefix reuse (safe when rollback distance < COMP_RING - 128 so HCA comp/swa rings are intact)
-    size_t lcp = 0;
-    const size_t max_lcp = std::min(cached_ids.size(), r.ids.size() - 1);
-    while (lcp < max_lcp && cached_ids[lcp] == r.ids[lcp]) lcp++;
-    if (lcp > 0 && (m.pos - uint32_t(lcp)) >= (ernie55::COMP_RING - 128u)) {
-      lcp = 0;
-    }
-    if (lcp > 0) {
-      m.truncate(uint32_t(lcp));
-      cached_ids.resize(lcp);
-    } else {
-      m.reset();
-      cached_ids.clear();
-    }
-
-    double pms = 0.0;
-    const float* lg = prefill_fast(m, r.ids, lcp, pms, &r.cancel);
-    if (!lg) {
-      m.reset();
-      cached_ids.clear();
-      in.forget(r.rid);
-      float wall_ms = float(std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count() * 1e3);
-      send_done(r.rid, uint32_t(lcp), uint32_t(r.ids.size()), 0, 0, 0, 0, float(pms), wall_ms);
-      continue;
-    }
-    cached_ids = r.ids;
-
-    std::unordered_set<uint32_t> stop_set(r.stops.begin(), r.stops.end());
-    stop_set.insert(m.eos);
-    Rng rng(r.seed);
-    const bool constrained = (r.flags & 64u) != 0u;
-    const bool want_lp = (r.flags & 128u) != 0u;
-    const bool has_pen = (r.flags & 256u) != 0u;
-    const bool use_spec = (r.flags & 1u) != 0 && !constrained && !want_lp && !has_pen && k_draft > 0;
-    ngram.clear();
-    if (use_spec && cached_ids.size() >= 3) {
-      ngram.index_range(cached_ids, 2, cached_ids.size() - 1);
-    }
-
-    uint32_t generated = 0, rounds = 0, accepted = 0, dflags = 0;
-    bool hit_stop = false;
-    bool in_think = (r.budget > 0);
-    uint32_t think_toks = 0;
-
-    auto emit_tok = [&](uint32_t t) -> bool {
-      if (stop_set.count(t)) { hit_stop = true; return false; }
-      send_u32_pair(r.rid, t);
-      generated++;
-      if (in_think) {
-        if (t == r.think_end) in_think = false;
-        else think_toks++;
-      }
-      return generated < r.max_new;
-    };
-
-    auto sample_step = [&](const float* logits_ptr, bool& ok_out) -> uint32_t {
-      ok_out = true;
-      if (!constrained && !want_lp && !has_pen) return sample_logits(logits_ptr, m.vocab, sc, rng, cand);
-      uint32_t t = m.eos;
-      auto emit_ff = [&](uint32_t ft) -> bool {
-        if (!emit_tok(ft)) return true;
-        return m.pos + 1 >= m.cap || r.cancel.load(std::memory_order_relaxed);
-      };
-      auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
-        double gms = 0;
-        m.step(ftoks, &gms, true, true);
-        cached_ids.insert(cached_ids.end(), ftoks.begin(), ftoks.end());
-        return 0u;
-      };
-      ok_out = dankattn::sched::sample_or_jump_forward_gpu(
-          in, r, gs, m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, t, emit_ff, feed_ff);
-      return t;
-    };
-
-    bool sok = true;
-    uint32_t next_tok = sample_step(lg, sok);
-
-    if (sok && emit_tok(next_tok)) {
-      while (generated < r.max_new && m.pos + 1 < m.cap && !hit_stop) {
-        if (r.cancel.load(std::memory_order_relaxed)) break;
-
-        // Enforce thinking budget if configured
-        if (in_think && think_toks >= r.budget && !r.force.empty()) {
-          in_think = false;
-          std::vector<uint32_t> fseq;
-          fseq.push_back(next_tok);
-          for (uint32_t ft : r.force) {
-            if (generated >= r.max_new) break;
-            send_u32_pair(r.rid, ft);
-            generated++;
-            fseq.push_back(ft);
-          }
-          if (m.pos + fseq.size() >= m.cap) break;
-          double gms = 0;
-          lg = m.step(fseq, &gms, true, true);
-          cached_ids.insert(cached_ids.end(), fseq.begin(), fseq.end());
-          if (use_spec && cached_ids.size() >= 3) {
-            ngram.index_range(cached_ids, cached_ids.size() - fseq.size(), cached_ids.size() - 1);
-          }
-          next_tok = sample_logits(lg, m.vocab, sc, rng, cand);
-          if (!emit_tok(next_tok)) break;
-          continue;
-        }
-
-        // Append next_tok to history for 3-gram lookup
-        const size_t hist_prev = cached_ids.size();
-        cached_ids.push_back(next_tok);
-
-        draft_toks.clear();
-        if (use_spec) {
-          uint32_t avail = std::min<uint32_t>({k_draft, ernie55::MAXM - 1u, r.max_new - generated, m.cap - m.pos - 2u});
-          if (avail > 0) ngram.draft(cached_ids, avail, draft_toks);
-          if (hist_prev >= 2) ngram.index_range(cached_ids, hist_prev, cached_ids.size());
-        }
-
-        if (draft_toks.empty()) {
-          double gms = 0;
-          lg = m.step({next_tok}, &gms, true, false);
-          rounds++;
-          bool step_ok = true;
-          next_tok = sample_step(lg, step_ok);
-          if (!step_ok || !emit_tok(next_tok)) break;
-        } else {
-          // Speculative verify: step({next_tok, d[0], ..., d[k-1]})
-          const uint32_t pos0 = m.pos;
-          std::vector<uint32_t> vseq;
-          vseq.reserve(1 + draft_toks.size());
-          vseq.push_back(next_tok);
-          for (uint32_t dt : draft_toks) vseq.push_back(dt);
-          double gms = 0;
-          lg = m.step(vseq, &gms, true, false);
-          rounds++;
-
-          uint32_t n_acc = 0;
-          uint32_t bonus_tok = 0;
-          bool all_acc = true;
-          for (uint32_t i = 0; i < draft_toks.size(); i++) {
-            const float* row = lg + size_t(i) * m.vocab;
-            if (sc.temp <= 0.0f) {
-              uint32_t t = argmax(row, m.vocab);
-              if (t == draft_toks[i]) {
-                n_acc++;
-              } else {
-                bonus_tok = t;
-                all_acc = false;
-                break;
-              }
-            } else {
-              float p_sum = 0.0f;
-              build_probs(row, m.vocab, sc, cand, p_sum);
-              float pd = prob_of(cand, p_sum, draft_toks[i]);
-              if (rng.next_f32() < pd) {
-                n_acc++;
-              } else {
-                bonus_tok = sample_logits(row, m.vocab, sc, rng, cand, draft_toks[i]);
-                all_acc = false;
-                break;
-              }
-            }
-          }
-          if (all_acc) {
-            bonus_tok = sample_logits(lg + size_t(draft_toks.size()) * m.vocab, m.vocab, sc, rng, cand);
-          }
-          accepted += n_acc;
-          // Roll back unaccepted draft tokens (at most k_draft <= 7, always inside HCA_RING)
-          m.truncate(pos0 + 1u + n_acc);
-
-          // Emit accepted draft tokens + bonus token
-          bool cont = true;
-          for (uint32_t i = 0; i < n_acc; i++) {
-            uint32_t dt = draft_toks[i];
-            if (!emit_tok(dt)) { cont = false; break; }
-            cached_ids.push_back(dt);
-            if (cached_ids.size() >= 3) ngram.index_range(cached_ids, cached_ids.size() - 1, cached_ids.size());
-          }
-          if (!cont) break;
-          next_tok = bonus_tok;
-          if (!emit_tok(next_tok)) break;
-        }
-      }
-    }
-
-    if (!hit_stop && generated >= r.max_new) dflags |= 1u;
-    in.forget(r.rid);
-    float wall_ms = float(std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count() * 1e3);
-    send_done(r.rid, uint32_t(lcp), uint32_t(r.ids.size()), generated, rounds, accepted, dflags, float(pms), wall_ms);
+// vtest <ids> [K]: prefill ids[0..n-K), then the last K tokens as K one-row steps vs one K-row step
+static int vtest(ernie55::Model& m, const std::vector<uint32_t>& ids, uint32_t K) {
+  if (ids.size() <= K + 1 || K > ernie55::MAXM) { fprintf(stderr, "vtest: need > K+1 ids, K <= 16\n"); return 2; }
+  std::vector<uint32_t> pre(ids.begin(), ids.end() - K), tail(ids.end() - K, ids.end());
+  double pms = 0;
+  prefill_fast(m, pre, 0, pms);
+  const uint32_t p0 = m.pos;
+  std::vector<float> one(size_t(K) * m.vocab);
+  for (uint32_t k = 0; k < K; k++) {
+    const float* lg = m.step({tail[k]}, nullptr, true, false);
+    memcpy(one.data() + size_t(k) * m.vocab, lg, size_t(m.vocab) * 4);
   }
-
-  in.join();
+  m.truncate(p0);
+  const float* lg = m.step(tail, nullptr, true, false);
+  size_t tot = 0, amx = 0;
+  float worst = 0.0f;
+  for (uint32_t k = 0; k < K; k++) {
+    float md = 0.0f;
+    const size_t d = ndiff(one.data() + size_t(k) * m.vocab, lg + size_t(k) * m.vocab, m.vocab, &md);
+    tot += d;
+    worst = std::max(worst, md);
+    if (argmax(one.data() + size_t(k) * m.vocab, m.vocab) != argmax(lg + size_t(k) * m.vocab, m.vocab)) amx++;
+  }
+  printf("vtest K=%u at pos %u: %zu differing logits (max |diff| %.4g), %zu argmax flips of %u rows\n", K, p0, tot, worst, amx, K);
   return 0;
+}
+
+// ctest <ids> [n]: prefill, checkpoint, decode n greedy tokens (one-row steps), then restore the checkpoint (via a
+// rollback far past the rings) and decode the same tokens again: logits must match bit for bit
+static int ctest(ernie55::Model& m, const std::vector<uint32_t>& ids, uint32_t n) {
+  double pms = 0;
+  const float* lg = prefill_fast(m, ids, 0, pms);
+  m.history.assign(ids.begin(), ids.end());
+  m.save_ckpt();
+  const uint32_t c = m.pos;
+  uint32_t t = argmax(lg, m.vocab);
+  std::vector<uint32_t> gen;
+  std::vector<float> ref(size_t(n) * m.vocab);
+  for (uint32_t i = 0; i < n; i++) {
+    gen.push_back(t);
+    lg = m.step({t}, nullptr, true, false);
+    memcpy(ref.data() + size_t(i) * m.vocab, lg, size_t(m.vocab) * 4);
+    t = argmax(lg, m.vocab);
+  }
+  // a prompt that diverges right after the checkpoint and is long past the rings: resume() must use the checkpoint
+  std::vector<uint32_t> prompt(ids.begin(), ids.end());
+  prompt.insert(prompt.end(), gen.begin(), gen.end());
+  prompt.push_back(0);
+  const bool ring_ok = m.can_truncate(c);
+  std::vector<uint32_t> alt = prompt;
+  alt[c] = alt[c] == 1u ? 2u : 1u;  // diverge at the checkpoint
+  const uint32_t kept = m.resume(alt);
+  size_t tot = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    lg = m.step({gen[i]}, nullptr, true, false);
+    tot += ndiff(ref.data() + size_t(i) * m.vocab, lg, m.vocab);
+  }
+  printf("ctest: checkpoint at %u, %u decoded, rings %s, resume kept %u, %zu differing logits after restore\n",
+         c, n, ring_ok ? "still valid (rollback alone would do)" : "overwritten (checkpoint needed)", kept, tot);
+  return tot == 0 && kept == c ? 0 : 1;
+}
+
+// ptest <ids> <file> [n]: prefill, save a prefix file, decode n tokens, reset, load the file, decode again
+static int ptest(ernie55::Model& m, const std::vector<uint32_t>& ids, const std::string& path, uint32_t n) {
+  double pms = 0;
+  const float* lg = prefill_fast(m, ids, 0, pms);
+  m.history.assign(ids.begin(), ids.end());
+  size_t bytes = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  if (!m.save_prefix(path, &bytes)) { fprintf(stderr, "ptest: save failed\n"); return 1; }
+  const double sms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
+  uint32_t t = argmax(lg, m.vocab);
+  std::vector<uint32_t> gen;
+  std::vector<float> ref(size_t(n) * m.vocab);
+  for (uint32_t i = 0; i < n; i++) {
+    gen.push_back(t);
+    lg = m.step({t}, nullptr, true, false);
+    memcpy(ref.data() + size_t(i) * m.vocab, lg, size_t(m.vocab) * 4);
+    t = argmax(lg, m.vocab);
+  }
+  m.reset();
+  std::vector<uint32_t> prompt(ids.begin(), ids.end());
+  prompt.insert(prompt.end(), gen.begin(), gen.end());
+  t0 = std::chrono::steady_clock::now();
+  const uint32_t got = m.load_prefix(path, prompt);
+  const double lms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
+  size_t tot = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    lg = m.step({gen[i]}, nullptr, true, false);
+    tot += ndiff(ref.data() + size_t(i) * m.vocab, lg, m.vocab);
+  }
+  printf("ptest: %u tokens, file %.1f MB, save %.0f ms, load %.0f ms, restored %u, %zu differing logits after load\n",
+         uint32_t(ids.size()), bytes / 1e6, sms, lms, got, tot);
+  return tot == 0 && got == ids.size() ? 0 : 1;
+}
+
+// rtest <ids> [chunk]: next-token logits after prefilling ids (<= 1024 tokens) as one chunk vs in `chunk`-token
+// chunks (default 200: every chunk after the first starts inside a 128-token block and is 129..255 rows, the case
+// whose compressor ring rows the old e5_hca_prep overwrote before e5_hca_compress read them)
+static int rtest(ernie55::Model& m, const std::vector<uint32_t>& ids, uint32_t chunk) {
+  if (ids.size() > ernie55::PREFILL_M || chunk == 0) { fprintf(stderr, "rtest: <= 1024 ids\n"); return 2; }
+  std::vector<float> one(m.vocab);
+  memcpy(one.data(), m.step(ids, nullptr, true, true), size_t(m.vocab) * 4);
+  m.reset();
+  const float* lg = nullptr;
+  for (size_t i = 0; i < ids.size(); i += chunk) {
+    const size_t e = std::min(ids.size(), i + chunk);
+    lg = m.step(std::vector<uint32_t>(ids.begin() + long(i), ids.begin() + long(e)), nullptr, e == ids.size(), true);
+  }
+  float md = 0.0f;
+  const size_t d = ndiff(one.data(), lg, m.vocab, &md);
+  printf("rtest %zu tokens, chunks of %u: %zu differing logits (max |diff| %.4g), argmax %u vs %u\n", ids.size(), chunk,
+         d, md, argmax(one.data(), m.vocab), argmax(lg, m.vocab));
+  return d == 0 ? 0 : 1;
+}
+
+// ltest <idsA> <idsB> [K]: two slots; K-row steps on each slot alone vs one joint step_lanes() of both
+static int ltest(ernie55::Model& m, const std::vector<uint32_t>& a, const std::vector<uint32_t>& b, uint32_t K) {
+  if (2 * K > ernie55::MAXM || a.size() <= K + 1 || b.size() <= K + 1) { fprintf(stderr, "ltest: 2K <= 16\n"); return 2; }
+  const int s1 = m.add_slot(std::min<uint32_t>(m.slots_[0].cap, uint32_t(b.size() + 4096) / 128u * 128u + 128u));
+  std::vector<uint32_t> ta(a.end() - K, a.end()), tb(b.end() - K, b.end());
+  double pms = 0;
+  m.use_slot(0);
+  prefill_fast(m, std::vector<uint32_t>(a.begin(), a.end() - K), 0, pms);
+  const uint32_t pa = m.pos;
+  m.use_slot(s1);
+  prefill_fast(m, std::vector<uint32_t>(b.begin(), b.end() - K), 0, pms);
+  const uint32_t pb = m.pos;
+  std::vector<float> ra(size_t(K) * m.vocab), rb(size_t(K) * m.vocab);
+  m.use_slot(0);
+  memcpy(ra.data(), m.step(ta, nullptr, true, false), ra.size() * 4);
+  m.truncate(pa);
+  m.use_slot(s1);
+  memcpy(rb.data(), m.step(tb, nullptr, true, false), rb.size() * 4);
+  m.truncate(pb);
+  m.use_slot(0);
+  const float* lg = m.step_lanes({{0, ta}, {s1, tb}}, nullptr);
+  float da = 0, db = 0;
+  const size_t na = ndiff(ra.data(), lg, ra.size(), &da);
+  const size_t nb = ndiff(rb.data(), lg + ra.size(), rb.size(), &db);
+  // and the rows of K = 1 each (2-row joint step vs 1-row steps go through different kernels; reported only)
+  printf("ltest K=%u: slot0 at %u: %zu differing logits (max %.3g); slot%d at %u: %zu differing (max %.3g)\n",
+         K, pa, na, da, s1, pb, nb, db);
+  return na == 0 && nb == 0 ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
@@ -439,7 +348,7 @@ int main(int argc, char** argv) {
     ernie55::Model m(pack, cap);
 
     if (mode == "serve") {
-      return run_serve(m);
+      return serve::run(m);
     }
 
     if (argc < 4) {
@@ -448,6 +357,18 @@ int main(int argc, char** argv) {
     }
     std::vector<uint32_t> ids;
     if (mode != "suite") ids = read_ids(argv[3]);
+
+    if (mode == "vtest") return vtest(m, ids, argc > 4 ? uint32_t(atoi(argv[4])) : 8u);
+    if (mode == "ctest") return ctest(m, ids, argc > 4 ? uint32_t(atoi(argv[4])) : 300u);
+    if (mode == "rtest") return rtest(m, ids, argc > 4 ? uint32_t(atoi(argv[4])) : 200u);
+    if (mode == "ptest") {
+      if (argc < 5) mtl::die("ptest needs <file>");
+      return ptest(m, ids, argv[4], argc > 5 ? uint32_t(atoi(argv[5])) : 64u);
+    }
+    if (mode == "ltest") {
+      if (argc < 5) mtl::die("ltest needs <idsB>");
+      return ltest(m, ids, read_ids(argv[4]), argc > 5 ? uint32_t(atoi(argv[5])) : 8u);
+    }
 
     if (mode == "score") {
       if (argc < 5) mtl::die("score needs <out_logits.f16>");

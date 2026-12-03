@@ -5,7 +5,7 @@ This document covers the Metal 4 implementation, memory budget, measured M5 Ultr
 ## Architecture Overview
 
 - **43 layers** (`H=4096`, 4-stream Sinkhorn mHC residual mixing with 20 Sinkhorn-Knopp iterations per sublayer):
-  - **37 HCA layers**: sliding-window attention (`win=1024`) + C128 compressed-KV memory (`cr=128`), 64 heads × 512 dim (`nope=448`, `rdim=64`), VHA + inverse RoPE (`8` output groups × `1024` rank).
+  - **37 HCA layers**: sliding-window attention (`win=128`, the pack manifest's `window` / config `sliding_window`; the 1,152-row ring is 128 + one 1,024-row prefill chunk) + C128 compressed-KV memory (`cr=128`), 64 heads × 512 dim (`nope=448`, `rdim=64`), VHA + inverse RoPE (`8` output groups × `1024` rank).
   - **6 DSA layers** (every 7th layer: L7, L14, L21, L28, L35, L42): DeepSeek-style sparse latent attention (`idx_topk=2048` + `win=128`), 64 heads, `kv8` (int8 symmetric per-64-dim latent + bf16 RoPE).
 - **FFN / MoE**:
   - **L0**: Dense SiTU-GLU MLP (`I=14336`, W8-g128).

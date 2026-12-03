@@ -273,7 +273,9 @@ _IGNORE_IDS = frozenset(x for x in (IM_END_ID, PAD_ID, THINK_OPEN_ID, THINK_END,
 STOPS = [x for x in (IM_END_ID, PAD_ID, 2, 8) if x is not None]
 STOPS = list(dict.fromkeys(STOPS))
 THINK_FORCE = ernie_tok.encode_segments([E_ENC._text("\n\n"), E_ENC._control(THINK_CLOSE)])
+THINK_UNCAPPED = 1 << 30  # thinking budget the engine never reaches
 EFFORTS = ("low", "medium", "high")
+SIDE_LANES = max(0, int(os.environ.get("E5_SIDE_LANES", "2") or 0))
 
 eng = EngineProc(
     [args.engine, args.pack, "serve"],
@@ -384,7 +386,7 @@ class _CommonTokShim:
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
-register_common_routes(app, eng, args.model_id, args.cap, lambda: 1, render, _CommonTokShim())
+register_common_routes(app, eng, args.model_id, args.cap, lambda: 1 + SIDE_LANES, render, _CommonTokShim())
 
 
 @app.post("/v1/chat/completions")
@@ -420,6 +422,9 @@ async def chat(request: Request):
     tools, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec
     budget = (tb if tb is not None else args.thinking_budget) if thinking else 0
+    if thinking and not budget:
+        # no cap: still tell the engine the reply opens in thinking (E5_MIN_THINK keeps </think> off the first tokens)
+        budget = THINK_UNCAPPED
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
     q: asyncio.Queue = asyncio.Queue()

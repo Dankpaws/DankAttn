@@ -165,6 +165,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   hadamard = man[@"hadamard"] ? [man[@"hadamard"] boolValue] : false;
 
   if (cap % 128) mtl::die("capacity must be a multiple of 128");
+  exact = dankattn::env_b("E5_EXACT", false);
   const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
   if (want_mtl4) C.track = true;
 
@@ -176,21 +177,57 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   if (!rs) mtl::die("residency set", err);
 
   NSArray* flist = man[@"files"];
+  NSDictionary* T = man[@"tensors"];
+  // Embedding offload: the table must start its shard and end on a page boundary, so the rest of the shard
+  // maps as its own GPU buffer and the table as plain page-cached memory.
+  int emb_file = -1;
+  size_t emb_len = 0;
+  if (!remote && dankattn::env_b("E5_EMBED_SSD", true)) {
+    NSDictionary* et = T[@"embed"];
+    const size_t pg = size_t(getpagesize());
+    const uint64_t eoff = [et[@"off"] unsignedLongLongValue], eb = [et[@"bytes"] unsignedLongLongValue];
+    if (et && eoff == 0 && eb > 0 && eb % pg == 0) {
+      emb_file = int([et[@"file"] unsignedIntValue]);
+      emb_len = size_t(eb);
+    }
+  }
   uint32_t fi = 0;
   for (NSString* f in flist) {
     std::string fn = [f UTF8String];
     mtl::check_pack_filename(fn);
     size_t len = 0;
     id<MTLBuffer> b = nil;
+    uint64_t base = 0;
     if (remote) {
       fprintf(stderr, "\rloading shard %u/%lu (%s)...", fi + 1, (unsigned long)[flist count], fn.c_str());
       b = http_get_buffer(C.dev, dir + "/" + fn, len);
+    } else if (int(fi) == emb_file) {
+      const std::string p = dir + "/" + fn;
+      const int fd = open(p.c_str(), O_RDONLY);
+      if (fd < 0) mtl::die(("open " + p).c_str());
+      struct stat st{};
+      if (fstat(fd, &st) != 0) mtl::die(("stat " + p).c_str());
+      const size_t sz = size_t(st.st_size), pg = size_t(getpagesize());
+      if (sz <= emb_len) mtl::die("embed shard has nothing after the table");
+      void* eh = mmap(nullptr, emb_len, PROT_READ, MAP_SHARED, fd, 0);
+      const size_t rest = sz - emb_len, msz = (rest + pg - 1) & ~(pg - 1);
+      void* gp = mmap(nullptr, msz, PROT_READ, MAP_SHARED, fd, off_t(emb_len));
+      close(fd);
+      if (eh == MAP_FAILED || gp == MAP_FAILED) mtl::die(("mmap " + p).c_str());
+      embed_host = (const uint8_t*)eh;
+      embed_host_bytes = emb_len;
+      b = [C.dev newBufferWithBytesNoCopy:gp length:msz options:MTLResourceStorageModeShared
+                              deallocator:^(void* q, NSUInteger l) { munmap(q, l); }];
+      if (!b) mtl::die(("metal mmap buffer " + p).c_str());
+      len = rest;
+      base = emb_len;
     } else {
       std::string p = dir + "/" + fn;
       b = dankattn::mmap_file(C.dev, p, len, MAP_SHARED);
     }
     [rs addAllocation:b];
     files.push_back(b);
+    file_base.push_back(base);
     mapped_bytes += len;
     fi++;
   }
@@ -203,14 +240,21 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     mtl4.add_residency_set(rs);
   }
 
-  NSDictionary* T = man[@"tensors"];
+  // tensor offsets are file offsets; a GPU buffer may start past an offloaded embedding table
+  auto rebase = [&](uint32_t file, uint64_t off, const std::string& name) -> uint64_t {
+    if (file < file_base.size()) {
+      if (off < file_base[file]) mtl::die(("tensor inside the offloaded embedding range: " + name).c_str());
+      return off - file_base[file];
+    }
+    return off;
+  };
   auto lin = [&](const std::string& name, uint32_t slots = 1) {
     NSDictionary* t = T[@(name.c_str())];
     if (!t) mtl::die(("missing tensor " + name).c_str());
     Lin l;
-    l.woff = [t[@"off"] unsignedLongLongValue];
+    l.woff = rebase([t[@"file"] unsignedIntValue], [t[@"off"] unsignedLongLongValue], name);
     l.w = mtl::checked_file(files, [t[@"file"] unsignedIntValue], l.woff, 0, name);
-    l.soff = [t[@"soff"] unsignedLongLongValue];
+    l.soff = rebase([t[@"sfile"] unsignedIntValue], [t[@"soff"] unsignedLongLongValue], name + ".scales");
     l.s = mtl::checked_file(files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
     l.N = [t[@"N"] unsignedIntValue];
     l.K = [t[@"K"] unsignedIntValue];
@@ -224,13 +268,13 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     NSDictionary* t = T[@(name.c_str())];
     if (!t) mtl::die(("missing tensor " + name).c_str());
     Raw r;
-    r.off = [t[@"off"] unsignedLongLongValue];
+    r.off = rebase([t[@"file"] unsignedIntValue], [t[@"off"] unsignedLongLongValue], name);
     r.bytes = [t[@"bytes"] unsignedLongLongValue];
     r.b = mtl::checked_file(files, [t[@"file"] unsignedIntValue], r.off, r.bytes, name);
     return r;
   };
 
-  embed = raw("embed");
+  if (!embed_host) embed = raw("embed");
   hch_fn = raw("hch.fn");
   hch_base = raw("hch.base");
   hch_scale = raw("hch.scale");
@@ -268,11 +312,6 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       l.comp_norm = raw(p + ".attn.comp_norm");
       l.wo_a = lin(p + ".attn.wo_a", o_groups);
       l.wo_b = lin(p + ".attn.wo_b");
-
-      l.hca_comp_cache = C.buf(size_t(cap / 128) * 512 * 2);
-      l.hca_swa_kv = C.buf(size_t(HCA_RING) * 512 * 2);
-      l.hca_comp_kv = C.buf(size_t(COMP_RING) * 512 * 4);
-      l.hca_comp_sc = C.buf(size_t(COMP_RING) * 512 * 4);
     } else {
       l.qa_norm = raw(p + ".attn.qa_norm");
       l.kva_norm = raw(p + ".attn.kva_norm");
@@ -281,9 +320,6 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       l.kb = lin(p + ".attn.kb", nh);
       l.vb = lin(p + ".attn.vb", nh);
       l.attn_o = lin(p + ".attn.o");
-
-      l.dsa_lat_q8 = C.buf(size_t(cap) * 672);
-      l.dsa_idx_k8 = C.buf(size_t(cap) * 136);
     }
 
     if (!l.is_moe) {
@@ -298,6 +334,27 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       l.moe_dn = lin(p + ".moe.dn", topk);
       l.moe_out = lin(p + ".moe.out");
     }
+  }
+
+  // Slot 0: this conversation's per-position and ring state
+  slots_.resize(1);
+  {
+    Slot& s = slots_[0];
+    s.cap = cap;
+    s.comp_cache.assign(nL, nil); s.swa_kv.assign(nL, nil); s.comp_kv.assign(nL, nil); s.comp_sc.assign(nL, nil);
+    s.lat_q8.assign(nL, nil); s.idx_k8.assign(nL, nil);
+    for (uint32_t i = 0; i < nL; i++) {
+      if (!L[i].is_dsa) {
+        s.comp_cache[i] = C.buf(size_t(cap / 128) * 512 * 2);
+        s.swa_kv[i] = C.buf(size_t(HCA_RING) * 512 * 2);
+        s.comp_kv[i] = C.buf(size_t(COMP_RING) * 512 * 4);
+        s.comp_sc[i] = C.buf(size_t(COMP_RING) * 512 * 4);
+      } else {
+        s.lat_q8[i] = C.buf(size_t(cap) * 672);
+        s.idx_k8[i] = C.buf(size_t(cap) * 136);
+      }
+    }
+    bind_slot_layers(0);
   }
 
   // Build RoPE tables (HCA YaRN + DSA plain)
@@ -347,7 +404,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   // Scratch buffers (sized for PREFILL_M=640; alias big_c with mmpart when !hadamard to save 42 MB!)
   ids_buf = C.buf(PREFILL_M * 4);
   h_buf = C.buf(size_t(PREFILL_M) * HC * H * 4);
-  h_tmp = C.buf(size_t(8) * HC * H * 4);
+  h_tmp = C.buf(size_t(MAXM) * HC * H * 4);
   post_buf = C.buf(size_t(PREFILL_M) * HC * 4);
   comb_buf = C.buf(size_t(PREFILL_M) * HC * HC * 4);
   x_f32 = nil;  // unused (removed dead write)
@@ -384,6 +441,13 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   counters = C.buf(65536 * 4);
   memset([counters contents], 0, 65536 * 4);
   logits_buf = C.buf(size_t(MAXM) * vocab * 4);
+  row_lane_b = C.buf(MAXM * 4);
+  row_pos_b = C.buf(MAXM * 4);
+  if (embed_host) {
+    emb_rows = C.buf(size_t(PREFILL_M) * H * 2);
+    iota_buf = C.buf(PREFILL_M * 4);
+    for (uint32_t i = 0; i < PREFILL_M; i++) ((uint32_t*)[iota_buf contents])[i] = i;
+  }
 
   state_bytes = C.allocated - alloc0;
   if (want_mtl4) {
@@ -398,9 +462,10 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   e5_src = mtl::slurp((root + "/engine/kernels/ernie55.metal").c_str());
 
   double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
-  fprintf(stderr, "ernie55 loaded: %u layers, cap=%u, weights=%.2f GiB, state=%.2f GiB (%.0f ms)\n",
+  fprintf(stderr, "ernie55 loaded: %u layers, cap=%u, weights=%.2f GiB, state=%.2f GiB%s (%.0f ms)\n",
           nL, cap, mapped_bytes / double(1024.0 * 1024 * 1024),
-          state_bytes / double(1024.0 * 1024 * 1024), ms);
+          state_bytes / double(1024.0 * 1024 * 1024),
+          embed_host ? ", embedding table page-cached (E5_EMBED_SSD)" : "", ms);
   mtl::check_wired_limit(mapped_bytes + C.allocated, C.dev);
 }
 
@@ -555,7 +620,7 @@ void Model::dispatch_mm(id<MTLComputeCommandEncoder> e, const Lin& w, id<MTLBuff
                         uint32_t epi, id<MTLBuffer> E0, uint32_t R,
                         id<MTLBuffer> E1, uint32_t epi_H, uint32_t epi_HC) {
   static const bool no_mm1 = getenv("E5_NO_MM1") && atoi(getenv("E5_NO_MM1")) != 0;
-  if (M == 1u && !no_mm1 && epi == 0u) {
+  if (M == 1u && !no_mm1 && epi == 0u && !exact) {
     dispatch_mm1(e, w, X, Y, sl, 0, nz, xstride_u4, ystride_f32);
     return;
   }
@@ -710,13 +775,47 @@ void Model::dispatch_mmpg_moe(id<MTLComputeCommandEncoder> e, const Lin& w, id<M
 
 const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
                          bool need_logits, bool last_only) {
+  const float* r = run_step(toks, gpu_ms, need_logits, last_only, nullptr);
+  history.insert(history.end(), toks.begin(), toks.end());
+  return r;
+}
+
+void Model::gather_embed(const uint32_t* ids, uint32_t M) {
+  uint8_t* dst = (uint8_t*)[emb_rows contents];
+  const size_t row = size_t(H) * 2;
+  auto one = [&](size_t i) {
+    const size_t off = size_t(ids[i]) * row;
+    if (off + row > embed_host_bytes) mtl::die("token id outside the embedding table");
+    memcpy(dst + i * row, embed_host + off, row);
+  };
+  if (M >= 64) {
+    dispatch_apply(M, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) { one(i); });
+  } else {
+    for (uint32_t i = 0; i < M; i++) one(i);
+  }
+}
+
+const float* Model::run_step(const std::vector<uint32_t>& toks, double* gpu_ms,
+                             bool need_logits, bool last_only, const LaneRows* lanes) {
   mtl::last_use() = mtl::now_s();
   const uint32_t M = uint32_t(toks.size());
+  const bool LN = lanes != nullptr;
   if (M == 0 || M > PREFILL_M) mtl::die("step M out of range");
   if (need_logits && !last_only && M > MAXM) mtl::die("all_logits requires M <= MAXM");
-  if (pos + M > cap) mtl::die("context capacity exceeded");
+  if (LN && (M < 2 || M > MAXM || !need_logits || last_only)) mtl::die("step_lanes: 2..MAXM rows, all logits");
+  if (!LN && pos + M > cap) mtl::die("context capacity exceeded");
   const uint32_t rb = (M + 15) / 16;
   memcpy([ids_buf contents], toks.data(), M * 4);
+  // position of row r, and the largest row position (host-side sizing of attention / indexer grids)
+  auto rowpos = [&](uint32_t r) -> uint32_t { return LN ? lanes->pos_of_row[r] : pos + r; };
+  uint32_t pmax = pos + M - 1;
+  if (LN) {
+    pmax = 0;
+    for (uint32_t r = 0; r < M; r++) pmax = std::max(pmax, lanes->pos_of_row[r]);
+    memcpy([row_lane_b contents], lanes->slot_of_row.data(), M * 4);
+    memcpy([row_pos_b contents], lanes->pos_of_row.data(), M * 4);
+  }
+  if (embed_host) gather_embed(toks.data(), M);
 
   static const int prof = getenv("E5_PROF") ? atoi(getenv("E5_PROF")) : 0;
   const bool use_m4 = mtl4.enabled;
@@ -730,6 +829,21 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
 
   static const bool no_barr = getenv("E5_NO_BARR") && atoi(getenv("E5_NO_BARR")) != 0;
   auto barr = [&]() { if (!no_barr) [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+  // lane-aware kernels: the LANES pipeline plus lane table / row lane / row position at buffers 20..22
+  auto LP = [&](const char* fn) { return LN ? e5_pipe_lanes(fn) : e5_pipe(fn); };
+  auto lane_bind = [&](uint32_t lid) {
+    if (!LN) return;
+    [e setBuffer:lane_tab[lid] offset:0 atIndex:20];
+    [e setBuffer:row_lane_b offset:0 atIndex:21];
+    [e setBuffer:row_pos_b offset:0 atIndex:22];
+  };
+  if (LN && !use_m4) {
+    // Metal 3: buffers reached only through the lane tables must be made resident explicitly
+    for (const Slot& sl : slots_)
+      for (uint32_t i = 0; i < nL; i++)
+        for (id<MTLBuffer> b : {sl.comp_cache[i], sl.swa_kv[i], sl.comp_kv[i], sl.comp_sc[i], sl.lat_q8[i], sl.idx_k8[i]})
+          if (b) [e useResource:b usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+  }
   auto flush_cb = [&]() {
     if (use_m4) {
       e = mtl4.flush();
@@ -759,11 +873,13 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
   auto dispatch_mhc = [&](uint32_t m_rows, uint32_t inject, uint32_t mode,
                           const Raw& fn, const Raw& base, const Raw& scale, const Raw& nw,
                           size_t row_off = 0u) {
-    const uint32_t npart = (m_rows <= 8u) ? 8u : 16u;
+    // E5_EXACT: every decode / verify shape (1..MAXM rows) takes the same per-row path
+    const bool small = exact ? (m_rows <= MAXM) : (m_rows <= 8u);
+    const uint32_t npart = small ? 8u : 16u;
     struct { uint32_t M, H, inject, mode, sk_iters, npart; float eps, hc_eps; } ma{
       m_rows, H, inject, mode, sk_iters, npart, eps, hc_eps
     };
-    if (m_rows <= 8u) {
+    if (small) {
       // 64-TG (M=1 exact 1.0 wave!) split-H x split-mix mHC (8 K-chunks x 8 mix-groups of 3 mixes, npart=8)
       id<MTLBuffer> h_in = h_cur;
       id<MTLBuffer> h_out = inject ? (h_cur == h_buf ? h_tmp : h_buf) : h_cur;
@@ -827,8 +943,13 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
   {
     struct { uint32_t M, H, HC; } ea{M, H, HC};
     [e setComputePipelineState:e5_pipe("e5_embed")];
-    [e setBuffer:ids_buf offset:0 atIndex:0];
-    [e setBuffer:embed.b offset:embed.off atIndex:1];
+    if (embed_host) {
+      [e setBuffer:iota_buf offset:0 atIndex:0];
+      [e setBuffer:emb_rows offset:0 atIndex:1];
+    } else {
+      [e setBuffer:ids_buf offset:0 atIndex:0];
+      [e setBuffer:embed.b offset:embed.off atIndex:1];
+    }
     [e setBuffer:h_buf offset:0 atIndex:2];
     [e setBytes:&ea length:sizeof(ea) atIndex:3];
     [e dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -853,7 +974,9 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
         struct { uint32_t M, p0, ring, cr, nope, rdim, comp_ring, use_tmp; float eps; } pa{
           M, pos, HCA_RING, 128u, nope, rdim, COMP_RING, use_tmp, eps
         };
-        [e setComputePipelineState:e5_pipe(M == 1u ? "e5_hca_prep_m1" : "e5_hca_prep")];
+        const bool m1 = (M == 1u && !exact);
+        [e setComputePipelineState:(m1 ? e5_pipe("e5_hca_prep_m1") : LP("e5_hca_prep"))];
+        lane_bind(lid);
         [e setBuffer:big_a offset:0 atIndex:0];
         [e setBuffer:l.q_norm.b offset:l.q_norm.off atIndex:1];
         [e setBuffer:l.kv_norm.b offset:l.kv_norm.off atIndex:2];
@@ -865,37 +988,63 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
         [e setBuffer:l.hca_comp_kv offset:0 atIndex:8];
         [e setBuffer:l.hca_comp_sc offset:0 atIndex:9];
         [e setBytes:&pa length:sizeof(pa) atIndex:10];
-        if (M != 1u) {
+        if (!m1) {
           [e setBuffer:comp_kv_tmp offset:0 atIndex:11];
           [e setBuffer:comp_sc_tmp offset:0 atIndex:12];
         }
-        if (M == 1u) {
+        if (m1) {
           [e dispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
           [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         barr();
       }
-      // Check if any 128-token block completed in [pos, pos+M-1]
-      uint32_t b_start = pos / 128;
-      uint32_t b_end = (pos + M) / 128;
-      if (b_end > b_start) {
-        const uint32_t use_tmp = (M > 128u) ? 1u : 0u;
+      // Compress every 128-token block completed in [p0, p0 + rows) of each slot segment
+      auto compress_seg = [&](id<MTLBuffer> ckv, id<MTLBuffer> csc, id<MTLBuffer> ccache, uint32_t p0, uint32_t rows) {
+        const uint32_t b_start = p0 / 128, b_end = (p0 + rows) / 128;
+        if (b_end <= b_start) return;
+        const uint32_t use_tmp = (rows > 128u) ? 1u : 0u;
         struct { uint32_t b0, ring, cr, nope, rdim, p0, use_tmp; float eps; } ca{
-          b_start, COMP_RING, 128u, nope, rdim, pos, use_tmp, eps
+          b_start, COMP_RING, 128u, nope, rdim, p0, use_tmp, eps
         };
         [e setComputePipelineState:e5_pipe("e5_hca_compress")];
-        [e setBuffer:l.hca_comp_kv offset:0 atIndex:0];
-        [e setBuffer:l.hca_comp_sc offset:0 atIndex:1];
+        [e setBuffer:ckv offset:0 atIndex:0];
+        [e setBuffer:csc offset:0 atIndex:1];
         [e setBuffer:l.comp_norm.b offset:l.comp_norm.off atIndex:2];
         [e setBuffer:cos_hca offset:0 atIndex:3];
         [e setBuffer:sin_hca offset:0 atIndex:4];
-        [e setBuffer:l.hca_comp_cache offset:0 atIndex:5];
+        [e setBuffer:ccache offset:0 atIndex:5];
         [e setBytes:&ca length:sizeof(ca) atIndex:6];
         [e setBuffer:comp_kv_tmp offset:0 atIndex:7];
         [e setBuffer:comp_sc_tmp offset:0 atIndex:8];
         [e dispatchThreadgroups:MTLSizeMake(b_end - b_start, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-        if (!use_m4) barr();  // independent of attn_qb (frag_a -> big_a); synchronized by barr() after attn_qb
+      };
+      if (LN) {
+        for (const auto& sg : lanes->segs) {
+          const Slot& sl = slots_[sg.first];
+          const uint32_t p0 = lanes->pos_of_row[sg.second.first];
+          compress_seg(sl.comp_kv[lid], sl.comp_sc[lid], sl.comp_cache[lid], p0, sg.second.second);
+        }
+        if (!use_m4) barr();
+      } else {
+        const bool any = (pos + M) / 128 > pos / 128;
+        compress_seg(l.hca_comp_kv, l.hca_comp_sc, l.hca_comp_cache, pos, M);
+        if (M > 128u) {
+          // chunk scratch -> compressor ring (its last COMP_RING rows), after the compressor read the ring
+          if (any) barr();
+          const uint32_t start = std::max(pos, pos + M > COMP_RING ? pos + M - COMP_RING : 0u);
+          struct { uint32_t p0, start, ring; } sa{pos, start, COMP_RING};
+          [e setComputePipelineState:e5_pipe("e5_comp_ring_store")];
+          [e setBuffer:comp_kv_tmp offset:0 atIndex:0];
+          [e setBuffer:comp_sc_tmp offset:0 atIndex:1];
+          [e setBuffer:l.hca_comp_kv offset:0 atIndex:2];
+          [e setBuffer:l.hca_comp_sc offset:0 atIndex:3];
+          [e setBytes:&sa length:sizeof(sa) atIndex:4];
+          [e dispatchThreads:MTLSizeMake(512, pos + M - start, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          if (!use_m4) barr();
+        } else if (any && !use_m4) {
+          barr();  // independent of attn_qb (frag_a -> big_a); synchronized by barr() after attn_qb
+        }
       }
       mark("hca_prep", 2);
       // attn_qb: frag_a [M, 1024] -> big_a [M, 40960] = q(32768) | gate(8192)
@@ -904,9 +1053,11 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
       mark("hca_qb", 2);
       // q_norm + RoPE -> big_b [M, 64, 512] (fused into e5_hca_attn_m1 when M == 1!)
       static const bool old_attn_hca = getenv("E5_OLD_ATTN") && atoi(getenv("E5_OLD_ATTN")) != 0;
-      if (old_attn_hca || M != 1u) {
+      const bool hca_m1 = (M == 1u && !exact);
+      if (old_attn_hca || !hca_m1) {
         struct { uint32_t M, p0, nh, hd, nope, rdim, stride; float eps; } qa{M, pos, nh, hd, nope, rdim, 40960u, eps};
-        [e setComputePipelineState:e5_pipe("e5_hca_qnorm_rope")];
+        [e setComputePipelineState:LP("e5_hca_qnorm_rope")];
+        lane_bind(lid);
         [e setBuffer:big_a offset:0 atIndex:0];
         [e setBuffer:cos_hca offset:0 atIndex:1];
         [e setBuffer:sin_hca offset:0 atIndex:2];
@@ -918,8 +1069,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
       // HCA attention -> mmpart [M, 32768] f32
       mark("hca_qnorm", 1);
       {
-        const uint32_t approx_ntot = (pos + M) / 128u + std::min(pos + M, win);
-        if (!old_attn_hca && M == 1u) {
+        const uint32_t approx_ntot = (pmax + 1u) / 128u + std::min(pmax + 1u, win);
+        if (!old_attn_hca && hca_m1) {
           // Dedicated 1-pass M=1 HCA attention with FUSED Q-RMSNorm + RoPE (reads big_a directly!)
           struct { uint32_t M, p0, nh, hd, cr, win, ring, nope, rdim; float scale, eps; } aa{
             1u, pos, nh, hd, 128u, win, HCA_RING, nope, rdim, 1.0f / std::sqrt(float(hd)), eps
@@ -935,12 +1086,13 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
           [e setBuffer:sin_hca offset:0 atIndex:7];
           [e dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           barr();
-        } else if (!old_attn_hca && M <= 8u && approx_ntot >= 64u) {
-          const uint32_t S = std::min(std::max(2u, 16u / M), std::max(2u, (approx_ntot + 31u) / 32u));
+        } else if (!old_attn_hca && ((exact && M <= MAXM) || (M <= 8u && approx_ntot >= 64u))) {
+          const uint32_t S = exact ? EXACT_S : std::min(std::max(2u, 16u / M), std::max(2u, (approx_ntot + 31u) / 32u));
           struct { uint32_t M, p0, nh, hd, cr, win, ring, S; float scale; } aa{
             M, pos, nh, hd, 128u, win, HCA_RING, S, 1.0f / std::sqrt(float(hd))
           };
-          [e setComputePipelineState:e5_pipe("e5_hca_attn_mma_split")];
+          [e setComputePipelineState:LP("e5_hca_attn_mma_split")];
+          lane_bind(lid);
           [e setBuffer:big_b offset:0 atIndex:0];
           [e setBuffer:l.hca_comp_cache offset:0 atIndex:1];
           [e setBuffer:l.hca_swa_kv offset:0 atIndex:2];
@@ -957,7 +1109,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
           barr();
         } else {
           struct { uint32_t M, p0, nh, hd, cr, win, ring; float scale; } aa{M, pos, nh, hd, 128u, win, HCA_RING, 1.0f / std::sqrt(float(hd))};
-          [e setComputePipelineState:e5_pipe(old_attn_hca ? "e5_hca_attn" : "e5_hca_attn_mma")];
+          [e setComputePipelineState:(old_attn_hca ? e5_pipe("e5_hca_attn") : LP("e5_hca_attn_mma"))];
+          lane_bind(lid);
           [e setBuffer:big_b offset:0 atIndex:0];
           [e setBuffer:l.hca_comp_cache offset:0 atIndex:1];
           [e setBuffer:l.hca_swa_kv offset:0 atIndex:2];
@@ -975,7 +1128,7 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
         struct { uint32_t M, p0, nh, hd, nope, rdim, n_groups, g_stride_bf16; } va{
           M, pos, nh, hd, nope, rdim, o_groups, g_stride_bf16
         };
-        if (M == 1u) {
+        if (M == 1u && !exact) {
           [e setComputePipelineState:e5_pipe("e5_hca_vha_invrope_m1")];
           [e setBuffer:mmpart offset:0 atIndex:0];
           [e setBuffer:l.vha_m.b offset:l.vha_m.off atIndex:1];
@@ -985,7 +1138,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
           [e setBytes:&va length:sizeof(va) atIndex:5];
           [e dispatchThreadgroups:MTLSizeMake(4u, 16u, 1u) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
-          [e setComputePipelineState:e5_pipe("e5_hca_vha_invrope_mma")];
+          [e setComputePipelineState:LP("e5_hca_vha_invrope_mma")];
+          lane_bind(lid);
           [e setBuffer:mmpart offset:0 atIndex:0];
           [e setBuffer:l.vha_m.b offset:l.vha_m.off atIndex:1];
           [e setBuffer:cos_hca offset:0 atIndex:2];
@@ -999,7 +1153,7 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
       mark("hca_vha", 2);
       // Grouped wo_a + gate*sigm + frag_a pack (fused in mm1 for M==1, fused EPI=5 in mmpg for M>MAXM)
       static const bool no_mm1_hca = getenv("E5_NO_MM1") && atoi(getenv("E5_NO_MM1")) != 0;
-      if (M == 1u && !no_mm1_hca) {
+      if (M == 1u && !no_mm1_hca && !exact) {
         dispatch_mm1(e, l.wo_a, frag_b, frag_a, slots_buf, 0, o_groups, g_stride_bf16 / 8, 1024u,
                      1u, big_a, 32768u * 4u);
         barr();
@@ -1021,7 +1175,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
       // dsa_prep: writes qc_frag (frag_a), dsa_lat_q8, dsa_idx_k8, idx_w
       {
         struct { uint32_t M, p0, cap; float eps; } pa{M, pos, cap, eps};
-        [e setComputePipelineState:e5_pipe("e5_dsa_prep")];
+        [e setComputePipelineState:LP("e5_dsa_prep")];
+        lane_bind(lid);
         [e setBuffer:big_a offset:0 atIndex:0];
         [e setBuffer:l.qa_norm.b offset:l.qa_norm.off atIndex:1];
         [e setBuffer:l.kva_norm.b offset:l.kva_norm.off atIndex:2];
@@ -1044,7 +1199,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
       const uint32_t kb_gstride_bf16 = rb * (192u / 32u) * 512u;
       {
         struct { uint32_t M, p0, kb_gstride_bf16; } qa{M, pos, kb_gstride_bf16};
-        [e setComputePipelineState:e5_pipe("e5_dsa_q_prep")];
+        [e setComputePipelineState:LP("e5_dsa_q_prep")];
+        lane_bind(lid);
         [e setBuffer:big_a offset:0 atIndex:0];
         [e setBuffer:cos_mla offset:0 atIndex:1];
         [e setBuffer:sin_mla offset:0 atIndex:2];
@@ -1062,9 +1218,11 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
         for (uint32_t r0 = 0; r0 < M; r0 += IDX_SUB) {
           const uint32_t rM = std::min(IDX_SUB, M - r0);
           struct { uint32_t M, p0, win, topk, cap, row0; } ia{rM, pos, win, idx_topk, cap, r0};
-          uint32_t max_n_idx = (pos + r0 + rM > win) ? (pos + r0 + rM - win) : 0u;
+          uint32_t prow = 0;
+          for (uint32_t r = r0; r < r0 + rM; r++) prow = std::max(prow, rowpos(r));
+          uint32_t max_n_idx = (prow + 1u > win) ? (prow + 1u - win) : 0u;
           if (max_n_idx > idx_topk) {
-            if (old_attn) {
+            if (old_attn && !LN) {
               [e setComputePipelineState:e5_pipe("e5_dsa_idx_score")];
               [e setBuffer:iq_h offset:size_t(r0) * 64 * 128 * 4 atIndex:0];
               [e setBuffer:idx_w offset:size_t(r0) * 64 * 4 atIndex:1];
@@ -1073,7 +1231,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
               [e setBytes:&ia length:sizeof(ia) atIndex:4];
               [e dispatchThreads:MTLSizeMake(max_n_idx, rM, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             } else {
-              [e setComputePipelineState:e5_pipe("e5_dsa_idx_score_mma")];
+              [e setComputePipelineState:LP("e5_dsa_idx_score_mma")];
+              lane_bind(lid);
               [e setBuffer:iq_h offset:0 atIndex:0];
               [e setBuffer:idx_w offset:0 atIndex:1];
               [e setBuffer:l.dsa_idx_k8 offset:0 atIndex:2];
@@ -1083,7 +1242,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
             }
             barr();
           }
-          [e setComputePipelineState:e5_pipe("e5_dsa_idx_topk")];
+          [e setComputePipelineState:LP("e5_dsa_idx_topk")];
+          lane_bind(lid);
           [e setBuffer:idx_sc offset:0 atIndex:0];
           [e setBuffer:idx_sel offset:0 atIndex:1];
           [e setBuffer:idx_len offset:0 atIndex:2];
@@ -1101,12 +1261,13 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
       const uint32_t vb_gstride_bf16 = rb * (512u / 32u) * 512u;
       {
         static const bool old_attn = getenv("E5_OLD_ATTN") && atoi(getenv("E5_OLD_ATTN")) != 0;
-        if (!old_attn && M <= 8u && (pos + M) >= 512) {
-          const uint32_t S = (M == 1u) ? 16u : ((M <= 4u) ? 8u : 4u);
+        if (!old_attn && ((exact && M <= MAXM) || (M <= 8u && (pmax + 1u) >= 512))) {
+          const uint32_t S = exact ? EXACT_S : ((M == 1u) ? 16u : ((M <= 4u) ? 8u : 4u));
           struct { uint32_t M, topk_win, qabs_gstride, vb_gstride_bf16, S; float scale; } da{
             M, idx_topk + win, M * 512u, vb_gstride_bf16, S, 1.0f / std::sqrt(256.0f)
           };
-          [e setComputePipelineState:e5_pipe("e5_dsa_attn_mma_split")];
+          [e setComputePipelineState:LP("e5_dsa_attn_mma_split")];
+          lane_bind(lid);
           [e setBuffer:big_b offset:0 atIndex:0];
           [e setBuffer:q_rope offset:0 atIndex:1];
           [e setBuffer:l.dsa_lat_q8 offset:0 atIndex:2];
@@ -1127,7 +1288,8 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
           struct { uint32_t M, topk_win, qabs_gstride, vb_gstride_bf16; float scale; } da{
             M, idx_topk + win, M * 512u, vb_gstride_bf16, 1.0f / std::sqrt(256.0f)
           };
-          [e setComputePipelineState:e5_pipe(old_attn ? "e5_dsa_attn" : "e5_dsa_attn_mma")];
+          [e setComputePipelineState:((old_attn && !LN) ? e5_pipe("e5_dsa_attn") : LP("e5_dsa_attn_mma"))];
+          lane_bind(lid);
           [e setBuffer:big_b offset:0 atIndex:0];
           [e setBuffer:q_rope offset:0 atIndex:1];
           [e setBuffer:l.dsa_lat_q8 offset:0 atIndex:2];
@@ -1197,7 +1359,7 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
       // Router top-10 (fused with fc1 -> frag_a pack for M == 1)
       {
         struct { uint32_t M, E, topk; } ra{M, E, topk};
-        if (M == 1) {
+        if (M == 1 && !exact) {
           [e setComputePipelineState:e5_pipe("e5_route_topk_pack_m1")];
           [e setBuffer:big_a offset:0 atIndex:0];
           [e setBuffer:l.moe_bias.b offset:l.moe_bias.off atIndex:1];
@@ -1221,7 +1383,7 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
         }
       }
       mark("moe_route", 2);
-      if (M == 1) {
+      if (M == 1 && !exact) {
         mark("moe_in");
         // Fast single-token decode path (mm1 SIMD matvec grouped, nz=10; frag_a already packed)
         static const bool no_mm1 = getenv("E5_NO_MM1") && atoi(getenv("E5_NO_MM1")) != 0;
@@ -1457,7 +1619,7 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
     } else if (gpu_ms) {
       *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((dankattn::host_now() - m4_t0) * 1e3);
     }
-    pos += M;
+    if (!LN) pos += M;
     return need_logits ? (const float*)[logits_buf contents] : nullptr;
   }
 
@@ -1488,8 +1650,348 @@ const float* Model::step(const std::vector<uint32_t>& toks, double* gpu_ms,
     }
   }
 
-  pos += M;
+  if (!LN) pos += M;
   return need_logits ? (const float*)[logits_buf contents] : nullptr;
+}
+
+// ------------------------------------------------------------------ slots, rollback, checkpoints
+
+void Model::bind_slot_layers(int i) {
+  Slot& s = slots_[size_t(i)];
+  for (uint32_t k = 0; k < nL; k++) {
+    L[k].hca_comp_cache = s.comp_cache[k];
+    L[k].hca_swa_kv = s.swa_kv[k];
+    L[k].hca_comp_kv = s.comp_kv[k];
+    L[k].hca_comp_sc = s.comp_sc[k];
+    L[k].dsa_lat_q8 = s.lat_q8[k];
+    L[k].dsa_idx_k8 = s.idx_k8[k];
+  }
+}
+
+size_t Model::slot_state_bytes(uint32_t c) const {
+  size_t b = 0;
+  for (uint32_t i = 0; i < nL; i++)
+    b += L[i].is_dsa ? size_t(c) * (672 + 136)
+                     : size_t(c / 128) * 1024 + size_t(HCA_RING) * 1024 + size_t(COMP_RING) * 4096;
+  return b;
+}
+
+int Model::add_slot(uint32_t c) {
+  if (c == 0 || c % 128 || c > slots_[0].cap) mtl::die("add_slot: capacity must be a multiple of 128 and <= slot 0's");
+  Slot s;
+  s.cap = c;
+  s.comp_cache.assign(nL, nil); s.swa_kv.assign(nL, nil); s.comp_kv.assign(nL, nil); s.comp_sc.assign(nL, nil);
+  s.lat_q8.assign(nL, nil); s.idx_k8.assign(nL, nil);
+  std::vector<id<MTLBuffer>> made;
+  for (uint32_t i = 0; i < nL; i++) {
+    if (!L[i].is_dsa) {
+      made.push_back(s.comp_cache[i] = C.buf(size_t(c / 128) * 512 * 2));
+      made.push_back(s.swa_kv[i] = C.buf(size_t(HCA_RING) * 512 * 2));
+      made.push_back(s.comp_kv[i] = C.buf(size_t(COMP_RING) * 512 * 4));
+      made.push_back(s.comp_sc[i] = C.buf(size_t(COMP_RING) * 512 * 4));
+    } else {
+      made.push_back(s.lat_q8[i] = C.buf(size_t(c) * 672));
+      made.push_back(s.idx_k8[i] = C.buf(size_t(c) * 136));
+    }
+  }
+  if (mtl4.enabled) mtl4.add_buffers(made);
+  slots_.push_back(std::move(s));
+  if (!lane_tab.empty()) rebuild_lane_tables();
+  return int(slots_.size()) - 1;
+}
+
+void Model::use_slot(int i) {
+  if (i == cur_slot) return;
+  if (i < 0 || i >= int(slots_.size())) mtl::die("use_slot: no such slot");
+  if (mtl4.enabled) mtl4.wait_pending();
+  Slot& o = slots_[size_t(cur_slot)];
+  o.pos = pos; o.swa_floor = swa_floor; o.comp_floor = comp_floor;
+  o.history.swap(history); o.ckpts.swap(ckpts);
+  Slot& n = slots_[size_t(i)];
+  cap = n.cap; pos = n.pos; swa_floor = n.swa_floor; comp_floor = n.comp_floor;
+  history.swap(n.history); ckpts.swap(n.ckpts);
+  bind_slot_layers(i);
+  cur_slot = i;
+}
+
+uint32_t Model::common_with(int i, const std::vector<uint32_t>& prompt) const {
+  const std::vector<uint32_t>& h = (i == cur_slot) ? history : slots_[size_t(i)].history;
+  uint32_t c = 0;
+  while (c < h.size() && c < prompt.size() && h[c] == prompt[c]) c++;
+  return c;
+}
+
+void Model::truncate(uint32_t n) {
+  if (mtl4.enabled) mtl4.wait_pending();
+  if (n >= pos) return;
+  if (!can_truncate(n)) mtl::die("truncate: past the rings (needs a checkpoint or a re-prefill)");
+  // ring rows written for positions >= n are stale now; only rows written before the old end stay valid
+  swa_floor = std::max(swa_floor, pos > HCA_RING ? pos - HCA_RING : 0u);
+  comp_floor = std::max(comp_floor, pos > COMP_RING ? pos - COMP_RING : 0u);
+  pos = n;
+  history.resize(n);
+  while (!ckpts.empty() && ckpts.back().pos > n) ckpts.pop_back();
+}
+
+size_t Model::ckpt_bytes(uint32_t p) const {
+  const uint32_t nw = std::min(p, win), nc = p - p / 128u * 128u;
+  size_t b = 0;
+  for (uint32_t i = 0; i < nL; i++)
+    if (!L[i].is_dsa) b += size_t(nw) * 1024 + size_t(nc) * 4096;
+  return b;
+}
+
+// ring rows of positions [p0, p0 + n) <-> contiguous bytes
+static void ring_rows(uint8_t* ring, uint32_t ringN, size_t row, uint8_t* blob, uint32_t p0, uint32_t n, bool save) {
+  for (uint32_t k = 0; k < n; k++) {
+    uint8_t* r = ring + size_t((p0 + k) % ringN) * row;
+    if (save) memcpy(blob + size_t(k) * row, r, row);
+    else memcpy(r, blob + size_t(k) * row, row);
+  }
+}
+
+void Model::write_ckpt(uint32_t p, uint8_t* dst) const {
+  const uint32_t nw = std::min(p, win), bs = p / 128u * 128u, nc = p - bs;
+  for (uint32_t i = 0; i < nL; i++) {
+    if (L[i].is_dsa) continue;
+    ring_rows((uint8_t*)[L[i].hca_swa_kv contents], HCA_RING, 1024, dst, p - nw, nw, true);
+    dst += size_t(nw) * 1024;
+    ring_rows((uint8_t*)[L[i].hca_comp_kv contents], COMP_RING, 2048, dst, bs, nc, true);
+    dst += size_t(nc) * 2048;
+    ring_rows((uint8_t*)[L[i].hca_comp_sc contents], COMP_RING, 2048, dst, bs, nc, true);
+    dst += size_t(nc) * 2048;
+  }
+}
+
+void Model::read_ckpt(uint32_t p, const uint8_t* src) {
+  if (mtl4.enabled) mtl4.wait_pending();
+  const uint32_t nw = std::min(p, win), bs = p / 128u * 128u, nc = p - bs;
+  for (uint32_t i = 0; i < nL; i++) {
+    if (L[i].is_dsa) continue;
+    ring_rows((uint8_t*)[L[i].hca_swa_kv contents], HCA_RING, 1024, (uint8_t*)src, p - nw, nw, false);
+    src += size_t(nw) * 1024;
+    ring_rows((uint8_t*)[L[i].hca_comp_kv contents], COMP_RING, 2048, (uint8_t*)src, bs, nc, false);
+    src += size_t(nc) * 2048;
+    ring_rows((uint8_t*)[L[i].hca_comp_sc contents], COMP_RING, 2048, (uint8_t*)src, bs, nc, false);
+    src += size_t(nc) * 2048;
+  }
+  swa_floor = p - nw;
+  comp_floor = bs;
+}
+
+void Model::save_ckpt() {
+  if (mtl4.enabled) mtl4.wait_pending();
+  if (max_ckpts == 0 || pos == 0 || !can_truncate(pos)) return;
+  if (!ckpts.empty() && ckpts.back().pos == pos) return;
+  Ckpt c;
+  c.pos = pos;
+  if (ckpts.size() >= max_ckpts) {
+    c.blob.swap(ckpts.front().blob);  // reuse the oldest checkpoint's allocation
+    ckpts.erase(ckpts.begin());
+  }
+  c.blob.resize(ckpt_bytes(pos));
+  write_ckpt(pos, c.blob.data());
+  ckpts.push_back(std::move(c));
+}
+
+uint32_t Model::resume(const std::vector<uint32_t>& prompt) {
+  if (prompt.empty()) { reset(); return 0; }
+  uint32_t common = 0;
+  const uint32_t lim = std::min<uint32_t>(uint32_t(history.size()), uint32_t(prompt.size()) - 1);
+  while (common < lim && history[common] == prompt[common]) common++;
+  if (can_truncate(common)) { truncate(common); return common; }
+  while (!ckpts.empty() && ckpts.back().pos > common) ckpts.pop_back();
+  if (ckpts.empty()) { reset(); return 0; }
+  const Ckpt& c = ckpts.back();
+  read_ckpt(c.pos, c.blob.data());
+  pos = c.pos;
+  history.resize(c.pos);
+  return c.pos;
+}
+
+uint32_t Model::resumable(const std::vector<uint32_t>& prompt) const {
+  if (prompt.empty()) return 0;
+  uint32_t common = 0;
+  const uint32_t lim = std::min<uint32_t>(uint32_t(history.size()), uint32_t(prompt.size()) - 1);
+  while (common < lim && history[common] == prompt[common]) common++;
+  if (can_truncate(common)) return common;
+  for (size_t i = ckpts.size(); i-- > 0;)
+    if (ckpts[i].pos <= common) return ckpts[i].pos;
+  return 0;
+}
+
+// ------------------------------------------------------------------ prefix cache files
+// Layout: header, history [pos] u32, checkpoint blob, then per layer: HCA compressed blocks [pos/128] x 1 KB,
+// DSA latents [pos] x 672 B + indexer keys [pos] x 136 B.
+struct PrefixHdr {
+  uint32_t magic = 0x43503545;  // "E5PC"
+  uint32_t version = 1;
+  uint64_t fingerprint = 0;
+  uint32_t pos = 0, nL = 0, H = 0, vocab = 0;
+  uint64_t ckpt_bytes = 0, body_bytes = 0;
+};
+
+static uint64_t pack_fingerprint(const Model& m) {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&](uint64_t v) { for (int i = 0; i < 8; i++) { h ^= (v >> (8 * i)) & 255u; h *= 1099511628211ull; } };
+  mix(m.mapped_bytes + m.embed_host_bytes); mix(m.nL); mix(m.H); mix(m.vocab); mix(m.E);
+  mix(HCA_RING); mix(COMP_RING); mix(m.win);
+  return h;
+}
+
+bool Model::read_prefix_header(const std::string& path, std::vector<uint32_t>& toks) const {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  PrefixHdr h;
+  bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == PrefixHdr{}.magic && h.version == PrefixHdr{}.version &&
+            h.fingerprint == pack_fingerprint(*this) && h.nL == nL && h.H == H && h.vocab == vocab && h.pos > 0;
+  if (ok) {
+    toks.resize(h.pos);
+    ok = fread(toks.data(), 4, h.pos, f) == h.pos;
+  }
+  fclose(f);
+  return ok;
+}
+
+bool Model::save_prefix(const std::string& path, size_t* out_bytes) const {
+  if (mtl4.enabled) const_cast<Model*>(this)->mtl4.wait_pending();
+  if (pos == 0 || !can_truncate(pos) || history.size() < pos) return false;
+  PrefixHdr h;
+  h.fingerprint = pack_fingerprint(*this);
+  h.pos = pos; h.nL = nL; h.H = H; h.vocab = vocab;
+  h.ckpt_bytes = ckpt_bytes(pos);
+  std::vector<uint8_t> ck(h.ckpt_bytes);
+  write_ckpt(pos, ck.data());
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  bool ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(history.data(), 4, pos, f) == pos &&
+            (ck.empty() || fwrite(ck.data(), 1, ck.size(), f) == ck.size());
+  size_t body = 0;
+  for (uint32_t i = 0; i < nL && ok; i++) {
+    if (!L[i].is_dsa) {
+      const size_t n = size_t(pos / 128) * 1024;
+      ok = n == 0 || fwrite([L[i].hca_comp_cache contents], 1, n, f) == n;
+      body += n;
+    } else {
+      const size_t a = size_t(pos) * 672, b = size_t(pos) * 136;
+      ok = fwrite([L[i].dsa_lat_q8 contents], 1, a, f) == a && fwrite([L[i].dsa_idx_k8 contents], 1, b, f) == b;
+      body += a + b;
+    }
+  }
+  ok = (fclose(f) == 0) && ok;
+  if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  if (out_bytes) *out_bytes = sizeof h + size_t(pos) * 4 + h.ckpt_bytes + body;
+  return true;
+}
+
+uint32_t Model::load_prefix(const std::string& path, const std::vector<uint32_t>& prompt) {
+  if (mtl4.enabled) mtl4.wait_pending();
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return 0;
+  PrefixHdr h;
+  std::vector<uint32_t> toks;
+  bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == PrefixHdr{}.magic && h.version == PrefixHdr{}.version &&
+            h.fingerprint == pack_fingerprint(*this) && h.nL == nL && h.H == H && h.vocab == vocab &&
+            h.pos > 0 && h.pos < cap && h.ckpt_bytes == ckpt_bytes(h.pos);
+  if (ok) {
+    toks.resize(h.pos);
+    ok = fread(toks.data(), 4, h.pos, f) == h.pos && h.pos < prompt.size() &&
+         std::equal(toks.begin(), toks.end(), prompt.begin());
+  }
+  std::vector<uint8_t> ck;
+  if (ok) {
+    ck.resize(h.ckpt_bytes);
+    ok = ck.empty() || fread(ck.data(), 1, ck.size(), f) == ck.size();
+  }
+  for (uint32_t i = 0; i < nL && ok; i++) {
+    if (!L[i].is_dsa) {
+      const size_t n = size_t(h.pos / 128) * 1024;
+      ok = n == 0 || fread([L[i].hca_comp_cache contents], 1, n, f) == n;
+    } else {
+      const size_t a = size_t(h.pos) * 672, b = size_t(h.pos) * 136;
+      ok = fread([L[i].dsa_lat_q8 contents], 1, a, f) == a && fread([L[i].dsa_idx_k8 contents], 1, b, f) == b;
+    }
+  }
+  fclose(f);
+  if (!ok) { reset(); return 0; }
+  reset();
+  read_ckpt(h.pos, ck.data());
+  pos = h.pos;
+  history = std::move(toks);
+  return pos;
+}
+
+// ------------------------------------------------------------------ joint lanes
+
+id<MTLComputePipelineState> Model::e5_pipe_lanes(const std::string& fn) {
+  auto it = e5_pcache_lanes.find(fn);
+  if (it != e5_pcache_lanes.end()) return it->second;
+  id<MTLComputePipelineState> p = C.pipe(e5_src, fn, {{"LANES", "1"}});
+  e5_pcache_lanes[fn] = p;
+  return p;
+}
+
+void Model::rebuild_lane_tables() {
+  struct LaneStateHost { uint64_t comp_cache, swa_kv, comp_kv, comp_sc, lat_q8, idx_k8; };
+  const size_t ns = slots_.size();
+  auto addr = [](id<MTLBuffer> b) -> uint64_t { return b ? b.gpuAddress : 0; };
+  std::vector<id<MTLBuffer>> fresh;
+  if (lane_tab.size() != nL || (lane_tab[0] && lane_tab[0].length < ns * sizeof(LaneStateHost))) {
+    // sized for every slot this process can add (MAXM), so later add_slot() calls rewrite in place
+    const bool tr = C.track;
+    C.track = false;
+    lane_tab.assign(nL, nil);
+    for (uint32_t li = 0; li < nL; li++) fresh.push_back(lane_tab[li] = C.buf(std::max<size_t>(ns, MAXM) * sizeof(LaneStateHost)));
+    C.track = tr;
+    if (mtl4.enabled) mtl4.add_buffers(fresh);
+  }
+  for (uint32_t li = 0; li < nL; li++) {
+    LaneStateHost* t = (LaneStateHost*)[lane_tab[li] contents];
+    for (size_t s = 0; s < ns; s++) {
+      const Slot& sl = slots_[s];
+      t[s] = {addr(sl.comp_cache[li]), addr(sl.swa_kv[li]), addr(sl.comp_kv[li]), addr(sl.comp_sc[li]),
+              addr(sl.lat_q8[li]), addr(sl.idx_k8[li])};
+    }
+  }
+}
+
+const float* Model::step_lanes(const std::vector<LaneBatch>& batches, double* gpu_ms) {
+  if (mtl4.enabled) mtl4.wait_pending();
+  if (lane_tab.empty()) rebuild_lane_tables();
+  // the current slot's live fields go back to its Slot so every slot is read from slots_
+  {
+    Slot& o = slots_[size_t(cur_slot)];
+    o.pos = pos; o.swa_floor = swa_floor; o.comp_floor = comp_floor;
+  }
+  LaneRows lr;
+  std::vector<uint32_t> toks;
+  for (const auto& b : batches) {
+    if (b.toks.empty()) continue;
+    if (b.slot < 0 || b.slot >= int(slots_.size())) mtl::die("step_lanes: invalid slot");
+    for (const auto& sg : lr.segs) if (sg.first == b.slot) mtl::die("step_lanes: slot appears twice");
+    Slot& s = slots_[size_t(b.slot)];
+    if (s.pos + b.toks.size() > s.cap) mtl::die("step_lanes: slot capacity exceeded");
+    lr.segs.push_back({b.slot, {uint32_t(toks.size()), uint32_t(b.toks.size())}});
+    for (size_t j = 0; j < b.toks.size(); j++) {
+      lr.slot_of_row.push_back(uint32_t(b.slot));
+      lr.pos_of_row.push_back(s.pos + uint32_t(j));
+      toks.push_back(b.toks[j]);
+    }
+  }
+  const float* lg = run_step(toks, gpu_ms, true, false, &lr);
+  for (const auto& b : batches) {
+    if (b.toks.empty()) continue;
+    Slot& s = slots_[size_t(b.slot)];
+    s.pos += uint32_t(b.toks.size());
+    std::vector<uint32_t>& h = (b.slot == cur_slot) ? history : s.history;
+    h.insert(h.end(), b.toks.begin(), b.toks.end());
+  }
+  pos = slots_[size_t(cur_slot)].pos;
+  return lg;
 }
 
 }  // namespace ernie55

@@ -5,6 +5,7 @@
 #include "../mtl.h"
 #include "../core/mtl4.h"
 #include "../mm_args.h"
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -18,6 +19,7 @@ constexpr uint32_t PREFILL_M = 1024; // max rows per prefill chunk (mmp/mmpg)
 constexpr uint32_t IDX_SUB = 16;     // sub-batch rows for DSA indexer scores (keeps idx_sc 16 MB)
 constexpr uint32_t HCA_RING = 1152;  // >= 128 SWA + PREFILL_M
 constexpr uint32_t COMP_RING = 256;  // persistent per-layer HCA compressor ring (2 blocks of 128)
+constexpr uint32_t EXACT_S = 8;      // E5_EXACT: attention splits for every decode / verify shape
 
 using dankattn::Lin;
 using dankattn::Raw;
@@ -54,11 +56,37 @@ struct Layer {
   id<MTLBuffer> dsa_idx_k8 = nil;     // [cap, 136 B]
 };
 
+// Rollback checkpoint: what positions >= pos depend on besides the persistent per-position caches
+// (HCA compressed blocks, DSA latents/indexer keys): each HCA layer's last `win` sliding-window rows and the
+// compressor rows of the open 128-token block. Host memory (the buffers are shared storage and step() is
+// synchronous), so checkpoints never grow the GPU allocation.
+struct Ckpt {
+  uint32_t pos = 0;
+  std::vector<uint8_t> blob;
+};
+
+// One conversation's state: every per-position / ring buffer plus position, token history and checkpoints.
+// Weights and step scratch are shared; use_slot() swaps the buffer pointers into the layers.
+struct Slot {
+  uint32_t cap = 0, pos = 0;
+  uint32_t swa_floor = 0, comp_floor = 0;  // ring rows below these are not valid (set by checkpoint/file restore)
+  std::vector<uint32_t> history;
+  std::vector<Ckpt> ckpts;
+  std::vector<id<MTLBuffer>> comp_cache, swa_kv, comp_kv, comp_sc, lat_q8, idx_k8;  // [nL], nil where n/a
+};
+
 struct Model {
   mtl::Ctx C;
   std::string dir;
   uint32_t cap = 262144;
   uint32_t pos = 0;
+  bool exact = false;  // E5_EXACT: 1..MAXM-row steps share one kernel path, so a row's logits never depend on M
+  std::vector<uint32_t> history;  // tokens at positions [0, pos)
+  uint32_t swa_floor = 0, comp_floor = 0;
+  std::vector<Ckpt> ckpts;
+  size_t max_ckpts = 8;
+  std::vector<Slot> slots_;
+  int cur_slot = 0;
 
   uint32_t H = 4096, HC = 4, nL = 43, vocab = 201216, E = 512, topk = 10;
   uint32_t I = 14336, moe_I = 2048, moe_lat = 2048;
@@ -74,6 +102,14 @@ struct Model {
   dankattn::ResidencyKeeper residency;
 
   Raw embed, hch_fn, hch_base, hch_scale, norm, mm_r, mm_t;
+  // Embedding offload (E5_EMBED_SSD, default on for local packs whose embed table starts its shard on a page
+  // boundary): the 1.65 GB bf16 table stays in the page cache instead of the wired GPU allocation; each step
+  // copies its rows into emb_rows and e5_embed reads them through iota_buf. Bit-identical.
+  const uint8_t* embed_host = nullptr;
+  size_t embed_host_bytes = 0;
+  id<MTLBuffer> emb_rows = nil, iota_buf = nil;
+  std::vector<uint64_t> file_base;  // file offset each GPU file buffer starts at
+  void gather_embed(const uint32_t* ids, uint32_t M);
   Lin lm_head;
   std::vector<Layer> L;
 
@@ -125,8 +161,45 @@ struct Model {
   std::unordered_map<uint64_t, id<MTLComputePipelineState>> mm_pcache;
 
   Model(const std::string& pack_dir_or_url, uint32_t capacity = 262144);
-  void reset() { pos = 0; }
-  void truncate(uint32_t p) { pos = p; }
+  void reset() {
+    pos = 0;
+    history.clear();
+    ckpts.clear();
+    swa_floor = comp_floor = 0;
+  }
+  // Ring validity: the sliding ring holds the last HCA_RING positions written, the compressor ring the last
+  // COMP_RING (both since the floors a checkpoint or prefix-file restore set). Truncating to n needs the
+  // sliding rows [n - win, n) and the compressor rows of n's open block [n/128*128, n).
+  bool can_truncate(uint32_t n) const {
+    if (n > pos) return false;
+    const uint32_t swa_lo = std::max(swa_floor, pos > HCA_RING ? pos - HCA_RING : 0u);
+    const uint32_t comp_lo = std::max(comp_floor, pos > COMP_RING ? pos - COMP_RING : 0u);
+    const uint32_t need_swa = n > win ? n - win : 0u;
+    const uint32_t bs = n / 128u * 128u;
+    return need_swa >= swa_lo && (bs == n || bs >= comp_lo);
+  }
+  // Drop the newest tokens, keeping the first n (dies when the rings no longer hold what n needs).
+  void truncate(uint32_t n);
+  // Make the cache hold the longest prefix of `prompt` it can (at most prompt.size() - 1 tokens): truncate,
+  // else restore the newest usable checkpoint, else start over. Returns the tokens kept.
+  uint32_t resume(const std::vector<uint32_t>& prompt);
+  uint32_t resumable(const std::vector<uint32_t>& prompt) const;  // what resume() would keep, no changes
+  void save_ckpt();
+  size_t ckpt_bytes(uint32_t p) const;
+  void write_ckpt(uint32_t p, uint8_t* dst) const;   // ring rows for a checkpoint at the current pos == p
+  void read_ckpt(uint32_t p, const uint8_t* src);    // inverse; sets floors
+
+  // Conversation slots (slot 0 = the one the constructor built).
+  int add_slot(uint32_t capacity);
+  void use_slot(int i);
+  uint32_t common_with(int i, const std::vector<uint32_t>& prompt) const;
+  size_t slot_state_bytes(uint32_t capacity) const;
+
+  // Prefix cache file (serve's SSD cache) of the current slot at pos: header, history, checkpoint blob, then
+  // each layer's persistent rows. load_prefix restores it (returns the tokens restored, 0 on mismatch).
+  bool save_prefix(const std::string& path, size_t* out_bytes = nullptr) const;
+  uint32_t load_prefix(const std::string& path, const std::vector<uint32_t>& prompt);
+  bool read_prefix_header(const std::string& path, std::vector<uint32_t>& toks) const;
 
   // Run M <= PREFILL_M tokens starting at current pos.
   // If need_logits == false, skips final head + lm_head + multimax and returns nullptr.
@@ -134,6 +207,30 @@ struct Model {
   // Otherwise (need_logits && !last_only), M must be <= MAXM and returns logits [M, vocab] f32.
   const float* step(const std::vector<uint32_t>& toks, double* gpu_ms = nullptr,
                     bool need_logits = true, bool last_only = false);
+
+  // Joint step over several slots (rows of each batch contiguous, total rows 2..MAXM): appends each batch's
+  // tokens to its slot and returns logits [rows, vocab] in batch order. Rows see only their own slot's state.
+  struct LaneBatch {
+    int slot = 0;
+    std::vector<uint32_t> toks;
+  };
+  const float* step_lanes(const std::vector<LaneBatch>& batches, double* gpu_ms = nullptr);
+
+private:
+  // per-row lane / position for LANES kernels, and per-layer lane tables of slot buffer addresses
+  id<MTLBuffer> row_lane_b = nil, row_pos_b = nil;
+  std::vector<id<MTLBuffer>> lane_tab;
+  void rebuild_lane_tables();
+  std::unordered_map<std::string, id<MTLComputePipelineState>> e5_pcache_lanes;
+  id<MTLComputePipelineState> e5_pipe_lanes(const std::string& fn);
+  // shared encoder for step() and step_lanes(); lanes == nullptr is the single-slot path
+  struct LaneRows {
+    std::vector<uint32_t> slot_of_row, pos_of_row;
+    std::vector<std::pair<int, std::pair<uint32_t, uint32_t>>> segs;  // slot, (row0, rows)
+  };
+  const float* run_step(const std::vector<uint32_t>& toks, double* gpu_ms, bool need_logits, bool last_only,
+                        const LaneRows* lanes);
+  void bind_slot_layers(int i);
 
 private:
   id<MTLComputePipelineState> mm1_pipe(uint32_t bits, uint32_t gs, bool grouped, uint32_t fuse = 0);

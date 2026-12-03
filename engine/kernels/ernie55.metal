@@ -15,6 +15,27 @@ static inline uint frag_off(uint m, uint k, uint K) {
 
 static inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 
+// LANES: one decode / verify step over rows of several conversation slots. Each row m reads its slot's state
+// through the per-layer lane table (buffer addresses) and its own position; without LANES a step is one slot
+// at positions p0 + m. Only the kernels that touch per-conversation state or positions take LANE_ARGS.
+#ifdef LANES
+struct LaneState {
+  device bfloat* comp_cache;
+  device bfloat* swa_kv;
+  device float* comp_kv;
+  device float* comp_sc;
+  device uchar* lat_q8;
+  device uchar* idx_k8;
+};
+#define LANE_ARGS , device const LaneState* lt [[buffer(20)]], device const uint* row_lane [[buffer(21)]], device const uint* row_pos [[buffer(22)]]
+#define RPOS(p0, m) (row_pos[m])
+#define LPTR(m, field, local) (lt[row_lane[m]].field)
+#else
+#define LANE_ARGS
+#define RPOS(p0, m) ((p0) + (m))
+#define LPTR(m, field, local) (local)
+#endif
+
 static inline float situ_act(float g, float u, float beta, float lbeta) {
   float ga = beta * tanh(g / beta) * sigm(g);
   float ua = (lbeta > 0.0f) ? (lbeta * tanh(u / lbeta)) : u;
@@ -297,9 +318,12 @@ kernel void e5_hca_prep(device const float* in_buf [[buffer(0)]],
                         device float* comp_sc_tmp [[buffer(12)]],
                         uint m [[threadgroup_position_in_grid]],
                         ushort tid [[thread_index_in_threadgroup]],
-                        ushort ntg [[threads_per_threadgroup]]) {
+                        ushort ntg [[threads_per_threadgroup]] LANE_ARGS) {
   threadgroup float sh[32];
-  const uint pos = a.p0 + m;
+  const uint pos = RPOS(a.p0, m);
+  swa_kv = LPTR(m, swa_kv, swa_kv);
+  comp_kv = LPTR(m, comp_kv, comp_kv);
+  comp_sc = LPTR(m, comp_sc, comp_sc);
   device const float* row = in_buf + size_t(m) * 2560;
 
   // 1) qr: RMSNorm(row[0..1023], q_nw) -> qr_frag
@@ -330,22 +354,16 @@ kernel void e5_hca_prep(device const float* in_buf [[buffer(0)]],
     dst_swa[c0 + 1] = bfloat(o * cs + e * sn);
   }
 
-  // 3) Compressor partial state: in prefill (use_tmp != 0), write current chunk to shared scratch
-  // AND persist the trailing < 128 incomplete tokens into the layer's compact comp_ring!
+  // 3) Compressor partial state: in prefill (use_tmp != 0), write the chunk to shared scratch only;
+  // e5_comp_ring_store copies its last COMP_RING rows into the ring after e5_hca_compress has read the ring.
+  // (Writing them here overwrote ring rows of the block before p0 that the compressor still needed whenever
+  // a 129..255-row chunk started inside a block.)
   const uint ape_r = pos % a.cr;
   const uint cslot = pos % a.comp_ring;
-  const uint tail_start = ((a.p0 + a.M) / a.cr) * a.cr;
   if (a.use_tmp) {
-    const bool keep = (pos >= tail_start);
     for (uint c = tid; c < 512; c += ntg) {
-      const float kv_v = row[1536 + c];
-      const float sc_v = row[2048 + c] + ape[size_t(ape_r) * 512 + c];
-      comp_kv_tmp[size_t(m) * 512 + c] = kv_v;
-      comp_sc_tmp[size_t(m) * 512 + c] = sc_v;
-      if (keep) {
-        comp_kv[size_t(cslot) * 512 + c] = kv_v;
-        comp_sc[size_t(cslot) * 512 + c] = sc_v;
-      }
+      comp_kv_tmp[size_t(m) * 512 + c] = row[1536 + c];
+      comp_sc_tmp[size_t(m) * 512 + c] = row[2048 + c] + ape[size_t(ape_r) * 512 + c];
     }
   } else {
     for (uint c = tid; c < 512; c += ntg) {
@@ -418,6 +436,21 @@ kernel void e5_hca_compress(device const float* comp_kv [[buffer(0)]],
   }
 }
 
+// After e5_hca_compress in a use_tmp prefill chunk: compressor rows of positions [start, p0 + M) from the
+// chunk scratch into the ring, so the ring always holds the last COMP_RING positions.
+// Grid: threads (512, rows), TG (256, 1, 1).
+struct CompStoreArgs { uint p0, start, ring; };
+kernel void e5_comp_ring_store(device const float* kv_tmp [[buffer(0)]],
+                               device const float* sc_tmp [[buffer(1)]],
+                               device float* comp_kv [[buffer(2)]],
+                               device float* comp_sc [[buffer(3)]],
+                               constant CompStoreArgs& a [[buffer(4)]],
+                               uint2 g [[thread_position_in_grid]]) {
+  const uint p = a.start + g.y, m = p - a.p0, c = g.x;
+  comp_kv[size_t(p % a.ring) * 512 + c] = kv_tmp[size_t(m) * 512 + c];
+  comp_sc[size_t(p % a.ring) * 512 + c] = sc_tmp[size_t(m) * 512 + c];
+}
+
 // ------------------------------------------------------------------ 5. HCA Q-norm + RoPE (1 SG/TG, float4 -> bfloat4!)
 // q_in is inside attn.qb output [M, 40960] at offset 0 (stride 40960), 64 heads x 512.
 // Writes q_out as bfloat [M, 64, 512] (halves DRAM traffic for hca_qnorm + hca_attn, bit-exact for matmul2d!).
@@ -428,8 +461,8 @@ kernel void e5_hca_qnorm_rope(device const float* qb_out [[buffer(0)]],
                               device bfloat* q_out [[buffer(3)]],
                               constant HcaQArgs& a [[buffer(4)]],
                               uint2 tg [[threadgroup_position_in_grid]],
-                              ushort l [[thread_index_in_simdgroup]]) {
-  const uint h = tg.x, m = tg.y, pos = a.p0 + m;
+                              ushort l [[thread_index_in_simdgroup]] LANE_ARGS) {
+  const uint h = tg.x, m = tg.y, pos = RPOS(a.p0, m);
   const uint d_off = uint(l) * 16u;
   device const float* src = qb_out + size_t(m) * a.stride + h * a.hd + d_off;
   float4 q0 = *(device const float4*)(src + 0u);
@@ -599,10 +632,12 @@ kernel void e5_dsa_prep(device const float* in_buf [[buffer(0)]],
                         constant DsaPrepArgs& a [[buffer(11)]],
                         uint m [[threadgroup_position_in_grid]],
                         ushort tid [[thread_index_in_threadgroup]],
-                        ushort ntg [[threads_per_threadgroup]]) {
+                        ushort ntg [[threads_per_threadgroup]] LANE_ARGS) {
   threadgroup float sh[32];
   threadgroup float buf128[128];
-  const uint pos = a.p0 + m;
+  const uint pos = RPOS(a.p0, m);
+  lat_q8 = LPTR(m, lat_q8, lat_q8);
+  idx_k8 = LPTR(m, idx_k8, idx_k8);
   device const float* row = in_buf + size_t(m) * 1792;
 
   // 1) q_c: RMSNorm(row[0..1023], qa_nw) -> qc_frag
@@ -690,9 +725,9 @@ kernel void e5_dsa_q_prep(device const float* qb_out [[buffer(0)]],
                           device bfloat* iq_out [[buffer(5)]],
                           constant DsaQPrepArgs& a [[buffer(6)]],
                           uint2 tg [[threadgroup_position_in_grid]],
-                          ushort tid [[thread_index_in_threadgroup]]) {
+                          ushort tid [[thread_index_in_threadgroup]] LANE_ARGS) {
   threadgroup float buf128[128];
-  const uint h = tg.x, m = tg.y, pos = a.p0 + m;
+  const uint h = tg.x, m = tg.y, pos = RPOS(a.p0, m);
   device const float* qsrc = qb_out + size_t(m) * 40960 + h * 256;
   device bfloat* gdst = qnope_frags + size_t(h) * a.kb_gstride_bf16;
 
@@ -768,14 +803,14 @@ kernel void e5_dsa_idx_topk(device const float* scores [[buffer(0)]],
                             constant DsaIdxArgs& a [[buffer(3)]],
                             uint mb [[threadgroup_position_in_grid]],
                             ushort tid [[thread_index_in_threadgroup]],
-                            ushort ntg [[threads_per_threadgroup]]) {
+                            ushort ntg [[threads_per_threadgroup]] LANE_ARGS) {
   threadgroup atomic_uint hist[256];
   threadgroup uint cnt_s[8];
   threadgroup uint pref, need, use_cand;
   threadgroup uint cand_k[2048];
   threadgroup atomic_uint cand_n, count_hi;
   const uint m = a.row0 + mb;
-  const uint pos = a.p0 + m;
+  const uint pos = RPOS(a.p0, m);
   const uint n_idx = (pos + 1 > a.win) ? (pos + 1 - a.win) : 0u;
   const uint swa_len = pos + 1 - n_idx;
   device int* dst = sel_out + size_t(m) * (a.topk + a.win);
@@ -1275,9 +1310,10 @@ kernel void e5_dsa_idx_score_mma(device const bfloat* iq_h [[buffer(0)]],
                                  constant DsaIdxArgs& a [[buffer(4)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
                                  ushort sg [[simdgroup_index_in_threadgroup]],
-                                 ushort l [[thread_index_in_simdgroup]]) {
+                                 ushort l [[thread_index_in_simdgroup]] LANE_ARGS) {
   const uint j0 = tg.x * 32u, mb = tg.y, m = a.row0 + mb;
-  const uint pos = a.p0 + m;
+  const uint pos = RPOS(a.p0, m);
+  idx_k8 = LPTR(m, idx_k8, idx_k8);
   const uint n_idx = (pos + 1 > a.win) ? (pos + 1 - a.win) : 0u;
   if (mb >= a.M || j0 >= n_idx) return;
 
@@ -1365,9 +1401,11 @@ kernel void e5_hca_attn_mma(device const bfloat* q [[buffer(0)]],
                             constant HcaAttnArgs& a [[buffer(5)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
-                            ushort l [[thread_index_in_simdgroup]]) {
+                            ushort l [[thread_index_in_simdgroup]] LANE_ARGS) {
   threadgroup float Sp[4][16][32];
-  const uint hg = tg.x, m = tg.y, pos = a.p0 + m;
+  const uint hg = tg.x, m = tg.y, pos = RPOS(a.p0, m);
+  comp_cache = LPTR(m, comp_cache, comp_cache);
+  swa_kv = LPTR(m, swa_kv, swa_kv);
   const uint h0 = hg * 16u;
   const uint nc = (pos + 1) / a.cr;
   const uint swa_s = (pos + 1 > a.win) ? (pos + 1 - a.win) : 0u;
@@ -1512,11 +1550,12 @@ kernel void e5_dsa_attn_mma(device const float* q_abs [[buffer(0)]],
                             constant DsaAttnArgs& a [[buffer(7)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
-                            ushort l [[thread_index_in_simdgroup]]) {
+                            ushort l [[thread_index_in_simdgroup]] LANE_ARGS) {
   threadgroup float Sp[4][16][32];
   threadgroup char Kq[4][32][128];
   threadgroup half Ks[4][32][2];
   const uint hg = tg.x, m = tg.y;
+  lat_q8 = LPTR(m, lat_q8, lat_q8);
   const uint h0 = hg * 16u;
   const uint L = sel_len[m];
   device const int* sm = sel + size_t(m) * a.topk_win;
@@ -1716,11 +1755,12 @@ kernel void e5_dsa_attn_mma_split(device const float* q_abs [[buffer(0)]],
                                   constant DsaSplitArgs& a [[buffer(7)]],
                                   uint3 tg [[threadgroup_position_in_grid]],
                                   ushort sg [[simdgroup_index_in_threadgroup]],
-                                  ushort l [[thread_index_in_simdgroup]]) {
+                                  ushort l [[thread_index_in_simdgroup]] LANE_ARGS) {
   threadgroup float Sp[4][16][32];
   threadgroup char Kq[4][32][128];
   threadgroup half Ks[4][32][2];
   const uint hg = tg.x, m = tg.y, sp = tg.z;
+  lat_q8 = LPTR(m, lat_q8, lat_q8);
   const uint h0 = hg * 16u;
   const uint L = sel_len[m];
   const uint per = ((L + a.S - 1u) / a.S + 31u) & ~31u;
@@ -2301,10 +2341,12 @@ kernel void e5_hca_attn_mma_split(device const bfloat* q [[buffer(0)]],
                                   constant HcaSplitArgs& a [[buffer(5)]],
                                   uint3 tg [[threadgroup_position_in_grid]],
                                   ushort sg [[simdgroup_index_in_threadgroup]],
-                                  ushort l [[thread_index_in_simdgroup]]) {
+                                  ushort l [[thread_index_in_simdgroup]] LANE_ARGS) {
   threadgroup float Sp[4][16][32];
   threadgroup bfloat Vt[4][32][32];
-  const uint hg = tg.x, m = tg.y, sp = tg.z, pos = a.p0 + m;
+  const uint hg = tg.x, m = tg.y, sp = tg.z, pos = RPOS(a.p0, m);
+  comp_cache = LPTR(m, comp_cache, comp_cache);
+  swa_kv = LPTR(m, swa_kv, swa_kv);
   const uint h0 = hg * 16u;
   const uint nc = (pos + 1) / a.cr;
   const uint swa_s = (pos + 1 > a.win) ? (pos + 1 - a.win) : 0u;
@@ -2908,10 +2950,10 @@ kernel void e5_hca_vha_invrope_mma(device const bfloat* o_in [[buffer(0)]],
                                    constant HcaVhaArgs& a [[buffer(5)]],
                                    uint3 tg [[threadgroup_position_in_grid]],
                                    ushort sg [[simdgroup_index_in_threadgroup]],
-                                   ushort l [[thread_index_in_simdgroup]]) {
+                                   ushort l [[thread_index_in_simdgroup]] LANE_ARGS) {
   threadgroup bfloat Ot[64][128];
   const uint hg = tg.x, dc = tg.y, m = tg.z;
-  const uint h0 = hg * 16u, d0_blk = dc * 128u, pos = a.p0 + m;
+  const uint h0 = hg * 16u, d0_blk = dc * 128u, pos = RPOS(a.p0, m);
   const ushort tid = sg * 32u + l;
 
   // Cooperatively load bf16 o_in[m, 0..63, d0_blk..d0_blk+127] into Ot (16 KB) with coalesced uint4 (8 bf16/load!)
