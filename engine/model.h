@@ -33,6 +33,7 @@ using dankattn::Raw;
 struct Layer {
   bool attn = false, ple = false;
   Lin ahc_dn, ahc_up, mhc_dn, mhc_up, in, out, moe_in, moe_sdown, moe_gu, moe_dn, ple_kv;
+  Lin ffn_gu, ffn_dn;                              // dense Qwen4 SwiGLU (no MoE): gate | up, down
   Raw ahc_norm, mhc_norm;
   Raw conv, A_log, dt_bias, gnorm;                 // GDN
   Raw q_norm, k_norm, iq_norm, ik_norm;            // attention
@@ -108,6 +109,12 @@ struct Model {
   uint32_t nk, nv, dk, dv;
   double rope_theta;
   std::vector<int> ple_layers;
+  // dense: Qwen4 SwiGLU layers instead of MoE (no num_experts in the config; E = topk = I = 0),
+  // If its intermediate size. gdn_silu: GDN output gate is silu (output_gate_type, else hidden_act).
+  bool dense = false, gdn_silu = false;
+  uint32_t If = 0;
+  id<MTLComputePipelineState> k_ffn_act = nil;
+  void encode_ffn(Rec& rc, Layer& l, uint32_t M);
   // weights
   std::vector<id<MTLBuffer>> files;
   std::vector<Layer> L;

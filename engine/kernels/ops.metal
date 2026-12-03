@@ -117,7 +117,10 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
     sgt = sgate[row];
   }
   const ushort NT = HCT;  // threads per (row, stream)
-  float v[(2560 + HCT - 1) / HCT];
+#ifndef HC_HMAX
+#define HC_HMAX 2560  // largest H this pipeline serves; the host defines it only when H > 2560
+#endif
+  float v[(HC_HMAX + HCT - 1) / HCT];
   float ss = 0.0f;
   for (uint j = 0; j < (a.H + NT - 1) / NT; j++) {
     const uint c = tid + NT * j;
@@ -181,6 +184,15 @@ kernel void hc_mix(device const float* mw [[buffer(0)]], device const float* hn 
 }
 
 // ------------------------------------------------------------------ GatedDeltaNet
+// Output gate of the gated RMSNorm: transformers' output_gate_type (else hidden_act).
+// Flash-Next sets sigmoid; Qwen4 configs may say silu. The host compiles the GDN pipelines
+// with GDN_GATE_SILU for silu models only, so sigmoid models build the same library as before.
+#ifdef GDN_GATE_SILU
+static inline float gdn_gate(float z) { return z * sigm(z); }
+#else
+static inline float gdn_gate(float z) { return sigm(z); }
+#endif
+
 struct GdnArgs {
   uint M, split, N;          // proj partials [split][M][N]: q | k | v | z | b | a
   uint nk, nv, dk, dv;       // 16, 48, 128, 128
@@ -272,7 +284,7 @@ static inline void gdn_head(device const float* y, device float* convh, device c
     // gated rmsnorm over dv
     float o2 = tg_sum(o * o, tmp, sg, lane, 32);
     if (t < 128 && a.mode != 2) {
-      float v = o * rsqrt(o2 / float(a.dv) + EPS) * nw[t] * sigm(zs[t]);
+      float v = o * rsqrt(o2 / float(a.dv) + EPS) * nw[t] * gdn_gate(zs[t]);
       of[frag_off(row0 + r, hv * a.dv + t, a.nv * a.dv)] = bfloat(v);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -524,6 +536,19 @@ kernel void moe_act(device const float* y [[buffer(0)]], device bfloat* af [[buf
   for (uint j = tid; j < a.I; j += ntid) {
     float gg = psum(ys, a.split, a.M, a.N, row, j), u = psum(ys, a.split, a.M, a.N, row, a.I + j);
     as[frag_off(row, j, a.I)] = bfloat(silu(gg) * u);
+  }
+}
+
+// Dense Qwen4 SwiGLU activation: gate|up rows [split][M][N = 2I] (gate in columns [0, I), up in
+// [I, 2I), the order convert/pack.py writes for ffn.gu) -> silu(gate) * up as the bf16 left-operand
+// fragment of ffn.dn. Same arithmetic as moe_act for one slot, without the router's slot count.
+kernel void ffn_act(device const float* y [[buffer(0)]], device bfloat* af [[buffer(1)]],
+                    constant ActArgs& a [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]],
+                    ushort tid [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]]) {
+  const uint row = g.x, ntid = ntg.x;
+  for (uint j = tid; j < a.I; j += ntid) {
+    float gg = psum(y, a.split, a.M, a.N, row, j), u = psum(y, a.split, a.M, a.N, row, a.I + j);
+    af[frag_off(row, j, a.I)] = bfloat(silu(gg) * u);
   }
 }
 
@@ -1078,7 +1103,7 @@ kernel void gdn_post(device const float* y [[buffer(0)]], device const float* or
   float o2 = 0.0f;
   for (ushort i = 0; i < 4; i++) o2 += tmp[i];
   const float z = psum(y, a.split, a.M, a.N, r, C + hv * a.dv + t);
-  const float v = o * rsqrt(o2 / float(a.dv) + EPS) * nw[t] * sigm(z);
+  const float v = o * rsqrt(o2 / float(a.dv) + EPS) * nw[t] * gdn_gate(z);
   of[frag_off(r, hv * a.dv + t, a.nv * a.dv)] = bfloat(v);
 }
 

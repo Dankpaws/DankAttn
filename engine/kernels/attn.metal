@@ -178,7 +178,8 @@ kernel void attn_blocks(device const bfloat* rawk [[buffer(0)]], device const fl
 // C[row*inh + h][b] = q[row][h] . bk[b] (8x8 fp32 tiles, k in fixed 8-chunks), then
 // score = sum over h (in order) of relu(C). Every (row, block) result depends only on its own
 // operands, so it is the same for any M and any chunking. Threadgroup: 4 simdgroups, each
-// 32/inh query rows x 32 blocks; inh must divide 8, ihd a multiple of 8.
+// 16/inh query rows (16 flattened row*inh + h rows) x 32 blocks; inh must divide 16
+// (Flash-Next 4, dense Qwen4 16: one query row per tile), ihd a multiple of 8.
 kernel void qsa_scores(device const float* iq [[buffer(0)]], device const float* bk [[buffer(1)]],
                        device float* scores [[buffer(2)]], constant AttnArgs& a [[buffer(3)]],
                        uint2 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
