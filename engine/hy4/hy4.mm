@@ -3214,7 +3214,7 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
     rc.mtl4 = &mtl4;
     mtl4.fb_tag = "draft";
     rc.mtl4_e = mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone,
-                           /*record_ts=*/true, /*prof=*/(profile != nullptr));
+                           /*record_ts=*/(gpu_ms != nullptr), /*prof=*/(profile != nullptr));
   } else {
     rc.cb = [C.q commandBuffer];
   }
@@ -3311,7 +3311,10 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
       [e dispatchThreads:MTLSizeMake(DSELMAX, W, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     {
+      const bool d_direct = (as_draft == 1u);
       AttnArgs a{W, d.nh, p, 0, window, 0, as_draft, DSELMAX, 1.0f / 16.0f, 16, t.kv_mode};
+      a.direct = d_direct ? 1u : 0u;
+      a.rsf = 16;
       e = rc.op("d_attn");
       [e setComputePipelineState:pipe("h4_attn_mma_dsa")];
       [e setBuffer:qlat offset:0 atIndex:0];
@@ -3335,14 +3338,16 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
       if (paged_kv) [e setBuffer:lat_tab_for(cur_slot, d.tl) offset:0 atIndex:15];
       [e dispatchThreadgroups:MTLSizeMake(d.nh / 16, W, as_draft) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       mm(rc, "d_gate", d.gate, xn_frag, Yg, W, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
-      MergeArgs ma{W, d.nh, as_draft, 16, t.kv_mode};
-      e = rc.op("d_attn_merge");
-      [e setComputePipelineState:pipe("h4_attn_merge")];
-      [e setBuffer:part offset:0 atIndex:0];
-      setb(e, d.sinks, 1);
-      [e setBuffer:ofrag offset:0 atIndex:2];
-      [e setBytes:&ma length:sizeof ma atIndex:3];
-      [e dispatchThreadgroups:MTLSizeMake(d.nh, W, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      if (!d_direct) {
+        MergeArgs ma{W, d.nh, as_draft, 16, t.kv_mode};
+        e = rc.op("d_attn_merge");
+        [e setComputePipelineState:pipe("h4_attn_merge")];
+        [e setBuffer:part offset:0 atIndex:0];
+        setb(e, d.sinks, 1);
+        [e setBuffer:ofrag offset:0 atIndex:2];
+        [e setBytes:&ma length:sizeof ma atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(d.nh, W, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
     }
     if (cfg().fuse_gate) {
       mm(rc, "d_vb", d.vb, ofrag, yv, W, head_slots, nsh, d.nh, 16 * 512 / 8, 16 * 256, false, gfrag, d.nh * 256, 1, false, true, Yg);
@@ -3559,7 +3564,10 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
       }
       mm(rc, "d_ac_kb", df_ac_kb, qn_frag, qlat, 1, head_slots, nsh_ac, df_ac_nh, 16 * 192 / 8, 16 * 512);
       {
+        const bool d_direct = (as_draft == 1u);
         AttnArgs a{1, df_ac_nh, p + slot, 0, window, 0, as_draft, selmax, 1.0f / 16.0f, 16, t_ac.kv_mode};
+        a.direct = d_direct ? 1u : 0u;
+        a.rsf = 16;
         e = rc.op("d_ac_attn");
         [e setComputePipelineState:pipe("h4_attn_mma_dsa")];
         [e setBuffer:qlat offset:0 atIndex:0];
@@ -3572,14 +3580,16 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
         setb(e, df_ac_sinks, 7);
         [e setBuffer:ofrag offset:0 atIndex:8];
         [e dispatchThreadgroups:MTLSizeMake(df_ac_nh / 16, 1, as_draft) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        MergeArgs ma{1, df_ac_nh, as_draft, 16, t_ac.kv_mode};
-        e = rc.op("d_ac_merge");
-        [e setComputePipelineState:pipe("h4_attn_merge")];
-        [e setBuffer:part offset:0 atIndex:0];
-        setb(e, df_ac_sinks, 1);
-        [e setBuffer:ofrag offset:0 atIndex:2];
-        [e setBytes:&ma length:sizeof ma atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake(df_ac_nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (!d_direct) {
+          MergeArgs ma{1, df_ac_nh, as_draft, 16, t_ac.kv_mode};
+          e = rc.op("d_ac_merge");
+          [e setComputePipelineState:pipe("h4_attn_merge")];
+          [e setBuffer:part offset:0 atIndex:0];
+          setb(e, df_ac_sinks, 1);
+          [e setBuffer:ofrag offset:0 atIndex:2];
+          [e setBytes:&ma length:sizeof ma atIndex:3];
+          [e dispatchThreadgroups:MTLSizeMake(df_ac_nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
       }
       if (df_ac_gated) {
         struct { uint32_t M, nh, rs, slot, blk_stride; float scale; } ba{1, df_ac_nh, 16, slot, 16, 1.0f / 16.0f};
@@ -3941,7 +3951,10 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       [e dispatchThreads:MTLSizeMake(DSELMAX, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     {
+      const bool d_direct = (as_draft == 1u);
       AttnArgs a{M, d.nh, 0, 0, window, 0, as_draft, DSELMAX, 1.0f / 16.0f, 16, t.kv_mode};
+      a.direct = d_direct ? 1u : 0u;
+      a.rsf = 16;
       e = rc.op("dl_attn");
       [e setComputePipelineState:pipe("h4_attn_mma_dsa_lanes")];
       [e setBuffer:qlat offset:0 atIndex:0];
@@ -3958,14 +3971,16 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       [e setBuffer:row_pos_b offset:0 atIndex:14];
       [e dispatchThreadgroups:MTLSizeMake(d.nh / 16, M, as_draft) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       mm(rc, "dl_gate", d.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
-      MergeArgs ma{M, d.nh, as_draft, 16, t.kv_mode};
-      e = rc.op("dl_attn_merge");
-      [e setComputePipelineState:pipe("h4_attn_merge")];
-      [e setBuffer:part offset:0 atIndex:0];
-      setb(e, d.sinks, 1);
-      [e setBuffer:ofrag offset:0 atIndex:2];
-      [e setBytes:&ma length:sizeof ma atIndex:3];
-      [e dispatchThreadgroups:MTLSizeMake(d.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      if (!d_direct) {
+        MergeArgs ma{M, d.nh, as_draft, 16, t.kv_mode};
+        e = rc.op("dl_attn_merge");
+        [e setComputePipelineState:pipe("h4_attn_merge")];
+        [e setBuffer:part offset:0 atIndex:0];
+        setb(e, d.sinks, 1);
+        [e setBuffer:ofrag offset:0 atIndex:2];
+        [e setBytes:&ma length:sizeof ma atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(d.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
     }
     if (cfg().fuse_gate) {
       mm(rc, "dl_vb", d.vb, ofrag, yv, M, head_slots, nsh, d.nh, 16 * 512 / 8, 16 * 256, false, gfrag, d.nh * 256, 1, false, true, Yg);
@@ -4177,7 +4192,10 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       id<MTLBuffer> nsh_ac = gate ? ac_nh_gate : (df_ac_nh == 64 ? nslots64 : nslots32);
       mm(rc, "dl_ac_kb", df_ac_kb, qn_frag, qlat, n, head_slots, nsh_ac, df_ac_nh, 16 * 192 / 8, 16 * 512);
       {
+        const bool d_direct = (as_draft == 1u);
         AttnArgs a{n, df_ac_nh, 0, 0, window, 0, as_draft, DSELMAX, 1.0f / 16.0f, 16, t_ac.kv_mode};
+        a.direct = d_direct ? 1u : 0u;
+        a.rsf = 16;
         e = rc.op("dl_ac_attn");
         [e setComputePipelineState:pipe("h4_attn_mma_dsa_lanes")];
         [e setBuffer:qlat offset:0 atIndex:0];
@@ -4193,14 +4211,16 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
         [e setBuffer:dl_ac_rlane offset:0 atIndex:13];
         [e setBuffer:row_pos_b offset:0 atIndex:14];
         [e dispatchThreadgroups:MTLSizeMake(df_ac_nh / 16, n, as_draft) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        MergeArgs ma{n, df_ac_nh, as_draft, 16, t_ac.kv_mode};
-        e = rc.op("dl_ac_merge");
-        [e setComputePipelineState:pipe("h4_attn_merge")];
-        [e setBuffer:part offset:0 atIndex:0];
-        setb(e, df_ac_sinks, 1);
-        [e setBuffer:ofrag offset:0 atIndex:2];
-        [e setBytes:&ma length:sizeof ma atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake(df_ac_nh, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (!d_direct) {
+          MergeArgs ma{n, df_ac_nh, as_draft, 16, t_ac.kv_mode};
+          e = rc.op("dl_ac_merge");
+          [e setComputePipelineState:pipe("h4_attn_merge")];
+          [e setBuffer:part offset:0 atIndex:0];
+          setb(e, df_ac_sinks, 1);
+          [e setBuffer:ofrag offset:0 atIndex:2];
+          [e setBytes:&ma length:sizeof ma atIndex:3];
+          [e dispatchThreadgroups:MTLSizeMake(df_ac_nh, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
       }
       if (df_ac_gated) {
         struct { uint32_t M, nh, rs, slot, blk_stride; float scale; } ba{n, df_ac_nh, 16, slot, 16, 1.0f / 16.0f};
