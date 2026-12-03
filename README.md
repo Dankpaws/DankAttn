@@ -38,6 +38,10 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 | Hy4-flash (220B MoE)    | 96 GB        | `hy4`      |
 | ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`  |
 
+**Qwen4 (dense and MoE): initial support, not yet validated.** The engine and converter follow the
+architecture as merged in transformers, but no Qwen4 open weights exist yet, so it has only been
+checked against synthetic test models. Expect changes once checkpoints ship.
+
 ## Get started
 
 You need an Apple Silicon Mac with Metal 4 and the Xcode Command Line Tools.
@@ -61,14 +65,16 @@ To update later, run `dankattn update`.
 
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
-| Inkling-2-Mini | M5 Ultra, 96 GB       | 92 tok/s  | 166 tok/s        |
-| Hy4-flash      | M5 Ultra, 96 GB       | 51 tok/s  | 89 tok/s         |
+| Inkling-2-Mini | M5 Ultra, 96 GB       | 93 tok/s  | 168 tok/s        |
+| Hy4-flash      | M5 Ultra, 96 GB       | 55 tok/s  | 99 tok/s         |
+| ERNIE-5.5      | M5 Ultra, 96 GB       | 63 tok/s  | 65 tok/s         |
 | Inkling-2-Mini | M5 MacBook Pro, 32 GB | 25 tok/s  | 63 tok/s         |
-| ERNIE-5.5      | M5 Ultra, 96 GB       | 64 tok/s  | 80 tok/s         |
 
-Averaged over a mixed prompt set.
+Medians over 110 SPEED-Bench prompts, one request at a time. The M5 Ultra rows are protocol
+runs from bench.dankpaws.com; the MacBook row was measured informally and hasn't been rerun yet.
 
-The speculation column produces the same output as the plain one. That's the point.
+On Inkling-2-Mini and Hy4-flash, the speculation column produces the same output as the plain
+one. That's the point. ERNIE-5.5 doesn't meet that yet: see its notes for why and `E5_EXACT`.
 
 ## Going deeper
 

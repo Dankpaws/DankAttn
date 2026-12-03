@@ -1,6 +1,47 @@
 # Changelog
 
-## v2026.12.02
+## v2026.12.03
+
+Includes the untagged v2026.12.02 Hy4 work below.
+
+### Highlights
+- **ERNIE-5.5 back at its full 262K context, now with side lanes:** embedding offload brings peak GPU allocation to `93.96 GB` under the `94.49 GB` wired limit for a whole protocol run at 262K + 2×16K side lanes (`d4e4657` peaked at `94.72 GB` even at 131K, and at 262K fell to 7.8 tok/s and ran out of memory). With 2–8 concurrent requests, aggregate throughput is up **34–59%** and a second request's time to first token drops `1.96 → 0.20 s`.
+- **ERNIE-5.5 serving parity with Hy4 and Inkling 2:** conversation slots, rollback checkpoints, SSD prefix cache, joint verify across lanes, per-position exact sampling, speculation under constrained outputs, logprobs and penalties, a loop guard and a thinking floor.
+- **Initial Qwen4 support (dense `qwen4` and `qwen4_moe`), unvalidated on real weights:** no Qwen4 open weights exist yet. The engine and converter handle the architecture as merged in transformers, checked only against synthetic fixtures. Expect changes when checkpoints ship.
+- **Hy4 attention precision and overlap:** tile-local softmax max fixes a bf16 underflow in `h4_attn_mma` (`calib2048` PPL `13.935 → 13.482` with the new 2/8 split defaults), plus prefill head-skip, early Engram fetch and `eng_rows ‖ hc_inject` overlap. `pack-dfly2b6` is the default again at 262K + 3×16K.
+- **Public, reproducible benchmarks at [bench.dankpaws.com](https://bench.dankpaws.com/):** Hy4-flash (both packs), Inkling-2-Mini and ERNIE-5.5 on M5 Ultra under protocol v0.3, with raw per-request logs.
+
+### ERNIE-5.5
+- **Embedding offload (`E5_EMBED_SSD`, default on):** the 1.65 GB bf16 embedding table maps as page-cached memory instead of wired GPU memory; rows are copied per step. Logits byte-identical (`score eval_144` sha1 unchanged). `ernie55/ARCHITECTURE_AND_PERF.md` now budgets by the IOAccelerator allocation total, which the old weights + state table understated by ~1 GB.
+- **Conversation slots and side lanes (`engine/ernie55/serve.inc`):** main slot (`E5_CAP`) + `E5_SIDE_LANES` (default 2 × `E5_SIDE_CAP` 16384, +0.17 GB each). Continuations go back to their slot; new conversations go to slot 0 when it's nearly empty, else the empty or least-recently-used side lane, so a short unrelated request no longer evicts the main conversation. Plain decoding lanes run one joint `step_lanes()`.
+- **Rollback and prefix cache:** sliding and compressor rings track rollback floors; host-memory checkpoints (`E5_CKPTS`, default 8 per slot) after each prefill and reply; SSD prefix cache for slot 0 (`E5_PCACHE`, ~5.1 KB/token; a 5,696-token conversation restored in 4 ms). Fixed the compressor ring store after `e5_hca_compress` in prefill.
+- **Sampling and speculation:** per-(seed, position) Gumbel-max sampling, so speculation never changes which random draw a position uses (T=1.0 spec on = off: 1 → 15 of 110 replies). Constrained (`SPEC_PROBE`/`OPSM`), logprobs and penalty requests now speculate; fixed constrained requests breaking once they speculated.
+- **Deterministic top-k order (`E5_UNSORTED_TOPK=1` restores the old one):** the indexer's 2,048 picks were stored in thread-completion order past 2,176 tokens, so attention summed keys in a different order each run. Now sorted, at ~1.2% decode cost.
+- **Indexer row batches sized to context (`E5_IDX_SUB_FIXED=1` restores fixed):** +4% prefill at 32K, +7% at 100K in isolation, same output.
+- **Fixes:** chat completions return logprobs (never did on ERNIE); the slot policy could evict a live conversation into a side lane; a prompt with a prefix file longer than memory routes back to slot 0.
+- **Loop guard (`E5_LOOP_GUARD`, default 1024) and thinking floor (`E5_MIN_THINK`, default 4).** The 2026-11-24 "PAD flood" was the model spelling `<|ERNIE_PAD|>` in ordinary tokens, now cut off by the loop guard.
+- **Known limitation, exactness:** speculation on and off still agree on only 17/110 replies at T=0 (23/110 on `d4e4657`) and 15/110 at T=1.0. The verify step's multi-row kernels add in a different order from one-row decode, and long-prompt prefill isn't yet bit-identical run to run. `E5_EXACT=1` makes speculation and lanes token-for-token exact at a 33% decode cost, so it's off by default.
+- **Measured (protocol v0.3, M5 Ultra, 262K + 2 lanes vs `d4e4657` at 131K):** decode spec on/off `64.96 / 63.25` vs `66.25 / 64.16` tok/s (−1.4% to −1.9%: sorted top-k and per-position sampling); 2/4/8 streams `86.2 / 95.7 / 103.5` vs `64.5 / 68.2 / 65.3` tok/s; prefill 32K/100K `1,617 / 1,382` vs `1,599 / 1,323` tok/s; 0 errors in 1,556 requests.
+
+### Qwen4 (initial support)
+**Unvalidated on real weights.** Qwen4 open weights aren't out, so none of this has run on an actual Qwen4 checkpoint. The real models' shapes, MTP layout and the right quantization plan are unknown until they ship. More support and optimization will follow.
+- **Architecture as merged in transformers (huggingface/transformers#51678):** `qwen4_moe` is `qwen4_exp` (Qwen3.8-Flash-Next) under a new name; dense `qwen4` drops PLE and replaces the MoE with a SwiGLU.
+- **GDN output gate from `output_gate_type`** (unset means silu; was hard-coded sigmoid). Sigmoid models compile the same shader source as before.
+- **Dense SwiGLU feed-forward:** `convert/pack.py` writes `ffn.gu` / `ffn.dn` (W8 g128 by default, `OPUS_FFN_BITS`); the engine runs two matmuls with a new `ffn_act` kernel between them. Unfused, correctness first.
+- **Limits lifted:** `hc_pre` no longer capped at hidden size 2560; the PLE n-gram table is only required when a layer uses PLE; indexer heads checked to divide 16 at load. Dense MTP heads are refused for now.
+- **Verified so far, on synthetic fixtures only (`tools/mini_qwen4.py`, `tools/golden_hf.py`, `tests/qwen4.sh`):** four random-weight 4-layer models (Flash-Next-shaped control, Qwen4-MoE with the default silu gate, dense silu, dense sigmoid), engine logits vs transformers over 2,600 tokens: KL `2.4e-06 – 3.2e-06`, 0.77–1.04× the control, top-1 98.8–98.9% (control 98.7%). `vtest` 4/16, `ptest`, `ctest` and `spec` (greedy and T=1.0) bit-identical on all four. All four engines build with no warnings.
+
+### Hy4 engine
+- **Tile-local softmax max in `h4_attn_mma` (`HY4_ATT_LOCAL_MAX=1`, default on):** fixes `bfloat(exp(s − mn))` underflow that blocked fewer attention splits. Defaults promoted to `HY4_AS_SWA=2`, `HY4_AS_DSA=8`: `calib2048` PPL `13.935 → 13.482`; ~5% cold-prefill cost. Changes logits (wikitext-2 KL vs BF16 reference `0.336 → 0.326`).
+- **Overlap and pipelining:** skip head/argmax on intermediate prefill chunks and pipeline them with `commit_async`; start the decode Engram fetch on `step()` entry and skip the flush when rows are ready; `eng_rows ‖ hc_inject`; refit `select_draft_k` to current verify timings. 12K verify −2.9% to −5.0% at 5–16 rows.
+- **`pack-dfly2b6` (wired DFly2-B6 drafter) is the `serve_hy4.sh` default again** at `HY4_CAP=262144` + 3×16K side lanes: 91.42 GB wired, under the limit with 0 stalls; 4-lane greedy `jtest` `372.5 tok/s` vs `260.4` on `pack-v4-h128-w6`.
+- **`MTL4TimestampGranularityPrecise`** for step timestamps, so single-command-buffer GPU ms is accurate.
+- Plus the v2026.12.02 work below: Metal 4 multi-lane and checkpoint paths, `attn ‖ mm.gate` overlap, parallel small Engram misses, and exact speculation under constrained outputs, logprobs and penalties.
+
+### Benchmarks
+- [bench.dankpaws.com](https://bench.dankpaws.com/): every number is one dated run of a public engine commit under a written protocol, with raw logs. Hy4-flash on `d4e4657`: spec off `55.4` / on `99.2` tok/s (`pack-dfly2b6`), exact 110/110. ERNIE-5.5 on `2d29e2b`: `63.3` / `65.0` tok/s, 8 streams `103.5` tok/s, quality not yet measured under the protocol.
+
+## v2026.12.02 (untagged, ships in v2026.12.03)
 
 ### Hy4 Engine & Serving (100% bit-exact)
 - **Metal 4 multi-lane & checkpoint paths (`engine/hy4/hy4.mm`):** wired `step_lanes()`, `draft_lanes()`, `save_ckpt()` (non-blocking via `mtl4.commit_async()`), and `restore_rings()` onto `mtl4.q4` — eliminating the Metal 3 queue fallback whenever 2+ lanes decode concurrently and removing the cross-queue `save_ckpt()` hazard. Verified `0` diff on `vtest`, `ntest 4`, `ctest`, and 4-lane `jtest`.
