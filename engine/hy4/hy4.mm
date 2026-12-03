@@ -1466,7 +1466,8 @@ void Model::truncate(uint32_t n) {
 }
 
 // ring rows of positions [p0, p0 + n) <-> a contiguous blob (two blits when the range wraps)
-static void ring_copy(id<MTLBlitCommandEncoder> bl, id<MTLBuffer> ring, uint32_t ringN, size_t row, id<MTLBuffer> blob,
+template <typename Enc>
+static void ring_copy(Enc bl, id<MTLBuffer> ring, uint32_t ringN, size_t row, id<MTLBuffer> blob,
                       size_t boff, uint32_t p0, uint32_t n, bool save) {
   uint32_t done = 0;
   while (done < n) {
@@ -1491,15 +1492,28 @@ void Model::save_ckpt() {
       ckpt_free.pop_back();
       if (f.length >= bytes) cb_buf = f;
     }
-    if (!cb_buf) {  // untracked: checkpoints are only blitted on the Metal 3 queue, which tracks them itself
+    if (!cb_buf) {  // recycled via ckpt_free (bounded to max_ckpts); register once on MTL4 residency set
       const bool tr = C.track;
       C.track = false;
       cb_buf = C.buf(bytes);
       C.track = tr;
+      if (mtl4.enabled) mtl4.add_buffers({cb_buf});
     }
   }
   Ckpt c{pos, cb_buf};
   if (ckpts.size() >= max_ckpts) ckpts.erase(ckpts.begin());
+  if (mtl4.enabled) {
+    mtl4.fb_tag = "save_ckpt";
+    mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/false, /*prof=*/false);
+    size_t off = 0;
+    for (auto& l : L) {
+      if (l.sparse) { ring_copy(mtl4.cur_enc, l.tokring, TOKR, 512, c.b, off, pos - nt, nt, true); off += size_t(4) * 512; }
+      else { ring_copy(mtl4.cur_enc, l.lat, RING, 1152, c.b, off, pos - nw, nw, true); off += size_t(window) * 1152; }
+    }
+    mtl4.commit_async();
+    ckpts.push_back(c);
+    return;
+  }
   id<MTLCommandBuffer> cb = [C.q commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   size_t off = 0;
@@ -1540,6 +1554,17 @@ uint32_t Model::resumable(const std::vector<uint32_t>& prompt) const {
 
 void Model::restore_rings(const Ckpt& c) {
   const uint32_t nw = std::min(c.pos, window), nt = std::min(c.pos, 4u);
+  if (mtl4.enabled) {
+    mtl4.fb_tag = "restore_rings";
+    mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/false, /*prof=*/false);
+    size_t off = 0;
+    for (auto& l : L) {
+      if (l.sparse) { ring_copy(mtl4.cur_enc, l.tokring, TOKR, 512, c.b, off, c.pos - nt, nt, false); off += size_t(4) * 512; }
+      else { ring_copy(mtl4.cur_enc, l.lat, RING, 1152, c.b, off, c.pos - nw, nw, false); off += size_t(window) * 1152; }
+    }
+    mtl4.commit_and_wait();
+    return;
+  }
   id<MTLCommandBuffer> cb = [C.q commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   size_t off = 0;
@@ -2964,11 +2989,25 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
   rope_rows_3d(inv_dsa, rpos3, (float*)rope_dsa.contents);
   rope_rows_3d(inv_dsa, pg3, (float*)rope_pool.contents);
 
+  const bool use_m4 = mtl4.enabled;
   Rec rc;
-  rc.cb = [C.q commandBuffer];
+  double m4_t0 = 0.0;
+  if (use_m4) {
+    m4_t0 = host_now();
+    rc.mtl4 = &mtl4;
+    mtl4.fb_tag = "step_lanes";
+    rc.mtl4_e = mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone,
+                           /*record_ts=*/(gpu_ms != nullptr), /*prof=*/false);
+  } else {
+    rc.cb = [C.q commandBuffer];
+  }
   std::vector<id<MTLCommandBuffer>> sent;
   const uint32_t chunk_layers = cfg().commit_layers;
   auto commit_now = [&]() {
+    if (use_m4) {
+      rc.mtl4_e = mtl4.flush();
+      return;
+    }
     if (rc.e) { [rc.e endEncoding]; rc.e = nil; }
     [rc.cb commit];
     sent.push_back(rc.cb);
@@ -3035,7 +3074,7 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
       commit_now();
       eng_rest.wait();
       eng_rest = {};
-    } else if (chunk_layers && i > 1 && i % chunk_layers == 0) {
+    } else if (!use_m4 && chunk_layers && i > 1 && i % chunk_layers == 0) {
       commit_now();
     }
     encode_layer(rc, L[i], i, M, 0, i == 0, true, max_pos);
@@ -3050,21 +3089,29 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
     [e setBuffer:samp_rows_b offset:0 atIndex:2];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   }
-  if (rc.e) [rc.e endEncoding];
-  [rc.cb commit];
-  pager_drain();
-  [rc.cb waitUntilCompleted];
-  if (rc.cb.error) mtl::die("step_lanes: command buffer failed", rc.cb.error);
-  if (kv_pager) {
-    pager_check_sent();
-    sent.insert(sent.end(), pg_sent.begin(), pg_sent.end());
-    pg_sent.clear();
-    kv_pager_pool.unpin_all();
-  }
-  if (gpu_ms) {
-    double t0 = rc.cb.GPUStartTime, t1 = rc.cb.GPUEndTime;
-    for (id<MTLCommandBuffer> b : sent) { t0 = std::min(t0, b.GPUStartTime); t1 = std::max(t1, b.GPUEndTime); }
-    *gpu_ms = (t1 - t0) * 1e3;
+  if (use_m4) {
+    double m4_gpu_ms = -1.0;
+    pager_drain();
+    mtl4.commit_and_wait(&m4_gpu_ms);
+    if (kv_pager) kv_pager_pool.unpin_all();
+    if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((host_now() - m4_t0) * 1e3);
+  } else {
+    if (rc.e) [rc.e endEncoding];
+    [rc.cb commit];
+    pager_drain();
+    [rc.cb waitUntilCompleted];
+    if (rc.cb.error) mtl::die("step_lanes: command buffer failed", rc.cb.error);
+    if (kv_pager) {
+      pager_check_sent();
+      sent.insert(sent.end(), pg_sent.begin(), pg_sent.end());
+      pg_sent.clear();
+      kv_pager_pool.unpin_all();
+    }
+    if (gpu_ms) {
+      double t0 = rc.cb.GPUStartTime, t1 = rc.cb.GPUEndTime;
+      for (id<MTLCommandBuffer> b : sent) { t0 = std::min(t0, b.GPUStartTime); t1 = std::max(t1, b.GPUEndTime); }
+      *gpu_ms = (t1 - t0) * 1e3;
+    }
   }
   for (const auto& b : batches) {
     uint32_t& sp = (b.slot == cur_slot) ? pos : slots_[b.slot].pos;
@@ -3711,8 +3758,18 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
     }
   }
 
+  const bool use_m4 = mtl4.enabled;
   Rec rc;
-  rc.cb = [C.q commandBuffer];
+  double m4_t0 = 0.0;
+  if (use_m4) {
+    m4_t0 = host_now();
+    rc.mtl4 = &mtl4;
+    mtl4.fb_tag = "draft_lanes";
+    rc.mtl4_e = mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone,
+                           /*record_ts=*/(gpu_ms != nullptr), /*prof=*/false);
+  } else {
+    rc.cb = [C.q commandBuffer];
+  }
   id<MTLComputeCommandEncoder> e;
   auto rms = [&](id<MTLBuffer> X, uint32_t MR_, const Raw& w, id<MTLBuffer> Yf, id<MTLBuffer> frag) {
     RmsArgs a{MR_, H, H, 0, H, Yf ? 1u : 0u, frag ? 1u : 0u, eps, 0, 0};
@@ -4166,12 +4223,19 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     }
   }
-  if (rc.e) [rc.e endEncoding];
-  [rc.cb commit];
-  [rc.cb waitUntilCompleted];
-  if (rc.cb.error) mtl::die("draft_lanes: command buffer failed", rc.cb.error);
-  if (kv_pager) kv_pager_pool.unpin_all();
-  if (gpu_ms) *gpu_ms = mtl::gpu_seconds(rc.cb) * 1e3;
+  if (use_m4) {
+    double m4_gpu_ms = -1.0;
+    mtl4.commit_and_wait(&m4_gpu_ms);
+    if (kv_pager) kv_pager_pool.unpin_all();
+    if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((host_now() - m4_t0) * 1e3);
+  } else {
+    if (rc.e) [rc.e endEncoding];
+    [rc.cb commit];
+    [rc.cb waitUntilCompleted];
+    if (rc.cb.error) mtl::die("draft_lanes: command buffer failed", rc.cb.error);
+    if (kv_pager) kv_pager_pool.unpin_all();
+    if (gpu_ms) *gpu_ms = mtl::gpu_seconds(rc.cb) * 1e3;
+  }
 
   const uint32_t* po = (const uint32_t*)dout.contents;
   const float* pp = (const float*)dprob.contents;
