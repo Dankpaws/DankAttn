@@ -183,6 +183,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
   }
   mm(rc, "mm.out", l.out, of, yo, M);
   hc_block(rc, l.mhc_dn, l.mhc_up, l.mhc_norm, M, 1, yo);
+  if (dense) {  // Qwen4 SwiGLU: output pending in moe_o like the MoE's, injected by the next hc_pre
+    encode_ffn(rc, l, M);
+    pending = true;
+    return;
+  }
   mm(rc, "mm.moe.in", l.moe_in, xf, yin, M);
   RouteArgs ra{M, 1, l.moe_in.N, E, I, topk};
   if (M <= MAXM) {
@@ -323,6 +328,21 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
     [e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
   pending = true;
+}
+
+// Dense SwiGLU (Qwen4): x -> [gate; up] -> silu(gate) * up -> down, rows independent, so one path
+// serves decode, verify, lanes and prefill. down writes moe_o as f32 [M][H], what hc_pre's
+// inject 1 reads (the same contract as mm.out -> yo).
+void Model::encode_ffn(Rec& rc, Layer& l, uint32_t M) {
+  mm(rc, "mm.ffn.gu", l.ffn_gu, xf, ygu, M);
+  ActArgs aa{M, 1, l.ffn_gu.N, If};
+  id<MTLComputeCommandEncoder> e = rc.op("ffn_act");
+  [e setComputePipelineState:k_ffn_act];
+  [e setBuffer:ygu offset:0 atIndex:0];
+  [e setBuffer:af offset:0 atIndex:1];
+  [e setBytes:&aa length:sizeof aa atIndex:2];
+  [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  mm(rc, "mm.ffn.dn", l.ffn_dn, af, moe_o, M);
 }
 
 // GatedDeltaNet in three passes (pre / scan / post); post is skipped for commits.
@@ -486,7 +506,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   if (pre_frag_M == M && !pre_frag.empty()) {
     // rows fetched in the background while the previous chunk was on the GPU (see feed)
     memcpy(ple_e.contents, pre_frag.data(), pre_frag.size() * 2);
-  } else {
+  } else if (ngram) {  // no table without PLE layers (dense Qwen4)
     std::vector<uint32_t> hist = history;
     hist.insert(hist.end(), toks.begin(), toks.end());
     ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
@@ -879,8 +899,8 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
   if (M > MAXM) mtl::die("forward_lanes: more than MAXM rows");
   nsel = nsel_trunk;
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel.contents)[r] = 0xFFFFFFFFu;
-  const uint32_t Kn = (ngram->ngram_size - 1) * ngram->heads_per * ngram->dim;
-  memset(ple_e.contents, 0, size_t((M + 15) / 16 * 16) * Kn * 2);
+  const uint32_t Kn = ngram ? (ngram->ngram_size - 1) * ngram->heads_per * ngram->dim : 0;
+  if (Kn) memset(ple_e.contents, 0, size_t((M + 15) / 16 * 16) * Kn * 2);
   for (auto& ln : jl) {
     const auto& t = toks[size_t(ln.slot)];
     memcpy((uint32_t*)ids.contents + ln.row0, t.data(), ln.M * 4);
@@ -888,7 +908,7 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
     ln.m->pending_toks = t;
     std::vector<uint32_t> hist = ln.m->history;
     hist.insert(hist.end(), t.begin(), t.end());
-    ngram->rows_frag_at(hist, ln.M, ln.row0, (uint16_t*)ple_e.contents);
+    if (ngram) ngram->rows_frag_at(hist, ln.M, ln.row0, (uint16_t*)ple_e.contents);
   }
   rope = rope_slot[0];
   rope_blk = rope_blk_slot[0];
@@ -1362,7 +1382,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       pre_frag_M = uint32_t(c.size());
     }
     const size_t i2 = i + c.size();
-    if (PRE_ROWS && i2 < toks.size()) {
+    if (PRE_ROWS && ngram && i2 < toks.size()) {
       const uint32_t m2 = uint32_t(std::min<size_t>(MP, toks.size() - i2));
       auto hist2 = std::make_shared<std::vector<uint32_t>>(history);
       hist2->insert(hist2->end(), toks.begin() + i, toks.begin() + i2 + m2);
@@ -1747,8 +1767,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     // layers before the first PLE layer, which waits for ple_event
     static const bool ASYNC_ROWS = !(getenv("OPUS_ASYNC_ROWS") && !atoi(getenv("OPUS_ASYNC_ROWS")));
     dispatch_group_t rows_grp = nil;
-    {
-      pending_toks = v;
+    pending_toks = v;
+    if (ngram) {  // no table without PLE layers (dense Qwen4)
       // the rows hash at most ngram_size tokens back: the history's tail is enough once it is longer
       // than that (same rows as the whole history)
       const size_t tail = ngram->ngram_size + 1;

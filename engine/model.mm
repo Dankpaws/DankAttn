@@ -116,6 +116,21 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   rope_theta = [rp[@"rope_theta"] doubleValue];
   rot = uint32_t(hd * [rp[@"partial_rotary_factor"] doubleValue]);
   for (NSNumber* n in cfg[@"ple_layer_ids"]) ple_layers.push_back([n intValue] - 1);
+  // dense Qwen4 (model_type qwen4): a SwiGLU per layer, no experts, no PLE
+  dense = cfg[@"num_experts"] == nil;
+  if (dense) {
+    E = topk = I = 0;
+    If = [cfg[@"intermediate_size"] unsignedIntValue];
+    if (!If || If % 32) mtl::die("dense pack: intermediate_size missing or not a multiple of 32");
+    if (!ple_layers.empty()) mtl::die("dense pack with PLE layers: not a known layout");
+  }
+  if (!inh || 16 % inh || ihd % 8) mtl::die("indexer: qsa_scores needs indexer_n_heads dividing 16 and indexer_head_dim a multiple of 8");
+  {  // GDN output gate: transformers' output_gate_type, else hidden_act (pack.py writes it out)
+    id og = cfg[@"output_gate_type"];
+    if (!og || og == [NSNull null]) og = cfg[@"hidden_act"];
+    gdn_silu = [og isEqualToString:@"silu"];
+    if (!gdn_silu && ![og isEqualToString:@"sigmoid"]) mtl::die("unsupported GDN output gate (want sigmoid or silu)");
+  }
 
   // map pack files without copying; keep them resident
   auto t0 = std::chrono::steady_clock::now();
@@ -149,6 +164,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
 
   NSDictionary* T = man[@"tensors"];
   fused_layout = man[@"layout"] != nil;
+  if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
   auto lin = [&](const std::string& name, uint32_t slots = 1) {
     NSDictionary* t = T[@(name.c_str())];
     if (!t) mtl::die(("missing tensor " + name).c_str());
@@ -213,11 +229,17 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       l.gin = share ? share->L[i].gin : C.buf(size_t(MAXM) * l.in.N * 4);
       l.convh = C.buf(size_t(2) * 3 * (2 * nk * dk + nv * dv) * 4);
     }
+    if (dense) {
+      l.ffn_gu = lin(d + ".ffn.gu");
+      l.ffn_dn = lin(d + ".ffn.dn");
+      if (l.ffn_gu.N != 2 * If || l.ffn_dn.K != If) mtl::die(("dense pack: " + d + ".ffn shapes do not match intermediate_size").c_str());
+    } else {
     l.moe_in = lin(d + ".moe.in");
     l.moe_sdown = lin(d + ".moe.sdown");
     // split sized for one row (topk experts); fixed for every M so row bits never change
     l.moe_gu = lin(d + ".moe.gu", topk);
     l.moe_dn = lin(d + ".moe.dn", topk);
+    }
     for (int pl : ple_layers)
       if (pl == int(i)) {
         l.ple = true;
@@ -229,6 +251,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         l.plehist = C.buf(size_t(2) * 9 * H * HC * 4);
       }
   }
+  if (T[@"MTP.attn.in"] && dense) mtl::die("dense pack with an MTP head: no dense MTP layout yet (MoE-shaped only)");
   if (T[@"MTP.attn.in"]) {
     has_mtp = true;
     Layer& l = mtp;
@@ -336,10 +359,19 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     for (auto [n, pp] : std::vector<std::pair<const char*, id<MTLComputePipelineState>>>{{"w8g128", k_mm_w8g128}, {"w4g64grp", k_mm_w4g64_grp}, {"epi1w8", k_epi1[0][0]}, {"epi2w8g64", k_epi2[0][1]}, {"epi3g64", k_epi3[1]}})
       fprintf(stderr, "pipe %-10s maxThreads %lu simdWidth %lu\n", n, (unsigned long)pp.maxTotalThreadsPerThreadgroup, (unsigned long)pp.threadExecutionWidth);
   }
-  k_hc_pre = C.pipe(ops, "hc_pre", {{"HCT", std::to_string(hct)}});
+  {  // hc_pre keeps a (row, stream)'s H values in registers sized at compile time (2560 = Flash-Next)
+    std::map<std::string, std::string> hd_ = {{"HCT", std::to_string(hct)}};
+    if (H > 2560) hd_["HC_HMAX"] = std::to_string(H);
+    k_hc_pre = C.pipe(ops, "hc_pre", hd_);
+  }
   k_hc_mid = C.pipe(ops, "hc_mid");
   k_hc_mix = C.pipe(ops, "hc_mix");
-  k_gdn = C.pipe(ops, "gdn_step");
+  // GDN pipelines: silu-gated models compile ops.metal with GDN_GATE_SILU; sigmoid models build
+  // exactly the library they did before (same source, no extra define)
+  const std::map<std::string, std::string> gdn_defs =
+      gdn_silu ? std::map<std::string, std::string>{{"GDN_GATE_SILU", "1"}} : std::map<std::string, std::string>{};
+  k_gdn = C.pipe(ops, "gdn_step", gdn_defs);
+  if (dense) k_ffn_act = C.pipe(ops, "ffn_act");
   k_embed = C.pipe(ops, "embed");
   k_argmax = C.pipe(ops, "argmax_rows");
   k_route = C.pipe(ops, "moe_route");
@@ -358,7 +390,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_attn_merge = C.pipe(at, "attn_merge");
   lane_batch = !(getenv("OPUS_LANE_BATCH") && atoi(getenv("OPUS_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {
-    k_gdn_lanes = C.pipe(ops, "gdn_lanes");
+    k_gdn_lanes = C.pipe(ops, "gdn_lanes", gdn_defs);
     const std::map<std::string, std::string> ld = {{"LANES", "1"}};
     k_attn_prep_l = C.pipe(at, "attn_prep", ld);
     k_attn_blocks_l = C.pipe(at, "attn_blocks", ld);
@@ -373,9 +405,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_copy = C.pipe(ops, "copy_rows");
   k_rms_frag = C.pipe(ops, "rms_frag");
   k_mtp_fuse = C.pipe(ops, "mtp_fuse");
-  k_gdn_pre = C.pipe(ops, "gdn_pre");
-  k_gdn_scan = C.pipe(ops, "gdn_scan");
-  k_gdn_post = C.pipe(ops, "gdn_post");
+  k_gdn_pre = C.pipe(ops, "gdn_pre", gdn_defs);
+  k_gdn_scan = C.pipe(ops, "gdn_scan", gdn_defs);
+  k_gdn_post = C.pipe(ops, "gdn_post", gdn_defs);
   // Per-step scratch (nothing in it outlives one step) is the driver's in a slot built with `share`:
   // steps of different slots are encoded one at a time on the serving thread, never interleaved.
   // Per-conversation state (caches, recurrent state, h_last_row, MTP seed/drafts, gin) stays per slot.
@@ -420,6 +452,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     ymw_n = std::max(ymw_n, maxN({&l.ahc_up, &l.mhc_up}));
     yo_n = std::max(yo_n, maxN({&l.out, &l.moe_sdown}));
     part_n = std::max(part_n, maxsplitN({&l.in, &l.moe_in, &l.ahc_dn, &l.mhc_dn, &l.ahc_up, &l.mhc_up, &l.out, &l.moe_sdown}));
+    if (dense) part_n = std::max(part_n, maxsplitN({&l.ffn_gu, &l.ffn_dn}));
     // grouped partials hold one decode step: at most min(SL, E) expert slots of MAXM rows each
     gpart = std::max({gpart, std::min<size_t>(SL, E) * MAXM * l.moe_gu.ksplit * l.moe_gu.N,
                       std::min<size_t>(SL, E) * MAXM * l.moe_dn.ksplit * l.moe_dn.N});
@@ -428,7 +461,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ydn_n = std::max(ydn_n, maxN({&mix_dn}));
   ymw_n = std::max(ymw_n, maxN({&mix_up}));
   part_n = std::max(part_n, maxsplitN({&mix_dn, &mix_up, &lm_head}));
-  part = share ? share->part : C.buf(std::max<size_t>(size_t(M) * part_n, gpart) * 4 + size_t(maxtiles) * 16 * 2560 * 4 * 5);
+  part = share ? share->part : C.buf(std::max<size_t>(size_t(M) * part_n, gpart) * 4 + size_t(maxtiles) * 16 * H * 4 * 5);
   counters = C.buf(size_t(64) << 12);
   memset(counters.contents, 0, counters.length);
   ids = C.buf(M * 4);
@@ -454,8 +487,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   rmask = C.buf(size_t(E) * 4 * 4);
   // a step's expert slots are distinct experts: at most min(MAXM * topk, E), each MAXM rows
   const size_t ex_rows = std::max<size_t>(std::min<size_t>(SL, E) * MAXM, size_t(maxtiles) * 16);
-  ygu = share ? share->ygu : C.buf(ex_rows * L[0].moe_gu.N * 4);
-  af = share ? share->af : C.buf(ex_rows * I * 2);
+  // dense: one gate|up output row per step row (prefill MP rows), af its silu(gate) * up fragment
+  ygu = share ? share->ygu : C.buf(dense ? size_t(M) * L[0].ffn_gu.N * 4 : ex_rows * L[0].moe_gu.N * 4);
+  af = share ? share->af : C.buf(dense ? size_t(M) * If * 2 : ex_rows * I * 2);
   yd = share ? share->yd : C.buf(ex_rows * L[0].moe_dn.N * 4);
   tile_exp = C.buf(size_t(maxtiles) * 4);
   ntiles = C.buf(16);
@@ -502,7 +536,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ph = share ? share->ph : C.buf(size_t(M) * H * 4);
   ple_gv = share ? share->ple_gv : C.buf(size_t(M) * W * 4);
   ple_gvn = share ? share->ple_gvn : C.buf(size_t(M) * W * 4);
-  ngram = share ? share->ngram : new NgramTable(dir + "/ngram.json", H);
+  // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
+  ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
   if (C.track) {
     // this conversation's state and scratch: kept wired the same way as the weights
     MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];

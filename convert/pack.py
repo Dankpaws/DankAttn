@@ -1,4 +1,7 @@
-"""BF16 Qwen3.8-Flash-Next -> opus pack v0.
+"""BF16 Qwen3.8-Flash-Next (qwen4_exp), Qwen4-MoE or dense Qwen4 -> opus pack v0.
+
+Dense Qwen4 replaces each layer's MoE with a SwiGLU (L<i>.ffn.gu / .ffn.dn, W8 g128 unless
+OPUS_FFN_BITS says otherwise); everything else is shared by all three.
 
 Every linear weight becomes register-direct int4/int8 codes with f16 group scales (see
 convert/layout.py). Projections that share an input are concatenated into one matrix so
@@ -201,6 +204,16 @@ def main(src, out):
     rel = {}
     H, HC, R = tc["hidden_size"], tc["hc_count"], tc["hc_lowrank"]
     pre = "model.language_model."
+    # qwen4 (dense SwiGLU) vs qwen4_exp / qwen4_moe (routed experts); the attention, GDN and
+    # hyper-connection layers are the same code in transformers for all three
+    dense = "num_experts" not in tc
+    assert not (dense and tc.get("ple_layer_ids")), "dense Qwen4 with PLE layers is not a known layout"
+    ffn_bits = int(os.environ.get("OPUS_FFN_BITS", "8"))
+    # GDN output gate: transformers uses output_gate_type, else hidden_act. Written out so the
+    # engine reads one key (Flash-Next sets sigmoid; Qwen4 configs may leave it unset = silu).
+    gate = tc.get("output_gate_type") or tc["hidden_act"]
+    assert gate in ("sigmoid", "silu"), f"unsupported GDN output gate {gate}"
+    tc = dict(tc, output_gate_type=gate)
 
     def hc(dst, p):
         dn = T(p + "input_mix_weight_down.weight")
@@ -248,6 +261,15 @@ def main(src, out):
             for k in ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"]:
                 W.raw(d + ".attn." + k, T(a + k + ".weight").numpy())
         m = p + "mlp."
+        if dense:
+            # Qwen4 dense SwiGLU: [gate; up] in plain halves (the engine's ffn_act reads gate at
+            # j and up at I + j), down separate. Bits via OPUS_FFN_BITS (default W8 g128 like the
+            # other dense weights; the real-model precision plan is still open).
+            gu = torch.cat([T(m + "gate_proj.weight"), T(m + "up_proj.weight")], 0)
+            rel[d + ".ffn.gu"] = W.linear(d + ".ffn.gu", gu, ffn_bits, 128, imp_key=d + ".ffn.gu")
+            rel[d + ".ffn.dn"] = W.linear(d + ".ffn.dn", T(m + "down_proj.weight"), ffn_bits, 128)
+            print(f"layer {L:2d} done {time.time() - t0:6.0f}s  ffn rel.err gu {rel[d + '.ffn.gu']:.2e} dn {rel[d + '.ffn.dn']:.2e}", flush=True)
+            continue
         ws = [T(m + "gate.weight"), T(m + "shared_expert.gate_proj.weight"), T(m + "shared_expert.up_proj.weight"),
               T(m + "shared_expert_gate.weight")]
         n = [x.shape[0] for x in ws]
@@ -269,10 +291,20 @@ def main(src, out):
     hc("mix", pre + "hyper_connection_mixer.")
     rel["lm_head"] = W.linear("lm_head", T("lm_head.weight"), 8, 128)
     W.close()
-    man = dict(format="opus-pack-v0", source=dict(repo="Qwen/Qwen3.8-Flash-Next", revision="7ecef55a2e549814c62143fcf8b5be457695e3b9"),
-               precision=os.environ.get("OPUS_PRECISION", "experts W4g128 clip-RTN; dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16"),
-               config=tc, files=W.files, tensors=W.tensors, rel_mse=rel,
-               layout={"hc_up": "streams_interleaved_8", "moe_gu": "gate_up_interleaved_16"})
+    source = dict(repo=os.environ.get("OPUS_SOURCE_REPO", "Qwen/Qwen3.8-Flash-Next"),
+                  revision=os.environ.get("OPUS_SOURCE_REV", "7ecef55a2e549814c62143fcf8b5be457695e3b9"))
+    if "mini" in cfg:  # tools/mini_qwen4.py fixture
+        source = dict(repo="mini_qwen4", revision=json.dumps(cfg["mini"], sort_keys=True))
+    default_prec = (f"ffn W{ffn_bits}g128 clip-RTN; other dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16" if dense
+                    else "experts W4g128 clip-RTN; dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16")
+    layout = {"hc_up": "streams_interleaved_8"}
+    if dense:
+        layout["ffn_gu"] = "gate_then_up"
+    else:
+        layout["moe_gu"] = "gate_up_interleaved_16"
+    man = dict(format="opus-pack-v0", source=source, model_type=cfg.get("model_type", "qwen4_exp"),
+               precision=os.environ.get("OPUS_PRECISION", default_prec),
+               config=tc, files=W.files, tensors=W.tensors, rel_mse=rel, layout=layout)
     json.dump(man, open(os.path.join(out, "manifest.json"), "w"), indent=1)
     print("done", time.time() - t0, "s")
 
