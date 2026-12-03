@@ -4,7 +4,9 @@
 #  1. engine logits (score mode, 16-row decode steps) against transformers' own logits
 #     (tools/golden_hf.py at the Qwen4 merge commit), judged against the exp-sigmoid control:
 #     that fixture is Flash-Next-shaped, which the engine already runs, so its error is the bf16
-#     envelope; every other fixture must land inside 3x of it, with top-1 agreement >= 0.99.
+#     envelope; every other fixture must land inside 3x of its KL and within 0.5 points of its top-1
+#     agreement (random-weight fixtures have flat logits, so bf16 noise flips ~1.2% of argmaxes even on
+#     the control: measured 2026-12-03, control top-1 0.9869, KL 3.1e-06).
 #  2. the internal exactness checks of tests/exact.sh (each line must say identical).
 # Fixtures: exp-sigmoid (control), moe-unset (qwen4_moe, gate unset -> silu), dense-unset
 # (qwen4 dense, silu), dense-sigmoid (dense with the Flash-Next gate: isolates the SwiGLU path).
@@ -32,10 +34,10 @@ print(f"control exp-sigmoid: KL mean {ctl_kl:.2e} top1 {ctl_t1:.4f}")
 bad = 0
 for v in ["moe-unset", "dense-unset", "dense-sigmoid"]:
     kl, t1 = m(v)
-    ok = kl <= 3 * max(ctl_kl, 1e-9) and t1 >= 0.99
+    ok = kl <= 3 * max(ctl_kl, 1e-9) and t1 >= ctl_t1 - 0.005
     bad += not ok
     print(f"{v:14s} KL mean {kl:.2e} ({kl / max(ctl_kl, 1e-12):.1f}x control) top1 {t1:.4f}  {'PASS' if ok else 'FAIL'}")
-sys.exit(1 if bad or ctl_t1 < 0.99 else 0)
+sys.exit(1 if bad or ctl_t1 < 0.98 else 0)
 EOF
 for v in exp-sigmoid moe-unset dense-unset dense-sigmoid; do
   p=$D/mini-$v-pack
