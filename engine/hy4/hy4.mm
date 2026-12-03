@@ -2769,6 +2769,14 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   }
   memcpy(ids.contents, toks.data(), M * 4);
   history.insert(history.end(), toks.begin(), toks.end());
+  // For decode/verify steps (M <= MAXM) without a prefill prefetch job, kick off Engram row fetches
+  // immediately so they overlap with RoPE setup and embed+L0 encoding; at i == 1 we only flush the
+  // Metal 4 command buffer if the fetch is still waiting on cold SSD I/O.
+  std::future<void> eng_early;
+  if (n_eng && M <= MAXM && !pf_job.valid() && !cfg().eng_sync) {
+    const uint32_t* tptr = toks.data();
+    eng_early = std::async(std::launch::async, [this, M, tptr] { engram_rows(M, tptr); });
+  }
   // Maintain 3D MRoPE positions parallel to history (text-only fast path keeps t==h==w).
   if (pos3d.size() < p0) {
     const size_t old = pos3d.size();
@@ -2857,13 +2865,22 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
     [e dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
   for (uint32_t i = 0; i < nL; i++) {
-    if (i == 1 || (i == 0 && L[0].eng)) {
-      // the layers before the first Engram layer run while the host fetches the rows
-      if (i == 1) commit_now();
+    if (n_eng && (i == 1 || (i == 0 && L[0].eng))) {
       const bool trows = cfg().time_rows;
       auto r0 = std::chrono::steady_clock::now();
-      engram_rows(M, toks.data());
-      if (n_eng && !next_hint.empty() && next_hint.size() <= MR) {
+      if (eng_early.valid()) {
+        if (i == 1 && eng_early.wait_for(std::chrono::seconds(0)) != std::future_status::ready) commit_now();
+        eng_early.wait();
+      } else {
+        const bool pf_ready = pf_job.valid() &&
+                              pf_job.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+                              pf_p0 == p0 && pf_toks.size() == M &&
+                              std::equal(pf_toks.begin(), pf_toks.end(), toks.begin());
+        // Flush embed+L0 before blocking on Engram I/O only when rows aren't already prefetched.
+        if (i == 1 && !pf_ready) commit_now();
+        engram_rows(M, toks.data());
+      }
+      if (!next_hint.empty() && next_hint.size() <= MR) {
         // the next chunk's rows, fetched while the GPU runs this one (its context: history + next_hint)
         pf_toks = next_hint;
         pf_p0 = history.size();
@@ -2879,8 +2896,8 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
       eng_wait_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count() * 1e3;
       if (trows) fprintf(stderr, "engram rows: %u tokens, %.1f ms\n", M, std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count() * 1e3);
     } else if (L[i].eng && eng_rest.valid()) {
-      commit_now();  // the GPU runs what is encoded while the later layers' rows arrive
       auto r0 = std::chrono::steady_clock::now();
+      if (eng_rest.wait_for(std::chrono::seconds(0)) != std::future_status::ready) commit_now();
       eng_rest.wait();
       eng_rest = {};
       const double w = std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count() * 1e3;
@@ -3141,7 +3158,7 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
         }
       }
     } else if (L[i].eng && eng_rest.valid()) {
-      commit_now();
+      if (eng_rest.wait_for(std::chrono::seconds(0)) != std::future_status::ready) commit_now();
       eng_rest.wait();
       eng_rest = {};
     } else if (!use_m4 && chunk_layers && i > 1 && i % chunk_layers == 0) {
