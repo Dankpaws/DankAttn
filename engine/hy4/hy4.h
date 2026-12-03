@@ -25,14 +25,14 @@ constexpr uint32_t MAXM = 16;     // rows of a decode / verify step (mm2); more 
 
 // Fan-out-aware expected-tok/ms draft length selector (exactness-preserving: only trims k in 0..max_k).
 // Models Hy4's 512-expert top-16 MoE verify cost T(M) = t0 + c_moe * (1 - (496/512)^M) + t_draft
-// fitted to M5 Ultra 12k measurements (1/5/8/16 rows: 19.08/27.61/33.26/44.76 ms, draft 3.22 ms).
+// fitted to M5 Ultra 12k measurements (1/5/8/16 rows: 18.62/26.70/31.26/42.32 ms, draft 3.22 ms).
 // Set HY4_DRAFT_ADAPT=0 to keep the legacy cumulative draft_cut length max_k.
 inline size_t select_draft_k(const std::vector<float>& probs, size_t max_k, uint32_t active_lanes = 1) {
   const size_t lim = std::min(max_k, probs.size());
   if (!cfg().draft_adapt || lim == 0) return lim;
   constexpr double kMiss = 496.0 / 512.0;  // 31/32
-  const double t0 = 16.9;
-  const double c_moe = 70.0 / (active_lanes > 1 ? (1.0 + 0.35 * double(active_lanes - 1)) : 1.0);
+  const double t0 = 16.6;
+  const double c_moe = 64.5 / (active_lanes > 1 ? (1.0 + 0.35 * double(active_lanes - 1)) : 1.0);
   const double t_draft = 3.22 / double(active_lanes > 0 ? active_lanes : 1);
   const double p_scale = cfg().draft_pscale;
   double best_rate = 1.0 / (t_draft + t0 + c_moe * (1.0 - kMiss));
