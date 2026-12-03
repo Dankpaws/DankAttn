@@ -229,6 +229,9 @@ struct Model {
   std::vector<id<MTLBuffer>> lane_tab;  // per layer: LaneState[slots_.size()] GPU address table
   id<MTLBuffer> row_lane_b, row_pos_b, samp_rows_b;
   bool lane_pipes_ready = false;
+  id<MTLBuffer> ids_s[2] = {}, rope_swa_s[2] = {}, rope_dsa_s[2] = {}, rope_pool_s[2] = {};
+  id<MTLBuffer> eng_rows_ring[3] = {}, eng_live_ring[3] = {};
+  uint32_t eng_ring_idx = 0;
   id<MTLBuffer> ids, h, y, post_a, post_f, xn_frag, xf, Yin, Yg, Yq, Yo, qa_frag, qn_frag, qr, iq, iw, qlat, part,
       ofrag, yv, gfrag, Ym, topi, topw, lat_frag, mo_frag, slots, nslots, slot_of, Ygu, act, yd, Ymlp, mlp_frag,
       eng_rows_b, eng_frag, Ye, eng_live, logits, amax, rope_swa, rope_dsa, rope_pool, scores, mark, sel, nsel, mmpart,
@@ -310,7 +313,8 @@ struct Model {
                              std::map<std::string, double>* profile = nullptr,
                              const float* vis_embeds = nullptr, uint32_t n_vis = 0,
                              const int32_t* vis_idx = nullptr,
-                             const Pos3D* pos3d_in = nullptr);
+                             const Pos3D* pos3d_in = nullptr,
+                             bool need_head = true, bool async_ok = false);
   // Multi-lane batched decode / joint-verify step (total rows across batches <= MAXM).
   // Each batch appends toks to its slot's history/pos and returns one sampled/argmax token per row.
   struct LaneBatch {
@@ -323,6 +327,7 @@ struct Model {
   std::vector<uint32_t> step_lanes(const std::vector<LaneBatch>& batches, double* gpu_ms = nullptr,
                                    std::vector<float>* logits_out = nullptr);
   void reset() {
+    if (mtl4.enabled) mtl4.wait_pending();
     if (anchor_job.valid()) anchor_job.wait();
     if (anchor_lanes_job.valid()) anchor_lanes_job.wait();
     anchor_p0 = ~size_t(0);
@@ -440,7 +445,7 @@ struct Model {
   void hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, const Raw& nw, id<MTLBuffer> postp,
                id<MTLBuffer> post, uint32_t inject, uint32_t mode, uint32_t M, const char* tag);
   void encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0, bool first, bool lanes = false,
-                    uint32_t max_pos = 0);
+                    uint32_t max_pos = 0, bool save_lsel = true);
   void restore_rings(const Ckpt& c);  // a checkpoint's ring rows back into the current slot's rings
 };
 

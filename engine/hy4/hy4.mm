@@ -771,8 +771,17 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   Ygu = HBuf(sz_Ygu, off_Ygu);
   Ymlp = HBuf(sz_Ymlp, off_Ymlp);
 
-  // Persistent step / runtime scratch
-  ids = B(MRp * 4);
+  // Persistent step / runtime scratch (ids + rope double-buffered for MTL4 dual-slot async prefill)
+  for (uint32_t s = 0; s < 2; s++) {
+    ids_s[s] = B(MRp * 4);
+    rope_swa_s[s] = B(MRp * 64 * 4);
+    rope_dsa_s[s] = B(MRp * 64 * 4);
+    rope_pool_s[s] = B(MRp * 64 * 4);
+  }
+  ids = ids_s[0];
+  rope_swa = rope_swa_s[0];
+  rope_dsa = rope_dsa_s[0];
+  rope_pool = rope_pool_s[0];
   h = B(size_t(MRp) * HC * H * 4);
   y = B(size_t(MRp) * H * 4);
   post_a = B(MRp * 4 * 4);
@@ -787,17 +796,20 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   nslots = B(16);
   slot_of = B(E * 4);
   rmask = B(E * 4 * 4);
-  eng_rows_b = B(size_t(std::max(n_eng, 1u)) * MRp * 16 * eng_row_bytes);
-  eng_rows_pf = B(size_t(std::max(n_eng, 1u)) * MRp * 16 * eng_row_bytes);
-  eng_live_pf = B(MRp * 4);
-  eng_live = B(MRp * 4);
+  // 3-buffer Engram ring: up to 2 chunks in flight on GPU + 1 active pf_job prefetch without race
+  for (uint32_t r = 0; r < 3; r++) {
+    eng_rows_ring[r] = B(size_t(std::max(n_eng, 1u)) * MRp * 16 * eng_row_bytes);
+    eng_live_ring[r] = B(MRp * 4);
+  }
+  eng_ring_idx = 0;
+  eng_rows_b = eng_rows_ring[0];
+  eng_rows_pf = eng_rows_ring[1];
+  eng_live = eng_live_ring[0];
+  eng_live_pf = eng_live_ring[1];
   logits = B(size_t(MAXM) * lm_head.N * 4);
   amax = B(MAXM * 4);
   tol_sub = B(16);
   memset(tol_sub.contents, 0, 16);
-  rope_swa = B(MRp * 64 * 4);
-  rope_dsa = B(MRp * 64 * 4);
-  rope_pool = B(MRp * 64 * 4);
   if (has_vision) vis_idx_b = B(MRp * 4);
   nsel = B(MRp * 4);
   mmpart = B(size_t(64) << 20);
@@ -1406,12 +1418,22 @@ void Model::engram_rows(uint32_t M, const uint32_t* toks) {
   if (pf_job.valid()) {
     pf_job.wait();
     if (pf_p0 == p0 && pf_toks.size() == M && std::equal(pf_toks.begin(), pf_toks.end(), toks)) {
-      std::swap(eng_rows_b, eng_rows_pf);
-      std::swap(eng_live, eng_live_pf);
+      eng_ring_idx = (eng_ring_idx + 1u) % 3u;
+      eng_rows_b = eng_rows_ring[eng_ring_idx];
+      eng_live = eng_live_ring[eng_ring_idx];
+      eng_rows_pf = eng_rows_ring[(eng_ring_idx + 1u) % 3u];
+      eng_live_pf = eng_live_ring[(eng_ring_idx + 1u) % 3u];
       pf_toks.clear();
       return;
     }
     pf_toks.clear();
+  }
+  if (mtl4.pending_async) {
+    eng_ring_idx = (eng_ring_idx + 1u) % 3u;
+    eng_rows_b = eng_rows_ring[eng_ring_idx];
+    eng_live = eng_live_ring[eng_ring_idx];
+    eng_rows_pf = eng_rows_ring[(eng_ring_idx + 1u) % 3u];
+    eng_live_pf = eng_live_ring[(eng_ring_idx + 1u) % 3u];
   }
   bool have_anchor = false;
   if (anchor_job.valid()) {
@@ -1443,6 +1465,7 @@ void Model::engram_rows(uint32_t M, const uint32_t* toks) {
 }
 
 void Model::truncate(uint32_t n) {
+  if (mtl4.enabled) mtl4.wait_pending();
   if (n >= pos) return;
   if (!can_truncate(n)) mtl::die("truncate: past the sliding rings (needs a checkpoint or a re-prefill)");
   pos = n;
@@ -1479,6 +1502,7 @@ static void ring_copy(Enc bl, id<MTLBuffer> ring, uint32_t ringN, size_t row, id
 }
 
 void Model::save_ckpt() {
+  if (mtl4.enabled) mtl4.wait_pending();
   if (!ckpts.empty() && ckpts.back().pos == pos) return;
   const uint32_t nw = std::min(pos, window), nt = std::min(pos, 4u);
   size_t bytes = 0;
@@ -2151,6 +2175,7 @@ void Model::save_dfly_src(int slot, uint32_t row) {
 
 void Model::use_slot(int i) {
   if (i == cur_slot) return;
+  if (mtl4.enabled) mtl4.wait_pending();
   if (pf_job.valid()) pf_job.wait();
   if (anchor_job.valid()) anchor_job.wait();
   anchor_p0 = ~size_t(0);
@@ -2325,7 +2350,7 @@ void Model::engram_fetch_lanes(const std::vector<const std::vector<uint32_t>*>& 
   engram_read_rows(rows, M, dst, 0, true, dst_rows);
 }
 
-void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0, bool first, bool lanes, uint32_t max_pos) {
+void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0, bool first, bool lanes, uint32_t max_pos, bool save_lsel) {
   const float feps = 1.1920929e-07f;
   id<MTLComputeCommandEncoder> e;
   const bool pf = M > MAXM;                          // prefill chunk: mmp / mmpg, one key split
@@ -2481,7 +2506,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       }
       [e dispatchThreadgroups:MTLSizeMake(mb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    if (l.lsel && pf && !lanes) {  // DFly2 only needs the last prefill row's selection (at row 0 of the 16-row l.lsel)
+    if (save_lsel && l.lsel && pf && !lanes) {  // DFly2 only needs the last prefill row's selection (at row 0 of the 16-row l.lsel)
       if (rc.mtl4_e) {
         mtl4.copy_buffers({
             {sel, size_t(M - 1) * selmax * 4, l.lsel, 0, size_t(selmax) * 4},
@@ -2708,7 +2733,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
 std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu_ms, std::vector<float>* logits_out,
                                   std::map<std::string, double>* profile,
                                   const float* vis_embeds, uint32_t n_vis, const int32_t* vis_idx,
-                                  const Pos3D* pos3d_in) {
+                                  const Pos3D* pos3d_in, bool need_head, bool async_ok) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MR) mtl::die("step: too many rows (HY4_MP)");
   if (logits_out && M > MAXM) mtl::die("step: all-row logits only for <= 16 rows");
@@ -2718,6 +2743,22 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   const double h_entry = host_now();
   double h_commit0 = 0;
   mtl::last_use() = mtl::now_s();
+  const bool has_vis_in = (vis_embeds && n_vis > 0 && vis_idx);
+  const bool use_m4 = mtl4.enabled && !has_vis_in;
+  if (use_m4) {
+    mtl4.ensure_cur_slot_idle();
+    const uint32_t bs = mtl4.cur_slot;
+    ids = ids_s[bs];
+    rope_swa = rope_swa_s[bs];
+    rope_dsa = rope_dsa_s[bs];
+    rope_pool = rope_pool_s[bs];
+  } else {
+    if (mtl4.enabled) mtl4.wait_pending();
+    ids = ids_s[0];
+    rope_swa = rope_swa_s[0];
+    rope_dsa = rope_dsa_s[0];
+    rope_pool = rope_pool_s[0];
+  }
   memcpy(ids.contents, toks.data(), M * 4);
   history.insert(history.end(), toks.begin(), toks.end());
   // Maintain 3D MRoPE positions parallel to history (text-only fast path keeps t==h==w).
@@ -2755,13 +2796,12 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   rope_rows_3d(inv_dsa, pg3, (float*)rope_pool.contents);
 
   id<MTLBuffer> vis_buf = nil;
-  if (vis_embeds && n_vis > 0 && vis_idx) {
+  if (has_vis_in) {
     vis_buf = [C.dev newBufferWithBytes:vis_embeds length:size_t(n_vis) * H * 4 options:MTLResourceStorageModeShared];
     if (!vis_idx_b) vis_idx_b = C.buf(MR * 4);
     memcpy(vis_idx_b.contents, vis_idx, M * 4);
   }
 
-  const bool use_m4 = mtl4.enabled && !vis_buf;
   Rec rc;
   rc.prof = profile != nullptr;
   double m4_t0 = 0.0;
@@ -2841,51 +2881,61 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
     } else if (!use_m4 && chunk_layers && i > 1 && i % chunk_layers == 0) {
       commit_now();
     }
-    encode_layer(rc, L[i], i, M, p0, i == 0);
+    encode_layer(rc, L[i], i, M, p0, i == 0, false, 0, need_head);
   }
-  // prefill: only the last row goes through the head (its streams moved to row 0 first)
-  const uint32_t MH = M > MAXM ? 1 : M;
-  if (M > MAXM) {
-    if (use_m4) {
-      mtl4.copy_buffers({
-          {h, size_t(M - 1) * HC * H * 4, h, 0, size_t(HC) * H * 4},
-          {ynorm_pending ? Yo : y, size_t(M - 1) * H * 4, ynorm_pending ? Yo : y, 0, size_t(H) * 4},
-          {post_f, size_t(M - 1) * 16, post_f, 0, 16},
-      });
-    } else {
-      id<MTLBlitCommandEncoder> bl;
-      if (rc.e) { [rc.e endEncoding]; rc.e = nil; }
-      bl = [rc.cb blitCommandEncoder];
-      [bl copyFromBuffer:h sourceOffset:size_t(M - 1) * HC * H * 4 toBuffer:h destinationOffset:0 size:size_t(HC) * H * 4];
-      [bl copyFromBuffer:(ynorm_pending ? Yo : y) sourceOffset:size_t(M - 1) * H * 4 toBuffer:(ynorm_pending ? Yo : y) destinationOffset:0 size:size_t(H) * 4];
-      [bl copyFromBuffer:post_f sourceOffset:size_t(M - 1) * 16 toBuffer:post_f destinationOffset:0 size:16];
-      [bl endEncoding];
+  // prefill: only the last row goes through the head (its streams moved to row 0 first);
+  // intermediate prefill chunks (need_head == false) skip hc_head, lm_head, and argmax completely.
+  const uint32_t MH = need_head ? (M > MAXM ? 1 : M) : 0;
+  if (need_head) {
+    if (M > MAXM) {
+      if (use_m4) {
+        mtl4.copy_buffers({
+            {h, size_t(M - 1) * HC * H * 4, h, 0, size_t(HC) * H * 4},
+            {ynorm_pending ? Yo : y, size_t(M - 1) * H * 4, ynorm_pending ? Yo : y, 0, size_t(H) * 4},
+            {post_f, size_t(M - 1) * 16, post_f, 0, 16},
+        });
+      } else {
+        id<MTLBlitCommandEncoder> bl;
+        if (rc.e) { [rc.e endEncoding]; rc.e = nil; }
+        bl = [rc.cb blitCommandEncoder];
+        [bl copyFromBuffer:h sourceOffset:size_t(M - 1) * HC * H * 4 toBuffer:h destinationOffset:0 size:size_t(HC) * H * 4];
+        [bl copyFromBuffer:(ynorm_pending ? Yo : y) sourceOffset:size_t(M - 1) * H * 4 toBuffer:(ynorm_pending ? Yo : y) destinationOffset:0 size:size_t(H) * 4];
+        [bl copyFromBuffer:post_f sourceOffset:size_t(M - 1) * 16 toBuffer:post_f destinationOffset:0 size:16];
+        [bl endEncoding];
+      }
     }
-  }
-  hc_read(rc, hch_fn, hch_base, hch_scale, norm, post_f, post_a, 1, 1, MH, "hc_head");
-  mm(rc, "mm.lm_head", lm_head, xn_frag, logits, MH);
-  {
-    ArgArgs a{MH, lm_head.N};
-    SampArgs sa{MH, lm_head.N, p0 + M - MH, uint32_t(seed), uint32_t(seed >> 32), temp > 0 ? 1.0f / temp : 1.0f, min_p > 0 ? logf(min_p) : -INFINITY, top_p, top_k};
-    e = rc.op("argmax");
-    if (cfg().tol > 0.0f && M > 1 && M <= MAXM) {  // EXPERIMENT HY4_TOL: near-tie draft acceptance (not exact)
-      struct TolArgs { uint32_t M, N, p0, s0, s1; float inv_t, lmin, top_p; uint32_t top_k; float tol; uint32_t samp; };
-      TolArgs ta{MH, lm_head.N, sa.p0, sa.s0, sa.s1, sa.inv_t, sa.lmin, sa.top_p, sa.top_k, cfg().tol, temp > 0 ? 1u : 0u};
-      [e setComputePipelineState:pipe("h4_sample_tol")];
-      [e setBuffer:logits offset:0 atIndex:0];
-      [e setBuffer:amax offset:0 atIndex:1];
-      [e setBytes:&ta length:sizeof ta atIndex:2];
-      [e setBuffer:ids offset:0 atIndex:3];
-      [e setBuffer:tol_sub offset:0 atIndex:4];
-    } else {
-      [e setComputePipelineState:pipe(temp > 0 ? "h4_sample" : "h4_argmax")];
-      [e setBuffer:logits offset:0 atIndex:0];
-      [e setBuffer:amax offset:0 atIndex:1];
-      if (temp > 0) [e setBytes:&sa length:sizeof sa atIndex:2]; else [e setBytes:&a length:sizeof a atIndex:2];
+    hc_read(rc, hch_fn, hch_base, hch_scale, norm, post_f, post_a, 1, 1, MH, "hc_head");
+    mm(rc, "mm.lm_head", lm_head, xn_frag, logits, MH);
+    {
+      ArgArgs a{MH, lm_head.N};
+      SampArgs sa{MH, lm_head.N, p0 + M - MH, uint32_t(seed), uint32_t(seed >> 32), temp > 0 ? 1.0f / temp : 1.0f, min_p > 0 ? logf(min_p) : -INFINITY, top_p, top_k};
+      e = rc.op("argmax");
+      if (cfg().tol > 0.0f && M > 1 && M <= MAXM) {  // EXPERIMENT HY4_TOL: near-tie draft acceptance (not exact)
+        struct TolArgs { uint32_t M, N, p0, s0, s1; float inv_t, lmin, top_p; uint32_t top_k; float tol; uint32_t samp; };
+        TolArgs ta{MH, lm_head.N, sa.p0, sa.s0, sa.s1, sa.inv_t, sa.lmin, sa.top_p, sa.top_k, cfg().tol, temp > 0 ? 1u : 0u};
+        [e setComputePipelineState:pipe("h4_sample_tol")];
+        [e setBuffer:logits offset:0 atIndex:0];
+        [e setBuffer:amax offset:0 atIndex:1];
+        [e setBytes:&ta length:sizeof ta atIndex:2];
+        [e setBuffer:ids offset:0 atIndex:3];
+        [e setBuffer:tol_sub offset:0 atIndex:4];
+      } else {
+        [e setComputePipelineState:pipe(temp > 0 ? "h4_sample" : "h4_argmax")];
+        [e setBuffer:logits offset:0 atIndex:0];
+        [e setBuffer:amax offset:0 atIndex:1];
+        if (temp > 0) [e setBytes:&sa length:sizeof sa atIndex:2]; else [e setBytes:&a length:sizeof a atIndex:2];
+      }
+      [e dispatchThreadgroups:MTLSizeMake(MH, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     }
-    [e dispatchThreadgroups:MTLSizeMake(MH, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  } else {
+    ynorm_pending = nullptr;
   }
   if (use_m4) {
+    if (async_ok && !need_head && !gpu_ms && !profile && !kv_pager && !vis_buf) {
+      mtl4.commit_async();
+      pos += M;
+      return {};
+    }
     double m4_gpu_ms = -1.0;
     pager_drain();  // the last sparse layer's pages, or the GPU never finishes the step
     mtl4.commit_and_wait(&m4_gpu_ms);
@@ -2895,8 +2945,8 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
     if (profile) mtl4.resolve_prof(*profile);
     pos += M;
     std::vector<uint32_t> out(MH);
-    memcpy(out.data(), amax.contents, MH * 4);
-    if (logits_out) {
+    if (MH) memcpy(out.data(), amax.contents, MH * 4);
+    if (logits_out && MH) {
       logits_out->resize(size_t(MH) * vocab);
       for (uint32_t r = 0; r < MH; r++)
         memcpy(logits_out->data() + size_t(r) * vocab, (float*)logits.contents + size_t(r) * lm_head.N, vocab * 4);
@@ -2928,8 +2978,8 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   if (profile) rc.resolve(*profile);
   pos += M;
   std::vector<uint32_t> out(MH);
-  memcpy(out.data(), amax.contents, MH * 4);
-  if (logits_out) {
+  if (MH) memcpy(out.data(), amax.contents, MH * 4);
+  if (logits_out && MH) {
     logits_out->resize(size_t(M) * vocab);
     for (uint32_t r = 0; r < M; r++) memcpy(logits_out->data() + size_t(r) * vocab, (float*)logits.contents + size_t(r) * lm_head.N, vocab * 4);
   }
@@ -2938,6 +2988,11 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
 
 std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, double* gpu_ms,
                                         std::vector<float>* logits_out) {
+  if (mtl4.enabled) mtl4.wait_pending();
+  ids = ids_s[0];
+  rope_swa = rope_swa_s[0];
+  rope_dsa = rope_dsa_s[0];
+  rope_pool = rope_pool_s[0];
   ensure_lane_pipes();
   if (lane_tab.empty()) rebuild_lane_tables();
   struct SampRow { uint32_t N, pos, s0, s1; float inv_t, lmin, top_p; uint32_t top_k; };

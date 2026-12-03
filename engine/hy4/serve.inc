@@ -36,10 +36,13 @@ static uint32_t feed(hy4::Model& m, const std::vector<uint32_t>& toks, uint32_t&
   uint32_t b = 0;
   for (size_t i = 0; i < toks.size(); i += m.MR) {
     if (cancel && cancel->load()) return 0;
+    const bool last = (i + m.MR >= toks.size());
     std::vector<uint32_t> c(toks.begin() + i, toks.begin() + std::min(toks.size(), i + m.MR));
-    if (i + m.MR < toks.size()) m.next_hint.assign(toks.begin() + i + m.MR, toks.begin() + std::min(toks.size(), i + 2 * m.MR));
+    if (!last) m.next_hint.assign(toks.begin() + i + m.MR, toks.begin() + std::min(toks.size(), i + 2 * m.MR));
     double g = 0;
-    b = m.step(c, &g).back();
+    auto res = m.step(c, gpu ? &g : nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                      /*need_head=*/last, /*async_ok=*/(!last && !gpu));
+    if (last) b = res.back();
     if (gpu) *gpu += g;
     sx = ss = c.size() > hy4::MAXM ? 0 : uint32_t(c.size()) - 1;
   }
@@ -583,17 +586,27 @@ int main(hy4::Model& m) {
         }
         const bool need_logits = (a.q->flags & (64u | 128u | 256u)) != 0u;
         const size_t end = std::min(a.rest.size(), a.pref_off + pf_chunk);
+        const bool last_chunk = (end >= a.rest.size());
         std::vector<uint32_t> c(a.rest.begin() + long(a.pref_off), a.rest.begin() + long(end));
-        if (end < a.rest.size())
+        if (!last_chunk)
           m.next_hint.assign(a.rest.begin() + long(end), a.rest.begin() + long(std::min(a.rest.size(), end + pf_chunk)));
         double g = 0;
         const size_t g_off = a.reused + a.pref_off;
         if (!a.req_pos3d.empty()) {
           const uint32_t n_vis = uint32_t(a.vis_embeds.size() / m.H);
-          a.b = m.step(c, &g, nullptr, nullptr, n_vis ? a.vis_embeds.data() : nullptr, n_vis,
-                       n_vis ? a.vis_idx.data() + g_off : nullptr, a.req_pos3d.data() + g_off).back();
+          auto res = m.step(c, &g, nullptr, nullptr, n_vis ? a.vis_embeds.data() : nullptr, n_vis,
+                            n_vis ? a.vis_idx.data() + g_off : nullptr, a.req_pos3d.data() + g_off,
+                            /*need_head=*/last_chunk, /*async_ok=*/false);
+          if (last_chunk) a.b = res.back();
+        } else if (!last_chunk && n_decoding == 0 && m.mtl4.enabled && !m.kv_pager) {
+          const auto t_pf0 = std::chrono::steady_clock::now();
+          m.step(c, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                 /*need_head=*/false, /*async_ok=*/true);
+          g = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count() * 1e3;
         } else {
-          a.b = m.step(c, &g).back();
+          auto res = m.step(c, &g, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+                            /*need_head=*/last_chunk, /*async_ok=*/false);
+          if (last_chunk) a.b = res.back();
         }
         if (need_logits && end >= a.rest.size()) {
           const size_t row_i = (c.size() > hy4::MAXM) ? 0u : (c.size() - 1u);

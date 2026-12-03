@@ -258,6 +258,7 @@ struct Mtl4Runtime {
     uint32_t max_used_cb = 0;
     uint64_t pending_ev = 0;  // 0 if idle; >0 if committed async and not yet awaited
     uint64_t fb_upto = 0;     // fast-path commits made before pending_ev was signaled (fb_wait_reported)
+    std::unordered_map<BakedTableKey, id<MTL4ArgumentTable>, BakedTableKeyHash> baked_tables;
   };
 
   bool enabled = false;
@@ -393,7 +394,6 @@ struct Mtl4Runtime {
   uint64_t gpu_ev_val = 0;
   id<MTL4ComputeCommandEncoder> cur_enc = nil;
   DankMTL4Encoder* proxy = nil;
-  std::unordered_map<BakedTableKey, id<MTL4ArgumentTable>, BakedTableKeyHash> baked_tables;
 
   void init(id<MTLDevice> d, size_t cbuf_bytes = 4u << 20, uint32_t max_bufs = 32) {
     enabled = true;
@@ -499,9 +499,10 @@ struct Mtl4Runtime {
       h2 = (h2 ^ (p + 0x9E3779B97F4A7C15ull + (h2 << 6) + (h2 >> 2))) ^ (o * 0xBF58476D1CE4E5B9ull);
     }
     BakedTableKey key{h1, h2};
+    auto& bt = slots[cur_slot].baked_tables;
     id<MTL4ArgumentTable> tbl = nil;
-    auto it = baked_tables.find(key);
-    if (it != baked_tables.end()) {
+    auto it = bt.find(key);
+    if (it != bt.end()) {
       tbl = it->second;
     } else {
       uint64_t addrs[32] = {};
@@ -510,7 +511,7 @@ struct Mtl4Runtime {
         addrs[i] = bufs[i] ? (bufs[i].gpuAddress + (offs ? offs[i] : 0u)) : 0ull;
       }
       tbl = bake_table(addrs, count);
-      baked_tables.emplace(key, tbl);
+      bt.emplace(key, tbl);
     }
     const size_t aligned = (bytes_len + 15u) & ~size_t(15u);
     if (proxy->_cbuf_off + aligned > proxy->_cbuf_cap) mtl::die("MTL4 constant bump buffer overflow");
@@ -576,6 +577,21 @@ struct Mtl4Runtime {
     for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;
     pending_async = false;
     fb_finish(0);
+  }
+
+  // Wait until slots[cur_slot] is idle (safe to overwrite per-slot CPU->GPU staging buffers before begin()).
+  void ensure_cur_slot_idle() {
+    if (!enabled) return;
+    if (slots[cur_slot].pending_ev > 0) {
+      wait_event(slots[cur_slot].pending_ev);
+      fb_wait_reported(slots[cur_slot].fb_upto);
+      slots[cur_slot].pending_ev = 0;
+      bool any = false;
+      for (uint32_t s = 0; s < SLOTS; s++) if (slots[s].pending_ev > 0) any = true;
+      pending_async = any;
+    } else {
+      check_fb_error();
+    }
   }
 
   id<MTLComputeCommandEncoder> begin(bool auto_barrier,

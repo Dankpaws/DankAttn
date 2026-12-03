@@ -19,11 +19,15 @@ using dankattn::cli::read_ids;
 static void prefill(hy4::Model& m, const std::vector<uint32_t>& ids, double* ms, uint32_t chunk = 0) {
   double t = 0;
   if (!chunk) chunk = m.MR;
+  const bool want_async = hy4::env_b("HY4_PF_ASYNC", true);
   for (size_t i = 0; i < ids.size(); i += chunk) {
+    const bool last = (i + chunk >= ids.size());
     std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(ids.size(), i + chunk));
-    if (i + chunk < ids.size()) m.next_hint.assign(ids.begin() + i + chunk, ids.begin() + std::min(ids.size(), i + 2 * chunk));
-    double g;
-    m.step(c, &g);
+    if (!last) m.next_hint.assign(ids.begin() + i + chunk, ids.begin() + std::min(ids.size(), i + 2 * chunk));
+    double g = 0;
+    const bool use_async = want_async && !last && !ms;
+    m.step(c, ms ? &g : nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+           /*need_head=*/false, /*async_ok=*/use_async);
     t += g;
   }
   if (ms) *ms = t;
