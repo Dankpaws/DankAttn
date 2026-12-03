@@ -182,28 +182,41 @@ static void finish_active(ernie55::Model& m, Active& a, std::vector<bool>& busy)
   (void)m;
 }
 
-// Main slot for anything sharing >= 256 tokens with a slot; otherwise a free side lane that fits, so slot 0's
-// long conversation isn't evicted by a short unrelated request (titles, OpenBot); else slot 0.
+// last admission time per slot (LRU among side lanes)
+static std::vector<uint64_t>& slot_used() { static std::vector<uint64_t> u; return u; }
+
+// A continuation (>= 256 shared tokens) goes to the slot that holds it. A new conversation goes to slot 0 when
+// slot 0 holds nothing worth keeping (< 4,096 tokens); otherwise to an empty side lane, then the least recently
+// used side lane that fits, so slot 0's long conversation isn't evicted by short unrelated requests (titles,
+// subagents, OpenBot); slot 0 last (its conversation is saved to the SSD prefix cache first).
 static int pick_free_slot(const ernie55::Model& m, const Req& q, const std::vector<bool>& busy) {
-  const uint32_t side_min = 256;
+  const uint32_t side_min = 256, keep_main = 4096;
+  auto fits = [&](int i) { return q.ids.size() + 1 <= (i == m.cur_slot ? m.cap : m.slots_[size_t(i)].cap); };
+  auto spos = [&](int i) { return i == m.cur_slot ? m.pos : m.slots_[size_t(i)].pos; };
   int best = -1;
   uint32_t bc = 0;
   for (int i = 0; i < int(m.slots_.size()); i++) {
-    if (busy[size_t(i)] || q.ids.size() + 1 > (i == m.cur_slot ? m.cap : m.slots_[size_t(i)].cap)) continue;
+    if (busy[size_t(i)] || !fits(i)) continue;
     const uint32_t c = m.common_with(i, q.ids);
     if (best < 0 || c > bc) { bc = c; best = i; }
   }
   if (best < 0) return -1;
-  if (bc >= side_min) return best;
-  int side_best = -1;
-  uint32_t side_bc = 0;
-  for (int i = 1; i < int(m.slots_.size()); i++) {
-    if (busy[size_t(i)] || q.ids.size() + 1 > (i == m.cur_slot ? m.cap : m.slots_[size_t(i)].cap)) continue;
-    const uint32_t c = m.common_with(i, q.ids);
-    if (side_best < 0 || c > side_bc) { side_bc = c; side_best = i; }
+  // a conversation saved to the SSD prefix cache comes back into slot 0 when the file covers more than memory
+  if (!busy[0] && fits(0) && pcache().on) {
+    uint32_t fk = 0;
+    if (pcache().best(q.ids, &fk) >= 0 && fk >= PrefixCache::PC_MIN && fk > bc + PrefixCache::PC_GAIN) return 0;
   }
-  if (side_best >= 0) return side_best;
-  return !busy[0] && q.ids.size() + 1 <= (m.cur_slot == 0 ? m.cap : m.slots_[0].cap) ? 0 : -1;
+  if (bc >= side_min) return best;
+  if (!busy[0] && fits(0) && spos(0) < keep_main) return 0;
+  int side = -1;
+  for (int i = 1; i < int(m.slots_.size()); i++) {
+    if (busy[size_t(i)] || !fits(i)) continue;
+    if (side < 0 || (spos(i) == 0) > (spos(side) == 0) ||
+        ((spos(i) == 0) == (spos(side) == 0) && slot_used()[size_t(i)] < slot_used()[size_t(side)]))
+      side = i;
+  }
+  if (side >= 0) return side;
+  return !busy[0] && fits(0) ? 0 : -1;
 }
 
 static void drop_req(Inbox& in, std::deque<ReqP>::iterator& it, const std::string& why) {
@@ -242,6 +255,11 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
     const int sl = pick_free_slot(m, *q, busy);
     if (sl < 0) { in.push_front(q); return; }
     m.use_slot(sl);
+    {
+      static uint64_t clock = 0;
+      if (slot_used().size() < m.slots_.size()) slot_used().resize(m.slots_.size(), 0);
+      slot_used()[size_t(sl)] = ++clock;
+    }
     Active a;
     a.q = q;
     a.slot = sl;
@@ -388,7 +406,10 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
     if (want_lp) dankattn::proto::send_logprob(a.q->rid, ver[j].tok, ver[j].lp, ver[j].tops);
     stop = emit_tok(m, a, ver[j].tok);
   }
-  if (!stop && want_lp) dankattn::proto::send_logprob(a.q->rid, ver[acc].tok, ver[acc].lp, ver[acc].tops);
+  // the next anchor's logprob goes out now (it is emitted at the start of the next round), unless it is a stop
+  // token, which is never emitted as content
+  if (!stop && want_lp && !dankattn::sched::is_stop_token(m.eos, *a.q, ver[acc].tok))
+    dankattn::proto::send_logprob(a.q->rid, ver[acc].tok, ver[acc].lp, ver[acc].tops);
   a.b = ver[acc].tok;
   fflush(stdout);
   return stop;
@@ -459,6 +480,7 @@ static int run(ernie55::Model& m) {
     mtl::check_wired_limit(m.mapped_bytes + m.C.allocated, m.C.dev);
   }
   pcache().init(m);
+  slot_used().assign(m.slots_.size(), 0);
   auto& in = inbox_state();
   in.start_reader();
   send_u32_pair(0u, dankattn::proto::READY);

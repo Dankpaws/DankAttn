@@ -472,7 +472,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
 id<MTLComputePipelineState> Model::e5_pipe(const std::string& fn) {
   auto it = e5_pcache.find(fn);
   if (it != e5_pcache.end()) return it->second;
-  id<MTLComputePipelineState> p = C.pipe(e5_src, fn, {});
+  static const bool unsorted = dankattn::env_b("E5_UNSORTED_TOPK", false);  // A/B: the old arrival-order top-k
+  id<MTLComputePipelineState> p = unsorted ? C.pipe(e5_src, fn, {{"UNSORTED_TOPK", "1"}}) : C.pipe(e5_src, fn, {});
   e5_pcache[fn] = p;
   return p;
 }
@@ -1052,7 +1053,7 @@ const float* Model::run_step(const std::vector<uint32_t>& toks, double* gpu_ms,
       barr();
       mark("hca_qb", 2);
       // q_norm + RoPE -> big_b [M, 64, 512] (fused into e5_hca_attn_m1 when M == 1!)
-      static const bool old_attn_hca = getenv("E5_OLD_ATTN") && atoi(getenv("E5_OLD_ATTN")) != 0;
+      static const bool old_attn_hca = dankattn::env_b("E5_OLD_HCA", dankattn::env_b("E5_OLD_ATTN", false));
       const bool hca_m1 = (M == 1u && !exact);
       if (old_attn_hca || !hca_m1) {
         struct { uint32_t M, p0, nh, hd, nope, rdim, stride; float eps; } qa{M, pos, nh, hd, nope, rdim, 40960u, eps};
@@ -1211,13 +1212,22 @@ const float* Model::run_step(const std::vector<uint32_t>& toks, double* gpu_ms,
         [e dispatchThreadgroups:MTLSizeMake(64, M, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         barr();
       }
-      // Indexer score (sub-batched by IDX_SUB=32 so idx_sc stays 32 MB) + topk
+      // Indexer score + top-k, in row sub-batches that fit idx_sc
       mark("dsa_pre_mm");
       {
-        static const bool old_attn = getenv("E5_OLD_ATTN") && atoi(getenv("E5_OLD_ATTN")) != 0;
-        for (uint32_t r0 = 0; r0 < M; r0 += IDX_SUB) {
-          const uint32_t rM = std::min(IDX_SUB, M - r0);
-          struct { uint32_t M, p0, win, topk, cap, row0; } ia{rM, pos, win, idx_topk, cap, r0};
+        static const bool old_attn = dankattn::env_b("E5_OLD_DSA", dankattn::env_b("E5_OLD_ATTN", false));
+        // Rows per indexer sub-batch: idx_sc holds IDX_SUB x cap scores, but a row needs only pmax + 1 - win of
+        // them, so at 100k context ~2.5x more rows fit (16 rows meant 16 top-k threadgroups on an 80-core GPU).
+        // The kernels take the score row stride in the `cap` field; per-row arithmetic is unchanged.
+        const uint32_t n_max = (pmax + 1u > win) ? (pmax + 1u - win) : 1u;
+        const uint32_t sstride = (n_max + 31u) & ~31u;
+        static const bool fixed_sub = dankattn::env_b("E5_IDX_SUB_FIXED", false);  // A/B: the old 16-row batches
+        const uint32_t sc_cap = slots_[0].cap;  // idx_sc was sized from slot 0, the largest slot
+        const uint32_t sub = fixed_sub ? IDX_SUB
+            : std::max(IDX_SUB, std::min<uint32_t>(M, uint32_t((size_t(IDX_SUB) * sc_cap) / sstride)));
+        for (uint32_t r0 = 0; r0 < M; r0 += sub) {
+          const uint32_t rM = std::min(sub, M - r0);
+          struct { uint32_t M, p0, win, topk, cap, row0; } ia{rM, pos, win, idx_topk, fixed_sub ? sc_cap : sstride, r0};
           uint32_t prow = 0;
           for (uint32_t r = r0; r < r0 + rM; r++) prow = std::max(prow, rowpos(r));
           uint32_t max_n_idx = (prow + 1u > win) ? (prow + 1u - win) : 0u;
@@ -1260,7 +1270,7 @@ const float* Model::run_step(const std::vector<uint32_t>& toks, double* gpu_ms,
       // DSA attention -> frag_b [64, M, 512] bf16 frags for vb
       const uint32_t vb_gstride_bf16 = rb * (512u / 32u) * 512u;
       {
-        static const bool old_attn = getenv("E5_OLD_ATTN") && atoi(getenv("E5_OLD_ATTN")) != 0;
+        static const bool old_attn = dankattn::env_b("E5_OLD_DSA", dankattn::env_b("E5_OLD_ATTN", false));
         if (!old_attn && ((exact && M <= MAXM) || (M <= 8u && (pmax + 1u) >= 512))) {
           const uint32_t S = exact ? EXACT_S : ((M == 1u) ? 16u : ((M <= 4u) ? 8u : 4u));
           struct { uint32_t M, topk_win, qabs_gstride, vb_gstride_bf16, S; float scale; } da{
@@ -1610,7 +1620,8 @@ const float* Model::run_step(const std::vector<uint32_t>& toks, double* gpu_ms,
       for (auto& kv : pt) tot += kv.second;
       if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : tot;
       static int printed = 0;
-      if (printed < 4 || (M == 1 && printed < 6)) {
+      static const uint32_t prof_from = uint32_t(dankattn::env_i("E5_PROF_FROM", 0));  // profile steps starting at this position
+      if (pos >= prof_from && (printed < 4 || (M == 1 && printed < 6))) {
         printed++;
         fprintf(stderr, "[PROF M=%u pos=%u tot=%.2fms]", M, pos, tot);
         for (auto& kv : pt) fprintf(stderr, " %s=%.1f", kv.first.c_str(), kv.second);
@@ -1636,7 +1647,8 @@ const float* Model::run_step(const std::vector<uint32_t>& toks, double* gpu_ms,
     for (auto& kv : pt) tot += kv.second;
     if (gpu_ms) *gpu_ms = tot;
     static int printed = 0;
-    if (printed < 4 || (M == 1 && printed < 6)) {
+    static const uint32_t prof_from = uint32_t(dankattn::env_i("E5_PROF_FROM", 0));  // profile steps starting at this position
+      if (pos >= prof_from && (printed < 4 || (M == 1 && printed < 6))) {
       printed++;
       fprintf(stderr, "[PROF M=%u pos=%u tot=%.2fms]", M, pos, tot);
       for (auto& kv : pt) fprintf(stderr, " %s=%.1f", kv.first.c_str(), kv.second);
@@ -1930,7 +1942,9 @@ uint32_t Model::load_prefix(const std::string& path, const std::vector<uint32_t>
 id<MTLComputePipelineState> Model::e5_pipe_lanes(const std::string& fn) {
   auto it = e5_pcache_lanes.find(fn);
   if (it != e5_pcache_lanes.end()) return it->second;
-  id<MTLComputePipelineState> p = C.pipe(e5_src, fn, {{"LANES", "1"}});
+  static const bool unsorted = dankattn::env_b("E5_UNSORTED_TOPK", false);
+  id<MTLComputePipelineState> p = unsorted ? C.pipe(e5_src, fn, {{"LANES", "1"}, {"UNSORTED_TOPK", "1"}})
+                                           : C.pipe(e5_src, fn, {{"LANES", "1"}});
   e5_pcache_lanes[fn] = p;
   return p;
 }

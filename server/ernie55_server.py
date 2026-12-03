@@ -218,6 +218,7 @@ class ErnieTokenSplitter:
     """
 
     def __init__(self, backend_tok: Tokenizer, thinking: bool, use_tools: bool):
+        self.tok = backend_tok  # run_chat_completion formats logprobs only when the splitter exposes .tok
         self.think = thinking
         self.use_tools = use_tools
         self.in_tool_call = False
@@ -436,6 +437,11 @@ async def chat(request: Request):
     cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
 
     def track(item):
+        # speculative masks for constrained requests (the engine speculates on them since parity work)
+        if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
+            if cdrv is not None:
+                (cdrv.on_spec_probe if item[0] == "spec_probe" else cdrv.on_spec_accept)(item[1])
+            return
         if isinstance(item, int):
             held_ids.append(item)
             if cdrv is not None:

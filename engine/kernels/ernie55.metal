@@ -885,6 +885,28 @@ kernel void e5_dsa_idx_topk(device const float* scores [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  // The atomics above place the selected positions in arrival order, which varies run to run, and the
+  // attention sums keys in this order: sort them (bitonic, in cand_k, free by now) so a row's attention is
+  // deterministic (E5_UNSORTED_TOPK=1 builds the old order for A/B).
+#ifndef UNSORTED_TOPK
+  if (a.topk == 2048u) {
+    for (uint i = tid; i < 2048u; i += ntg) cand_k[i] = uint(dst[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 2048u; k <<= 1) {
+      for (uint j = k >> 1; j > 0u; j >>= 1) {
+        for (uint i = tid; i < 2048u; i += ntg) {
+          const uint p = i ^ j;
+          if (p > i) {
+            const uint x = cand_k[i], y = cand_k[p];
+            if (((i & k) == 0u) ? (x > y) : (x < y)) { cand_k[i] = y; cand_k[p] = x; }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    for (uint i = tid; i < 2048u; i += ntg) dst[i] = int(cand_k[i]);
+  }
+#endif
   // Append trailing SWA positions
   for (uint i = tid; i < swa_len; i += ntg) dst[a.topk + i] = int(n_idx + i);
   if (tid == 0) sel_len[m] = a.topk + swa_len;
