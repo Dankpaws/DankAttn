@@ -654,9 +654,13 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
                           "vit_bias_res", "vit_bias_gelu_frag", "vit_merge_gather_frag", "vit_merge_out"})
       P[k] = C.pipe(vk, k);
   }
-  P["h4_attn_mma_swa"] = C.pipe(hk, "h4_attn_mma", {{"ATT_SLIDING", "1"}, {"ATT_KV8", "0"}});
   {
+    const bool loc_max = hy4::env_b("HY4_ATT_LOCAL_MAX", true);
+    std::map<std::string, std::string> sdefs = {{"ATT_SLIDING", "1"}, {"ATT_KV8", "0"}};
+    if (loc_max) sdefs["ATT_LOCAL_MAX"] = "1";
+    P["h4_attn_mma_swa"] = C.pipe(hk, "h4_attn_mma", sdefs);
     std::map<std::string, std::string> ddefs = {{"ATT_SLIDING", "0"}, {"ATT_KV8", std::to_string(kv_mode)}};
+    if (loc_max) ddefs["ATT_LOCAL_MAX"] = "1";
     if (paged_kv) ddefs["PAGED_KV"] = "1";
     if (kv_pager) ddefs["LAT_SHIFT"] = std::to_string(pg_shift);
     P["h4_attn_mma_dsa"] = C.pipe(hk, "h4_attn_mma", ddefs);
@@ -2279,9 +2283,13 @@ void Model::ensure_lane_pipes() {
   for (const char* k : {"h4_attn_in", "h4_idx_pool", "h4_idx_score_mma"})
     P[std::string(k) + "_lanes"] = C.pipe(hk, k, ldefs);
   P["h4_idx_topk_lanes"] = C.pipe(hk, "h4_idx_topk", {{"LANES", "1"}});
-  P["h4_attn_mma_swa_lanes"] = C.pipe(hk, "h4_attn_mma", {{"LANES", "1"}, {"ATT_SLIDING", "1"}, {"ATT_KV8", "0"}});
   {
+    const bool loc_max = hy4::env_b("HY4_ATT_LOCAL_MAX", true);
+    std::map<std::string, std::string> sdefs = {{"LANES", "1"}, {"ATT_SLIDING", "1"}, {"ATT_KV8", "0"}};
+    if (loc_max) sdefs["ATT_LOCAL_MAX"] = "1";
+    P["h4_attn_mma_swa_lanes"] = C.pipe(hk, "h4_attn_mma", sdefs);
     std::map<std::string, std::string> ddefs = {{"LANES", "1"}, {"ATT_SLIDING", "0"}, {"ATT_KV8", std::to_string(kv_mode)}};
+    if (loc_max) ddefs["ATT_LOCAL_MAX"] = "1";
     if (paged_kv) ddefs["PAGED_KV"] = "1";
     if (kv_pager) ddefs["LAT_SHIFT"] = std::to_string(pg_shift);
     P["h4_attn_mma_dsa_lanes"] = C.pipe(hk, "h4_attn_mma", ddefs);

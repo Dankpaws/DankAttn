@@ -876,6 +876,44 @@ kernel void h4_attn_mma(device const float* qlat [[buffer(0)]], device const flo
       for (uint q = 0; q < 8; q++) v += Sp[q][i][l];
       s[i] = j < j_end ? v * a.scale : -INFINITY;
     }
+#ifdef ATT_LOCAL_MAX
+    float c[2], cn[2];
+    for (int r = 0; r < 2; r++) {
+      float mb = -INFINITY;
+      for (int i = 0; i < 16; i++) if (((i >> 2) & 1) == r) mb = max(mb, s[i]);
+      mb = max(mb, simd_shuffle_xor(mb, 1));
+      mb = max(mb, simd_shuffle_xor(mb, 8));
+      const float mn = max(mx[r], mb);
+      c[r] = (mx[r] > -INFINITY) ? exp(mx[r] - mn) : 0.0f;
+      cn[r] = (mb > -INFINITY) ? exp(mb - mn) : 0.0f;
+      float bs = 0.0f;
+      for (int i = 0; i < 16; i++)
+        if (((i >> 2) & 1) == r) { s[i] = (mb > -INFINITY) ? exp(s[i] - mb) : 0.0f; bs += s[i]; }
+      bs += simd_shuffle_xor(bs, 1);
+      bs += simd_shuffle_xor(bs, 8);
+      lsum[r] = fma(bs, cn[r], lsum[r] * c[r]);
+      mx[r] = mn;
+    }
+    for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i]);
+    // O += P V: reuse dead `cs` for per-tile P_local @ V so bfloat(exp(s - mb)) keeps full dynamic range,
+    // then rescale-accumulate into o0/o1 in float32.
+    for (int nc = 0; nc < 2; nc++) {
+      const uint d = sg * 64 + nc * 32 + 4 * m0;  // physical: logical dims m0 + 8 jq of this chunk
+      for (int hh = 0; hh < 2; hh++)
+        for (int e = 0; e < 4; e++) {
+          const uint kk = tv[hh * 4 + e];
+          const bfloat4 b4 = kk != 0xFFFFFFFFu ? latv4(lat, kk, d, kv8_) : bfloat4(bfloat(0.0f));
+          for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = b4[jq];
+        }
+      for (int i = 0; i < 16; i++) cs[i] = 0.0f;
+      op.run(xa, wb, cs);
+      if (nc == 0) {
+        for (int i = 0; i < 16; i++) { const int r = (i >> 2) & 1; o0[i] = fma(cs[i], cn[r], o0[i] * c[r]); }
+      } else {
+        for (int i = 0; i < 16; i++) { const int r = (i >> 2) & 1; o1[i] = fma(cs[i], cn[r], o1[i] * c[r]); }
+      }
+    }
+#else
     float c[2];
     for (int r = 0; r < 2; r++) {
       float mb = -INFINITY;
@@ -905,6 +943,7 @@ kernel void h4_attn_mma(device const float* qlat [[buffer(0)]], device const flo
         }
       if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
     }
+#endif
   }
   if (a.direct) {
 #pragma clang fp contract(off)  // h4_attn_merge rounds w * l before adding the sink term (a simd_sum between)
