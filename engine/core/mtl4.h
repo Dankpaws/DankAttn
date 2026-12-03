@@ -625,7 +625,7 @@ struct Mtl4Runtime {
     [sl.cbs[0] beginCommandBufferWithAllocator:sl.allocs[0]];
     cur_enc = [sl.cbs[0] computeCommandEncoder];
     if (ts_step_active) {
-      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:0];
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ts_heap atIndex:0];
     }
     if (prof_active) {
       [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ts_heap atIndex:2];
@@ -774,7 +774,7 @@ struct Mtl4Runtime {
     StepSlot& sl = slots[cur_slot];
     prof_end_op();
     if (ts_step_active && cur_enc) {
-      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:1];
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ts_heap atIndex:1];
     }
     [proxy endEncoding];
     cur_enc = nil;
@@ -796,7 +796,7 @@ struct Mtl4Runtime {
     StepSlot& sl = slots[cur_slot];
     prof_end_op();
     if (ts_step_active && cur_enc) {
-      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:ts_heap atIndex:1];
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ts_heap atIndex:1];
     }
     [proxy endEncoding];
     cur_enc = nil;
