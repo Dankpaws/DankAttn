@@ -18,7 +18,7 @@ from fastapi.responses import Response, StreamingResponse
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, EngineProc, PayloadTooLarge, Splitter, Unavailable,
+    BadRequest, ConstrainedDriver, EngineProc, parse_logit_bias, parse_tool_choice, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, num, parse_stream_options, payload_too_large,
     register_common_routes, run_chat_completion, safe_template_kwargs, unavailable,
@@ -83,6 +83,11 @@ if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
     # tool calls are delimited by these control tokens only (server/qwen4_tools.py)
     TOOL_MARKERS = {tok.token_to_id("<tool_call>"): qwen4_tools.CALL_OPEN,
                     tok.token_to_id("</tool_call>"): qwen4_tools.CALL_CLOSE}
+    # constrained decoding (strict / required / named tool calls, JSON response formats): server/qwen4_grammar.py
+    import qwen4_grammar
+    from json_schema_dfa import JsonSchemaDFA, parse_response_format
+    Q4VIEW = qwen4_grammar.TokView(QWEN4.tok.full, QWEN4.tok.plain)
+    Q4MASKER = qwen4_grammar.Q4Masker(Q4VIEW)
 else:
     EFFORT_QWEN4 = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
 
@@ -158,6 +163,10 @@ async def chat(request: Request):
         seed = body.get("seed")
         seed = (num(body, "seed", int, 0) if seed is not None else uuid.uuid4().int) & ((1 << 64) - 1)
         tb = num(body, "thinking_budget", int, None, 0, 0xFFFFFFFF)
+        # logprobs and sampling penalties run on the engine's exact path (flags 128 / 256)
+        top_lp = num(body, "top_logprobs", int, 0, 0, 20) if body.get("logprobs") else None
+        penalties = (num(body, "frequency_penalty", float, 0.0, -2.0, 2.0), num(body, "presence_penalty", float, 0.0, -2.0, 2.0),
+                     num(body, "repetition_penalty", float, 1.0, 0.01, 10.0), parse_logit_bias(body))
     except BadRequest as e:
         return bad_request(str(e))
     try:
@@ -184,10 +193,40 @@ async def chat(request: Request):
         grp = group_of(body)
     except (TypeError, ValueError, KeyError, AttributeError):
         return bad_request("start_group must be {id, count, index} with integer count and index")
-    cb = eng.metered(lambda item: loop.call_soon_threadsafe(q.put_nowait, item))
+    cdrv = None
+    if QWEN4 is not None:
+        try:
+            tc_mode, tc_name = parse_tool_choice(body)
+            dfa = None
+            if use_tools and qwen4_grammar.wants_tool_grammar(body, eff_tools, tc_mode):
+                dfa = qwen4_grammar.tool_grammar(body, eff_tools, tc_mode, tc_name)
+            elif (rf := parse_response_format(body)) is not None:
+                dfa = JsonSchemaDFA(rf.get("schema"))
+        except (BadRequest, ValueError) as e:
+            return bad_request(str(e))
+        if dfa is not None:
+            cdrv = ConstrainedDriver(eng, Q4VIEW, {}, tuple(eng.default_stops), thinking, qwen4_grammar.THINK_END,
+                                     allow_ff=(top_lp is None), masker=Q4MASKER, dfa=dfa, ff_hold_last=True)
+            budget = 0  # forced closing tokens would bypass the grammar
+
+    def track(item):
+        if cdrv is not None:
+            if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
+                (cdrv.on_spec_probe if item[0] == "spec_probe" else cdrv.on_spec_accept)(item[1])
+                return
+            if isinstance(item, int):
+                cdrv.on_token(item)
+            elif isinstance(item, dict):
+                cdrv.close()
+        loop.call_soon_threadsafe(q.put_nowait, item)
+
+    cb = eng.metered(track)
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                                     group=grp, think_budget=budget, strict=body.get("opus_strict") is True)
+                                     group=grp, think_budget=budget, strict=body.get("opus_strict") is True,
+                                     constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties)
+        if cdrv is not None:
+            cdrv.start(eid)
     except Unavailable as e:
         cb({"error": str(e)})
         return unavailable(str(e))

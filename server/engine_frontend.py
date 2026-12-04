@@ -1445,15 +1445,20 @@ class ConstrainedDriver:
     """
 
     def __init__(self, eng: EngineProc, tok, rf: dict, eos_ids: tuple[int, ...], thinking: bool = False,
-                 think_close: str = "", allow_ff: bool = True, masker: VocabMasker | None = None):
+                 think_close: str = "", allow_ff: bool = True, masker: VocabMasker | None = None, dfa=None,
+                 ff_hold_last: bool = False):
         self.eng = eng
         self.tok = tok
         self.masker = masker if masker is not None else get_vocab_masker(tok)
-        self.dfa = JsonSchemaDFA(rf.get("schema"))
+        # dfa: any grammar with JsonSchemaDFA's interface (Qwen4 tool calls: qwen4_grammar.ToolGrammar)
+        self.dfa = dfa if dfa is not None else JsonSchemaDFA(rf.get("schema"))
         self.eos_ids = tuple(int(x) for x in eos_ids if x is not None)
         self.in_think = bool(thinking and think_close)
         self.think_close = think_close
         self.allow_ff = bool(allow_ff)
+        # ff_hold_last: a jump-forward span never includes its last token; the model writes it under the mask,
+        # so it can merge the forced text with what follows ("</" after "\n", not a lone "<" then "parameter")
+        self.ff_hold_last = bool(ff_hold_last)
         self._think_buf = ""
         self._skip_ff = 0
         self._skip_send = 0
@@ -1467,18 +1472,12 @@ class ConstrainedDriver:
     def _send_next(self):
         if self.rid is None or self._closed:
             return
-        if self.allow_ff:
-            fp = self.dfa.forced_prefix()
-            if fp:
-                ff_ids = self.tok.encode(fp, add_special_tokens=False).ids
-                if (
-                    ff_ids
-                    and all(tid not in self.eos_ids for tid in ff_ids)
-                    and self.tok.decode(ff_ids, skip_special_tokens=False) == fp
-                ):
-                    self.dfa.feed(fp)
-                    self._skip_ff += len(ff_ids)
-                    self.eng.send_ff(self.rid, ff_ids)
+        ff = self._valid_ff(self.dfa)
+        if ff is not None:
+            fp, ff_ids = ff
+            self.dfa.feed(fp)
+            self._skip_ff += len(ff_ids)
+            self.eng.send_ff(self.rid, ff_ids)
         if not self._closed:
             self.eng.send_mask(self.rid, self.masker.allowed_ids(self.dfa, self.eos_ids, self._mask_cache))
 
@@ -1496,13 +1495,14 @@ class ConstrainedDriver:
         if not fp:
             return None
         ff_ids = self.tok.encode(fp, add_special_tokens=False).ids
-        if (
-            ff_ids
-            and all(tid not in self.eos_ids for tid in ff_ids)
-            and self.tok.decode(ff_ids, skip_special_tokens=False) == fp
-        ):
-            return fp, ff_ids
-        return None
+        if not ff_ids or any(tid in self.eos_ids for tid in ff_ids) or self.tok.decode(ff_ids, skip_special_tokens=False) != fp:
+            return None
+        if self.ff_hold_last:
+            ff_ids = ff_ids[:-1]
+            fp = self.tok.decode(ff_ids, skip_special_tokens=False) if ff_ids else ""
+            if not ff_ids or not fp or not dfa.clone().feed(fp):
+                return None
+        return fp, ff_ids
 
     def _handle_token(self, tok_id: int):
         if self.rid is None or self._closed:

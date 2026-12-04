@@ -6,6 +6,9 @@
 //                 then for a group member (flags & 2): group id, group size, member index,
 //                 then for a thinking budget (flags & 4): budget, end-of-thinking token, nforce, force[nforce];
 //                 flags & 8: exact acceptance for this request (no OPUS_TOL), no extra fields
+//                 flags & 64 / 128 / 256: constrained decoding (OPMK masks, OPFF jump-forward spans from the front
+//                 end), logprobs, sampling penalties (fields: core/proto.h). Such a request runs on a slot, one row
+//                 per step, sampled by the shared exact sampler (exact_run below).
 //   in,  cancel:  'OPCX', rid
 //   out: records of (rid, word): a token; 0xFFFFFFFF then the stats {u32 reused, n_prompt, n_gen, rounds,
 //        accepted, flags (1 = the reply reached its token limit: max_new or the capacity), f32 prefill_ms_gpu,
@@ -41,6 +44,8 @@ using dankattn::sched::Req;
 using dankattn::sched::ReqP;
 
 static dankattn::sched::Inbox& inbox_state() { static dankattn::sched::Inbox in; return in; }
+static dankattn::GpuSampler& gpu_sampler() { static dankattn::GpuSampler gs; return gs; }
+constexpr uint32_t EXACT_FLAGS = 64u | 128u | 256u;  // constrained / logprobs / penalties
 
 std::mutex out_mu;
 void put(uint32_t rid, uint32_t w) { dankattn::proto::put(rid, w, false); }
@@ -99,6 +104,60 @@ uint32_t prefill_to(opus::Model& m, const std::vector<uint32_t>& prefix, opus::S
   const uint32_t reused = resume_to(m, prefix);
   if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), false, st);
   return reused;
+}
+
+// Exact one-row decode for a request with constrained decoding, logprobs or penalties (EXACT_FLAGS).
+// Each step's logits are sampled by dankattn::sched::sample_or_jump_forward_gpu: under the front end's
+// OPMK mask for this token, or after feeding an OPFF span of forced tokens in one forward pass. No
+// speculation, so the slot's draft state is marked stale for the next speculative request.
+uint32_t exact_run(opus::Model& m, const Req& q, uint32_t max_new, opus::SpecStats& st, bool& length) {
+  auto& in = inbox_state();
+  const auto tp = std::chrono::steady_clock::now();
+  st.reused = prefill_to(m, std::vector<uint32_t>(q.ids.begin(), q.ids.end() - 1), &st);
+  m.mtp_synced = m.df2_synced = false;
+  st.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
+  uint32_t n = 0;
+  auto emit = [&](uint32_t t) -> bool {  // true: the reply ends here
+    {
+      std::lock_guard<std::mutex> g(out_mu);
+      put(q.rid, t);
+    }
+    n++;
+    if (q.cancel || t == m.eos || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end()) return true;
+    if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
+    return false;
+  };
+  auto row_off = [&](size_t M) { return (M > opus::MAXM ? 0 : M - 1) * size_t(m.vocab) * 4; };
+  auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {  // forced span: one forward pass
+    double ms = 0;
+    for (size_t i = 0; i < f.size(); i += opus::MP) {
+      std::vector<uint32_t> c(f.begin() + i, f.begin() + std::min(f.size(), i + opus::MP));
+      m.step(c, &ms);
+      st.verify_ms += ms;
+      if (i + opus::MP >= f.size()) return row_off(c.size());
+    }
+    return 0;
+  };
+  double ms = 0;
+  m.step({q.ids.back()}, &ms);
+  st.verify_ms += ms;
+  size_t off = 0;
+  for (;;) {
+    uint32_t tok = 0, pos = m.pos;
+    if (!dankattn::sched::sample_or_jump_forward_gpu(in, q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, pos, tok,
+                                                     emit, feed_ff))
+      break;
+    const bool stop = emit(tok);
+    flush();
+    if (stop) break;
+    m.step({tok}, &ms);
+    st.verify_ms += ms;
+    off = 0;
+  }
+  flush();
+  m.mtp_synced = m.df2_synced = false;
+  st.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
+  return n;
 }
 
 struct Server {
@@ -174,6 +233,7 @@ struct Server {
   // crowded: other lone requests are already waiting, so this one would queue behind them on a slot
   bool to_lane(const Req& q, bool crowded) const {
     if (!pool || lanes.empty() || !fits_lane(q)) return false;
+    if (q.flags & EXACT_FLAGS) return false;  // exact_run is a slot path
     for (auto& s : slots) if (extends(*s, q)) return false;
     if (lane_of(q) >= 0 || !runs.empty() || crowded) return true;
     const auto now = std::chrono::steady_clock::now();
@@ -434,6 +494,16 @@ struct Server {
       put(q.rid, t);
       flush();
     };
+    if (q.flags & EXACT_FLAGS) {
+      bool length = false;
+      const uint32_t n = exact_run(m, q, max_new, st, length);
+      const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
+      fprintf(stderr, "opus: slot %u exact req (flags %u) prompt %zu (reused %u) gen %u, prefill %.0f ms, %.1f tok/s wall%s\n",
+              si, q.flags & EXACT_FLAGS, q.ids.size(), st.reused, n, st.prefill_ms, n / std::max(1e-9, double(wall) * 1e-3),
+              q.cancel ? " (cancelled)" : "");
+      end(q, st.reused, n, n, 0, float(st.prefill_ms), wall, length);
+      return;
+    }
     uint32_t n = m.generate(q.ids, max_new, q.flags & 1, [&](uint32_t t) {
       say(t);
       said.push_back(t);
