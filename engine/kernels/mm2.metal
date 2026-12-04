@@ -590,16 +590,17 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         atomic_store_explicit(&Pa[size_t(split) * a.psplit + (16 * t + m) * a.N + n], acc[t][i], memory_order_relaxed);
     }
   }
-  // Every lane releases its own partial stores through its own increment (a fence only orders the
-  // thread that executes it), and every lane of the last simdgroup acquires through its own RMW on
-  // the counter, which reads the final value. With one counting lane, lanes 1-31's stores were not
-  // formally ordered: shader validation's timing made the reduce read stale partials.
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-  const uint arrivals = 32 * a.ksplit;
-  const bool mine = atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == arrivals - 1;
-  if (!simd_any(mine)) return;
-  (void)atomic_fetch_add_explicit(&cnt[nf], 0u, memory_order_relaxed);
-  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  // Order all 32 lanes' partial stores within the simdgroup, then release with a single lane-0 atomic
+  // (16 arrivals per fragment instead of 512 — 32x less cache-line contention on cnt[nf]).
+  simdgroup_barrier(mem_flags::mem_device);
+  bool last = false;
+  if (l == 0) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    last = (atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == a.ksplit - 1u);
+    if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  }
+  if (!simd_any(last)) return;
+  simdgroup_barrier(mem_flags::mem_device);
   for (uint t = 0; t < TILES; t++) {
     if (!Mloc[t]) continue;
     const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
@@ -614,11 +615,16 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       float s = 0.0f;
 #pragma clang loop unroll(full)
       for (uint p = 0; p < 16; p++) if (p < a.ksplit) s += v[p];
+#if EPI == 1
+      if (n < a.R) E0[frag_off(row0 + 16 * t + m, n, a.R)] = bfloat(xsilu(s / a.xdiv));
+      else Yt[m * a.N + n] = s;
+#else
       Yt[m * a.N + n] = s;
+#endif
     }
   }
-  simdgroup_barrier(mem_flags::mem_device);  // every lane's acquiring RMW precedes the reset
   if (l == 0) atomic_store_explicit(&cnt[nf], 0u, memory_order_relaxed);
+#if EPI != 0 && EPI != 1
   for (uint t = 0; t < TILES; t++)
     if (Mloc[t]) {
       const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
@@ -630,6 +636,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live);
 #endif
     }
+#endif
 }
 
 // mmp: prefill twin of mm2 for dense tensors (XMODE 0). A threadgroup owns one 32-column
