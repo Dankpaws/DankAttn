@@ -270,10 +270,14 @@ static inline void gdn_head(device const float* y, device float* convh, device c
       sc[1] = exp(-Aexp * softplus(aa + dt_bias[hv]));   // decay
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // l2norm q, k (simdgroups 0..3 hold q, 4..7 hold k)
+    // l2norm q, k (only t < 128, i.e. simdgroups 0..3, are non-zero; fuse both into one barrier)
     float qq = t < 128 ? qs[t] * qs[t] : 0.0f, kk2 = t < 128 ? ks[t] * ks[t] : 0.0f;
-    float nq = tg_sum(qq, tmp, sg, lane, 32);
-    float nk2 = tg_sum(kk2, tmp, sg, lane, 32);
+    qq = simd_sum(qq);
+    kk2 = simd_sum(kk2);
+    if (lane == 0 && sg < 4) { tmp[sg] = qq; tmp[4 + sg] = kk2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float nq = ((tmp[0] + tmp[1]) + tmp[2]) + tmp[3];
+    float nk2 = ((tmp[4] + tmp[5]) + tmp[6]) + tmp[7];
     const float iq = rsqrt(nq + 1e-6f) / sqrt(float(a.dk)), ik = rsqrt(nk2 + 1e-6f);
     const float beta = sc[0], decay = sc[1];
     float4 k4, q4;
@@ -284,13 +288,16 @@ static inline void gdn_head(device const float* y, device float* convh, device c
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float o = t < 128 ? os[t] : 0.0f;
-    // gated rmsnorm over dv
-    float o2 = tg_sum(o * o, tmp, sg, lane, 32);
+    // gated rmsnorm over dv (only simdgroups 0..3 are non-zero)
+    float o2 = simd_sum(o * o);
+    if (lane == 0 && sg < 4) tmp[sg] = o2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < 128 && a.mode != 2) {
-      float v = o * rsqrt(o2 / float(a.dv) + EPS) * nw[t] * gdn_gate(zs[t]);
+      const float tot = ((tmp[0] + tmp[1]) + tmp[2]) + tmp[3];
+      float v = o * rsqrt(tot / float(a.dv) + EPS) * nw[t] * gdn_gate(zs[t]);
       of[frag_off(row0 + r, hv * a.dv + t, a.nv * a.dv)] = bfloat(v);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (r + 1 < M) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (a.mode == 1) return;
   for (int cc = 0; cc < 4; cc++)
