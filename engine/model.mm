@@ -491,6 +491,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (attn_mma) {
     k_attn_prefill = C.pipe(at, "attn_prefill_mma");
     k_attn_rows_pf = C.pipe(at, "attn_rows_pf_mma");
+    k_attn_rows_pf2 = C.pipe(at, "attn_rows_pf2_mma");
   }
   lane_batch = !(getenv("OPUS_LANE_BATCH") && atoi(getenv("OPUS_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {

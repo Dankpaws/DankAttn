@@ -227,7 +227,7 @@ struct Model {
   bool has_e8 = false;  // some layer has 8-bit routed experts (W8 grouped pipelines compiled)
   id<MTLBuffer> attn_part, rope_slot[NSLOT], rope_blk_slot[NSLOT], draft_out, mtp_ids[NSLOT], h_last_row, amax_m, draft_m;
   id<MTLBuffer> seed_h_lane[NSLOT];  // joint speculation: each lane's draft seed
-  id<MTLComputePipelineState> k_attn_merge, k_attn_prefill, k_attn_rows_pf;
+  id<MTLComputePipelineState> k_attn_merge, k_attn_prefill, k_attn_rows_pf, k_attn_rows_pf2;
   id<MTLBuffer> tile_exp, ntiles, tile_rows, assign_pos, xg;
   uint32_t maxtiles = 0;
   // MTP head

@@ -923,3 +923,243 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
     of[frag_off(a.row0 + row, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }
+
+// 2-row batched sparse prefill attention for M > MAXM, G <= 8, hd == 256, ratio == 4, budget/ratio <= 512.
+// Packs 2 adjacent query rows (2 x G <= 16 heads) into one 16x32 NAX tile so tiles are 100% full,
+// merging their sorted QSA block lists into a union with a 2-bit per-token validity mask.
+kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
+                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
+                              device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
+                              device bfloat* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                              uint2 g [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  constexpr uint TT = 32, HD = 256;
+  threadgroup float Sp[4][16][32];
+  threadgroup uint ublk[1024];
+  threadgroup uint utail_tok[4];
+  threadgroup ushort utail_msk[4];
+  threadgroup uint sh_meta[2];  // [0] = nu, [1] = n_utail
+  const uint row0 = g.x * 2u, row1 = row0 + 1u;
+  const bool has1 = row1 < a.M;
+  const uint kvh = g.y, G = a.nh / a.nkv;
+  const uint pos0 = a.p0 + row0;
+  const uint pos1 = has1 ? (a.p0 + row1) : pos0;
+  const uint k = a.budget >> 2;
+  const bool all0 = (((pos0 + 1u) >> 2) <= k) || (nsel[row0] == 0xFFFFFFFFu);
+  const bool all1 = !has1 || (((pos1 + 1u) >> 2) <= k) || (nsel[row1] == 0xFFFFFFFFu);
+  const bool both_all = all0 && all1;
+  uint nu = 0u, n_utail = 0u;
+  if (!both_all) {
+    if (sg == 0 && l == 0) {
+      const uint nb0 = all0 ? ((pos0 + 1u) >> 2) : nsel[row0];
+      const uint nb1 = !has1 ? 0u : (all1 ? ((pos1 + 1u) >> 2) : nsel[row1]);
+      const size_t sr0 = size_t(row0) * k, sr1 = size_t(row1) * k;
+      uint i0 = 0u, i1 = 0u, u = 0u;
+      while (i0 < nb0 && i1 < nb1) {
+        const uint b0 = all0 ? i0 : sel[sr0 + i0];
+        const uint b1 = all1 ? i1 : sel[sr1 + i1];
+        if (b0 < b1) { ublk[u++] = (b0 << 2) | 1u; i0++; }
+        else if (b1 < b0) { ublk[u++] = (b1 << 2) | 2u; i1++; }
+        else { ublk[u++] = (b0 << 2) | 3u; i0++; i1++; }
+      }
+      while (i0 < nb0) { const uint b0 = all0 ? i0 : sel[sr0 + i0]; ublk[u++] = (b0 << 2) | 1u; i0++; }
+      while (i1 < nb1) { const uint b1 = all1 ? i1 : sel[sr1 + i1]; ublk[u++] = (b1 << 2) | 2u; i1++; }
+      const uint tail0_0 = (pos0 + 1u) & ~3u;
+      const uint tail0_1 = (pos1 + 1u) & ~3u;
+      uint nt = 0u;
+      if (has1 && tail0_1 != tail0_0) {
+        // pos0 % 4 == 2, pos1 % 4 == 3: row1 completed block b_tail = tail0_0 >> 2
+        const uint b_tail = tail0_0 >> 2;
+        bool in1 = false;
+        if (u > 0u && (ublk[u - 1u] >> 2) == b_tail) { in1 = true; u--; }
+        for (uint t = tail0_0; t <= pos0; t++) {
+          utail_tok[nt] = t;
+          utail_msk[nt] = in1 ? 3u : 1u;
+          nt++;
+        }
+        if (in1) {
+          utail_tok[nt] = pos1;
+          utail_msk[nt] = 2u;
+          nt++;
+        }
+      } else {
+        for (uint t = tail0_0; t <= pos1; t++) {
+          utail_tok[nt] = t;
+          utail_msk[nt] = (t <= pos0 ? 1u : 0u) | (has1 && t <= pos1 ? 2u : 0u);
+          nt++;
+        }
+      }
+      sh_meta[0] = u;
+      sh_meta[1] = nt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    nu = sh_meta[0];
+    n_utail = sh_meta[1];
+  }
+  const uint nb_tok = nu << 2;
+  const uint ntok = both_all ? (pos1 + 1u) : (nb_tok + n_utail);
+  const float scale = rsqrt(float(HD));
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+#define LEFT op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>()
+  auto q0h = LEFT; auto q1h = LEFT; auto xa = LEFT;
+#undef LEFT
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto cs = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto o0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto o1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  for (int ks = 0; ks < 2; ks++)
+    for (int i = 0; i < 16; i++) {
+      const uint r = (i >> 2) & 1;
+      const uint row_i = r ? row1 : row0;
+      const uint d = sg * 64 + ks * 32 + n0 + (i & 3) + 16 * (i >> 3);
+      const bfloat v = ((r == 0u || has1) && m0 < G) ? bfloat(q[(size_t(row_i) * a.nh + kvh * G + m0) * HD + d]) : bfloat(0.0f);
+      if (ks == 0) q0h[i] = v; else q1h[i] = v;
+    }
+  for (int i = 0; i < 16; i++) { o0[i] = 0.0f; o1[i] = 0.0f; }
+  float m[2] = {-INFINITY, -INFINITY}, lsum[2] = {0.0f, 0.0f};
+  device const bfloat* Kh = Kc + kvh * HD;
+  device const bfloat* Vh = Vc + kvh * HD;
+  const size_t tstride = size_t(a.nkv) * HD;
+  device const char* K8 = (device const char*)Kc + kvh * HD;
+  device const char* V8 = (device const char*)Vc + kvh * HD;
+  device const half* Ksc = kv8_scales(Kc, a);
+  device const half* Vsc = kv8_scales(Vc, a);
+  auto tok_and_msk = [&](uint j, thread uint& tok, thread ushort& msk) {
+    if (j >= ntok) { tok = 0xFFFFFFFFu; msk = 0u; return; }
+    if (both_all) {
+      tok = j;
+      msk = (j <= pos0 ? 1u : 0u) | (has1 && j <= pos1 ? 2u : 0u);
+    } else if (j < nb_tok) {
+      const uint u = ublk[j >> 2];
+      tok = ((u >> 2) << 2) | (j & 3u);
+      msk = ushort(u & 3u);
+    } else {
+      const uint ti = j - nb_tok;
+      tok = utail_tok[ti];
+      msk = utail_msk[ti];
+    }
+  };
+  for (uint j0 = 0; j0 < ntok; j0 += TT) {
+    for (int i = 0; i < 16; i++) cs[i] = 0.0f;
+    uint tv[8];
+    ushort tm[8];
+    for (int hh = 0; hh < 2; hh++)
+      for (int e = 0; e < 4; e++) {
+        const uint j = j0 + n0 + e + 16 * hh;
+        tok_and_msk(j, tv[hh * 4 + e], tm[hh * 4 + e]);
+      }
+    uint tk[4];
+    for (int qq = 0; qq < 4; qq++) {
+      const uint j = j0 + m0 + 8 * qq;
+      ushort dummy;
+      tok_and_msk(j, tk[qq], dummy);
+    }
+    if (a.kv8) {
+      for (int ks = 0; ks < 2; ks++) {
+        const uint d = sg * 64 + ks * 32 + n0, grp = sg * 2 + ks;
+        for (int qq = 0; qq < 4; qq++) {
+          const uint tt = tk[qq];
+          const float sc = tt != 0xFFFFFFFFu ? float(Ksc[(size_t(tt) * a.nkv + kvh) * (HD / 32) + grp]) : 0.0f;
+          for (int hh = 0; hh < 2; hh++) {
+            const uint w = tt != 0xFFFFFFFFu ? *(device const uint*)(K8 + tt * tstride + d + 16 * hh) : 0u;
+            const char4 c4 = as_type<char4>(w);
+            for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]) * sc);
+          }
+        }
+        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+      }
+    } else {
+      for (int ks = 0; ks < 2; ks++) {
+        const uint d = sg * 64 + ks * 32 + n0;
+        for (int qq = 0; qq < 4; qq++) {
+          const uint tt = tk[qq];
+          for (int hh = 0; hh < 2; hh++) {
+            const uint2 w = tt != 0xFFFFFFFFu ? *(device const uint2*)(Kh + tt * tstride + d + 16 * hh) : uint2(0);
+            const bfloat4 b4 = as_type<bfloat4>(w);
+            for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
+          }
+        }
+        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 16; i++) Sp[sg][i][l] = cs[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s[16];
+    for (int i = 0; i < 16; i++) {
+      const uint r = (i >> 2) & 1;
+      const bool ok = ((tm[(i >> 3) * 4 + (i & 3)] >> r) & 1u) != 0u;
+      s[i] = ok ? (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale : -INFINITY;
+    }
+    float c[2] = {0.0f, 0.0f};
+    const int nr = has1 ? 2 : 1;
+    for (int r = 0; r < nr; r++) {
+      float mb = -INFINITY;
+      for (int i = 0; i < 16; i++) if (((i >> 2) & 1) == r) mb = max(mb, s[i]);
+      mb = max(mb, simd_shuffle_xor(mb, 1));
+      mb = max(mb, simd_shuffle_xor(mb, 8));
+      const float mn = max(m[r], mb);
+      c[r] = (mn == -INFINITY) ? 1.0f : exp(m[r] - mn);
+      float bs = 0.0f;
+      for (int i = 0; i < 16; i++)
+        if (((i >> 2) & 1) == r) {
+          s[i] = (mn == -INFINITY) ? 0.0f : exp(s[i] - mn);
+          bs += s[i];
+        }
+      bs += simd_shuffle_xor(bs, 1);
+      bs += simd_shuffle_xor(bs, 8);
+      lsum[r] = lsum[r] * c[r] + bs;
+      m[r] = mn;
+    }
+    for (int i = 0; i < 16; i++) {
+      const float cc = c[(i >> 2) & 1];
+      o0[i] *= cc;
+      o1[i] *= cc;
+    }
+    if (a.kv8) {
+      for (int nc = 0; nc < 2; nc++) {
+        const uint d = sg * 64 + nc * 32 + m0 * 4, grp = sg * 2 + nc;
+        float vsc[8];
+        for (int t = 0; t < 8; t++)
+          vsc[t] = tv[t] != 0xFFFFFFFFu ? float(Vsc[(size_t(tv[t]) * a.nkv + kvh) * (HD / 32) + grp]) : 0.0f;
+        for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i] * vsc[(i >> 3) * 4 + (i & 3)]);
+        for (int hh = 0; hh < 2; hh++)
+          for (int e = 0; e < 4; e++) {
+            const uint tt = tv[hh * 4 + e];
+            const uint w = tt != 0xFFFFFFFFu ? *(device const uint*)(V8 + tt * tstride + d) : 0u;
+            const char4 c4 = as_type<char4>(w);
+            for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = bfloat(float(c4[jq]));
+          }
+        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+      }
+    } else {
+      for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i]);
+      for (int nc = 0; nc < 2; nc++) {
+        const uint d = sg * 64 + nc * 32 + m0 * 4;
+        for (int hh = 0; hh < 2; hh++)
+          for (int e = 0; e < 4; e++) {
+            const uint tt = tv[hh * 4 + e];
+            const uint2 w = tt != 0xFFFFFFFFu ? *(device const uint2*)(Vh + tt * tstride + d) : uint2(0);
+            const bfloat4 b4 = as_type<bfloat4>(w);
+            for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = b4[jq];
+          }
+        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+      }
+    }
+  }
+  const float invL[2] = {1.0f / lsum[0], has1 ? 1.0f / lsum[1] : 0.0f};
+  for (int i = 0; i < 16; i++) {
+    const uint r = (i >> 2) & 1;
+    if ((r != 0u && !has1) || m0 >= G) continue;
+    const uint row_i = r ? row1 : row0;
+    const uint h = kvh * G + m0;
+    const uint dn = n0 + (i & 3) + 16 * (i >> 3);
+    const uint d0 = sg * 64 + dn, d1 = d0 + 32;
+    const size_t gb = (size_t(row_i) * a.nh + h) * HD;
+    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+  }
+}

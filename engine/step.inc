@@ -164,8 +164,10 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBytes:&aa length:sizeof aa atIndex:5];
       [e dispatchThreadgroups:MTLSizeMake((M + 15) / 16, nh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else if (sparse && M > MAXM && attn_mma && attn_pf) {
+      static const bool attn_pf2 = !(getenv("OPUS_ATTN_PF2") && atoi(getenv("OPUS_ATTN_PF2")) == 0);
+      const bool use_pf2 = attn_pf2 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512);
       e = rc.op("attn_rows_pf");
-      [e setComputePipelineState:k_attn_rows_pf];
+      [e setComputePipelineState:(use_pf2 ? k_attn_rows_pf2 : k_attn_rows_pf)];
       [e setBuffer:q offset:0 atIndex:0];
       [e setBuffer:gate offset:0 atIndex:1];
       [e setBuffer:l.Kc offset:0 atIndex:2];
@@ -174,7 +176,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBuffer:nsel offset:0 atIndex:5];
       [e setBuffer:of offset:0 atIndex:6];
       [e setBytes:&aa length:sizeof aa atIndex:7];
-      [e dispatchThreadgroups:MTLSizeMake(M, nkv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [e dispatchThreadgroups:MTLSizeMake(use_pf2 ? ((M + 1) / 2) : M, nkv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
     e = rc.op("attn_rows");
     [e setComputePipelineState:k_attn_rows];
