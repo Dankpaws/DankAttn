@@ -19,9 +19,10 @@ void Model::set_rope(uint32_t p0, uint32_t M, int slot) {
   }
 }
 
-void Model::copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n) {
+void Model::copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,
+                 bool barrier) {
   struct { uint32_t n, src0, dst0, rows; } a{n, src0, dst0, rows};
-  copy_enc(rc.op("copy"), src, src0, dst, dst0, rows, n);
+  copy_enc(rc.op("copy", barrier), src, src0, dst, dst0, rows, n);
 }
 
 void Model::copy_enc(id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst,
@@ -1059,7 +1060,6 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   id<MTLBuffer> idsb = mtp_ids[slot];
   if (host_toks) memcpy(idsb.contents, host_toks, M * 4);
   set_rope(mtp_pos, M, M > MAXM ? 0 : slot);
-  copy(rc, src, src0, hsrc, 0, M, H * HC);
   EmbArgs ea{M, H, 1};
   id<MTLComputeCommandEncoder> e = rc.op("embed");
   [e setComputePipelineState:k_embed];
@@ -1068,7 +1068,16 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   [e setBuffer:erows offset:0 atIndex:2];
   [e setBytes:&ea length:sizeof ea atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-  struct { uint32_t D, K, src_stride, src_row0; } ra{H, H, H, 0}, rh{H * HC, H, H * HC, 0};
+  struct { uint32_t D, K, src_stride, src_row0; } ra{H, H, H, 0}, rh{H * HC, H, H * HC, src0};
+  // rms_frag on src is independent of embed(idsb -> erows): overlap without a barrier
+  e = rc.op("rms_frag", false);
+  [e setComputePipelineState:k_rms_frag];
+  [e setBuffer:src offset:0 atIndex:0];
+  [e setBuffer:mtp_norm_hid.b offset:mtp_norm_hid.off atIndex:1];
+  [e setBuffer:hnf offset:0 atIndex:2];
+  [e setBytes:&rh length:sizeof rh atIndex:3];
+  [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  // wait for embed + rms_frag(src), then overlap rms_frag(erows) and mtp_fc_hid(hnf)
   e = rc.op("rms_frag");
   [e setComputePipelineState:k_rms_frag];
   [e setBuffer:erows offset:0 atIndex:0];
@@ -1076,15 +1085,8 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   [e setBuffer:xf offset:0 atIndex:2];
   [e setBytes:&ra length:sizeof ra atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  mm(rc, "mm.mtp.fc", mtp_fc_hid, hnf, ph, M * HC, 0, 0, 0, nil, 0, 1.0f, false);
   mm(rc, "mm.mtp.fc", mtp_fc_emb, xf, pe, M);
-  e = rc.op("rms_frag");
-  [e setComputePipelineState:k_rms_frag];
-  [e setBuffer:hsrc offset:0 atIndex:0];
-  [e setBuffer:mtp_norm_hid.b offset:mtp_norm_hid.off atIndex:1];
-  [e setBuffer:hnf offset:0 atIndex:2];
-  [e setBytes:&rh length:sizeof rh atIndex:3];
-  [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-  mm(rc, "mm.mtp.fc", mtp_fc_hid, hnf, ph, M * HC);
   struct { uint32_t H, HC; } fa{H, HC};
   e = rc.op("mtp_fuse");
   [e setComputePipelineState:k_mtp_fuse];
@@ -1115,12 +1117,18 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   }
   encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, MH, pending, (M > MAXM ? mtp_pos + M - 1 : mtp_pos) + 1,
               has_draft_head ? &mtp_head : nullptr);
-  if (M <= MAXM) copy(rc, h, 0, mtp_h, 0, M, H * HC);
-  copy(rc, mtp_h, M - 1, seed_h, 0, 1, H * HC);
+  // trailing copies are mutually independent (all read h/mtp_h/amax_i/amax_m written above)
+  bool first_cp = true;
+  auto cp_indep = [&](id<MTLBuffer> s, uint32_t s0, id<MTLBuffer> d, uint32_t d0, uint32_t rows, uint32_t n) {
+    copy(rc, s, s0, d, d0, rows, n, first_cp);
+    first_cp = false;
+  };
+  if (M <= MAXM) cp_indep(h, 0, mtp_h, 0, M, H * HC);
+  cp_indep(M <= MAXM ? h : mtp_h, M - 1, seed_h, 0, 1, H * HC);
   if (out_slot >= 0) {
-    copy(rc, amax_i, MH - 1, draft_out, out_slot, 1, 1);
-    copy(rc, amax_m, MH - 1, draft_m, out_slot, 1, 1);
-    if (slot + 1 < NSLOT) copy(rc, amax_i, MH - 1, mtp_ids[slot + 1], 0, 1, 1);
+    cp_indep(amax_i, MH - 1, draft_out, out_slot, 1, 1);
+    cp_indep(amax_m, MH - 1, draft_m, out_slot, 1, 1);
+    if (slot + 1 < NSLOT) cp_indep(amax_i, MH - 1, mtp_ids[slot + 1], 0, 1, 1);
   }
   mtp_pos += M;
 }
