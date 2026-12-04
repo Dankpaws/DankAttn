@@ -2018,6 +2018,9 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     ~LoopWall() { if (st) st->wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
   } loop_wall{st, loop_t0};
   static const bool LK_ON = !(getenv("OPUS_LK") && atoi(getenv("OPUS_LK")) == 0);
+  static const bool DF2_SCHED = !(getenv("OPUS_DF2_SCHED") && atoi(getenv("OPUS_DF2_SCHED")) == 0);
+  float dprob[16] = {};      // this round's DFlash2 selector probability per draft position
+  double draft_ms_last = 0;  // this round's draft GPU ms (realised throughput for the scheduler)
   static const double PMIN = getenv("OPUS_PMIN") ? atof(getenv("OPUS_PMIN")) : 0.15;
   // Streak mode: once the lookup has predicted SMIN tokens in a row, bet a chunk of at most half
   // that run on the continuation and verify it through the PREFILL path (mode 0, ~0.45 ms per
@@ -2166,6 +2169,18 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       const uint32_t* dd = (const uint32_t*)amax_i.contents;
       d.assign(dd, dd + K);
       Keff = K;
+      if (DF2_SCHED && df2_has_sel) {
+        const float* sd = (const float*)df2_sel_dbg.contents;
+        for (uint32_t p = 0; p < K; p++) {
+          const float* s = sd + p * 17;
+          float mx = -1e30f, z = 0.0f;
+          for (int k = 0; k < 16; k++) mx = std::max(mx, s[k]);
+          for (int k = 0; k < 16; k++) z += expf(s[k] - mx);
+          dprob[p] = expf(s[uint32_t(s[16])] - mx) / z;
+        }
+        Keff = df2_sched.choose(dprob, K);
+        draft_ms_last = dms;
+      }
       appended = K - 1;
       if (st) st->drafts_made += K;
     } else {
@@ -2218,7 +2233,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       if (st) st->drafts_made += K;
     }
-    auto pc = [&](uint32_t i) { return conf && (i > 0 || m0ok) ? conf_rate[conf_bin(dmg[i])] : acc_rate; };
+    const bool sched = has_df2 && DF2_SCHED && df2_has_sel;
+    auto pc = [&](uint32_t i) {
+      if (sched) return df2_sched.q[std::min<uint32_t>(i, 3)][Df2Sched::bin(dprob[i])];
+      return conf && (i > 0 || m0ok) ? conf_rate[conf_bin(dmg[i])] : acc_rate;
+    };
 
     // candidate chain c (rows 1..E of the verify); src: 0 MTP, 1 lookup, 2 both agree
     auto th0 = std::chrono::steady_clock::now();
@@ -2349,6 +2368,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     const uint32_t nt = g[a];
     if (st) st->accepted += a;
+    if (sched) {
+      df2_sched.learn(dprob, std::min(Keff, jd), a);
+      df2_sched.observe(MV, vms);
+      df2_sched.lam = 0.95 * df2_sched.lam + 0.05 * (double(a + 1) / std::max(1e-3, vms + draft_ms_last));
+    }
     static const bool dconf = getenv("OPUS_DCONF") != nullptr;
     if (dconf && has_df2 && df2_has_sel) {
       // per draft position p <= a (its predecessor was right, so the selector was conditioned correctly):

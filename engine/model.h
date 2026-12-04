@@ -10,6 +10,7 @@
 #include <chrono>
 #include <map>
 #include <array>
+#include <algorithm>
 #include <dispatch/dispatch.h>
 #include <memory>
 #include <unordered_map>
@@ -87,6 +88,60 @@ struct Lookup {
   // Longest backward match of `tail` ending inside hist; returns the continuation position
   // (hist[p] is the proposed next token) or NONE, and the match length.
   uint32_t find(const std::vector<uint32_t>& hist, const std::vector<uint32_t>& tail, uint32_t* len) const;
+};
+
+// Confidence-scheduled DFlash2 verify width (OPUS_DF2_SCHED=0 disables). The drafter's selector scores
+// 16 candidates per position; the softmax probability of its pick is a calibrated acceptance estimate
+// (measured 2026-12-04 on 33 SPEED-Bench prompts: bins match their acceptance within a few points at
+// every position). Each round verifies the k drafts (0..K) that maximise E[tokens] - lam * cost(k + 1):
+// E from the per-(position, prob bin) acceptance table, learned online; cost from a verify-ms-per-row line
+// fitted online on this machine; lam the realised tokens per ms. Fewer rows never change the output.
+struct Df2Sched {
+  static constexpr int NB = 8;
+  double q[4][NB] = {{.20, .32, .54, .69, .74, .84, .91, .98},
+                     {.18, .33, .56, .63, .73, .85, .91, .98},
+                     {.15, .32, .46, .67, .77, .86, .91, .98},
+                     {.19, .35, .53, .66, .78, .87, .92, .98}};
+  // verify ms = c0 + c1 * rows by exponentially weighted least squares; prior from the M5 Ultra
+  // (8.29 ms at 1 row, 12.98 at 8, ctx 2K) that only shapes the slope until rows vary
+  double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+  double lam = 0.2;
+  static constexpr double C1P = 0.67, KS = 20.0;
+  Df2Sched() { observe(1, 8.29, 3.0); observe(8, 12.98, 3.0); }
+  static int bin(float p) {
+    static const float e[NB] = {0.f, .3f, .5f, .7f, .8f, .9f, .95f, .98f};
+    int b = 0;
+    while (b + 1 < NB && p >= e[b + 1]) b++;
+    return b;
+  }
+  void observe(uint32_t rows, double ms, double w = 1.0) {
+    const double f = 0.99;
+    sw = sw * f + w; sx = sx * f + w * rows; sy = sy * f + w * ms;
+    sxx = sxx * f + w * rows * rows; sxy = sxy * f + w * rows * ms;
+  }
+  double cost(uint32_t rows) const {
+    const double mx = sx / sw, my = sy / sw;
+    const double vx = sxx / sw - mx * mx, cv = sxy / sw - mx * my;
+    const double c1 = (cv * sw + KS * C1P) / (vx * sw + KS);
+    return my + c1 * (double(rows) - mx);
+  }
+  uint32_t choose(const float* prob, uint32_t K) const {
+    double E = 1.0, P = 1.0, best = -1e300;
+    uint32_t bk = 0;
+    for (uint32_t k = 0; k <= K; k++) {
+      if (k) { P *= q[std::min<uint32_t>(k - 1, 3)][bin(prob[k - 1])]; E += P; }
+      const double v = E - lam * cost(k + 1);
+      if (v > best) { best = v; bk = k; }
+    }
+    return bk;
+  }
+  // positions 0..n-1 were verified as drafts; the first a were accepted
+  void learn(const float* prob, uint32_t n, uint32_t a) {
+    for (uint32_t p = 0; p < n && p <= a; p++) {
+      double& r = q[std::min<uint32_t>(p, 3)][bin(prob[p])];
+      r = 0.97 * r + 0.03 * (p < a ? 1.0 : 0.0);
+    }
+  }
 };
 
 struct GdnArgs { uint32_t M, split, N, nk, nv, dk, dv, conv_par, mode, row0 = 0; };
@@ -258,6 +313,7 @@ struct Model {
       df2_K_blk = nil, df2_V_blk = nil, df2_o_frag = nil, df2_o_out = nil, df2_gu_frag = nil,
       df2_dn_out = nil, df2_apart = nil, df2_tmp = nil, df2_hsel = nil, df2_pv = nil, df2_pi = nil,
       df2_tv = nil, df2_ti = nil, df2_sel_dbg = nil;
+  Df2Sched df2_sched;
   void encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0);
   void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma);
   void df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms = nullptr);
