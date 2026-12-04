@@ -1,5 +1,21 @@
 # Changelog
 
+## v2026.12.03.1
+
+### Highlights
+- **Day-0 `Qwen/Qwen4-35B-A3B` support (`dankattn pull qwen4-35b`, fits in 32 GB RAM):** pre-packed calibrated W4-g64 weights + 11.9 GiB 4-bit SSD-resident PLE n-gram table + native MTP drafter ([`Dankpaws/Qwen4-35B-A3B-DankAttn-w4g64`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-w4g64), 31.74 GiB on disk, `21.3 GB` mapped). Runs out of the box on a stock **32 GB Apple M5 MacBook Pro** (`iogpu.wired_limit_mb=0`, zero `sudo sysctl`) and on a **96 GB M5 Ultra Mac Studio**.
+- **Metal 4 command encoding + `split_tab` + 128 MB lock-free n-gram row cache on the Qwen4 engine:** cuts M=1 step latency `9.85 → 8.82 ms` (+11.6%), MTP draft latency `0.840 → 0.661 ms` (+27.1%), and live `:8343` 800-token code smoke from `163 → 186.8 tok/s` end-to-end on M5 Ultra, bit-for-bit identical across `vtest`, `ptest`, `spec`, and 4-lane `jtest`.
+- **`-1.90 GiB` wired RAM fix in `part` scratch sizing:** stopped sizing `lm_head` split-K partials at `MP=2048` rows, bringing `Qwen4-35B-A3B` under macOS's `24.96 GiB` default wired limit on 32 GB Macs.
+
+### Qwen4-35B-A3B
+- **N-gram packer & loader (`tools/ngram_pack.py`, `engine/ngram.h`, `engine/ngram.mm`):** packs the BF16 PLE n-gram shards into DankAttn's 4-bit g32 affine table (`11.9 GiB`) while asserting hash constants against the checkpoint's own buffers; resolves relative `ngram.bin` paths beside `ngram.json`; adds a 128 MB lock-free seqlock RAM row cache (`OPUS_NG_CACHE_MB=128`, ~490k hot rows) so Layer-2 PLE lookups avoid SSD stall tails.
+- **Metal 4 & matmul tuning (`engine/model.h`, `engine/model.mm`, `engine/step.inc`):** wired `engine/core/mtl4.h` (`DANKATTN_MTL4=1` default) and `mtl4->bind_baked()` in `Model::mm()` (`-7.7%` host encode); added swept `split_tab` entries for `Qwen4-35B-A3B`'s `H=2048, R=256, I=512` dense and routed `moe.dn` shapes; fixed `part` buffer sizing (`-1.90 GiB` wired RAM).
+- **Serving & CLI (`server/dankattn_server.py`, `server/engine_frontend.py`, `bin/dankattn`):** renders `{% generation %}` template blocks, maps `reasoning_effort` natively onto Qwen4's effort levels without double-capping via `EFFORT_BUDGET`, and adds `qwen4-35b` (`qwen4`, `qwen4-35b-a3b`) to `dankattn pull|run|serve` (auto-sizing `cap=65536` on 32 GB Macs and `cap=131072` on 64 GB+ Macs).
+- **Measured (Day-0 smoke & CLI, `pack-w4g64-cal`; full protocol v0.3 run for [bench.dankpaws.com](https://bench.dankpaws.com/) to follow):**
+  - **Quality vs BF16 reference (5 × 512 docs+code):** mean KL `0.065`, top-1 `90.7%` (worst-case KL `2.3–2.9` vs `8.3` uncalibrated).
+  - **M5 Ultra Mac Studio (96 GB):** M=1 `8.82 ms` (`113.3 tok/s` GPU), MTP draft `0.661 ms`, live HTTP 800-tok code `183.9–186.8 tok/s` end-to-end, CLI `spec` `174.6 / 412.0 / 425.0 tok/s` (`ids512` / `ids_e1` / `code_low`, 256/256 exact), 4-lane `jtest` `296.1 tok/s` aggregate (132/132 exact), `ptest` `2,328 tok/s` prefill (bit-identical).
+  - **M5 MacBook Pro (32 GB, stock `wired_limit_mb=0`):** ready in `0.4–0.6 s`, `vtest` 16/16 `0.000e+00`, `score` hash `ea150c2d649a20cd` (bit-identical to M5 Ultra), plain decode `29.9–30.0 tok/s` wall, CLI `spec` `42.7` (`ids512`) / `91.3 tok/s` (`code_low`) wall (128/128 exact).
+
 ## v2026.12.03
 
 Includes the untagged v2026.12.02 Hy4 work below.
