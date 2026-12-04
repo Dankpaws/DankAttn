@@ -77,6 +77,16 @@ constant bfloat4 W2_LUT256_BF[256] = { W2_BF_R64(0), W2_BF_R64(64), W2_BF_R64(12
 #undef W2_BF_E
 #undef W2_BF_V
 #undef W2_BF_LO
+#elif WBITS == 4
+#define W4_BF_E(b) bfloat2(bfloat(int((b)&15) - 8), bfloat(int(((b)>>4)&15) - 8))
+#define W4_BF_R4(b) W4_BF_E(b), W4_BF_E((b)+1), W4_BF_E((b)+2), W4_BF_E((b)+3)
+#define W4_BF_R16(b) W4_BF_R4(b), W4_BF_R4((b)+4), W4_BF_R4((b)+8), W4_BF_R4((b)+12)
+#define W4_BF_R64(b) W4_BF_R16(b), W4_BF_R16((b)+16), W4_BF_R16((b)+32), W4_BF_R16((b)+48)
+constant bfloat2 W4_LUT256_BF[256] = { W4_BF_R64(0), W4_BF_R64(64), W4_BF_R64(128), W4_BF_R64(192) };
+#undef W4_BF_R64
+#undef W4_BF_R16
+#undef W4_BF_R4
+#undef W4_BF_E
 #endif
 
 // Unpack one lane's k-step of W4 / W6 / W8 / NVFP4(40) / MXFP8(80) weights into 32 bfloats.
@@ -115,12 +125,17 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
 #elif WBITS == 4
   const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
 #pragma clang loop unroll(full)
-  for (int j = 0; j < 4; j++)
-#pragma clang loop unroll(full)
-    for (int i = 0; i < 4; i++) {
-      out[8 * j + i] = bfloat(float(int((w4[j] >> (8 * i)) & 15u) - 8));
-      out[8 * j + 4 + i] = bfloat(float(int((w4[j] >> (8 * i + 4)) & 15u) - 8));
-    }
+  for (int j = 0; j < 4; j++) {
+    const uint x = w4[j];
+    const bfloat2 b0 = W4_LUT256_BF[x & 255u];
+    const bfloat2 b1 = W4_LUT256_BF[(x >> 8) & 255u];
+    const bfloat2 b2 = W4_LUT256_BF[(x >> 16) & 255u];
+    const bfloat2 b3 = W4_LUT256_BF[x >> 24];
+    out[8 * j + 0] = b0.x; out[8 * j + 4] = b0.y;
+    out[8 * j + 1] = b1.x; out[8 * j + 5] = b1.y;
+    out[8 * j + 2] = b2.x; out[8 * j + 6] = b2.y;
+    out[8 * j + 3] = b3.x; out[8 * j + 7] = b3.y;
+  }
 #elif WBITS == 41
   const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
 #pragma clang loop unroll(full)
