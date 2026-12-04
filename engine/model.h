@@ -136,8 +136,10 @@ struct Model {
   size_t kv_bytes(size_t ntok) const { return kv8 ? ntok * nkv * hd + ntok * nkv * (hd / 32) * 2 : ntok * nkv * hd * 2; }
   // blit src's K/V cache rows [0, P) into dst (caps may differ: kv8 scales sit after cap rows)
   void kv_copy(id<MTLBlitCommandEncoder> bl, const struct Layer& s, uint32_t scap, struct Layer& d, size_t P) const;
-  id<MTLComputePipelineState> k_plan_count, k_plan_prefix, k_plan_scatter, k_zero;
+  id<MTLComputePipelineState> k_plan_count, k_plan_prefix, k_plan_scatter, k_zero, k_plan_lists;
+  id<MTLComputePipelineState> k_mmpg_gu[2][2], k_mmpg_dn[2][2];  // [gs64][fast]: grouped MoE prefill (CH=4)
   id<MTLBuffer> plan_cnt, plan_first;
+  id<MTLBuffer> roff, rcnt, rlist, wtile, mmpg_ind;
   id<MTLBuffer> nsel_trunk, nsel_mtp;
   id<MTLSharedEvent> ple_event;
   uint64_t ple_wait = 0, ple_counter = 0;  // > 0: wait for ple_event >= ple_wait before PLE
@@ -148,6 +150,7 @@ struct Model {
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
   id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2];
   id<MTLComputePipelineState> k_mmp[2][2][3];  // prefill dense matmul [w4][gs64][epi]
+  id<MTLComputePipelineState> k_mmp_nf2[2][2][3];  // MMP_NF=2 MMP_FAST=1 (exact when sgs==1 && ksplit==1)
   uint32_t mmp_min = 512;
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read

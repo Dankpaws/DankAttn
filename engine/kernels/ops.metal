@@ -566,6 +566,56 @@ kernel void moe_plan(device const uint* topi [[buffer(0)]], device uint* slots [
   if (tid < a.M * a.topk) slot_of[tid] = pos[topi[tid]];
 }
 
+// Per-expert compact row lists + indirect worklist for mmpg grouped MoE prefill.
+struct ListArgs { uint M, topk, E, tile_rows, gx_gu, gx_dn; };
+kernel void moe_plan_lists(device const uint* topi [[buffer(0)]], device uint* slots [[buffer(1)]],
+                           device uint* nslots [[buffer(2)]], device uint* roff [[buffer(3)]],
+                           device uint* rcnt [[buffer(4)]], device uint* rlist [[buffer(5)]],
+                           device uint* cidx [[buffer(6)]], constant ListArgs& a [[buffer(7)]],
+                           device uint* wtile [[buffer(8)]], device uint* ind [[buffer(9)]],
+                           ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
+  threadgroup atomic_uint cnt[512];
+  threadgroup uint off[512], sgs[32], sgt[32];
+  const uint n = a.M * a.topk;
+  for (uint e = tid; e < 512; e += ntg) atomic_store_explicit(&cnt[e], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = tid; i < n; i += ntg) atomic_fetch_add_explicit(&cnt[topi[i]], 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint e = tid;
+  const uint c = e < a.E ? atomic_load_explicit(&cnt[e], memory_order_relaxed) : 0u;
+  const uint act = c ? 1u : 0u;
+  const uint nt = c ? (c + a.tile_rows - 1) / a.tile_rows : 0u;
+  const uint pk = (c << 10) | act;
+  const uint inc = simd_prefix_inclusive_sum(pk);
+  const uint inct = simd_prefix_inclusive_sum(nt);
+  if ((tid & 31) == 31) { sgs[tid / 32] = inc; sgt[tid / 32] = inct; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint base = 0, baset = 0;
+  for (uint g = 0; g < tid / 32; g++) { base += sgs[g]; baset += sgt[g]; }
+  const uint ex = base + inc - pk, o = ex >> 10, z = ex & 1023u;
+  const uint tb = baset + inct - nt;
+  if (e < 512) off[e] = o;
+  if (e < a.E && c) {
+    slots[z] = e; roff[z] = o; rcnt[z] = c;
+    for (uint t = 0; t < nt; t++) wtile[tb + t] = (z << 16) | t;
+  }
+  if (e == 511) {
+    nslots[0] = (base + inc) & 1023u;
+    const uint ttot = baset + inct;
+    ind[0] = a.gx_gu; ind[1] = ttot; ind[2] = 1;
+    ind[3] = a.gx_dn; ind[4] = ttot; ind[5] = 1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint e2 = tid; e2 < 512; e2 += ntg) atomic_store_explicit(&cnt[e2], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint i = tid; i < n; i += ntg) {
+    const uint x = topi[i];
+    const uint j = off[x] + atomic_fetch_add_explicit(&cnt[x], 1u, memory_order_relaxed);
+    rlist[j] = i / a.topk;
+    cidx[i] = j;
+  }
+}
+
 struct ActArgs { uint M, split, N, I; };  // gate_up partials [slot][split][M][N = 2I]
 kernel void moe_act(device const float* y [[buffer(0)]], device bfloat* af [[buffer(1)]],
                     device const uint* nslots [[buffer(2)]], constant ActArgs& a [[buffer(3)]],

@@ -393,8 +393,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (getenv("OPUS_MMP_CH")) mmp_ch = uint32_t(atoi(getenv("OPUS_MMP_CH")));
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++)
-      for (int ep = 0; ep < 3; ep++)
+      for (int ep = 0; ep < 3; ep++) {
         k_mmp[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
+        k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      }
 
   for (int gi = 0; gi < 2; gi++)
     k_epi3[gi] = mm2pipe(with(with(b16, {{"WBITS", "4"}, {"GS", gi ? "64" : "128"}, {"GROUPED", "1"}}), {{"EPI", "3"}}));
@@ -427,6 +429,16 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_argmax = C.pipe(ops, "argmax_rows");
   k_route = C.pipe(ops, "moe_route");
   k_plan = C.pipe(ops, "moe_plan");
+  if (!dense) {
+    k_plan_lists = C.pipe(ops, "moe_plan_lists");
+    for (int gi = 0; gi < 2; gi++) {
+      const std::string gs = gi ? "64" : "128";
+      k_mmpg_gu[gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
+      k_mmpg_gu[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "1"}, {"MMP_NF", "4"}, {"MMP_FAST", "1"}}));
+      k_mmpg_dn[gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
+      k_mmpg_dn[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "1"}, {"MMP_NF", "4"}, {"MMP_FAST", "1"}}));
+    }
+  }
   k_act = C.pipe(ops, "moe_act");
   k_comb = C.pipe(ops, "moe_combine");
   k_ple_gate = C.pipe(ops, "ple_gate");
@@ -536,10 +548,15 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   topw = C.buf(size_t(MP) * topk * 4);
   sgate = C.buf(M * 4);
   shf = share ? share->shf : C.buf(size_t(M) * I * 2);
-  slots = C.buf(SL * 4);
+  slots = C.buf(std::max<size_t>(SL, E) * 4);
   nslots = C.buf(16);
   slot_of = C.buf(size_t(MP) * topk * 4);
   rmask = C.buf(size_t(E) * 4 * 4);
+  roff = C.buf(std::max<size_t>(E, 1) * 4);
+  rcnt = C.buf(std::max<size_t>(E, 1) * 4);
+  rlist = C.buf(std::max<size_t>(size_t(MP) * topk, 1) * 4);
+  wtile = C.buf(std::max<size_t>(maxtiles, 1) * 4);
+  mmpg_ind = C.buf(64);
   // a step's expert slots are distinct experts: at most min(MAXM * topk, E), each MAXM rows
   const size_t ex_rows = std::max<size_t>(std::min<size_t>(SL, E) * MAXM, size_t(maxtiles) * 16);
   // dense: one gate|up output row per step row (prefill MP rows), af its silu(gate) * up fragment
@@ -653,8 +670,9 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
     // prefill: same bits as mm2 (see mmp in mm2.metal), weights unpacked once per mmp_ch * 16 rows
+    const bool nf2 = w.sgs == 1 && w.ksplit == 1 && (w.N / 32) % 2 == 0;
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
-    [e setComputePipelineState:k_mmp[w.bits == 4][w.gs == 64][epi]];
+    [e setComputePipelineState:(nf2 ? k_mmp_nf2 : k_mmp)[w.bits == 4][w.gs == 64][epi]];
     [e setBuffer:w.w offset:w.woff atIndex:0];
     [e setBuffer:w.s offset:w.soff atIndex:1];
     [e setBuffer:X offset:0 atIndex:2];
@@ -667,7 +685,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
     [e setBuffer:(e1 ? e1 : part) offset:0 atIndex:10];
     [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
-    [e dispatchThreadgroups:MTLSizeMake(w.N / 32, (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(nf2 ? (w.N / 64) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
     return;
   }
   if (epi) {

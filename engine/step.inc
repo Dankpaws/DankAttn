@@ -272,6 +272,66 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:sgate offset:0 atIndex:4];
     [e setBytes:&ra length:sizeof ra atIndex:5];
     [e dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    static const bool use_mmpg = getenv("OPUS_MMPG") && atoi(getenv("OPUS_MMPG")) != 0;
+    if (use_mmpg && fused_layout && l.moe_gu.bits == 4 && l.moe_dn.bits == 4) {
+      const bool fast_gu = (l.moe_gu.sgs == 1 && l.moe_gu.ksplit == 1);
+      const bool fast_dn = (l.moe_dn.sgs == 1 && l.moe_dn.ksplit == 1);
+      const bool use_ch1 = fast_gu && fast_dn;
+      const uint32_t tile_r = use_ch1 ? 16u : 64u;
+      const uint32_t nf_gu = use_ch1 ? 4u : 1u, nf_dn = use_ch1 ? 4u : 1u;
+      const uint32_t gx_gu = (l.moe_gu.N / 32u + nf_gu - 1u) / nf_gu;
+      const uint32_t gx_dn = (l.moe_dn.N / 32u + nf_dn - 1u) / nf_dn;
+      struct { uint32_t M, topk, E, tile_rows, gx_gu, gx_dn; } la{M, topk, E, tile_r, gx_gu, gx_dn};
+      e = rc.op("plan");
+      [e setComputePipelineState:k_plan_lists];
+      [e setBuffer:topi offset:0 atIndex:0];
+      [e setBuffer:slots offset:0 atIndex:1];
+      [e setBuffer:nslots offset:0 atIndex:2];
+      [e setBuffer:roff offset:0 atIndex:3];
+      [e setBuffer:rcnt offset:0 atIndex:4];
+      [e setBuffer:rlist offset:0 atIndex:5];
+      [e setBuffer:assign_pos offset:0 atIndex:6];
+      [e setBytes:&la length:sizeof la atIndex:7];
+      [e setBuffer:wtile offset:0 atIndex:8];
+      [e setBuffer:mmpg_ind offset:0 atIndex:9];
+      [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+      auto enc_mmpg = [&](const char* tag, const Lin& w, id<MTLComputePipelineState> pipe, id<MTLBuffer> X,
+                          id<MTLBuffer> Y, id<MTLBuffer> e0, uint32_t ldx, uint32_t epiR, NSUInteger ind_off) {
+        MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, 0, 0, 0, w.sgs, ldx, 1.0f, 0, epiR, H, HC};
+        a.rm = 1u;
+        a.wstride = uint32_t(size_t(w.N) * w.K * w.bits / 8 / 16);
+        a.sstride = uint32_t(size_t(w.N) * (w.K / w.gs));
+        id<MTLComputeCommandEncoder> enc = rc.op(tag, true);
+        [enc setComputePipelineState:pipe];
+        if (rc.mtl4_e) {
+          const id<MTLBuffer> bufs[16] = {w.w, w.s, X, part, Y, nil, slots, nslots, counters,
+                                          (e0 ? e0 : part), part, part, roff, rcnt, rlist, wtile};
+          const NSUInteger offs[16] = {w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+          mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof a);
+        } else {
+          [enc setBuffer:w.w offset:w.woff atIndex:0];
+          [enc setBuffer:w.s offset:w.soff atIndex:1];
+          [enc setBuffer:X offset:0 atIndex:2];
+          [enc setBuffer:part offset:0 atIndex:3];
+          [enc setBuffer:Y offset:0 atIndex:4];
+          [enc setBytes:&a length:sizeof a atIndex:5];
+          [enc setBuffer:slots offset:0 atIndex:6];
+          [enc setBuffer:nslots offset:0 atIndex:7];
+          [enc setBuffer:counters offset:0 atIndex:8];
+          [enc setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
+          [enc setBuffer:part offset:0 atIndex:10];
+          [enc setBuffer:part offset:0 atIndex:11];
+          [enc setBuffer:roff offset:0 atIndex:12];
+          [enc setBuffer:rcnt offset:0 atIndex:13];
+          [enc setBuffer:rlist offset:0 atIndex:14];
+          [enc setBuffer:wtile offset:0 atIndex:15];
+        }
+        [enc dispatchThreadgroupsWithIndirectBuffer:mmpg_ind indirectBufferOffset:ind_off
+                              threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+      };
+      enc_mmpg("mm.moe.gu", l.moe_gu, k_mmpg_gu[l.moe_gu.gs == 64][use_ch1], xf, ygu, af, 0u, I, 0u);
+      enc_mmpg("mm.moe.dn", l.moe_dn, k_mmpg_dn[l.moe_dn.gs == 64][use_ch1], af, yd, nil, 2u, 0u, 12u);
+    } else {
     struct { uint32_t M, topk, E, maxtiles; } ta{M, topk, E, maxtiles};
     e = rc.op("plan");
     [e setComputePipelineState:k_plan_count];
@@ -326,6 +386,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     mm(rc, "mm.moe.dn", l.moe_dn, af, yd, 16, T, 16 * I / 8, 16 * l.moe_dn.N);
     std::swap(slots, tile_exp);
     std::swap(nslots, ntiles);
+    }
     mm(rc, "mm.moe.sdown", l.moe_sdown, shf, ysh, M);
     CombArgs ca{M, 1, H, topk, 1};
     e = rc.op("comb");
