@@ -137,7 +137,8 @@ struct Model {
   // blit src's K/V cache rows [0, P) into dst (caps may differ: kv8 scales sit after cap rows)
   void kv_copy(id<MTLBlitCommandEncoder> bl, const struct Layer& s, uint32_t scap, struct Layer& d, size_t P) const;
   id<MTLComputePipelineState> k_plan_count, k_plan_prefix, k_plan_scatter, k_zero, k_plan_lists;
-  id<MTLComputePipelineState> k_mmpg_gu[2][2][2], k_mmpg_dn[2][2][2];  // [w8][gs64][fast]: grouped MoE prefill (CH=4)
+  id<MTLComputePipelineState> k_mmpg_gu[2][2][2], k_mmpg_dn[2][2][2];  // [w8][gs64][fast]
+  id<MTLComputePipelineState> k_mmpg_gu_i8[2][2], k_mmpg_dn_i8[2][2];  // [w8][gs64] MMP_I8=1: grouped MoE prefill (CH=4)
   id<MTLBuffer> plan_cnt, plan_first;
   id<MTLBuffer> roff, rcnt, rlist, wtile, mmpg_ind;
   id<MTLBuffer> nsel_trunk, nsel_mtp;

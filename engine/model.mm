@@ -465,6 +465,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_mmpg_gu[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
       k_mmpg_dn[b8][gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
       k_mmpg_dn[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      if (attn_mma) {
+        k_mmpg_gu_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+        k_mmpg_dn_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+      }
     }
   }
   k_act = C.pipe(ops, "moe_act");
@@ -512,8 +516,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   g_bd = share ? share->g_bd : C.buf(size_t(MP) * nv * 2 * 4);
   if (attn_mma) {
     const size_t maxK = std::max<size_t>(size_t(H) * HC, std::max<size_t>(size_t(nv) * dv, size_t(nh) * hd));
-    x_i8 = share ? share->x_i8 : C.buf(size_t(MP) * maxK);
-    x_sc = share ? share->x_sc : C.buf(size_t(MP) * (maxK / 64) * 4);
+    const size_t max_i8 = std::max<size_t>(size_t(MP) * maxK, size_t(MP) * topk * I);
+    const size_t max_sc = std::max<size_t>(size_t(MP) * (maxK / 64), size_t(MP) * topk * (I / 64));
+    x_i8 = share ? share->x_i8 : C.buf(max_i8);
+    x_sc = share ? share->x_sc : C.buf(max_sc * 4);
   }
   k_route_rows = C.pipe(ops, "moe_route_rows");
   k_plan_tiles = C.pipe(ops, "moe_plan_tiles");
@@ -706,12 +712,10 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
-    // int8-activation prefill: opt-in (OPUS_PF_I8=1). Off by default: it segfaults at 2048-row prefill
-    // (2026-12-04) and quantizes activations, which this model is too sensitive for
-    static const bool pf_i8 = getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) != 0;
+    static const bool pf_i8 = !(getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) == 0);
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
-    const bool use_i8 = pf_i8 && attn_mma && nf2 && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
+    const bool use_i8 = pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
     if (use_i8) {
       struct { uint32_t M, K; } qa{M, w.K};
       id<MTLComputeCommandEncoder> qe = rc.op("frag_q8", barrier);
@@ -738,7 +742,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
     [e setBuffer:(e1 ? e1 : part) offset:0 atIndex:10];
     [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
-    [e dispatchThreadgroups:MTLSizeMake(nf2 ? (w.N / 64) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake((use_i8 || nf2) ? ((w.N / 32 + 1) / 2) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
     return;
   }
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);

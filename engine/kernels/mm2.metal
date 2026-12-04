@@ -1175,6 +1175,141 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     if (m < Mloc) Yb[m * a.N + n] = acc[i];
   }
   epilogue(Yb, a.N, nb, Mloc, row0, l, E0 - 0, E1, E2, a);
+#elif defined(MMP_I8) && MMP_I8 == 1 && MMP_NF == 2 && MMP_FAST == 1
+  // INT8-activation grouped MoE prefill (2x NAX throughput on M5, half X gather bandwidth,
+  // zero W8->bf16 unpack): X holds int8 frags from frag_q8, P holds per-(row,group) float scales.
+  constexpr uint CH = MMP_CH;
+  constexpr uint KC = CH / 2;
+  threadgroup char4 Wt[2][KC][8][32];
+  uint z = tg.z, ty = tg.y;
+  if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
+  if (z >= nslots[0]) return;
+  const uint count = a.ldx == 1 ? a.M : rcnt[z], off = a.ldx == 1 ? z * a.M : roff[z];
+  if (ty * CH * 16 >= count) return;
+  W += size_t(slots[z]) * a.wstride;
+  S += size_t(slots[z]) * a.sstride;
+  const uint N32 = a.N / 32;
+  const uint nf0 = tg.x * 2;
+  const bool has1 = (nf0 + 1) < N32;
+  const uint rb = ty * CH + sg;
+  const uint KS = a.K / 32, G = a.K / GS, KPG = GS / 32;
+  const bool live = rb * 16 < count;
+  const uint Mloc = live ? min(16u, count - rb * 16) : 0;
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto xa = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto wb = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto c0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), int32_t>();
+  auto c1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), int32_t>();
+  const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
+  const device int8_t* X8 = (const device int8_t*)X;
+  const device float* Xs = P;
+  uint goff[2][2], gsrc[2];
+  bool gok[2];
+  for (int r = 0; r < 2; r++) {
+    const uint i = rb * 16 + m0 + 8 * r;
+    gok[r] = i < count;
+    const uint src = !gok[r] ? 0u : a.ldx == 0 ? rlist[off + i] : a.ldx == 1 ? i : off + i;
+    gsrc[r] = src;
+    for (int hh = 0; hh < 2; hh++) goff[hh][r] = frag_off(src, n0 + 16 * hh, a.K);
+  }
+  const uint uf = sg / KC, uk = sg % KC;
+  device const WLOAD* Wpu = W + (size_t(nf0 + (uf && has1 ? 1u : 0u)) * KS * 32 + l) * WV;
+  device const half* Sp0 = S + size_t(nf0) * G * 32;
+  device const half* Sp1 = has1 ? S + size_t(nf0 + 1) * G * 32 : Sp0;
+  float acc0[16], acc1[16];
+  for (int i = 0; i < 16; i++) { acc0[i] = 0.0f; acc1[i] = 0.0f; c0[i] = 0; c1[i] = 0; }
+  for (uint kc = 0; kc < KS; kc += KC) {
+    const uint nch = min(KC, KS - kc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (uk < nch && (uf == 0 || has1)) {
+      WLOAD v[WV];
+      for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
+#if WBITS == 8
+      const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
+#pragma clang loop unroll(full)
+      for (int q = 0; q < 8; q++) Wt[uf][uk][q][l] = as_type<char4>(w8[q]);
+#elif WBITS == 4
+      const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 4; j++) {
+        const uint x = w4[j];
+        Wt[uf][uk][2 * j + 0][l] = char4(int(x & 15u) - 8, int((x >> 8) & 15u) - 8, int((x >> 16) & 15u) - 8, int((x >> 24) & 15u) - 8);
+        Wt[uf][uk][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
+      }
+#endif
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!live) continue;
+    for (uint u = 0; u < nch; u++) {
+      const uint ks = kc + u;
+      for (int hh = 0; hh < 2; hh++)
+        for (int r = 0; r < 2; r++) {
+          const uint w = gok[r] ? *(const device uint*)(X8 + goff[hh][r] + ks * 512) : 0u;
+          const char4 c4 = as_type<char4>(w);
+          xa[hh * 8 + r * 4 + 0] = c4.x; xa[hh * 8 + r * 4 + 1] = c4.y;
+          xa[hh * 8 + r * 4 + 2] = c4.z; xa[hh * 8 + r * 4 + 3] = c4.w;
+        }
+#pragma clang loop unroll(full)
+      for (int q = 0; q < 8; q++) {
+        const char4 wv = Wt[0][u][q][l];
+        wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
+      }
+      op.run(xa, wb, c0);
+      if (has1) {
+#pragma clang loop unroll(full)
+        for (int q = 0; q < 8; q++) {
+          const char4 wv = Wt[1][u][q][l];
+          wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
+        }
+        op.run(xa, wb, c1);
+      }
+      if ((ks + 1) % KPG == 0) {
+        const uint gi = ks / KPG;
+        const float xs0 = gok[0] ? Xs[size_t(gsrc[0]) * G + gi] : 0.0f;
+        const float xs1 = gok[1] ? Xs[size_t(gsrc[1]) * G + gi] : 0.0f;
+        const device half* sp0 = Sp0 + gi * 32;
+        float s8[8];
+        for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp0[n0 + q4]); s8[4 + q4] = float(sp0[n0 + 16 + q4]); }
+        for (int i = 0; i < 16; i++) {
+          const float xs = (i & 4) ? xs1 : xs0;
+          acc0[i] = fma(float(c0[i]), xs * s8[(i & 3) + 4 * (i >> 3)], acc0[i]);
+          c0[i] = 0;
+        }
+        if (has1) {
+          const device half* sp1 = Sp1 + gi * 32;
+          for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp1[n0 + q4]); s8[4 + q4] = float(sp1[n0 + 16 + q4]); }
+          for (int i = 0; i < 16; i++) {
+            const float xs = (i & 4) ? xs1 : xs0;
+            acc1[i] = fma(float(c1[i]), xs * s8[(i & 3) + 4 * (i >> 3)], acc1[i]);
+            c1[i] = 0;
+          }
+        }
+      }
+    }
+  }
+  if (!live) return;
+  const uint nb0 = nf0 * 32, row0 = off + rb * 16;
+#if EPI == 3
+  epi3_regs(acc0, nb0, Mloc, row0, n0, m0, E0, a);
+  if (has1) epi3_regs(acc1, nb0 + 32, Mloc, row0, n0, m0, E0, a);
+  return;
+#endif
+  device float* Yb = Y + size_t(row0) * a.N;
+  for (int i = 0; i < 16; i++) {
+    const uint m = m0 + 8 * ((i >> 2) & 1), n = nb0 + n0 + (i & 3) + 16 * (i >> 3);
+    if (m < Mloc) Yb[m * a.N + n] = acc0[i];
+  }
+  epilogue(Yb, a.N, nb0, Mloc, row0, l, E0 - 0, E1, E2, a);
+  if (has1) {
+    const uint nb1 = nb0 + 32;
+    for (int i = 0; i < 16; i++) {
+      const uint m = m0 + 8 * ((i >> 2) & 1), n = nb1 + n0 + (i & 3) + 16 * (i >> 3);
+      if (m < Mloc) Yb[m * a.N + n] = acc1[i];
+    }
+    epilogue(Yb, a.N, nb1, Mloc, row0, l, E0 - 0, E1, E2, a);
+  }
 #elif MMP_NF == 2 && MMP_FAST == 1
   // 2x N-fragments per threadgroup (CH*16 rows x 64 cols, CH simdgroups) without split-K replay:
   // KC = CH/2 k-steps x 2 fragments unpacked in parallel into Wt[2][KC][8][32] (8 KB at CH=4),

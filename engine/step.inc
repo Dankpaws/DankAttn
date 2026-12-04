@@ -320,24 +320,39 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBuffer:wtile offset:0 atIndex:8];
       [e setBuffer:mmpg_ind offset:0 atIndex:9];
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+      static const bool pf_i8_moe = !(getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) == 0);
+      const bool i8_gu = pf_i8_moe && fast_gu && attn_mma && (l.moe_gu.gs == 64 || l.moe_gu.gs == 128);
+      const bool i8_dn = pf_i8_moe && fast_dn && attn_mma && (l.moe_dn.gs == 64 || l.moe_dn.gs == 128);
+      auto enc_q8 = [&](id<MTLBuffer> src, uint32_t rows, uint32_t K, uint32_t gs) {
+        struct { uint32_t M, K; } qa{rows, K};
+        id<MTLComputeCommandEncoder> qe = rc.op("frag_q8", true);
+        [qe setComputePipelineState:k_frag_q8[gs == 64]];
+        [qe setBuffer:src offset:0 atIndex:0];
+        [qe setBuffer:x_i8 offset:0 atIndex:1];
+        [qe setBuffer:x_sc offset:0 atIndex:2];
+        [qe setBytes:&qa length:sizeof qa atIndex:3];
+        [qe dispatchThreadgroups:MTLSizeMake(K / gs, (rows + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      };
       auto enc_mmpg = [&](const char* tag, const Lin& w, id<MTLComputePipelineState> pipe, id<MTLBuffer> X,
-                          id<MTLBuffer> Y, id<MTLBuffer> e0, uint32_t ldx, uint32_t epiR, NSUInteger ind_off) {
+                          id<MTLBuffer> Y, id<MTLBuffer> e0, uint32_t ldx, uint32_t epiR, NSUInteger ind_off, bool use_i8) {
         MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, 0, 0, 0, w.sgs, ldx, 1.0f, 0, epiR, H, HC};
         a.rm = 1u;
         a.wstride = uint32_t(size_t(w.N) * w.K * w.bits / 8 / 16);
         a.sstride = uint32_t(size_t(w.N) * (w.K / w.gs));
         id<MTLComputeCommandEncoder> enc = rc.op(tag, true);
         [enc setComputePipelineState:pipe];
+        id<MTLBuffer> xb = use_i8 ? x_i8 : X;
+        id<MTLBuffer> pb = use_i8 ? x_sc : part;
         if (rc.mtl4_e) {
-          const id<MTLBuffer> bufs[16] = {w.w, w.s, X, part, Y, nil, slots, nslots, counters,
+          const id<MTLBuffer> bufs[16] = {w.w, w.s, xb, pb, Y, nil, slots, nslots, counters,
                                           (e0 ? e0 : part), part, part, roff, rcnt, rlist, wtile};
           const NSUInteger offs[16] = {w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
           mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof a);
         } else {
           [enc setBuffer:w.w offset:w.woff atIndex:0];
           [enc setBuffer:w.s offset:w.soff atIndex:1];
-          [enc setBuffer:X offset:0 atIndex:2];
-          [enc setBuffer:part offset:0 atIndex:3];
+          [enc setBuffer:xb offset:0 atIndex:2];
+          [enc setBuffer:pb offset:0 atIndex:3];
           [enc setBuffer:Y offset:0 atIndex:4];
           [enc setBytes:&a length:sizeof a atIndex:5];
           [enc setBuffer:slots offset:0 atIndex:6];
@@ -354,8 +369,10 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
         [enc dispatchThreadgroupsWithIndirectBuffer:mmpg_ind indirectBufferOffset:ind_off
                               threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
       };
-      enc_mmpg("mm.moe.gu", l.moe_gu, k_mmpg_gu[l.moe_gu.bits == 8][l.moe_gu.gs == 64][fast_gu], xf, ygu, af, 0u, I, 0u);
-      enc_mmpg("mm.moe.dn", l.moe_dn, k_mmpg_dn[l.moe_dn.bits == 8][l.moe_dn.gs == 64][fast_dn], af, yd, nil, 2u, 0u, 12u);
+      if (i8_gu) enc_q8(xf, M, l.moe_gu.K, l.moe_gu.gs);
+      enc_mmpg("mm.moe.gu", l.moe_gu, i8_gu ? k_mmpg_gu_i8[l.moe_gu.bits == 8][l.moe_gu.gs == 64] : k_mmpg_gu[l.moe_gu.bits == 8][l.moe_gu.gs == 64][fast_gu], xf, ygu, af, 0u, I, 0u, i8_gu);
+      if (i8_dn) enc_q8(af, M * topk, l.moe_dn.K, l.moe_dn.gs);
+      enc_mmpg("mm.moe.dn", l.moe_dn, i8_dn ? k_mmpg_dn_i8[l.moe_dn.bits == 8][l.moe_dn.gs == 64] : k_mmpg_dn[l.moe_dn.bits == 8][l.moe_dn.gs == 64][fast_dn], af, yd, nil, 2u, 0u, 12u, i8_dn);
     } else {
     struct { uint32_t M, topk, E, maxtiles; } ta{M, topk, E, maxtiles};
     e = rc.op("plan");
