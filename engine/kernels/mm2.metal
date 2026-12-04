@@ -377,8 +377,11 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #elif XMODE == 0
 #define LOAD_X(tt)                                                                                         \
       {                                                                                                    \
-        const device bfloat* xp = (const device bfloat*)(X + size_t(tt) * KF + (ks * 32 + l) * 2);         \
-        for (int i = 0; i < 16; i++) xa[i] = xp[i];                                                        \
+        const device uint4* xp4 = X + size_t(tt) * KF + (ks * 32 + l) * 2;                                 \
+        const uint4 v0 = xp4[0], v1 = xp4[1];                                                              \
+        const bfloat4 q0 = as_type<bfloat4>(v0.xy), q1 = as_type<bfloat4>(v0.zw);                          \
+        const bfloat4 q2 = as_type<bfloat4>(v1.xy), q3 = as_type<bfloat4>(v1.zw);                          \
+        for (int e = 0; e < 4; e++) { xa[e] = q0[e]; xa[4 + e] = q1[e]; xa[8 + e] = q2[e]; xa[12 + e] = q3[e]; } \
       }
 #else
       // f32 rows, transformed exactly as the standalone kernels did before fusion
