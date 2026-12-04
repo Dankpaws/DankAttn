@@ -5,7 +5,7 @@
 ### Highlights — Qwen4-35B-A3B A/B Performance Leap (100% Bit-Exact)
 Major kernel, prefill, and speculative-decoding release for `Qwen/Qwen4-35B-A3B`, preserving strict `M=1..16` bit-identity (`vtest` 64/64 `max |diff| = 0`, greedy & sampled `spec` token-for-token exact).
 
-#### M5 Ultra Mac Studio (96 GB) — A/B vs `v2026.12.03.1`
+#### M5 Ultra Mac Studio (64-core GPU, 96 GB) — A/B vs `v2026.12.03.1`
 | Workload | `v2026.12.03.1` | `v2026.12.04` | Delta |
 | :--- | ---: | ---: | ---: |
 | **Plain decode (M=1 GPU)** | 8.82 ms (113.3 tok/s) | **7.43 ms (134.5 tok/s)** | **-15.7% / +18.7%** |
@@ -13,17 +13,19 @@ Major kernel, prefill, and speculative-decoding release for `Qwen/Qwen4-35B-A3B`
 | **Spec decode — math + thinking (256 tok greedy)** | 220.1 tok/s (MTP)* | **298.2 tok/s (DFlash2, 4.32 tok/rd)** | **+35.5%** |
 | **Spec decode — code (256 tok greedy)** | 204.9 tok/s (MTP)* | **239.5 tok/s (DFlash2, 3.49 tok/rd)** | **+16.9%** |
 | **Spec decode — sampled `T=0.7` (128 tok)** | — | **269.2 tok/s (128/128 exact)** | exact |
-| **Prefill — 8K chunked GPU / wall** | 2,328 tok/s (`ptest`) | **7,484 tok/s (8K) / 7,123 tok/s (16K)** | **~3.1–3.2× (+210–221%)** |
+| **Prefill — wall, 8K** | 4,848 tok/s (protocol v0.3, `e9b5d81`) | **~7,200–7,500 tok/s (8K) / ~7,150 tok/s (16K)** | **~1.5×** |
 | **Sparse prefill attn (`M=2048 @ ctx=4096`)** | 45.41 ms (`attn_rows_pf`) | **33.05 ms (`attn_rows_pf2_mma`)** | **-27.2%** |
 | **Prefill HC + MoE combine (`M=2048`)** | 27.64 ms (`hc_pre` + `comb`) | **24.11 ms (`hc_pre_pf`, `hct=256`)** | **-12.8%** |
 | **Native 1M context serving (`cap=1,048,576`)** | 131K default | **1,048,576 + 4×32K lanes (48.3 GiB wired)** | **8× ctx, ~38 GiB headroom** |
 
 *\*MTP baseline measured on the same `v2026.12.04` tuned kernels (`v2026.12.03.1` live code smoke was `183.9–186.8 tok/s`, making the end-to-end speculative jump **+28% to +60%**).*
 
+**Correction (2026-12-04):** the release notes first gave 8K prefill as ~14.6K tok/s of GPU time with the rest of the wall time blamed on SSD PLE n-gram lookups, and a 3.1–3.2× gain. The GPU figure came from a Metal 4 timing bug (the step's end timestamp is not ordered after its concurrent dispatches); command-buffer feedback gives ~1,080 ms for 8K (~7.6K tok/s), matching the legacy Metal queue. Prefill is GPU-bound, and against the previous release's protocol run (4,848 tok/s at 8K) the gain is ~1.5×.
+
 ### Qwen4-35B-A3B
 - **DFlash2 overlay drafter (`convert/pack_dflash2.py`, `engine/kernels/df2.metal`, `engine/model.mm`, `engine/step.inc`):** ports `RadixArk/Qwen4-35B-A3B-Dflash2` as a standalone overlay (`153 MB` core W4-g64, `408 MB` with `--with-selector` bf16 codebooks; coexists with native MTP via `OPUS_DRAFTER=auto|dflash2|mtp|none`). Captures `hc_mix` taps at target layers `[19, 23, 27, 31, 35]`, runs grouped 2-tap dynamic conv + causal SWA-2048 GQA (`G=8`) attention + top-16 candidate selector in a single 5-layer pass drafting up to 8 tokens, paired directly with the existing 64K W4 sub draft head. Supports prefix checkpoint resume (`restore_ckpt()` updates `df2_ctx_pos = pos`; `ctest` spec=0/1 identical, 4096/4500 resumed).
 - **Dedicated small-M W8 SIMD matvec (`mm_sm`, `engine/kernels/mm2.metal`):** 1-row-per-`tg.z` SIMD matvec for hyper-connections (`mm.up`) and narrow-N decode (`mm.moe.sdown`) with register-direct EPI 0/1/2 and exact per-row reduction order across `M=1..16` (`OPUS_MM_SM=1` default; `OPUS_MM_SM=2` adds `mm.dn`/`mm.moe.in` for pure `M=1`). Cuts `M=1` `8.140 → 7.433 ms` and plain decode wall `116.5 → 126.4 tok/s` (+8.5%).
-- **3.1–3.2× prefill pipeline overhaul:**
+- **~1.5× prefill pipeline overhaul:**
   - **Chunked WY-representation NAX GDN prefill (`engine/kernels/gdn_chunk.metal`):** fuses sliding-window conv + L2 norm into `gdn_chunk_wy` + `gdn_chunk_recur`, lifting 8K prefill to `7,484 tok/s`.
   - **INT8-activation dense `mmp` & grouped `mmpg` MoE prefill (`engine/kernels/mm2.metal`):** enables `MMP_FAST=1` (`NF=2` even / `NF=1` odd), register-direct EPI 1/2, and `MMP_I8` for both dense and grouped MoE (`-40.5 ms` at `M=2048`, `+12.8%` 8K prefill).
   - **Tiled NAX FlashAttention + 2-row batched sparse prefill (`attn_prefill_mma`, `attn_rows_pf2_mma`, `engine/kernels/attn.metal`):** packs 2 adjacent query rows (`2 × 8 = 16` heads) per `16×32` NAX tile by merging sorted QSA block lists with a 2-bit validity mask (`45.41 → 33.05 ms`, `-27.2%`; 16K prefill `6,912 → 7,123 tok/s`; exact NLL parity `2.3279`).
