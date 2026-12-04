@@ -363,6 +363,26 @@ int main(int argc, char** argv) {
       }
       printf("sctest P=%u: A snapshot/rollback %d/%u torn, B checkpoint restore %d/%u differ\n", P, badA, N, badB, N);
       return badA || badB;
+    } else if (mode == "fstest") {
+      // first step after a checkpoint: opus <pack> fstest <ids.bin> <P> <iters>. Each iteration: reset, prefill P
+      // (its last chunk saves a checkpoint), then one 8-row step (timed, wall and GPU) and a second (control)
+      const uint32_t P = atoi(argv[4]), N = argc > 5 ? atoi(argv[5]) : 20;
+      std::vector<double> w1, g1, w2, g2;
+      for (uint32_t it = 0; it < N; it++) {
+        m.reset();
+        m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + P), false, nullptr);
+        for (int k = 0; k < 2; k++) {
+          double g = 0;
+          auto t0 = std::chrono::steady_clock::now();
+          m.forward(std::vector<uint32_t>(ids.begin() + m.pos, ids.begin() + m.pos + 8), 0, &g);
+          const double w = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          (k ? w2 : w1).push_back(w); (k ? g2 : g1).push_back(g);
+        }
+      }
+      auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+      printf("fstest P=%u: first step wall %.3f GPU %.3f ms | second step wall %.3f GPU %.3f ms (medians of %u)\n", P,
+             med(w1), med(g1), med(w2), med(g2), N);
+      return 0;
     } else if (mode == "ftest") {
       // fork: opus <pack> ftest <ids.bin> [T]. For several fork points f, slot A prefills ids[0:f], slot B
       // becomes its copy (fork_from); both then prefill ids[f:f+300] and decode T teacher-forced tokens.
