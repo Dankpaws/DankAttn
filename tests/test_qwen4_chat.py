@@ -1,7 +1,7 @@
 """Qwen4 token-space prompts (server/qwen4_chat.py) and the control-token reasoning split.
 
-Needs a Qwen4 checkpoint directory (tokenizer-compat/ and, for the parity test, Qwen's remote-code
-tokenizer with tiktoken + transformers): $QWEN4_DIR, else the usual gpu-desktop / Mac Studio paths.
+Needs $QWEN4_DIR, a Qwen/Qwen4-35B-A3B checkout (tokenizer-compat/; the parity test also loads Qwen's
+remote-code tokenizer, which needs tiktoken + transformers). Skipped without it.
 
   python3 -m unittest tests/test_qwen4_chat.py -v
 """
@@ -18,8 +18,7 @@ sys.path.insert(0, os.path.join(_ROOT, "server"))
 
 import engine_frontend as ef
 
-CANDIDATES = [os.environ.get("QWEN4_DIR", ""), "/mnt/lmcache-nvme/qwen4/Qwen4-35B-A3B",
-              "/Volumes/StudioSSD/models/Qwen4-35B-A3B"]
+CANDIDATES = [os.environ.get("QWEN4_DIR", "")]
 QWEN4_DIR = next((d for d in CANDIDATES if d and os.path.isfile(os.path.join(d, "tokenizer-compat", "tokenizer.json"))), None)
 COMPAT = os.path.join(QWEN4_DIR, "tokenizer-compat") if QWEN4_DIR else None
 
@@ -49,7 +48,7 @@ CONVERSATIONS = [
 ]
 
 
-@unittest.skipIf(QWEN4_DIR is None, "no Qwen4 checkpoint directory (set QWEN4_DIR)")
+@unittest.skipIf(QWEN4_DIR is None, "set QWEN4_DIR to a Qwen/Qwen4-35B-A3B checkout")
 class TestQwen4Prompt(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -174,7 +173,7 @@ class TestThinkingControls(unittest.TestCase):
                 self.tc(**body)
 
 
-@unittest.skipIf(QWEN4_DIR is None, "no Qwen4 checkpoint directory (set QWEN4_DIR)")
+@unittest.skipIf(QWEN4_DIR is None, "set QWEN4_DIR to a Qwen/Qwen4-35B-A3B checkout")
 class TestSplitterControlClose(unittest.TestCase):
     def test_only_the_control_token_ends_reasoning(self):
         from tokenizers import Tokenizer
