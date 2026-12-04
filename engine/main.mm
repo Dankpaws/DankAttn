@@ -335,7 +335,18 @@ int main(int argc, char** argv) {
       m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + P), false, nullptr);
       const uint64_t h0 = hs(m);
       int badA = 0;
+      // SCTEST_BUSY=1: a 1 GB copy on the legacy queue ahead of each snapshot (another client keeping that queue busy)
+      id<MTLBuffer> busy_a = nil, busy_b = nil;
+      if (getenv("SCTEST_BUSY")) { busy_a = [m.C.dev newBufferWithLength:(size_t(1) << 30) options:MTLResourceStorageModePrivate];
+                                   busy_b = [m.C.dev newBufferWithLength:(size_t(1) << 30) options:MTLResourceStorageModePrivate]; }
       for (uint32_t it = 0; it < N; it++) {
+        if (busy_a) {
+          id<MTLCommandBuffer> cb = [m.C.q commandBuffer];
+          id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+          for (int k = 0; k < 4; k++) [bl copyFromBuffer:busy_a sourceOffset:0 toBuffer:busy_b destinationOffset:0 size:busy_a.length];
+          [bl endEncoding];
+          [cb commit];
+        }
         opus::Checkpoint s0 = m.snapshot();
         m.forward(std::vector<uint32_t>(ids.begin() + P, ids.begin() + P + 64), 0);
         m.rollback(s0);
