@@ -98,9 +98,9 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e dispatchThreads:MTLSizeMake(H * HC, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
   }
-  // ride-along prefetch of mm.in's weights: the previous layer's route and comb read the head,
+  // ride-along prefetch of mm.in's weights: the previous layer's route read the head,
   // this layer's first hc_pre continues from there
-  if (M <= MAXM && pf_hc) pf_set(l.in, &l != L.data() ? pf_route + pf_comb : 0);
+  if (M <= MAXM && pf_hc) pf_set(l.in, &l != L.data() ? pf_route : 0);
   pf_take = pf_hc;
   hc_block(rc, l.ahc_dn, l.ahc_up, l.ahc_norm, M, pending, moe_o);
   pf = {};
@@ -243,7 +243,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     }
     mm(rc, "mm.moe.dn", l.moe_dn, af, yd, M, SLm, 16 * tiles_for(M) * I / 8, M * l.moe_dn.N);  // af: 16 * TILES rows per slot
     rmask_on = false;
-    if (!dump_h && !pf_comb) {
+    if (!dump_h) {
       pf = {};
       pending = 2;
       return;
@@ -535,7 +535,8 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
     // rows fetched in the background while the previous chunk was on the GPU (see feed)
     memcpy(ple_e.contents, pre_frag.data(), pre_frag.size() * 2);
   } else if (ngram) {  // no table without PLE layers (dense Qwen4)
-    std::vector<uint32_t> hist = history;
+    const size_t tail = ngram->ngram_size + 1;
+    std::vector<uint32_t> hist(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
     hist.insert(hist.end(), toks.begin(), toks.end());
     ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
   }

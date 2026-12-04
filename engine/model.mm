@@ -72,9 +72,29 @@ static const uint32_t split_tab[][6] = {
     {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
 };
 
-static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, uint32_t& sgs, uint32_t& ksplit) {
+// Base / Pro Apple Silicon (!big_gpu, 10-20 GPU cores): prefer sgs=1/ksplit=1 (zero threadgroup
+// barriers & zero atomics) once N/32 >= ~128, and modest ksplit=4 on narrow N shapes.
+static const uint32_t split_tab_small[][6] = {
+    {288, 8192, 128, 4, 4, 0},     // hc down
+    {8192, 256, 64, 1, 1, 0},      // hc up
+    {12352, 2048, 128, 1, 1, 0},   // GDN in
+    {9856, 2048, 128, 1, 1, 0},    // attention in
+    {2048, 4096, 128, 1, 4, 0},    // attention / GDN out
+    {1312, 2048, 128, 1, 4, 0},    // moe.in
+    {2048, 512, 128, 2, 1, 0},     // moe.sdown
+    {256, 8192, 128, 4, 4, 0},     // mixer down
+    {2048, 2048, 128, 1, 4, 0},    // MTP fc
+    {248320, 2048, 128, 1, 1, 0},  // lm_head
+    {1024, 2048, 64, 1, 1, 1},     // routed expert gate|up
+    {2048, 512, 64, 1, 1, 1},      // routed expert down
+};
+
+static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit) {
   const uint32_t G = K / gs, nf = N / 32 * slots;
   static const bool tab = !(getenv("OPUS_SPLIT_TAB") && atoi(getenv("OPUS_SPLIT_TAB")) == 0);
+  if (tab && !big_gpu)
+    for (auto& r : split_tab_small)
+      if (r[0] == N && r[1] == K && r[2] == gs && (r[5] != 0) == (slots > 1) && G % (r[3] * r[4]) == 0) { sgs = r[3]; ksplit = r[4]; return; }
   if (tab)
     for (auto& r : split_tab)
       if (r[0] == N && r[1] == K && r[2] == gs && (r[5] != 0) == (slots > 1) && G % (r[3] * r[4]) == 0) { sgs = r[3]; ksplit = r[4]; return; }
@@ -187,6 +207,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   NSDictionary* T = man[@"tensors"];
   fused_layout = man[@"layout"] != nil;
   if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
+  NSString* dname = C.dev.name;
+  const bool big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
   auto lin = [&](const std::string& name, uint32_t slots = 1) {
     NSDictionary* t = T[@(name.c_str())];
     if (!t) mtl::die(("missing tensor " + name).c_str());
@@ -202,7 +224,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     l.experts = [t[@"experts"] unsignedIntValue];
     NSDictionary* rows = t[@"rows"];
     for (NSString* k in rows) l.rows[[k UTF8String]] = {[rows[k][0] unsignedIntValue], [rows[k][1] unsignedIntValue]};
-    pick_split(l.N, l.K, l.gs, slots, l.sgs, l.ksplit);
+    pick_split(l.N, l.K, l.gs, slots, big_gpu, l.sgs, l.ksplit);
     return l;
   };
   auto raw = [&](const std::string& name) {
@@ -356,8 +378,15 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   rmask_ok = !(getenv("OPUS_RMASK") && !atoi(getenv("OPUS_RMASK")));
   {
     auto mbv = [](const char* k, double d) { return size_t((getenv(k) ? atof(getenv(k)) : d) * 1048576) & ~size_t(4095); };
-    pf_hc = mbv("OPUS_PF_HC", 2), pf_gdn = mbv("OPUS_PF_GDN", 2), pf_route = mbv("OPUS_PF_ROUTE", 2), pf_comb = mbv("OPUS_PF_COMB", 2);
-    if (getenv("OPUS_RIDE") && !atoi(getenv("OPUS_RIDE"))) pf_hc = pf_gdn = pf_route = pf_comb = 0;
+    const bool ride = getenv("OPUS_RIDE") ? (atoi(getenv("OPUS_RIDE")) != 0) : big_gpu;
+    if (ride) {
+      pf_hc = mbv("OPUS_PF_HC", 2);
+      pf_gdn = mbv("OPUS_PF_GDN", 2);
+      pf_route = mbv("OPUS_PF_ROUTE", 2);
+      pf_comb = mbv("OPUS_PF_COMB", 2);
+    } else {
+      pf_hc = pf_gdn = pf_route = pf_comb = 0;
+    }
   }
   if (getenv("OPUS_PF_MB")) pf_mb = size_t(atof(getenv("OPUS_PF_MB")) * 1048576) & ~size_t(4095);
   if (getenv("OPUS_MMP_MIN")) mmp_min = uint32_t(atoi(getenv("OPUS_MMP_MIN")));
