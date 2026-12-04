@@ -81,6 +81,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBytes:&pa length:sizeof pa atIndex:7];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     if (!jl.empty()) encode_ple_lanes(rc, l, li, mode); else {
+    state_fence(rc);
     e = rc.op("ple_conv");
     [e setComputePipelineState:k_ple_conv];
     [e setBuffer:h offset:0 atIndex:0];
@@ -472,6 +473,7 @@ void Model::encode_ffn(Rec& rc, Layer& l, uint32_t M) {
 
 // GatedDeltaNet in three passes (pre / scan / post); post is skipped for commits.
 void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M) {
+  state_fence(rc);
   id<MTLComputeCommandEncoder> e;
   if (M <= MAXM) {  // few rows: one kernel (same arithmetic as the split passes)
     e = rc.op("gdn");
@@ -757,6 +759,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
 // After a verify forward: make the first j rows permanent (bit-identical to having fed them
 // with mode 0), by replaying their recurrent updates from the stored layer inputs.
 void Model::encode_commit(Rec& rc, uint32_t j) {
+  state_fence(rc);
   id<MTLComputeCommandEncoder> e;
   for (auto& l : L) {
     if (l.ple) {
@@ -783,6 +786,7 @@ void Model::encode_commit(Rec& rc, uint32_t j) {
 
 // ---------------------------------------------------------------- lanes
 void Model::encode_ple_lanes(Rec& rc, Layer& l, size_t li, int mode) {
+  state_fence(rc);
   const size_t W = size_t(H) * HC;
   for (auto& ln : jl) {
     Layer& ll = &l == &mtp ? ln.m->mtp : ln.m->L[li];  // the MTP layer is not in L
@@ -800,6 +804,7 @@ void Model::encode_ple_lanes(Rec& rc, Layer& l, size_t li, int mode) {
 }
 
 void Model::encode_gdn_lanes(Rec& rc, Layer& l, size_t li, int mode) {
+  state_fence(rc);
   for (auto& ln : jl) {
     Layer& ll = &l == &mtp ? ln.m->mtp : ln.m->L[li];  // the MTP layer is not in L
     GdnArgs ga{ln.M, 1, l.in.N, nk, nv, dk, dv, ln.m->conv_par, uint32_t(mode), ln.row0};
@@ -928,6 +933,7 @@ void Model::lanes_tables() {
 }
 
 void Model::encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode) {
+  state_fence(rc);
   LaneGdnH* tab = (LaneGdnH*)lane_gdn_tab.contents + li * NSLOT;
   std::vector<id<MTLResource>> res;
   for (size_t k = 0; k < jl.size(); k++) {
@@ -1136,6 +1142,7 @@ void Model::commit_lane(Model& drv, uint32_t row0, uint32_t j) {
 // commit_lane's work, encoded into rc (so several lanes' commits share one command buffer); the
 // position, parities and history advance now, since the encoded commands already carry them.
 void Model::encode_commit_lane(Rec& rc, Model& drv, uint32_t row0, uint32_t j) {
+  state_fence(rc);
   if (j == 0) return;
   const size_t W = size_t(H) * HC;
   for (size_t li = 0; li < L.size(); li++) {
@@ -1293,23 +1300,54 @@ size_t Model::ckpt_bytes() const {
   return n;
 }
 
-// GPU blits into pooled buffers, queued behind the work that produced the state.
+// The state -> blob copies, in blob layout: per layer S, convh, plehist, then the last-row hidden.
+void Model::state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait) {
+  if (mtl4 && mtl4->enabled && !wait) { mtl4->copy_async(cps); return; }
+  sync_copies();  // a blob or state an earlier q4 copy is still using
+  id<MTLCommandBuffer> cb = [C.q commandBuffer];
+  id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+  for (const auto& c : cps)
+    if (c.sz) [bl copyFromBuffer:c.src sourceOffset:c.soff toBuffer:c.dst destinationOffset:c.doff size:c.sz];
+  [bl endEncoding];
+  [cb commit];
+  if (wait) [cb waitUntilCompleted];
+}
+
+void Model::state_fence(Rec& rc) {
+  if (rc.mtl4_e && mtl4) mtl4->fence_copies();
+}
+
+// A pooled blob, or a new one; new ones join the queue's (unwired) residency set, which MTL4 needs for any buffer
+// made after construction (checkpoints at 1M context can reach ~4.5 GB, so they are not wired).
+static id<MTLBuffer> ckpt_blob(Model& m) {
+  if (!m.ckpt_pool.empty()) { id<MTLBuffer> b = m.ckpt_pool.back(); m.ckpt_pool.pop_back(); return b; }
+  id<MTLBuffer> b = m.C.buf(m.ckpt_bytes());
+  if (m.mtl4 && m.mtl4->enabled) m.mtl4->add_unwired_buffers({b});
+  return b;
+}
+
+static std::vector<dankattn::BlitCopy> ckpt_copies(Model& m, id<MTLBuffer> blob, bool to_blob) {
+  std::vector<dankattn::BlitCopy> v;
+  size_t off = 0;
+  auto add = [&](id<MTLBuffer> b, size_t n) {
+    v.push_back(to_blob ? dankattn::BlitCopy{b, 0, blob, off, n} : dankattn::BlitCopy{blob, off, b, 0, n});
+    off += n;
+  };
+  for (auto& l : m.L)
+    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist})
+      if (b) add(b, b.length);
+  add(m.h_last_row, size_t(m.H) * m.HC * 4);
+  return v;
+}
+
+// Copies into pooled buffers, committed without a CPU wait; state_fence orders the next state write after them.
 void Model::save_ckpt() {
   Checkpoint c;
   c.pos = pos;
   c.conv_par = conv_par;
   c.ple_par = ple_par;
-  if (!ckpt_pool.empty()) { c.blob = ckpt_pool.back(); ckpt_pool.pop_back(); }
-  else c.blob = C.buf(ckpt_bytes());
-  id<MTLCommandBuffer> cb = [C.q commandBuffer];
-  id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-  size_t off = 0;
-  for (auto& l : L)
-    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist})
-      if (b) { [bl copyFromBuffer:b sourceOffset:0 toBuffer:c.blob destinationOffset:off size:b.length]; off += b.length; }
-  [bl copyFromBuffer:h_last_row sourceOffset:0 toBuffer:c.blob destinationOffset:off size:size_t(H) * HC * 4];
-  [bl endEncoding];
-  [cb commit];
+  c.blob = ckpt_blob(*this);
+  state_copy(ckpt_copies(*this, c.blob, true), false);
   for (size_t bp : branch_pts)
     if (c.pos <= bp && bp < size_t(c.pos) + CKPT) c.pinned = ++pin_tick;
   ckpts.push_back(c);
@@ -1336,16 +1374,7 @@ bool Model::restore_ckpt(size_t common) {
     if (np > ckpt_pins) ckpts[oldest].pinned = 0;
   }
   const Checkpoint& c = ckpts.back();
-  id<MTLCommandBuffer> cb = [C.q commandBuffer];
-  id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-  size_t off = 0;
-  for (auto& l : L)
-    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist})
-      if (b) { [bl copyFromBuffer:c.blob sourceOffset:off toBuffer:b destinationOffset:0 size:b.length]; off += b.length; }
-  [bl copyFromBuffer:c.blob sourceOffset:off toBuffer:h_last_row destinationOffset:0 size:size_t(H) * HC * 4];
-  [bl endEncoding];
-  [cb commit];
-  [cb waitUntilCompleted];
+  state_copy(ckpt_copies(*this, c.blob, false), true);
   pos = c.pos;
   conv_par = c.conv_par;
   ple_par = c.ple_par;
@@ -1368,31 +1397,13 @@ Checkpoint Model::snapshot() {
   c.pos = pos;
   c.conv_par = conv_par;
   c.ple_par = ple_par;
-  if (!ckpt_pool.empty()) { c.blob = ckpt_pool.back(); ckpt_pool.pop_back(); }
-  else c.blob = C.buf(ckpt_bytes());
-  id<MTLCommandBuffer> cb = [C.q commandBuffer];
-  id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-  size_t off = 0;
-  for (auto& l : L)
-    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist})
-      if (b) { [bl copyFromBuffer:b sourceOffset:0 toBuffer:c.blob destinationOffset:off size:b.length]; off += b.length; }
-  [bl copyFromBuffer:h_last_row sourceOffset:0 toBuffer:c.blob destinationOffset:off size:size_t(H) * HC * 4];
-  [bl endEncoding];
-  [cb commit];
+  c.blob = ckpt_blob(*this);
+  state_copy(ckpt_copies(*this, c.blob, true), false);
   return c;
 }
 
 void Model::rollback(const Checkpoint& c) {
-  id<MTLCommandBuffer> cb = [C.q commandBuffer];
-  id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-  size_t off = 0;
-  for (auto& l : L)
-    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist})
-      if (b) { [bl copyFromBuffer:c.blob sourceOffset:off toBuffer:b destinationOffset:0 size:b.length]; off += b.length; }
-  [bl copyFromBuffer:c.blob sourceOffset:off toBuffer:h_last_row destinationOffset:0 size:size_t(H) * HC * 4];
-  [bl endEncoding];
-  [cb commit];
-  [cb waitUntilCompleted];
+  state_copy(ckpt_copies(*this, c.blob, false), true);
   lk.truncate(history, c.pos);
   pos = c.pos;
   conv_par = c.conv_par;
@@ -1411,6 +1422,7 @@ void Model::kv_copy(id<MTLBlitCommandEncoder> bl, const Layer& s, uint32_t scap,
 }
 
 void Model::fork_from(const Model& src) {
+  sync_copies();
   if (src.pos > cap || src.L.size() != L.size()) mtl::die("fork_from: source does not fit this slot");
   for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
   ckpts.clear();
@@ -1452,6 +1464,7 @@ size_t Model::ckpt_below(size_t common) const {
 }
 
 size_t Model::fork_prefix(Model& src, size_t common) {
+  sync_copies();
   if (&src == this || src.L.size() != L.size()) return 0;
   const Checkpoint* ck = nullptr;
   for (auto& c : src.ckpts)
@@ -1837,6 +1850,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     {
       Rec rc;
       begin(rc, nullptr);
+      state_fence(rc);
       copy(rc, h_tgt, uint32_t(c.size()) - 1, h_last_row, 0, 1, H * HC);
       finish(rc, nullptr);
     }

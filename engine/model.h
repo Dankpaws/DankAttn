@@ -382,6 +382,12 @@ struct Model {
           int epi = 0, id<MTLBuffer> e0 = nil, id<MTLBuffer> e1 = nil, id<MTLBuffer> e2 = nil, uint32_t epiR = 0);
   void set_rope(uint32_t p0, uint32_t M, int slot = 0);
   void encode_commit(Rec& rc, uint32_t j);
+  // Encode before the first write to recurrent state (S, conv / PLE history, h_last_row) in a step: orders it after
+  // any checkpoint / snapshot copy still reading that state on the GPU (Mtl4Runtime::fence_copies)
+  void state_fence(Rec& rc);
+  void sync_copies() { if (mtl4 && mtl4->enabled) mtl4->wait_copies(); }  // CPU: those copies have finished
+  // checkpoint blob copies: q4 (ordered by state_fence) with MTL4, else the legacy queue as before
+  void state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait);
   uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
                   int out_slot);
