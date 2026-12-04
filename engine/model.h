@@ -1,6 +1,7 @@
 // DankAttn: Qwen3.8-Flash-Next (qwen4_exp) on a DankAttn pack, M <= 16 rows per step.
 #pragma once
 #include "core/pack.h"
+#include "core/mtl4.h"
 #include "mtl.h"
 #include <cstdint>
 #include <string>
@@ -258,6 +259,7 @@ struct Model {
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
   dankattn::ResidencyKeeper residency;  // residency refresh (OPUS_RESIDENCY_MS)
+  dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
   uint32_t cap = 0;        // KV capacity (tokens)
   uint32_t pos = 0;        // tokens already in the cache
   uint32_t conv_par = 0, ple_par = 0;

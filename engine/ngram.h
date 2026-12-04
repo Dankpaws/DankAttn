@@ -1,6 +1,7 @@
 // PLE n-gram embedding rows, gathered on the CPU from an SSD-resident table.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,11 @@ struct NgramTable {
   std::vector<int64_t> head_size, head_off, mult;
   uint32_t ngram_size = 3, heads_per = 8, dim = 160, group = 32, eos = 0, H = 0;
   uint64_t rows_per_shard = 0;
+  mutable std::unique_ptr<uint8_t[]> cache_buf;
+  size_t cache_mask = 0;
+  size_t cache_stride = 0;
+  bool cache_get(uint64_t row, uint16_t* dst) const;
+  void cache_put(uint64_t row, const uint16_t* src) const;
 
   NgramTable(const std::string& json_path, uint32_t hidden);
   // Embedding rows for the last M tokens of `hist`, written as bf16 in the matmul

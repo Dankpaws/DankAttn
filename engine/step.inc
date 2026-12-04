@@ -40,9 +40,16 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
   id<MTLComputeCommandEncoder> e;
   const size_t li = size_t(&l - L.data());  // only meaningful for trunk layers (joint steps)
   if (l.ple && ple_wait) {
-    if (rc.e) [rc.e endEncoding];
-    rc.e = nil;
-    [rc.cb encodeWaitForEvent:ple_event value:ple_wait];
+    if (rc.mtl4_e) {
+      if (ple_event.signaledValue < ple_wait) {
+        rc.mtl4_e = mtl4->flush();
+        [mtl4->q4 waitForEvent:ple_event value:ple_wait];
+      }
+    } else {
+      if (rc.e) [rc.e endEncoding];
+      rc.e = nil;
+      [rc.cb encodeWaitForEvent:ple_event value:ple_wait];
+    }
   }
   if (l.ple) {
     if (pending) {  // the previous MoE output must land in h before PLE reads it
@@ -444,8 +451,13 @@ void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, 
 
 void Model::begin(Rec& rc, std::map<std::string, double>* profile) {
   enc_t0 = std::chrono::steady_clock::now();
-  rc.cb = [C.q commandBuffer];
   rc.prof = profile != nullptr;
+  if (mtl4 && mtl4->enabled) {
+    rc.mtl4 = mtl4;
+    rc.mtl4_e = mtl4->begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/true, /*prof=*/rc.prof);
+    return;
+  }
+  rc.cb = [C.q commandBuffer];
   rc.conc = getenv("OPUS_CONC") != nullptr;
   if (rc.prof) rc.ext_pool = &prof_pool;
   static const uint32_t chunk0 = getenv("OPUS_CHUNK0") ? atoi(getenv("OPUS_CHUNK0")) : 4;
@@ -454,6 +466,16 @@ void Model::begin(Rec& rc, std::map<std::string, double>* profile) {
 }
 
 double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
+  if (rc.mtl4_e) {
+    t_encode += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - enc_t0).count();
+    mtl::last_use().store(mtl::now_s());
+    double gpu_ms = 0.0;
+    mtl4->commit_and_wait(&gpu_ms);
+    if (profile) mtl4->resolve_prof(*profile);
+    rc.mtl4_e = nil;
+    rc.mtl4 = nullptr;
+    return gpu_ms;
+  }
   if (rc.e) [rc.e endEncoding];
   t_encode += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - enc_t0).count();
   MTLTimestamp c0 = 0, g0 = 0, c1 = 0, g1 = 0;
@@ -774,7 +796,7 @@ void Model::encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode) {
   [e setBuffer:l.gnorm.b offset:l.gnorm.off atIndex:6];
   [e setBuffer:of offset:0 atIndex:7];
   [e setBytes:&ga length:sizeof ga atIndex:8];
-  [e useResources:res.data() count:res.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+  if (!rc.mtl4_e) [e useResources:res.data() count:res.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
   [e dispatchThreadgroups:MTLSizeMake(nv, 1, jl.size()) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
 }
 
@@ -798,7 +820,7 @@ void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
   auto lanes_bind = [&](id<MTLComputeCommandEncoder> e) {
     [e setBuffer:lane_attn_tab offset:toff atIndex:20];
     [e setBuffer:rowlane offset:0 atIndex:21];
-    [e useResources:res.data() count:res.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    if (!rc.mtl4_e) [e useResources:res.data() count:res.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
   };
   id<MTLComputeCommandEncoder> e = rc.op("attn_prep");
   [e setComputePipelineState:k_attn_prep_l];

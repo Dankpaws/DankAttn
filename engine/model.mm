@@ -1,3 +1,4 @@
+#define DANKATTN_MTL4_IMPL
 #include "model.h"
 #include "core/runtime.h"
 #include "mm_args.h"
@@ -57,6 +58,18 @@ static const uint32_t split_tab[][6] = {
     {2560, 2560, 128, 1, 10, 0},   // MTP fc: 13.9/15.3/13.4 -> 10.9/12.7/11.9
     {320, 10240, 128, 4, 10, 0},   // mixer down: 13.2/14.9/11.9 -> 11.9/13.6/10.6
     {2560, 640, 64, 1, 1, 1},      // routed expert down (10 / 36 / 65 experts): 15.4/49.4/79.0 -> 16.1/44.1/75.0
+    // Qwen4-35B-A3B (H=2048, R=256, I=512; swept M1 + 2*M4 + M8 on M5 Ultra, cold weights)
+    {288, 8192, 128, 4, 16, 0},    // hc down: 10.2/12.4/15.1 us
+    {8192, 256, 64, 2, 1, 0},      // hc up: 6.7/6.7/6.8 us
+    {12352, 2048, 128, 2, 1, 0},   // GDN in: 28.3/28.2/28.5 us
+    {9856, 2048, 128, 2, 1, 0},    // attention in: 24.6/24.6/24.8 us
+    {2048, 4096, 128, 1, 16, 0},   // attention / GDN out: 12.9/15.1/18.9 us
+    {1312, 2048, 128, 1, 16, 0},   // moe.in: 7.7/10.0/13.5 us
+    {2048, 512, 128, 4, 1, 0},     // moe.sdown: 7.6/7.5/7.6 us
+    {256, 8192, 128, 4, 16, 0},    // mixer down: 10.2/12.6/15.5 us
+    {2048, 2048, 128, 1, 8, 0},    // MTP fc: 9.6/11.0/13.4 us
+    {248320, 2048, 128, 4, 1, 0},  // lm_head: 457/462/468 us
+    {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
 };
 
 static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, uint32_t& sgs, uint32_t& ksplit) {
@@ -87,8 +100,16 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, uint
 Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share) : dir(pack_dir), cap(capacity) {
   if (share) C = share->C;
   C.made.clear();
-  C.track = false;  // the state set measured no gain over the weights alone (OPUS_RESIDENCY_STATE=1 adds it)
-  if (getenv("OPUS_RESIDENCY_STATE")) C.track = !getenv("OPUS_RESIDENCY_MS") || atoll(getenv("OPUS_RESIDENCY_MS")) > 0;
+  const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
+  if (!share && want_mtl4) {
+    mtl4 = new dankattn::Mtl4Runtime();
+    mtl4->init(C.dev);
+  } else if (share && share->mtl4 && share->mtl4->enabled) {
+    mtl4 = share->mtl4;
+  }
+  const bool want_state_rs = getenv("OPUS_RESIDENCY_STATE") &&
+                             (!getenv("OPUS_RESIDENCY_MS") || atoll(getenv("OPUS_RESIDENCY_MS")) > 0);
+  C.track = want_state_rs || (mtl4 && mtl4->enabled);
   NSDictionary* man = jload(dir + "/manifest.json");
   NSDictionary* cfg = man[@"config"];
   H = [cfg[@"hidden_size"] unsignedIntValue];
@@ -157,6 +178,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   [rs commit];
   [rs requestResidency];
   [C.q addResidencySet:rs];
+  if (mtl4 && mtl4->enabled) mtl4->add_residency_set(rs);
   // macOS drops the wiring a few seconds after the GPU goes idle, so the first step of the next
   // request pays for wiring the pack again. OPUS_RESIDENCY_MS > 0 asks again on a timer (0 = off).
   residency.start({rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
@@ -460,8 +482,12 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   }
   ydn_n = std::max(ydn_n, maxN({&mix_dn}));
   ymw_n = std::max(ymw_n, maxN({&mix_up}));
-  part_n = std::max(part_n, maxsplitN({&mix_dn, &mix_up, &lm_head}));
-  part = share ? share->part : C.buf(std::max<size_t>(size_t(M) * part_n, gpart) * 4 + size_t(maxtiles) * 16 * H * 4 * 5);
+  part_n = std::max(part_n, maxsplitN({&mix_dn, &mix_up}));
+  // lm_head only runs on <= max(MAXM, SROWS) rows and only uses `part` when ksplit > 1;
+  // with use_mmp enabled, M >= mmp_min uses mmp (no split-K partials in `part`).
+  const size_t lm_part = lm_head.ksplit > 1 ? size_t(std::max(MAXM, SROWS)) * lm_head.ksplit * lm_head.N : 0;
+  const size_t dense_part = (use_mmp ? size_t(std::max(MAXM, mmp_min)) : size_t(M)) * part_n;
+  part = share ? share->part : C.buf(std::max({dense_part, lm_part, gpart}) * 4 + size_t(maxtiles) * 16 * H * 4 * 5);
   counters = C.buf(size_t(64) << 12);
   memset(counters.contents, 0, counters.length);
   ids = C.buf(M * 4);
@@ -539,17 +565,25 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
   if (C.track) {
-    // this conversation's state and scratch: kept wired the same way as the weights
-    MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
-    d.label = @"opus-state";
-    NSError* e = nil;
-    id<MTLResidencySet> ss = [C.dev newResidencySetWithDescriptor:d error:&e];
-    if (!ss) mtl::die("residency set", e);
-    for (id<MTLBuffer> b : C.made) [ss addAllocation:b];
-    [ss commit];
-    [ss requestResidency];
-    [C.q addResidencySet:ss];
-    residency.start({ss}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+    if (mtl4 && mtl4->enabled) {
+      mtl4->add_buffers(C.made);
+      if (!share && mtl4->own_rs) {
+        residency.start({mtl4->own_rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+      }
+    }
+    if (want_state_rs) {
+      // this conversation's state and scratch: kept wired the same way as the weights
+      MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+      d.label = @"opus-state";
+      NSError* e = nil;
+      id<MTLResidencySet> ss = [C.dev newResidencySetWithDescriptor:d error:&e];
+      if (!ss) mtl::die("residency set", e);
+      for (id<MTLBuffer> b : C.made) [ss addAllocation:b];
+      [ss commit];
+      [ss requestResidency];
+      [C.q addResidencySet:ss];
+      residency.start({ss}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+    }
     C.track = false;
     C.made.clear();
   }
@@ -655,13 +689,12 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:pf_sink offset:0 atIndex:14];
     [e setBuffer:rmask offset:0 atIndex:15];
   };
-  bind(e);
-  // fill threadgroups to 4+ simdgroups with neighbouring fragments when K slices are few
   uint32_t nft = 1;
   while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
   [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * 16 * 4 : 16) atIndex:0];
   uint32_t pz = 0;
-  if (pf_mm && pf.bytes && pf_mb && !slots_max) {
+  const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
+  if (do_pf) {
     // ride-along prefetch: extra z layers of this dispatch read the next op's weights
     const size_t take = std::min(pf.bytes, pf_take ? pf_take : pf_mb), tl = size_t(w.N) * w.ksplit * w.sgs;
     a.pf_z0 = NZ;
@@ -670,12 +703,31 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     a.pf_tpt = 32 * w.sgs * nft;
     a.pf_n = uint32_t(take / 16);
     pz = uint32_t((take / 256 + tl - 1) / tl);
-    [e setBuffer:pf.b offset:pf.off atIndex:13];
-    [e setBytes:&a length:sizeof a atIndex:5];
-    pf.off += take;
-    pf.bytes -= take;
+  }
+  const bool use_baked = mtl4 && mtl4->enabled && e == (id<MTLComputeCommandEncoder>)mtl4->proxy && !do_pf;
+  if (use_baked) {
+    [e setComputePipelineState:p];
+    const id<MTLBuffer> bufs[16] = {
+      w.w, w.s, X, part, Y, nil, slots, nslots, counters,
+      (e0 ? e0 : part), (e1 ? e1 : part), (e2 ? e2 : part),
+      tile_rows, pf_sink, pf_sink, rmask
+    };
+    const NSUInteger offs[16] = {
+      w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0
+    };
+    mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
   } else {
-    [e setBuffer:pf_sink offset:0 atIndex:13];
+    bind(e);
+    if (do_pf) {
+      const size_t take = std::min(pf.bytes, pf_take ? pf_take : pf_mb);
+      [e setBuffer:pf.b offset:pf.off atIndex:13];
+      [e setBytes:&a length:sizeof a atIndex:5];
+      pf.off += take;
+      pf.bytes -= take;
+    } else {
+      [e setBuffer:pf_sink offset:0 atIndex:13];
+    }
   }
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz)
      threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];

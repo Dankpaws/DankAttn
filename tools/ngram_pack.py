@@ -1,0 +1,97 @@
+"""Pack the PLE n-gram table of a BF16 Qwen4-family checkpoint into the SSD table the engine reads
+(engine/ngram.mm): MLX-style 4-bit affine rows, groups of 32 along the head dim, bf16 scale and bias
+per group (w = scale * q + bias), 8 codes per uint32 little-nibble-first. Writes ngram.bin and
+ngram.json (shard offsets + hash constants) into the pack directory.
+
+  python -P tools/ngram_pack.py CKPT PACK_DIR [PLE_LAYER]
+
+The hash constants are computed by convert/ngram_consts.py (the transformers rule) and checked
+against the buffers the checkpoint ships (layer_multipliers, ngram_heads_offsets,
+ngram_heads_vocab_sizes), so a rule change upstream fails here instead of silently mis-indexing.
+Reports the table's relative MSE from quantization.
+"""
+import json, os, sys, time
+import numpy as np
+import torch
+from safetensors import safe_open
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from convert.ngram_consts import ngram_meta
+
+GROUP = 32
+PAGE = 16384
+src, out = sys.argv[1], sys.argv[2]
+cfg = json.load(open(os.path.join(src, "config.json")))
+tc = cfg["text_config"]
+ple_ids = tc.get("ple_layer_ids") or []
+assert len(ple_ids) == 1, f"one PLE layer supported, config has {ple_ids}"
+L = int(sys.argv[3]) if len(sys.argv) > 3 else ple_ids[0] - 1  # same (L + 1) rule as convert/pack.py
+idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
+pre = f"model.language_model.layers.{L}.ple.ple_embedding."
+handles = {}
+
+
+def get(name):
+    f = idx[name]
+    if f not in handles:
+        handles[f] = safe_open(os.path.join(src, f), framework="pt")
+    return handles[f].get_tensor(name)
+
+
+# hash constants: the rule, then the checkpoint's own buffers must agree
+sizes, offs, mult = ngram_meta(tc, 0)
+ck = {k: get(pre + k).tolist() for k in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")}
+assert ck["ngram_heads_vocab_sizes"] == sizes, ("head sizes differ", ck["ngram_heads_vocab_sizes"][:3], sizes[:3])
+assert ck["ngram_heads_offsets"] == offs, "head offsets differ"
+assert [int(m) for m in ck["layer_multipliers"]] == mult, ("multipliers differ", ck["layer_multipliers"], mult)
+print("hash constants match the checkpoint:", len(sizes), "heads, sizes", sizes[:2], "...", flush=True)
+
+names = sorted([k for k in idx if k.startswith(pre + "ngram_embedding.shard_")],
+               key=lambda k: int(k.split("shard_")[1].split(".")[0]))
+assert len(names) == tc.get("split_ngram_parts", len(names)), (len(names), tc.get("split_ngram_parts"))
+heads = (tc["ngram_size"] - 1) * tc["heads_per_ngram"]
+dim = tc["ple_embed_dim"] // heads
+assert dim % GROUP == 0 and dim % 8 == 0, dim
+os.makedirs(out, exist_ok=True)
+path = os.path.join(out, "ngram.bin")
+shards, num, den, t0 = [], 0.0, 0.0, time.time()
+with open(path, "wb") as fh:
+    def put(b):
+        pos = fh.tell()
+        fh.write(b)
+        pad = (-fh.tell()) % PAGE
+        if pad:
+            fh.write(b"\0" * pad)
+        return pos
+
+    for i, n in enumerate(names):
+        w = get(n).float()  # [rows, dim]
+        R = w.shape[0]
+        assert w.shape[1] == dim, (n, w.shape)
+        g = w.view(R, dim // GROUP, GROUP)
+        lo, hi = g.amin(-1), g.amax(-1)
+        # scale and bias are stored in bf16, so quantize against the rounded values
+        s = ((hi - lo) / 15).clamp_min(1e-12).bfloat16().float()
+        b = lo.bfloat16().float()
+        q = ((g - b[..., None]) / s[..., None]).round().clamp(0, 15)
+        deq = (s[..., None] * q + b[..., None]).bfloat16().float()  # the engine's bf16(scale*q + bias)
+        num += float((deq - g).pow(2).sum()); den += float(g.pow(2).sum())
+        qi = q.to(torch.int64).view(R, dim // 8, 8)
+        word = torch.zeros(R, dim // 8, dtype=torch.int64)
+        for k in range(8):
+            word |= qi[..., k] << (4 * k)
+        rec = dict(file="ngram.bin", rows=R)  # relative: engine resolves it against ngram.json's directory
+        rec["w"] = put(word.to(torch.int32).numpy().astype("<u4").tobytes())
+        rec["s"] = put(s.bfloat16().view(torch.int16).numpy().tobytes())
+        rec["b"] = put(b.bfloat16().view(torch.int16).numpy().tobytes())
+        shards.append(rec)
+        if i % 16 == 15 or i == len(names) - 1:
+            print(f"shard {i + 1}/{len(names)} rows {R} {time.time() - t0:.0f}s rel.mse {num / den:.3e}", flush=True)
+assert len({s["rows"] for s in shards}) == 1, "non-uniform shards"
+assert shards[0]["rows"] * len(shards) >= offs[-1] + sizes[-1], "table smaller than the hash range"
+eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
+json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=dim, group=GROUP, eos=eos,
+               head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards,
+               source=dict(layer=L, bits=4, rel_mse=num / den)), open(os.path.join(out, "ngram.json"), "w"))
+print(f"done: {len(shards)} shards x {shards[0]['rows']} rows, dim {dim}, {os.path.getsize(path) / 2**30:.2f} GiB, "
+      f"rel.mse {num / den:.3e}, {time.time() - t0:.0f}s")
