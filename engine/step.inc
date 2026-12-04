@@ -1945,6 +1945,8 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
 uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                          const std::function<bool(uint32_t)>& cb, SpecStats* st) {
   spec = spec && (has_mtp || has_df2);
+  ExactHook* const xh = exact_hook;
+  if (xh && !(spec && has_df2)) mtl::die("generate: exact speculation needs DFlash2");
   const auto tg0 = std::chrono::steady_clock::now();
   size_t reuse = 0;
   if (prompt.size() > history.size() && std::equal(history.begin(), history.end(), prompt.begin()) &&
@@ -1981,14 +1983,23 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   if (pos + suffix.size() + max_new + 8 > cap) mtl::die("generate: KV capacity exceeded");
   const auto tf0 = std::chrono::steady_clock::now();
   const double th_0 = t_host, te_0 = t_encode;
-  uint32_t x = feed(suffix, spec, st);
+  // exact speculation: the prompt's last token is the first anchor (fed by the first verify), so even the
+  // first reply token is sampled by the hook under its mask
+  uint32_t x = 0;
+  if (xh) {
+    if (suffix.empty()) mtl::die("generate: empty suffix");
+    if (suffix.size() > 1) feed(std::vector<uint32_t>(suffix.begin(), suffix.end() - 1), spec, st);
+    x = suffix.back();
+  } else {
+    x = feed(suffix, spec, st);
+  }
   if (getenv("OPUS_PFT"))
     fprintf(stderr, "prefill: setup %.0f ms; %zu tokens, wall %.0f ms, GPU %.0f ms, host prep %.0f ms, encode %.0f ms\n",
             std::chrono::duration<double, std::milli>(tf0 - tg0).count(), suffix.size(),
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count(), st ? st->prefill_ms : 0.0,
             t_host - th_0, t_encode - te_0);
   uint32_t n = 0;
-  if (!cb(x) || ++n >= max_new) return n;
+  if (!xh && (!cb(x) || ++n >= max_new)) return n;
   if (!spec) {
     while (n < max_new) {
       double ms;
@@ -2054,8 +2065,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     first = true;
   };
   bool stopped = false;
+  std::deque<uint32_t> forced_q;      // exact: forced tokens (OPFF) already emitted, not yet fed
+  std::vector<uint32_t> after_mask;   // exact: the mask for the token after the forced span
   while (n < max_new) {
-    if (LK_ON && SMIN && good >= SMIN && max_new - n >= 24) {
+    if (!xh && LK_ON && SMIN && good >= SMIN && max_new - n >= 24) {
       if (pending) settle();
       lk.sync(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
@@ -2233,7 +2246,26 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       if (st) st->drafts_made += K;
     }
-    const bool sched = has_df2 && DF2_SCHED && df2_has_sel;
+    // exact speculation: the anchor's control message (after drafting, so the front end works meanwhile)
+    std::vector<uint32_t> xmask;
+    bool forced_round = !forced_q.empty();
+    if (xh && !forced_round) {
+      bool ff = false;
+      if (!xh->ctrl(ff, xmask)) { stopped = true; break; }
+      if (ff) {  // a forced span: emitted now, fed by this and the next verifies, then a mask follows
+        bool go = true;
+        for (uint32_t t : xmask) {
+          forced_q.push_back(t);
+          if (!(go = cb(t) && ++n < max_new)) break;
+        }
+        if (!go) { stopped = true; break; }
+        bool ff2 = false;
+        if (!xh->ctrl(ff2, after_mask) || ff2) { stopped = true; break; }
+        forced_round = !forced_q.empty();
+        xmask.clear();
+      }
+    }
+    const bool sched = has_df2 && DF2_SCHED && df2_has_sel && !forced_round;
     auto pc = [&](uint32_t i) {
       if (sched) return df2_sched.q[std::min<uint32_t>(i, 3)][Df2Sched::bin(dprob[i])];
       return conf && (i > 0 || m0ok) ? conf_rate[conf_bin(dmg[i])] : acc_rate;
@@ -2244,7 +2276,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     std::vector<uint32_t> c, clen;
     std::vector<uint8_t> src;
     uint32_t jd = 0;  // leading chain tokens equal to the MTP drafts
-    if (LK_ON) {
+    if (forced_round) {
+      while (!forced_q.empty() && c.size() < EMAX) {
+        c.push_back(forced_q.front());
+        forced_q.pop_front();
+      }
+      src.assign(c.size(), 3);
+      clen.assign(c.size(), 0);
+    } else if (LK_ON) {
       lk.sync(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
       tail.push_back(x);
@@ -2284,6 +2323,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       clen.assign(ne, 0);
       jd = ne;
     }
+    if (xh && !forced_round && !c.empty() && !xmask.empty() && std::find(xmask.begin(), xmask.end(), c[0]) == xmask.end()) {
+      c.clear();  // the first draft is not allowed here: verify the anchor alone
+      src.clear();
+      clen.clear();
+      jd = 0;
+    }
+    const bool probed = xh && xh->constrained && !forced_round && !c.empty();
+    if (probed) xh->probe(c);  // the front end computes the drafts' masks while the GPU verifies
     const uint32_t E = uint32_t(c.size()), MV = E + 1;
     std::vector<uint32_t> v{x};
     v.insert(v.end(), c.begin(), c.end());
@@ -2339,6 +2386,31 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     std::vector<uint32_t> g(MV);
     memcpy(g.data(), amax_i.contents, MV * 4);
     uint32_t a = 0;
+    bool nt_forced = false;  // exact: nt is a forced token already emitted
+    if (xh) {
+      std::vector<std::vector<uint32_t>> pm;
+      if (probed && !xh->probe_masks(pm)) { pending = true; a_prev = 0; stopped = true; break; }
+      const uint32_t p0 = pos;
+      const size_t row_b = size_t(vocab) * 4;
+      if (forced_round) {
+        a = E;
+        if (!forced_q.empty()) {
+          g[a] = forced_q.front();
+          forced_q.pop_front();
+          nt_forced = true;
+        } else {
+          g[a] = xh->sample(logits, size_t(E) * row_b, &after_mask, p0 + 1 + E, E);
+        }
+      } else {
+        for (uint32_t r = 0;; r++) {
+          const std::vector<uint32_t>* allow = r == 0 ? &xmask : (r - 1 < pm.size() ? &pm[r - 1] : nullptr);
+          g[r] = xh->sample(logits, size_t(r) * row_b, allow, p0 + 1 + r, r);
+          if (r < E && g[r] == c[r] && (!xh->constrained || r < pm.size()) && !is_stop(g[r])) continue;
+          a = r;
+          break;
+        }
+      }
+    }
     // Tolerant acceptance (OPUS_TOL > 0, greedy only, off by default): a draft that is not the
     // target's top token is still accepted when the target scores it within TOL logits of the
     // top. The output then differs from strict greedy decoding only at such near-ties.
@@ -2348,8 +2420,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     // sampling distribution is p^(1/T), so the window scales with T. A greedy row has g = argmax,
     // which makes this exactly the logit-margin rule measured on 2026-11-15.
     static const float TOL_ENV = getenv("OPUS_TOL") ? float(atof(getenv("OPUS_TOL"))) : 0.0f;
-    const float TOL = tol_off ? 0.0f : TOL_ENV;
-    {
+    const float TOL = (tol_off || xh) ? 0.0f : TOL_ENV;
+    if (!xh) {
       const float* lg = (const float*)logits.contents;
       const size_t NV = lm_head.N;
       while (a < E) {
@@ -2436,6 +2508,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     keep_prev = keep;
     x = nt;
     bool go = true;
+    if (xh) {
+      if (probed && a) xh->accept(a);
+      if (!forced_round)
+        for (uint32_t k = 0; k < a && go; k++) { xh->lp(k, c[k]); go = cb(c[k]) && ++n < max_new; }
+      if (go && !nt_forced) { xh->lp(a, nt); go = cb(nt) && ++n < max_new; }
+      if (!go) break;
+      continue;
+    }
     for (uint32_t k = 0; k < a && go; k++) go = cb(c[k]) && ++n < max_new;
     if (go) go = cb(nt) && ++n < max_new;
     if (!go) break;

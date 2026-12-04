@@ -10,6 +10,7 @@
 #include <chrono>
 #include <map>
 #include <array>
+#include <deque>
 #include <algorithm>
 #include <dispatch/dispatch.h>
 #include <memory>
@@ -51,6 +52,24 @@ struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of C
   uint32_t pos = 0, conv_par = 0, ple_par = 0;
   id<MTLBuffer> blob;                      // per layer S, convh, plehist, then the last-row hidden
   uint64_t pinned = 0;                     // > 0: a later request branched from here (kept; larger = more recent)
+};
+
+// Exact speculation (serve mode, requests with constrained decoding / logprobs / penalties): generate()
+// drafts as usual, but every verify row is re-sampled by the caller's exact sampler under the request's
+// token mask, and drafts are kept while they equal those samples. Implemented by serve.inc.
+struct ExactHook {
+  bool constrained = false;  // masks come from the front end (OPMK / OPFF / OPSM)
+  virtual ~ExactHook() = default;
+  // the control message for the token after the current anchor: a mask (empty: any token) or, is_ff,
+  // a forced span. false: cancelled / closed.
+  virtual bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) = 0;
+  virtual void probe(const std::vector<uint32_t>& drafts) = 0;          // SPEC_PROBE: masks after each draft
+  virtual bool probe_masks(std::vector<std::vector<uint32_t>>& m) = 0;  // the probe's answer
+  virtual void accept(uint32_t n) = 0;                                   // SPEC_ACCEPT
+  // sample row `row` of logits (token position pos) under `allow`; keeps its logprob for lp(row)
+  virtual uint32_t sample(id<MTLBuffer> logits, size_t byte_off, const std::vector<uint32_t>* allow, uint32_t pos,
+                          uint32_t row) = 0;
+  virtual void lp(uint32_t row, uint32_t tok) = 0;  // send row's logprob (before the token is emitted)
 };
 
 struct SpecStats {
@@ -426,6 +445,7 @@ struct Model {
   std::vector<uint32_t> mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
                                     double* gpu_ms = nullptr);
   uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr);
+  ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                     const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);

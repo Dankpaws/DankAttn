@@ -106,6 +106,39 @@ uint32_t prefill_to(opus::Model& m, const std::vector<uint32_t>& prefix, opus::S
   return reused;
 }
 
+// ExactHook for a request with EXACT_FLAGS: generate() drafts with DFlash2, and every verify row is sampled
+// here by the shared exact sampler under the request's mask (as Hy4's step_constrained_lane), so the reply
+// equals exact_run's token for token, in fewer steps.
+struct ServeHook : opus::ExactHook {
+  dankattn::sched::Inbox& in;
+  const Req& q;
+  opus::Model& m;
+  std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
+  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, opus::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; }
+  bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
+    if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
+    return in.pop_ctrl(q.rid, q.cancel, is_ff, ids);
+  }
+  void probe(const std::vector<uint32_t>& d) override {
+    dankattn::proto::send_spec_probe(q.rid, d);
+    fflush(stdout);
+  }
+  bool probe_masks(std::vector<std::vector<uint32_t>>& pm) override { return in.pop_spec_masks(q.rid, q.cancel, pm); }
+  void accept(uint32_t n) override { dankattn::proto::send_spec_accept(q.rid, n); }
+  uint32_t sample(id<MTLBuffer> lg, size_t off, const std::vector<uint32_t>* allow, uint32_t pos, uint32_t row) override {
+    if (lps.size() <= row) lps.resize(row + 1);
+    float lp = 0.0f;
+    std::vector<std::pair<uint32_t, float>> tops;
+    const uint32_t t = dankattn::sched::sample_row_exact(q, gpu_sampler(), m.C, lg, off, m.vocab, allow, 0.0f, pos, lp, tops);
+    if (q.flags & 256u) q.seen_counts[t]++;
+    lps[row] = {lp, std::move(tops)};
+    return t;
+  }
+  void lp(uint32_t row, uint32_t tok) override {
+    if ((q.flags & 128u) && row < lps.size()) dankattn::proto::send_logprob(q.rid, tok, lps[row].first, lps[row].second);
+  }
+};
+
 // Exact one-row decode for a request with constrained decoding, logprobs or penalties (EXACT_FLAGS).
 // Each step's logits are sampled by dankattn::sched::sample_or_jump_forward_gpu: under the front end's
 // OPMK mask for this token, or after feeding an OPFF span of forced tokens in one forward pass. No
@@ -494,6 +527,22 @@ struct Server {
       put(q.rid, t);
       flush();
     };
+    static const bool exact_spec = !(getenv("OPUS_EXACT_SPEC") && atoi(getenv("OPUS_EXACT_SPEC")) == 0);
+    if ((q.flags & EXACT_FLAGS) && exact_spec && (q.flags & 1) && m.has_df2) {
+      ServeHook hook(inbox_state(), q, m);
+      m.exact_hook = &hook;
+      const uint32_t n = m.generate(q.ids, max_new, true, [&](uint32_t t) {
+        say(t);
+        return !q.cancel && t != m.eos && std::find(q.stops.begin(), q.stops.end(), t) == q.stops.end();
+      }, &st);
+      m.exact_hook = nullptr;
+      const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
+      fprintf(stderr, "opus: slot %u exact spec req (flags %u) prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round), prefill %.0f ms, %.1f tok/s wall%s\n",
+              si, q.flags & EXACT_FLAGS, q.ids.size(), st.reused, n, st.rounds, double(n) / std::max(1u, st.rounds), st.prefill_ms,
+              n / std::max(1e-9, double(wall) * 1e-3), q.cancel ? " (cancelled)" : "");
+      end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new);
+      return;
+    }
     if (q.flags & EXACT_FLAGS) {
       bool length = false;
       const uint32_t n = exact_run(m, q, max_new, st, length);
