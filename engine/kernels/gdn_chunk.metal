@@ -23,18 +23,25 @@ static inline float psum(device const float* y, uint split, uint M, uint N, uint
   return s;
 }
 
-// Pass 1: Grid (nchunks, nv, 1), TG (64, 1, 1) = 2 simdgroups.
-kernel void gdn_chunk_wy(device const float* qn [[buffer(0)]],
-                         device const float* kn [[buffer(1)]],
-                         device const float* vv [[buffer(2)]],
-                         device const float* bd [[buffer(3)]],
-                         device bfloat* g_w [[buffer(4)]],
-                         device bfloat* g_u [[buffer(5)]],
-                         device bfloat* g_ks [[buffer(6)]],
-                         device bfloat* g_qs [[buffer(7)]],
-                         device bfloat* g_p [[buffer(8)]],
-                         device float* g_gc [[buffer(9)]],
-                         constant GdnArgs& a [[buffer(10)]],
+static inline float gsilu(float x) { return x / (1.0f + exp(-x)); }
+static inline float gsigm(float x) { return 1.0f / (1.0f + exp(-x)); }
+static inline float gsoftplus(float x) { return x > 20.0f ? x : log(1.0f + exp(x)); }
+
+// Pass 1 (fused gdn_pre + WY): Grid (nchunks, nv, 1), TG (64, 1, 1) = 2 simdgroups.
+// Sliding-window causal conv (reads each y row once instead of 4x) + L2 norm + NAX matmul2d
+// for K@K^T, Q@K^T, W=T@(beta*exp(G)*K), U=T@(beta*V). Eliminates gdn_pre and 12 GB of DRAM traffic.
+kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
+                         device const float* convh [[buffer(1)]],
+                         device const float* convw [[buffer(2)]],
+                         device const float* A_log [[buffer(3)]],
+                         device const float* dt_bias [[buffer(4)]],
+                         device bfloat* g_w [[buffer(5)]],
+                         device bfloat* g_u [[buffer(6)]],
+                         device bfloat* g_ks [[buffer(7)]],
+                         device bfloat* g_qs [[buffer(8)]],
+                         device bfloat* g_p [[buffer(9)]],
+                         device float* g_gc [[buffer(10)]],
+                         constant GdnArgs& a [[buffer(11)]],
                          uint2 g [[threadgroup_position_in_grid]],
                          ushort t [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]],
@@ -45,36 +52,69 @@ kernel void gdn_chunk_wy(device const float* qn [[buffer(0)]],
   const uint r0 = ch * C;
   const uint L = min(C, a.M - r0);
 
+  const uint CC = 2u * a.nk * a.dk + a.nv * a.dv;
+  const uint hk = hv / (a.nv / a.nk);
+  const uint chq = hk * a.dk, chk = a.nk * a.dk + hk * a.dk, chv = 2u * a.nk * a.dk + hv * a.dv;
+  device const float* hin = convh + a.conv_par * 3u * CC;
+
   threadgroup bfloat K_s[C][D];      // 8 KB
-  threadgroup bfloat Q_s[C][D];      // 8 KB (also reused as BV_t[D][C] for U = T @ BV)
+  threadgroup bfloat Q_s[C][D];      // 8 KB (also reused for V_s in step 3)
   threadgroup float M_s[C][C];       // 4 KB
   threadgroup float T_s[C][C];       // 4 KB
   threadgroup float beta_s[C];
   threadgroup float gcum_s[C];
+  threadgroup float red2[4];         // 2 SGs x {nq, nk2}
 
-  // Load beta and log(decay)
+  // Load beta and exact log-decay g = -exp(A_log[hv]) * softplus(aa + dt_bias[hv])
   if (t < C) {
     if (t < L) {
-      const size_t bi = (size_t(r0 + t) * a.nv + hv) * 2u;
-      beta_s[t] = bd[bi];
-      gcum_s[t] = log(max(bd[bi + 1u], 1e-30f));
+      const uint rr = r0 + t;
+      const float bb = psum(y, a.split, a.M, a.N, rr, CC + a.nv * a.dv + hv);
+      const float aa = psum(y, a.split, a.M, a.N, rr, CC + a.nv * a.dv + a.nv + hv);
+      beta_s[t] = gsigm(bb);
+      gcum_s[t] = -exp(A_log[hv]) * gsoftplus(aa + dt_bias[hv]);
     } else {
       beta_s[t] = 0.0f;
       gcum_s[t] = 0.0f;
     }
   }
-  // Load K_s and Q_s as bfloat (64 threads x 2 floats/row = 128 dims via float2)
+
+  // Fused sliding-window conv + silu + L2 norm for Q and K (64 threads x 2 dims/thread = 128 dims)
   const uint d0_t = uint(t) * 2u;
+  const float inv_sqrt_dk = rsqrt(float(a.dk));
+  const float4 cw_q0 = *(device const float4*)(convw + (chq + d0_t + 0u) * 4u);
+  const float4 cw_q1 = *(device const float4*)(convw + (chq + d0_t + 1u) * 4u);
+  const float4 cw_k0 = *(device const float4*)(convw + (chk + d0_t + 0u) * 4u);
+  const float4 cw_k1 = *(device const float4*)(convw + (chk + d0_t + 1u) * 4u);
+  auto read_y2 = [&](int src, uint ch_base) -> float2 {
+    if (src < 0) return *(device const float2*)(hin + size_t(3 + src) * CC + ch_base + d0_t);
+    if (a.split == 1u) return *(device const float2*)(y + size_t(src) * a.N + ch_base + d0_t);
+    return float2(psum(y, a.split, a.M, a.N, uint(src), ch_base + d0_t + 0u),
+                  psum(y, a.split, a.M, a.N, uint(src), ch_base + d0_t + 1u));
+  };
+  float2 qh0 = read_y2(int(r0) - 3, chq), qh1 = read_y2(int(r0) - 2, chq), qh2 = read_y2(int(r0) - 1, chq);
+  float2 kh0 = read_y2(int(r0) - 3, chk), kh1 = read_y2(int(r0) - 2, chk), kh2 = read_y2(int(r0) - 1, chk);
   for (uint i = 0u; i < C; i++) {
     if (i < L) {
-      const size_t base = (size_t(r0 + i) * a.nv + hv) * D + d0_t;
-      const float2 kv = *(device const float2*)(kn + base);
-      const float2 qv = *(device const float2*)(qn + base);
-      K_s[i][d0_t + 0u] = bfloat(kv.x); K_s[i][d0_t + 1u] = bfloat(kv.y);
-      Q_s[i][d0_t + 0u] = bfloat(qv.x); Q_s[i][d0_t + 1u] = bfloat(qv.y);
+      const float2 qcur = read_y2(int(r0 + i), chq);
+      const float2 kcur = read_y2(int(r0 + i), chk);
+      const float qr0 = gsilu(fma(cw_q0.w, qcur.x, fma(cw_q0.z, qh2.x, fma(cw_q0.y, qh1.x, cw_q0.x * qh0.x))));
+      const float qr1 = gsilu(fma(cw_q1.w, qcur.y, fma(cw_q1.z, qh2.y, fma(cw_q1.y, qh1.y, cw_q1.x * qh0.y))));
+      const float kr0 = gsilu(fma(cw_k0.w, kcur.x, fma(cw_k0.z, kh2.x, fma(cw_k0.y, kh1.x, cw_k0.x * kh0.x))));
+      const float kr1 = gsilu(fma(cw_k1.w, kcur.y, fma(cw_k1.z, kh2.y, fma(cw_k1.y, kh1.y, cw_k1.x * kh0.y))));
+      qh0 = qh1; qh1 = qh2; qh2 = qcur;
+      kh0 = kh1; kh1 = kh2; kh2 = kcur;
+      const float pq = simd_sum(fma(qr0, qr0, qr1 * qr1));
+      const float pk = simd_sum(fma(kr0, kr0, kr1 * kr1));
+      if (l == 0u) { red2[sg] = pq; red2[2u + sg] = pk; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const float iq = rsqrt((red2[0] + red2[1]) + 1e-6f) * inv_sqrt_dk;
+      const float ik = rsqrt((red2[2] + red2[3]) + 1e-6f);
+      Q_s[i][d0_t + 0u] = bfloat(qr0 * iq); Q_s[i][d0_t + 1u] = bfloat(qr1 * iq);
+      K_s[i][d0_t + 0u] = bfloat(kr0 * ik); K_s[i][d0_t + 1u] = bfloat(kr1 * ik);
     } else {
-      K_s[i][d0_t + 0u] = bfloat(0.0f); K_s[i][d0_t + 1u] = bfloat(0.0f);
       Q_s[i][d0_t + 0u] = bfloat(0.0f); Q_s[i][d0_t + 1u] = bfloat(0.0f);
+      K_s[i][d0_t + 0u] = bfloat(0.0f); K_s[i][d0_t + 1u] = bfloat(0.0f);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -173,13 +213,21 @@ kernel void gdn_chunk_wy(device const float* qn [[buffer(0)]],
     T_s[i][j] = tb;
     M_s[i][j] = tb * exp(gcum_s[j]);
   }
-  // Load V into Q_s (reusing Q_s[C][D]!)
-  for (uint i = 0u; i < C; i++) {
-    if (i < L) {
-      const float2 vv2 = *(device const float2*)(vv + (size_t(r0 + i) * a.nv + hv) * D + d0_t);
-      Q_s[i][d0_t + 0u] = bfloat(vv2.x); Q_s[i][d0_t + 1u] = bfloat(vv2.y);
-    } else {
-      Q_s[i][d0_t + 0u] = bfloat(0.0f); Q_s[i][d0_t + 1u] = bfloat(0.0f);
+  // Fused sliding-window conv + silu for V into Q_s (reusing Q_s[C][D]!)
+  {
+    const float4 cw_v0 = *(device const float4*)(convw + (chv + d0_t + 0u) * 4u);
+    const float4 cw_v1 = *(device const float4*)(convw + (chv + d0_t + 1u) * 4u);
+    float2 vh0 = read_y2(int(r0) - 3, chv), vh1 = read_y2(int(r0) - 2, chv), vh2 = read_y2(int(r0) - 1, chv);
+    for (uint i = 0u; i < C; i++) {
+      if (i < L) {
+        const float2 vcur = read_y2(int(r0 + i), chv);
+        const float vr0 = gsilu(fma(cw_v0.w, vcur.x, fma(cw_v0.z, vh2.x, fma(cw_v0.y, vh1.x, cw_v0.x * vh0.x))));
+        const float vr1 = gsilu(fma(cw_v1.w, vcur.y, fma(cw_v1.z, vh2.y, fma(cw_v1.y, vh1.y, cw_v1.x * vh0.y))));
+        vh0 = vh1; vh1 = vh2; vh2 = vcur;
+        Q_s[i][d0_t + 0u] = bfloat(vr0); Q_s[i][d0_t + 1u] = bfloat(vr1);
+      } else {
+        Q_s[i][d0_t + 0u] = bfloat(0.0f); Q_s[i][d0_t + 1u] = bfloat(0.0f);
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
