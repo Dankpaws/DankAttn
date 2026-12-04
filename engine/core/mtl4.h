@@ -306,6 +306,19 @@ struct Mtl4Runtime {
   // so its logits were sampled and streamed before the engine stopped. Every fast commit is counted (fb_sent_n)
   // and every handler call too (fb_done_n); waits for an event also wait for the commits made before it.
   std::atomic<uint64_t> fb_sent_n{0}, fb_done_n{0};
+  // GPU span of the current step from commit feedback (GPUStartTime/GPUEndTime of every command buffer it
+  // committed). The heap timestamps at indices 0/1 are not ordered after the step's concurrent dispatches, so
+  // on a long step (prefill) the end mark can land well before the last kernel finishes (measured 2026-12-04:
+  // 231-1014 ms for the same 8K prefill whose legacy-queue span is a steady ~1,095 ms). Reset in begin().
+  std::atomic<double> fb_step_s0{1e300}, fb_step_e1{0.0};
+  static void atomic_min(std::atomic<double>& a, double v) {
+    double c = a.load(std::memory_order_relaxed);
+    while (v < c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+  }
+  static void atomic_max(std::atomic<double>& a, double v) {
+    double c = a.load(std::memory_order_relaxed);
+    while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+  }
   NSError* fb_err = nil;
   void (^fb_fast_handler)(id<MTL4CommitFeedback>) = nil;
   void (^fb_timed_handler)(id<MTL4CommitFeedback>) = nil;
@@ -418,6 +431,11 @@ struct Mtl4Runtime {
 
     Mtl4Runtime* self_ = this;
     fb_fast_handler = ^(id<MTL4CommitFeedback> f) {
+      const double gs = f.GPUStartTime, ge = f.GPUEndTime;
+      if (gs > 0 && ge >= gs) {
+        atomic_min(self_->fb_step_s0, gs);
+        atomic_max(self_->fb_step_e1, ge);
+      }
       if (f.error) {
         std::lock_guard<std::mutex> lk(self_->fb_mu);
         if (!self_->fb_err) self_->fb_err = f.error;
@@ -430,6 +448,10 @@ struct Mtl4Runtime {
       std::lock_guard<std::mutex> lk(self_->fb_mu);
       FbGroup& g = self_->fb_g;
       const double s = f.GPUStartTime, e = f.GPUEndTime;
+      if (s > 0 && e >= s) {
+        atomic_min(self_->fb_step_s0, s);
+        atomic_max(self_->fb_step_e1, e);
+      }
       if (s > 0 && s < g.s0) g.s0 = s;
       if (e > g.e1) g.e1 = e;
       if (s > 0 && e > s) { g.busy += e - s; if (e - s > g.cmax) g.cmax = e - s; }
@@ -617,6 +639,8 @@ struct Mtl4Runtime {
     n_flush = 0;
     sl.max_used_cb = 0;
     ts_step_active = (record_ts || prof) && ts_heap != nil && ts_ms_per_tick > 0.0;
+    fb_step_s0.store(1e300, std::memory_order_relaxed);
+    fb_step_e1.store(0.0, std::memory_order_relaxed);
     prof_active = prof && ts_step_active;
     prof_open = false;
     prof_mark_started = false;
@@ -810,7 +834,12 @@ struct Mtl4Runtime {
     for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;
     pending_async = false;
     fb_finish(fb_level > 0 ? dankattn::host_now() : 0.0);
-    if (out_gpu_ms && ts_step_active && ts_heap) {
+    // every commit of this step has reported (fb_wait_reported / fb_finish above): its feedback span is complete
+    const double fs0 = fb_step_s0.load(std::memory_order_acquire), fe1 = fb_step_e1.load(std::memory_order_acquire);
+    static const bool heap_ts = getenv("DANKATTN_MTL4_HEAP_TS") != nullptr;  // old heap-timestamp reading, for A/B
+    if (out_gpu_ms && !heap_ts && fs0 < 1e299 && fe1 >= fs0) {
+      *out_gpu_ms = (fe1 - fs0) * 1e3;
+    } else if (out_gpu_ms && ts_step_active && ts_heap) {
       NSData* d = [ts_heap resolveCounterRange:NSMakeRange(0, 2)];
       if (d && d.length >= 2 * sizeof(MTL4TimestampHeapEntry)) {
         const MTL4TimestampHeapEntry* ts = (const MTL4TimestampHeapEntry*)d.bytes;

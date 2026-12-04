@@ -676,7 +676,9 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   nsel = nsel_trunk;
   auto th0 = std::chrono::steady_clock::now();
   set_rope(p0, M);
+  const auto th1 = std::chrono::steady_clock::now();
   pending_toks = toks;
+  const bool had_pre = pre_frag_M == M && !pre_frag.empty();
   if (pre_frag_M == M && !pre_frag.empty()) {
     // rows fetched in the background while the previous chunk was on the GPU (see feed)
     memcpy(ple_e.contents, pre_frag.data(), pre_frag.size() * 2);
@@ -689,6 +691,12 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   pre_frag_M = 0;
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel.contents)[r] = 0xFFFFFFFFu;
   t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+  static const bool hdbg = getenv("OPUS_HOST_DBG") != nullptr;
+  if (hdbg && M > 16) {
+    const auto th2 = std::chrono::steady_clock::now();
+    fprintf(stderr, "host M=%u: rope %.2f ms, ple(%s) %.2f ms\n", M, std::chrono::duration<double, std::milli>(th1 - th0).count(),
+            had_pre ? "prefetched" : "sync", std::chrono::duration<double, std::milli>(th2 - th1).count());
+  }
 
   Rec rc;
   begin(rc, profile);
@@ -1805,7 +1813,9 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     // the n-gram rows of this chunk were fetched while the previous one ran; start the next
     // chunk's fetch now (random reads from the SSD-resident table, ~45 us per token when cold)
     if (grp) {
+      const auto tw0 = std::chrono::steady_clock::now();
       dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+      t_ngwait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
       grp = nil;
       pre_frag.swap(*nx);
       pre_frag_M = uint32_t(c.size());

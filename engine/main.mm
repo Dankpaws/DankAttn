@@ -164,6 +164,29 @@ int main(int argc, char** argv) {
       printf("ptest: %zu-token prompt, 16-row vs %u-row prefill: logits %s, continuation %s\n", T, opus::MP,
              memcmp(a.data(), b.data(), a.size() * 4) == 0 ? "bit-identical" : "DIFFER", oa == ob ? "identical" : "DIFFERS");
       return same ? 0 : 1;
+    } else if (mode == "pftest") {
+      // serving-path prefill timing (feed(), with the background n-gram fetch):
+      // opus <pack> pftest <ids.bin> <T> [reps] [spec 0|1]. Rep r prefills ids[r*T .. (r+1)*T) after a reset,
+      // so each rep hashes fresh n-grams (cold row cache) unless the file is shorter (then it wraps to 0).
+      const size_t T = argc > 4 ? size_t(atoi(argv[4])) : 8192;
+      const int R = argc > 5 ? atoi(argv[5]) : 3;
+      const bool sp = argc > 6 && atoi(argv[6]);
+      if (ids.size() < T) { fprintf(stderr, "pftest: ids file has %zu tokens < T\n", ids.size()); return 2; }
+      unsigned long long hsum = 0;
+      for (int r = 0; r < R; r++) {
+        const size_t o = (size_t(r) * T + T <= ids.size()) ? size_t(r) * T : 0;
+        std::vector<uint32_t> p(ids.begin() + o, ids.begin() + o + T);
+        m.reset();
+        m.t_host = m.t_encode = m.t_ngwait = 0;
+        opus::SpecStats st;
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t x = m.feed(p, sp, &st);
+        const double w = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        hsum = hsum * 1099511628211ull + x;
+        fprintf(stderr, "pftest rep %d (offset %zu): %zu tokens, wall %.1f ms (%.0f tok/s), GPU %.1f ms (%.0f tok/s), host prep %.1f ms, encode %.1f ms, ngram wait %.1f ms, next token %u\n",
+                r, o, T, w, T / (w * 1e-3), st.prefill_ms, T / (st.prefill_ms * 1e-3), m.t_host, m.t_encode, m.t_ngwait, x);
+      }
+      printf("pftest: %zu tokens x %d reps, next-token chain %016llx\n", T, R, hsum);
     } else if (mode == "ctest") {
       // checkpoint resume: conversation A, then prompt B sharing only a prefix with A; the
       // continuation of B must equal a fresh run of B. opus <pack> ctest <ids.bin> <spec 0|1>

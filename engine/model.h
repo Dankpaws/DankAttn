@@ -266,7 +266,7 @@ struct Model {
   bool has_draft_head = false, has_sub_head = false;
   Raw sub_ids;
   id<MTLComputePipelineState> k_map_ids;
-  double t_encode = 0, t_host = 0;
+  double t_encode = 0, t_host = 0, t_ngwait = 0;  // t_ngwait: feed() blocked on the background n-gram fetch
   std::chrono::steady_clock::time_point enc_t0;  // cumulative CPU ms: encoding, host-side prep (rope, n-grams)
   Raw mtp_mix_norm, mtp_norm_emb, mtp_norm_hid;
   uint32_t mtp_pos = 0, seed = 0, prev_dn_N = 0;
