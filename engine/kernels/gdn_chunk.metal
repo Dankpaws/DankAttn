@@ -63,7 +63,7 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
   threadgroup float T_s[C][C];       // 4 KB
   threadgroup float beta_s[C];
   threadgroup float gcum_s[C];
-  threadgroup float red2[4];         // 2 SGs x {nq, nk2}
+  threadgroup float red2[2][4];      // [token parity][2 SGs x {nq, nk2}]
 
   // Load beta and exact log-decay g = -exp(A_log[hv]) * softplus(aa + dt_bias[hv])
   if (t < C) {
@@ -106,10 +106,15 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
       kh0 = kh1; kh1 = kh2; kh2 = kcur;
       const float pq = simd_sum(fma(qr0, qr0, qr1 * qr1));
       const float pk = simd_sum(fma(kr0, kr0, kr1 * kr1));
-      if (l == 0u) { red2[sg] = pq; red2[2u + sg] = pk; }
+      // One barrier per token, so the partial sums alternate between two buffers: with a single buffer, a
+      // simdgroup that ran ahead overwrote token i's sums with token i+1's before the other simdgroup had read
+      // them (the second race fixed 2026-12-04). Buffer i & 1 is next written at token i + 2, which neither
+      // simdgroup reaches before both have passed token i + 1's barrier.
+      threadgroup float* rb = red2[i & 1u];
+      if (l == 0u) { rb[sg] = pq; rb[2u + sg] = pk; }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float iq = rsqrt((red2[0] + red2[1]) + 1e-6f) * inv_sqrt_dk;
-      const float ik = rsqrt((red2[2] + red2[3]) + 1e-6f);
+      const float iq = rsqrt((rb[0] + rb[1]) + 1e-6f) * inv_sqrt_dk;
+      const float ik = rsqrt((rb[2] + rb[3]) + 1e-6f);
       Q_s[i][d0_t + 0u] = bfloat(qr0 * iq); Q_s[i][d0_t + 1u] = bfloat(qr1 * iq);
       K_s[i][d0_t + 0u] = bfloat(kr0 * ik); K_s[i][d0_t + 1u] = bfloat(kr1 * ik);
     } else {
@@ -313,6 +318,14 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
   auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto acc = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  // Step 1's bf16 S_tg fragments, kept in registers and reused by step 2. Step 3 overwrites S_tg (each
+  // simdgroup its own 16 columns) while the other simdgroup may still be in step 2, so step 2 must not read
+  // S_tg. Until 2026-12-04 it did: a threadgroup-memory race that made prefill nondeterministic. Reusing
+  // the fragments also halves the S_tg reads (prefill +1.8% on the M5 Ultra); arithmetic is unchanged.
+  auto wb0 = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto wb1 = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto wb2 = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto wb3 = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
 
   for (uint ch = 0u; ch < nchunks; ch++) {
     const uint r0 = ch * C;
@@ -323,8 +336,8 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
 
     // 1. U_tilde[sg_row0..+16][0..31] = U - W @ S_tg^T
     for (int i = 0; i < 16; i++) acc[i] = 0.0f;
-    for (uint kb = 0u; kb < 4u; kb++) {
-      const uint dk0 = kb * 32u;
+    {
+      const uint dk0 = 0u * 32u;
       for (int h = 0; h < 2; h++)
         for (int r = 0; r < 2; r++) {
           const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
@@ -336,11 +349,66 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
         for (int qq = 0; qq < 4; qq++) {
           const uint col = m0 + 8u * qq, kk = dk0 + n0 + 16u * hh;
           const float4 sv = *(threadgroup const float4*)(&S_tg[col][kk]);
-          wb[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
-          wb[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
+          wb0[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb0[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
+          wb0[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb0[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
         }
-      op.run(xa, wb, acc);
+      op.run(xa, wb0, acc);
     }
+    {
+      const uint dk0 = 1u * 32u;
+      for (int h = 0; h < 2; h++)
+        for (int r = 0; r < 2; r++) {
+          const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+          const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_w + hc_base + rr * D + kk));
+          xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+          xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+        }
+      for (int hh = 0; hh < 2; hh++)
+        for (int qq = 0; qq < 4; qq++) {
+          const uint col = m0 + 8u * qq, kk = dk0 + n0 + 16u * hh;
+          const float4 sv = *(threadgroup const float4*)(&S_tg[col][kk]);
+          wb1[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb1[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
+          wb1[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb1[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
+        }
+      op.run(xa, wb1, acc);
+    }
+    {
+      const uint dk0 = 2u * 32u;
+      for (int h = 0; h < 2; h++)
+        for (int r = 0; r < 2; r++) {
+          const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+          const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_w + hc_base + rr * D + kk));
+          xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+          xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+        }
+      for (int hh = 0; hh < 2; hh++)
+        for (int qq = 0; qq < 4; qq++) {
+          const uint col = m0 + 8u * qq, kk = dk0 + n0 + 16u * hh;
+          const float4 sv = *(threadgroup const float4*)(&S_tg[col][kk]);
+          wb2[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb2[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
+          wb2[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb2[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
+        }
+      op.run(xa, wb2, acc);
+    }
+    {
+      const uint dk0 = 3u * 32u;
+      for (int h = 0; h < 2; h++)
+        for (int r = 0; r < 2; r++) {
+          const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+          const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_w + hc_base + rr * D + kk));
+          xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+          xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+        }
+      for (int hh = 0; hh < 2; hh++)
+        for (int qq = 0; qq < 4; qq++) {
+          const uint col = m0 + 8u * qq, kk = dk0 + n0 + 16u * hh;
+          const float4 sv = *(threadgroup const float4*)(&S_tg[col][kk]);
+          wb3[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb3[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
+          wb3[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb3[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
+        }
+      op.run(xa, wb3, acc);
+    }
+
     for (int h = 0; h < 2; h++)
       for (int r = 0; r < 2; r++) {
         const uint rr = sg_row0 + m0 + 8u * r, col0 = n0 + 16u * h;
@@ -355,24 +423,51 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
     // 2. O[sg_row0..+16][0..31] = Q_scaled @ S_tg^T + P_intra @ U_tilde
     if (a.mode != 2u) {
       for (int i = 0; i < 16; i++) acc[i] = 0.0f;
-      for (uint kb = 0u; kb < 4u; kb++) {
-        const uint dk0 = kb * 32u;
-        for (int h = 0; h < 2; h++)
-          for (int r = 0; r < 2; r++) {
-            const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
-            const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_qs + hc_base + rr * D + kk));
-            xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
-            xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
-          }
-        for (int hh = 0; hh < 2; hh++)
-          for (int qq = 0; qq < 4; qq++) {
-            const uint col = m0 + 8u * qq, kk = dk0 + n0 + 16u * hh;
-            const float4 sv = *(threadgroup const float4*)(&S_tg[col][kk]);
-            wb[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
-            wb[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
-          }
-        op.run(xa, wb, acc);
-      }
+        {
+          const uint dk0 = 0u * 32u;
+          for (int h = 0; h < 2; h++)
+            for (int r = 0; r < 2; r++) {
+              const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+              const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_qs + hc_base + rr * D + kk));
+              xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+              xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+            }
+          op.run(xa, wb0, acc);
+        }
+        {
+          const uint dk0 = 1u * 32u;
+          for (int h = 0; h < 2; h++)
+            for (int r = 0; r < 2; r++) {
+              const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+              const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_qs + hc_base + rr * D + kk));
+              xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+              xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+            }
+          op.run(xa, wb1, acc);
+        }
+        {
+          const uint dk0 = 2u * 32u;
+          for (int h = 0; h < 2; h++)
+            for (int r = 0; r < 2; r++) {
+              const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+              const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_qs + hc_base + rr * D + kk));
+              xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+              xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+            }
+          op.run(xa, wb2, acc);
+        }
+        {
+          const uint dk0 = 3u * 32u;
+          for (int h = 0; h < 2; h++)
+            for (int r = 0; r < 2; r++) {
+              const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+              const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_qs + hc_base + rr * D + kk));
+              xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+              xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+            }
+          op.run(xa, wb3, acc);
+        }
+
       for (int h = 0; h < 2; h++)
         for (int r = 0; r < 2; r++) {
           const uint rr = sg_row0 + m0 + 8u * r, kk = n0 + 16u * h;
