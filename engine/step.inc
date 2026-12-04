@@ -2356,7 +2356,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       // target's token among the candidates by score (-1: not among the 16)
       const float* sd = (const float*)df2_sel_dbg.contents;
       const uint32_t* ci = (const uint32_t*)df2_ti.contents;
-      for (uint32_t p = 0; p < K && p <= a && p < jd + 1; p++) {
+      for (uint32_t p = 0; p < K; p++) {  // rank / accepted flag only meaningful for p <= a
         const float* s = sd + p * 17;
         const uint32_t pick = uint32_t(s[16]);
         float mx = -1e30f, sec = -1e30f, z = 0.0f;
