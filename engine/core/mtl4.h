@@ -794,6 +794,61 @@ struct Mtl4Runtime {
     copy_buffers({{src, soff, dst, doff, sz}});
   }
 
+  // ---- State copies (checkpoints, snapshots) committed to q4 without a CPU wait. They used to go to the legacy
+  // queue, which nothing orders against q4: the next step could overwrite recurrent state the copy had not read
+  // yet. Now the copy is its own q4 command buffer (after all earlier q4 work), and the next step encodes
+  // fence_copies() right before its first write to that state, so everything before that point still overlaps
+  // the copy. wait_copies() is the CPU side, for host writes (reset) and legacy-queue readers of the blobs.
+  static constexpr uint32_t CP_RING = 4;
+  id<MTL4CommandAllocator> cp_alloc[CP_RING] = {};
+  id<MTL4CommandBuffer> cp_cb[CP_RING] = {};
+  uint64_t cp_slot_val[CP_RING] = {};
+  id<MTLSharedEvent> cp_ev = nil;
+  uint64_t cp_val = 0;
+  bool cp_pending = false;  // a copy was committed that no encoded step is fenced behind yet
+
+  void cp_wait(uint64_t v) {
+    while (cp_ev.signaledValue < v) {
+      check_fb_error();
+      [cp_ev waitUntilSignaledValue:v timeoutMS:100];
+    }
+  }
+  void copy_async(const std::vector<BlitCopy>& cps) {
+    if (!enabled || cps.empty()) return;
+    if (!cp_ev) {
+      cp_ev = [dev newSharedEvent];
+      for (uint32_t i = 0; i < CP_RING; i++) { cp_alloc[i] = [dev newCommandAllocator]; cp_cb[i] = [dev newCommandBuffer]; }
+    }
+    const uint32_t i = uint32_t(cp_val % CP_RING);
+    if (cp_slot_val[i]) cp_wait(cp_slot_val[i]);  // the allocator is reused only once its last copy finished
+    [cp_alloc[i] reset];
+    [cp_cb[i] beginCommandBufferWithAllocator:cp_alloc[i]];
+    id<MTL4ComputeCommandEncoder> e = [cp_cb[i] computeCommandEncoder];
+    [e barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                  beforeStages:MTLStageBlit
+             visibilityOptions:MTL4VisibilityOptionDevice];
+    for (const auto& c : cps)
+      if (c.sz) [e copyFromBuffer:c.src sourceOffset:c.soff toBuffer:c.dst destinationOffset:c.doff size:c.sz];
+    [e endEncoding];
+    [cp_cb[i] endCommandBuffer];
+    fb_commit(cp_cb[i]);
+    const uint64_t v = ++cp_val;
+    [q4 signalEvent:cp_ev value:v];
+    cp_slot_val[i] = v;
+    cp_pending = true;
+  }
+  // In the step being encoded: work encoded after this waits for every state copy committed before it.
+  void fence_copies() {
+    if (!cp_pending || !cur_enc) return;
+    [cur_enc barrierAfterQueueStages:MTLStageBlit
+                        beforeStages:(MTLStageDispatch | MTLStageBlit)
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+    cp_pending = false;
+  }
+  void wait_copies() {
+    if (cp_ev && cp_val) cp_wait(cp_val);
+  }
+
   void commit_async() {
     StepSlot& sl = slots[cur_slot];
     prof_end_op();

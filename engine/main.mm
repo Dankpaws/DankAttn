@@ -319,6 +319,70 @@ int main(int argc, char** argv) {
       fclose(f);
       printf("dtest: %u layers x %u rows, W %zu, H %u, logits rows %zu\n", m.nL, M, W, m.H, lg.size() / m.vocab);
       return 0;
+    } else if (mode == "sctest") {
+      // state-copy ordering: opus <pack> sctest <ids.bin> <P> <iters>
+      //  A: prefill P; then iters x (snapshot, a 64-token forward that rewrites the recurrent state, rollback):
+      //     the state must hash the same as before every round (a snapshot torn by the forward would not)
+      //  B: prefill 2P (the checkpoint at P is copied while the second chunk runs), restore it, and compare with
+      //     a fresh prefill of P (needs deterministic prefill)
+      const uint32_t P = atoi(argv[4]), N = argc > 5 ? atoi(argv[5]) : 20;
+      auto hs = [&](opus::Model& x) {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](id<MTLBuffer> b, size_t n) { const uint64_t* q = (const uint64_t*)b.contents; for (size_t i = 0; i < n / 8; i++) { h ^= q[i]; h *= 1099511628211ull; } };
+        for (auto& l : x.L) for (id<MTLBuffer> b : {l.S, l.convh, l.plehist}) if (b) mix(b, b.length);
+        mix(x.h_last_row, size_t(x.H) * x.HC * 4);
+        return h; };
+      m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + P), false, nullptr);
+      const uint64_t h0 = hs(m);
+      int badA = 0;
+      // SCTEST_BUSY=1: a 1 GB copy on the legacy queue ahead of each snapshot (another client keeping that queue busy)
+      id<MTLBuffer> busy_a = nil, busy_b = nil;
+      if (getenv("SCTEST_BUSY")) { busy_a = [m.C.dev newBufferWithLength:(size_t(1) << 30) options:MTLResourceStorageModePrivate];
+                                   busy_b = [m.C.dev newBufferWithLength:(size_t(1) << 30) options:MTLResourceStorageModePrivate]; }
+      for (uint32_t it = 0; it < N; it++) {
+        if (busy_a) {
+          id<MTLCommandBuffer> cb = [m.C.q commandBuffer];
+          id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+          for (int k = 0; k < 4; k++) [bl copyFromBuffer:busy_a sourceOffset:0 toBuffer:busy_b destinationOffset:0 size:busy_a.length];
+          [bl endEncoding];
+          [cb commit];
+        }
+        opus::Checkpoint s0 = m.snapshot();
+        m.forward(std::vector<uint32_t>(ids.begin() + P, ids.begin() + P + 64), 0);
+        m.rollback(s0);
+        m.ckpt_pool.push_back(s0.blob);
+        badA += hs(m) != h0;
+      }
+      int badB = 0;
+      for (uint32_t it = 0; it < N; it++) {
+        m.reset();
+        m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + 2 * P), false, nullptr);
+        if (!m.restore_ckpt(P)) mtl::die("sctest: no checkpoint at P");
+        badB += hs(m) != h0;
+        m.reset();  // back to P for the next round's comparison base: h0 is the fresh-prefill hash
+      }
+      printf("sctest P=%u: A snapshot/rollback %d/%u torn, B checkpoint restore %d/%u differ\n", P, badA, N, badB, N);
+      return badA || badB;
+    } else if (mode == "fstest") {
+      // first step after a checkpoint: opus <pack> fstest <ids.bin> <P> <iters>. Each iteration: reset, prefill P
+      // (its last chunk saves a checkpoint), then one 8-row step (timed, wall and GPU) and a second (control)
+      const uint32_t P = atoi(argv[4]), N = argc > 5 ? atoi(argv[5]) : 20;
+      std::vector<double> w1, g1, w2, g2;
+      for (uint32_t it = 0; it < N; it++) {
+        m.reset();
+        m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + P), false, nullptr);
+        for (int k = 0; k < 2; k++) {
+          double g = 0;
+          auto t0 = std::chrono::steady_clock::now();
+          m.forward(std::vector<uint32_t>(ids.begin() + m.pos, ids.begin() + m.pos + 8), 0, &g);
+          const double w = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+          (k ? w2 : w1).push_back(w); (k ? g2 : g1).push_back(g);
+        }
+      }
+      auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+      printf("fstest P=%u: first step wall %.3f GPU %.3f ms | second step wall %.3f GPU %.3f ms (medians of %u)\n", P,
+             med(w1), med(g1), med(w2), med(g2), N);
+      return 0;
     } else if (mode == "ftest") {
       // fork: opus <pack> ftest <ids.bin> [T]. For several fork points f, slot A prefills ids[0:f], slot B
       // becomes its copy (fork_from); both then prefill ids[f:f+300] and decode T teacher-forced tokens.
