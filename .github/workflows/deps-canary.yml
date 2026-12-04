@@ -1,0 +1,47 @@
+# Daily dependency canary. Fresh installs use requirements.lock, so an upstream release cannot break them; this
+# catches such a release early anyway: once a day (and on any change to the dependency files) it installs
+#   - the lock, on every supported Python: must pass (what users get), and
+#   - the newest versions requirements.txt allows: a failure is the early warning that the next lock refresh
+#     needs a ceiling (2026-12-04: opentelemetry-api 1.46.0 broke every FastAPI request).
+# Each job runs server/selfcheck.py, which serves real requests through the front end. No GPU or model needed.
+name: deps-canary
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: ["requirements.txt", "requirements.lock", "server/**", "tools/setup_venv.sh", "install.sh", "update.sh"]
+  push:
+    branches: [main]
+    paths: ["requirements.txt", "requirements.lock", "server/**", "tools/setup_venv.sh", "install.sh", "update.sh"]
+permissions:
+  contents: read
+jobs:
+  selfcheck:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+        deps: ["lock", "latest"]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: setup_venv.sh (DANKATTN_DEPS=${{ matrix.deps }})
+        env:
+          PYTHON: python
+          DANKATTN_DEPS: ${{ matrix.deps }}
+        run: |
+          # latest mode falls back to the lock on failure, which would hide the warning: check the newest set directly
+          if [ "$DANKATTN_DEPS" = latest ]; then
+            python -m venv .venv && .venv/bin/python -m pip install --quiet -r requirements.txt
+            .venv/bin/python -m pip list
+            .venv/bin/python server/selfcheck.py
+          else
+            sh tools/setup_venv.sh
+          fi
+      - name: shell syntax
+        if: matrix.deps == 'lock' && matrix.python == '3.11'
+        run: sh -n install.sh && sh -n update.sh && sh -n tools/setup_venv.sh && sh -n tools/lock_deps.sh

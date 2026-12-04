@@ -112,18 +112,9 @@ else
   git clone --branch "$BRANCH" --single-branch "$REPO" "$HOME_DIR"
 fi
 
-# Set up Python virtual environment
-VENV="$HOME_DIR/.venv"
-if command -v uv >/dev/null 2>&1; then
-  say "Setting up Python environment with uv..."
-  [ -d "$VENV" ] || uv venv --python "$PY" "$VENV"
-  uv pip install --python "$VENV/bin/python" -r "$HOME_DIR/requirements.txt"
-else
-  say "Setting up Python virtual environment..."
-  [ -d "$VENV" ] || "$PY" -m venv "$VENV"
-  "$VENV/bin/pip" install --quiet --upgrade pip
-  "$VENV/bin/pip" install --quiet -r "$HOME_DIR/requirements.txt"
-fi
+# Python environment: the tested versions in requirements.lock, verified by server/selfcheck.py
+# (DANKATTN_DEPS=latest installs the newest versions requirements.txt allows, falling back to the lock)
+PYTHON="$PY" sh "$HOME_DIR/tools/setup_venv.sh" || die "Python environment setup failed (see above)."
 
 # Build Metal 4 engine binaries
 if [ "$SKIP_BUILD" -eq 0 ]; then

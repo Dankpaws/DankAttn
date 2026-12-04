@@ -505,7 +505,17 @@ cmd_doctor() {
     echo "  Compiler     : MISSING (run: xcode-select --install)"
   fi
   echo "  Python       : $py"
-  for bin in dankattn-inkling2 dankattn-hy4 dankattn-ernie55; do
+  if [ -x "$ROOT/.venv/bin/python" ]; then
+    if sc="$("$ROOT/.venv/bin/python" "$ROOT/server/selfcheck.py" 2>&1)"; then
+      echo "  Front end    : OK"
+    else
+      echo "  Front end    : BROKEN (run: sh $ROOT/tools/setup_venv.sh --force)"
+      printf '%s\n' "$sc" | sed 's/^/                 /'
+    fi
+  else
+    echo "  Front end    : no .venv (run: sh $ROOT/tools/setup_venv.sh)"
+  fi
+  for bin in dankattn dankattn-inkling2 dankattn-hy4 dankattn-ernie55; do
     if [ -x "$ROOT/build/$bin" ]; then
       echo "  Binary       : build/$bin (OK)"
     else

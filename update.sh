@@ -4,49 +4,52 @@
 set -e
 cd "$(dirname "$0")"
 
-before="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-req_before="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
-git pull --ff-only
-after="$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-req_after="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
+# The whole script is one function so the shell has read all of it before `git pull` replaces this file.
+main() {
 
-if [ -d .venv ] && [ "$req_before" != "$req_after" ]; then
-  echo "requirements.txt changed; updating .venv..."
-  if command -v uv >/dev/null 2>&1; then
-    uv pip install --python .venv/bin/python -r requirements.txt
-  elif [ -x .venv/bin/pip ]; then
-    .venv/bin/pip install --quiet -r requirements.txt
+  before="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  req_before="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
+  git pull --ff-only
+  after="$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  req_after="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
+
+  # Every update: make sure the Python environment matches requirements.lock and passes its self-check (a no-op
+  # taking about a second when it does; otherwise rebuilt, with the old environment kept on failure)
+  if [ -d .venv ] || [ "$req_before" != "$req_after" ]; then
+    sh tools/setup_venv.sh || echo "warning: the Python environment could not be updated; the previous one is unchanged"
   fi
-fi
 
-[ -f bin/dankattn ] && chmod +x bin/dankattn
+  [ -f bin/dankattn ] && chmod +x bin/dankattn
 
-target="${1:-auto}"
-built=0
+  target="${1:-auto}"
+  built=0
 
-if [ "$target" = "inkling2" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-inkling2 ]; }; then
-  sh inkling2/build_inkling2.sh
-  built=1
-fi
-if [ "$target" = "hy4" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-hy4 ]; }; then
-  sh hy4/build_hy4.sh
-  built=1
-fi
-if [ "$target" = "ernie55" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-ernie55 ]; }; then
-  sh ernie55/build_ernie55.sh
-  built=1
-fi
-if [ "$target" = "auto" ] && [ -x build/dankattn ]; then
-  sh build.sh
-  built=1
-fi
+  if [ "$target" = "inkling2" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-inkling2 ]; }; then
+    sh inkling2/build_inkling2.sh
+    built=1
+  fi
+  if [ "$target" = "hy4" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-hy4 ]; }; then
+    sh hy4/build_hy4.sh
+    built=1
+  fi
+  if [ "$target" = "ernie55" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-ernie55 ]; }; then
+    sh ernie55/build_ernie55.sh
+    built=1
+  fi
+  if [ "$target" = "auto" ] && [ -x build/dankattn ]; then
+    sh build.sh
+    built=1
+  fi
 
-if [ "$built" -eq 0 ]; then
-  echo "No existing binaries found in build/. Build one with:"
-  echo "  sh inkling2/build_inkling2.sh   # Inkling-2-Mini"
-  echo "  sh hy4/build_hy4.sh             # Hy4-flash"
-  echo "  sh ernie55/build_ernie55.sh     # ERNIE-5.5-Flash-Preview"
-fi
+  if [ "$built" -eq 0 ]; then
+    echo "No existing binaries found in build/. Build one with:"
+    echo "  sh inkling2/build_inkling2.sh   # Inkling-2-Mini"
+    echo "  sh hy4/build_hy4.sh             # Hy4-flash"
+    echo "  sh ernie55/build_ernie55.sh     # ERNIE-5.5-Flash-Preview"
+  fi
 
-echo "DankAttn updated: $before -> $after"
-echo "If a server is running, restart it to load the new binary (existing model packs do not need to be re-downloaded unless noted in the release)."
+  echo "DankAttn updated: $before -> $after"
+  echo "If a server is running, restart it to load the new binary (existing model packs do not need to be re-downloaded unless noted in the release)."
+}
+main "$@"
+exit $?

@@ -1,8 +1,14 @@
-fastapi>=0.115
-uvicorn>=0.32
-tokenizers>=0.20
-jinja2>=3.1
-numpy>=1.26
-pillow>=10.0
-huggingface-hub>=0.25
-jsonschema>=4.0
+# Compatible ranges for the OpenAI front end and the CLI. install.sh and update.sh install the exact, tested set
+# in requirements.lock; this file is what `DANKATTN_DEPS=latest` installs and what the lock is regenerated from.
+fastapi>=0.115,<1
+uvicorn>=0.32,<1
+tokenizers>=0.20,<1
+jinja2>=3.1,<4
+numpy>=1.26,<3
+pillow>=10.0,<14
+huggingface-hub>=0.25,<3
+jsonschema>=4.0,<5
+# FastAPI's built-in telemetry breaks on opentelemetry-api 1.46.0 (released 2026-12-04): every request returns
+# HTTP 500 ("get_logger() takes 1 positional argument"). Lift once a FastAPI release supports it and the
+# selfcheck (server/selfcheck.py) passes.
+opentelemetry-api<1.46
