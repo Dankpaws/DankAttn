@@ -25,6 +25,8 @@ struct NgramTable {
   void rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* frag) const;
   // Same rows written at rows row0.. of a frag the caller has zeroed (row0 + M <= 16).
   void rows_frag_at(const std::vector<uint32_t>& hist, uint32_t M, uint32_t row0, uint16_t* frag) const;
+  // Plain [M][heads * dim] bf16 rows (what the f32 and frag forms are built from).
+  void rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* out) const;
   // Plain [M][heads * dim] f32 rows (tests).
   void rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* out) const;
 };

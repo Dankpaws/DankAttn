@@ -1,5 +1,6 @@
 #include "ngram.h"
 #import <Foundation/Foundation.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <fcntl.h>
@@ -96,7 +97,7 @@ void NgramTable::cache_put(uint64_t row, const uint16_t* src) const {
   seq->store(next, std::memory_order_release);
 }
 
-void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* out) const {
+void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* out) const {
   const uint32_t heads = (ngram_size - 1) * heads_per, words = dim / 8, groups = dim / group;
   const size_t n = hist.size();
   // hash every (row, head) first, then fetch the rows concurrently: each fetch is a random
@@ -124,51 +125,93 @@ void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* 
       }
     }
   }
-  // Check lock-free RAM row cache first; only madvise/fetch misses from SSD.
-  std::vector<size_t> misses;
-  misses.reserve(rowid.size());
-  std::vector<uint16_t> tmp(dim);
-  for (size_t i = 0; i < rowid.size(); i++) {
-    if (cache_mask && cache_get(rowid[i], tmp.data())) {
-      float* dst = out + (i / heads) * heads * dim + (i % heads) * dim;
-      for (uint32_t k = 0; k < dim; k++) dst[k] = bf2f(tmp[k]);
-    } else {
-      misses.push_back(i);
-    }
+  const size_t NR = rowid.size();
+  // the lock-free RAM row cache first (in parallel blocks); only misses go to the table
+  std::vector<uint8_t> miss(NR, 0);
+  constexpr size_t BLK = 512;
+  const size_t nblk = (NR + BLK - 1) / BLK;
+  uint8_t* missp = miss.data();
+  const uint64_t* rid = rowid.data();
+  if (cache_mask) {
+    dispatch_apply(nblk, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t b) {
+      for (size_t i = b * BLK, e = std::min(NR, i + BLK); i < e; i++)
+        if (!cache_get(rid[i], out + i * dim)) missp[i] = 1;
+    });
+  } else {
+    memset(missp, 1, NR);
   }
+  std::vector<size_t> misses;
+  misses.reserve(NR);
+  for (size_t i = 0; i < NR; i++)
+    if (missp[i]) misses.push_back(i);
   if (misses.empty()) return;
   // OPUS_NG_WILLNEED=0 turns it off. Ask for every page the missed rows touch before reading any.
-  static const bool willneed = !(getenv("OPUS_NG_WILLNEED") && !atoi(getenv("OPUS_NG_WILLNEED")));
-  if (willneed) {
+  // OPUS_NG_WILLNEED=2 forces it on every call (the pre-2026-12-04 behaviour); default 1 is adaptive: a mincore
+  // probe of up to 64 missed rows' code pages skips the advice when >= 90% are already resident, where it only
+  // costs syscalls (warm 8K prefill: first-chunk fetch 30-40 ms with it, 4 ms without, measured 2026-12-04).
+  static const int willneed_mode = getenv("OPUS_NG_WILLNEED") ? atoi(getenv("OPUS_NG_WILLNEED")) : 1;
+  bool willneed = willneed_mode != 0;
+  if (willneed_mode == 1) {
     const uintptr_t pg = uintptr_t(getpagesize());
-    for (const size_t i : misses) {
-      const uint64_t row = rowid[i];
+    const size_t step = std::max<size_t>(1, misses.size() / 64);
+    unsigned probed = 0, resident = 0;
+    for (size_t k = 0; k < misses.size() && probed < 64; k += step, probed++) {
+      const uint64_t row = rowid[misses[k]];
       const Shard& S = shards[row / rows_per_shard];
-      const uint64_t o = row % rows_per_shard;
-      const uint8_t* ps[3] = {S.w + o * words * 4, S.s + o * groups * 2, S.b + o * groups * 2};
-      for (const uint8_t* a : ps) madvise((void*)(uintptr_t(a) & ~(pg - 1)), pg, MADV_WILLNEED);
+      char v = 0;
+      if (mincore((void*)(uintptr_t(S.w + (row % rows_per_shard) * words * 4) & ~(pg - 1)), pg, &v) == 0 && (v & MINCORE_INCORE))
+        resident++;
     }
+    willneed = resident * 10 < probed * 9;
+  }
+  if (willneed) {
+    // One madvise per distinct page, issued from parallel workers: a 2,048-row prefill chunk misses ~32K rows,
+    // and ~98K serial syscalls cost 25-30 ms even with every page resident (measured 2026-12-04, M5 Ultra), on
+    // the first chunk's critical path. Pages are deduplicated within a block (sorted), which removes most of the
+    // scale/bias pages (a 16 KB page holds ~1,600 rows' scales).
+    const uintptr_t pg = uintptr_t(getpagesize());
+    const size_t NM = misses.size();
+    constexpr size_t MB = 1024;
+    const Shard* sh = shards.data();
+    const uint64_t rps = rows_per_shard;
+    const size_t* mq = misses.data();
+    auto advise = ^(size_t b) {
+      std::vector<uintptr_t> pages;
+      pages.reserve(MB * 3);
+      for (size_t k = b * MB, e = std::min(NM, k + MB); k < e; k++) {
+        const uint64_t row = rid[mq[k]];
+        const Shard& S = sh[row / rps];
+        const uint64_t o = row % rps;
+        pages.push_back(uintptr_t(S.w + o * words * 4) & ~(pg - 1));
+        pages.push_back(uintptr_t(S.s + o * groups * 2) & ~(pg - 1));
+        pages.push_back(uintptr_t(S.b + o * groups * 2) & ~(pg - 1));
+      }
+      std::sort(pages.begin(), pages.end());
+      uintptr_t last = 0;
+      for (const uintptr_t a : pages)
+        if (a != last) { madvise((void*)a, pg, MADV_WILLNEED); last = a; }
+    };
+    const size_t nb = (NM + MB - 1) / MB;
+    if (nb <= 1) advise(0);
+    else dispatch_apply(nb, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), advise);
   }
   // OPUS_NG_SERIAL=n: fetch serially when there are at most n rows
   static const size_t serial_max = getenv("OPUS_NG_SERIAL") ? size_t(atoll(getenv("OPUS_NG_SERIAL"))) : 0;
+  const size_t* mp = misses.data();
   auto fetch = ^(size_t mi) {
-    const size_t i = misses[mi];
-    const uint64_t row = rowid[i];
+    const size_t i = mp[mi];
+    const uint64_t row = rid[i];
     const Shard& S = shards[row / rows_per_shard];
     const uint64_t o = row % rows_per_shard;
     const uint32_t* w = (const uint32_t*)(S.w + o * words * 4);
     const uint16_t* sc = (const uint16_t*)(S.s + o * groups * 2);
     const uint16_t* bi = (const uint16_t*)(S.b + o * groups * 2);
-    float* dst = out + (i / heads) * heads * dim + (i % heads) * dim;
-    uint16_t row_bf[512];
-    const bool can_cache = cache_mask && dim <= 512u;
+    uint16_t* dst = out + i * dim;
     for (uint32_t k = 0; k < dim; k++) {
       const uint32_t qv = (w[k / 8] >> (4 * (k % 8))) & 15u;
-      const uint16_t bv = f2bf(bf2f(sc[k / group]) * float(qv) + bf2f(bi[k / group]));
-      if (can_cache) row_bf[k] = bv;
-      dst[k] = bf2f(bv);
+      dst[k] = f2bf(bf2f(sc[k / group]) * float(qv) + bf2f(bi[k / group]));
     }
-    if (can_cache) cache_put(row, row_bf);
+    if (cache_mask) cache_put(row, dst);
   };
   if (misses.size() <= serial_max * heads)
     for (size_t mi = 0; mi < misses.size(); mi++) fetch(mi);
@@ -176,31 +219,46 @@ void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* 
     dispatch_apply(misses.size(), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), fetch);
 }
 
+void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* out) const {
+  const size_t n = size_t(M) * (ngram_size - 1) * heads_per * dim;
+  std::vector<uint16_t> rows(n);
+  rows_bf16(hist, M, rows.data());
+  for (size_t i = 0; i < n; i++) out[i] = bf2f(rows[i]);
+}
+
+// rows [M][K] bf16 -> the matmul left-operand fragment layout at rows row0.. (16-row tiles, in parallel)
+static void scatter_frag(const uint16_t* rows, uint32_t M, uint32_t K, uint32_t row0, uint16_t* frag) {
+  const uint32_t t0 = row0 >> 4, t1 = (row0 + M + 15) >> 4;
+  dispatch_apply(t1 - t0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t ti) {
+    const uint32_t mt = t0 + uint32_t(ti);
+    const uint32_t ma = std::max(row0, mt << 4), mb = std::min(row0 + M, (mt + 1) << 4);
+    for (uint32_t m = ma; m < mb; m++) {
+      const uint16_t* src = rows + size_t(m - row0) * K;
+      const uint32_t mm = m & 15;
+      for (uint32_t k = 0; k < K; k++) {
+        const uint32_t kk = k & 31;
+        const uint32_t l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
+        const uint32_t i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
+        frag[(size_t(m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i] = src[k];
+      }
+    }
+  });
+}
+
 void NgramTable::rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* frag) const {
   const uint32_t K = (ngram_size - 1) * heads_per * dim;
-  std::vector<float> rows(size_t(M) * K);
-  rows_f32(hist, M, rows.data());
-  memset(frag, 0, size_t((M + 15) / 16 * 16) * K * 2);
-  for (uint32_t m = 0; m < M; m++)
-    for (uint32_t k = 0; k < K; k++) {
-      const uint32_t kk = k & 31, mm = m & 15;
-      const uint32_t l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
-      const uint32_t i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-      frag[((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i] = f2bf(rows[size_t(m) * K + k]);
-    }
+  std::vector<uint16_t> rows(size_t(M) * K);
+  rows_bf16(hist, M, rows.data());
+  // the padding rows of the last 16-row tile stay zero
+  if (M % 16) memset(frag + size_t(M / 16) * 16 * K, 0, size_t(16) * K * 2);
+  scatter_frag(rows.data(), M, K, 0, frag);
 }
 
 void NgramTable::rows_frag_at(const std::vector<uint32_t>& hist, uint32_t M, uint32_t row0, uint16_t* frag) const {
   const uint32_t K = (ngram_size - 1) * heads_per * dim;
-  std::vector<float> rows(size_t(M) * K);
-  rows_f32(hist, M, rows.data());
-  for (uint32_t r = 0; r < M; r++)
-    for (uint32_t k = 0; k < K; k++) {
-      const uint32_t m = row0 + r, kk = k & 31, mm = m & 15;
-      const uint32_t l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
-      const uint32_t i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-      frag[((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i] = f2bf(rows[size_t(r) * K + k]);
-    }
+  std::vector<uint16_t> rows(size_t(M) * K);
+  rows_bf16(hist, M, rows.data());
+  scatter_frag(rows.data(), M, K, row0, frag);
 }
 
 }  // namespace opus
