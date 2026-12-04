@@ -755,16 +755,19 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
   threadgroup float Sp[4][16][32];
   const uint row = g.x, kvh = g.y, G = a.nh / a.nkv;
   const uint pos = a.p0 + row;
-  const uint k = a.budget / a.ratio;
-  const bool all = nsel[row] == 0xFFFFFFFFu;
+  const bool r4 = (a.ratio == 4u);
+  const uint k = r4 ? (a.budget >> 2) : (a.budget / a.ratio);
+  const bool all = ((r4 ? ((pos + 1) >> 2) : ((pos + 1) / a.ratio)) <= k) || (nsel[row] == 0xFFFFFFFFu);
   const uint nb_sel = all ? 0 : nsel[row];
-  const uint tail0 = ((pos + 1) / a.ratio) * a.ratio;
-  const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
+  const uint nb_tok = r4 ? (nb_sel << 2) : (nb_sel * a.ratio);
+  const uint tail0 = r4 ? ((pos + 1) & ~3u) : (((pos + 1) / a.ratio) * a.ratio);
+  const uint ntok = all ? pos + 1 : nb_tok + (pos + 1 - tail0);
   const float scale = rsqrt(float(HD));
+  const size_t sel_row = size_t(row) * k;
   auto tokof = [&](uint j) -> uint {
     if (all) return j;
-    if (j < nb_sel * a.ratio) return sel[size_t(row) * k + j / a.ratio] * a.ratio + j % a.ratio;
-    return tail0 + (j - nb_sel * a.ratio);
+    if (j < nb_tok) return r4 ? ((sel[sel_row + (j >> 2)] << 2) | (j & 3u)) : (sel[sel_row + j / a.ratio] * a.ratio + j % a.ratio);
+    return tail0 + (j - nb_tok);
   };
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
   constexpr auto desc =
@@ -835,12 +838,25 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = 0; i < 16; i++) Sp[sg][i][l] = cs[i];
+    if (nr == 1) {
+      for (int h = 0; h < 2; h++) for (int e = 0; e < 4; e++) { const int i = h * 8 + e; Sp[sg][i][l] = cs[i]; }
+    } else {
+      for (int i = 0; i < 16; i++) Sp[sg][i][l] = cs[i];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s[16];
-    for (int i = 0; i < 16; i++) {
-      const uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
-      s[i] = j < ntok ? (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale : -INFINITY;
+    if (nr == 1) {
+      for (int i = 0; i < 16; i++) s[i] = 0.0f;
+      for (int h = 0; h < 2; h++) for (int e = 0; e < 4; e++) {
+        const int i = h * 8 + e;
+        const uint j = j0 + n0 + e + 16 * h;
+        s[i] = j < ntok ? (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale : -INFINITY;
+      }
+    } else {
+      for (int i = 0; i < 16; i++) {
+        const uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
+        s[i] = j < ntok ? (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale : -INFINITY;
+      }
     }
     float c[2] = {0.0f, 0.0f};
     for (int r = 0; r < nr; r++) {
