@@ -25,6 +25,18 @@ class ClientGone(Exception):
     pass
 
 
+class ToolCallError(Exception):
+    """The model ended its turn with a tool call that can't be returned (code: incomplete_tool_call or
+    malformed_tool_call). Answered as a typed error, never as raw markup in content."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+    def body(self):
+        return {"message": str(self), "type": "server_error", "param": None, "code": self.code}
+
+
 class _GenerationTag(jinja2.ext.Extension):
     """transformers' {% generation %} ... {% endgeneration %} (assistant-mask marker, Qwen4 templates):
     renders its body unchanged."""
@@ -646,20 +658,47 @@ class EngineProc:
 
 
 class Splitter:
-    """Incremental detokeniser that routes text inside thinking tags to reasoning."""
+    """Incremental detokeniser that routes text inside thinking tags to reasoning.
+
+    With `think_close_id`, only that control token ends the reasoning: `</think>` spelled in ordinary
+    tokens (the model quoting it) stays reasoning text. Without it the text `think_close` ends it."""
 
     CTX = 6
 
-    def __init__(self, tok, thinking, think_close, strip_tokens=()):
+    def __init__(self, tok, thinking, think_close, strip_tokens=(), think_close_id=None, markers=None):
         self.tok = tok
         self.think_close = think_close
+        self.think_close_id = think_close_id
+        # control token id -> text that stands for it in content (Qwen4 tool-call delimiters)
+        self.markers = markers or {}
         self.strip_tokens = strip_tokens
         self.ids, self.think = [], thinking
         self.prefix, self.read = 0, 0
         self.reasoning, self.content = "", ""
         self.n_reasoning = 0
 
+    def _flush_at(self, t):
+        """Text still held before control token t (an incomplete UTF-8 tail); decoding restarts after t."""
+        before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
+        text = self.tok.decode(self.ids[self.prefix:], skip_special_tokens=False)
+        self.ids.append(t)
+        self.prefix = self.read = len(self.ids)
+        return text[len(before):] if len(text) > len(before) else ""
+
     def push(self, t):
+        if self.think and self.think_close_id is not None and t == self.think_close_id:
+            r = self._flush_at(t)
+            self.n_reasoning += 1
+            self.think = False
+            self.reasoning += r
+            return r, ""
+        if not self.think and t in self.markers:
+            c = self._flush_at(t)
+            for s in self.strip_tokens:
+                c = c.replace(s, "")
+            c += self.markers[t]
+            self.content += c
+            return "", c
         self.ids.append(t)
         self.n_reasoning += self.think
         before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
@@ -671,6 +710,9 @@ class Splitter:
         self.prefix = max(0, self.read - self.CTX)
         r = c = ""
         while new:
+            if self.think and self.think_close_id is not None:
+                r += new
+                break
             if self.think:
                 i = new.find(self.think_close)
                 if i < 0:
@@ -770,6 +812,10 @@ def error_response(msg):
         return unavailable(msg)
     status, err = api_error(msg)
     return JSONResponse({"error": err}, status_code=status)
+
+
+def tool_call_error(e: ToolCallError):
+    return JSONResponse({"error": e.body()}, status_code=500)
 
 
 def bad_request(msg):
@@ -945,7 +991,11 @@ class Watch:
 
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
-                           extra_model_fields=None):
+                           extra_model_fields=None, encode_fn=None):
+    # encode_fn(body) -> prompt ids, for front ends that build prompts in token space (Qwen4);
+    # default: tokenize render_fn's string
+    if encode_fn is None:
+        encode_fn = lambda body: tok.encode(render_fn(body), add_special_tokens=False).ids
     # Upper bound for client-supplied token IDs (/v1/completions); the engines check against their own vocab too.
     try:
         vocab_n = int(tok.get_vocab_size(with_added_tokens=True))
@@ -1041,14 +1091,14 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
             return bad_request("messages must be a non-empty list")
         try:
-            ids = await asyncio.to_thread(lambda: tok.encode(render_fn(body), add_special_tokens=False).ids)
+            ids = await asyncio.to_thread(encode_fn, body)
         except BadRequest as e:
             return bad_request(str(e))
         except jinja2.exceptions.TemplateError as e:
             return bad_request(f"chat template: {e}")
         return {"tokens": ids, "count": len(ids), "max_model_len": cap}
 
-    register_anthropic_routes(app, model_id, render_fn, tok, json_body, payload_too_large, PayloadTooLarge)
+    register_anthropic_routes(app, model_id, render_fn, tok, json_body, payload_too_large, PayloadTooLarge, encode_fn)
     register_responses_routes(app, model_id, json_body, payload_too_large, PayloadTooLarge)
 
     @app.post("/v1/completions")
@@ -1867,9 +1917,20 @@ async def run_chat_completion(
     tool_lookback: int = 24,
     tool_stream_parser=None,
     stream_usage_mode: str | None = None,
+    tools_take_truncated: bool = False,
 ):
-    """Shared streaming and non-streaming OpenAI chat completion driver."""
+    """Shared streaming and non-streaming OpenAI chat completion driver.
+
+    parse_tools_fn() -> (content, calls) may raise ToolCallError (answered as a typed error); with
+    tools_take_truncated it is called as parse_tools_fn(truncated=...), truncated meaning the reply
+    was cut (max_tokens, capacity or a stop string) rather than ended by the model."""
     watch = Watch(q, request)
+
+    def run_parse(item, cut):
+        if not tools_take_truncated:
+            return parse_tools_fn()
+        truncated = bool(cut or item.get("length") or item.get("generated", 0) >= max_new)
+        return parse_tools_fn(truncated=truncated)
     max_stop_len = max((len(s) for s in stop_strs), default=0)
     if stream_usage_mode is None:
         try:
@@ -1938,7 +1999,12 @@ async def run_chat_completion(
                                 yield make_sse_usage_chunk(rid, created, model_id, u)
                             yield "data: [DONE]\n\n"
                             break
-                        _, calls = parse_tools_fn()
+                        try:
+                            _, calls = run_parse(item, False)
+                        except ToolCallError as e:
+                            yield "data: " + json.dumps({"error": e.body()}, ensure_ascii=False) + "\n\n"
+                            done = True
+                            break
                         if calls:
                             if tool_strip_re is not None:
                                 rest = tool_strip_re.sub("", held).strip()
@@ -1948,7 +2014,9 @@ async def run_chat_completion(
                                 yield chunk({"content": held})
                             yield chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]})
                         elif held:
-                            yield chunk({"content": held})
+                            rest = tool_strip_re.sub("", held) if (tool_strip_re is not None and in_tool_call) else held
+                            if rest:
+                                yield chunk({"content": rest})
                         yield chunk({}, finish_reason_of(item, calls, max_new), inline_u)
                         if stream_usage_mode == "separate":
                             yield make_sse_usage_chunk(rid, created, model_id, u)
@@ -1994,7 +2062,7 @@ async def run_chat_completion(
                                 continue
                         if not in_tool_call:
                             keep = 0
-                            if tool_start and use_tools and "<" in held[-tool_lookback:]:
+                            if tool_start and use_tools and tool_lookback > 0 and "<" in held[-tool_lookback:]:
                                 keep = max(keep, len(held) - held.rfind("<"))
                             if max_stop_len > 1:
                                 keep = max(keep, max_stop_len - 1)
@@ -2037,7 +2105,10 @@ async def run_chat_completion(
         eng.cancel(eid)
         raise
 
-    content, calls = parse_tools_fn()
+    try:
+        content, calls = run_parse(item, stopped_by_str)
+    except ToolCallError as e:
+        return tool_call_error(e)
     rf = parse_response_format(body)
     schema_meta = None
     if rf and content:

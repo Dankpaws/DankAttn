@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Fix: Qwen4 message text could become control tokens
+The Qwen4 front end rendered the chat template to one string and tokenized it, so `<think>`, `</think>`,
+`<tool_call>` or `<|im_end|>` written in a user message, a tool result or a fetched web page became the real
+control token: text could end the reasoning block, forge a tool call or open a new turn. Qwen4 packs now build
+prompts in token space with Qwen's reference encoder (`server/qwen4_encoding.py`, vendored from
+`Qwen/Qwen4-35B-A3B`, Apache-2.0): only protocol scaffolding can produce control tokens. Ordinary conversations
+encode to exactly the same token ids as before. `DANKATTN_QWEN4_ENCODER=0` restores the template path.
+
+### Qwen4 tool calls and API parity
+- **Tool calls are delimited by the `<tool_call>` control tokens only**, so a model quoting the tag in prose stays
+  text. Arguments are decoded against the tool's JSON Schema: a `string` parameter keeps its text (`"2024"` no
+  longer arrives as the number 2024). CRLF line ends are accepted and a missing or misspelled `</parameter>` is
+  repaired.
+- **Broken tool calls fail closed:** an unfinished or unreadable call is never returned as raw markup in `content`.
+  If the model ended its turn, the request fails with a typed error (`incomplete_tool_call` /
+  `malformed_tool_call`; HTTP 500, or an error event when streaming) so agents can retry; if `max_tokens` cut it,
+  the reply keeps the text before the call with `finish_reason: "length"`.
+- **Reasoning controls:** `reasoning_effort` accepts `max`/`ultra` (→ `xhigh`), `medium` (→ `high`), `minimal`
+  (→ `low`) and `none` (→ `off`); `thinking: {"type": "disabled"}` turns thinking off; a contradictory pair
+  (`enable_thinking: false` with an effort) is a 400. `chat_template_kwargs.preserve_thinking` is honored.
+- **Anthropic `/v1/messages`:** `thinking: {type: "disabled"}` now turns Qwen4 thinking off, `output_config.effort`
+  sets the reasoning effort, and assistant `thinking` blocks sent back in the history are kept as reasoning.
+- Reasoning ends only at the `</think>` control token.
+
+No engine, kernel or model pack changes: update and restart the server.
+
 ## v2026.12.04.1
 
 ### Fix: fresh installs answered HTTP 500 to every request
