@@ -257,7 +257,7 @@ struct Model {
       df2_ids = nil, df2_h = nil, df2_h_norm = nil, df2_dyn = nil, df2_qkv = nil, df2_Q = nil,
       df2_K_blk = nil, df2_V_blk = nil, df2_o_frag = nil, df2_o_out = nil, df2_gu_frag = nil,
       df2_dn_out = nil, df2_apart = nil, df2_tmp = nil, df2_hsel = nil, df2_pv = nil, df2_pi = nil,
-      df2_tv = nil, df2_ti = nil;
+      df2_tv = nil, df2_ti = nil, df2_sel_dbg = nil;
   void encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0);
   void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma);
   void df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms = nullptr);

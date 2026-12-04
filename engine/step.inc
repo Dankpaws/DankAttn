@@ -1787,6 +1787,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma) {
     [e setBuffer:df2_sel_succ_cb.b offset:df2_sel_succ_cb.off atIndex:4];
     [e setBuffer:amax_i offset:0 atIndex:5];
     [e setBytes:&sa length:sizeof sa atIndex:6];
+    [e setBuffer:df2_sel_dbg offset:0 atIndex:7];
     [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
@@ -2348,6 +2349,25 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     const uint32_t nt = g[a];
     if (st) st->accepted += a;
+    static const bool dconf = getenv("OPUS_DCONF") != nullptr;
+    if (dconf && has_df2 && df2_has_sel) {
+      // per draft position p <= a (its predecessor was right, so the selector was conditioned correctly):
+      // softmax prob of the pick over the 16 selector scores, margin to the runner-up, and the rank of the
+      // target's token among the candidates by score (-1: not among the 16)
+      const float* sd = (const float*)df2_sel_dbg.contents;
+      const uint32_t* ci = (const uint32_t*)df2_ti.contents;
+      for (uint32_t p = 0; p < K && p <= a && p < jd + 1; p++) {
+        const float* s = sd + p * 17;
+        const uint32_t pick = uint32_t(s[16]);
+        float mx = -1e30f, sec = -1e30f, z = 0.0f;
+        for (int k = 0; k < 16; k++) mx = std::max(mx, s[k]);
+        for (int k = 0; k < 16; k++) { z += expf(s[k] - mx); if (k != int(pick)) sec = std::max(sec, s[k]); }
+        int rank = -1;
+        for (int k = 0; k < 16; k++)
+          if (ci[p * 16 + k] == g[p]) { rank = 0; for (int j = 0; j < 16; j++) rank += s[j] > s[k]; }
+        fprintf(stderr, "DCONF %u %u %.5f %.4f %d %d\n", p, a, expf(s[pick] - mx) / z, s[pick] - sec, rank, int(p < a));
+      }
+    }
     if (trace) {
       std::string pat;
       for (uint32_t i = 0; i < E; i++) pat += src[i] == 0 ? 'm' : src[i] == 1 ? 'L' : 'b';

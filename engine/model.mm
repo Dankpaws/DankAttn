@@ -833,6 +833,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         df2_pi = C.buf(B * 64u * 16u * 4);
         df2_tv = C.buf(B * 16u * 4);
         df2_ti = C.buf(B * 16u * 4);
+        df2_sel_dbg = C.buf(B * 17u * 4);
       }
       fprintf(stderr, "opus: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
               df2_nL, df2_block, df2_window, n_taps, int(df2_has_sel), has_sub_head ? "sub" : (has_draft_head ? "w4" : "lm_head"));

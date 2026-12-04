@@ -533,6 +533,7 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
                        device const bfloat* succ_cb [[buffer(4)]],
                        device uint* draft_out [[buffer(5)]],
                        constant Df2SelArgs& a [[buffer(6)]],
+                       device float* sel_dbg [[buffer(7)]],  // [p][17]: 16 selector scores, then the pick
                        uint tid [[thread_index_in_threadgroup]]) {
   threadgroup float sm[8];
   threadgroup float scores[16];
@@ -573,6 +574,8 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
         }
       }
       const uint tok = cand_ids[size_t(p) * 16u + pick];
+      for (uint k = 0u; k < 16u; k++) sel_dbg[p * 17u + k] = scores[k];
+      sel_dbg[p * 17u + 16u] = float(pick);
       draft_out[p] = tok;
       prev_tok = tok;
     }
