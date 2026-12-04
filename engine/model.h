@@ -146,8 +146,9 @@ struct Model {
   uint64_t ple_wait = 0, ple_counter = 0;  // > 0: wait for ple_event >= ple_wait before PLE
   id<MTLComputePipelineState> k_qsa_scores;
   uint32_t hct = 256;
-  id<MTLComputePipelineState> k_gdn_pre, k_gdn_scan, k_gdn_post;
+  id<MTLComputePipelineState> k_gdn_pre, k_gdn_scan, k_gdn_post, k_gdn_chunk_wy, k_gdn_chunk_recur;
   id<MTLBuffer> g_qn, g_kn, g_vv, g_o, g_bd;
+  id<MTLBuffer> g_w, g_u, g_ks, g_qs, g_p, g_gc;
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
   id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2][2];  // epi3: [w8 experts][gs64]
   id<MTLComputePipelineState> k_mmp[2][2][3];  // prefill dense matmul [w4][gs64][epi]

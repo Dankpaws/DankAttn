@@ -494,6 +494,38 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
   [e setBuffer:g_bd offset:0 atIndex:8];
   [e setBytes:&ga length:sizeof ga atIndex:9];
   [e dispatchThreadgroups:MTLSizeMake(M, nv, 1) threadsPerThreadgroup:MTLSizeMake(dv, 1, 1)];
+  static const bool use_gdn_chunk = !(getenv("OPUS_GDN_CHUNK") && atoi(getenv("OPUS_GDN_CHUNK")) == 0);
+  if (use_gdn_chunk && k_gdn_chunk_wy && M >= 64) {
+    const uint32_t nch = (M + 31u) / 32u;
+    e = rc.op("gdn.wy");
+    [e setComputePipelineState:k_gdn_chunk_wy];
+    [e setBuffer:g_qn offset:0 atIndex:0];
+    [e setBuffer:g_kn offset:0 atIndex:1];
+    [e setBuffer:g_vv offset:0 atIndex:2];
+    [e setBuffer:g_bd offset:0 atIndex:3];
+    [e setBuffer:g_w offset:0 atIndex:4];
+    [e setBuffer:g_u offset:0 atIndex:5];
+    [e setBuffer:g_ks offset:0 atIndex:6];
+    [e setBuffer:g_qs offset:0 atIndex:7];
+    [e setBuffer:g_p offset:0 atIndex:8];
+    [e setBuffer:g_gc offset:0 atIndex:9];
+    [e setBytes:&ga length:sizeof ga atIndex:10];
+    [e dispatchThreadgroups:MTLSizeMake(nch, nv, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    e = rc.op("gdn.recur");
+    [e setComputePipelineState:k_gdn_chunk_recur];
+    [e setBuffer:gi offset:0 atIndex:0];
+    [e setBuffer:l.convh offset:0 atIndex:1];
+    [e setBuffer:l.S offset:0 atIndex:2];
+    [e setBuffer:g_w offset:0 atIndex:3];
+    [e setBuffer:g_u offset:0 atIndex:4];
+    [e setBuffer:g_ks offset:0 atIndex:5];
+    [e setBuffer:g_qs offset:0 atIndex:6];
+    [e setBuffer:g_p offset:0 atIndex:7];
+    [e setBuffer:g_gc offset:0 atIndex:8];
+    [e setBuffer:g_o offset:0 atIndex:9];
+    [e setBytes:&ga length:sizeof ga atIndex:10];
+    [e dispatchThreadgroups:MTLSizeMake(nv, dv / 32, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  } else {
   e = rc.op("gdn.scan");
   [e setComputePipelineState:k_gdn_scan];
   [e setBuffer:gi offset:0 atIndex:0];
@@ -506,6 +538,7 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
   [e setBuffer:g_o offset:0 atIndex:7];
   [e setBytes:&ga length:sizeof ga atIndex:8];
   [e dispatchThreadgroups:MTLSizeMake(nv, dv / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  }
   if (ga.mode == 2) return;
   e = rc.op("gdn.post");
   [e setComputePipelineState:k_gdn_post];

@@ -1,0 +1,407 @@
+// Chunked WY-representation Gated DeltaNet prefill kernels for Apple Silicon Metal 4 (M5 NAX).
+// Mathematically identical to token-by-token gdn_scan (C=32 tokens/chunk, dk == dv == 128):
+//   Pass 1 (gdn_chunk_wy): parallel over (chunk, head), 64 threads (2 SGs) — uses NAX matmul2d
+//     for K@K^T, Q@K^T, W=T@(beta*exp(G)*K), U=T@(beta*V), and emits chunk-contiguous bf16 tiles.
+//   Pass 2 (gdn_chunk_recur): parallel over (head, dv/32), 64 threads (2 SGs) — keeps S[32][128]
+//     in threadgroup memory across all chunks with vectorized bfloat4 loads + NAX matmul2d.
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct GdnArgs {
+  uint M, split, N;
+  uint nk, nv, dk, dv;
+  uint conv_par;
+  uint mode;
+  uint row0;
+};
+
+static inline float psum(device const float* y, uint split, uint M, uint N, uint m, uint n) {
+  float s = 0.0f;
+  for (uint p = 0; p < split; p++) s += y[(size_t(p) * M + m) * N + n];
+  return s;
+}
+
+// Pass 1: Grid (nchunks, nv, 1), TG (64, 1, 1) = 2 simdgroups.
+kernel void gdn_chunk_wy(device const float* qn [[buffer(0)]],
+                         device const float* kn [[buffer(1)]],
+                         device const float* vv [[buffer(2)]],
+                         device const float* bd [[buffer(3)]],
+                         device bfloat* g_w [[buffer(4)]],
+                         device bfloat* g_u [[buffer(5)]],
+                         device bfloat* g_ks [[buffer(6)]],
+                         device bfloat* g_qs [[buffer(7)]],
+                         device bfloat* g_p [[buffer(8)]],
+                         device float* g_gc [[buffer(9)]],
+                         constant GdnArgs& a [[buffer(10)]],
+                         uint2 g [[threadgroup_position_in_grid]],
+                         ushort t [[thread_index_in_threadgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort l [[thread_index_in_simdgroup]]) {
+  constexpr uint C = 32u, D = 128u;
+  const uint ch = g.x, hv = g.y;
+  const uint nchunks = (a.M + C - 1u) / C;
+  const uint r0 = ch * C;
+  const uint L = min(C, a.M - r0);
+
+  threadgroup bfloat K_s[C][D];      // 8 KB
+  threadgroup bfloat Q_s[C][D];      // 8 KB (also reused as BV_t[D][C] for U = T @ BV)
+  threadgroup float M_s[C][C];       // 4 KB
+  threadgroup float T_s[C][C];       // 4 KB
+  threadgroup float beta_s[C];
+  threadgroup float gcum_s[C];
+
+  // Load beta and log(decay)
+  if (t < C) {
+    if (t < L) {
+      const size_t bi = (size_t(r0 + t) * a.nv + hv) * 2u;
+      beta_s[t] = bd[bi];
+      gcum_s[t] = log(max(bd[bi + 1u], 1e-30f));
+    } else {
+      beta_s[t] = 0.0f;
+      gcum_s[t] = 0.0f;
+    }
+  }
+  // Load K_s and Q_s as bfloat (64 threads x 2 floats/row = 128 dims via float2)
+  const uint d0_t = uint(t) * 2u;
+  for (uint i = 0u; i < C; i++) {
+    if (i < L) {
+      const size_t base = (size_t(r0 + i) * a.nv + hv) * D + d0_t;
+      const float2 kv = *(device const float2*)(kn + base);
+      const float2 qv = *(device const float2*)(qn + base);
+      K_s[i][d0_t + 0u] = bfloat(kv.x); K_s[i][d0_t + 1u] = bfloat(kv.y);
+      Q_s[i][d0_t + 0u] = bfloat(qv.x); Q_s[i][d0_t + 1u] = bfloat(qv.y);
+    } else {
+      K_s[i][d0_t + 0u] = bfloat(0.0f); K_s[i][d0_t + 1u] = bfloat(0.0f);
+      Q_s[i][d0_t + 0u] = bfloat(0.0f); Q_s[i][d0_t + 1u] = bfloat(0.0f);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Prefix sum of gcum_s (32 elements)
+  if (t == 0u) {
+    float acc = 0.0f;
+    for (uint i = 0u; i < L; i++) { acc += gcum_s[i]; gcum_s[i] = acc; }
+    for (uint i = L; i < C; i++) gcum_s[i] = acc;
+    g_gc[size_t(hv) * nchunks + ch] = exp(acc);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto c_kk = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto c_qk = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+
+  const uint sg_row0 = sg * 16u;
+  for (int i = 0; i < 16; i++) { c_kk[i] = 0.0f; c_qk[i] = 0.0f; }
+
+  // 1. NAX matmul2d: K @ K^T and Q @ K^T simultaneously (shares wb = K^T!)
+  for (uint kb = 0u; kb < 4u; kb++) {
+    const uint dk0 = kb * 32u;
+    // wb = K_s[0..31][dk0..+32]
+    for (int hh = 0; hh < 2; hh++)
+      for (int qq = 0; qq < 4; qq++) {
+        const uint row_k = m0 + 8u * qq, col_k = dk0 + n0 + 16u * hh;
+        const bfloat4 v4 = *(threadgroup const bfloat4*)(&K_s[row_k][col_k]);
+        wb[hh * 16 + qq * 4 + 0] = v4.x; wb[hh * 16 + qq * 4 + 1] = v4.y;
+        wb[hh * 16 + qq * 4 + 2] = v4.z; wb[hh * 16 + qq * 4 + 3] = v4.w;
+      }
+    // xa = K_s[sg_row0..+16][dk0..+32] -> c_kk += K @ K^T
+    for (int h = 0; h < 2; h++)
+      for (int r = 0; r < 2; r++) {
+        const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+        const bfloat4 v4 = *(threadgroup const bfloat4*)(&K_s[rr][kk]);
+        xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+        xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+      }
+    op.run(xa, wb, c_kk);
+    // xa = Q_s[sg_row0..+16][dk0..+32] -> c_qk += Q @ K^T
+    for (int h = 0; h < 2; h++)
+      for (int r = 0; r < 2; r++) {
+        const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+        const bfloat4 v4 = *(threadgroup const bfloat4*)(&Q_s[rr][kk]);
+        xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+        xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+      }
+    op.run(xa, wb, c_qk);
+  }
+
+  // Write M_s (strictly lower triangular) and g_p (lower triangular including diagonal)
+  const size_t p_base = (size_t(hv) * nchunks + ch) * C * C;
+  for (int i = 0; i < 16; i++) {
+    const uint rr = sg_row0 + m0 + 8u * ((i >> 2) & 1);
+    const uint jj = n0 + (i & 3) + 16u * (i >> 3);
+    const float gdiff = (jj <= rr && rr < L) ? exp(gcum_s[rr] - gcum_s[jj]) : 0.0f;
+    M_s[rr][jj] = (jj < rr && rr < L) ? (beta_s[rr] * gdiff * c_kk[i]) : 0.0f;
+    T_s[rr][jj] = (rr == jj) ? 1.0f : 0.0f;
+    g_p[p_base + rr * C + jj] = (jj <= rr && rr < L) ? bfloat(gdiff * c_qk[i]) : bfloat(0.0f);
+  }
+
+  // Emit Q_scaled and K_scaled (transposed [D][C]) while we still have Q_s and K_s
+  const size_t hc_base = (size_t(hv) * nchunks + ch) * C * D;
+  const float g_end = gcum_s[L - 1u];
+  for (uint i = 0u; i < C; i++) {
+    const float eg = (i < L) ? exp(gcum_s[i]) : 0.0f;
+    const float ek = (i < L) ? exp(g_end - gcum_s[i]) : 0.0f;
+    g_qs[hc_base + i * D + d0_t + 0u] = bfloat(eg * float(Q_s[i][d0_t + 0u]));
+    g_qs[hc_base + i * D + d0_t + 1u] = bfloat(eg * float(Q_s[i][d0_t + 1u]));
+    g_ks[hc_base + (d0_t + 0u) * C + i] = bfloat(ek * float(K_s[i][d0_t + 0u]));
+    g_ks[hc_base + (d0_t + 1u) * C + i] = bfloat(ek * float(K_s[i][d0_t + 1u]));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 2. Forward substitution: T = (I + M)^-1 (unit lower triangular, 32 lanes parallel in j)
+  for (uint i = 1u; i < L; i++) {
+    if (t < i) {
+      float s = 0.0f;
+      for (uint m = t; m < i; m++) s = fma(M_s[i][m], T_s[m][t], s);
+      T_s[i][t] = -s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Scale T_s columns: Tb[i][j] = T_s[i][j] * beta[j], and Tbg[i][j] = Tb[i][j] * exp(G_j)
+  // Reuse M_s for Tbg and T_s for Tb!
+  for (uint idx = t; idx < C * C; idx += 64u) {
+    const uint i = idx >> 5, j = idx & 31u;
+    const float tb = (j <= i && i < L) ? (T_s[i][j] * beta_s[j]) : 0.0f;
+    T_s[i][j] = tb;
+    M_s[i][j] = tb * exp(gcum_s[j]);
+  }
+  // Load V into Q_s (reusing Q_s[C][D]!)
+  for (uint i = 0u; i < C; i++) {
+    if (i < L) {
+      const float2 vv2 = *(device const float2*)(vv + (size_t(r0 + i) * a.nv + hv) * D + d0_t);
+      Q_s[i][d0_t + 0u] = bfloat(vv2.x); Q_s[i][d0_t + 1u] = bfloat(vv2.y);
+    } else {
+      Q_s[i][d0_t + 0u] = bfloat(0.0f); Q_s[i][d0_t + 1u] = bfloat(0.0f);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 3. NAX matmul2d: W = M_s @ K_s and U = T_s @ V_s (each SG handles 16 rows x 128 dims = 4 tiles of 32 dims)
+  // Load xa_w = M_s[sg_row0..+16][0..31] and xa_u = T_s[sg_row0..+16][0..31] once!
+  auto xa_w = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa_u = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  for (int i = 0; i < 16; i++) {
+    const uint rr = sg_row0 + m0 + 8u * ((i >> 2) & 1);
+    const uint kk = n0 + (i & 3) + 16u * (i >> 3);
+    xa_w[i] = bfloat(M_s[rr][kk]);
+    xa_u[i] = bfloat(T_s[rr][kk]);
+  }
+  for (uint db = 0u; db < 4u; db++) {
+    const uint dk0 = db * 32u;
+    // W tile [16, 32]: wb[n=dk, k=tok] = K_s[tok][dk]
+    for (int i = 0; i < 16; i++) c_kk[i] = 0.0f;
+    for (int hh = 0; hh < 2; hh++)
+      for (int qq = 0; qq < 4; qq++) {
+        const uint dk = dk0 + m0 + 8u * qq, tok = n0 + 16u * hh;
+        for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = K_s[tok + e][dk];
+      }
+    op.run(xa_w, wb, c_kk);
+    for (int i = 0; i < 16; i++) {
+      const uint rr = sg_row0 + m0 + 8u * ((i >> 2) & 1);
+      const uint dk = dk0 + n0 + (i & 3) + 16u * (i >> 3);
+      g_w[hc_base + rr * D + dk] = bfloat(c_kk[i]);
+    }
+    // U tile [16, 32]: wb[n=dv, k=tok] = Q_s[tok][dv] (holding V)
+    for (int i = 0; i < 16; i++) c_qk[i] = 0.0f;
+    for (int hh = 0; hh < 2; hh++)
+      for (int qq = 0; qq < 4; qq++) {
+        const uint dk = dk0 + m0 + 8u * qq, tok = n0 + 16u * hh;
+        for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = Q_s[tok + e][dk];
+      }
+    op.run(xa_u, wb, c_qk);
+    for (int i = 0; i < 16; i++) {
+      const uint rr = sg_row0 + m0 + 8u * ((i >> 2) & 1);
+      const uint dk = dk0 + n0 + (i & 3) + 16u * (i >> 3);
+      g_u[hc_base + rr * D + dk] = bfloat(c_qk[i]);
+    }
+  }
+}
+
+// Pass 2: Grid (nv, dv/32, 1), TG (64, 1, 1) = 2 simdgroups.
+// Keeps S_tg[32][128] (float, 16 KB) in threadgroup memory across all chunks.
+// Uses vectorized bfloat4 loads + NAX matmul2d(16, 32, 32, false, true).
+kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
+                            device float* convh [[buffer(1)]],
+                            device float* S [[buffer(2)]],
+                            device const bfloat* g_w [[buffer(3)]],
+                            device const bfloat* g_u [[buffer(4)]],
+                            device const bfloat* g_ks [[buffer(5)]],
+                            device const bfloat* g_qs [[buffer(6)]],
+                            device const bfloat* g_p [[buffer(7)]],
+                            device const float* g_gc [[buffer(8)]],
+                            device float* oraw [[buffer(9)]],
+                            constant GdnArgs& a [[buffer(10)]],
+                            uint2 g [[threadgroup_position_in_grid]],
+                            ushort t [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort l [[thread_index_in_simdgroup]]) {
+  constexpr uint C = 32u, D = 128u;
+  const uint hv = g.x, c0 = g.y * 32u;
+  const uint nchunks = (a.M + C - 1u) / C;
+
+  threadgroup float S_tg[32][128];   // 16 KB: [col 0..31][dk 0..127]
+  threadgroup bfloat U_tg[32][32];   // 2 KB: [col 0..31][tok 0..31] (transposed for trans_b=true!)
+
+  device float* Sh = S + size_t(hv) * a.dk * a.dv;
+  for (uint idx = t; idx < 32u * 32u; idx += 64u) {
+    const uint col = idx >> 5, k4 = idx & 31u;
+    const float4 v = *(device const float4*)(Sh + size_t(c0 + col) * D + k4 * 4u);
+    *(threadgroup float4*)(&S_tg[col][k4 * 4u]) = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+
+  for (uint ch = 0u; ch < nchunks; ch++) {
+    const uint r0 = ch * C;
+    const uint L = min(C, a.M - r0);
+    const size_t hc_base = (size_t(hv) * nchunks + ch) * C * D;
+    const size_t p_base = (size_t(hv) * nchunks + ch) * C * C;
+    const uint sg_row0 = sg * 16u;
+
+    // 1. U_tilde[sg_row0..+16][0..31] = U - W @ S_tg^T
+    for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+    for (uint kb = 0u; kb < 4u; kb++) {
+      const uint dk0 = kb * 32u;
+      for (int h = 0; h < 2; h++)
+        for (int r = 0; r < 2; r++) {
+          const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+          const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_w + hc_base + rr * D + kk));
+          xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+          xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+        }
+      for (int hh = 0; hh < 2; hh++)
+        for (int qq = 0; qq < 4; qq++) {
+          const uint col = m0 + 8u * qq, kk = dk0 + n0 + 16u * hh;
+          const float4 sv = *(threadgroup const float4*)(&S_tg[col][kk]);
+          wb[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
+          wb[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
+        }
+      op.run(xa, wb, acc);
+    }
+    for (int h = 0; h < 2; h++)
+      for (int r = 0; r < 2; r++) {
+        const uint rr = sg_row0 + m0 + 8u * r, col0 = n0 + 16u * h;
+        const bfloat4 uv4 = (rr < L) ? as_type<bfloat4>(*(device const uint2*)(g_u + hc_base + rr * D + c0 + col0)) : as_type<bfloat4>(uint2(0u));
+        U_tg[col0 + 0u][rr] = (rr < L) ? bfloat(float(uv4.x) - acc[h * 8 + r * 4 + 0]) : bfloat(0.0f);
+        U_tg[col0 + 1u][rr] = (rr < L) ? bfloat(float(uv4.y) - acc[h * 8 + r * 4 + 1]) : bfloat(0.0f);
+        U_tg[col0 + 2u][rr] = (rr < L) ? bfloat(float(uv4.z) - acc[h * 8 + r * 4 + 2]) : bfloat(0.0f);
+        U_tg[col0 + 3u][rr] = (rr < L) ? bfloat(float(uv4.w) - acc[h * 8 + r * 4 + 3]) : bfloat(0.0f);
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. O[sg_row0..+16][0..31] = Q_scaled @ S_tg^T + P_intra @ U_tilde
+    if (a.mode != 2u) {
+      for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+      for (uint kb = 0u; kb < 4u; kb++) {
+        const uint dk0 = kb * 32u;
+        for (int h = 0; h < 2; h++)
+          for (int r = 0; r < 2; r++) {
+            const uint rr = sg_row0 + m0 + 8u * r, kk = dk0 + n0 + 16u * h;
+            const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_qs + hc_base + rr * D + kk));
+            xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+            xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+          }
+        for (int hh = 0; hh < 2; hh++)
+          for (int qq = 0; qq < 4; qq++) {
+            const uint col = m0 + 8u * qq, kk = dk0 + n0 + 16u * hh;
+            const float4 sv = *(threadgroup const float4*)(&S_tg[col][kk]);
+            wb[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
+            wb[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
+          }
+        op.run(xa, wb, acc);
+      }
+      for (int h = 0; h < 2; h++)
+        for (int r = 0; r < 2; r++) {
+          const uint rr = sg_row0 + m0 + 8u * r, kk = n0 + 16u * h;
+          const bfloat4 v4 = as_type<bfloat4>(*(device const uint2*)(g_p + p_base + rr * C + kk));
+          xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
+          xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
+        }
+      for (int hh = 0; hh < 2; hh++)
+        for (int qq = 0; qq < 4; qq++) {
+          const uint col = m0 + 8u * qq, kk = n0 + 16u * hh;
+          const bfloat4 uv = *(threadgroup const bfloat4*)(&U_tg[col][kk]);
+          wb[hh * 16 + qq * 4 + 0] = uv.x; wb[hh * 16 + qq * 4 + 1] = uv.y;
+          wb[hh * 16 + qq * 4 + 2] = uv.z; wb[hh * 16 + qq * 4 + 3] = uv.w;
+        }
+      op.run(xa, wb, acc);
+      for (int h = 0; h < 2; h++)
+        for (int r = 0; r < 2; r++) {
+          const uint rr = sg_row0 + m0 + 8u * r, col0 = n0 + 16u * h;
+          if (rr < L) {
+            *(device float4*)(oraw + (size_t(r0 + rr) * a.nv + hv) * D + c0 + col0) = float4(
+                acc[h * 8 + r * 4 + 0], acc[h * 8 + r * 4 + 1], acc[h * 8 + r * 4 + 2], acc[h * 8 + r * 4 + 3]);
+          }
+        }
+    }
+
+    // 3. State update: S_tg = exp(G_{L-1}) * S_tg + U_tg @ K_scaled^T
+    const float g_dec = g_gc[size_t(hv) * nchunks + ch];
+    for (int h = 0; h < 2; h++)
+      for (int r = 0; r < 2; r++) {
+        const uint col = sg_row0 + m0 + 8u * r, kk = n0 + 16u * h;
+        const bfloat4 uv = *(threadgroup const bfloat4*)(&U_tg[col][kk]);
+        xa[h * 8 + r * 4 + 0] = uv.x; xa[h * 8 + r * 4 + 1] = uv.y;
+        xa[h * 8 + r * 4 + 2] = uv.z; xa[h * 8 + r * 4 + 3] = uv.w;
+      }
+    for (uint kb = 0u; kb < 4u; kb++) {
+      const uint dk0 = kb * 32u;
+      for (int i = 0; i < 16; i++) acc[i] = 0.0f;
+      for (int hh = 0; hh < 2; hh++)
+        for (int qq = 0; qq < 4; qq++) {
+          const uint dk = dk0 + m0 + 8u * qq, tok = n0 + 16u * hh;
+          const bfloat4 kv4 = as_type<bfloat4>(*(device const uint2*)(g_ks + hc_base + dk * C + tok));
+          wb[hh * 16 + qq * 4 + 0] = kv4.x; wb[hh * 16 + qq * 4 + 1] = kv4.y;
+          wb[hh * 16 + qq * 4 + 2] = kv4.z; wb[hh * 16 + qq * 4 + 3] = kv4.w;
+        }
+      op.run(xa, wb, acc);
+      for (int h = 0; h < 2; h++)
+        for (int r = 0; r < 2; r++) {
+          const uint col = sg_row0 + m0 + 8u * r, dk = dk0 + n0 + 16u * h;
+          float4 sv = *(threadgroup const float4*)(&S_tg[col][dk]);
+          sv = fma(sv, float4(g_dec), float4(acc[h * 8 + r * 4 + 0], acc[h * 8 + r * 4 + 1], acc[h * 8 + r * 4 + 2], acc[h * 8 + r * 4 + 3]));
+          *(threadgroup float4*)(&S_tg[col][dk]) = sv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (a.mode == 1u) return;
+  for (uint idx = t; idx < 32u * 32u; idx += 64u) {
+    const uint col = idx >> 5, k4 = idx & 31u;
+    *(device float4*)(Sh + size_t(c0 + col) * D + k4 * 4u) = *(threadgroup const float4*)(&S_tg[col][k4 * 4u]);
+  }
+  if (g.y == 0u) {
+    const uint CC = 2u * a.nk * a.dk + a.nv * a.dv;
+    const uint hk = hv / (a.nv / a.nk);
+    const uint chq = hk * a.dk, chk = a.nk * a.dk + hk * a.dk, chv = 2u * a.nk * a.dk + hv * a.dv;
+    device const float* hin = convh + a.conv_par * 3u * CC;
+    device float* hout = convh + (1u - a.conv_par) * 3u * CC;
+    for (uint d = t; d < D; d += 64u) {
+      for (uint which = 0u; which < 3u; which++) {
+        const uint ch_i = which == 0u ? chq + d : which == 1u ? chk + d : chv + d;
+        if (which == 2u || hv % (a.nv / a.nk) == 0u) {
+          for (int j = 0; j < 3; j++) {
+            const int src = int(a.M) - 3 + j;
+            hout[j * CC + ch_i] = src < 0 ? hin[(3 + src) * CC + ch_i] : psum(y, a.split, a.M, a.N, uint(src), ch_i);
+          }
+        }
+      }
+    }
+  }
+}

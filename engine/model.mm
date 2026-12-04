@@ -506,6 +506,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_gdn_pre = C.pipe(ops, "gdn_pre", gdn_defs);
   k_gdn_scan = C.pipe(ops, "gdn_scan", gdn_defs);
   k_gdn_post = C.pipe(ops, "gdn_post", gdn_defs);
+  if (attn_mma && dk == 128 && dv == 128 && MP >= 1024) {
+    std::string gc = mtl::slurp(kdir + "gdn_chunk.metal");
+    k_gdn_chunk_wy = C.pipe(gc, "gdn_chunk_wy");
+    k_gdn_chunk_recur = C.pipe(gc, "gdn_chunk_recur");
+  }
   // Per-step scratch (nothing in it outlives one step) is the driver's in a slot built with `share`:
   // steps of different slots are encoded one at a time on the serving thread, never interleaved.
   // Per-conversation state (caches, recurrent state, h_last_row, MTP seed/drafts, gin) stays per slot.
@@ -514,6 +519,15 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   g_vv = share ? share->g_vv : C.buf(size_t(MP) * nv * dv * 4);
   g_o = share ? share->g_o : C.buf(size_t(MP) * nv * dv * 4);
   g_bd = share ? share->g_bd : C.buf(size_t(MP) * nv * 2 * 4);
+  if (k_gdn_chunk_wy) {
+    const size_t nch = (size_t(MP) + 31) / 32;
+    g_w  = share ? share->g_w  : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_u  = share ? share->g_u  : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_ks = share ? share->g_ks : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_qs = share ? share->g_qs : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_p  = share ? share->g_p  : C.buf(size_t(nv) * nch * 32 * 32 * 2);
+    g_gc = share ? share->g_gc : C.buf(size_t(nv) * nch * 4);
+  }
   if (attn_mma) {
     const size_t maxK = std::max<size_t>(size_t(H) * HC, std::max<size_t>(size_t(nv) * dv, size_t(nh) * hd));
     const size_t max_i8 = std::max<size_t>(size_t(MP) * maxK, size_t(MP) * topk * I);
