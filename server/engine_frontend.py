@@ -646,13 +646,17 @@ class EngineProc:
 
 
 class Splitter:
-    """Incremental detokeniser that routes text inside thinking tags to reasoning."""
+    """Incremental detokeniser that routes text inside thinking tags to reasoning.
+
+    With `think_close_id`, only that control token ends the reasoning: `</think>` spelled in ordinary
+    tokens (the model quoting it) stays reasoning text. Without it the text `think_close` ends it."""
 
     CTX = 6
 
-    def __init__(self, tok, thinking, think_close, strip_tokens=()):
+    def __init__(self, tok, thinking, think_close, strip_tokens=(), think_close_id=None):
         self.tok = tok
         self.think_close = think_close
+        self.think_close_id = think_close_id
         self.strip_tokens = strip_tokens
         self.ids, self.think = [], thinking
         self.prefix, self.read = 0, 0
@@ -660,6 +664,17 @@ class Splitter:
         self.n_reasoning = 0
 
     def push(self, t):
+        if self.think and self.think_close_id is not None and t == self.think_close_id:
+            # flush what is still held (an incomplete UTF-8 tail), then restart decoding after the tag
+            before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
+            text = self.tok.decode(self.ids[self.prefix:], skip_special_tokens=False)
+            r = text[len(before):] if len(text) > len(before) else ""
+            self.ids.append(t)
+            self.n_reasoning += 1
+            self.prefix = self.read = len(self.ids)
+            self.think = False
+            self.reasoning += r
+            return r, ""
         self.ids.append(t)
         self.n_reasoning += self.think
         before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
@@ -671,6 +686,9 @@ class Splitter:
         self.prefix = max(0, self.read - self.CTX)
         r = c = ""
         while new:
+            if self.think and self.think_close_id is not None:
+                r += new
+                break
             if self.think:
                 i = new.find(self.think_close)
                 if i < 0:
@@ -945,7 +963,11 @@ class Watch:
 
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
-                           extra_model_fields=None):
+                           extra_model_fields=None, encode_fn=None):
+    # encode_fn(body) -> prompt ids, for front ends that build prompts in token space (Qwen4);
+    # default: tokenize render_fn's string
+    if encode_fn is None:
+        encode_fn = lambda body: tok.encode(render_fn(body), add_special_tokens=False).ids
     # Upper bound for client-supplied token IDs (/v1/completions); the engines check against their own vocab too.
     try:
         vocab_n = int(tok.get_vocab_size(with_added_tokens=True))
@@ -1041,14 +1063,14 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
             return bad_request("messages must be a non-empty list")
         try:
-            ids = await asyncio.to_thread(lambda: tok.encode(render_fn(body), add_special_tokens=False).ids)
+            ids = await asyncio.to_thread(encode_fn, body)
         except BadRequest as e:
             return bad_request(str(e))
         except jinja2.exceptions.TemplateError as e:
             return bad_request(f"chat template: {e}")
         return {"tokens": ids, "count": len(ids), "max_model_len": cap}
 
-    register_anthropic_routes(app, model_id, render_fn, tok, json_body, payload_too_large, PayloadTooLarge)
+    register_anthropic_routes(app, model_id, render_fn, tok, json_body, payload_too_large, PayloadTooLarge, encode_fn)
     register_responses_routes(app, model_id, json_body, payload_too_large, PayloadTooLarge)
 
     @app.post("/v1/completions")

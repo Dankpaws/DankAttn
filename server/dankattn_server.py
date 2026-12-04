@@ -72,7 +72,23 @@ def group_of(body):
 # Qwen4 templates take reasoning_effort in {xhigh, high, low, off} and fail on anything else; map the
 # OpenAI top-level field onto that scale (an explicit chat_template_kwargs value wins)
 QWEN4_EFFORT = "Supported efforts are xhigh, high, low and off" in template_src
-EFFORT_QWEN4 = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
+# Qwen4 packs build prompts in token space with Qwen's reference encoder (server/qwen4_chat.py), so
+# message text can't become a control token; DANKATTN_QWEN4_ENCODER=0 falls back to the Jinja template
+QWEN4 = None
+if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
+    from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt
+    QWEN4 = Qwen4Prompt(os.path.join(args.pack, "tokenizer.json"))
+    EFFORT_QWEN4 = EFFORT_ALIASES
+else:
+    EFFORT_QWEN4 = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
+
+
+def encode(body):
+    """Request body -> (prompt ids, whether generation starts inside a thinking block)."""
+    if QWEN4 is not None:
+        return QWEN4.encode(body)
+    prompt = render(body)
+    return tok.encode(prompt, add_special_tokens=False).ids, prompt.rstrip().endswith("<think>")
 
 
 def render(body):
@@ -115,6 +131,7 @@ install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_k
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: max(LANES, 1), render, tok,
     extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES}},
+    encode_fn=lambda body: encode(body)[0],
 )
 
 
@@ -140,13 +157,11 @@ async def chat(request: Request):
     except BadRequest as e:
         return bad_request(str(e))
     try:
-        prompt = render(body)
+        ids, thinking = await asyncio.to_thread(encode, body)
     except BadRequest as e:
         return bad_request(str(e))
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
-    ids = await asyncio.to_thread(lambda: tok.encode(prompt, add_special_tokens=False).ids)
-    thinking = prompt.rstrip().endswith("<think>")
     _, use_tools, _, _ = effective_tools(body)
     stream_usage_mode = parse_stream_options(body)
     spec = not args.no_spec
@@ -175,7 +190,8 @@ async def chat(request: Request):
     except struct.error as e:
         cb({"error": str(e)})
         return bad_request(f"request does not fit the engine protocol: {e}")
-    sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"))
+    sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"),
+                  think_close_id=THINK_END if QWEN4 is not None else None)
     return await run_chat_completion(
         request, body, eng, eid, q, sp,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,

@@ -191,7 +191,8 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, payload_too_large_fn, PayloadTooLargeCls):
+def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, payload_too_large_fn, PayloadTooLargeCls,
+                              encode_fn=None):
     """Attach /v1/messages and /v1/messages/count_tokens to a DankAttn FastAPI app."""
 
     @app.post("/v1/messages/count_tokens")
@@ -204,7 +205,8 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             return _anthropic_err(400, "invalid_request_error", "messages must be a list")
         oai = anthropic_to_openai(body, model_id)
         try:
-            ids = await asyncio.to_thread(lambda: tok.encode(render_fn(oai), add_special_tokens=False).ids)
+            ids = await asyncio.to_thread(
+                (lambda: encode_fn(oai)) if encode_fn else (lambda: tok.encode(render_fn(oai), add_special_tokens=False).ids))
         except Exception as e:
             return _anthropic_err(400, "invalid_request_error", str(e))
         return {"input_tokens": len(ids)}
