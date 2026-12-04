@@ -1,5 +1,6 @@
 #include "ngram.h"
 #import <Foundation/Foundation.h>
+#include <atomic>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -49,6 +50,50 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
     shards.push_back(sh);
   }
   rows_per_shard = shards[0].rows;
+  const size_t cache_mb = getenv("OPUS_NG_CACHE_MB") ? size_t(atoll(getenv("OPUS_NG_CACHE_MB"))) : 128u;
+  if (cache_mb > 0 && dim > 0) {
+    // slot layout: [uint32_t seq][uint32_t pad][uint64_t row][uint16_t bf16[dim]]
+    cache_stride = ((16u + size_t(dim) * 2u) + 15u) & ~size_t(15u);
+    const size_t max_bytes = cache_mb * 1024u * 1024u;
+    size_t slots = 1024u;
+    while (slots * 2u * cache_stride <= max_bytes) slots *= 2u;
+    cache_mask = slots - 1u;
+    cache_buf.reset(new uint8_t[slots * cache_stride]());
+  }
+}
+
+static inline size_t ng_bucket(uint64_t row, size_t mask) {
+  uint64_t h = row * 0x9e3779b97f4a7c15ull;
+  h ^= h >> 32;
+  return size_t(h) & mask;
+}
+
+bool NgramTable::cache_get(uint64_t row, uint16_t* dst) const {
+  if (!cache_mask) return false;
+  const uint8_t* slot = cache_buf.get() + ng_bucket(row, cache_mask) * cache_stride;
+  auto* seq = reinterpret_cast<const std::atomic<uint32_t>*>(slot);
+  const uint32_t s1 = seq->load(std::memory_order_acquire);
+  if ((s1 & 1u) || s1 == 0u) return false;
+  uint64_t tag = 0;
+  memcpy(&tag, slot + 8, 8);
+  if (tag != row) return false;
+  memcpy(dst, slot + 16, size_t(dim) * 2u);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  return seq->load(std::memory_order_relaxed) == s1;
+}
+
+void NgramTable::cache_put(uint64_t row, const uint16_t* src) const {
+  if (!cache_mask) return;
+  uint8_t* slot = cache_buf.get() + ng_bucket(row, cache_mask) * cache_stride;
+  auto* seq = reinterpret_cast<std::atomic<uint32_t>*>(slot);
+  uint32_t s = seq->load(std::memory_order_relaxed);
+  if (s & 1u) return;
+  if (!seq->compare_exchange_strong(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) return;
+  memcpy(slot + 8, &row, 8);
+  memcpy(slot + 16, src, size_t(dim) * 2u);
+  uint32_t next = s + 2u;
+  if (next == 0u) next = 2u;
+  seq->store(next, std::memory_order_release);
 }
 
 void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* out) const {
@@ -79,22 +124,35 @@ void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* 
       }
     }
   }
-  // OPUS_NG_WILLNEED=0 turns it off. Ask for every page the rows touch (codes, scales, biases: three regions) before
-  // reading any, so the SSD gets them all at once instead of one blocked fetch thread per page
+  // Check lock-free RAM row cache first; only madvise/fetch misses from SSD.
+  std::vector<size_t> misses;
+  misses.reserve(rowid.size());
+  std::vector<uint16_t> tmp(dim);
+  for (size_t i = 0; i < rowid.size(); i++) {
+    if (cache_mask && cache_get(rowid[i], tmp.data())) {
+      float* dst = out + (i / heads) * heads * dim + (i % heads) * dim;
+      for (uint32_t k = 0; k < dim; k++) dst[k] = bf2f(tmp[k]);
+    } else {
+      misses.push_back(i);
+    }
+  }
+  if (misses.empty()) return;
+  // OPUS_NG_WILLNEED=0 turns it off. Ask for every page the missed rows touch before reading any.
   static const bool willneed = !(getenv("OPUS_NG_WILLNEED") && !atoi(getenv("OPUS_NG_WILLNEED")));
   if (willneed) {
     const uintptr_t pg = uintptr_t(getpagesize());
-    for (const uint64_t row : rowid) {
+    for (const size_t i : misses) {
+      const uint64_t row = rowid[i];
       const Shard& S = shards[row / rows_per_shard];
       const uint64_t o = row % rows_per_shard;
       const uint8_t* ps[3] = {S.w + o * words * 4, S.s + o * groups * 2, S.b + o * groups * 2};
       for (const uint8_t* a : ps) madvise((void*)(uintptr_t(a) & ~(pg - 1)), pg, MADV_WILLNEED);
     }
   }
-  // OPUS_NG_SERIAL=n: fetch serially when there are at most n rows (the pool's wake-ups can cost
-  // more than a few page-cache hits)
+  // OPUS_NG_SERIAL=n: fetch serially when there are at most n rows
   static const size_t serial_max = getenv("OPUS_NG_SERIAL") ? size_t(atoll(getenv("OPUS_NG_SERIAL"))) : 0;
-  auto fetch = ^(size_t i) {
+  auto fetch = ^(size_t mi) {
+    const size_t i = misses[mi];
     const uint64_t row = rowid[i];
     const Shard& S = shards[row / rows_per_shard];
     const uint64_t o = row % rows_per_shard;
@@ -102,15 +160,20 @@ void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* 
     const uint16_t* sc = (const uint16_t*)(S.s + o * groups * 2);
     const uint16_t* bi = (const uint16_t*)(S.b + o * groups * 2);
     float* dst = out + (i / heads) * heads * dim + (i % heads) * dim;
+    uint16_t row_bf[512];
+    const bool can_cache = cache_mask && dim <= 512u;
     for (uint32_t k = 0; k < dim; k++) {
       const uint32_t qv = (w[k / 8] >> (4 * (k % 8))) & 15u;
-      dst[k] = bf2f(f2bf(bf2f(sc[k / group]) * float(qv) + bf2f(bi[k / group])));
+      const uint16_t bv = f2bf(bf2f(sc[k / group]) * float(qv) + bf2f(bi[k / group]));
+      if (can_cache) row_bf[k] = bv;
+      dst[k] = bf2f(bv);
     }
+    if (can_cache) cache_put(row, row_bf);
   };
-  if (rowid.size() <= serial_max * heads)
-    for (size_t i = 0; i < rowid.size(); i++) fetch(i);
+  if (misses.size() <= serial_max * heads)
+    for (size_t mi = 0; mi < misses.size(); mi++) fetch(mi);
   else
-    dispatch_apply(rowid.size(), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), fetch);
+    dispatch_apply(misses.size(), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), fetch);
 }
 
 void NgramTable::rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* frag) const {
