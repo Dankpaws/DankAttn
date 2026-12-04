@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "pftest rep %d (offset %zu): %zu tokens, wall %.1f ms (%.0f tok/s), GPU %.1f ms (%.0f tok/s), host prep %.1f ms, encode %.1f ms, ngram wait %.1f ms, next token %u\n",
                 r, o, T, w, T / (w * 1e-3), st.prefill_ms, T / (st.prefill_ms * 1e-3), m.t_host, m.t_encode, m.t_ngwait, x);
       }
-      printf("pftest: %zu tokens x %d reps, next-token chain %016llx\n", T, R, hsum);
+      printf("pftest: %zu tokens x %d reps, next-token chain %016llx, buffers %.2f GiB (MP %u)\n", T, R, hsum, m.C.allocated / 1073741824.0, opus::MP);
     } else if (mode == "ctest") {
       // checkpoint resume: conversation A, then prompt B sharing only a prefix with A; the
       // continuation of B must equal a fresh run of B. opus <pack> ctest <ids.bin> <spec 0|1>

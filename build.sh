@@ -10,11 +10,21 @@ CXX="${CXX:-clang++}"
 CXXFLAGS="-std=c++20 -fobjc-arc -O2 -Wno-deprecated-declarations"
 FRAMEWORKS="-framework Metal -framework Foundation"
 
+# Prefill rows per step (OPUS_MP, compile time). 4096 on Macs with >= 64 GB: on the 64-core M5 Ultra it
+# prefills 9-13% faster than 2048 (Qwen4-35B-A3B, 8K-32K, measured 2026-12-04) for +2.6 GiB of buffers.
+# Smaller Macs keep 2048. An explicit -DOPUS_MP=... in the extra flags wins; DANKATTN_MP=n also sets it.
+mp_flag() {
+  case " $* " in *" -DOPUS_MP="*) return ;; esac
+  if [ -n "$DANKATTN_MP" ]; then echo "-DOPUS_MP=$DANKATTN_MP"; return; fi
+  mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+  [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DOPUS_MP=4096"
+}
+
 build_one() {
   out="$1"
   shift
   mkdir -p "$(dirname "$out")"
-  $CXX $CXXFLAGS "$@" -o "$out.new"
+  $CXX $CXXFLAGS $(mp_flag "$@") "$@" -o "$out.new"
   mv "$out.new" "$out"
   echo "built $out"
 }
