@@ -715,7 +715,17 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   for (int i = 0; i < 16; i++) { acc0[i] = c0[i]; if (has1) acc1[i] = c1[i]; }
 #endif
   const uint nb0 = nf0 * 32;
-#if EPI == 3
+#if EPI == 1
+  epi1_regs(acc0, Y, a.N, nb0, Mloc, row0, n0, m0, E0, a);
+  if (has1) epi1_regs(acc1, Y, a.N, nb0 + 32, Mloc, row0, n0, m0, E0, a);
+  return;
+#elif EPI == 2
+  if (a.HC == 4) {
+    epi2_regs(acc0, nb0, Mloc, row0, l, m0, E0, E1, E2, a);
+    if (has1) epi2_regs(acc1, nb0 + 32, Mloc, row0, l, m0, E0, E1, E2, a);
+    return;
+  }
+#elif EPI == 3
   epi3_regs(acc0, nb0, Mloc, row0, n0, m0, E0, a);
   if (has1) epi3_regs(acc1, nb0 + 32, Mloc, row0, n0, m0, E0, a);
   return;

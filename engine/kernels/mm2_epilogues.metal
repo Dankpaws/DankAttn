@@ -110,6 +110,45 @@ static inline void epilogue(device const float* Y, uint N, uint nb, uint Mloc, u
 // EPI 3 straight from a lane's 16 outputs (prefill mmp / mmpg): element i < 8 is gate column n0 + (i & 3)
 // of row m0 + 8 ((i >> 2) & 1), element i + 8 its up column (+16): the same values the memory epilogue
 // reloads, so the same bits, without the f32 [rows][N] round trip (or its buffer).
+static inline void epi1_regs(thread const float* r2, device float* Y, uint N, uint nb, uint Mloc, uint row0,
+                             ushort n0, ushort m0, device bfloat* e0, constant MmArgs& a) {
+#if EPI == 1
+  for (int i = 0; i < 16; i++) {
+    const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
+    if (m >= Mloc) continue;
+    if (n < a.R) e0[frag_off(row0 + m, n, a.R)] = bfloat(xsilu(r2[i] / a.xdiv));
+    else Y[m * N + n] = r2[i];
+  }
+#endif
+}
+
+// EPI 2 straight from a lane's 16 outputs (HC == 4): eliminates 10.7 GB Y DRAM round-trip on mm.up.
+static inline void epi2_regs(thread const float* r2, uint nb, uint Mloc, uint row0, ushort l, ushort m0,
+                             device bfloat* e0, device const float* e1, device float* e2, constant MmArgs& a) {
+#if EPI == 2
+  const uint c0 = (nb / 32) * 8, W = a.H * a.HC;
+  const uint j_base = 4 * (l & 1), s_bit = (l >> 3) & 1;
+  for (int r = 0; r < 2; r++) {
+    const uint m = m0 + 8 * r;
+    for (int e = 0; e < 4; e++) {
+      const uint c = c0 + j_base + e;
+      float p = 0.0f;
+      if (m < Mloc) {
+        const size_t base = size_t(row0 + m) * W + c;
+        p = esigm(r2[r * 4 + e]) * e1[base + s_bit * a.H] +
+            esigm(r2[8 + r * 4 + e]) * e1[base + (2 + s_bit) * a.H];
+      }
+      const float p_other = simd_shuffle_xor(p, 8);
+      if (m < Mloc && s_bit == 0) {
+        const float s = (p + p_other) * 0.25f;
+        e2[size_t(row0 + m) * a.H + c] = s;
+        e0[frag_off(row0 + m, c, a.H)] = bfloat(s);
+      }
+    }
+  }
+#endif
+}
+
 static inline void epi3_regs(thread const float* r2, uint nb, uint Mloc, uint row0, ushort n0, ushort m0,
                              device bfloat* e0, constant MmArgs& a, uint live = 0xFFFFu) {
 #if EPI == 3
