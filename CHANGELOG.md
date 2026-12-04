@@ -1,5 +1,26 @@
 # Changelog
 
+## v2026.12.04.1
+
+### Fix: fresh installs answered HTTP 500 to every request
+`opentelemetry-api` 1.46.0 (released 2026-12-04 17:20 UTC) breaks FastAPI's built-in telemetry: every request,
+`/v1/models` included, failed with `TypeError: get_logger() takes 1 positional argument`. Installs made before that
+were unaffected. Thanks to the user who reported it with a clean reproduction.
+
+- **Tested dependency set (`requirements.lock`):** install and update now put exact, tested versions of every Python
+  package in `.venv` (34 pins, wheels checked for Python 3.11-3.14 on Apple Silicon), so an upstream release can no
+  longer break a fresh install. `requirements.txt` keeps compatible ranges (now with ceilings and
+  `opentelemetry-api<1.46`); `DANKATTN_DEPS=latest` installs the newest versions it allows.
+- **Self-check (`server/selfcheck.py`):** serves real requests through the front end (no model or GPU needed).
+  `dankattn doctor` shows the result on a new `Front end` line.
+- **Safe environment setup and repair (`tools/setup_venv.sh`, used by `install.sh` and `update.sh`):** a new
+  environment replaces the old one only if it passes the self-check; otherwise the old one is kept. `dankattn update`
+  now checks the environment on every update and repairs a broken one.
+- **Daily dependency canary** (`.github/workflows/deps-canary.yml`) on macOS, Python 3.11-3.14.
+
+**Affected installs:** run `dankattn update` (or `sh update.sh` in your clone) and restart the server.
+No engine, kernel or model pack changes in this release.
+
 ## v2026.12.04
 
 ### Highlights — Qwen4-35B-A3B A/B Performance Leap (100% Bit-Exact)
