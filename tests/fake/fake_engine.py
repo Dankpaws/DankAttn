@@ -12,12 +12,20 @@ opus_server.py's error handling without a GPU. Behaviour by request:
                              same text as an uninterrupted request
   max_tokens == 3         -> three tokens, END with the length flag (reply cut at the capacity)
   otherwise               -> three tokens, then the END stats record
+$FAKE_REPLIES (a JSON file: list of token-id lists): request k (from 0) replies with list k mod len
+instead of the three tokens; END carries the length flag when the list is longer than max_tokens.
 Sends the ready record first, as the engine does after its warm-up."""
 import os, struct, sys
 
 cap = int(sys.argv[3]) if len(sys.argv) > 3 else int(os.environ.get("HY4_CAP", "4096"))  # opus: argv; hy4: env
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 TOKENS = [9707, 11, 1879]  # any ids; the front end only decodes them
+REPLIES = None
+if os.environ.get("FAKE_REPLIES"):
+    import json
+    with open(os.environ["FAKE_REPLIES"]) as f:
+        REPLIES = json.load(f)
+n_req = 0
 
 
 def rd(fmt):
@@ -69,6 +77,15 @@ while True:
     elif max_new == 7:
         tok(rid, TOKENS[0]); tok(rid, TOKENS[1]); out.flush()
         err(rid, "engine exited")
+    elif REPLIES:
+        toks = REPLIES[n_req % len(REPLIES)]
+        n_req += 1
+        cut = len(toks) > max_new
+        toks = toks[:max_new]
+        for t in toks:
+            tok(rid, t)
+        out.write(struct.pack("<II6I2f", rid, 0xFFFFFFFF, 0, n, len(toks), 1, 0, 1 if cut else 0, 1.0, 2.0))
+        out.flush()
     else:
         toks = TOKENS[1:] if n and ids[-1] == TOKENS[0] else TOKENS
         for t in toks:

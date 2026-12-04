@@ -47,6 +47,7 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
             continue
 
         text_parts = []
+        thinking_parts = []
         tool_calls = []
         tool_results = []
         for blk in content:
@@ -55,6 +56,9 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
             btype = blk.get("type")
             if btype == "text":
                 text_parts.append(blk.get("text", ""))
+            elif btype == "thinking" and role == "assistant":
+                # sent back so the template can keep earlier reasoning (Qwen4 preserve_thinking)
+                thinking_parts.append(blk.get("thinking", ""))
             elif btype == "tool_use":
                 tool_calls.append({
                     "id": blk.get("id") or ("toolu_" + uuid.uuid4().hex[:12]),
@@ -77,6 +81,8 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
                 })
         if role == "assistant":
             am: dict = {"role": "assistant", "content": "".join(text_parts)}
+            if thinking_parts:
+                am["reasoning_content"] = "".join(thinking_parts)
             if tool_calls:
                 am["tool_calls"] = tool_calls
             msgs.append(am)
@@ -131,6 +137,9 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
             oai["enable_thinking"] = True
             if isinstance(thinking.get("budget_tokens"), int):
                 oai["thinking_budget"] = thinking["budget_tokens"]
+    oc = body.get("output_config")
+    if isinstance(oc, dict) and isinstance(oc.get("effort"), str):
+        oai["reasoning_effort"] = oc["effort"]  # low / medium / high / max
     return oai
 
 

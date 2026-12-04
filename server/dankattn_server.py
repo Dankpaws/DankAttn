@@ -77,8 +77,12 @@ QWEN4_EFFORT = "Supported efforts are xhigh, high, low and off" in template_src
 QWEN4 = None
 if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
     from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt
+    import qwen4_tools
     QWEN4 = Qwen4Prompt(os.path.join(args.pack, "tokenizer.json"))
     EFFORT_QWEN4 = EFFORT_ALIASES
+    # tool calls are delimited by these control tokens only (server/qwen4_tools.py)
+    TOOL_MARKERS = {tok.token_to_id("<tool_call>"): qwen4_tools.CALL_OPEN,
+                    tok.token_to_id("</tool_call>"): qwen4_tools.CALL_CLOSE}
 else:
     EFFORT_QWEN4 = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
 
@@ -162,7 +166,7 @@ async def chat(request: Request):
         return bad_request(str(e))
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
-    _, use_tools, _, _ = effective_tools(body)
+    eff_tools, use_tools, _, _ = effective_tools(body)
     stream_usage_mode = parse_stream_options(body)
     spec = not args.no_spec
     budget = 0
@@ -190,8 +194,18 @@ async def chat(request: Request):
     except struct.error as e:
         cb({"error": str(e)})
         return bad_request(f"request does not fit the engine protocol: {e}")
-    sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"),
-                  think_close_id=THINK_END if QWEN4 is not None else None)
+    if QWEN4 is not None:
+        sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"),
+                      think_close_id=THINK_END, markers=TOOL_MARKERS if use_tools else None)
+        return await run_chat_completion(
+            request, body, eng, eid, q, sp,
+            rid=rid, created=created, model_id=args.model_id, max_new=max_new, stop_strs=(),
+            parse_tools_fn=lambda truncated=False: qwen4_tools.parse_content(
+                sp.content, eff_tools, enabled=use_tools, truncated=truncated),
+            use_tools=use_tools, tool_start=qwen4_tools.CALL_OPEN, tool_strip_re=qwen4_tools.STRIP_RE,
+            tool_lookback=0, tools_take_truncated=True,
+        )
+    sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"))
     return await run_chat_completion(
         request, body, eng, eid, q, sp,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,
