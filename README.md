@@ -32,14 +32,15 @@ and speculative decoding that checks every token.
 
 Models and architectures will be built out as the frontier expands. DankAttn currently supports the following models. Contributions for additional support are welcome.
 
-| Model                   | Mac you need | Name        |
-| :---------------------- | :----------- | :---------- |
-| Qwen4-35B-A3B           | 32 GB        | `qwen4-35b` |
-| Inkling-2-Mini          | 32 GB        | `inkling2`  |
-| Hy4-flash (220B MoE)    | 96 GB        | `hy4`       |
-| ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`   |
+| Model                   | Mac you need | Name           |
+| :---------------------- | :----------- | :------------- |
+| Qwen4-35B-A3B (W4)      | 32 GB        | `qwen4-35b`    |
+| Qwen4-35B-A3B (W8)      | 64 GB        | `qwen4-35b-w8` |
+| Inkling-2-Mini          | 32 GB        | `inkling2`     |
+| Hy4-flash (220B MoE)    | 96 GB        | `hy4`          |
+| ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`      |
 
-**Qwen4-35B-A3B support is live** (`dankattn pull qwen4-35b`; calibrated W4-g64 pack + 11.9 GiB SSD-resident 4-bit PLE n-gram table + native MTP & optional DFlash2 overlay drafter; fits stock 32 GB Macs, and runs native **1M context** + 4×32K lanes in 48.3 GiB wired on 96 GB Macs). Dense `qwen4` remains synthetic-only until dense checkpoints ship.
+**Qwen4-35B-A3B support is live** (`dankattn pull qwen4-35b` for 32 GB+ Macs, or `dankattn pull qwen4-35b-w8` for 64 GB / 96 GB Macs — both ship with the 11.9 GiB SSD-resident 4-bit PLE n-gram table, 64K draft head, native MTP, and the `RadixArk/Qwen4-35B-A3B-Dflash2` overlay drafter; native **1M context** fits on 96 GB Macs). Dense `qwen4` remains synthetic-only until dense checkpoints ship.
 
 ## Get started
 

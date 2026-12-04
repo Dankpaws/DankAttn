@@ -101,8 +101,16 @@ model_meta() {
       M_BUILD_SCRIPT="$ROOT/build.sh"
       M_DEFAULT_PORT="8344"
       ;;
+    qwen4-w8|qwen4-35b-w8|qwen4-35b-a3b-w8)
+      M_NAME="qwen4-35b-w8"
+      M_HF_REPO="Dankpaws/Qwen4-35B-A3B-DankAttn-w8"
+      M_PACK_DIRNAME="pack-qwen4-35b-e8m8-dh64"
+      M_BIN="$ROOT/build/dankattn"
+      M_BUILD_SCRIPT="$ROOT/build.sh"
+      M_DEFAULT_PORT="8344"
+      ;;
     *)
-      die "Unknown model '$1'. Supported models: inkling2, hy4, ernie55, qwen4-35b"
+      die "Unknown model '$1'. Supported models: inkling2, hy4, ernie55, qwen4-35b, qwen4-35b-w8"
       ;;
   esac
 }
@@ -126,9 +134,11 @@ find_pack() {
     echo "$E5_PACK"
     return 0
   fi
-  if [ "$M_NAME" = "qwen4-35b" ] && [ -n "${OPUS_PACK:-}" ]; then
-    echo "$OPUS_PACK"
-    return 0
+  if [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
+    if [ -n "${OPUS_PACK:-}" ]; then
+      echo "$OPUS_PACK"
+      return 0
+    fi
   fi
   for cand in \
     "$ROOT/models/$M_PACK_DIRNAME" \
@@ -193,12 +203,29 @@ resolve_ernie55_profile() {
 
 resolve_qwen4_profile() {
   ram="$(detect_ram_gb)"
-  if [ "$ram" -ge 64 ]; then
-    def_cap=131072
-    P_TIER_NOTE="64 GB+ profile (128k ctx, ~21.3 GB mapped weights + 11.9 GiB SSD n-gram, MTP + lookup speculation ON)"
+  if [ "$M_NAME" = "qwen4-35b-w8" ]; then
+    if [ "$ram" -gt 0 ] && [ "$ram" -lt 64 ]; then
+      warn "Qwen4-35B-A3B W8 requires ~37.8 GB mapped weights (64 GB+ unified memory recommended; detected ${ram} GB). Consider 'qwen4-35b' (W4) for 32 GB Macs."
+    fi
+    if [ "$ram" -ge 96 ]; then
+      def_cap=1048576
+      P_TIER_NOTE="96 GB+ W8 profile (1M ctx, ~37.8 GB mapped weights + 11.9 GiB SSD n-gram, DFlash2 + MTP speculation ON)"
+    elif [ "$ram" -ge 64 ]; then
+      def_cap=131072
+      P_TIER_NOTE="64 GB W8 profile (128k ctx, ~37.8 GB mapped weights + 11.9 GiB SSD n-gram, DFlash2 + MTP speculation ON)"
+    else
+      def_cap=65536
+      P_TIER_NOTE="compact W8 profile (64k ctx; 64 GB+ unified memory recommended)"
+    fi
+  elif [ "$ram" -ge 96 ]; then
+    def_cap=1048576
+    P_TIER_NOTE="96 GB+ profile (1M ctx, ~21.7 GB mapped weights + 11.9 GiB SSD n-gram, DFlash2 + MTP speculation ON)"
+  elif [ "$ram" -ge 64 ]; then
+    def_cap=262144
+    P_TIER_NOTE="64 GB profile (256k ctx, ~21.7 GB mapped weights + 11.9 GiB SSD n-gram, DFlash2 + MTP speculation ON)"
   elif [ "$ram" -ge 32 ]; then
     def_cap=65536
-    P_TIER_NOTE="32 GB profile (64k ctx, ~21.3 GB mapped weights + 11.9 GiB SSD n-gram, MTP + lookup speculation ON)"
+    P_TIER_NOTE="32 GB profile (64k ctx, ~21.7 GB mapped weights + 11.9 GiB SSD n-gram, DFlash2 + MTP speculation ON)"
   else
     def_cap=32768
     P_TIER_NOTE="compact profile (32k ctx; 32 GB+ unified memory recommended)"
@@ -220,7 +247,7 @@ check_wired_limit() {
 ensure_binary() {
   if [ ! -x "$M_BIN" ]; then
     say "Binary $M_BIN not found; compiling now..."
-    if [ "$M_NAME" = "qwen4-35b" ]; then
+    if [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
       sh "$ROOT/build.sh" flash
     else
       sh "$M_BUILD_SCRIPT"
@@ -339,12 +366,12 @@ cmd_run() {
     cd "$ROOT"
     exec "$py" server/hy4_server.py \
       --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP" --idle-unload "$idle"
-  elif [ "$M_NAME" = "qwen4-35b" ]; then
+  elif [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
     resolve_qwen4_profile
     say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
     say "Config:   port=$port cap=$P_CAP model_id=qwen4-35b-a3b"
     say "Override: pass --cap/--port or OPUS_* env vars"
-    export OPUS_CAP="$P_CAP"
+    export OPUS_CAP="$P_CAP" OPUS_KV8="${OPUS_KV8:-1}"
     cd "$ROOT"
     exec "$py" server/dankattn_server.py \
       --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP" --model-id qwen4-35b-a3b
@@ -422,17 +449,17 @@ cmd_serve() {
       export HY4_PACK="$pack" HY4_CAP="$P_CAP" HY4_MP="$P_MP" HY4_SIDE_LANES="$P_SIDE_LANES" HY4_SIDE_CAP="$P_SIDE_CAP" DANKATTN_IDLE_UNLOAD="$idle"
     fi
     exec sh "$ROOT/hy4/serve_hy4.sh" "$action"
-  elif [ "$M_NAME" = "qwen4-35b" ]; then
+  elif [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
     port="${OPT_PORT:-${OPUS_PORT:-$M_DEFAULT_PORT}}"
     export OPUS_PORT="$port"
     if [ "$action" = "start" ]; then
       pack="$(find_pack "$OPT_PACK")"
-      [ -f "$pack/manifest.json" ] || die "Model pack not found at $pack. Download it first with:  dankattn pull qwen4-35b"
+      [ -f "$pack/manifest.json" ] || die "Model pack not found at $pack. Download it first with:  dankattn pull $M_NAME"
       ensure_binary
       resolve_qwen4_profile
       say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
       say "Config:   port=$port cap=$P_CAP model_id=qwen4-35b-a3b"
-      export OPUS_PACK="$pack" OPUS_CAP="$P_CAP" OPUS_MODEL_ID="qwen4-35b-a3b"
+      export OPUS_PACK="$pack" OPUS_CAP="$P_CAP" OPUS_KV8="${OPUS_KV8:-1}" OPUS_MODEL_ID="qwen4-35b-a3b"
     fi
     exec sh "$ROOT/server/dankattn_serve.sh" "$action"
   else
