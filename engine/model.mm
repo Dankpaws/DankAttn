@@ -327,7 +327,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     mtp_fc_hid = lin("MTP.fc_hid");
     mtp_norm_emb = raw("MTP.norm_emb");
     mtp_norm_hid = raw("MTP.norm_hid");
-    if (T[@"MTP.lm_head_sub"] && !getenv("OPUS_FULL_DRAFT_HEAD")) {
+    if (T[@"MTP.lm_head_sub"] && !(getenv("OPUS_FULL_DRAFT_HEAD") && atoi(getenv("OPUS_FULL_DRAFT_HEAD")) != 0)) {
       mtp_head = lin("MTP.lm_head_sub");
       sub_ids = raw("MTP.lm_head_sub_ids");
       has_draft_head = has_sub_head = true;
