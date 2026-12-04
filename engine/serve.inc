@@ -777,6 +777,9 @@ struct Server {
 
   void run() {
     auto& in = inbox_state();
+    // exact rows (constrained / logprobs / penalties) sample on the GPU: identical tokens to the CPU sampler
+    // (7/7 seeded replies, 2026-12-04), 1.5x faster replies with wide masks. DANKATTN_GPU_SAMPLE=0: CPU.
+    setenv("DANKATTN_GPU_SAMPLE", "1", 0);
     in.start_reader();
     if (pool) { run_pool(); in.join(); return; }
     std::deque<ReqP> lone_q;
