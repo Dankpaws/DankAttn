@@ -1,3 +1,4 @@
+#define DANKATTN_MTL4_IMPL
 #include "model.h"
 #include "core/runtime.h"
 #include "mm_args.h"
@@ -99,8 +100,16 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, uint
 Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share) : dir(pack_dir), cap(capacity) {
   if (share) C = share->C;
   C.made.clear();
-  C.track = false;  // the state set measured no gain over the weights alone (OPUS_RESIDENCY_STATE=1 adds it)
-  if (getenv("OPUS_RESIDENCY_STATE")) C.track = !getenv("OPUS_RESIDENCY_MS") || atoll(getenv("OPUS_RESIDENCY_MS")) > 0;
+  const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
+  if (!share && want_mtl4) {
+    mtl4 = new dankattn::Mtl4Runtime();
+    mtl4->init(C.dev);
+  } else if (share && share->mtl4 && share->mtl4->enabled) {
+    mtl4 = share->mtl4;
+  }
+  const bool want_state_rs = getenv("OPUS_RESIDENCY_STATE") &&
+                             (!getenv("OPUS_RESIDENCY_MS") || atoll(getenv("OPUS_RESIDENCY_MS")) > 0);
+  C.track = want_state_rs || (mtl4 && mtl4->enabled);
   NSDictionary* man = jload(dir + "/manifest.json");
   NSDictionary* cfg = man[@"config"];
   H = [cfg[@"hidden_size"] unsignedIntValue];
@@ -169,6 +178,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   [rs commit];
   [rs requestResidency];
   [C.q addResidencySet:rs];
+  if (mtl4 && mtl4->enabled) mtl4->add_residency_set(rs);
   // macOS drops the wiring a few seconds after the GPU goes idle, so the first step of the next
   // request pays for wiring the pack again. OPUS_RESIDENCY_MS > 0 asks again on a timer (0 = off).
   residency.start({rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
@@ -551,17 +561,25 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
   if (C.track) {
-    // this conversation's state and scratch: kept wired the same way as the weights
-    MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
-    d.label = @"opus-state";
-    NSError* e = nil;
-    id<MTLResidencySet> ss = [C.dev newResidencySetWithDescriptor:d error:&e];
-    if (!ss) mtl::die("residency set", e);
-    for (id<MTLBuffer> b : C.made) [ss addAllocation:b];
-    [ss commit];
-    [ss requestResidency];
-    [C.q addResidencySet:ss];
-    residency.start({ss}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+    if (mtl4 && mtl4->enabled) {
+      mtl4->add_buffers(C.made);
+      if (!share && mtl4->own_rs) {
+        residency.start({mtl4->own_rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+      }
+    }
+    if (want_state_rs) {
+      // this conversation's state and scratch: kept wired the same way as the weights
+      MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+      d.label = @"opus-state";
+      NSError* e = nil;
+      id<MTLResidencySet> ss = [C.dev newResidencySetWithDescriptor:d error:&e];
+      if (!ss) mtl::die("residency set", e);
+      for (id<MTLBuffer> b : C.made) [ss addAllocation:b];
+      [ss commit];
+      [ss requestResidency];
+      [C.q addResidencySet:ss];
+      residency.start({ss}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+    }
     C.track = false;
     C.made.clear();
   }
