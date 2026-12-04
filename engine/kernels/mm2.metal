@@ -1983,6 +1983,7 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
 }
 
+#if GS >= 32
 // Quantize bf16 frag activations [M, K] -> int8 frag X8 + per-(row, group) float scale Xs.
 // Grid: (K / GS, (M + 15) / 16, 1), 32 threads (1 simdgroup) per TG.
 struct Q8Args { uint M, K; };
@@ -2035,7 +2036,9 @@ kernel void frag_q8(device const uint4* X [[buffer(0)]], device uint4* X8 [[buff
     X8[(size_t(rb) * KS + ks) * 32 + l] = uint4(out4[0], out4[1], out4[2], out4[3]);
   }
 }
+#endif
 
+#if WBITS == 8 && GS >= 32
 // ==================================================================
 // mm_sm: Dedicated small-M (M <= MAXM) SIMD matvec for W8 dense / HC / narrow-N shapes.
 // One row per tg.z (zero register spill, 100% bit-identical across M=1..16), zero 16-row
@@ -2174,3 +2177,4 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
   }
 #endif
 }
+#endif

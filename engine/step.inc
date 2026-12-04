@@ -1924,14 +1924,18 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       branch_pts.push_back(common);
       if (branch_pts.size() > ckpt_pins) branch_pts.erase(branch_pts.begin());
     }
-    if ((!spec || (!has_df2 && mtp_synced)) && restore_ckpt(common)) {
+    if ((!spec || (has_df2 ? df2_synced : mtp_synced)) && restore_ckpt(common)) {
       reuse = pos;
       if (spec) {
-        // KV and MTP caches are positional: truncate; redo the MTP pair (H_{pos-1}, x_pos)
-        mtp_pos = pos - 1;
-        auto d = mtp_forward({prompt[pos]}, h_last_row, 0);
-        seed = d.back();
-        copy_mtp_to_seed(0);
+        if (has_df2) {
+          df2_ctx_pos = pos;
+        } else {
+          // KV and MTP caches are positional: truncate; redo the MTP pair (H_{pos-1}, x_pos)
+          mtp_pos = pos - 1;
+          auto d = mtp_forward({prompt[pos]}, h_last_row, 0);
+          seed = d.back();
+          copy_mtp_to_seed(0);
+        }
       }
     } else {
       reset();
