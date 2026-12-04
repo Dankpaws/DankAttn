@@ -452,6 +452,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (kv8 && !attn_mma) mtl::die("OPUS_KV8 needs the matrix-unit attention (hd 256, no OPUS_ATTN_SCALAR)");
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");
+  if (attn_mma) k_attn_prefill = C.pipe(at, "attn_prefill_mma");
   lane_batch = !(getenv("OPUS_LANE_BATCH") && atoi(getenv("OPUS_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {
     k_gdn_lanes = C.pipe(ops, "gdn_lanes", gdn_defs);

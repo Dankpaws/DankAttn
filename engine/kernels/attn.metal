@@ -593,3 +593,151 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
   o = o / L * sigm(gate[row * a.nh * a.hd + h * a.hd + t]);
   of[frag_off(a.row0 + row, h * a.hd + t, a.nh * a.hd)] = bfloat(o);
 }
+
+// Tiled FlashAttention prefill for dense causal chunks (!sparse, M > MAXM, hd == 256).
+// One 128-thread TG per (16-row Q tile, query head h): 16x fewer K/V reads than attn_rows_mma,
+// single-bf16 Q/P (no hi+lo double op), and fused gate + frag_off write-out (no attn_merge).
+kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
+                             device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
+                             device bfloat* of [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
+                             uint2 g [[threadgroup_position_in_grid]],
+                             ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  constexpr uint TT = 32, HD = 256;
+  threadgroup float Sp[4][16][32];
+  const uint q0 = g.x * 16, h = g.y, G = a.nh / a.nkv, kvh = h / G;
+  if (q0 >= a.M) return;
+  const uint q_end = min(q0 + 16, a.M);
+  const uint j_end = a.p0 + q_end;
+  const float scale = rsqrt(float(HD));
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+#define LEFT op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>()
+  auto q0h = LEFT; auto q1h = LEFT; auto xa = LEFT;
+#undef LEFT
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto cs = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto o0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto o1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  for (int ks = 0; ks < 2; ks++)
+    for (int i = 0; i < 16; i++) {
+      const uint row = q0 + m0 + 8 * ((i >> 2) & 1);
+      const uint d = sg * 64 + ks * 32 + n0 + (i & 3) + 16 * (i >> 3);
+      const bfloat v = row < a.M ? bfloat(q[(size_t(row) * a.nh + h) * HD + d]) : bfloat(0.0f);
+      if (ks == 0) q0h[i] = v; else q1h[i] = v;
+    }
+  for (int i = 0; i < 16; i++) { o0[i] = 0.0f; o1[i] = 0.0f; }
+  float m[2] = {-INFINITY, -INFINITY}, lsum[2] = {0.0f, 0.0f};
+  const uint row_pos[2] = {a.p0 + q0 + m0, a.p0 + q0 + m0 + 8};
+  device const bfloat* Kh = Kc + kvh * HD;
+  device const bfloat* Vh = Vc + kvh * HD;
+  const size_t tstride = size_t(a.nkv) * HD;
+  device const char* K8 = (device const char*)Kc + kvh * HD;
+  device const char* V8 = (device const char*)Vc + kvh * HD;
+  device const half* Ksc = kv8_scales(Kc, a);
+  device const half* Vsc = kv8_scales(Vc, a);
+  for (uint j0 = 0; j0 < j_end; j0 += TT) {
+    for (int i = 0; i < 16; i++) cs[i] = 0.0f;
+    if (a.kv8) {
+      for (int ks = 0; ks < 2; ks++) {
+        const uint d = sg * 64 + ks * 32 + n0, grp = sg * 2 + ks;
+        for (int qq = 0; qq < 4; qq++) {
+          const uint jj = j0 + m0 + 8 * qq;
+          const float sc = jj < j_end ? float(Ksc[(size_t(jj) * a.nkv + kvh) * (HD / 32) + grp]) : 0.0f;
+          for (int hh = 0; hh < 2; hh++) {
+            const uint w = jj < j_end ? *(device const uint*)(K8 + jj * tstride + d + 16 * hh) : 0u;
+            const char4 c4 = as_type<char4>(w);
+            for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]) * sc);
+          }
+        }
+        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+      }
+    } else {
+      for (int ks = 0; ks < 2; ks++) {
+        const uint d = sg * 64 + ks * 32 + n0;
+        for (int qq = 0; qq < 4; qq++) {
+          const uint jj = j0 + m0 + 8 * qq;
+          for (int hh = 0; hh < 2; hh++) {
+            const uint2 w = jj < j_end ? *(device const uint2*)(Kh + jj * tstride + d + 16 * hh) : uint2(0);
+            const bfloat4 b4 = as_type<bfloat4>(w);
+            for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
+          }
+        }
+        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 16; i++) Sp[sg][i][l] = cs[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s[16];
+    for (int i = 0; i < 16; i++) {
+      const uint r = (i >> 2) & 1;
+      const uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
+      s[i] = (j <= row_pos[r] && j < j_end) ? (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale : -INFINITY;
+    }
+    float c[2];
+    for (int r = 0; r < 2; r++) {
+      float mb = -INFINITY;
+      for (int i = 0; i < 16; i++) if (((i >> 2) & 1) == r) mb = max(mb, s[i]);
+      mb = max(mb, simd_shuffle_xor(mb, 1));
+      mb = max(mb, simd_shuffle_xor(mb, 8));
+      const float mn = max(m[r], mb);
+      c[r] = m[r] == -INFINITY ? 0.0f : exp(m[r] - mn);
+      float bs = 0.0f;
+      for (int i = 0; i < 16; i++)
+        if (((i >> 2) & 1) == r) { s[i] = (s[i] == -INFINITY) ? 0.0f : exp(s[i] - mn); bs += s[i]; }
+      bs += simd_shuffle_xor(bs, 1);
+      bs += simd_shuffle_xor(bs, 8);
+      lsum[r] = lsum[r] * c[r] + bs;
+      m[r] = mn;
+    }
+    for (int i = 0; i < 16; i++) {
+      const float cc = c[(i >> 2) & 1];
+      o0[i] *= cc;
+      o1[i] *= cc;
+    }
+    if (a.kv8) {
+      for (int nc = 0; nc < 2; nc++) {
+        const uint d = sg * 64 + nc * 32 + m0 * 4, grp = sg * 2 + nc;
+        for (int i = 0; i < 16; i++) {
+          const uint jj = j0 + n0 + (i & 3) + 16 * (i >> 3);
+          const float ps = jj < j_end ? s[i] * float(Vsc[(size_t(jj) * a.nkv + kvh) * (HD / 32) + grp]) : 0.0f;
+          xa[i] = bfloat(ps);
+        }
+        for (int hh = 0; hh < 2; hh++)
+          for (int e = 0; e < 4; e++) {
+            const uint jj = j0 + n0 + e + 16 * hh;
+            const uint w = jj < j_end ? *(device const uint*)(V8 + jj * tstride + d) : 0u;
+            const char4 c4 = as_type<char4>(w);
+            for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = bfloat(float(c4[jq]));
+          }
+        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+      }
+    } else {
+      for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i]);
+      for (int nc = 0; nc < 2; nc++) {
+        const uint d = sg * 64 + nc * 32 + m0 * 4;
+        for (int hh = 0; hh < 2; hh++)
+          for (int e = 0; e < 4; e++) {
+            const uint jj = j0 + n0 + e + 16 * hh;
+            const uint2 w = jj < j_end ? *(device const uint2*)(Vh + jj * tstride + d) : uint2(0);
+            const bfloat4 b4 = as_type<bfloat4>(w);
+            for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = b4[jq];
+          }
+        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+      }
+    }
+  }
+  const float invL[2] = {1.0f / lsum[0], 1.0f / lsum[1]};
+  for (int i = 0; i < 16; i++) {
+    const uint r = (i >> 2) & 1;
+    const uint row = q0 + m0 + 8 * r;
+    if (row >= a.M) continue;
+    const uint dn = n0 + (i & 3) + 16 * (i >> 3);
+    const uint d0 = sg * 64 + dn, d1 = d0 + 32;
+    const size_t gb = (size_t(row) * a.nh + h) * HD;
+    of[frag_off(row, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(row, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+  }
+}
