@@ -26,17 +26,19 @@ want="$MODE $(shasum -a 256 "$REQ" | cut -d' ' -f1)"
 
 selfcheck() { "$1/bin/python" "$ROOT/server/selfcheck.py"; }
 
+HEALTHY=0
+if [ -x "$VENV/bin/python" ] && selfcheck "$VENV" >/dev/null 2>&1; then HEALTHY=1; fi
 # Up to date and healthy: nothing to do
-if [ "$FORCE" -eq 0 ] && [ -x "$VENV/bin/python" ] && [ "$(cat "$STAMP" 2>/dev/null || true)" = "$want" ]; then
-  if selfcheck "$VENV" >/dev/null 2>&1; then
-    say "Python environment OK ($MODE)"
-    exit 0
-  fi
-  warn "Python environment fails its self-check; rebuilding it"
+if [ "$FORCE" -eq 0 ] && [ "$HEALTHY" -eq 1 ] && [ "$(cat "$STAMP" 2>/dev/null || true)" = "$want" ]; then
+  say "Python environment OK ($MODE)"
+  exit 0
 fi
+[ -x "$VENV/bin/python" ] && [ "$HEALTHY" -eq 0 ] && warn "Python environment fails its self-check; rebuilding it"
 
 find_python() {
-  for cand in "${PYTHON:-}" python3.13 python3.12 python3.11 python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.14; do
+  # the interpreter the current environment was built from comes first (it may not be on PATH in this shell)
+  base="$("$VENV/bin/python" -c 'import sys; print(sys._base_executable)' 2>/dev/null || true)"
+  for cand in "${PYTHON:-}" "$base" python3.13 python3.12 python3.11 python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3.14; do
     [ -n "$cand" ] || continue
     if command -v "$cand" >/dev/null 2>&1 &&
        "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
@@ -47,7 +49,15 @@ find_python() {
   return 1
 }
 PY="$(find_python || true)"
-[ -n "$PY" ] || { warn "Python 3.11+ is required (brew install python@3.12, or set PYTHON=/path/to/python3)"; exit 1; }
+if [ -z "$PY" ]; then
+  if [ "$HEALTHY" -eq 1 ]; then  # works, just not the locked versions: keep it rather than fail
+    warn "Keeping the current (working) Python environment: no Python 3.11+ found to rebuild it with the tested"
+    warn "versions. Install one (brew install python@3.12) or set PYTHON=/path/to/python3, then re-run update.sh."
+    exit 0
+  fi
+  warn "Python 3.11+ is required (brew install python@3.12, or set PYTHON=/path/to/python3)"
+  exit 1
+fi
 
 build() {  # $1 requirements file
   rm -rf "$VENV"
