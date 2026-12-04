@@ -92,6 +92,15 @@ static const uint32_t split_tab_small[][6] = {
 static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit) {
   const uint32_t G = K / gs, nf = N / 32 * slots;
   static const bool tab = !(getenv("OPUS_SPLIT_TAB") && atoi(getenv("OPUS_SPLIT_TAB")) == 0);
+  // sweep aid: OPUS_SPLIT_OVR="N:K:sgs:ksplit[,N:K:sgs:ksplit...]" (ungrouped shapes only)
+  if (const char* o = getenv("OPUS_SPLIT_OVR"); o && slots <= 1) {
+    for (const char* p = o; p && *p;) {
+      unsigned n, k, s, x;
+      if (sscanf(p, "%u:%u:%u:%u", &n, &k, &s, &x) == 4 && n == N && k == K && G % (s * x) == 0) { sgs = s; ksplit = x; return; }
+      p = strchr(p, ',');
+      if (p) p++;
+    }
+  }
   if (tab && !big_gpu)
     for (auto& r : split_tab_small)
       if (r[0] == N && r[1] == K && r[2] == gs && (r[5] != 0) == (slots > 1) && G % (r[3] * r[4]) == 0) { sgs = r[3]; ksplit = r[4]; return; }
