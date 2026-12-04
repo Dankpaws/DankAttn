@@ -685,13 +685,12 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:pf_sink offset:0 atIndex:14];
     [e setBuffer:rmask offset:0 atIndex:15];
   };
-  bind(e);
-  // fill threadgroups to 4+ simdgroups with neighbouring fragments when K slices are few
   uint32_t nft = 1;
   while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
   [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * 16 * 4 : 16) atIndex:0];
   uint32_t pz = 0;
-  if (pf_mm && pf.bytes && pf_mb && !slots_max) {
+  const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
+  if (do_pf) {
     // ride-along prefetch: extra z layers of this dispatch read the next op's weights
     const size_t take = std::min(pf.bytes, pf_take ? pf_take : pf_mb), tl = size_t(w.N) * w.ksplit * w.sgs;
     a.pf_z0 = NZ;
@@ -700,12 +699,31 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     a.pf_tpt = 32 * w.sgs * nft;
     a.pf_n = uint32_t(take / 16);
     pz = uint32_t((take / 256 + tl - 1) / tl);
-    [e setBuffer:pf.b offset:pf.off atIndex:13];
-    [e setBytes:&a length:sizeof a atIndex:5];
-    pf.off += take;
-    pf.bytes -= take;
+  }
+  const bool use_baked = mtl4 && mtl4->enabled && e == (id<MTLComputeCommandEncoder>)mtl4->proxy && !do_pf;
+  if (use_baked) {
+    [e setComputePipelineState:p];
+    const id<MTLBuffer> bufs[16] = {
+      w.w, w.s, X, part, Y, nil, slots, nslots, counters,
+      (e0 ? e0 : part), (e1 ? e1 : part), (e2 ? e2 : part),
+      tile_rows, pf_sink, pf_sink, rmask
+    };
+    const NSUInteger offs[16] = {
+      w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0
+    };
+    mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
   } else {
-    [e setBuffer:pf_sink offset:0 atIndex:13];
+    bind(e);
+    if (do_pf) {
+      const size_t take = std::min(pf.bytes, pf_take ? pf_take : pf_mb);
+      [e setBuffer:pf.b offset:pf.off atIndex:13];
+      [e setBytes:&a length:sizeof a atIndex:5];
+      pf.off += take;
+      pf.bytes -= take;
+    } else {
+      [e setBuffer:pf_sink offset:0 atIndex:13];
+    }
   }
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz)
      threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
