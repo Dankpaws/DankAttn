@@ -155,8 +155,8 @@ uint32_t exact_run(opus::Model& m, const Req& q, uint32_t max_new, opus::SpecSta
       std::lock_guard<std::mutex> g(out_mu);
       put(q.rid, t);
     }
+    if (q.cancel || t == m.eos || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end()) return true;  // not counted, as generate()
     n++;
-    if (q.cancel || t == m.eos || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end()) return true;
     if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
     return false;
   };
@@ -176,8 +176,9 @@ uint32_t exact_run(opus::Model& m, const Req& q, uint32_t max_new, opus::SpecSta
   st.verify_ms += ms;
   size_t off = 0;
   for (;;) {
-    uint32_t tok = 0, pos = m.pos;
-    if (!dankattn::sched::sample_or_jump_forward_gpu(in, q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, pos, tok,
+    // m.pos itself: a forced span fed here moves it, and the sample after it is at that position (as Hy4)
+    uint32_t tok = 0;
+    if (!dankattn::sched::sample_or_jump_forward_gpu(in, q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok,
                                                      emit, feed_ff))
       break;
     const bool stop = emit(tok);
