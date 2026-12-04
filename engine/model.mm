@@ -357,8 +357,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   std::string mm = mtl::slurp(kdir + "mm2.metal");
   std::string ops = mtl::slurp(kdir + "ops.metal");
   std::string at = mtl::slurp(kdir + "attn.metal");
-  std::map<std::string, std::string> b16 = {};
+  std::map<std::string, std::string> b16 = {{"XMASK", "1"}};
   if (getenv("OPUS_PF")) b16["PF"] = getenv("OPUS_PF");
+  if (getenv("OPUS_XMASK") && atoi(getenv("OPUS_XMASK")) == 0) b16.erase("XMASK");
+  if (getenv("OPUS_XFIRST") && atoi(getenv("OPUS_XFIRST")) != 0) b16["XFIRST"] = "1";
   auto with = [&](std::map<std::string, std::string> m, std::map<std::string, std::string> extra) {
     for (auto& [k, v] : extra) m[k] = v;
     return m;
@@ -407,6 +409,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (getenv("OPUS_PF_MB")) pf_mb = size_t(atof(getenv("OPUS_PF_MB")) * 1048576) & ~size_t(4095);
   if (getenv("OPUS_MMP_MIN")) mmp_min = uint32_t(atoi(getenv("OPUS_MMP_MIN")));
   if (getenv("OPUS_MMP_CH")) mmp_ch = uint32_t(atoi(getenv("OPUS_MMP_CH")));
+  attn_mma = !getenv("OPUS_ATTN_SCALAR") && hd == 256 && nh / nkv <= 16;
   for (int gi = 0; gi < 2; gi++)
     k_frag_q8[gi] = C.pipe(mm, "frag_q8", with(b16, {{"GS", gi ? "64" : "128"}}));
   for (int b4 = 0; b4 < 2; b4++)
@@ -472,7 +475,6 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_attn_blocks = C.pipe(at, "attn_blocks");
   k_qsa = C.pipe(at, "qsa_select");
   k_qsa_scores = C.pipe(at, "qsa_scores");
-  attn_mma = !getenv("OPUS_ATTN_SCALAR") && hd == 256 && nh / nkv <= 16;
   if (kv8 && !attn_mma) mtl::die("OPUS_KV8 needs the matrix-unit attention (hd 256, no OPUS_ATTN_SCALAR)");
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");

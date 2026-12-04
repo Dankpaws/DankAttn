@@ -496,16 +496,36 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
   // level 1: simdgroups of this threadgroup, in order (each tile on its own)
   if (a.sgs > 1) {
-    for (int t = 0; t < TILES; t++)
-      for (int i = 0; i < 16; i++) red[((t * nsg + sg) * 16 + i) * 32 + l] = acc[t][i];  // [.][i][lane]: lanes on distinct banks
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sl != 0) return;
-    for (int t = 0; t < TILES; t++)
-      for (int i = 0; i < 16; i++) {
-        float s = 0.0f;
-        for (ushort k = 0; k < a.sgs; k++) s += red[((t * nsg + sg + k) * 16 + i) * 32 + l];
-        acc[t][i] = s;
-      }
+#if TILES == 1
+    if (Mloc[0] <= 8u) {
+      for (int h = 0; h < 2; h++)
+        for (int e = 0; e < 4; e++) {
+          const int i = h * 8 + e;
+          red[(sg * 8 + h * 4 + e) * 32 + l] = acc[0][i];
+        }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sl != 0) return;
+      for (int h = 0; h < 2; h++)
+        for (int e = 0; e < 4; e++) {
+          const int i = h * 8 + e;
+          float s = 0.0f;
+          for (ushort k = 0; k < a.sgs; k++) s += red[((sg + k) * 8 + h * 4 + e) * 32 + l];
+          acc[0][i] = s;
+        }
+    } else
+#endif
+    {
+      for (int t = 0; t < TILES; t++)
+        for (int i = 0; i < 16; i++) red[((t * nsg + sg) * 16 + i) * 32 + l] = acc[t][i];  // [.][i][lane]: lanes on distinct banks
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (sl != 0) return;
+      for (int t = 0; t < TILES; t++)
+        for (int i = 0; i < 16; i++) {
+          float s = 0.0f;
+          for (ushort k = 0; k < a.sgs; k++) s += red[((t * nsg + sg + k) * 16 + i) * 32 + l];
+          acc[t][i] = s;
+        }
+    }
   }
   // level 2: threadgroups across ksplit, in split order, by the last arrival
   const uint nb = nf * 32;
@@ -516,6 +536,19 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
 #if EPI == 3
       epi3_regs(acc[t], nb, Mloc[t], row0 + 16 * t, n0, m0, E0, a, live);
+#elif EPI == 2
+      if (a.HC == 4u) {
+        epi2_regs(acc[t], nb, Mloc[t], row0 + 16 * t, l, m0, E0, E1, E2, a);
+      } else {
+        device float* Yt = Y + size_t(t) * 16 * a.N;
+        for (int i = 0; i < 16; i++) {
+          const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
+          if (m < Mloc[t] && ((live >> m) & 1u)) Yt[m * a.N + n] = acc[t][i];
+        }
+        epilogue(Yt, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live);
+      }
+#elif EPI == 1
+      epi1_regs(acc[t], Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, n0, m0, E0, a);
 #elif EPI == 5
       for (int i = 0; i < 16; i++) {
         const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
