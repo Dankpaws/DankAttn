@@ -412,6 +412,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   attn_mma = !getenv("OPUS_ATTN_SCALAR") && hd == 256 && nh / nkv <= 16;
   for (int gi = 0; gi < 2; gi++)
     k_frag_q8[gi] = C.pipe(mm, "frag_q8", with(b16, {{"GS", gi ? "64" : "128"}}));
+  for (int gi = 0; gi < 2; gi++)
+    for (int ep = 0; ep < 3; ep++)
+      k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}}));
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++)
       for (int ep = 0; ep < 3; ep++) {
@@ -758,6 +761,59 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
     [e dispatchThreadgroups:MTLSizeMake((use_i8 || nf2) ? ((w.N / 32 + 1) / 2) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
     return;
+  }
+  static const bool use_mm_sm = !(getenv("OPUS_MM_SM") && atoi(getenv("OPUS_MM_SM")) == 0);
+  const bool sm_shape = (epi == 1 || epi == 2 || w.N <= 1536 || (w.N <= 2048 && w.K <= 512));
+  const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
+  if (use_mm_sm && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
+      !pipe && epi <= 2 && (epi != 2 || HC == 4) && !do_pf_chk) {
+    uint32_t s_sgs = w.sgs, s_ks = w.ksplit;
+    const uint32_t G = w.K / w.gs;
+    if (epi == 1 && G % 4u == 0) {
+      s_ks = 4u;
+      s_sgs = std::min(16u, G / s_ks);
+      while (s_sgs > 1 && (G / s_ks) % s_sgs != 0) s_sgs--;
+    } else if (epi == 0 && w.N <= 1536) {
+      s_ks = 1u;
+      s_sgs = std::min(16u, G);
+      while (s_sgs > 1 && G % s_sgs != 0) s_sgs--;
+    }
+    if (s_sgs <= 16) {
+      id<MTLComputePipelineState> sp = k_mm_sm[w.gs == 64][epi];
+      uint32_t nft = 1;
+      while (s_sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0 && s_sgs * nft * 2 <= 16) nft *= 2;
+      MmArgs a{w.N, w.K, M, s_ks, 0, 0, xstride, 0, ystride, s_sgs, ldx, xdiv, 0, epiR, H, HC};
+      id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
+      const bool use_baked = mtl4 && mtl4->enabled && e == (id<MTLComputeCommandEncoder>)mtl4->proxy;
+      if (use_baked) {
+        [e setComputePipelineState:sp];
+        const id<MTLBuffer> bufs[16] = {
+          w.w, w.s, X, part, Y, nil, slots, nslots, counters,
+          (e0 ? e0 : part), (e1 ? e1 : part), (e2 ? e2 : part),
+          tile_rows, pf_sink, pf_sink, rmask
+        };
+        const NSUInteger offs[16] = {
+          w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0
+        };
+        mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
+      } else {
+        [e setComputePipelineState:sp];
+        [e setBuffer:w.w offset:w.woff atIndex:0];
+        [e setBuffer:w.s offset:w.soff atIndex:1];
+        [e setBuffer:X offset:0 atIndex:2];
+        [e setBuffer:part offset:0 atIndex:3];
+        [e setBuffer:Y offset:0 atIndex:4];
+        [e setBytes:&a length:sizeof a atIndex:5];
+        [e setBuffer:counters offset:0 atIndex:8];
+        [e setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
+        [e setBuffer:(e1 ? e1 : part) offset:0 atIndex:10];
+        [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
+      }
+      [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, s_ks, M)
+         threadsPerThreadgroup:MTLSizeMake(32 * s_sgs * nft, 1, 1)];
+      return;
+    }
   }
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (epi) {

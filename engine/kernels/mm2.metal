@@ -2035,3 +2035,142 @@ kernel void frag_q8(device const uint4* X [[buffer(0)]], device uint4* X8 [[buff
     X8[(size_t(rb) * KS + ks) * 32 + l] = uint4(out4[0], out4[1], out4[2], out4[3]);
   }
 }
+
+// ==================================================================
+// mm_sm: Dedicated small-M (M <= MAXM) SIMD matvec for W8 dense / HC / narrow-N shapes.
+// One row per tg.z (zero register spill, 100% bit-identical across M=1..16), zero 16-row
+// matmul2d padding, register-direct EPI 0/1/2, supports sgs up to 16 (no ksplit atomics
+// needed when ksplit == 1).
+// Grid: (N / 32 / nft, ksplit, M), TG: (32 * sgs * nft, 1, 1).
+// ==================================================================
+kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[buffer(1)]],
+                  device const uint4* X [[buffer(2)]], device float* part [[buffer(3)]],
+                  device float* Y [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
+                  device atomic_uint* counters [[buffer(8)]],
+                  device bfloat* e0 [[buffer(9)]], device const float* e1 [[buffer(10)]],
+                  device float* e2 [[buffer(11)]],
+                  uint3 tg [[threadgroup_position_in_grid]],
+                  ushort sg [[simdgroup_index_in_threadgroup]],
+                  ushort l [[thread_index_in_simdgroup]],
+                  ushort sgs_tg [[simdgroups_per_threadgroup]]) {
+  threadgroup float sh[16][32];
+  const uint nft = sgs_tg / a.sgs;
+  const uint fi = sg / a.sgs;
+  const uint sl = sg % a.sgs;
+  const uint nf = tg.x * nft + fi;
+  const uint r = tg.z;
+
+  const uint KS = a.K / 32u, G = a.K / GS, KPG = GS / 32u;
+  const uint g_split = G / a.ksplit;
+  const uint gper = g_split / a.sgs;
+  const uint g0 = tg.y * g_split + sl * gper;
+  const uint ks0 = g0 * KPG;
+
+  const ushort n_base = ((l >> 1) & 3u) + 4u * (l >> 4);
+  const ushort l_x = (l & 1u) | (l & 8u);
+  const ushort lx_m = l_x | ((r & 3u) << 1) | (((r >> 2) & 1u) << 4);
+  const ushort i_m = ((r >> 3) & 1u) << 2;
+  device const WLOAD* Wp = W + (size_t(nf) * KS * 32u + l) * WV;
+  device const half* Sp = S + size_t(nf) * G * 32u;
+  device const bfloat* Xbf = (device const bfloat*)X + size_t(r >> 4) * KS * 512u + lx_m * 16u + i_m;
+
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+#if WBITS == 8
+  if (gper > 0u) {
+    uint4 v0 = Wp[size_t(ks0) * 32u * 2u + 0u];
+    uint4 v1 = Wp[size_t(ks0) * 32u * 2u + 1u];
+    const uint ks_end = ks0 + gper * KPG;
+    for (uint g = 0; g < gper; g++) {
+      float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+      const uint ks_g = ks0 + g * KPG;
+      device const half* sp = Sp + (g0 + g) * 32u;
+      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma clang loop unroll(full)
+      for (uint u = 0; u < KPG; u++) {
+        const uint ks = ks_g + u;
+        uint4 nv0, nv1;
+        if (ks + 1u < ks_end) {
+          nv0 = Wp[size_t(ks + 1u) * 32u * 2u + 0u];
+          nv1 = Wp[size_t(ks + 1u) * 32u * 2u + 1u];
+        }
+        if (u == KPG - 1u) {
+          s0 = float(sp[n_base + 0u]);
+          s1 = float(sp[n_base + 8u]);
+          s2 = float(sp[n_base + 16u]);
+          s3 = float(sp[n_base + 24u]);
+        }
+        device const bfloat* xp = Xbf + size_t(ks) * 512u;
+        const float4 x0 = float4(*(device const bfloat4*)(xp));
+        const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+        c0 += dot(float4(as_type<char4>(v0.x)), x0) + dot(float4(as_type<char4>(v1.x)), x1);
+        c1 += dot(float4(as_type<char4>(v0.y)), x0) + dot(float4(as_type<char4>(v1.y)), x1);
+        c2 += dot(float4(as_type<char4>(v0.z)), x0) + dot(float4(as_type<char4>(v1.z)), x1);
+        c3 += dot(float4(as_type<char4>(v0.w)), x0) + dot(float4(as_type<char4>(v1.w)), x1);
+        if (ks + 1u < ks_end) { v0 = nv0; v1 = nv1; }
+      }
+      acc0 = fma(c0, s0, acc0);
+      acc1 = fma(c1, s1, acc1);
+      acc2 = fma(c2, s2, acc2);
+      acc3 = fma(c3, s3, acc3);
+    }
+  }
+#endif
+
+  acc0 += simd_shuffle_xor(acc0, 1); acc0 += simd_shuffle_xor(acc0, 8);
+  acc1 += simd_shuffle_xor(acc1, 1); acc1 += simd_shuffle_xor(acc1, 8);
+  acc2 += simd_shuffle_xor(acc2, 1); acc2 += simd_shuffle_xor(acc2, 8);
+  acc3 += simd_shuffle_xor(acc3, 1); acc3 += simd_shuffle_xor(acc3, 8);
+  if ((l & 9u) == 0u) {
+    sh[sg][n_base + 0u] = acc0;
+    sh[sg][n_base + 8u] = acc1;
+    sh[sg][n_base + 16u] = acc2;
+    sh[sg][n_base + 24u] = acc3;
+  }
+  if (a.sgs > 1u) threadgroup_barrier(mem_flags::mem_threadgroup);
+  else simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (sl != 0u) return;
+
+  const uint base_sg = fi * a.sgs;
+  float val = 0.0f;
+  for (uint si = 0; si < a.sgs; si++) val += sh[base_sg + si][l];
+
+  const uint col = nf * 32u + l;
+  if (a.ksplit > 1u) {
+    part[(size_t(r) * a.ksplit + tg.y) * a.N + col] = val;
+    simdgroup_barrier(mem_flags::mem_device);
+    bool last = false;
+    if (l == 0u) {
+      const uint cid = r * (a.N / 32u) + nf;
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      const uint done = atomic_fetch_add_explicit(&counters[cid], 1u, memory_order_relaxed);
+      last = (done + 1u == a.ksplit);
+      if (last) {
+        atomic_store_explicit(&counters[cid], 0u, memory_order_relaxed);
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      }
+    }
+    if (!simd_any(last)) return;
+    simdgroup_barrier(mem_flags::mem_device);
+    float s = 0.0f;
+    for (uint k = 0; k < a.ksplit; k++) s += part[(size_t(r) * a.ksplit + k) * a.N + col];
+    val = s;
+  }
+
+#if EPI == 0
+  Y[size_t(r) * a.N + col] = val;
+#elif EPI == 1
+  if (col < a.R) e0[frag_off(r, col, a.R)] = bfloat(xsilu(val / a.xdiv));
+  else Y[size_t(r) * a.N + col] = val;
+#elif EPI == 2
+  const uint s_idx = l >> 3, j_idx = l & 7u, c_out = nf * 8u + j_idx, W_hc = a.H * a.HC;
+  float term = esigm(val) * e1[size_t(r) * W_hc + size_t(s_idx) * a.H + c_out];
+  term += simd_shuffle_xor(term, 8);
+  term += simd_shuffle_xor(term, 16);
+  if (s_idx == 0u) {
+    const float out = term * 0.25f;
+    e2[size_t(r) * a.H + c_out] = out;
+    e0[frag_off(r, c_out, a.H)] = bfloat(out);
+  }
+#endif
+}
