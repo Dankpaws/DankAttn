@@ -391,12 +391,16 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (getenv("OPUS_PF_MB")) pf_mb = size_t(atof(getenv("OPUS_PF_MB")) * 1048576) & ~size_t(4095);
   if (getenv("OPUS_MMP_MIN")) mmp_min = uint32_t(atoi(getenv("OPUS_MMP_MIN")));
   if (getenv("OPUS_MMP_CH")) mmp_ch = uint32_t(atoi(getenv("OPUS_MMP_CH")));
+  for (int gi = 0; gi < 2; gi++)
+    k_frag_q8[gi] = C.pipe(mm, "frag_q8", with(b16, {{"GS", gi ? "64" : "128"}}));
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++)
       for (int ep = 0; ep < 3; ep++) {
         k_mmp[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
         k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
         k_mmp_nf1f[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
+        if (attn_mma)
+          k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
       }
 
   for (int gi = 0; gi < 2; gi++)
@@ -484,6 +488,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   g_vv = share ? share->g_vv : C.buf(size_t(MP) * nv * dv * 4);
   g_o = share ? share->g_o : C.buf(size_t(MP) * nv * dv * 4);
   g_bd = share ? share->g_bd : C.buf(size_t(MP) * nv * 2 * 4);
+  if (attn_mma) {
+    const size_t maxK = std::max<size_t>(size_t(H) * HC, std::max<size_t>(size_t(nv) * dv, size_t(nh) * hd));
+    x_i8 = share ? share->x_i8 : C.buf(size_t(MP) * maxK);
+    x_sc = share ? share->x_sc : C.buf(size_t(MP) * (maxK / 64) * 4);
+  }
   k_route_rows = C.pipe(ops, "moe_route_rows");
   k_plan_tiles = C.pipe(ops, "moe_plan_tiles");
   k_plan_count = C.pipe(ops, "plan_count");
@@ -672,19 +681,31 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     dense_bytes += b;
     bytes_by_tag[tag] += b;
   }
-  id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
+    static const bool pf_i8 = !(getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) == 0);
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
+    const bool use_i8 = pf_i8 && attn_mma && nf2 && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
+    if (use_i8) {
+      struct { uint32_t M, K; } qa{M, w.K};
+      id<MTLComputeCommandEncoder> qe = rc.op("frag_q8", barrier);
+      [qe setComputePipelineState:k_frag_q8[w.gs == 64]];
+      [qe setBuffer:X offset:0 atIndex:0];
+      [qe setBuffer:x_i8 offset:0 atIndex:1];
+      [qe setBuffer:x_sc offset:0 atIndex:2];
+      [qe setBytes:&qa length:sizeof qa atIndex:3];
+      [qe dispatchThreadgroups:MTLSizeMake(w.K / w.gs, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    id<MTLComputeCommandEncoder> e = rc.op(tag, use_i8 ? true : barrier);
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
-    id<MTLComputePipelineState> mp = (nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
+    id<MTLComputePipelineState> mp = (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
     [e setComputePipelineState:mp];
     [e setBuffer:w.w offset:w.woff atIndex:0];
     [e setBuffer:w.s offset:w.soff atIndex:1];
-    [e setBuffer:X offset:0 atIndex:2];
-    [e setBuffer:part offset:0 atIndex:3];
+    [e setBuffer:(use_i8 ? x_i8 : X) offset:0 atIndex:2];
+    [e setBuffer:(use_i8 ? x_sc : part) offset:0 atIndex:3];
     [e setBuffer:Y offset:0 atIndex:4];
     [e setBytes:&a length:sizeof a atIndex:5];
     [e setBuffer:slots offset:0 atIndex:6];
@@ -696,6 +717,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e dispatchThreadgroups:MTLSizeMake(nf2 ? (w.N / 64) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
     return;
   }
+  id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (epi) {
     const int gi = w.gs == 64 ? 1 : 0;
     pipe = epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[gi] : k_epi3[gi];

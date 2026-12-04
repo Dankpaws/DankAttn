@@ -152,6 +152,9 @@ struct Model {
   id<MTLComputePipelineState> k_mmp[2][2][3];  // prefill dense matmul [w4][gs64][epi]
   id<MTLComputePipelineState> k_mmp_nf2[2][2][3];  // MMP_NF=2 MMP_FAST=1
   id<MTLComputePipelineState> k_mmp_nf1f[2][2][3]; // MMP_NF=1 MMP_FAST=1 (odd N/32 shapes: mm.dn, moe.in)
+  id<MTLComputePipelineState> k_mmp_i8[2][2][3];   // MMP_I8=1 MMP_NF=2 MMP_FAST=1
+  id<MTLComputePipelineState> k_frag_q8[2];        // [gs64]: bf16 frag -> int8 frag + per-(row,group) scale
+  id<MTLBuffer> x_i8, x_sc;
   uint32_t mmp_min = 512;
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read
