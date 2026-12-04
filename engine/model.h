@@ -112,7 +112,7 @@ struct Model {
   std::vector<int> ple_layers;
   // dense: Qwen4 SwiGLU layers instead of MoE (no num_experts in the config; E = topk = I = 0),
   // If its intermediate size. gdn_silu: GDN output gate is silu (output_gate_type, else hidden_act).
-  bool dense = false, gdn_silu = false;
+  bool dense = false, gdn_silu = false, big_gpu = false;
   uint32_t If = 0;
   id<MTLComputePipelineState> k_ffn_act = nil;
   void encode_ffn(Rec& rc, Layer& l, uint32_t M);
@@ -150,7 +150,8 @@ struct Model {
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
   id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2];
   id<MTLComputePipelineState> k_mmp[2][2][3];  // prefill dense matmul [w4][gs64][epi]
-  id<MTLComputePipelineState> k_mmp_nf2[2][2][3];  // MMP_NF=2 MMP_FAST=1 (exact when sgs==1 && ksplit==1)
+  id<MTLComputePipelineState> k_mmp_nf2[2][2][3];  // MMP_NF=2 MMP_FAST=1
+  id<MTLComputePipelineState> k_mmp_nf1f[2][2][3]; // MMP_NF=1 MMP_FAST=1 (odd N/32 shapes: mm.dn, moe.in)
   uint32_t mmp_min = 512;
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read

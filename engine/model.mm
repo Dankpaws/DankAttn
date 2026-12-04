@@ -208,7 +208,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   fused_layout = man[@"layout"] != nil;
   if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
   NSString* dname = C.dev.name;
-  const bool big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
+  big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
   auto lin = [&](const std::string& name, uint32_t slots = 1) {
     NSDictionary* t = T[@(name.c_str())];
     if (!t) mtl::die(("missing tensor " + name).c_str());
@@ -396,6 +396,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       for (int ep = 0; ep < 3; ep++) {
         k_mmp[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
         k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+        k_mmp_nf1f[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
       }
 
   for (int gi = 0; gi < 2; gi++)
@@ -434,9 +435,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     for (int gi = 0; gi < 2; gi++) {
       const std::string gs = gi ? "64" : "128";
       k_mmpg_gu[gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
-      k_mmpg_gu[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "1"}, {"MMP_NF", "4"}, {"MMP_FAST", "1"}}));
+      k_mmpg_gu[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
       k_mmpg_dn[gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
-      k_mmpg_dn[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "1"}, {"MMP_NF", "4"}, {"MMP_FAST", "1"}}));
+      k_mmpg_dn[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
     }
   }
   k_act = C.pipe(ops, "moe_act");
@@ -669,10 +670,13 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   }
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
-    // prefill: same bits as mm2 (see mmp in mm2.metal), weights unpacked once per mmp_ch * 16 rows
-    const bool nf2 = w.sgs == 1 && w.ksplit == 1 && (w.N / 32) % 2 == 0;
+    // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
+    static const bool pf_fast = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
+    const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
+    const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
-    [e setComputePipelineState:(nf2 ? k_mmp_nf2 : k_mmp)[w.bits == 4][w.gs == 64][epi]];
+    id<MTLComputePipelineState> mp = (nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
+    [e setComputePipelineState:mp];
     [e setBuffer:w.w offset:w.woff atIndex:0];
     [e setBuffer:w.s offset:w.soff atIndex:1];
     [e setBuffer:X offset:0 atIndex:2];

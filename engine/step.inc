@@ -272,13 +272,13 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:sgate offset:0 atIndex:4];
     [e setBytes:&ra length:sizeof ra atIndex:5];
     [e dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    static const bool use_mmpg = getenv("OPUS_MMPG") && atoi(getenv("OPUS_MMPG")) != 0;
+    static const bool use_mmpg = getenv("OPUS_MMPG") ? (atoi(getenv("OPUS_MMPG")) != 0) : big_gpu;
+    static const bool pf_fast_moe = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
     if (use_mmpg && fused_layout && l.moe_gu.bits == 4 && l.moe_dn.bits == 4) {
-      const bool fast_gu = (l.moe_gu.sgs == 1 && l.moe_gu.ksplit == 1);
-      const bool fast_dn = (l.moe_dn.sgs == 1 && l.moe_dn.ksplit == 1);
-      const bool use_ch1 = fast_gu && fast_dn;
-      const uint32_t tile_r = use_ch1 ? 16u : 64u;
-      const uint32_t nf_gu = use_ch1 ? 4u : 1u, nf_dn = use_ch1 ? 4u : 1u;
+      const bool fast_gu = pf_fast_moe || (l.moe_gu.sgs == 1 && l.moe_gu.ksplit == 1);
+      const bool fast_dn = pf_fast_moe || (l.moe_dn.sgs == 1 && l.moe_dn.ksplit == 1);
+      const uint32_t tile_r = 64u;
+      const uint32_t nf_gu = fast_gu ? 2u : 1u, nf_dn = fast_dn ? 2u : 1u;
       const uint32_t gx_gu = (l.moe_gu.N / 32u + nf_gu - 1u) / nf_gu;
       const uint32_t gx_dn = (l.moe_dn.N / 32u + nf_dn - 1u) / nf_dn;
       struct { uint32_t M, topk, E, tile_rows, gx_gu, gx_dn; } la{M, topk, E, tile_r, gx_gu, gx_dn};
@@ -329,8 +329,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
         [enc dispatchThreadgroupsWithIndirectBuffer:mmpg_ind indirectBufferOffset:ind_off
                               threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
       };
-      enc_mmpg("mm.moe.gu", l.moe_gu, k_mmpg_gu[l.moe_gu.gs == 64][use_ch1], xf, ygu, af, 0u, I, 0u);
-      enc_mmpg("mm.moe.dn", l.moe_dn, k_mmpg_dn[l.moe_dn.gs == 64][use_ch1], af, yd, nil, 2u, 0u, 12u);
+      enc_mmpg("mm.moe.gu", l.moe_gu, k_mmpg_gu[l.moe_gu.gs == 64][fast_gu], xf, ygu, af, 0u, I, 0u);
+      enc_mmpg("mm.moe.dn", l.moe_dn, k_mmpg_dn[l.moe_dn.gs == 64][fast_dn], af, yd, nil, 2u, 0u, 12u);
     } else {
     struct { uint32_t M, topk, E, maxtiles; } ta{M, topk, E, maxtiles};
     e = rc.op("plan");
