@@ -1547,6 +1547,16 @@ uint32_t Lookup::find(const std::vector<uint32_t>& hist, const std::vector<uint3
 // next-token argmax. MTP pairs (H_p, x_{p+1}): the last pair of the suffix uses the bonus.
 void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0) {
   if (!has_df2 || n_commit == 0u) return;
+  // The drafter's context K/V is a ring of df2_cap slots (slot = position % cap), and its attention reads only the
+  // newest df2_window positions. A commit of more than df2_cap rows (a 4096-row prefill chunk into the 2048-slot
+  // ring) would write two rows to each slot in one dispatch, the survivor up to the GPU. Rows older than the newest
+  // df2_cap are never read, so only those are committed: the ring ends exactly as sequential writes leave it.
+  if (n_commit > df2_cap) {
+    const uint32_t skip = n_commit - df2_cap;
+    df2_ctx_pos += skip;
+    tap_row0 += skip;
+    n_commit = df2_cap;
+  }
   const uint32_t n_taps = uint32_t(df2_target_layers.size());
   struct { uint32_t H, MP, n_taps, row0; } ca{H, MP, n_taps, tap_row0};
   id<MTLComputeCommandEncoder> e = rc.op("df2.cat");
