@@ -123,7 +123,7 @@ struct Model {
   Raw mix_norm, embed;
   NgramTable* ngram = nullptr;
   // kernels
-  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_mid, k_hc_mix, k_gdn,
+  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_mid, k_hc_mix, k_gdn,
       k_embed, k_argmax, k_route, k_plan, k_act, k_comb, k_attn_prep, k_attn_blocks, k_qsa, k_attn_rows,
       k_ple_gate, k_ple_conv;
   // scratch
@@ -137,7 +137,7 @@ struct Model {
   // blit src's K/V cache rows [0, P) into dst (caps may differ: kv8 scales sit after cap rows)
   void kv_copy(id<MTLBlitCommandEncoder> bl, const struct Layer& s, uint32_t scap, struct Layer& d, size_t P) const;
   id<MTLComputePipelineState> k_plan_count, k_plan_prefix, k_plan_scatter, k_zero, k_plan_lists;
-  id<MTLComputePipelineState> k_mmpg_gu[2][2], k_mmpg_dn[2][2];  // [gs64][fast]: grouped MoE prefill (CH=4)
+  id<MTLComputePipelineState> k_mmpg_gu[2][2][2], k_mmpg_dn[2][2][2];  // [w8][gs64][fast]: grouped MoE prefill (CH=4)
   id<MTLBuffer> plan_cnt, plan_first;
   id<MTLBuffer> roff, rcnt, rlist, wtile, mmpg_ind;
   id<MTLBuffer> nsel_trunk, nsel_mtp;
@@ -148,7 +148,7 @@ struct Model {
   id<MTLComputePipelineState> k_gdn_pre, k_gdn_scan, k_gdn_post;
   id<MTLBuffer> g_qn, g_kn, g_vv, g_o, g_bd;
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
-  id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2];
+  id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2][2];  // epi3: [w8 experts][gs64]
   id<MTLComputePipelineState> k_mmp[2][2][3];  // prefill dense matmul [w4][gs64][epi]
   id<MTLComputePipelineState> k_mmp_nf2[2][2][3];  // MMP_NF=2 MMP_FAST=1
   id<MTLComputePipelineState> k_mmp_nf1f[2][2][3]; // MMP_NF=1 MMP_FAST=1 (odd N/32 shapes: mm.dn, moe.in)
@@ -175,7 +175,12 @@ struct Model {
   static uint32_t tiles_for(uint32_t M) { return M <= 16 ? 1 : M <= 32 ? 2 : 4; }
   bool rmask_on = false;  // decode MoE: moe_route wrote rmask for this step's slots (OPUS_RMASK=0 disables)
   bool rmask_ok = true;
-  bool pipe_is_gather(id<MTLComputePipelineState> p) const { return p == k_epi3_ga[0] || p == k_epi3_ga[1] || p == k_grp_ga[0] || p == k_grp_ga[1]; }
+  bool pipe_is_gather(id<MTLComputePipelineState> p) const {
+    for (int b = 0; b < 2; b++)
+      for (int g = 0; g < 2; g++)
+        if (p && (p == k_epi3_ga[b][g] || p == k_grp_ga[b][g])) return true;
+    return false;
+  }
   bool red2 = false;   // join mm2's ksplit partials with a second dispatch instead of atomics (OPUS_RED2)  // also ride on ungrouped mm2 dispatches (measured: no net gain)
   // binds the prefetch buffers of an ops.metal kernel whose work grid is (gx, gy, 1) and returns
   // the extra z layers to dispatch; takes up to `take` bytes from pf
@@ -215,7 +220,8 @@ struct Model {
   size_t fork_prefix(Model& src, size_t common);
   size_t ckpt_below(size_t common) const;  // newest checkpoint position <= common, 0 if none    // back to a snapshot taken earlier in this conversation
   bool use_mmp = true, gather_mode = false;  // gather_mode: grouped matmul reads tile rows via tile_rows
-  id<MTLComputePipelineState> k_epi3_ga[2], k_grp_ga[2];
+  id<MTLComputePipelineState> k_epi3_ga[2][2] = {}, k_grp_ga[2][2] = {};  // [w8 experts][gs64]
+  bool has_e8 = false;  // some layer has 8-bit routed experts (W8 grouped pipelines compiled)
   id<MTLBuffer> attn_part, rope_slot[NSLOT], rope_blk_slot[NSLOT], draft_out, mtp_ids[NSLOT], h_last_row, amax_m, draft_m;
   id<MTLBuffer> seed_h_lane[NSLOT];  // joint speculation: each lane's draft seed
   id<MTLComputePipelineState> k_attn_merge, k_attn_prefill, k_attn_rows_pf;

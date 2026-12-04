@@ -365,6 +365,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_mm_w4g128 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}}));
   k_mm_w4g128_grp = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}}));
   k_mm_w4g64_grp = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}, {"GROUPED", "1"}}));
+  for (auto& ly : L) has_e8 = has_e8 || ly.moe_gu.bits == 8 || ly.moe_dn.bits == 8;
+  if (has_e8) {
+    k_mm_w8g128_grp = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"GROUPED", "1"}}));
+    k_mm_w8g64_grp = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"GROUPED", "1"}}));
+  }
   k_mm_w4g64 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}}));
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++) {
@@ -403,18 +408,21 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
           k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
       }
 
-  for (int gi = 0; gi < 2; gi++)
-    k_epi3[gi] = mm2pipe(with(with(b16, {{"WBITS", "4"}, {"GS", gi ? "64" : "128"}, {"GROUPED", "1"}}), {{"EPI", "3"}}));
-  for (int gi = 0; gi < 2; gi++) {
-    const auto d = with(b16, {{"WBITS", "4"}, {"GS", gi ? "64" : "128"}, {"GROUPED", "1"}, {"GATHER", "1"}});
-    k_epi3_ga[gi] = mm2pipe(with(d, {{"EPI", "3"}}));
-    k_grp_ga[gi] = mm2pipe(d);
+  for (int b8 = 0; b8 < (has_e8 ? 2 : 1); b8++) {
+    const char* wb = b8 ? "8" : "4";
+    for (int gi = 0; gi < 2; gi++)
+      k_epi3[b8][gi] = mm2pipe(with(with(b16, {{"WBITS", wb}, {"GS", gi ? "64" : "128"}, {"GROUPED", "1"}}), {{"EPI", "3"}}));
+    for (int gi = 0; gi < 2; gi++) {
+      const auto d = with(b16, {{"WBITS", wb}, {"GS", gi ? "64" : "128"}, {"GROUPED", "1"}, {"GATHER", "1"}});
+      k_epi3_ga[b8][gi] = mm2pipe(with(d, {{"EPI", "3"}}));
+      k_grp_ga[b8][gi] = mm2pipe(d);
+    }
   }
   k_mm_w4g128_grp_x2 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}, {"XMODE", "2"}}));
   k_mm_w8g64_x1 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"XMODE", "1"}}));
   hct = getenv("OPUS_HCT") ? atoi(getenv("OPUS_HCT")) : 1024;
   if (getenv("OPUS_PIPEINFO")) {
-    for (auto [n, pp] : std::vector<std::pair<const char*, id<MTLComputePipelineState>>>{{"w8g128", k_mm_w8g128}, {"w4g64grp", k_mm_w4g64_grp}, {"epi1w8", k_epi1[0][0]}, {"epi2w8g64", k_epi2[0][1]}, {"epi3g64", k_epi3[1]}})
+    for (auto [n, pp] : std::vector<std::pair<const char*, id<MTLComputePipelineState>>>{{"w8g128", k_mm_w8g128}, {"w4g64grp", k_mm_w4g64_grp}, {"epi1w8", k_epi1[0][0]}, {"epi2w8g64", k_epi2[0][1]}, {"epi3g64", k_epi3[0][1]}})
       fprintf(stderr, "pipe %-10s maxThreads %lu simdWidth %lu\n", n, (unsigned long)pp.maxTotalThreadsPerThreadgroup, (unsigned long)pp.threadExecutionWidth);
   }
   {  // hc_pre keeps a (row, stream)'s H values in registers sized at compile time (2560 = Flash-Next)
@@ -436,12 +444,13 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_plan = C.pipe(ops, "moe_plan");
   if (!dense) {
     k_plan_lists = C.pipe(ops, "moe_plan_lists");
+    for (int b8 = 0; b8 < (has_e8 ? 2 : 1); b8++)
     for (int gi = 0; gi < 2; gi++) {
-      const std::string gs = gi ? "64" : "128";
-      k_mmpg_gu[gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
-      k_mmpg_gu[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
-      k_mmpg_dn[gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
-      k_mmpg_dn[gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", "4"}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      const std::string gs = gi ? "64" : "128", wb = b8 ? "8" : "4";
+      k_mmpg_gu[b8][gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
+      k_mmpg_gu[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      k_mmpg_dn[b8][gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
+      k_mmpg_dn[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
     }
   }
   k_act = C.pipe(ops, "moe_act");
@@ -722,13 +731,13 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (epi) {
     const int gi = w.gs == 64 ? 1 : 0;
-    pipe = epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[gi] : k_epi3[gi];
+    pipe = epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[w.bits == 8][gi] : k_epi3[w.bits == 8][gi];
   } else if (gather_mode && slots_max && !pipe) {
-    pipe = k_grp_ga[w.gs == 64];
+    pipe = k_grp_ga[w.bits == 8][w.gs == 64];
   }
   id<MTLComputePipelineState> p =
       pipe ? pipe
-      : slots_max ? (w.gs == 64 ? k_mm_w4g64_grp : k_mm_w4g128_grp)
+      : slots_max ? (w.bits == 8 ? (w.gs == 64 ? k_mm_w8g64_grp : k_mm_w8g128_grp) : (w.gs == 64 ? k_mm_w4g64_grp : k_mm_w4g128_grp))
       : w.bits == 4 ? (w.gs == 64 ? k_mm_w4g64 : k_mm_w4g128)
                     : (w.gs == 64 ? k_mm_w8g64 : k_mm_w8g128);
   const uint32_t RB = slots_max ? 1 : (M + 15) / 16;

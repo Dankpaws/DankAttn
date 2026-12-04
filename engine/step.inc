@@ -299,7 +299,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     static const bool use_mmpg = getenv("OPUS_MMPG") ? (atoi(getenv("OPUS_MMPG")) != 0) : big_gpu;
     static const bool pf_fast_moe = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
-    if (use_mmpg && fused_layout && l.moe_gu.bits == 4 && l.moe_dn.bits == 4) {
+    if (use_mmpg && fused_layout && (l.moe_gu.bits == 4 || l.moe_gu.bits == 8) && (l.moe_dn.bits == 4 || l.moe_dn.bits == 8)) {
       const bool fast_gu = pf_fast_moe || (l.moe_gu.sgs == 1 && l.moe_gu.ksplit == 1);
       const bool fast_dn = pf_fast_moe || (l.moe_dn.sgs == 1 && l.moe_dn.ksplit == 1);
       const uint32_t tile_r = 64u;
@@ -354,8 +354,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
         [enc dispatchThreadgroupsWithIndirectBuffer:mmpg_ind indirectBufferOffset:ind_off
                               threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
       };
-      enc_mmpg("mm.moe.gu", l.moe_gu, k_mmpg_gu[l.moe_gu.gs == 64][fast_gu], xf, ygu, af, 0u, I, 0u);
-      enc_mmpg("mm.moe.dn", l.moe_dn, k_mmpg_dn[l.moe_dn.gs == 64][fast_dn], af, yd, nil, 2u, 0u, 12u);
+      enc_mmpg("mm.moe.gu", l.moe_gu, k_mmpg_gu[l.moe_gu.bits == 8][l.moe_gu.gs == 64][fast_gu], xf, ygu, af, 0u, I, 0u);
+      enc_mmpg("mm.moe.dn", l.moe_dn, k_mmpg_dn[l.moe_dn.bits == 8][l.moe_dn.gs == 64][fast_dn], af, yd, nil, 2u, 0u, 12u);
     } else {
     struct { uint32_t M, topk, E, maxtiles; } ta{M, topk, E, maxtiles};
     e = rc.op("plan");
