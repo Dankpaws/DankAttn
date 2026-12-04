@@ -27,10 +27,26 @@ int main(int argc, char** argv) {
     auto ids = read_ids(argv[3]);
     opus::Model m(argv[1], getenv("OPUS_CLI_CAP") ? atoi(getenv("OPUS_CLI_CAP")) : 32768);
     if (mode == "score") {
+      // opus <pack> score <ids.bin> <out.f16> [npre]: with npre, the first npre tokens go through the
+      // prefill path in one forward (as served) and the file holds rows npre-1 .. T-1 only
       FILE* f = fopen(argv[4], "wb");
       double gms = 0;
       unsigned long long xh = 1469598103934665603ull;  // FNV-1a over the raw f32 logits
-      for (size_t i = 0; i < ids.size(); i += opus::MAXM) {
+      size_t i0 = 0;
+      if (argc > 5 && atoi(argv[5]) > 0) {
+        i0 = size_t(atoi(argv[5]));
+        std::vector<float> lg;
+        for (size_t i = 0; i < i0; i += opus::MP) {
+          std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(i0, i + opus::MP));
+          m.forward(chunk, 0, nullptr, &lg);
+        }
+        std::vector<float> last(lg.end() - m.vocab, lg.end());
+        for (size_t j = 0; j < last.size() * 4; j++) { xh ^= ((const unsigned char*)last.data())[j]; xh *= 1099511628211ull; }
+        std::vector<__fp16> h(last.size());
+        for (size_t j = 0; j < last.size(); j++) h[j] = __fp16(last[j]);
+        fwrite(h.data(), 2, h.size(), f);
+      }
+      for (size_t i = i0; i < ids.size(); i += opus::MAXM) {
         std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + opus::MAXM));
         std::vector<float> lg;
         double ms;

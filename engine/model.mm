@@ -684,7 +684,9 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
-    static const bool pf_i8 = !(getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) == 0);
+    // int8-activation prefill: opt-in (OPUS_PF_I8=1). Off by default: it segfaults at 2048-row prefill
+    // (2026-12-04) and quantizes activations, which this model is too sensitive for
+    static const bool pf_i8 = getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) != 0;
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
     const bool use_i8 = pf_i8 && attn_mma && nf2 && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);

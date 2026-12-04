@@ -278,8 +278,14 @@ def main(src, out):
         rel[d + ".moe.in"] = W.linear(d + ".moe.in", cat, 8, 128, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
         rel[d + ".moe.sdown"] = W.linear(d + ".moe.sdown", T(m + "shared_expert.down_proj.weight"), 8, 128)
         egs = int(os.environ.get("OPUS_EXPERT_GS", "128"))
-        rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", T(m + "experts.gate_up_proj", torch.bfloat16)[:, gu_rows(tc["moe_intermediate_size"])], 4, egs)
-        rel[d + ".moe.dn"] = W.linear_experts(d + ".moe.dn", T(m + "experts.down_proj", torch.bfloat16), 4, egs)
+        # per-layer expert precision: OPUS_EXPERT_BITS (default 4) for all layers, then
+        # OPUS_EXPERT_W8 = comma list of "<L>" (gate|up and down), "<L>gu" or "<L>dn" at 8 bits
+        eb = int(os.environ.get("OPUS_EXPERT_BITS", "4"))
+        w8 = set(x.strip() for x in os.environ.get("OPUS_EXPERT_W8", "").split(",") if x.strip())
+        bgu = 8 if (str(L) in w8 or f"{L}gu" in w8) else eb
+        bdn = 8 if (str(L) in w8 or f"{L}dn" in w8) else eb
+        rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", T(m + "experts.gate_up_proj", torch.bfloat16)[:, gu_rows(tc["moe_intermediate_size"])], bgu, egs)
+        rel[d + ".moe.dn"] = W.linear_experts(d + ".moe.dn", T(m + "experts.down_proj", torch.bfloat16), bdn, egs)
         if (L + 1) in (tc.get("ple_layer_ids") or []):
             q = p + "ple."
             kv = torch.cat([T(q + "key_proj.weight"), T(q + "value_proj.weight")], 0)
@@ -289,14 +295,14 @@ def main(src, out):
             W.raw(d + ".ple.conv", T(q + "conv1d.weight").reshape(-1, tc["ple_conv_kernel_size"]).numpy())
         print(f"layer {L:2d} done {time.time() - t0:6.0f}s  experts rel.err gu {rel[d + '.moe.gu']:.2e} dn {rel[d + '.moe.dn']:.2e}", flush=True)
     hc("mix", pre + "hyper_connection_mixer.")
-    rel["lm_head"] = W.linear("lm_head", T("lm_head.weight"), 8, 128)
+    rel["lm_head"] = W.linear("lm_head", T("lm_head.weight"), int(os.environ.get("OPUS_LMHEAD_BITS", "8")), 128)
     W.close()
     source = dict(repo=os.environ.get("OPUS_SOURCE_REPO", "Qwen/Qwen3.8-Flash-Next"),
                   revision=os.environ.get("OPUS_SOURCE_REV", "7ecef55a2e549814c62143fcf8b5be457695e3b9"))
     if "mini" in cfg:  # tools/mini_qwen4.py fixture
         source = dict(repo="mini_qwen4", revision=json.dumps(cfg["mini"], sort_keys=True))
     default_prec = (f"ffn W{ffn_bits}g128 clip-RTN; other dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16" if dense
-                    else "experts W4g128 clip-RTN; dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16")
+                    else f"experts W{os.environ.get('OPUS_EXPERT_BITS', '4')}g{os.environ.get('OPUS_EXPERT_GS', '128')} clip-RTN (W8: {os.environ.get('OPUS_EXPERT_W8', 'none')}); dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16")
     layout = {"hc_up": "streams_interleaved_8"}
     if dense:
         layout["ffn_gu"] = "gate_then_up"
