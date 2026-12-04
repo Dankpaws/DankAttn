@@ -5,7 +5,7 @@
 # subagents/fanouts, int8 K/V cache (OPUS_KV8=1), checkpoints: 4 newest + 1 per 16,384 tokens.
 # Any OPUS_* / QWEN4_* value in the environment overrides its default. Log: <tree>/qwen4-server.log
 T=$(cd "$(dirname "$0")/.." && pwd)
-PACK=${QWEN4_PACK:-/Users/dank-mac/qwen4-35b/pack-w4g64-cal-dh}
+PACK=${QWEN4_PACK:-${DANKATTN_PACK:-$T/pack}}
 PORT=${QWEN4_PORT:-8344}
 MODEL_ID=${QWEN4_MODEL_ID:-qwen4-35b-a3b}
 export OPUS_CAP=${OPUS_CAP:-1048576}

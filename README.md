@@ -39,7 +39,7 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 | Hy4-flash (220B MoE)    | 96 GB        | `hy4`       |
 | ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`   |
 
-**Qwen4-35B-A3B Day-0 support is live** (`dankattn pull qwen4-35b`; calibrated W4-g64 pack + 11.9 GiB SSD-resident 4-bit PLE n-gram table + native MTP drafter, fits stock 32 GB Macs). Dense `qwen4` remains synthetic-only until dense checkpoints ship.
+**Qwen4-35B-A3B support is live** (`dankattn pull qwen4-35b`; calibrated W4-g64 pack + 11.9 GiB SSD-resident 4-bit PLE n-gram table + native MTP & optional DFlash2 overlay drafter; fits stock 32 GB Macs, and runs native **1M context** + 4×32K lanes in 48.3 GiB wired on 96 GB Macs). Dense `qwen4` remains synthetic-only until dense checkpoints ship.
 
 ## Get started
 
@@ -64,7 +64,7 @@ To update later, run `dankattn update`.
 
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
-| Qwen4-35B-A3B* | M5 Ultra, 96 GB       | 106 tok/s | 186 tok/s        |
+| Qwen4-35B-A3B* | M5 Ultra, 96 GB       | 126 tok/s | 240–298 tok/s    |
 | Qwen4-35B-A3B* | M5 MacBook Pro, 32 GB | 30 tok/s  | 43–91 tok/s      |
 | Inkling-2-Mini | M5 Ultra, 96 GB       | 93 tok/s  | 168 tok/s        |
 | Hy4-flash      | M5 Ultra, 96 GB       | 55 tok/s  | 99 tok/s         |
