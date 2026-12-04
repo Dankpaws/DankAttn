@@ -28,7 +28,8 @@ int main(int argc, char** argv) {
     opus::Model m(argv[1], getenv("OPUS_CLI_CAP") ? atoi(getenv("OPUS_CLI_CAP")) : 32768);
     if (mode == "score") {
       // opus <pack> score <ids.bin> <out.f16> [npre]: with npre, the first npre tokens go through the
-      // prefill path in one forward (as served) and the file holds rows npre-1 .. T-1 only
+      // prefill path (MP-row chunks, as served); rows 0 .. npre-1 are written as zeros (protocol quality
+      // tier "pf256" layout), npre .. T-1 come from the decode/verify path on that cache
       FILE* f = fopen(argv[4], "wb");
       double gms = 0;
       unsigned long long xh = 1469598103934665603ull;  // FNV-1a over the raw f32 logits
@@ -40,11 +41,8 @@ int main(int argc, char** argv) {
           std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(i0, i + opus::MP));
           m.forward(chunk, 0, nullptr, &lg);
         }
-        std::vector<float> last(lg.end() - m.vocab, lg.end());
-        for (size_t j = 0; j < last.size() * 4; j++) { xh ^= ((const unsigned char*)last.data())[j]; xh *= 1099511628211ull; }
-        std::vector<__fp16> h(last.size());
-        for (size_t j = 0; j < last.size(); j++) h[j] = __fp16(last[j]);
-        fwrite(h.data(), 2, h.size(), f);
+        std::vector<__fp16> z(size_t(m.vocab), __fp16(0.0f));
+        for (size_t r = 0; r < i0; r++) fwrite(z.data(), 2, z.size(), f);
       }
       for (size_t i = i0; i < ids.size(); i += opus::MAXM) {
         std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + opus::MAXM));

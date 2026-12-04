@@ -209,6 +209,7 @@ def main(src, out):
     dense = "num_experts" not in tc
     assert not (dense and tc.get("ple_layer_ids")), "dense Qwen4 with PLE layers is not a known layout"
     ffn_bits = int(os.environ.get("OPUS_FFN_BITS", "8"))
+    dgs = int(os.environ.get("OPUS_DENSE_GS", "128"))  # W8 dense group size (64 halves hc/GDN gate error)
     # GDN output gate: transformers uses output_gate_type, else hidden_act. Written out so the
     # engine reads one key (Flash-Next sets sigmoid; Qwen4 configs may leave it unset = silu).
     gate = tc.get("output_gate_type") or tc["hidden_act"]
@@ -221,7 +222,7 @@ def main(src, out):
         if (p + "block_inject_weight.weight") in idx:
             dn = torch.cat([dn, T(p + "block_inject_weight.weight")], 0)
             rows["inject"] = [R, R + HC]
-        rel[dst + ".dn"] = W.linear(dst + ".dn", dn, 8, 128, n_pad=32 * math.ceil(dn.shape[0] / 32), rows=rows)
+        rel[dst + ".dn"] = W.linear(dst + ".dn", dn, 8, dgs, n_pad=32 * math.ceil(dn.shape[0] / 32), rows=rows)
         rel[dst + ".up"] = W.linear(dst + ".up", T(p + "input_mix_weight_up.weight")[hc_up_rows(H, HC)], 8, 64)
         W.raw(dst + ".norm", T(p + "hc_norm.weight").numpy())
 
@@ -244,8 +245,8 @@ def main(src, out):
             n = [x.shape[0] for x in ws]
             rows = {"qkv": [0, n[0]], "z": [n[0], n[0] + n[1]], "b": [sum(n[:2]), sum(n[:3])], "a": [sum(n[:3]), sum(n)]}
             cat = torch.cat(ws, 0)
-            rel[d + ".gdn.in"] = W.linear(d + ".gdn.in", cat, 8, 128, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
-            rel[d + ".gdn.out"] = W.linear(d + ".gdn.out", T(a + "out_proj.weight"), 8, 128)
+            rel[d + ".gdn.in"] = W.linear(d + ".gdn.in", cat, 8, dgs, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
+            rel[d + ".gdn.out"] = W.linear(d + ".gdn.out", T(a + "out_proj.weight"), 8, dgs)
             W.raw(d + ".gdn.conv", T(a + "conv1d.weight").reshape(-1, 4).numpy())
             W.raw(d + ".gdn.A_log", T(a + "A_log").numpy())
             W.raw(d + ".gdn.dt_bias", T(a + "dt_bias").numpy())
@@ -256,8 +257,8 @@ def main(src, out):
             n = [x.shape[0] for x in ws]
             rows = {"qg": [0, n[0]], "k": [n[0], sum(n[:2])], "v": [sum(n[:2]), sum(n[:3])], "idx": [sum(n[:3]), sum(n)]}
             cat = torch.cat(ws, 0)
-            rel[d + ".attn.in"] = W.linear(d + ".attn.in", cat, 8, 128, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
-            rel[d + ".attn.o"] = W.linear(d + ".attn.o", T(a + "o_proj.weight"), 8, 128)
+            rel[d + ".attn.in"] = W.linear(d + ".attn.in", cat, 8, dgs, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
+            rel[d + ".attn.o"] = W.linear(d + ".attn.o", T(a + "o_proj.weight"), 8, dgs)
             for k in ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"]:
                 W.raw(d + ".attn." + k, T(a + k + ".weight").numpy())
         m = p + "mlp."
@@ -275,8 +276,8 @@ def main(src, out):
         n = [x.shape[0] for x in ws]
         cat = torch.cat(ws, 0)
         rows = {"router": [0, n[0]], "sgate_proj": [n[0], sum(n[:2])], "sup": [sum(n[:2]), sum(n[:3])], "sgate": [sum(n[:3]), sum(n)]}
-        rel[d + ".moe.in"] = W.linear(d + ".moe.in", cat, 8, 128, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
-        rel[d + ".moe.sdown"] = W.linear(d + ".moe.sdown", T(m + "shared_expert.down_proj.weight"), 8, 128)
+        rel[d + ".moe.in"] = W.linear(d + ".moe.in", cat, 8, dgs, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
+        rel[d + ".moe.sdown"] = W.linear(d + ".moe.sdown", T(m + "shared_expert.down_proj.weight"), 8, dgs)
         egs = int(os.environ.get("OPUS_EXPERT_GS", "128"))
         # per-layer expert precision: OPUS_EXPERT_BITS (default 4) for all layers, then
         # OPUS_EXPERT_W8 = comma list of "<L>" (gate|up and down), "<L>gu" or "<L>dn" at 8 bits
@@ -289,7 +290,7 @@ def main(src, out):
         if (L + 1) in (tc.get("ple_layer_ids") or []):
             q = p + "ple."
             kv = torch.cat([T(q + "key_proj.weight"), T(q + "value_proj.weight")], 0)
-            rel[d + ".ple.kv"] = W.linear(d + ".ple.kv", kv, 8, 128, rows={"key": [0, HC * H], "value": [HC * H, HC * H + H]})
+            rel[d + ".ple.kv"] = W.linear(d + ".ple.kv", kv, 8, dgs, rows={"key": [0, HC * H], "value": [HC * H, HC * H + H]})
             for k in ["norm_key", "norm_query", "norm_conv"]:
                 W.raw(d + ".ple." + k, T(q + k + ".weight").numpy())
             W.raw(d + ".ple.conv", T(q + "conv1d.weight").reshape(-1, tc["ple_conv_kernel_size"]).numpy())
@@ -302,7 +303,7 @@ def main(src, out):
     if "mini" in cfg:  # tools/mini_qwen4.py fixture
         source = dict(repo="mini_qwen4", revision=json.dumps(cfg["mini"], sort_keys=True))
     default_prec = (f"ffn W{ffn_bits}g128 clip-RTN; other dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16" if dense
-                    else f"experts W{os.environ.get('OPUS_EXPERT_BITS', '4')}g{os.environ.get('OPUS_EXPERT_GS', '128')} clip-RTN (W8: {os.environ.get('OPUS_EXPERT_W8', 'none')}); dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16")
+                    else f"experts W{os.environ.get('OPUS_EXPERT_BITS', '4')}g{os.environ.get('OPUS_EXPERT_GS', '128')} clip-RTN (W8: {os.environ.get('OPUS_EXPERT_W8', 'none')}); dense W8g{os.environ.get('OPUS_DENSE_GS', '128')} (hc.up g64, lm_head g128); embed bf16; vectors f32; activations bf16")
     layout = {"hc_up": "streams_interleaved_8"}
     if dense:
         layout["ffn_gu"] = "gate_then_up"
