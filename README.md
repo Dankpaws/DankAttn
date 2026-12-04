@@ -32,15 +32,14 @@ and speculative decoding that checks every token.
 
 Models and architectures will be built out as the frontier expands. DankAttn currently supports the following models. Contributions for additional support are welcome.
 
-| Model                   | Mac you need | Name       |
-| :---------------------- | :----------- | :--------- |
-| Inkling-2-Mini          | 32 GB        | `inkling2` |
-| Hy4-flash (220B MoE)    | 96 GB        | `hy4`      |
-| ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`  |
+| Model                   | Mac you need | Name        |
+| :---------------------- | :----------- | :---------- |
+| Qwen4-35B-A3B           | 32 GB        | `qwen4-35b` |
+| Inkling-2-Mini          | 32 GB        | `inkling2`  |
+| Hy4-flash (220B MoE)    | 96 GB        | `hy4`       |
+| ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`   |
 
-**Qwen4 (dense and MoE): initial support, not yet validated.** The engine and converter follow the
-architecture as merged in transformers, but no Qwen4 open weights exist yet, so it has only been
-checked against synthetic test models. Expect changes once checkpoints ship.
+**Qwen4-35B-A3B Day-0 support is live** (`dankattn pull qwen4-35b`; calibrated W4-g64 pack + 11.9 GiB SSD-resident 4-bit PLE n-gram table + native MTP drafter, fits stock 32 GB Macs). Dense `qwen4` remains synthetic-only until dense checkpoints ship.
 
 ## Get started
 
@@ -65,13 +64,16 @@ To update later, run `dankattn update`.
 
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
+| Qwen4-35B-A3B* | M5 Ultra, 96 GB       | 106 tok/s | 186 tok/s        |
+| Qwen4-35B-A3B* | M5 MacBook Pro, 32 GB | 30 tok/s  | 43–91 tok/s      |
 | Inkling-2-Mini | M5 Ultra, 96 GB       | 93 tok/s  | 168 tok/s        |
 | Hy4-flash      | M5 Ultra, 96 GB       | 55 tok/s  | 99 tok/s         |
 | ERNIE-5.5      | M5 Ultra, 96 GB       | 63 tok/s  | 65 tok/s         |
 | Inkling-2-Mini | M5 MacBook Pro, 32 GB | 25 tok/s  | 63 tok/s         |
 
-Medians over 110 SPEED-Bench prompts, one request at a time. The M5 Ultra rows are protocol
-runs from bench.dankpaws.com; the MacBook row was measured informally and hasn't been rerun yet.
+Medians over 110 SPEED-Bench prompts, one request at a time. The M5 Ultra rows for Inkling-2-Mini,
+Hy4-flash and ERNIE-5.5 are protocol v0.3 runs from bench.dankpaws.com; \*Qwen4-35B-A3B and the
+MacBook rows are Day-0 smoke/CLI runs pending full protocol runs on bench.dankpaws.com.
 
 On Inkling-2-Mini and Hy4-flash, the speculation column produces the same output as the plain
 one. That's the point. ERNIE-5.5 doesn't meet that yet: see its notes for why and `E5_EXACT`.
