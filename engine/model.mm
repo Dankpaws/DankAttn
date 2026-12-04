@@ -92,11 +92,12 @@ static const uint32_t split_tab_small[][6] = {
 static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit) {
   const uint32_t G = K / gs, nf = N / 32 * slots;
   static const bool tab = !(getenv("OPUS_SPLIT_TAB") && atoi(getenv("OPUS_SPLIT_TAB")) == 0);
-  // sweep aid: OPUS_SPLIT_OVR="N:K:sgs:ksplit[,N:K:sgs:ksplit...]" (ungrouped shapes only)
-  if (const char* o = getenv("OPUS_SPLIT_OVR"); o && slots <= 1) {
+  // sweep aid: OPUS_SPLIT_OVR="N:K:sgs:ksplit[:grouped][,...]" (grouped defaults to 0)
+  if (const char* o = getenv("OPUS_SPLIT_OVR")) {
     for (const char* p = o; p && *p;) {
-      unsigned n, k, s, x;
-      if (sscanf(p, "%u:%u:%u:%u", &n, &k, &s, &x) == 4 && n == N && k == K && G % (s * x) == 0) { sgs = s; ksplit = x; return; }
+      unsigned n, k, s, x, g = 0;
+      const int got = sscanf(p, "%u:%u:%u:%u:%u", &n, &k, &s, &x, &g);
+      if (got >= 4 && n == N && k == K && (g != 0) == (slots > 1) && G % (s * x) == 0) { sgs = s; ksplit = x; return; }
       p = strchr(p, ',');
       if (p) p++;
     }
@@ -375,6 +376,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_mm_w4g128_grp = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}}));
   k_mm_w4g64_grp = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}, {"GROUPED", "1"}}));
   for (auto& ly : L) has_e8 = has_e8 || ly.moe_gu.bits == 8 || ly.moe_dn.bits == 8;
+  if (has_draft_head || mtp.moe_gu.N) has_e8 = has_e8 || mtp.moe_gu.bits == 8 || mtp.moe_dn.bits == 8;
   if (has_e8) {
     k_mm_w8g128_grp = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"GROUPED", "1"}}));
     k_mm_w8g64_grp = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"GROUPED", "1"}}));

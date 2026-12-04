@@ -72,8 +72,9 @@ egs = int(os.environ.get("OPUS_EXPERT_GS", "128"))
 gu = T(m + "experts.gate_up_proj", torch.bfloat16)
 if man.get("layout", {}).get("moe_gu"):
     gu = gu[:, gu_rows(tc["moe_intermediate_size"])]
-rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", gu, 4, egs)
-rel[d + ".moe.dn"] = W.linear_experts(d + ".moe.dn", T(m + "experts.down_proj", torch.bfloat16), 4, egs)
+mb = int(os.environ.get("OPUS_MTP_EXPERT_BITS", "4"))  # draft-only experts
+rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", gu, mb, egs)
+rel[d + ".moe.dn"] = W.linear_experts(d + ".moe.dn", T(m + "experts.down_proj", torch.bfloat16), mb, egs)
 hc(d + ".mix", "mtp.hyper_connection_mixer.")
 rel[d + ".fc_emb"] = W.linear(d + ".fc_emb", T("mtp.fc_embedding.weight"), 8, 128)
 rel[d + ".fc_hid"] = W.linear(d + ".fc_hid", T("mtp.fc_hidden.weight"), 8, 128)

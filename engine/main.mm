@@ -136,11 +136,16 @@ int main(int argc, char** argv) {
         m.reset();
         std::vector<uint32_t> last;
         auto t0 = std::chrono::steady_clock::now();
+        double gpu = 0;
+        m.t_host = m.t_encode = 0;
         for (size_t i = 0; i < T; i += chunk) {
           std::vector<uint32_t> c(p.begin() + i, p.begin() + std::min(T, i + chunk));
-          last = m.forward(c, 0, nullptr, &lg);
+          double ms = 0;
+          last = m.forward(c, 0, &ms, &lg);
+          gpu += ms;
         }
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "  chunk %4zu: wall %.0f ms, GPU %.0f ms, host prep %.0f ms, encode %.0f ms\n", chunk, s * 1e3, gpu, m.t_host, m.t_encode);
         std::vector<float> keep(lg.end() - m.vocab, lg.end());
         lg = keep;
         std::vector<uint32_t> out{last.back()};
