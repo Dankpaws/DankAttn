@@ -419,11 +419,12 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
   threadgroup uint used[512];
   threadgroup uint pos[512];
   threadgroup uint chosen[64 * 16];  // rows <= 64, topk <= 16
-  // per-row top-k scratch [weights 64x16 | ids 64x16]; once the picks are made it is reused as
-  // um[expert][tile]: rows routed to each expert (bit m = row 16 tile + m). Keeps the kernel at 32 KB.
-  threadgroup uint scratch[2 * 64 * 16];
-  threadgroup atomic_uint* um = (threadgroup atomic_uint*)scratch;
-  for (uint e = tid; e < 512; e += ntid) used[e] = 0;
+  threadgroup atomic_uint um[512 * 4];
+  const uint ntiles = (a.M + 15) >> 4;
+  for (uint e = tid; e < a.E; e += ntid) {
+    used[e] = 0;
+    for (uint t = 0; t < ntiles; t++) atomic_store_explicit(&um[e * 4 + t], 0u, memory_order_relaxed);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // shared-expert activation: every thread of the (wider) threadgroup helps
   for (uint idx = tid; idx < a.M * a.I; idx += ntid) {
@@ -433,47 +434,79 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
   }
   for (uint row = sgi; row < a.M; row += ntid / 32) {  // one simdgroup per row (rows past 32: again)
   device const float* yr = y + size_t(row) * a.N;
-  float p[16];
-  float mx = -INFINITY;
-#pragma clang loop unroll(full)
-  for (uint j = 0; j < 16; j++) {
-    const uint e = lane + 32 * j;
-    p[j] = e < a.E ? yr[e] : -INFINITY;
-    mx = max(mx, p[j]);
-  }
-  mx = simd_max(mx);
-  float den = 0.0f;
-#pragma clang loop unroll(full)
-  for (uint j = 0; j < 16; j++) {
-    const uint e = lane + 32 * j;
-    p[j] = e < a.E ? exp(p[j] - mx) : 0.0f;
-    den += p[j];
-  }
-  den = simd_sum(den);
-#pragma clang loop unroll(full)
-  for (uint j = 0; j < 16; j++) p[j] = (lane + 32 * j) < a.E ? p[j] / den : -1.0f;
-  threadgroup float* cw = (threadgroup float*)(scratch + row * 16);  // runtime-indexed: threadgroup memory, not spilled registers
-  threadgroup uint* ci = scratch + 64 * 16 + row * 16;
+  float cw[16];
+  uint ci[16];
   float tot = 0.0f;
-  for (uint k = 0; k < a.topk; k++) {
-    float bv = -2.0f;
-    uint bi = 0xFFFFFFFFu;
+  if (a.E <= 256) {
+    float p[8];
+    float mx = -INFINITY;
 #pragma clang loop unroll(full)
-    for (uint j = 0; j < 16; j++)
-      if (p[j] > bv) { bv = p[j]; bi = lane + 32 * j; }   // ascending j: first max = lowest id on this lane
-    // the round's pick: largest value, lowest id among its holders (two reductions, the
-    // same pick as a pairwise (value, id) tree)
-    {
+    for (uint j = 0; j < 8; j++) {
+      const uint e = lane + 32 * j;
+      p[j] = e < a.E ? yr[e] : -INFINITY;
+      mx = max(mx, p[j]);
+    }
+    mx = simd_max(mx);
+    float den = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++) {
+      const uint e = lane + 32 * j;
+      p[j] = e < a.E ? exp(p[j] - mx) : 0.0f;
+      den += p[j];
+    }
+    den = simd_sum(den);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++) p[j] = (lane + 32 * j) < a.E ? p[j] / den : -1.0f;
+    for (uint k = 0; k < a.topk; k++) {
+      float bv = -2.0f;
+      uint bi = 0xFFFFFFFFu;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 8; j++)
+        if (p[j] > bv) { bv = p[j]; bi = lane + 32 * j; }
       const float m = simd_max(bv);
       bi = simd_min(bv == m ? bi : 0xFFFFFFFFu);
       bv = m;
-    }
-    cw[k] = bv;
-    ci[k] = bi;
-    tot += bv;
+      if (lane == 0) { cw[k] = bv; ci[k] = bi; }
+      tot += bv;
 #pragma clang loop unroll(full)
-    for (uint j = 0; j < 16; j++)
-      if (lane + 32 * j == bi) p[j] = -2.0f;
+      for (uint j = 0; j < 8; j++)
+        if (lane + 32 * j == bi) p[j] = -2.0f;
+    }
+  } else {
+    float p[16];
+    float mx = -INFINITY;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 16; j++) {
+      const uint e = lane + 32 * j;
+      p[j] = e < a.E ? yr[e] : -INFINITY;
+      mx = max(mx, p[j]);
+    }
+    mx = simd_max(mx);
+    float den = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 16; j++) {
+      const uint e = lane + 32 * j;
+      p[j] = e < a.E ? exp(p[j] - mx) : 0.0f;
+      den += p[j];
+    }
+    den = simd_sum(den);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 16; j++) p[j] = (lane + 32 * j) < a.E ? p[j] / den : -1.0f;
+    for (uint k = 0; k < a.topk; k++) {
+      float bv = -2.0f;
+      uint bi = 0xFFFFFFFFu;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 16; j++)
+        if (p[j] > bv) { bv = p[j]; bi = lane + 32 * j; }
+      const float m = simd_max(bv);
+      bi = simd_min(bv == m ? bi : 0xFFFFFFFFu);
+      bv = m;
+      if (lane == 0) { cw[k] = bv; ci[k] = bi; }
+      tot += bv;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 16; j++)
+        if (lane + 32 * j == bi) p[j] = -2.0f;
+    }
   }
   if (lane == 0) {
     for (uint k = 0; k < a.topk; k++) {
@@ -485,20 +518,19 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
   }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint e = tid; e < 512 * 4; e += ntid) atomic_store_explicit(&um[e], 0u, memory_order_relaxed);  // top-k scratch is dead
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < a.M * a.topk; i += ntid) {
     const uint r = i / a.topk;
     used[chosen[i]] = 1;
     atomic_fetch_or_explicit(&um[chosen[i] * 4 + (r >> 4)], 1u << (r & 15), memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < 32) {  // ascending compaction: lane owns experts [16 lane, 16 lane + 16)
+  if (tid < 32) {  // ascending compaction: lane owns experts [step*lane, step*(lane+1))
+    const uint step = a.E <= 256 ? 8 : 16;
     uint c = 0;
-    for (uint j = 0; j < 16; j++) c += (16 * tid + j < a.E && used[16 * tid + j]) ? 1u : 0u;
+    for (uint j = 0; j < step; j++) c += (step * tid + j < a.E && used[step * tid + j]) ? 1u : 0u;
     uint n = simd_prefix_exclusive_sum(c);
-    for (uint j = 0; j < 16; j++) {
-      const uint e = 16 * tid + j;
+    for (uint j = 0; j < step; j++) {
+      const uint e = step * tid + j;
       if (e >= a.E) break;
       pos[e] = n;
       if (used[e]) slots[n++] = e;
@@ -511,7 +543,7 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
   // grouped decode matmuls store and post-process only those rows
   for (uint e = tid; e < a.E; e += ntid)
     if (used[e])
-      for (uint t = 0; t < 4; t++) rmask[pos[e] * 4 + t] = atomic_load_explicit(&um[e * 4 + t], memory_order_relaxed);
+      for (uint t = 0; t < 4; t++) rmask[pos[e] * 4 + t] = t < ntiles ? atomic_load_explicit(&um[e * 4 + t], memory_order_relaxed) : 0u;
 }
 
 struct PlanArgs { uint M, topk, E; };
