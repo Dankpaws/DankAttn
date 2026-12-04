@@ -482,8 +482,12 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   }
   ydn_n = std::max(ydn_n, maxN({&mix_dn}));
   ymw_n = std::max(ymw_n, maxN({&mix_up}));
-  part_n = std::max(part_n, maxsplitN({&mix_dn, &mix_up, &lm_head}));
-  part = share ? share->part : C.buf(std::max<size_t>(size_t(M) * part_n, gpart) * 4 + size_t(maxtiles) * 16 * H * 4 * 5);
+  part_n = std::max(part_n, maxsplitN({&mix_dn, &mix_up}));
+  // lm_head only runs on <= max(MAXM, SROWS) rows and only uses `part` when ksplit > 1;
+  // with use_mmp enabled, M >= mmp_min uses mmp (no split-K partials in `part`).
+  const size_t lm_part = lm_head.ksplit > 1 ? size_t(std::max(MAXM, SROWS)) * lm_head.ksplit * lm_head.N : 0;
+  const size_t dense_part = (use_mmp ? size_t(std::max(MAXM, mmp_min)) : size_t(M)) * part_n;
+  part = share ? share->part : C.buf(std::max({dense_part, lm_part, gpart}) * 4 + size_t(maxtiles) * 16 * H * 4 * 5);
   counters = C.buf(size_t(64) << 12);
   memset(counters.contents, 0, counters.length);
   ids = C.buf(M * 4);
