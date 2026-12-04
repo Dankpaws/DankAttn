@@ -35,8 +35,8 @@ void Model::copy_enc(id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, uint32_t
 }
 
 // One decoder layer: [PLE] -> attention/GDN -> MoE. h holds the residual streams; the MoE
-// output is left pending in moe_o (injected by whichever hc_pre runs next).
-void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, bool& pending) {
+// output is left pending (1: in moe_o, 2: directly in yd/ysh for hc_pre inject=2).
+void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending) {
   id<MTLComputeCommandEncoder> e;
   const size_t li = size_t(&l - L.data());  // only meaningful for trunk layers (joint steps)
   if (l.ple && ple_wait) {
@@ -53,7 +53,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
   }
   if (l.ple) {
     if (pending) {  // the previous MoE output must land in h before PLE reads it
-      HcArgs ha{M, H, HC, 1, prev_dn_N, R, topk};
+      HcArgs ha{M, H, HC, pending, prev_dn_N, R, topk};
       e = rc.op("hc_pre");
       [e setComputePipelineState:k_hc_pre];
       [e setBuffer:h offset:0 atIndex:0];
@@ -70,7 +70,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
       [e setBuffer:slot_of offset:0 atIndex:11];
       [e setBuffer:sgate offset:0 atIndex:12];
       [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, hct, 0)) threadsPerThreadgroup:MTLSizeMake(hct, 1, 1)];
-      pending = false;
+      pending = 0;
     }
     mm(rc, "mm.ple.kv", l.ple_kv, ple_e, yin, M);
     PleArgs pa{M, 1, l.ple_kv.N, H, HC, ple_par, 9, 3, 4, uint32_t(mode)};
@@ -101,9 +101,9 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
   // this layer's first hc_pre continues from there
   if (M <= MAXM && pf_hc) pf_set(l.in, &l != L.data() ? pf_route + pf_comb : 0);
   pf_take = pf_hc;
-  hc_block(rc, l.ahc_dn, l.ahc_up, l.ahc_norm, M, pending ? 1 : 0, moe_o);
+  hc_block(rc, l.ahc_dn, l.ahc_up, l.ahc_norm, M, pending, moe_o);
   pf = {};
-  pending = false;
+  pending = 0;
   if (!l.attn) {
     id<MTLBuffer> gi = M <= MAXM ? l.gin : yin;
     mm(rc, "mm.in", l.in, xf, gi, M);
@@ -192,7 +192,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
   hc_block(rc, l.mhc_dn, l.mhc_up, l.mhc_norm, M, 1, yo);
   if (dense) {  // Qwen4 SwiGLU: output pending in moe_o like the MoE's, injected by the next hc_pre
     encode_ffn(rc, l, M);
-    pending = true;
+    pending = 1;
     return;
   }
   mm(rc, "mm.moe.in", l.moe_in, xf, yin, M);
@@ -242,6 +242,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
     }
     mm(rc, "mm.moe.dn", l.moe_dn, af, yd, M, SLm, 16 * tiles_for(M) * I / 8, M * l.moe_dn.N);  // af: 16 * TILES rows per slot
     rmask_on = false;
+    if (!dump_h && !pf_comb) {
+      pf = {};
+      pending = 2;
+      return;
+    }
     CombArgs ca{M, 1, H, topk, 1};
     e = rc.op("comb");
     [e setComputePipelineState:k_comb];
@@ -334,7 +339,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, b
     [e setBytes:&ca length:sizeof ca atIndex:7];
     [e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
-  pending = true;
+  pending = 1;
 }
 
 // Dense SwiGLU (Qwen4): x -> [gate; up] -> silu(gate) * up -> down, rows independent, so one path
@@ -409,9 +414,9 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
 }
 
 // mixer read-out of h (after injecting the pending MoE output) -> lm_head -> argmax
-void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, bool pending, uint32_t p0,
+void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                         const Lin* head) {
-  hc_block(rc, dn, up, norm, M, pending ? 1 : 0, moe_o);
+  hc_block(rc, dn, up, norm, M, pending, moe_o);
   mm(rc, "mm.lm.head", head ? *head : lm_head, xf, logits, M);
   ArgArgs ga{M, 1, head ? head->N : lm_head.N};
   id<MTLComputeCommandEncoder> e = rc.op("argmax");
@@ -568,7 +573,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
   [e setBuffer:h offset:0 atIndex:2];
   [e setBytes:&ea length:sizeof ea atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-  bool pending = false;
+  uint32_t pending = 0;
   for (uint32_t li = 0; li < nL; li++) {
     encode_layer(rc, L[li], M, p0, mode, pending);
     if (dump_h) {  // dtest: layer li's rows, before the next layer injects the pending MoE output
@@ -580,7 +585,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
   if (M > MAXM) {
     // prefill: only the last row needs logits. Land the MoE output in h, keep every row's
     // final streams for the MTP head, then run the mixer and lm_head on the last row.
-    HcArgs ha{M, H, HC, 1, prev_dn_N, R, topk};
+    HcArgs ha{M, H, HC, pending, prev_dn_N, R, topk};
     e = rc.op("hc_pre");
     [e setComputePipelineState:k_hc_pre];
     [e setBuffer:h offset:0 atIndex:0];
@@ -592,7 +597,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
     [e setBytes:&ha length:sizeof ha atIndex:6];
     [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, hct, 0)) threadsPerThreadgroup:MTLSizeMake(hct, 1, 1)];
     copy(rc, h, 0, h_tgt, 0, M, H * HC);
-    pending = false;
+    pending = 0;
     if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
       copy(rc, h_tgt, M - 1, h, 0, 1, H * HC);
       MH = 1;
@@ -1088,11 +1093,11 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   [e setBuffer:h offset:0 atIndex:2];
   [e setBytes:&fa length:sizeof fa atIndex:3];
   [e dispatchThreads:MTLSizeMake(H * HC, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-  bool pending = false;
+  uint32_t pending = 0;
   encode_layer(rc, mtp, M, mtp_pos, 0, pending);
   uint32_t MH = M;
   if (M > MAXM) {  // prefill: every row's streams kept, logits for the last row only
-    HcArgs ha{M, H, HC, 1, prev_dn_N, R, topk};
+    HcArgs ha{M, H, HC, pending, prev_dn_N, R, topk};
     e = rc.op("hc_pre");
     [e setComputePipelineState:k_hc_pre];
     [e setBuffer:h offset:0 atIndex:0];
@@ -1105,7 +1110,7 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
     [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, hct, 0)) threadsPerThreadgroup:MTLSizeMake(hct, 1, 1)];
     copy(rc, h, 0, mtp_h, 0, M, H * HC);
     copy(rc, mtp_h, M - 1, h, 0, 1, H * HC);
-    pending = false;
+    pending = 0;
     MH = 1;
   }
   encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, MH, pending, (M > MAXM ? mtp_pos + M - 1 : mtp_pos) + 1,
@@ -1974,7 +1979,7 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   [e setBuffer:h offset:0 atIndex:2];
   [e setBytes:&fa length:sizeof fa atIndex:3];
   [e dispatchThreads:MTLSizeMake(H * HC, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-  bool pending = false;
+  uint32_t pending = 0;
   encode_layer(rc, mtp, M, jl[0].p0, 0, pending);
   // drafts sample like the verify will: each row with its lane's settings at the position it predicts
   row_samp.clear();

@@ -97,23 +97,26 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
                    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                    ushort lane [[thread_index_in_simdgroup]], PF_PARAMS) {
   threadgroup float tmp[32];
+  threadgroup uint sl[16];
+  threadgroup float wt[16];
   PF_RIDE(g3, tid)
   const uint2 g = g3.xy;
   const uint row = g.x, s = g.y, W = a.H * a.HC;
   device float* hr = h + size_t(row) * W + s * a.H;
   const float iv = a.inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
-  uint sl[16];
-  float wt[16];
   float sgt = 0.0f;
   if (a.inject == 2) {
-    uint id[16];
-    for (uint k = 0; k < a.topk; k++) { id[k] = topi[row * a.topk + k]; sl[k] = slot_of[row * a.topk + k]; wt[k] = topw[row * a.topk + k]; }
-    for (uint i = 1; i < a.topk; i++)  // insertion sort by expert id (ids are distinct)
-      for (uint j = i; j > 0 && id[j] < id[j - 1]; j--) {
-        uint t = id[j]; id[j] = id[j - 1]; id[j - 1] = t;
-        t = sl[j]; sl[j] = sl[j - 1]; sl[j - 1] = t;
-        float f = wt[j]; wt[j] = wt[j - 1]; wt[j - 1] = f;
-      }
+    if (tid == 0) {
+      uint id[16];
+      for (uint k = 0; k < a.topk; k++) { id[k] = topi[row * a.topk + k]; sl[k] = slot_of[row * a.topk + k]; wt[k] = topw[row * a.topk + k]; }
+      for (uint i = 1; i < a.topk; i++)  // insertion sort by expert id (ids are distinct)
+        for (uint j = i; j > 0 && id[j] < id[j - 1]; j--) {
+          uint t = id[j]; id[j] = id[j - 1]; id[j - 1] = t;
+          t = sl[j]; sl[j] = sl[j - 1]; sl[j - 1] = t;
+          float f = wt[j]; wt[j] = wt[j - 1]; wt[j - 1] = f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     sgt = sgate[row];
   }
   const ushort NT = HCT;  // threads per (row, stream)

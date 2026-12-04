@@ -343,8 +343,8 @@ struct Model {
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n);
   void copy_enc(id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst,
                        uint32_t dst0, uint32_t rows, uint32_t n);
-  void encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, bool& pending);
-  void encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, bool pending, uint32_t p0,
+  void encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending);
+  void encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                    const Lin* head = nullptr);
   void begin(Rec& rc, std::map<std::string, double>* profile);
   double finish(Rec& rc, std::map<std::string, double>* profile);
