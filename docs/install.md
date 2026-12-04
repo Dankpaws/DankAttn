@@ -54,7 +54,7 @@ Useful commands:
   ```sh
   sudo sysctl iogpu.wired_limit_mb=<MB>
   ```
-- **Python (front end only)**: Python 3.11+ with the packages in `requirements.txt`.
+- **Python (front end only)**: Python 3.11+. The installer puts the exact, tested package versions from `requirements.lock` in `.venv` and checks them with `server/selfcheck.py` (it serves real requests through the front end; no model needed). `DANKATTN_DEPS=latest` installs the newest versions `requirements.txt` allows instead, falling back to the tested set if those fail the check.
 
 
 ## Pre-packed weights
@@ -73,5 +73,8 @@ dankattn update
 sh update.sh
 ```
 
-`dankattn update` (wrapping `update.sh`) runs `git pull --ff-only`, updates `.venv` if `requirements.txt` changed, and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
+`dankattn update` (wrapping `update.sh`) runs `git pull --ff-only`, brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
 
+### If the server answers HTTP 500 or fails to start
+
+Run `dankattn doctor`: its `Front end` line runs the self-check and names the failing package versions. `sh tools/setup_venv.sh --force` rebuilds `.venv` from the tested set (the previous environment stays in `.venv.prev`). On 2026-12-04, `opentelemetry-api` 1.46.0 made every FastAPI request return 500 on fresh installs; `requirements.lock` and `requirements.txt` now exclude it, and `dankattn update` repairs installs made that day.
