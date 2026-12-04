@@ -30,6 +30,10 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
   std::map<std::string, const uint8_t*> maps;
   for (NSDictionary* s in j[@"shards"]) {
     std::string f = [s[@"file"] UTF8String];
+    if (!f.empty() && f[0] != '/') {  // relative names live beside ngram.json
+      const size_t sl = p.rfind('/');
+      f = (sl == std::string::npos ? std::string(".") : p.substr(0, sl)) + "/" + f;
+    }
     if (!maps.count(f)) {
       int fd = open(f.c_str(), O_RDONLY);
       struct stat st;

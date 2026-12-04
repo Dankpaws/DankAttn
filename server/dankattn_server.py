@@ -38,7 +38,8 @@ add_security_args(ap)
 args = ap.parse_args()
 
 tok = Tokenizer.from_file(os.path.join(args.pack, "tokenizer.json"))
-template = make_jinja_env().from_string(open(os.path.join(args.pack, "chat_template.jinja")).read())
+template_src = open(os.path.join(args.pack, "chat_template.jinja")).read()
+template = make_jinja_env().from_string(template_src)
 STOPS = [tok.token_to_id("<|im_end|>"), tok.token_to_id("<|endoftext|>")]
 THINK_END = tok.token_to_id("</think>")
 THINK_FORCE = tok.encode("\n\n</think>\n\n", add_special_tokens=False).ids
@@ -68,8 +69,20 @@ def group_of(body):
     return groups[key], int(g["count"]), int(g.get("index", 0))
 
 
+# Qwen4 templates take reasoning_effort in {xhigh, high, low, off} and fail on anything else; map the
+# OpenAI top-level field onto that scale (an explicit chat_template_kwargs value wins)
+QWEN4_EFFORT = "Supported efforts are xhigh, high, low and off" in template_src
+EFFORT_QWEN4 = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
+
+
 def render(body):
     kw = safe_template_kwargs(body)
+    if QWEN4_EFFORT and "reasoning_effort" not in kw and "enable_thinking" not in kw:
+        e = body.get("reasoning_effort")
+        if e is not None:
+            if e not in EFFORT_QWEN4:
+                raise BadRequest(f"reasoning_effort must be one of {sorted(EFFORT_QWEN4)}")
+            kw["reasoning_effort"] = EFFORT_QWEN4[e]
     msgs = normalize_messages(body)
     eff_tools, _, _, _ = effective_tools(body)
     return template.render(messages=msgs, tools=eff_tools, add_generation_prompt=True, **kw)
@@ -141,7 +154,7 @@ async def chat(request: Request):
     if thinking:
         if tb is not None:
             budget = tb
-        elif body.get("reasoning_effort") in EFFORT_BUDGET:
+        elif not QWEN4_EFFORT and body.get("reasoning_effort") in EFFORT_BUDGET:
             budget = EFFORT_BUDGET[body["reasoning_effort"]]
         else:
             budget = args.thinking_budget

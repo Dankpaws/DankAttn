@@ -2,6 +2,7 @@
 import asyncio, collections, concurrent.futures, hmac, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
 import jinja2
+import jinja2.ext
 import numpy as np
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from fastapi import Request
@@ -24,8 +25,19 @@ class ClientGone(Exception):
     pass
 
 
+class _GenerationTag(jinja2.ext.Extension):
+    """transformers' {% generation %} ... {% endgeneration %} (assistant-mask marker, Qwen4 templates):
+    renders its body unchanged."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
 def make_jinja_env():
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                        extensions=["jinja2.ext.loopcontrols", _GenerationTag])
     env.filters["tojson"] = lambda x, indent=None, ensure_ascii=False, **k: json.dumps(
         x, indent=indent, ensure_ascii=ensure_ascii
     )
