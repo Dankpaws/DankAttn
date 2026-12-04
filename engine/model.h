@@ -232,6 +232,35 @@ struct Model {
   uint32_t maxtiles = 0;
   // MTP head
   bool has_mtp = false;
+  // DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-00.bin)
+  struct Df2Layer {
+    Raw attn_norm, mlp_norm, q_norm, k_norm, attn_conv_base, mlp_conv_base;
+    Lin qkv, kv, o, attn_conv_kproj, mlp_gu, mlp_dn, mlp_conv_kproj;
+    id<MTLBuffer> k_cache = nil, v_cache = nil;
+  };
+  bool has_df2 = false, df2_synced = false, df2_has_sel = false;
+  uint32_t df2_nL = 0, df2_nh = 0, df2_nkv = 0, df2_hd = 0, df2_I = 0;
+  uint32_t df2_block = 8, df2_mask_id = 0, df2_window = 2048, df2_conv_gs = 16;
+  uint32_t df2_cap = 2048, df2_ctx_pos = 0;
+  float df2_eps = 1e-6f, df2_rope_theta = 1e7f, df2_softcap = 0.0f;
+  std::vector<uint32_t> df2_target_layers;
+  std::vector<int> df2_tap_at_layer;  // size nL: tap index to capture at start of layer li (-1 if none)
+  Lin df2_fc, df2_sel_hproj;
+  Raw df2_hidden_norm, df2_norm, df2_sel_pred_cb, df2_sel_succ_cb;
+  std::vector<Df2Layer> df2_L;
+  std::vector<id<MTLBuffer>> df2_files;
+  id<MTLComputePipelineState> k_df2_tap_mean = nil, k_df2_cat_taps = nil, k_df2_embed = nil, k_df2_rms = nil,
+      k_df2_conv = nil, k_df2_kv_ctx = nil, k_df2_qkv_rope = nil, k_df2_attn = nil, k_df2_attn_split = nil,
+      k_df2_attn_reduce = nil, k_df2_topk16_p1 = nil, k_df2_topk16_p2 = nil, k_df2_select = nil,
+      k_mm_w4g64_epi3 = nil, k_mm_w4g128_epi3 = nil, k_mm_w8g64_epi3 = nil, k_mm_w8g128_epi3 = nil;
+  id<MTLBuffer> df2_taps = nil, df2_taps_frag = nil, df2_ctx_h = nil, df2_frag = nil, df2_kv_ctx = nil,
+      df2_ids = nil, df2_h = nil, df2_h_norm = nil, df2_dyn = nil, df2_qkv = nil, df2_Q = nil,
+      df2_K_blk = nil, df2_V_blk = nil, df2_o_frag = nil, df2_o_out = nil, df2_gu_frag = nil,
+      df2_dn_out = nil, df2_apart = nil, df2_tmp = nil, df2_hsel = nil, df2_pv = nil, df2_pi = nil,
+      df2_tv = nil, df2_ti = nil;
+  void encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0);
+  void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma);
+  void df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms = nullptr);
   Layer mtp;
   Lin mtp_mix_dn, mtp_mix_up, mtp_fc_emb, mtp_fc_hid, mtp_head;  // mtp_head: draft-only 4-bit lm_head
   bool has_draft_head = false, has_sub_head = false;

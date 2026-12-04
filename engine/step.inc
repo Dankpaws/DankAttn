@@ -52,10 +52,20 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [rc.cb encodeWaitForEvent:ple_event value:ple_wait];
     }
   }
+  const int df2_tap = (has_df2 && &l >= L.data() && &l < L.data() + nL) ? df2_tap_at_layer[size_t(&l - L.data())] : -1;
   if (l.ple) {
     if (pending) {  // the previous MoE output must land in h before PLE reads it
       encode_hc_pre(rc, l.ahc_norm, M, pending, moe_o);
       pending = 0;
+    }
+    if (df2_tap >= 0) {
+      struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap), 0u};
+      e = rc.op("df2.tap");
+      [e setComputePipelineState:k_df2_tap_mean];
+      [e setBuffer:h offset:0 atIndex:0];
+      [e setBuffer:df2_taps offset:0 atIndex:1];
+      [e setBytes:&ta length:sizeof ta atIndex:2];
+      [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     mm(rc, "mm.ple.kv", l.ple_kv, ple_e, yin, M);
     PleArgs pa{M, 1, l.ple_kv.N, H, HC, ple_par, 9, 3, 4, uint32_t(mode)};
@@ -89,6 +99,15 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   hc_block(rc, l.ahc_dn, l.ahc_up, l.ahc_norm, M, pending, moe_o);
   pf = {};
   pending = 0;
+  if (!l.ple && df2_tap >= 0) {
+    struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, 1u, MP, uint32_t(df2_tap), 0u};
+    e = rc.op("df2.tap");
+    [e setComputePipelineState:k_df2_tap_mean];
+    [e setBuffer:x offset:0 atIndex:0];
+    [e setBuffer:df2_taps offset:0 atIndex:1];
+    [e setBytes:&ta length:sizeof ta atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
   if (!l.attn) {
     id<MTLBuffer> gi = M <= MAXM ? l.gin : yin;
     mm(rc, "mm.in", l.in, xf, gi, M);
@@ -1505,6 +1524,273 @@ uint32_t Lookup::find(const std::vector<uint32_t>& hist, const std::vector<uint3
 
 // Feed tokens through the trunk (and the MTP head, when speculating) and return the trunk's
 // next-token argmax. MTP pairs (H_p, x_{p+1}): the last pair of the suffix uses the bonus.
+void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0) {
+  if (!has_df2 || n_commit == 0u) return;
+  const uint32_t n_taps = uint32_t(df2_target_layers.size());
+  struct { uint32_t H, MP, n_taps, row0; } ca{H, MP, n_taps, tap_row0};
+  id<MTLComputeCommandEncoder> e = rc.op("df2.cat");
+  [e setComputePipelineState:k_df2_cat_taps];
+  [e setBuffer:df2_taps offset:0 atIndex:0];
+  [e setBuffer:df2_taps_frag offset:0 atIndex:1];
+  [e setBytes:&ca length:sizeof ca atIndex:2];
+  [e dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+  mm(rc, "df2.fc", df2_fc, df2_taps_frag, df2_ctx_h, n_commit);
+
+  struct { uint32_t H, row_off, write_f32, write_frag; float eps; } ra{H, 0u, 0u, 1u, df2_eps};
+  e = rc.op("df2.hnorm");
+  [e setComputePipelineState:k_df2_rms];
+  [e setBuffer:df2_ctx_h offset:0 atIndex:0];
+  [e setBuffer:df2_hidden_norm.b offset:df2_hidden_norm.off atIndex:1];
+  [e setBuffer:df2_h_norm offset:0 atIndex:2];
+  [e setBuffer:df2_frag offset:0 atIndex:3];
+  [e setBytes:&ra length:sizeof ra atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+  for (uint32_t l = 0; l < df2_nL; l++) {
+    auto& dl = df2_L[l];
+    mm(rc, "df2.kv", dl.kv, df2_frag, df2_kv_ctx, n_commit);
+    struct { uint32_t nkv, hd, pos0, cap; float eps, rope_theta; } ka{df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_eps, df2_rope_theta};
+    e = rc.op("df2.kv_ctx");
+    [e setComputePipelineState:k_df2_kv_ctx];
+    [e setBuffer:df2_kv_ctx offset:0 atIndex:0];
+    [e setBuffer:dl.k_norm.b offset:dl.k_norm.off atIndex:1];
+    [e setBuffer:dl.k_cache offset:0 atIndex:2];
+    [e setBuffer:dl.v_cache offset:0 atIndex:3];
+    [e setBytes:&ka length:sizeof ka atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(n_commit, df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
+  }
+  df2_ctx_pos += n_commit;
+}
+
+void Model::df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms) {
+  if (!has_df2 || n_commit == 0u) return;
+  Rec rc;
+  begin(rc, nullptr);
+  encode_df2_commit(rc, n_commit, tap_row0);
+  double t = finish(rc, nullptr);
+  if (ms) *ms = t;
+}
+
+void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma) {
+  const uint32_t B = df2_block;
+  uint32_t* idp = (uint32_t*)df2_ids.contents;
+  idp[0] = anchor_tok;
+  for (uint32_t i = 1; i < B; i++) idp[i] = df2_mask_id;
+
+  struct { uint32_t H; } ea{H};
+  id<MTLComputeCommandEncoder> e = rc.op("df2.emb");
+  [e setComputePipelineState:k_df2_embed];
+  [e setBuffer:embed.b offset:embed.off atIndex:0];
+  [e setBuffer:df2_ids offset:0 atIndex:1];
+  [e setBuffer:df2_h offset:0 atIndex:2];
+  [e setBytes:&ea length:sizeof ea atIndex:3];
+  [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+  struct { uint32_t H, row_off, write_f32, write_frag; float eps; } ra{H, 0u, 1u, 1u, df2_eps};
+  struct { uint32_t H, group_size, stage, B; } ca0{H, df2_conv_gs, 0u, B}, ca1{H, df2_conv_gs, 1u, B};
+  for (uint32_t l = 0; l < df2_nL; l++) {
+    auto& dl = df2_L[l];
+    e = rc.op("df2.rms");
+    [e setComputePipelineState:k_df2_rms];
+    [e setBuffer:df2_h offset:0 atIndex:0];
+    [e setBuffer:dl.attn_norm.b offset:dl.attn_norm.off atIndex:1];
+    [e setBuffer:df2_h_norm offset:0 atIndex:2];
+    [e setBuffer:df2_frag offset:0 atIndex:3];
+    [e setBytes:&ra length:sizeof ra atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    mm(rc, "df2.aconv", dl.attn_conv_kproj, df2_frag, df2_dyn, B);
+    e = rc.op("df2.conv0");
+    [e setComputePipelineState:k_df2_conv];
+    [e setBuffer:df2_h_norm offset:0 atIndex:0];
+    [e setBuffer:df2_dyn offset:0 atIndex:1];
+    [e setBuffer:dl.attn_conv_base.b offset:dl.attn_conv_base.off atIndex:2];
+    [e setBuffer:df2_h offset:0 atIndex:3];
+    [e setBuffer:df2_h offset:0 atIndex:4];
+    [e setBuffer:df2_frag offset:0 atIndex:5];
+    [e setBytes:&ca0 length:sizeof ca0 atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    mm(rc, "df2.qkv", dl.qkv, df2_frag, df2_qkv, B);
+    struct { uint32_t nh, nkv, hd, pos0; float eps, rope_theta; } qa{df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_eps, df2_rope_theta};
+    e = rc.op("df2.qkv_r");
+    [e setComputePipelineState:k_df2_qkv_rope];
+    [e setBuffer:df2_qkv offset:0 atIndex:0];
+    [e setBuffer:dl.q_norm.b offset:dl.q_norm.off atIndex:1];
+    [e setBuffer:dl.k_norm.b offset:dl.k_norm.off atIndex:2];
+    [e setBuffer:df2_Q offset:0 atIndex:3];
+    [e setBuffer:df2_K_blk offset:0 atIndex:4];
+    [e setBuffer:df2_V_blk offset:0 atIndex:5];
+    [e setBytes:&qa length:sizeof qa atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(B, df2_nh + df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
+
+    if (df2_ctx_pos > 128u) {
+      const uint32_t nsp = 8u;
+      struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, nsp};
+      e = rc.op("df2.attn");
+      [e setComputePipelineState:k_df2_attn_split];
+      [e setBuffer:df2_Q offset:0 atIndex:0];
+      [e setBuffer:dl.k_cache offset:0 atIndex:1];
+      [e setBuffer:dl.v_cache offset:0 atIndex:2];
+      [e setBuffer:df2_K_blk offset:0 atIndex:3];
+      [e setBuffer:df2_V_blk offset:0 atIndex:4];
+      [e setBuffer:df2_apart offset:0 atIndex:5];
+      [e setBytes:&aa length:sizeof aa atIndex:6];
+      [e dispatchThreadgroups:MTLSizeMake(B, df2_nh / 4u, nsp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      e = rc.op("df2.ared");
+      [e setComputePipelineState:k_df2_attn_reduce];
+      [e setBuffer:df2_apart offset:0 atIndex:0];
+      [e setBuffer:df2_o_frag offset:0 atIndex:1];
+      [e setBytes:&aa length:sizeof aa atIndex:2];
+      [e dispatchThreadgroups:MTLSizeMake(B, df2_nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    } else {
+      struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, 1u};
+      e = rc.op("df2.attn");
+      [e setComputePipelineState:k_df2_attn];
+      [e setBuffer:df2_Q offset:0 atIndex:0];
+      [e setBuffer:dl.k_cache offset:0 atIndex:1];
+      [e setBuffer:dl.v_cache offset:0 atIndex:2];
+      [e setBuffer:df2_K_blk offset:0 atIndex:3];
+      [e setBuffer:df2_V_blk offset:0 atIndex:4];
+      [e setBuffer:df2_o_frag offset:0 atIndex:5];
+      [e setBytes:&aa length:sizeof aa atIndex:6];
+      [e dispatchThreadgroups:MTLSizeMake(B, df2_nh / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    mm(rc, "df2.o", dl.o, df2_o_frag, df2_o_out, B);
+    e = rc.op("df2.conv1");
+    [e setComputePipelineState:k_df2_conv];
+    [e setBuffer:df2_o_out offset:0 atIndex:0];
+    [e setBuffer:df2_dyn offset:0 atIndex:1];
+    [e setBuffer:dl.attn_conv_base.b offset:dl.attn_conv_base.off atIndex:2];
+    [e setBuffer:df2_h offset:0 atIndex:3];
+    [e setBuffer:df2_h offset:0 atIndex:4];
+    [e setBuffer:df2_frag offset:0 atIndex:5];
+    [e setBytes:&ca1 length:sizeof ca1 atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    e = rc.op("df2.mrms");
+    [e setComputePipelineState:k_df2_rms];
+    [e setBuffer:df2_h offset:0 atIndex:0];
+    [e setBuffer:dl.mlp_norm.b offset:dl.mlp_norm.off atIndex:1];
+    [e setBuffer:df2_h_norm offset:0 atIndex:2];
+    [e setBuffer:df2_frag offset:0 atIndex:3];
+    [e setBytes:&ra length:sizeof ra atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    mm(rc, "df2.mconv", dl.mlp_conv_kproj, df2_frag, df2_dyn, B);
+    e = rc.op("df2.mc0");
+    [e setComputePipelineState:k_df2_conv];
+    [e setBuffer:df2_h_norm offset:0 atIndex:0];
+    [e setBuffer:df2_dyn offset:0 atIndex:1];
+    [e setBuffer:dl.mlp_conv_base.b offset:dl.mlp_conv_base.off atIndex:2];
+    [e setBuffer:df2_h offset:0 atIndex:3];
+    [e setBuffer:df2_h offset:0 atIndex:4];
+    [e setBuffer:df2_frag offset:0 atIndex:5];
+    [e setBytes:&ca0 length:sizeof ca0 atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    id<MTLComputePipelineState> gu_p =
+        dl.mlp_gu.bits == 4 ? (dl.mlp_gu.gs == 64 ? k_mm_w4g64_epi3 : k_mm_w4g128_epi3)
+                            : (dl.mlp_gu.gs == 64 ? k_mm_w8g64_epi3 : k_mm_w8g128_epi3);
+    mm(rc, "df2.gu", dl.mlp_gu, df2_frag, df2_tmp, B, 0, 0, 0, gu_p, 0, 1.0f, true, 0, df2_gu_frag, nil, nil, df2_I);
+    mm(rc, "df2.dn", dl.mlp_dn, df2_gu_frag, df2_dn_out, B);
+
+    e = rc.op("df2.mc1");
+    [e setComputePipelineState:k_df2_conv];
+    [e setBuffer:df2_dn_out offset:0 atIndex:0];
+    [e setBuffer:df2_dyn offset:0 atIndex:1];
+    [e setBuffer:dl.mlp_conv_base.b offset:dl.mlp_conv_base.off atIndex:2];
+    [e setBuffer:df2_h offset:0 atIndex:3];
+    [e setBuffer:df2_h offset:0 atIndex:4];
+    [e setBuffer:df2_frag offset:0 atIndex:5];
+    [e setBytes:&ca1 length:sizeof ca1 atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+
+  // Final norm on draft rows 1..gamma -> df2_frag [gamma, H]
+  struct { uint32_t H, row_off, write_f32, write_frag; float eps; } nra{H, 1u, 0u, 1u, df2_eps};
+  e = rc.op("df2.fnorm");
+  [e setComputePipelineState:k_df2_rms];
+  [e setBuffer:df2_h offset:0 atIndex:0];
+  [e setBuffer:df2_norm.b offset:df2_norm.off atIndex:1];
+  [e setBuffer:df2_h_norm offset:0 atIndex:2];
+  [e setBuffer:df2_frag offset:0 atIndex:3];
+  [e setBytes:&nra length:sizeof nra atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+  const Lin* head = has_draft_head ? &mtp_head : &lm_head;
+  mm(rc, "df2.head", *head, df2_frag, logits, gamma);
+  const bool mapped = (head == &mtp_head) && has_sub_head;
+  if (df2_has_sel) {
+    mm(rc, "df2.hsel", df2_sel_hproj, df2_frag, df2_hsel, gamma);
+    struct { uint32_t V_valid, V_pad, mapped; } tka{head->N, head->N, mapped ? 1u : 0u};
+    e = rc.op("df2.tk1");
+    [e setComputePipelineState:k_df2_topk16_p1];
+    [e setBuffer:logits offset:0 atIndex:0];
+    [e setBuffer:df2_pv offset:0 atIndex:1];
+    [e setBuffer:df2_pi offset:0 atIndex:2];
+    [e setBytes:&tka length:sizeof tka atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(gamma, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    e = rc.op("df2.tk2");
+    [e setComputePipelineState:k_df2_topk16_p2];
+    [e setBuffer:df2_pv offset:0 atIndex:0];
+    [e setBuffer:df2_pi offset:0 atIndex:1];
+    [e setBuffer:df2_tv offset:0 atIndex:2];
+    [e setBuffer:df2_ti offset:0 atIndex:3];
+    [e setBuffer:(mapped ? sub_ids.b : df2_ti) offset:(mapped ? sub_ids.off : 0) atIndex:4];
+    [e setBytes:&tka length:sizeof tka atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    const float inv_t = temp > 0.0f ? (1.0f / temp) : -1.0f;
+    struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; } sa{
+        gamma, anchor_tok, df2_ctx_pos + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap};
+    e = rc.op("df2.sel");
+    [e setComputePipelineState:k_df2_select];
+    [e setBuffer:df2_tv offset:0 atIndex:0];
+    [e setBuffer:df2_ti offset:0 atIndex:1];
+    [e setBuffer:df2_hsel offset:0 atIndex:2];
+    [e setBuffer:df2_sel_pred_cb.b offset:df2_sel_pred_cb.off atIndex:3];
+    [e setBuffer:df2_sel_succ_cb.b offset:df2_sel_succ_cb.off atIndex:4];
+    [e setBuffer:amax_i offset:0 atIndex:5];
+    [e setBytes:&sa length:sizeof sa atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    return;
+  }
+  ArgArgs ga{gamma, 1, head->N};
+  e = rc.op("df2.argmax");
+  [e setComputePipelineState:k_argmax];
+  [e setBuffer:logits offset:0 atIndex:0];
+  [e setBuffer:amax_i offset:0 atIndex:1];
+  [e setBuffer:amax_v offset:0 atIndex:2];
+  [e setBuffer:amax_m offset:0 atIndex:4];
+  [e setBytes:&ga length:sizeof ga atIndex:3];
+  [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  if (temp > 0.0f) {
+    struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
+        gamma, head->N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), df2_ctx_pos + 1u,
+        mapped ? 1u : 0u, 0u};
+    e = rc.op("df2.sample");
+    [e setComputePipelineState:k_sample];
+    [e setBuffer:logits offset:0 atIndex:0];
+    [e setBuffer:amax_i offset:0 atIndex:1];
+    [e setBytes:&sa length:sizeof sa atIndex:2];
+    [e setBuffer:(mapped ? sub_ids.b : logits) offset:(mapped ? sub_ids.off : 0) atIndex:3];
+    [e setBytes:&sa length:sizeof sa atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  }
+  if (mapped) {
+    e = rc.op("df2.map");
+    [e setComputePipelineState:k_map_ids];
+    [e setBuffer:amax_i offset:0 atIndex:0];
+    [e setBuffer:sub_ids.b offset:sub_ids.off atIndex:1];
+    [e setBytes:&gamma length:4 atIndex:2];
+    [e dispatchThreads:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  }
+}
+
 uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st) {
   static const bool PRE_ROWS = !(getenv("OPUS_PRE_ROWS") && atoi(getenv("OPUS_PRE_ROWS")) == 0);
   uint32_t last = 0;
@@ -1545,23 +1831,33 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       finish(rc, nullptr);
     }
     if (with_mtp) {
-      for (uint32_t r = 0; r < c.size(); r += MP / HC) {
-        const uint32_t m = std::min<uint32_t>(MP / HC, uint32_t(c.size()) - r);
-        std::vector<uint32_t> t(m);
-        for (uint32_t k = 0; k < m; k++) {
-          const size_t p = i + r + k + 1;
-          t[k] = p < toks.size() ? toks[p] : last;
+      if (has_df2) {
+        if (i + c.size() + df2_window >= toks.size()) {
+          df2_commit(uint32_t(c.size()), 0, &ms);
+          if (st) st->prefill_ms += ms;
+        } else {
+          df2_ctx_pos += uint32_t(c.size());
         }
-        auto d = mtp_forward(t, h_tgt, r, &ms);
-        if (st) st->prefill_ms += ms;
-        seed = d.back();
-        copy_mtp_to_seed(m - 1);
+      } else {
+        for (uint32_t r = 0; r < c.size(); r += MP / HC) {
+          const uint32_t m = std::min<uint32_t>(MP / HC, uint32_t(c.size()) - r);
+          std::vector<uint32_t> t(m);
+          for (uint32_t k = 0; k < m; k++) {
+            const size_t p = i + r + k + 1;
+            t[k] = p < toks.size() ? toks[p] : last;
+          }
+          auto d = mtp_forward(t, h_tgt, r, &ms);
+          if (st) st->prefill_ms += ms;
+          seed = d.back();
+          copy_mtp_to_seed(m - 1);
+        }
       }
     }
     i += c.size();
     if (pos % CKPT == 0) save_ckpt();
   }
-  mtp_synced = with_mtp;
+  mtp_synced = with_mtp && !has_df2;
+  df2_synced = with_mtp && has_df2;
   return last;
 }
 
@@ -1613,11 +1909,11 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
 // With spec, block-4 MTP speculation; the emitted tokens are identical either way.
 uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                          const std::function<bool(uint32_t)>& cb, SpecStats* st) {
-  spec = spec && has_mtp;
+  spec = spec && (has_mtp || has_df2);
   const auto tg0 = std::chrono::steady_clock::now();
   size_t reuse = 0;
   if (prompt.size() > history.size() && std::equal(history.begin(), history.end(), prompt.begin()) &&
-      (!spec || mtp_synced)) {
+      (!spec || (has_df2 ? df2_synced : mtp_synced))) {
     reuse = history.size();
   } else {
     // longest common prefix; resume from the last recurrent-state checkpoint inside it
@@ -1628,7 +1924,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       branch_pts.push_back(common);
       if (branch_pts.size() > ckpt_pins) branch_pts.erase(branch_pts.begin());
     }
-    if ((!spec || mtp_synced) && restore_ckpt(common)) {
+    if ((!spec || (!has_df2 && mtp_synced)) && restore_ckpt(common)) {
       reuse = pos;
       if (spec) {
         // KV and MTP caches are positional: truncate; redo the MTP pair (H_{pos-1}, x_pos)
@@ -1694,7 +1990,17 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   uint32_t good = 0;     // consecutive accepted tokens that the lookup proposed
   bool pending = false;  // a verify is waiting for its commit
   auto is_stop = [&](uint32_t t) { return t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
-  auto settle = [&] {    // commit the last verify and feed its accept pairs to the MTP head
+  auto settle = [&] {    // commit the last verify and feed its accept pairs to the drafter
+    if (has_df2) {
+      Rec rs;
+      begin(rs, nullptr);
+      encode_commit(rs, a_prev + 1);
+      encode_df2_commit(rs, a_prev + 1, 0);
+      finish(rs, nullptr);
+      pending = false;
+      first = true;
+      return;
+    }
     commit(a_prev + 1);
     Rec rs;
     begin(rs, nullptr);
@@ -1737,12 +2043,16 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         while (a + 1 < nr && g[a] == v[a + 1]) a++;
         uint32_t nt = g[a];
         double ms2 = 0;
-        if (a + 1 == nr) {  // every row right: committed as fed; pair the rows for the MTP head
-          std::vector<uint32_t> t(v.begin() + 1, v.end());
-          t.push_back(nt);
-          const auto d = mtp_forward(t, h_tgt, 0, &ms2);
-          seed = d.back();
-          copy_mtp_to_seed(nr - 1);
+        if (a + 1 == nr) {  // every row right: committed as fed; pair the rows for the drafter
+          if (has_df2) {
+            df2_commit(nr, 0, &ms2);
+          } else {
+            std::vector<uint32_t> t(v.begin() + 1, v.end());
+            t.push_back(nt);
+            const auto d = mtp_forward(t, h_tgt, 0, &ms2);
+            seed = d.back();
+            copy_mtp_to_seed(nr - 1);
+          }
           good += a;
         } else {
           rollback(s0);
@@ -1798,55 +2108,78 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     // rows past the reply's remaining room can never be emitted, and near the slot's capacity they would
     // write K/V and draft-head rows past its end: the chain holds at most EMAX tokens after x
     const uint32_t EMAX = std::min<uint32_t>(MAXM - 1, max_new - n - 1);
-    uint32_t K = std::min<uint32_t>(acc_rate > KTH ? MAXD : KLO, std::max<uint32_t>(1, EMAX));
-    const bool m0ok = !first;  // draft 0's margin is known only when this round's accept call produced it
-    // only where the head is unsure (K = KLO): at high acceptance the fixed deep chain is already
-    // right and the estimates only cost rows
-    const bool conf = CONF_ON && (CONF_ALL || K == KLO);
-    Rec rc;
-    begin(rc, nullptr);
-    for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
-    if (!first) {
-      encode_commit(rc, a_prev + 1);
-      encode_mtp(rc, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
-    } else {
-      ((uint32_t*)draft_out.contents)[0] = seed;
-      ((uint32_t*)mtp_ids[2].contents)[0] = seed;
-    }
-    for (uint32_t k = 1; k < K; k++) encode_mtp(rc, 1, nullptr, seed_h, 0, int(k + 1), int(k));
-    double dms = finish(rc, nullptr);
-    first = false;
-    const uint32_t* dd = (const uint32_t*)draft_out.contents;
+    uint32_t K = 0, Keff = 0, appended = 0;
+    std::vector<uint32_t> d;
+    bool conf = false, m0ok = false;
     const float* dmg = (const float*)draft_m.contents;
+    if (has_df2) {
+      K = std::min<uint32_t>(df2_block - 1u, std::max<uint32_t>(1u, EMAX));
+      Rec rc;
+      begin(rc, nullptr);
+      if (!first) {
+        encode_commit(rc, a_prev + 1);
+        encode_df2_commit(rc, a_prev + 1, 0);
+      }
+      encode_df2_draft(rc, x, K);
+      const double dms = finish(rc, nullptr);
+      first = false;
+      if (st) st->draft_ms += dms;
+      const uint32_t* dd = (const uint32_t*)amax_i.contents;
+      d.assign(dd, dd + K);
+      Keff = K;
+      appended = K - 1;
+      if (st) st->drafts_made += K;
+    } else {
+      K = std::min<uint32_t>(acc_rate > KTH ? MAXD : KLO, std::max<uint32_t>(1, EMAX));
+      m0ok = !first;  // draft 0's margin is known only when this round's accept call produced it
+      // only where the head is unsure (K = KLO): at high acceptance the fixed deep chain is already
+      // right and the estimates only cost rows
+      conf = CONF_ON && (CONF_ALL || K == KLO);
+      Rec rc;
+      begin(rc, nullptr);
+      for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
+      if (!first) {
+        encode_commit(rc, a_prev + 1);
+        encode_mtp(rc, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
+      } else {
+        ((uint32_t*)draft_out.contents)[0] = seed;
+        ((uint32_t*)mtp_ids[2].contents)[0] = seed;
+      }
+      for (uint32_t k = 1; k < K; k++) encode_mtp(rc, 1, nullptr, seed_h, 0, int(k + 1), int(k));
+      double dms = finish(rc, nullptr);
+      first = false;
+      const uint32_t* dd = (const uint32_t*)draft_out.contents;
+      auto pc = [&](uint32_t i) { return conf && (i > 0 || m0ok) ? conf_rate[conf_bin(dmg[i])] : acc_rate; };
+      if (conf) {
+        double P = 1.0;
+        bool stop_seen = false;
+        for (uint32_t i = 0; i < K; i++) { P *= pc(i); stop_seen |= is_stop(dd[i]); }
+        while (!stop_seen && P > XTH && K + XN <= KMAX && K + XN + 2 <= MAXM && K + XN <= EMAX) {
+          Rec rx;
+          begin(rx, nullptr);
+          for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
+          const uint32_t last = dd[K - 1];
+          for (uint32_t j = 0; j < XN; j++) encode_mtp(rx, 1, j == 0 ? &last : nullptr, seed_h, 0, int(j + 1), int(K + j));
+          dms += finish(rx, nullptr);
+          for (uint32_t j = 0; j < XN; j++) { P *= pc(K + j); stop_seen |= is_stop(dd[K + j]); }
+          K += XN;
+          if (st) st->ext_batches++;
+        }
+      }
+      if (st) st->draft_ms += dms;
+      d.assign(dd, dd + K);
+      appended = K - 1;
+      Keff = K;  // leading drafts worth a verify row
+      if (conf) {
+        double P = 1.0;
+        for (uint32_t i = 0; i < K; i++) {
+          P *= pc(i);
+          if (i > 0 && P < CTH) { Keff = i; break; }
+        }
+      }
+      if (st) st->drafts_made += K;
+    }
     auto pc = [&](uint32_t i) { return conf && (i > 0 || m0ok) ? conf_rate[conf_bin(dmg[i])] : acc_rate; };
-    if (conf) {
-      double P = 1.0;
-      bool stop_seen = false;
-      for (uint32_t i = 0; i < K; i++) { P *= pc(i); stop_seen |= is_stop(dd[i]); }
-      while (!stop_seen && P > XTH && K + XN <= KMAX && K + XN + 2 <= MAXM && K + XN <= EMAX) {
-        Rec rx;
-        begin(rx, nullptr);
-        for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
-        const uint32_t last = dd[K - 1];
-        for (uint32_t j = 0; j < XN; j++) encode_mtp(rx, 1, j == 0 ? &last : nullptr, seed_h, 0, int(j + 1), int(K + j));
-        dms += finish(rx, nullptr);
-        for (uint32_t j = 0; j < XN; j++) { P *= pc(K + j); stop_seen |= is_stop(dd[K + j]); }
-        K += XN;
-        if (st) st->ext_batches++;
-      }
-    }
-    if (st) st->draft_ms += dms;
-    std::vector<uint32_t> d(dd, dd + K);
-    const uint32_t appended = K - 1;
-    uint32_t Keff = K;  // leading drafts worth a verify row
-    if (conf) {
-      double P = 1.0;
-      for (uint32_t i = 0; i < K; i++) {
-        P *= pc(i);
-        if (i > 0 && P < CTH) { Keff = i; break; }
-      }
-    }
-    if (st) st->drafts_made += K;
 
     // candidate chain c (rows 1..E of the verify); src: 0 MTP, 1 lookup, 2 both agree
     auto th0 = std::chrono::steady_clock::now();

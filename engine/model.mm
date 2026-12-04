@@ -673,6 +673,171 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ple_gvn = share ? share->ple_gvn : C.buf(size_t(M) * W * 4);
   // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
+  // Optional DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-*.bin)
+  {
+    const char* dp_env = getenv("OPUS_DRAFTER");
+    std::string dpref = dp_env ? dp_env : "auto";
+    NSData* df2jd = (dpref == "auto" || dpref == "dflash2")
+                        ? [NSData dataWithContentsOfFile:@((dir + "/dflash2_manifest.json").c_str())]
+                        : nil;
+    if (df2jd) {
+      NSDictionary* dman = [NSJSONSerialization JSONObjectWithData:df2jd options:0 error:nil];
+      if (!dman || !dman[@"dflash2_config"]) mtl::die("dflash2_manifest.json: invalid JSON");
+      NSDictionary* dc = dman[@"dflash2_config"];
+      has_df2 = true;
+      df2_nL = [dc[@"num_hidden_layers"] unsignedIntValue];
+      df2_nh = [dc[@"num_attention_heads"] unsignedIntValue];
+      df2_nkv = [dc[@"num_key_value_heads"] unsignedIntValue];
+      df2_hd = [dc[@"head_dim"] unsignedIntValue];
+      df2_I = [dc[@"intermediate_size"] unsignedIntValue];
+      df2_block = [dc[@"block_size"] unsignedIntValue];
+      df2_mask_id = [dc[@"mask_token_id"] unsignedIntValue];
+      df2_window = [dc[@"sliding_window"] unsignedIntValue];
+      df2_conv_gs = [dc[@"conv_group_size"] unsignedIntValue];
+      df2_cap = df2_window;
+      df2_eps = [dc[@"rms_norm_eps"] floatValue];
+      df2_rope_theta = [dc[@"rope_theta"] floatValue];
+      if (dc[@"final_logit_softcapping"] && dc[@"final_logit_softcapping"] != [NSNull null])
+        df2_softcap = [dc[@"final_logit_softcapping"] floatValue];
+      df2_has_sel = dc[@"has_selector"] && [dc[@"has_selector"] boolValue] &&
+                    !(getenv("OPUS_DF2_NO_SEL") && atoi(getenv("OPUS_DF2_NO_SEL")) != 0);
+      df2_target_layers.clear();
+      for (NSNumber* tl in dc[@"target_layer_ids"]) df2_target_layers.push_back([tl unsignedIntValue]);
+      const int tap_off = getenv("OPUS_DF2_TAP_OFF") ? atoi(getenv("OPUS_DF2_TAP_OFF")) : 0;
+      df2_tap_at_layer.assign(nL, -1);
+      for (size_t ti = 0; ti < df2_target_layers.size(); ti++) {
+        const int cap_li = int(df2_target_layers[ti]) + 1 + tap_off;
+        if (cap_li >= 0 && cap_li < int(nL)) df2_tap_at_layer[cap_li] = int(ti);
+      }
+      if (share) {
+        df2_files = share->df2_files;
+      } else {
+        MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+        d.label = @"opus-df2-weights";
+        NSError* e = nil;
+        id<MTLResidencySet> rs = [C.dev newResidencySetWithDescriptor:d error:&e];
+        if (!rs) mtl::die("df2 residency set", e);
+        for (NSString* f in dman[@"files"]) {
+          std::string fn = [f UTF8String];
+          mtl::check_pack_filename(fn);
+          id<MTLBuffer> b = dankattn::mmap_file(C.dev, dir + "/" + fn, total, MAP_SHARED);
+          [rs addAllocation:b];
+          df2_files.push_back(b);
+        }
+        [rs commit];
+        [rs requestResidency];
+        [C.q addResidencySet:rs];
+        if (mtl4 && mtl4->enabled) mtl4->add_residency_set(rs);
+        residency.start({rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+      }
+      NSDictionary* DT = dman[@"tensors"];
+      auto dlin = [&](const std::string& name) {
+        NSDictionary* t = DT[@(name.c_str())];
+        if (!t) mtl::die(("df2 missing tensor " + name).c_str());
+        Lin l;
+        l.woff = [t[@"off"] unsignedLongLongValue];
+        l.w = mtl::checked_file(df2_files, [t[@"file"] unsignedIntValue], l.woff, 0, name);
+        l.soff = [t[@"soff"] unsignedLongLongValue];
+        l.s = mtl::checked_file(df2_files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
+        l.N = [t[@"N"] unsignedIntValue];
+        l.K = [t[@"K"] unsignedIntValue];
+        l.bits = [t[@"bits"] unsignedIntValue];
+        l.gs = [t[@"gs"] unsignedIntValue];
+        l.experts = 1;
+        pick_split(l.N, l.K, l.gs, 1, big_gpu, l.sgs, l.ksplit);
+        return l;
+      };
+      auto draw = [&](const std::string& name) {
+        NSDictionary* t = DT[@(name.c_str())];
+        if (!t) mtl::die(("df2 missing tensor " + name).c_str());
+        Raw r;
+        r.off = [t[@"off"] unsignedLongLongValue];
+        r.bytes = [t[@"bytes"] unsignedLongLongValue];
+        r.b = mtl::checked_file(df2_files, [t[@"file"] unsignedIntValue], r.off, r.bytes, name);
+        return r;
+      };
+      df2_fc = dlin("df2.fc");
+      df2_hidden_norm = draw("df2.hidden_norm");
+      df2_norm = draw("df2.norm");
+      if (df2_has_sel && DT[@"df2.sel.hproj"]) {
+        df2_sel_hproj = dlin("df2.sel.hproj");
+        df2_sel_pred_cb = draw("df2.sel.pred_cb");
+        df2_sel_succ_cb = draw("df2.sel.succ_cb");
+      } else {
+        df2_has_sel = false;
+      }
+      df2_L.resize(df2_nL);
+      for (uint32_t i = 0; i < df2_nL; i++) {
+        auto& dl = df2_L[i];
+        std::string dp = "df2.L" + std::to_string(i);
+        dl.attn_norm = draw(dp + ".attn_norm");
+        dl.mlp_norm = draw(dp + ".mlp_norm");
+        dl.q_norm = draw(dp + ".q_norm");
+        dl.k_norm = draw(dp + ".k_norm");
+        dl.attn_conv_base = draw(dp + ".attn_conv.base");
+        dl.mlp_conv_base = draw(dp + ".mlp_conv.base");
+        dl.qkv = dlin(dp + ".attn.qkv");
+        dl.kv = dlin(dp + ".attn.kv");
+        dl.o = dlin(dp + ".attn.o");
+        dl.attn_conv_kproj = dlin(dp + ".attn_conv.kproj");
+        dl.mlp_gu = dlin(dp + ".mlp.gu");
+        dl.mlp_dn = dlin(dp + ".mlp.dn");
+        dl.mlp_conv_kproj = dlin(dp + ".mlp_conv.kproj");
+        dl.k_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
+        dl.v_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
+      }
+      const std::string df2s = mtl::slurp(kdir + "df2.metal");
+      k_df2_tap_mean = C.pipe(df2s, "df2_tap_mean");
+      k_df2_cat_taps = C.pipe(df2s, "df2_cat_taps");
+      k_df2_embed = C.pipe(df2s, "df2_embed");
+      k_df2_rms = C.pipe(df2s, "df2_rms");
+      k_df2_conv = C.pipe(df2s, "df2_conv");
+      k_df2_kv_ctx = C.pipe(df2s, "df2_kv_ctx");
+      k_df2_qkv_rope = C.pipe(df2s, "df2_qkv_rope");
+      k_df2_attn = C.pipe(df2s, "df2_attn");
+      k_df2_attn_split = C.pipe(df2s, "df2_attn_split");
+      k_df2_attn_reduce = C.pipe(df2s, "df2_attn_reduce");
+      if (df2_has_sel) {
+        k_df2_topk16_p1 = C.pipe(df2s, "df2_topk16_p1");
+        k_df2_topk16_p2 = C.pipe(df2s, "df2_topk16_p2");
+        k_df2_select = C.pipe(df2s, "df2_select");
+      }
+      k_mm_w4g64_epi3 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}, {"EPI", "3"}}));
+      k_mm_w4g128_epi3 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"EPI", "3"}}));
+      k_mm_w8g64_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"EPI", "3"}}));
+      k_mm_w8g128_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"EPI", "3"}}));
+      const size_t n_taps = df2_target_layers.size();
+      const size_t B = df2_block;
+      df2_taps = C.buf(n_taps * size_t(MP) * H * 4);
+      df2_taps_frag = C.buf(size_t((MP + 15) / 16 * 16) * n_taps * H * 2);
+      df2_ctx_h = C.buf(size_t(MP) * H * 4);
+      df2_frag = C.buf(size_t((MP + 15) / 16 * 16) * H * 2);
+      df2_kv_ctx = C.buf(size_t(MP) * 2u * df2_nkv * df2_hd * 4);
+      df2_ids = C.buf(B * 4);
+      df2_h = C.buf(B * H * 4);
+      df2_h_norm = C.buf(B * H * 4);
+      df2_dyn = C.buf(B * (4u * (H / df2_conv_gs)) * 4);
+      df2_qkv = C.buf(B * (df2_nh + 2u * df2_nkv) * df2_hd * 4);
+      df2_Q = C.buf(B * df2_nh * df2_hd * 4);
+      df2_K_blk = C.buf(B * df2_nkv * df2_hd * 2);
+      df2_V_blk = C.buf(B * df2_nkv * df2_hd * 2);
+      df2_o_frag = C.buf(16u * df2_nh * df2_hd * 2);
+      df2_o_out = C.buf(B * H * 4);
+      df2_gu_frag = C.buf(16u * df2_I * 2);
+      df2_dn_out = C.buf(B * H * 4);
+      df2_apart = C.buf(B * df2_nh * 8u * 130u * 4);
+      df2_tmp = C.buf(B * 2u * df2_I * 4);
+      if (df2_has_sel) {
+        df2_hsel = C.buf(B * 256u * 4);
+        df2_pv = C.buf(B * 64u * 16u * 4);
+        df2_pi = C.buf(B * 64u * 16u * 4);
+        df2_tv = C.buf(B * 16u * 4);
+        df2_ti = C.buf(B * 16u * 4);
+      }
+      fprintf(stderr, "opus: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
+              df2_nL, df2_block, df2_window, n_taps, int(df2_has_sel), has_sub_head ? "sub" : (has_draft_head ? "w4" : "lm_head"));
+    }
+  }
   if (C.track) {
     if (mtl4 && mtl4->enabled) {
       mtl4->add_buffers(C.made);
@@ -709,6 +874,8 @@ void Model::reset() {
   pos = 0;
   mtp_pos = 0;
   mtp_synced = false;
+  df2_ctx_pos = 0;
+  df2_synced = false;
   conv_par = ple_par = 0;
   history.clear();
   lk.clear();
@@ -766,10 +933,11 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e dispatchThreadgroups:MTLSizeMake((use_i8 || nf2) ? ((w.N / 32 + 1) / 2) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
     return;
   }
-  static const bool use_mm_sm = !(getenv("OPUS_MM_SM") && atoi(getenv("OPUS_MM_SM")) == 0);
-  const bool sm_shape = (epi == 1 || epi == 2 || w.N <= 1536 || (w.N <= 2048 && w.K <= 512));
+  static const int sm_mode = getenv("OPUS_MM_SM") ? atoi(getenv("OPUS_MM_SM")) : 1;
+  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N <= 2048 && w.K <= 512))) ||
+                        (sm_mode >= 2 && (epi == 1 || w.N <= 1536));
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
-  if (use_mm_sm && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
+  if (sm_mode > 0 && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
       !pipe && epi <= 2 && (epi != 2 || HC == 4) && !do_pf_chk) {
     uint32_t s_sgs = w.sgs, s_ks = w.ksplit;
     const uint32_t G = w.K / w.gs;
