@@ -206,7 +206,7 @@ async def chat(request: Request):
             return bad_request(str(e))
         if dfa is not None:
             cdrv = ConstrainedDriver(eng, Q4VIEW, {}, tuple(eng.default_stops), thinking, qwen4_grammar.THINK_END,
-                                     allow_ff=(top_lp is None), masker=Q4MASKER, dfa=dfa, ff_hold_last=True)
+                                     allow_ff=(top_lp is None), masker=Q4MASKER, dfa=dfa)
             budget = 0  # forced closing tokens would bypass the grammar
 
     def track(item):

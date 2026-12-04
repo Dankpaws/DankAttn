@@ -110,5 +110,44 @@ class TestMasks(unittest.TestCase):
             self.assertLess(time.time() - t0, 0.25, text)
 
 
+class _StubEng:
+    def __init__(self):
+        self.ff, self.masks = [], []
+
+    def send_ff(self, rid, ids):
+        self.ff.append(list(ids))
+
+    def send_mask(self, rid, ids):
+        self.masks.append(list(ids))
+
+
+@unittest.skipIf(COMPAT is None, "set QWEN4_DIR to a Qwen/Qwen4-35B-A3B checkout")
+class TestJumpForwardHoldsLastToken(unittest.TestCase):
+    """A forced span never includes its last token, so the model can merge it with what follows."""
+
+    def test_driver(self):
+        import engine_frontend as ef
+        from qwen4_chat import SegmentTokenizer
+        from qwen4_grammar import Q4Masker, TokView
+        st = SegmentTokenizer(os.path.join(COMPAT, "tokenizer.json"))
+        v = TokView(st.full, st.plain)
+        m = Q4Masker(v)
+        eng = _StubEng()
+        g = ToolGrammar([W], required=True, only="get_weather")
+        forced = g.forced_prefix()
+        d = ef.ConstrainedDriver(eng, v, {}, (248046,), False, "", masker=m, dfa=g)
+        d.rid = 1
+        d._send_next()
+        full = v.encode(forced).ids
+        self.assertEqual(eng.ff, [full[:-1]])               # held back: the last token of the span
+        self.assertIn(full[-1], eng.masks[-1])              # ...which the mask still allows
+        self.assertTrue(forced.startswith(v.decode(eng.ff[0])))
+        eng2 = _StubEng()
+        d2 = ef.ConstrainedDriver(eng2, v, {}, (248046,), False, "", masker=m, dfa=ToolGrammar([W], required=True, only="get_weather"), ff_hold_last=False)
+        d2.rid = 1
+        d2._send_next()
+        self.assertEqual(eng2.ff, [full])
+
+
 if __name__ == "__main__":
     unittest.main()

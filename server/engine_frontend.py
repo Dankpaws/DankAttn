@@ -1446,7 +1446,7 @@ class ConstrainedDriver:
 
     def __init__(self, eng: EngineProc, tok, rf: dict, eos_ids: tuple[int, ...], thinking: bool = False,
                  think_close: str = "", allow_ff: bool = True, masker: VocabMasker | None = None, dfa=None,
-                 ff_hold_last: bool = False):
+                 ff_hold_last: bool | None = None):
         self.eng = eng
         self.tok = tok
         self.masker = masker if masker is not None else get_vocab_masker(tok)
@@ -1456,8 +1456,12 @@ class ConstrainedDriver:
         self.in_think = bool(thinking and think_close)
         self.think_close = think_close
         self.allow_ff = bool(allow_ff)
-        # ff_hold_last: a jump-forward span never includes its last token; the model writes it under the mask,
-        # so it can merge the forced text with what follows ("</" after "\n", not a lone "<" then "parameter")
+        # A jump-forward span never includes its last token: the model writes it under the mask, so it can
+        # merge the forced text with what follows. Forcing a span to its end can leave a token boundary the
+        # model never produces (Qwen4: a forced lone "<" between tool parameters, continued as "parameter"
+        # instead of "</function>", so the call never closed). DANKATTN_FF_HOLD_LAST=0 restores full spans.
+        if ff_hold_last is None:
+            ff_hold_last = os.environ.get("DANKATTN_FF_HOLD_LAST", "1") != "0"
         self.ff_hold_last = bool(ff_hold_last)
         self._think_buf = ""
         self._skip_ff = 0
