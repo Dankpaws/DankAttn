@@ -54,23 +54,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   }
   if (l.ple) {
     if (pending) {  // the previous MoE output must land in h before PLE reads it
-      HcArgs ha{M, H, HC, pending, prev_dn_N, R, topk};
-      e = rc.op("hc_pre");
-      [e setComputePipelineState:k_hc_pre];
-      [e setBuffer:h offset:0 atIndex:0];
-      [e setBuffer:moe_o offset:0 atIndex:1];
-      [e setBuffer:ydn offset:0 atIndex:2];
-      [e setBuffer:l.ahc_norm.b offset:l.ahc_norm.off atIndex:3];
-      [e setBuffer:hn offset:0 atIndex:4];
-      [e setBuffer:hnf offset:0 atIndex:5];
-      [e setBytes:&ha length:sizeof ha atIndex:6];
-      [e setBuffer:yd offset:0 atIndex:7];
-      [e setBuffer:ysh offset:0 atIndex:8];
-      [e setBuffer:topi offset:0 atIndex:9];
-      [e setBuffer:topw offset:0 atIndex:10];
-      [e setBuffer:slot_of offset:0 atIndex:11];
-      [e setBuffer:sgate offset:0 atIndex:12];
-      [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, hct, 0)) threadsPerThreadgroup:MTLSizeMake(hct, 1, 1)];
+      encode_hc_pre(rc, l.ahc_norm, M, pending, moe_o);
       pending = 0;
     }
     mm(rc, "mm.ple.kv", l.ple_kv, ple_e, yin, M);
@@ -430,6 +414,10 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     std::swap(nslots, ntiles);
     }
     mm(rc, "mm.moe.sdown", l.moe_sdown, shf, ysh, M);
+    if (!dump_h) {
+      pending = 3;
+      return;
+    }
     CombArgs ca{M, 1, H, topk, 1};
     e = rc.op("comb");
     [e setComputePipelineState:k_comb_tiles];
@@ -724,17 +712,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
   if (M > MAXM) {
     // prefill: only the last row needs logits. Land the MoE output in h, keep every row's
     // final streams for the MTP head, then run the mixer and lm_head on the last row.
-    HcArgs ha{M, H, HC, pending, prev_dn_N, R, topk};
-    e = rc.op("hc_pre");
-    [e setComputePipelineState:k_hc_pre];
-    [e setBuffer:h offset:0 atIndex:0];
-    [e setBuffer:moe_o offset:0 atIndex:1];
-    [e setBuffer:ydn offset:0 atIndex:2];
-    [e setBuffer:mix_norm.b offset:mix_norm.off atIndex:3];
-    [e setBuffer:hn offset:0 atIndex:4];
-    [e setBuffer:hnf offset:0 atIndex:5];
-    [e setBytes:&ha length:sizeof ha atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, hct, 0)) threadsPerThreadgroup:MTLSizeMake(hct, 1, 1)];
+    encode_hc_pre(rc, mix_norm, M, pending, moe_o);
     copy(rc, h, 0, h_tgt, 0, M, H * HC);
     pending = 0;
     if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
@@ -1237,17 +1215,7 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   encode_layer(rc, mtp, M, mtp_pos, 0, pending);
   uint32_t MH = M;
   if (M > MAXM) {  // prefill: every row's streams kept, logits for the last row only
-    HcArgs ha{M, H, HC, pending, prev_dn_N, R, topk};
-    e = rc.op("hc_pre");
-    [e setComputePipelineState:k_hc_pre];
-    [e setBuffer:h offset:0 atIndex:0];
-    [e setBuffer:moe_o offset:0 atIndex:1];
-    [e setBuffer:ydn offset:0 atIndex:2];
-    [e setBuffer:mtp_mix_norm.b offset:mtp_mix_norm.off atIndex:3];
-    [e setBuffer:hn offset:0 atIndex:4];
-    [e setBuffer:hnf offset:0 atIndex:5];
-    [e setBytes:&ha length:sizeof ha atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, hct, 0)) threadsPerThreadgroup:MTLSizeMake(hct, 1, 1)];
+    encode_hc_pre(rc, mtp_mix_norm, M, pending, moe_o);
     copy(rc, h, 0, mtp_h, 0, M, H * HC);
     copy(rc, mtp_h, M - 1, h, 0, 1, H * HC);
     pending = 0;

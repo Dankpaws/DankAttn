@@ -446,6 +446,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::map<std::string, std::string> hd_ = {{"HCT", std::to_string(hct)}};
     if (H > 2560) hd_["HC_HMAX"] = std::to_string(H);
     k_hc_pre = C.pipe(ops, "hc_pre", hd_);
+    std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
+    if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
+    k_hc_pre_pf = C.pipe(ops, "hc_pre_pf", hd_pf);
   }
   k_hc_mid = C.pipe(ops, "hc_mid");
   k_hc_mix = C.pipe(ops, "hc_mix");
@@ -916,13 +919,12 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   }
 }
 
-// Hyper-connection read-in: (inject the pending block output into h) -> norm -> down/inject
-// -> up (silu fused into its input load) -> mix -> x. inject: 0 none, 1 rows of o, 2 MoE.
-void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject,
-                     id<MTLBuffer> o) {
+void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes) {
+  const bool pf_hct = (M > MAXM);
+  const uint32_t nt = pf_hct ? 256u : hct;
   HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
   id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
-  [e setComputePipelineState:k_hc_pre];
+  [e setComputePipelineState:(pf_hct ? k_hc_pre_pf : k_hc_pre)];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:(o ? o : h) offset:0 atIndex:1];
   [e setBuffer:ydn offset:0 atIndex:2];
@@ -934,9 +936,20 @@ void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uin
   [e setBuffer:ysh offset:0 atIndex:8];
   [e setBuffer:topi offset:0 atIndex:9];
   [e setBuffer:topw offset:0 atIndex:10];
-  [e setBuffer:slot_of offset:0 atIndex:11];
+  [e setBuffer:(inject == 3 ? assign_pos : slot_of) offset:0 atIndex:11];
   [e setBuffer:sgate offset:0 atIndex:12];
-  [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, hct, pf_take)) threadsPerThreadgroup:MTLSizeMake(hct, 1, 1)];
+  if (pf_hct) {
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
+  } else {
+    [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, nt, pf_bytes)) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
+  }
+}
+
+// Hyper-connection read-in: (inject the pending block output into h) -> norm -> down/inject
+// -> up (silu fused into its input load) -> mix -> x. inject: 0 none, 1 rows of o, 2 MoE decode, 3 MoE prefill tiles.
+void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject,
+                     id<MTLBuffer> o) {
+  encode_hc_pre(rc, norm, M, inject, o, pf_take);
   if (fused_layout) {
     // down: silu(y / HC) frag in the epilogue; up (streams interleaved): the mix in the epilogue
     mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R);
@@ -947,7 +960,7 @@ void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uin
   mm(rc, "mm.dn", dn, hnf, ydn, M);
   prev_dn_N = dn.N;
   MidArgs ma{M, 1, dn.N, R, HC, 0};
-  e = rc.op("hc_mid");
+  id<MTLComputeCommandEncoder> e = rc.op("hc_mid");
   [e setComputePipelineState:k_hc_mid];
   [e setBuffer:ydn offset:0 atIndex:0];
   [e setBuffer:df offset:0 atIndex:1];

@@ -78,7 +78,7 @@ struct PfArgs { uint gx, gy, tpt, n; };  // work grid x/y, threads per threadgro
 
 struct HcArgs {
   uint M, H, HC;
-  uint inject;          // 0 none; 1 o rows [M][H]; 2 MoE combine (experts in ascending id + shared)
+  uint inject;          // 0 none; 1 o rows [M][H]; 2 MoE decode combine; 3 MoE prefill tile combine
   uint Nd, R, topk;     // previous hc down output [M][Nd]: inject weights at [R, R + HC)
 };
 
@@ -105,7 +105,7 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
   device float* hr = h + size_t(row) * W + s * a.H;
   const float iv = a.inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
   float sgt = 0.0f;
-  if (a.inject == 2) {
+  if (a.inject >= 2) {
     if (tid == 0) {
       uint id[16];
       for (uint k = 0; k < a.topk; k++) { id[k] = topi[row * a.topk + k]; sl[k] = slot_of[row * a.topk + k]; wt[k] = topw[row * a.topk + k]; }
@@ -133,9 +133,13 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
       float oc;
       if (a.inject == 1) {
         oc = o[size_t(row) * a.H + c];
-      } else {
+      } else if (a.inject == 2) {
         oc = 0.0f;
         for (uint q = 0; q < a.topk; q++) oc += yd[(size_t(sl[q]) * a.M + row) * a.H + c] * wt[q];
+        oc += sgt * ysh[size_t(row) * a.H + c];
+      } else {
+        oc = 0.0f;
+        for (uint q = 0; q < a.topk; q++) oc += yd[size_t(sl[q]) * a.H + c] * wt[q];
         oc += sgt * ysh[size_t(row) * a.H + c];
       }
       x = fma(oc, iv, x);
@@ -151,6 +155,86 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
     const float y = v[j] * inv * (1.0f + w[e]);
     hn[size_t(row) * W + e] = y;
     hnf[frag_off(row, e, W)] = bfloat(y);
+  }
+}
+
+// Prefill hc_pre (M > MAXM, HCT=256): one TG per row across all HC streams.
+// Computes the pending output (o or MoE tile combine) ONCE per (row, c) into oc[],
+// eliminating moe_combine_tiles and the 4x redundant yd/ysh reads across streams.
+kernel void hc_pre_pf(device float* h [[buffer(0)]], device const float* o [[buffer(1)]],
+                      device const float* ydn [[buffer(2)]], device const float* w [[buffer(3)]],
+                      device float* hn [[buffer(4)]], device bfloat* hnf [[buffer(5)]],
+                      constant HcArgs& a [[buffer(6)]],
+                      device const float* yd [[buffer(7)]], device const float* ysh [[buffer(8)]],
+                      device const uint* topi [[buffer(9)]], device const float* topw [[buffer(10)]],
+                      device const uint* slot_of [[buffer(11)]], device const float* sgate [[buffer(12)]],
+                      uint3 g3 [[threadgroup_position_in_grid]],
+                      ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tmp[32];
+  threadgroup uint sl[16];
+  threadgroup float wt[16];
+  const uint row = g3.x, W = a.H * a.HC;
+  constexpr ushort NT = HCT;
+  constexpr uint JMAX = (HC_HMAX + HCT - 1) / HCT;
+  const uint nj = (a.H + NT - 1) / NT;
+  float oc[JMAX];
+  if (a.inject) {
+    float sgt = 0.0f;
+    if (a.inject >= 2) {
+      if (tid == 0) {
+        uint id[16];
+        for (uint k = 0; k < a.topk; k++) { id[k] = topi[row * a.topk + k]; sl[k] = slot_of[row * a.topk + k]; wt[k] = topw[row * a.topk + k]; }
+        for (uint i = 1; i < a.topk; i++)
+          for (uint j = i; j > 0 && id[j] < id[j - 1]; j--) {
+            uint t = id[j]; id[j] = id[j - 1]; id[j - 1] = t;
+            t = sl[j]; sl[j] = sl[j - 1]; sl[j - 1] = t;
+            float f = wt[j]; wt[j] = wt[j - 1]; wt[j - 1] = f;
+          }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      sgt = sgate[row];
+    }
+    for (uint j = 0; j < nj; j++) {
+      const uint c = tid + NT * j;
+      if (c >= a.H) break;
+      if (a.inject == 1) {
+        oc[j] = o[size_t(row) * a.H + c];
+      } else if (a.inject == 2) {
+        float acc = 0.0f;
+        for (uint q = 0; q < a.topk; q++) acc += yd[(size_t(sl[q]) * a.M + row) * a.H + c] * wt[q];
+        oc[j] = acc + sgt * ysh[size_t(row) * a.H + c];
+      } else {
+        float acc = 0.0f;
+        for (uint q = 0; q < a.topk; q++) acc += yd[size_t(sl[q]) * a.H + c] * wt[q];
+        oc[j] = acc + sgt * ysh[size_t(row) * a.H + c];
+      }
+    }
+  }
+  for (uint s = 0; s < a.HC; s++) {
+    device float* hr = h + size_t(row) * W + s * a.H;
+    const float iv = a.inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
+    float v[JMAX];
+    float ss = 0.0f;
+    for (uint j = 0; j < nj; j++) {
+      const uint c = tid + NT * j;
+      if (c >= a.H) break;
+      float x = hr[c];
+      if (a.inject) {
+        x = fma(oc[j], iv, x);
+        hr[c] = x;
+      }
+      v[j] = x;
+      ss = fma(x, x, ss);
+    }
+    const float inv = rsqrt(tg_sum(ss, tmp, sg, lane, NT / 32) / float(a.H) + EPS);
+    for (uint j = 0; j < nj; j++) {
+      const uint c = tid + NT * j, e = s * a.H + c;
+      if (c >= a.H) break;
+      const float y = v[j] * inv * (1.0f + w[e]);
+      hn[size_t(row) * W + e] = y;
+      hnf[frag_off(row, e, W)] = bfloat(y);
+    }
   }
 }
 
