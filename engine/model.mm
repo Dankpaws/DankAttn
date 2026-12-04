@@ -68,6 +68,7 @@ static const uint32_t split_tab[][6] = {
     {256, 8192, 128, 4, 16, 0},    // mixer down: 10.2/12.6/15.5 us
     {2048, 2048, 128, 1, 8, 0},    // MTP fc: 9.6/11.0/13.4 us
     {248320, 2048, 128, 4, 1, 0},  // lm_head: 457/462/468 us
+    {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
 };
 
 static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, uint32_t& sgs, uint32_t& ksplit) {
