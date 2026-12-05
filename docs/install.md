@@ -13,6 +13,17 @@ curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh |
 Then pull a pre-packed model from Hugging Face and start the OpenAI-compatible server:
 
 ```sh
+# Qwen4-35B-A3B W4 (~32.5 GB download, runs on 32 GB+ Apple Silicon)
+dankattn pull qwen4-35b
+dankattn run qwen4-35b           # foreground (Ctrl-C to stop)
+# or background daemon:
+dankattn serve qwen4-35b start
+dankattn serve qwen4-35b smoke
+
+# Qwen4-35B-A3B W8 (64 GB+ Apple Silicon)
+dankattn pull qwen4-35b-w8
+dankattn run qwen4-35b-w8
+
 # Inkling-2-Mini (~19 GB, runs on 32 GB+ Apple Silicon)
 dankattn pull inkling2
 dankattn run inkling2            # foreground (Ctrl-C to stop)
@@ -29,7 +40,15 @@ dankattn pull ernie55
 dankattn run ernie55
 ```
 
-`dankattn` inspects your Mac's unified memory and prints the exact profile it selects at startup — it never throttles speed, and any explicit flag or `INK_*` / `HY4_*` / `E5_*` env var overrides it:
+`dankattn` inspects your Mac's unified memory and prints the exact profile it selects at startup — it never throttles speed, and any explicit flag or `OPUS_*` / `INK_*` / `HY4_*` / `E5_*` env var overrides it:
+
+| Unified RAM | Auto-sized `qwen4-35b` (W4) | Auto-sized `qwen4-35b-w8` |
+| :--- | :--- | :--- |
+| **96 GB+** | `cap=1048576` (1M) | `cap=1048576` (1M) |
+| **64 GB** | `cap=262144` | `cap=131072` |
+| **32 GB** | `cap=65536` | `cap=65536` (warns: 64 GB+ recommended) |
+
+Both Qwen4 profiles run DFlash2 speculation with MTP available (`OPUS_DRAFTER=auto|dflash2|mtp|none`) and an int8 K/V cache (`OPUS_KV8=1`); `--cap` / `OPUS_CAP` overrides the context.
 
 | Unified RAM | Auto-sized `inkling2` profile | Notes |
 | :--- | :--- | :--- |
@@ -47,6 +66,8 @@ Useful commands:
 - **Hardware**: Apple Silicon with Metal 4 / `MetalPerformancePrimitives` (`mpp::tensor_ops` cooperative `matmul2d`). Developed and benchmarked on an **M5 Ultra Mac Studio (96 GB)** and **Base M5 MacBook Pro (32 GB)**. Other Apple Silicon chips with Metal 4 support should work.
 - **OS & toolchain**: macOS with Metal 4.0 support and Xcode Command Line Tools (`clang++` with C++20 and Objective-C++ ARC).
 - **Memory**:
+  - For **Qwen4-35B-A3B W4 (`pack-qwen4-35b-w4g64-cal`)**: ~21.7 GB mapped weights plus ~2 GB GPU state at 64K–128K context, so it fits a stock **32 GB MacBook Pro**; at 1M context with 4 × 32K lanes, ~48 GiB wired on a 96 GB Mac Studio. The 11.9 GiB PLE n-gram table stays on SSD (128 MB RAM row cache).
+  - For **Qwen4-35B-A3B W8 (`pack-qwen4-35b-e8m8-dh64`)**: ~37.8 GB mapped weights; ~52 GB wired at 131K context (64 GB+ Macs).
   - For **Inkling-2-Mini (`pack-inkling2-mini-w8`)**: ~20.1 GB mapped weights (including the DFlash2 overlay; ~19.9 GB with DSpark) plus ~1.30 GB GPU state at `cap=32k` (~3.3 GB at `cap=128k`), fitting comfortably on a **32 GB MacBook Pro**.
   - For **Hy4 (`pack-v4-h128-w6`)**: ~87.4 GB mapped weights (`86.6 GB` wired with optional `--revision dfly2-b6` + `HY4_DFLY_UNWIRED=1`) plus ~5.0–6.5 GB wired GPU state for 4 concurrent lanes, plus fast local NVMe for the 36.9 GiB `u4_g32` Engram table (~119 GB total on disk; legacy `pack-g64-gptq-v3` with 59.0 GiB FP8 Engram remains available as `hy4-v3`).
   - For **ERNIE-5.5-Flash-Preview (`pack-ernie55-w2-g32-w8attn`)**: `85.51 GiB` mapped weights plus `2.03 GiB` wired GPU state at `cap=262144` (`87.54 GiB` total; requires `iogpu.wired_limit_mb=90112` on 96 GB Apple Silicon).
@@ -61,6 +82,8 @@ Useful commands:
 
 `dankattn pull` downloads these for you:
 
+- Qwen4-35B-A3B W4: [`Dankpaws/Qwen4-35B-A3B-DankAttn-w4g64`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-w4g64)
+- Qwen4-35B-A3B W8: [`Dankpaws/Qwen4-35B-A3B-DankAttn-w8`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-w8)
 - Inkling-2-Mini: [`Dankpaws/Inkling-2-Mini-DankAttn-w8`](https://huggingface.co/Dankpaws/Inkling-2-Mini-DankAttn-w8)
 - Hy4-flash: [`Dankpaws/Hy4-flash-DankAttn-v4-h128-w6`](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-v4-h128-w6) (optional `--revision dfly2-b6` drafter branch; legacy [`Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3`](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3))
 - ERNIE-5.5-Flash-Preview: [`Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32`](https://huggingface.co/Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32)
@@ -73,7 +96,7 @@ dankattn update
 sh update.sh
 ```
 
-`dankattn update` (wrapping `update.sh`) runs `git pull --ff-only`, brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
+`dankattn update` (wrapping `update.sh`) runs `git pull --ff-only`, brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `qwen4`, `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
 
 ### If the server answers HTTP 500 or fails to start
 

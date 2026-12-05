@@ -1,6 +1,6 @@
 #!/bin/sh
 # Pull the latest DankAttn changes and rebuild any installed engine binaries.
-# Usage: sh update.sh [inkling2|hy4|ernie55|all]
+# Usage: sh update.sh [qwen4|inkling2|hy4|ernie55|all]
 set -e
 cd "$(dirname "$0")"
 
@@ -36,13 +36,14 @@ main() {
     sh ernie55/build_ernie55.sh
     built=1
   fi
-  if [ "$target" = "auto" ] && [ -x build/dankattn ]; then
-    sh build.sh
+  if [ "$target" = "qwen4" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn ]; }; then
+    sh build.sh flash
     built=1
   fi
 
   if [ "$built" -eq 0 ]; then
     echo "No existing binaries found in build/. Build one with:"
+    echo "  sh build.sh flash               # Qwen4-35B-A3B"
     echo "  sh inkling2/build_inkling2.sh   # Inkling-2-Mini"
     echo "  sh hy4/build_hy4.sh             # Hy4-flash"
     echo "  sh ernie55/build_ernie55.sh     # ERNIE-5.5-Flash-Preview"

@@ -1,6 +1,75 @@
 # Changelog
 
-## Unreleased
+## v2026.12.05
+
+Everything since [v2026.12.04.1](https://github.com/Dankpaws/DankAttn/releases/tag/v2026.12.04.1), including the untagged Qwen4 front-end, constrained-decoding and long-context work already on `main`.
+
+### Highlights
+- **DFlash2 drafts now sample with the verifier's noise (Qwen4):** at `T > 0` the DFlash2 selector drew its Gumbel noise from its own hash instead of the target sampler's, so drafts were sampled independently of the verify. Fixed bit for bit, plus selector score calibration and an overlapped commit: protocol v0.3 spec-on **`203.9 → 237.8 tok/s` (+16.6%)**, `2.37 → 2.75` tokens per verify round, exact `110/110` at `T=0` and `T=1.0`.
+- **Faster Qwen4 decode steps:** HC down projection and MoE router input on `mm_sm`, parallel expert sort in `hc_pre`: M=1 `-2.4%`, M=3 (a typical verify) `-5.1%`; spec-off `119.5 → 123.8 tok/s` (+3.6%).
+- **Qwen4 message text can no longer become control tokens:** prompts are built in token space with Qwen's reference encoder, so `<think>`, `<tool_call>` or `<|im_end|>` inside user text, tool results or fetched pages stay text.
+- **Qwen4 constrained decoding, logprobs and penalties, with exact speculation:** strict tools, enforced `tool_choice`, `response_format` JSON / JSON Schema, `logprobs`, penalties and `logit_bias` (mixed set `75 → 148 tok/s`).
+- **1M-context decode:** QSA block select spread over the GPU: 1M context `74 → 94 tok/s`, 512K `90 → 102 tok/s` (speculation off).
+
+### A/B Performance vs `4e527d8` (protocol v0.3, M5 Ultra Mac Studio, 64-core GPU, 96 GB, W4 pack `pack-w4g64-cal-dh`)
+
+| Workload | `4e527d8` | `v2026.12.05` | Delta |
+| :--- | ---: | ---: | ---: |
+| **Spec decode (110 SPEED-Bench prompts, `T=1.0`)** | 203.9 tok/s | **237.8 tok/s** | **+16.6%** |
+| **Tokens per verify round** | 2.37 | **2.75** | **+16.0%** |
+| **Plain decode** | 119.5 tok/s | **123.8 tok/s** | **+3.6%** |
+| **Decode at 1K / 100K context** | 118.8 / 108.7 tok/s | **122.5 / 112.0 tok/s** | **+3.2% / +3.0%** |
+| **Streams 2 / 4 / 8 (aggregate)** | 204.6 / 194.2 / 187.5 tok/s | **225.8 / 220.4 / 211.9 tok/s** | **+10.4% / +13.5% / +13.0%** |
+| **Prefill 8K / 100K** | 8,188 / 7,524 tok/s | 8,193 / 7,518 tok/s | unchanged |
+| **Exactness, spec on vs off (`T=0` / `T=1.0`)** | 110/110 / 110/110 | **110/110 / 110/110** | exact |
+
+**Correction (2026-12-05):** the `v2026.12.04` title and the README quoted `298 tok/s` with DFlash2. That was a greedy 256-token math + thinking smoke run; on the protocol's 110 mixed prompts at `T=1.0`, `main` after it (`4e527d8`, which adds faster sampling and long-context select) measured `203.9 tok/s` (bench.dankpaws.com). The README's Qwen4 M5 Ultra row now carries the protocol run of this release (`124 / 238 tok/s`) instead of the Day-0 smoke figures (`126 / 240–298 tok/s`).
+
+---
+
+### Qwen4-35B-A3B
+
+#### Speculative decoding (`engine/kernels/df2.metal`, `engine/step.inc`)
+- **Coupled DFlash2 selector noise:** `df2_select` now draws `mix64(seed ^ mix64(pos · C ^ tok << 1))`, the exact noise of the decode sampler (`sample_rows` / `sample_merge`), so a draft lands whenever the selector ranks the target's own perturbed winner first. Drafts never change output; acceptance `2.38 → 2.59` tokens per round on the protocol prompts. `OPUS_DF2_GUMBEL=0` restores the old noise.
+- **Selector score calibration (`OPUS_DF2_SEL_SCALE`, default `1.5`):** the packed scores were under-dispersed against the target's logits; `1.25–2.0` all beat `1.0`: `2.59 → 2.74` tokens per round.
+- **Overlapped commit (`OPUS_COMMIT_OVL`, default on):** the 30 GDN state replays after a verify run without barriers between layers and without a prefetch ride, and the drafter's context commit overlaps them: commit + draft `1.79 → 1.55 ms` per round.
+- **Measured (offline, from per-round logs on the 110 protocol prompts):** the exact seeded acceptance is within `2–3%` of token-level rejection sampling; on code, with all 7 drafts verified, `3.59` tokens per round vs the drafter's published `3.91` (4,096-token outputs, block verification).
+
+#### Decode kernels (`engine/model.mm`, `engine/kernels/mm2.metal`, `engine/kernels/ops.metal`)
+- **`mm_sm` shape table (big GPUs):** HC down (`288 × 8192`, EPI 1, ksplit 4 × 8 simdgroups) and `moe.in` (`1312 × 2048`) on the SIMD matvec: M=1/2/3/4 step `7.91 / 8.36 / 9.12 / 9.86 → 7.72 / 8.03 / 8.65 / 9.58 ms`; W8 pack `-2.5%` (M=1) / `-4.4%` (M=3). Summation order changes: wikitext-2 24 × 512 vs the f32 reference KL `0.0978 → 0.0986`, top-1 `87.61 → 87.44%` (paired per chunk `+0.0008 ± 0.0011`: noise). `OPUS_SM_TAB=0` restores `mm2`.
+- **Parallel routing sort in `hc_pre`:** the 8 routed experts are placed by rank, one thread each, instead of a single-thread insertion sort before the barrier: same order, same bits, `-0.13 ms` per step. `OPUS_HC_SORT1=1` restores the old sort.
+- `tests/golden_ids8k_kv8.sha256` updated for the new decode numerics (`OPUS_SM_TAB=0 OPUS_HC_SORT1=1` reproduces the previous `398f1bf5`).
+
+#### Front end, tool calls and constrained decoding
+- **Token-space prompts (`server/qwen4_encoding.py`, vendored from `Qwen/Qwen4-35B-A3B`, Apache-2.0):** only protocol scaffolding can produce control tokens; ordinary conversations encode to the same token ids as before. `DANKATTN_QWEN4_ENCODER=0` restores the template path.
+- **Tool calls delimited by the `<tool_call>` control tokens only**, arguments decoded against the tool's JSON Schema (a `string` keeps `"2024"` as text); CRLF and a missing `</parameter>` repaired. Broken calls fail closed with typed errors (`incomplete_tool_call` / `malformed_tool_call`); a call cut by `max_tokens` returns the text before it with `finish_reason: "length"`.
+- **Reasoning controls:** `reasoning_effort` accepts `max`/`ultra`/`medium`/`minimal`/`none`; `thinking: {"type": "disabled"}`; `chat_template_kwargs.preserve_thinking`; Anthropic `/v1/messages` `thinking` and `output_config.effort`.
+- **Constrained decoding:** `tool_choice: "required"` / named, `"strict": true` tools, `response_format` `json_object` / `json_schema`; `logprobs` / `top_logprobs`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` and `logit_bias` reach the engine. DFlash2 drafts are verified row by row under the token masks with the exact sampler (`75 → 148 tok/s` on a mixed set); masked rows sample on the GPU (`DANKATTN_GPU_SAMPLE=0`: CPU, same tokens). `OPUS_EXACT_SPEC=0` turns it off.
+- **Jump-forward fix, every engine:** a forced span no longer includes its last token (`DANKATTN_FF_HOLD_LAST=0` restores full spans).
+
+#### Long context
+- **Chunked QSA block select (`OPUS_QSA_MT_NB`, `0` = old kernel):** 1M `74 → 94 tok/s`, 512K `90 → 102 tok/s` (speculation off); 512K with speculation at `T=1` `174 → 191 tok/s`. Same blocks.
+- **Two-stage sampling (`OPUS_SAMPLE2=0` = old kernel):** per-chunk top-K then merge, same token: `~0.25 ms` saved per sampled step.
+- New CLI modes `ctxprof` and `qsatest`.
+
+### Engine fixes
+- **Split-K join (`mm2`) summed at most 16 partials:** it now sums every partial in split order, 16 at a time (bit-identical for every shipped split, all `<= 16`).
+- **`mm_sm` split-K join reads partials with atomic loads:** plain loads could return stale cache lines across threadgroups (a 16-row verify of a split HC down differed run to run).
+- **Chunked GDN prefill (`engine/kernels/gdn_chunk.metal`):** two threadgroup-memory races made long prefills nondeterministic; fixed, bit-identical to the race-free result, prefill `+1.8%`.
+- **State copies:** checkpoint and snapshot copies ordered on the Metal 4 queue, checkpoint blobs in the residency set; 4,096-row prefill chunks no longer double-write the DFlash2 context ring.
+- **Confidence-scheduled DFlash2 verify width (`OPUS_DF2_SCHED`, default on):** `+12%` greedy, `+17%` at `T=0.7` decode.
+
+### Diagnostics
+- `OPUS_DLOG=<file>`: per-round draft candidates, selector scores and chain (`OPUS_DLOG_TGT=1` adds the target's top-20 logits per verify row). `OPUS_DPROF=<n>`: per-op time of the commit + draft pass. `OPUS_HC_DUP=pre,dn,up`: in-chain cost of a hyper-connection stage.
+
+### Verification
+- Gate on M5 Ultra (W4 pack, `OPUS_KV8=1`): `vtest` 4 / 16 rows `64/64` bit-identical, `spec` greedy and sampled `120/120` identical, `ctest` plain / spec identical, score hash `c0d5d1fc`. `ptest` (4,096-row prefill vs 16-row steps) differs, as it has since `27552c0`.
+
+### Benchmarks
+- [bench.dankpaws.com](https://bench.dankpaws.com/): Qwen4-35B-A3B W4 on `v2026.12.05`: spec off `123.8` / on `237.8` tok/s, exact 110/110 at `T=0` and `T=1.0`, 0 errors in 1,776 requests, power valid.
+- W8 pack (`pack-qwen4-35b-e8m8-dh64`, internal) on the same build: spec off `114.7 → 119.3` (+4.0%) / on `186.0 → 208.7 tok/s` (+12.2%), `2.33 → 2.61` tokens per verify round, exact 110/110 at both temperatures.
+
+### Unreleased (after v2026.12.05)
 
 ### Fix: Qwen4 message text could become control tokens
 The Qwen4 front end rendered the chat template to one string and tokenized it, so `<think>`, `</think>`,

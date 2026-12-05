@@ -256,7 +256,7 @@ ensure_binary() {
 }
 
 cmd_pull() {
-  [ $# -ge 1 ] || die "Usage: dankattn pull <inkling2|hy4|ernie55> [--dir <path>]"
+  [ $# -ge 1 ] || die "Usage: dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [--dir <path>]"
   model_meta "$1"
   shift
   dest="$ROOT/models/$M_PACK_DIRNAME"
@@ -319,7 +319,7 @@ parse_serve_opts() {
 }
 
 cmd_run() {
-  [ $# -ge 1 ] || die "Usage: dankattn run <inkling2|hy4|ernie55> [options]"
+  [ $# -ge 1 ] || die "Usage: dankattn run <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [options]"
   model_meta "$1"
   shift
   parse_serve_opts "$@"
@@ -389,7 +389,7 @@ cmd_run() {
 }
 
 cmd_serve() {
-  [ $# -ge 1 ] || die "Usage: dankattn serve <inkling2|hy4|ernie55> [start|stop|status|smoke|logs] [options]"
+  [ $# -ge 1 ] || die "Usage: dankattn serve <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [start|stop|status|smoke|logs] [options]"
   model_meta "$1"
   shift
 
@@ -586,14 +586,14 @@ cmd_help() {
 DankAttn — Native Metal 4 LLM inference engine for Apple Silicon
 
 Usage:
-  dankattn pull <inkling2|hy4|ernie55> [--dir <path>]
+  dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [--dir <path>]
       Download pre-packed weights from Hugging Face.
 
-  dankattn run <inkling2|hy4|ernie55> [options]
+  dankattn run <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [options]
       Run the OpenAI-compatible server in the foreground (Ctrl-C to stop).
       Pass --pull to download the model automatically if missing.
 
-  dankattn serve <inkling2|hy4|ernie55> [start|stop|status|smoke|logs] [options]
+  dankattn serve <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [start|stop|status|smoke|logs] [options]
       Manage the OpenAI-compatible server in the background (default: start).
 
   dankattn router [--port 8340] [--models-dir <dir>] [--idle-unload <sec>] [options]

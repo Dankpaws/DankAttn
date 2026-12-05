@@ -118,6 +118,8 @@ PYTHON="$PY" sh "$HOME_DIR/tools/setup_venv.sh" || die "Python environment setup
 
 # Build Metal 4 engine binaries
 if [ "$SKIP_BUILD" -eq 0 ]; then
+  say "Compiling Qwen4-35B-A3B engine..."
+  sh "$HOME_DIR/build.sh" flash
   say "Compiling Inkling-2-Mini engine..."
   sh "$HOME_DIR/inkling2/build_inkling2.sh"
   say "Compiling Hy4-flash engine..."

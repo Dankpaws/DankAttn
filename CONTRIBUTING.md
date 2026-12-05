@@ -35,8 +35,8 @@ Include your test environment in the PR:
 - Apple Silicon chip, unified memory, and macOS version
 - Exact commands run and their output
 
-### Changes to existing engines (Hy4 / Flash-Next)
-- **Correctness:** Pass the built-in bit-exactness checks (`vtest`, `ntest`, `ctest`, `jtest`, or `hy4/test_gate.sh` / `tests/gate.sh` as applicable).
+### Changes to existing engines (Qwen4, Inkling-2-Mini, Hy4, ERNIE-5.5)
+- **Correctness:** Pass the built-in bit-exactness checks (`vtest`, `ntest`, `ctest`, `jtest`, or `tests/gate.sh` for Qwen4 / `hy4/test_gate.sh` for Hy4, as applicable). A change that alters numerics on purpose re-blesses the golden hash and reports KL / top-1 against the reference.
 - **Performance & memory:** If you touch kernels, scheduling, or GPU state/scratch buffers, include before/after benchmark numbers (`bench`, `spec`, or `pprof`) and confirm wired GPU memory did not silently grow.
 
 ### Adding a new model architecture
@@ -44,7 +44,7 @@ New architectures (including smaller models that make DankAttn easier to test on
 - **Reference verification:** Validate output numerically against a known-good reference (e.g., PyTorch, HuggingFace, or llama.cpp)—greedy token match or logit/KL comparison, not just "it generates text."
 - **Self-contained tooling:** Include a build script, checkpoint conversion/packing script (or clear instructions), and at least one repeatable correctness/smoke test.
 - **Baseline numbers:** Include prefill/decode tok/s and memory usage on your Apple Silicon machine.
-- **No hot-path impact:** Existing binaries (`dankattn-hy4`, Flash-Next) must still build cleanly with zero regressions.
+- **No hot-path impact:** Existing binaries (`dankattn`, `dankattn-inkling2`, `dankattn-hy4`, `dankattn-ernie55`; `sh build.sh all`) must still build cleanly with zero regressions.
 
 ## Repo Hygiene & Licensing
 

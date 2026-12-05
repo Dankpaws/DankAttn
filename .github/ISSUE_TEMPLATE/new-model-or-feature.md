@@ -13,7 +13,7 @@ assignees: ''
 <!-- Why is this useful? (e.g., smaller model for lower-RAM Macs, new kernel optimization, etc.) -->
 
 ## Proposed Layout & Modularity
-<!-- How will this stay isolated from existing engines (Hy4 / Flash-Next)? What shared files, if any, need changes? -->
+<!-- How will this stay isolated from existing engines (Qwen4, Inkling-2-Mini, Hy4, ERNIE-5.5)? What shared files, if any, need changes? -->
 
 - New files / directories:
 - Shared files touched (if any):

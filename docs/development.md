@@ -21,13 +21,23 @@ engine/
   mtl.h                 Metal runtime, library cache, wired-memory check
   mm_args.h             Shared MmArgs struct (host/kernel ABI)
   lookup.h              Zero-allocation 3-gram context-lookup table
+  core/                 Shared runtime: Metal 4 encoder (mtl4.h), command recorder/profiler (runtime.h), scheduler, samplers
+  model.h, model.mm     Qwen4 engine (qwen4_moe, dense qwen4, Qwen3.8-Flash-Next): loader, matmul dispatch, hyper-connections
+  step.inc              Qwen4 forward pass, verify/commit, MTP and DFlash2 drafting, speculation loop
+  serve.inc             Qwen4 binary protocol, conversation slots, pool lanes, exact constrained speculation
+  ngram.h, ngram.mm     SSD-resident PLE n-gram table with a lock-free RAM row cache
+  main.mm               Qwen4 CLI driver (score, vtest, ptest, ctest, spec, prof, ctxprof, qsatest, serve)
   kernels/
-    mm2.metal           NVFP4/MXFP8/W2/W4/W6/W8 decode, prefill, and grouped MoE matmuls
+    mm2.metal           NVFP4/MXFP8/W2/W4/W6/W8 decode, prefill, and grouped MoE matmuls; small-M SIMD matvec (mm_sm)
+    mm2_epilogues.metal Per-architecture matmul epilogues (hyper-connections, SwiGLU variants)
     inkling2.metal      Inkling-2-Mini looped core, message gates, split-K GQA, MoE, DSpark MTP
     ernie55.metal       ERNIE-5.5-Flash HCA/DSA attention, Sinkhorn mHC, MoE routing, MultiMax
     hy4.metal           Hy4 attention, indexer, MoE routing, Engram, DFly2, sampling
-    attn.metal          Flash-Next attention kernels
-    ops.metal           Flash-Next GDN and MoE kernels
+    attn.metal          Qwen4 attention kernels (QSA sparse attention, kv8)
+    ops.metal           Qwen4 GDN, hyper-connection, MoE routing and sampling kernels
+    gdn_chunk.metal     Chunked (WY) Gated DeltaNet prefill
+    df2.metal           DFlash2 overlay drafter and candidate selector
+    sampling.metal      Shared exact masked sampling and logprobs
   inkling2/
     inkling2.h, inkling2.mm  Inkling-2-Mini loader, step/step_lanes, Split-KV, rollback, DSpark, SSD prefix cache
     serve.inc           Binary protocol (OPUS/OPCX), multi-lane scheduler, FPR modes, SSD prefix cache
@@ -48,7 +58,21 @@ server/
   ernie55_server.py     OpenAI-compatible FastAPI server for ERNIE-5.5-Flash (tools, reasoning, 3-gram PLD)
   ernie55_serve.sh      Start/stop/status/smoke wrapper for :8343
   hy4_server.py         OpenAI-compatible FastAPI server for Hy4
-  dankattn_server.py    OpenAI-compatible FastAPI server for Flash-Next
+  dankattn_server.py    OpenAI-compatible FastAPI server for Qwen4 (and Flash-Next-family packs)
+  qwen4_serve.sh        Start/stop/status/smoke wrapper for :8344 (1M context, pool lanes)
+  qwen4_encoding.py     Qwen's reference token-space prompt encoder (vendored, Apache-2.0)
+  qwen4_tools.py, qwen4_grammar.py  Qwen4 tool-call parsing and constrained-decoding grammars
+convert/
+  pack.py               BF16 Qwen4 / Flash-Next checkpoint -> DankAttn pack (trunk)
+  pack_mtp.py           Appends the native MTP head
+  draft_head.py         Appends a vocabulary-restricted draft head
+  pack_dflash2.py       Packs the RadixArk DFlash2 drafter as an overlay
+tools/
+  ngram_pack.py         Packs the PLE n-gram table for SSD
+  mini_qwen4.py, golden_hf.py, compare.py  Synthetic fixtures, transformers reference logits, logit comparison
+tests/
+  gate.sh               Qwen4 exactness gate on a real pack (vtest, score hash, ptest, spec, ctest)
+  qwen4.sh              Qwen4 readiness suite on synthetic fixtures vs transformers
 inkling2/
   ARCHITECTURE_AND_PERF.md  Inkling-2-Mini architecture, benchmarks, and CLI reference
   build_inkling2.sh     Build script for build/dankattn-inkling2
@@ -70,6 +94,21 @@ hy4/
 
 ## Converting a Checkpoint
 
+### Qwen4-35B-A3B
+
+From the BF16 `Qwen/Qwen4-35B-A3B` checkpoint (the published W4 pack uses routed experts at group size 64 with an
+importance file for clip search; `OPUS_EXPERT_BITS=8` gives the W8 experts):
+
+```sh
+OPUS_EXPERT_GS=64 python3 -P convert/pack.py <ckpt> <pack> [importance.pt]   # trunk
+OPUS_EXPERT_GS=64 python3 -P convert/pack_mtp.py <ckpt> <pack>               # native MTP head
+python3 -P tools/ngram_pack.py <ckpt> <pack>                                 # SSD PLE n-gram table
+python3 -P convert/draft_head.py <ckpt> <pack> 32768 <corpus files...>       # restricted draft vocabulary head
+python3 -P convert/pack_dflash2.py <Qwen4-35B-A3B-Dflash2> <pack> --with-selector   # DFlash2 overlay
+```
+
+### Hy4-flash
+
 Conversion scripts for `tencent/Hy4-flash` live in `hy4/convert/`:
 
 - `collect_gptq.py` / `gptq.py`: calibration Hessian collection and GPTQ quantization.
@@ -79,7 +118,19 @@ Conversion scripts for `tencent/Hy4-flash` live in `hy4/convert/`:
 
 ## Verification & Tests
 
-The engine includes built-in bit-exactness and performance tests:
+Qwen4: `tests/gate.sh` runs the standing exactness gate on a real pack (about 2 minutes): `vtest` at 4 and 16 rows,
+the 8,192-token score hash against `tests/golden_ids8k_kv8.sha256`, `ptest`, speculative vs plain decode (greedy and
+sampled) and `ctest` with and without speculation.
+
+```sh
+sh build.sh flash
+OPUS_KV8=1 OPUS_BIN=./build/dankattn OPUS_PACK=<pack> OPUS_GATE_GOLDEN=tests/golden_ids8k_kv8.sha256 sh tests/gate.sh
+```
+
+`ptest` (4,096-row prefill vs 16-row steps) currently differs: the fast prefill matmuls sum in a different order
+from decode. Speculative and plain decode stay identical.
+
+Hy4 includes built-in bit-exactness and performance tests:
 
 ```sh
 ./build/dankattn-hy4 "$PACK" vtest ids3k.bin             # 16-row verify == 1-row decode (0 diff logits)
