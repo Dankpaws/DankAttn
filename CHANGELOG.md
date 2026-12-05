@@ -133,7 +133,7 @@ encode to exactly the same token ids as before. `DANKATTN_QWEN4_ENCODER=0` resto
   4,096-row prefill chunks no longer double-write the DFlash2 context ring.
 - Confidence-scheduled DFlash2 verify width (`OPUS_DF2_SCHED`, default on): +12% greedy, +17% at T=0.7 decode.
 
-Update, rebuild the engine (`sh build.sh`) and restart the server.
+Update, rebuild the engine (`sh build.sh`) and restart the server, or run `dankattn update`.
 
 ## v2026.12.04.1
 
