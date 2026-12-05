@@ -579,6 +579,41 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
   [e dispatchThreadgroups:MTLSizeMake(M, nv, 1) threadsPerThreadgroup:MTLSizeMake(dv, 1, 1)];
 }
 
+// Sampled rows overwrite out[row] (the argmax). Two stages (sample_chunk on chunks x rows, then sample_merge)
+// when the candidates fit, else the one-threadgroup-per-row sample_rows; both pick the same token.
+void Model::encode_sample(Rec& rc, const char* name, id<MTLBuffer> lg, id<MTLBuffer> out, const void* sa, size_t sa_len,
+                          id<MTLBuffer> idmap, size_t idmap_off, const void* rs, size_t rs_len, uint32_t M, uint32_t N) {
+  const uint32_t nch = (N + 8191) / 8192;
+  id<MTLComputeCommandEncoder> e;
+  if (k_sample_merge && M <= samp_rows && nch * 64 <= 2048) {
+    e = rc.op(name);
+    [e setComputePipelineState:k_sample_chunk];
+    [e setBuffer:lg offset:0 atIndex:0];
+    [e setBuffer:samp_cand offset:0 atIndex:1];
+    [e setBytes:sa length:sa_len atIndex:2];
+    [e setBytes:rs length:rs_len atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(nch, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    e = rc.op(name);
+    [e setComputePipelineState:k_sample_merge];
+    [e setBuffer:lg offset:0 atIndex:0];
+    [e setBuffer:out offset:0 atIndex:1];
+    [e setBytes:sa length:sa_len atIndex:2];
+    [e setBuffer:idmap offset:idmap_off atIndex:3];
+    [e setBytes:rs length:rs_len atIndex:4];
+    [e setBuffer:samp_cand offset:0 atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    return;
+  }
+  e = rc.op(name);
+  [e setComputePipelineState:k_sample];
+  [e setBuffer:lg offset:0 atIndex:0];
+  [e setBuffer:out offset:0 atIndex:1];
+  [e setBytes:sa length:sa_len atIndex:2];
+  [e setBuffer:idmap offset:idmap_off atIndex:3];
+  [e setBytes:rs length:rs_len atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+}
+
 // mixer read-out of h (after injecting the pending MoE output) -> lm_head -> argmax
 void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                         const Lin* head) {
@@ -600,15 +635,9 @@ void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, 
         M, head ? head->N : lm_head.N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), p0 + 1,
         mapped ? 1u : 0u, per_row ? 1u : 0u};
     if (per_row && row_samp.size() < M) mtl::die("encode_head: row_samp has fewer rows than the step");
-    e = rc.op("sample");
-    [e setComputePipelineState:k_sample];
-    [e setBuffer:logits offset:0 atIndex:0];
-    [e setBuffer:amax_i offset:0 atIndex:1];
-    [e setBytes:&sa length:sizeof sa atIndex:2];
-    [e setBuffer:(mapped ? sub_ids.b : logits) offset:(mapped ? sub_ids.off : 0) atIndex:3];
-    if (per_row) [e setBytes:row_samp.data() length:row_samp.size() * sizeof(RowSamp) atIndex:4];
-    else [e setBytes:&sa length:sizeof sa atIndex:4];  // unread placeholder
-    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    encode_sample(rc, "sample", logits, amax_i, &sa, sizeof sa, mapped ? sub_ids.b : logits, mapped ? sub_ids.off : 0,
+                  per_row ? (const void*)row_samp.data() : (const void*)&sa,
+                  per_row ? row_samp.size() * sizeof(RowSamp) : sizeof sa, M, sa.N);
   }
   if (mapped) {
     e = rc.op("map");
@@ -1821,14 +1850,8 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma) {
     struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
         gamma, head->N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), df2_ctx_pos + 1u,
         mapped ? 1u : 0u, 0u};
-    e = rc.op("df2.sample");
-    [e setComputePipelineState:k_sample];
-    [e setBuffer:logits offset:0 atIndex:0];
-    [e setBuffer:amax_i offset:0 atIndex:1];
-    [e setBytes:&sa length:sizeof sa atIndex:2];
-    [e setBuffer:(mapped ? sub_ids.b : logits) offset:(mapped ? sub_ids.off : 0) atIndex:3];
-    [e setBytes:&sa length:sizeof sa atIndex:4];
-    [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    encode_sample(rc, "df2.sample", logits, amax_i, &sa, sizeof sa, mapped ? sub_ids.b : logits, mapped ? sub_ids.off : 0,
+                  &sa, sizeof sa, gamma, sa.N);
   }
   if (mapped) {
     e = rc.op("df2.map");

@@ -555,6 +555,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_gather = C.pipe(ops, "moe_gather");
   k_comb_tiles = C.pipe(ops, "moe_combine_tiles");
   k_sample = C.pipe(ops, "sample_rows");
+  if (!(getenv("OPUS_SAMPLE2") && atoi(getenv("OPUS_SAMPLE2")) == 0)) {
+    k_sample_chunk = C.pipe(ops, "sample_chunk");
+    k_sample_merge = C.pipe(ops, "sample_merge");
+  }
   k_map_ids = C.pipe(ops, "map_ids");
 
   // scratch
@@ -668,6 +672,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     } else {
       qmt_nb = 0;
     }
+  }
+  if (k_sample_chunk) {
+    samp_rows = std::max<uint32_t>(MAXM, 32);
+    samp_cand = share ? share->samp_cand : C.buf(size_t(samp_rows) * ((std::max<uint32_t>(vocab, lm_head.N) + 8191) / 8192) * 64 * 4);
   }
   nsel_trunk = C.buf(M * 4);
   nsel_mtp = C.buf(M * 4);

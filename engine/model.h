@@ -223,6 +223,12 @@ struct Model {
   // (OPUS_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row
   static constexpr uint32_t QMT_CH = 4096;
   id<MTLComputePipelineState> k_qsa_mt = nil;
+  // two-stage sampling (ops.metal sample_chunk / sample_merge; OPUS_SAMPLE2=0 keeps sample_rows)
+  id<MTLComputePipelineState> k_sample_chunk = nil, k_sample_merge = nil;
+  id<MTLBuffer> samp_cand = nil;
+  uint32_t samp_rows = 0;
+  void encode_sample(Rec& rc, const char* name, id<MTLBuffer> lg, id<MTLBuffer> out, const void* sa, size_t sa_len,
+                     id<MTLBuffer> idmap, size_t idmap_off, const void* rs, size_t rs_len, uint32_t M, uint32_t N);
   id<MTLBuffer> qmt_h = nil, qmt_c = nil;
   uint32_t qmt_nb = 0, qmt_cmax = 0;
   uint32_t hct = 256;
