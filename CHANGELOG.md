@@ -26,7 +26,30 @@ encode to exactly the same token ids as before. `DANKATTN_QWEN4_ENCODER=0` resto
   sets the reasoning effort, and assistant `thinking` blocks sent back in the history are kept as reasoning.
 - Reasoning ends only at the `</think>` control token.
 
-No engine, kernel or model pack changes: update and restart the server.
+### Qwen4 constrained decoding, logprobs and penalties
+- **Strict tools and enforced `tool_choice`:** with `tool_choice: "required"` or a named function the reply after
+  the reasoning is a tool call (a named one: exactly one); a tool with `"strict": true` gets only its declared
+  parameters, each once, every required one present, values following the schema (strings as text, string enums
+  one of their values, everything else JSON). Calls can only be opened by the real `<tool_call>` control token.
+- **`response_format`** `json_object` / `json_schema` now constrains Qwen4 output (it was a prompt hint).
+- **`logprobs` / `top_logprobs`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` and `logit_bias`**
+  now reach the Qwen4 engine (they were ignored).
+- **Speculative decoding for these requests:** DFlash2 drafts are verified row by row under the token masks with
+  the exact sampler, so replies are token for token the one-token-per-step result; about 2x faster on a mixed set
+  (75 -> 148 tok/s on an M5 Ultra). Masked rows sample on the GPU (`DANKATTN_GPU_SAMPLE=0`: CPU, same tokens).
+  `OPUS_EXACT_SPEC=0` turns the speculation off.
+- **Jump-forward fix, every engine:** a forced span no longer includes its last token, so the model can merge it
+  with what follows. A forced lone `<` between Qwen4 tool parameters made the model write another parameter
+  instead of `</function>`, and the call never closed. `DANKATTN_FF_HOLD_LAST=0` restores full spans.
+
+### Engine fixes (Qwen4)
+- Chunked Gated DeltaNet prefill had two threadgroup-memory races that made long prefills nondeterministic
+  (`engine/kernels/gdn_chunk.metal`); fixed, bit-identical to the race-free result, prefill +1.8%.
+- Checkpoint and snapshot state copies are ordered on the Metal 4 queue; checkpoint blobs join the residency set;
+  4,096-row prefill chunks no longer double-write the DFlash2 context ring.
+- Confidence-scheduled DFlash2 verify width (`OPUS_DF2_SCHED`, default on): +12% greedy, +17% at T=0.7 decode.
+
+Update, rebuild the engine (`sh build.sh`) and restart the server.
 
 ## v2026.12.04.1
 
