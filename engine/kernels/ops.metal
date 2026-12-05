@@ -106,6 +106,7 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
   const float iv = a.inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
   float sgt = 0.0f;
   if (a.inject >= 2) {
+#ifdef HC_SORT1
     if (tid == 0) {
       uint id[16];
       for (uint k = 0; k < a.topk; k++) { id[k] = topi[row * a.topk + k]; sl[k] = slot_of[row * a.topk + k]; wt[k] = topw[row * a.topk + k]; }
@@ -116,6 +117,17 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
           float f = wt[j]; wt[j] = wt[j - 1]; wt[j - 1] = f;
         }
     }
+#else
+    // ascending by expert id (ids are distinct): each of the first topk threads writes its entry at its rank, the
+    // order the single-thread insertion sort (HC_SORT1, OPUS_HC_SORT1=1) produces, without its serial chain
+    if (tid < a.topk) {
+      const uint id = topi[row * a.topk + tid];
+      uint rank = 0;
+      for (uint q = 0; q < a.topk; q++) rank += topi[row * a.topk + q] < id ? 1u : 0u;
+      sl[rank] = slot_of[row * a.topk + tid];
+      wt[rank] = topw[row * a.topk + tid];
+    }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     sgt = sgate[row];
   }

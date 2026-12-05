@@ -295,12 +295,14 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     const uint fb = f * 32;
     for (uint idx = l; idx < Mb * 32; idx += 32) {
       const uint m = idx >> 5, n = fb + (idx & 31);
-      float v[16];  // issue every load first, then sum in split order
-#pragma clang loop unroll(full)
-      for (uint p = 0; p < 16; p++) v[p] = p < a.ksplit ? P[size_t(p) * a.psplit + m * a.N + n] : 0.0f;
       float s = 0.0f;
+      for (uint c = 0; c < a.ksplit; c += 16) {  // 16 partials at a time: issue every load first, then sum in split order
+        float v[16];
 #pragma clang loop unroll(full)
-      for (uint p = 0; p < 16; p++) if (p < a.ksplit) s += v[p];
+        for (uint p = 0; p < 16; p++) v[p] = c + p < a.ksplit ? P[size_t(c + p) * a.psplit + m * a.N + n] : 0.0f;
+#pragma clang loop unroll(full)
+        for (uint p = 0; p < 16; p++) if (c + p < a.ksplit) s += v[p];
+      }
       Y[m * a.N + n] = s;
     }
     epilogue(Y, a.N, fb, Mb, row0, l, E0, E1, E2, a);
@@ -608,13 +610,15 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     for (uint idx = l; idx < Mloc[t] * 32; idx += 32) {
       const uint m = idx >> 5, n = nb + (idx & 31);
       if (!((live >> m) & 1u)) continue;
-      float v[16];  // issue every load first, then sum in split order
-#pragma clang loop unroll(full)
-      for (uint p = 0; p < 16; p++)
-        v[p] = p < a.ksplit ? atomic_load_explicit(&Pa[size_t(p) * a.psplit + (16 * t + m) * a.N + n], memory_order_relaxed) : 0.0f;
       float s = 0.0f;
+      for (uint c = 0; c < a.ksplit; c += 16) {  // 16 partials at a time: issue every load first, then sum in split order
+        float v[16];
 #pragma clang loop unroll(full)
-      for (uint p = 0; p < 16; p++) if (p < a.ksplit) s += v[p];
+        for (uint p = 0; p < 16; p++)
+          v[p] = c + p < a.ksplit ? atomic_load_explicit(&Pa[size_t(c + p) * a.psplit + (16 * t + m) * a.N + n], memory_order_relaxed) : 0.0f;
+#pragma clang loop unroll(full)
+        for (uint p = 0; p < 16; p++) if (c + p < a.ksplit) s += v[p];
+      }
 #if EPI == 1
       if (n < a.R) E0[frag_off(row0 + 16 * t + m, n, a.R)] = bfloat(xsilu(s / a.xdiv));
       else Yt[m * a.N + n] = s;
@@ -2140,7 +2144,10 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
 
   const uint col = nf * 32u + l;
   if (a.ksplit > 1u) {
-    part[(size_t(r) * a.ksplit + tg.y) * a.N + col] = val;
+    // the partials cross threadgroups inside this dispatch: atomic (L1-bypassing) stores and loads, as mm2's join.
+    // Plain loads read stale lines here (a 16-row verify of the HC down on mm_sm differed run to run).
+    device atomic_float* pa = (device atomic_float*)part;
+    atomic_store_explicit(&pa[(size_t(r) * a.ksplit + tg.y) * a.N + col], val, memory_order_relaxed);
     simdgroup_barrier(mem_flags::mem_device);
     bool last = false;
     if (l == 0u) {
@@ -2156,7 +2163,7 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
     if (!simd_any(last)) return;
     simdgroup_barrier(mem_flags::mem_device);
     float s = 0.0f;
-    for (uint k = 0; k < a.ksplit; k++) s += part[(size_t(r) * a.ksplit + k) * a.N + col];
+    for (uint k = 0; k < a.ksplit; k++) s += atomic_load_explicit(&pa[(size_t(r) * a.ksplit + k) * a.N + col], memory_order_relaxed);
     val = s;
   }
 

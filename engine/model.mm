@@ -444,6 +444,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   }
   {  // hc_pre keeps a (row, stream)'s H values in registers sized at compile time (2560 = Flash-Next)
     std::map<std::string, std::string> hd_ = {{"HCT", std::to_string(hct)}};
+    if (getenv("OPUS_HC_SORT1")) hd_["HC_SORT1"] = "1";  // the old single-thread routing sort in hc_pre (A/B)
     if (H > 2560) hd_["HC_HMAX"] = std::to_string(H);
     k_hc_pre = C.pipe(ops, "hc_pre", hd_);
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
@@ -957,14 +958,29 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     return;
   }
   static const int sm_mode = getenv("OPUS_MM_SM") ? atoi(getenv("OPUS_MM_SM")) : 1;
+  // Shapes measured faster on mm_sm than mm2 in the decode chain (M5 Ultra, 2026-12-05, steps of 1-4 rows, kv8):
+  // Qwen4-35B-A3B HC down (EPI 1, 288 x 8192) at ksplit 4 x 8 simdgroups and moe.in (1312 x 2048) at mm_sm's
+  // narrow pick (ksplit 1). Big GPUs only (not measured on the MacBook). OPUS_SM_TAB=0 turns the table off.
+  static const bool sm_tab_on = !(getenv("OPUS_SM_TAB") && atoi(getenv("OPUS_SM_TAB")) == 0);
+  static const uint32_t sm_tab[][5] = {  // {N, K, epi, ksplit, sgs}
+      {288, 8192, 1, 4, 8},
+      {1312, 2048, 0, 1, 16},
+  };
+  const uint32_t* sm_row = nullptr;
+  if (sm_tab_on && big_gpu)
+    for (auto& t : sm_tab)
+      if (t[0] == w.N && t[1] == w.K && t[2] == uint32_t(epi)) sm_row = t;
   const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N <= 2048 && w.K <= 512))) ||
-                        (sm_mode >= 2 && (epi == 1 || w.N <= 1536));
+                        (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
   if (sm_mode > 0 && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
       !pipe && epi <= 2 && (epi != 2 || HC == 4) && !do_pf_chk) {
     uint32_t s_sgs = w.sgs, s_ks = w.ksplit;
     const uint32_t G = w.K / w.gs;
-    if (epi == 1 && G % 4u == 0) {
+    if (sm_row && G % (sm_row[3] * sm_row[4]) == 0) {
+      s_ks = sm_row[3];
+      s_sgs = sm_row[4];
+    } else if (epi == 1 && G % 4u == 0) {
       s_ks = 4u;
       s_sgs = std::min(16u, G / s_ks);
       while (s_sgs > 1 && (G / s_ks) % s_sgs != 0) s_sgs--;
@@ -1141,12 +1157,19 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
 // -> up (silu fused into its input load) -> mix -> x. inject: 0 none, 1 rows of o, 2 MoE decode, 3 MoE prefill tiles.
 void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject,
                      id<MTLBuffer> o) {
+  // Timing probe (OPUS_HC_DUP=pre,dn,up): encode a second, output-identical copy of an HC stage in the chain;
+  // the step-time delta is that stage's in-situ cost. hc_pre's copy runs without inject (h is already
+  // injected, so it rewrites the same hn/hnf); mm.dn/mm.up are pure functions of their inputs.
+  static const std::string dup = getenv("OPUS_HC_DUP") ? "," + std::string(getenv("OPUS_HC_DUP")) + "," : "";
   encode_hc_pre(rc, norm, M, inject, o, pf_take);
+  if (!dup.empty() && dup.find(",pre,") != std::string::npos) encode_hc_pre(rc, norm, M, 0, nil, 0);
   if (fused_layout) {
     // down: silu(y / HC) frag in the epilogue; up (streams interleaved): the mix in the epilogue
     mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R);
+    if (!dup.empty() && dup.find(",dn,") != std::string::npos) mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R);
     prev_dn_N = dn.N;
     mm(rc, "mm.up", up, df, ymw, M, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 0);
+    if (!dup.empty() && dup.find(",up,") != std::string::npos) mm(rc, "mm.up", up, df, ymw, M, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 0);
     return;
   }
   mm(rc, "mm.dn", dn, hnf, ydn, M);
