@@ -66,7 +66,7 @@ Everything since [v2026.12.04.1](https://github.com/Dankpaws/DankAttn/releases/t
 - Gate on M5 Ultra (W4 pack, `OPUS_KV8=1`): `vtest` 4 / 16 rows `64/64` bit-identical, `spec` greedy and sampled `120/120` identical, `ctest` plain / spec identical, score hash `c0d5d1fc`. `ptest` (4,096-row prefill vs 16-row steps) differs, as it has since `27552c0`.
 
 ### Benchmarks
-- [bench.dankpaws.com](https://bench.dankpaws.com/): Qwen4-35B-A3B W4 on `v2026.12.05`: spec off `123.8` / on `237.8` tok/s, exact 110/110 at `T=0` and `T=1.0`, 0 errors in 1,776 requests, power valid.
+- [bench.dankpaws.com](https://bench.dankpaws.com/): Qwen4-35B-A3B W4 on `v2026.12.05`: spec off `123.8` / on `237.8` tok/s, exact 110/110 at `T=0` and `T=1.0`, 0 errors in 1,776 requests, power valid. The run measured engine commit `5ba8bf8` (local); its sources are byte-identical to this tag's (`e0972a7`) outside `bench/hc`, `README.md` and `CHANGELOG.md`, and both build to the same binary.
 - W8 pack (`pack-qwen4-35b-e8m8-dh64`, internal) on the same build: spec off `114.7 → 119.3` (+4.0%) / on `186.0 → 208.7 tok/s` (+12.2%), `2.33 → 2.61` tokens per verify round, exact 110/110 at both temperatures.
 
 ### Unreleased (after v2026.12.05)
