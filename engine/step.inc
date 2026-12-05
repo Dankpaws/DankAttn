@@ -493,7 +493,11 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
   state_fence(rc);
   id<MTLComputeCommandEncoder> e;
   if (M <= MAXM) {  // few rows: one kernel (same arithmetic as the split passes)
-    e = rc.op("gdn");
+    // a commit replay (mode 2) of layer l reads only layer l's stored inputs, conv history and state and writes no
+    // output, so with commit_overlap the layers run without barriers between them and carry no prefetch
+    const bool nobar = commit_overlap && ga.mode == 2 && gdn_commit_started;
+    e = rc.op("gdn", !nobar);
+    if (ga.mode == 2) gdn_commit_started = true;
     [e setComputePipelineState:k_gdn];
     [e setBuffer:gi offset:0 atIndex:0];
     [e setBuffer:l.convh offset:0 atIndex:1];
@@ -504,6 +508,11 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
     [e setBuffer:l.gnorm.b offset:l.gnorm.off atIndex:6];
     [e setBuffer:of offset:0 atIndex:7];
     [e setBytes:&ga length:sizeof ga atIndex:8];
+    if (ga.mode == 2 && commit_overlap) {
+      pf = {};
+      [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, 1024, 0)) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      return;
+    }
     pf_set(l.out);  // mm.out follows
     [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, 1024, pf_gdn)) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     pf = {};
@@ -806,6 +815,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
 // with mode 0), by replaying their recurrent updates from the stored layer inputs.
 void Model::encode_commit(Rec& rc, uint32_t j) {
   state_fence(rc);
+  gdn_commit_started = false;
   id<MTLComputeCommandEncoder> e;
   for (auto& l : L) {
     if (l.ple) {
@@ -1605,7 +1615,7 @@ void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0) {
   }
   const uint32_t n_taps = uint32_t(df2_target_layers.size());
   struct { uint32_t H, MP, n_taps, row0; } ca{H, MP, n_taps, tap_row0};
-  id<MTLComputeCommandEncoder> e = rc.op("df2.cat");
+  id<MTLComputeCommandEncoder> e = rc.op("df2.cat", !commit_overlap);  // reads only the verify's taps
   [e setComputePipelineState:k_df2_cat_taps];
   [e setBuffer:df2_taps offset:0 atIndex:0];
   [e setBuffer:df2_taps_frag offset:0 atIndex:1];
@@ -1624,13 +1634,20 @@ void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0) {
   [e setBytes:&ra length:sizeof ra atIndex:4];
   [e dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+  // with commit_overlap (decode-sized commits): the five K/V projections run together into per-layer scratch,
+  // then the five cache writes (same arithmetic, same bits)
+  // (not with commit_overlap: split-K matmuls share the partials buffer and arrival counters, so two at once collide)
+  const bool ov = false;
+  if (ov)
+    for (uint32_t l = 0; l < df2_nL; l++)
+      mm(rc, "df2.kv", df2_L[l].kv, df2_frag, df2_kv_ctx_l[l], n_commit, 0, 0, 0, nil, 0, 1.0f, l == 0);
   for (uint32_t l = 0; l < df2_nL; l++) {
     auto& dl = df2_L[l];
-    mm(rc, "df2.kv", dl.kv, df2_frag, df2_kv_ctx, n_commit);
+    if (!ov) mm(rc, "df2.kv", dl.kv, df2_frag, df2_kv_ctx, n_commit);
     struct { uint32_t nkv, hd, pos0, cap; float eps, rope_theta; } ka{df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_eps, df2_rope_theta};
-    e = rc.op("df2.kv_ctx");
+    e = rc.op("df2.kv_ctx", !ov || l == 0);
     [e setComputePipelineState:k_df2_kv_ctx];
-    [e setBuffer:df2_kv_ctx offset:0 atIndex:0];
+    [e setBuffer:(ov ? df2_kv_ctx_l[l] : df2_kv_ctx) offset:0 atIndex:0];
     [e setBuffer:dl.k_norm.b offset:dl.k_norm.off atIndex:1];
     [e setBuffer:dl.k_cache offset:0 atIndex:2];
     [e setBuffer:dl.v_cache offset:0 atIndex:3];
@@ -1822,8 +1839,13 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma) {
     [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     const float inv_t = temp > 0.0f ? (1.0f / temp) : -1.0f;
-    struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; } sa{
-        gamma, anchor_tok, df2_ctx_pos + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap};
+    // OPUS_DF2_GUMBEL=0: the selector's own (uncoupled) noise hash, as before 2026-12-05
+    static const uint32_t coupled = !(getenv("OPUS_DF2_GUMBEL") && atoi(getenv("OPUS_DF2_GUMBEL")) == 0);
+    // OPUS_DF2_SEL_SCALE: selector scores times this before the noise. The packed scores are under-dispersed against the
+    // target's logits: on 110 SPEED-Bench prompts at T=1 (2026-12-05) 1.25-2.0 all beat 1.0, 1.5 gave 2.59 -> 2.74 tok/round
+    static const float sel_scale = getenv("OPUS_DF2_SEL_SCALE") ? float(atof(getenv("OPUS_DF2_SEL_SCALE"))) : 1.5f;
+    struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint32_t coupled; float scale; } sa{
+        gamma, anchor_tok, df2_ctx_pos + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale};
     e = rc.op("df2.sel");
     [e setComputePipelineState:k_df2_select];
     [e setBuffer:df2_tv offset:0 atIndex:0];
@@ -2209,14 +2231,31 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     const float* dmg = (const float*)draft_m.contents;
     if (has_df2) {
       K = std::min<uint32_t>(df2_block - 1u, std::max<uint32_t>(1u, EMAX));
+      // OPUS_DPROF=N: per-op GPU time of the commit + draft command buffer, printed every N rounds (profiled rounds run slower)
+      static const uint32_t dprof_n = getenv("OPUS_DPROF") ? uint32_t(atoi(getenv("OPUS_DPROF"))) : 0;
+      static std::map<std::string, double> dprof;
+      static uint32_t dprof_rounds = 0;
       Rec rc;
-      begin(rc, nullptr);
+      begin(rc, dprof_n ? &dprof : nullptr);
+      // OPUS_COMMIT_OVL=0: the trunk replay layers, the drafter's context commit and its five K/V layers serialized again
+      static const bool covl = !(getenv("OPUS_COMMIT_OVL") && atoi(getenv("OPUS_COMMIT_OVL")) == 0);
       if (!first) {
+        commit_overlap = covl;
         encode_commit(rc, a_prev + 1);
         encode_df2_commit(rc, a_prev + 1, 0);
+        commit_overlap = false;
       }
       encode_df2_draft(rc, x, K);
-      const double dms = finish(rc, nullptr);
+      const double dms = finish(rc, dprof_n ? &dprof : nullptr);
+      if (dprof_n && ++dprof_rounds % dprof_n == 0) {
+        std::vector<std::pair<double, std::string>> v;
+        double tot = 0;
+        for (auto& [k, ms] : dprof) { v.push_back({ms / dprof_rounds, k}); tot += ms / dprof_rounds; }
+        std::sort(v.rbegin(), v.rend());
+        fprintf(stderr, "DPROF %u rounds, sum of ops %.3f ms/round:", dprof_rounds, tot);
+        for (auto& [ms, k] : v) fprintf(stderr, " %s %.3f", k.c_str(), ms);
+        fprintf(stderr, "\n");
+      }
       first = false;
       if (st) st->draft_ms += dms;
       const uint32_t* dd = (const uint32_t*)amax_i.contents;
@@ -2484,6 +2523,45 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       df2_sched.learn(dprob, std::min(Keff, jd), a);
       df2_sched.observe(MV, vms);
       df2_sched.lam = 0.95 * df2_sched.lam + 0.05 * (double(a + 1) / std::max(1e-3, vms + draft_ms_last));
+    }
+    // OPUS_DLOG=<file>: one line per DFlash2 round for offline policy analysis (the emitted stream is the target's
+    // own samples, so later rounds give the true token at every drafted position):
+    // R <anchor pos> <K> <Keff> <rows> <accepted> <nt> | <chain> | per position p < K: <pick> <16 candidate ids> <16 scores>
+    static FILE* dlog = getenv("OPUS_DLOG") ? fopen(getenv("OPUS_DLOG"), "a") : nullptr;
+    if (dlog && has_df2 && df2_has_sel && !forced_round) {
+      const float* sd = (const float*)df2_sel_dbg.contents;
+      const uint32_t* ci = (const uint32_t*)df2_ti.contents;
+      fprintf(dlog, "R %u %u %u %u %u %u |", pos, K, Keff, MV, a, nt);
+      for (uint32_t i = 0; i < E; i++) fprintf(dlog, " %u%c", c[i], src[i] == 0 ? 'm' : src[i] == 1 ? 'L' : 'b');
+      fprintf(dlog, " |");
+      for (uint32_t p = 0; p < K; p++) {
+        fprintf(dlog, " %u", uint32_t(sd[p * 17 + 16]));
+        for (int k = 0; k < 16; k++) fprintf(dlog, " %u", ci[p * 16 + k]);
+        for (int k = 0; k < 16; k++) fprintf(dlog, " %.3f", sd[p * 17 + k]);
+      }
+      fprintf(dlog, " | %.3f %.3f", vms, draft_ms_last);
+      // OPUS_DLOG_TGT=1: the target's 20 highest logits (id, logit) of every verify row (row r predicts anchor + 1 + r)
+      static const bool dlog_tgt = getenv("OPUS_DLOG_TGT") != nullptr;
+      if (dlog_tgt) {
+        const float* lg = (const float*)logits.contents;
+        const size_t NV = lm_head.N;
+        fprintf(dlog, " |");
+        for (uint32_t r = 0; r < MV; r++) {
+          const float* row = lg + size_t(r) * NV;
+          float tv[20]; uint32_t ti[20]; uint32_t n = 0;
+          for (uint32_t v = 0; v < NV; v++) {
+            const float z = row[v];
+            if (n == 20 && z <= tv[19]) continue;
+            uint32_t j = n < 20 ? n++ : 19;
+            for (; j > 0 && z > tv[j - 1]; j--) { tv[j] = tv[j - 1]; ti[j] = ti[j - 1]; }
+            tv[j] = z; ti[j] = v;
+          }
+          for (uint32_t k = 0; k < n; k++) fprintf(dlog, " %u:%.4f", ti[k], tv[k]);
+          fprintf(dlog, " ;");
+        }
+      }
+      fprintf(dlog, "\n");
+      fflush(dlog);
     }
     static const bool dconf = getenv("OPUS_DCONF") != nullptr;
     if (dconf && has_df2 && df2_has_sel) {

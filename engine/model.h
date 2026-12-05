@@ -238,6 +238,8 @@ struct Model {
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
   id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2][2];  // epi3: [w8 experts][gs64]
   id<MTLComputePipelineState> k_mm_sm[2][3];  // [gs64][epi]: small-M W8 SIMD matvec (M <= MAXM)
+  bool commit_overlap = false, gdn_commit_started = false;  // encode_commit / encode_df2_commit: independent layers without barriers
+  std::vector<id<MTLBuffer>> df2_kv_ctx_l;  // drafter commit K/V scratch per layer (commit_overlap, <= MAXM rows)
   id<MTLComputePipelineState> k_mmp[2][2][3];  // prefill dense matmul [w4][gs64][epi]
   id<MTLComputePipelineState> k_mmp_nf2[2][2][3];  // MMP_NF=2 MMP_FAST=1
   id<MTLComputePipelineState> k_mmp_nf1f[2][2][3]; // MMP_NF=1 MMP_FAST=1 (odd N/32 shapes: mm.dn, moe.in)

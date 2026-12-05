@@ -523,9 +523,18 @@ static inline float df2_gumbel(uint s0, uint s1, uint pos, uint tok) {
   return -log(-log(u));
 }
 
+// The target's decode sampling noise (ops.metal sample_rows / sample_merge), bit for bit: drafting with the same
+// noise as the verify makes a draft land whenever the selector ranks the target's own perturbed winner first.
+static inline float df2_gumbel_target(uint s0, uint s1, uint pos, uint t) {
+  const ulong seed = (ulong(s1) << 32) | ulong(s0);
+  const ulong h = df2_mix64(seed ^ df2_mix64(ulong(pos) * 0x9E3779B97F4A7C15ul ^ (ulong(t) << 1)));
+  const float u = (float((h >> 41) & 0x7FFFFFul) + 0.5f) / 8388608.0f;
+  return -log(-log(u));
+}
+
 // 10. DFlash2 Candidate Path Selector (rank=256, top_k=16, greedy + coupled Gumbel-max).
 // Grid: (1, 1, 1), TG: 256 threads.
-struct Df2SelArgs { uint gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; };
+struct Df2SelArgs { uint gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint coupled; float scale; };
 kernel void df2_select(device const float* unary [[buffer(0)]],
                        device const uint* cand_ids [[buffer(1)]],
                        device const float* h_sel [[buffer(2)]],
@@ -565,7 +574,9 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
       uint pick = 0u;
       if (a.inv_temp > 0.0f) {
         for (uint k = 0u; k < 16u; k++) {
-          const float g = scores[k] * a.inv_temp + df2_gumbel(a.seed0, a.seed1, a.pos0 + p, cand_ids[size_t(p) * 16u + k]);
+          const uint ct = cand_ids[size_t(p) * 16u + k];
+          const float g = scores[k] * a.scale * a.inv_temp + (a.coupled ? df2_gumbel_target(a.seed0, a.seed1, a.pos0 + p, ct)
+                                                              : df2_gumbel(a.seed0, a.seed1, a.pos0 + p, ct));
           if (g > mx) { mx = g; pick = k; }
         }
       } else {

@@ -835,6 +835,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       df2_ctx_h = C.buf(size_t(MP) * H * 4);
       df2_frag = C.buf(size_t((MP + 15) / 16 * 16) * H * 2);
       df2_kv_ctx = C.buf(size_t(MP) * 2u * df2_nkv * df2_hd * 4);
+      for (uint32_t l = 0; l < df2_nL; l++) df2_kv_ctx_l.push_back(C.buf(size_t(MAXM) * 2u * df2_nkv * df2_hd * 4));  // per layer, for overlapped commits
       df2_ids = C.buf(B * 4);
       df2_h = C.buf(B * H * 4);
       df2_h_norm = C.buf(B * H * 4);
