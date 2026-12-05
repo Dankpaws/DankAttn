@@ -219,6 +219,12 @@ struct Model {
   id<MTLSharedEvent> ple_event;
   uint64_t ple_wait = 0, ple_counter = 0;  // > 0: wait for ple_event >= ple_wait before PLE
   id<MTLComputePipelineState> k_qsa_scores;
+  // long-context block select (attn.metal qsa_mt): decode/verify rows with >= qmt_nb blocks
+  // (OPUS_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row
+  static constexpr uint32_t QMT_CH = 4096;
+  id<MTLComputePipelineState> k_qsa_mt = nil;
+  id<MTLBuffer> qmt_h = nil, qmt_c = nil;
+  uint32_t qmt_nb = 0, qmt_cmax = 0;
   uint32_t hct = 256;
   id<MTLComputePipelineState> k_gdn_pre, k_gdn_scan, k_gdn_post, k_gdn_chunk_wy, k_gdn_chunk_recur;
   id<MTLBuffer> g_qn, g_kn, g_vv, g_o, g_bd;

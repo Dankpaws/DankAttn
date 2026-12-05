@@ -293,6 +293,130 @@ kernel void qsa_select(device const float* iq [[buffer(0)]], device const float*
   if (t == 0) nsel[row] = k;
 }
 
+// Long-context qsa_select (decode / verify rows, many blocks): the same exact selection -- k-th largest
+// key by 4 x 8-bit radix, everything above it plus ties lowest index first, written ascending -- spread
+// over (chunk of QMT_CH blocks, row) threadgroups in six dependent dispatches (q.pass 0..5):
+//   0-3  histogram of digit `pass` over the chunk's keys that match the digits picked so far, merged
+//        into hst[row][pass][256] by device atomics; every threadgroup re-picks earlier digits itself
+//   4    thr / ties to take (chunk 0 stores them), per-chunk counts of keys above thr and equal to it
+//   5    ordered write: chunk offsets from the counts of the chunks before it, then qsa_select's
+//        in-chunk compaction; chunk 0 sets nsel and zeroes the row's histograms for the next layer
+// hst starts zeroed (host) and is left zeroed. cnt[row] = {thr, ties, then per chunk {above, equal}}.
+struct QsaMtArgs { uint pass, ch, cmax; };
+
+static inline void qsa_pick(device atomic_uint* h, uint need, ushort lane, threadgroup uint* lo_hi) {
+  uint cnt[8], owned = 0;
+  for (uint j = 0; j < 8; j++) {
+    cnt[j] = atomic_load_explicit(&h[8 * lane + j], memory_order_relaxed);
+    owned += cnt[j];
+  }
+  const uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
+  if (above < need && need <= above + owned) {
+    uint cum = above;
+    for (int j = 7; j >= 0; j--) {
+      if (cum + cnt[j] >= need) { lo_hi[0] = 8 * lane + uint(j); lo_hi[1] = need - cum; break; }
+      cum += cnt[j];
+    }
+  }
+}
+
+kernel void qsa_mt(device const float* scores [[buffer(0)]], device atomic_uint* hst [[buffer(1)]],
+                   device uint* cnt [[buffer(2)]], device uint* sel [[buffer(3)]], device uint* nsel [[buffer(4)]],
+                   constant AttnArgs& a [[buffer(5)]], constant QsaMtArgs& q [[buffer(6)]],
+                   uint2 g [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                   ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint lh[256];
+  threadgroup uint lo_hi[2];
+  threadgroup uint sgc[2][32];
+  const uint chunk = g.x, row = g.y;
+  if (row >= a.M) return;
+  const uint nb = (a.p0 + row + 1) / a.ratio, k = a.budget / a.ratio;
+  if (nb <= k) { if (q.pass == 5 && chunk == 0 && t == 0) nsel[row] = 0xFFFFFFFFu; return; }
+  const uint c0 = chunk * q.ch;
+  if (c0 >= nb) return;
+  const uint c1 = min(nb, c0 + q.ch);
+  device const float* sc = scores + size_t(row) * (a.cap / a.ratio);
+  device atomic_uint* H = hst + size_t(row) * 1024;
+  device uint* C = cnt + size_t(row) * (2 * q.cmax + 2);
+  if (q.pass <= 4) {
+    uint prefix = 0, mask = 0, need = k;
+    for (uint p = 0; p < min(q.pass, 4u); p++) {
+      if (sg == 0) qsa_pick(H + p * 256, need, lane, lo_hi);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      prefix |= lo_hi[0] << (24 - 8 * p);
+      mask |= 255u << (24 - 8 * p);
+      need = lo_hi[1];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (q.pass < 4) {
+      const uint shift = 24 - 8 * q.pass;
+      if (t < 256) atomic_store_explicit(&lh[t], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint b = c0 + t; b < c1; b += 1024) {
+        const uint v = as_type<uint>(sc[b]);
+        if ((v & mask) == prefix) atomic_fetch_add_explicit(&lh[(v >> shift) & 255u], 1u, memory_order_relaxed);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (t < 256) {
+        const uint c = atomic_load_explicit(&lh[t], memory_order_relaxed);
+        if (c) atomic_fetch_add_explicit(&H[q.pass * 256 + t], c, memory_order_relaxed);
+      }
+      return;
+    }
+    // pass 4: prefix is thr, need the ties to take
+    uint na = 0, nt = 0;
+    for (uint b = c0 + t; b < c1; b += 1024) {
+      const uint v = as_type<uint>(sc[b]);
+      na += v > prefix ? 1u : 0u;
+      nt += v == prefix ? 1u : 0u;
+    }
+    const uint sa = simd_sum(na), st = simd_sum(nt);
+    if (lane == 0) { sgc[0][sg] = sa; sgc[1][sg] = st; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      const uint ta = simd_sum(sgc[0][lane]), tt = simd_sum(sgc[1][lane]);
+      if (lane == 0) {
+        C[2 + 2 * chunk] = ta;
+        C[3 + 2 * chunk] = tt;
+        if (chunk == 0) { C[0] = prefix; C[1] = need; }
+      }
+    }
+    return;
+  }
+  // pass 5: ordered write
+  const uint thr = C[0], ties_needed = C[1];
+  uint pa = 0, pt = 0;
+  for (uint c = lane; c < chunk; c += 32) { pa += C[2 + 2 * c]; pt += C[3 + 2 * c]; }
+  pa = simd_sum(pa);
+  pt = simd_sum(pt);
+  const uint tt = uint(sg) * 32 + lane;
+  const uint R = (c1 - c0 + 1023) / 1024, b0 = c0 + tt * R, b1 = min(c1, b0 + R);
+  uint na = 0, nt = 0;
+  for (uint b = b0; b < b1; b++) {
+    const uint v = as_type<uint>(sc[b]);
+    na += v > thr ? 1u : 0u;
+    nt += v == thr ? 1u : 0u;
+  }
+  const uint sga = simd_sum(na), sgt = simd_sum(nt);
+  if (lane == 0) { sgc[0][sg] = sga; sgc[1][sg] = sgt; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint va = sgc[0][lane], vt = sgc[1][lane];
+  const uint above_before = pa + simd_shuffle(simd_prefix_exclusive_sum(va), sg) + simd_prefix_exclusive_sum(na);
+  uint tie_before = pt + simd_shuffle(simd_prefix_exclusive_sum(vt), sg) + simd_prefix_exclusive_sum(nt);
+  uint out = above_before + min(tie_before, ties_needed);
+  for (uint b = b0; b < b1; b++) {
+    const uint v = as_type<uint>(sc[b]);
+    if (v > thr || (v == thr && tie_before < ties_needed)) {
+      if (v == thr) tie_before++;
+      sel[size_t(row) * k + out++] = b;
+    }
+  }
+  if (chunk == 0) {
+    if (t == 0) nsel[row] = k;
+    atomic_store_explicit(&H[t], 0u, memory_order_relaxed);  // 1024 threads, 4 x 256 bins
+  }
+}
+
 // Threadgroup per (row, kv head, split); simdgroup g handles query head kvh * G + g.
 // A row's tokens are cut into S = min(8, ceil(ntok / 128)) contiguous ranges (fixed by the
 // row's position alone), each walked in 16-token tiles staged once in threadgroup memory

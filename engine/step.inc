@@ -162,6 +162,22 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBytes:&aa length:sizeof aa atIndex:3];
     [e dispatchThreadgroups:MTLSizeMake(((p0 + M) / ratio + 127) / 128, (M + 16 / inh - 1) / (16 / inh), 1)
          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    const uint32_t maxnb = (p0 + M) / ratio;
+    if (qmt_nb && M <= MAXM && maxnb >= qmt_nb) {
+      for (uint32_t pass = 0; pass < 6; pass++) {
+        struct { uint32_t pass, ch, cmax; } qa{pass, QMT_CH, qmt_cmax};
+        e = rc.op("qsa");
+        [e setComputePipelineState:k_qsa_mt];
+        [e setBuffer:scores offset:0 atIndex:0];
+        [e setBuffer:qmt_h offset:0 atIndex:1];
+        [e setBuffer:qmt_c offset:0 atIndex:2];
+        [e setBuffer:sel offset:0 atIndex:3];
+        [e setBuffer:nsel offset:0 atIndex:4];
+        [e setBytes:&aa length:sizeof aa atIndex:5];
+        [e setBytes:&qa length:sizeof qa atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake((maxnb + QMT_CH - 1) / QMT_CH, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      }
+    } else {
     e = rc.op("qsa");
     [e setComputePipelineState:k_qsa];
     [e setBuffer:iq offset:0 atIndex:0];
@@ -171,6 +187,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:nsel offset:0 atIndex:4];
     [e setBytes:&aa length:sizeof aa atIndex:5];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    }
     }
     static const bool attn_pf = !(getenv("OPUS_ATTN_PF") && atoi(getenv("OPUS_ATTN_PF")) == 0);
     if (!sparse && M > MAXM && attn_mma && attn_pf) {

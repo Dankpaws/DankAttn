@@ -656,6 +656,19 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   iq = share ? share->iq : C.buf(size_t(M) * inh * ihd * 4);
   scores = share ? share->scores : C.buf(size_t(M) * (cap / ratio + 1) * 4);
   sel = C.buf(size_t(M) * (budget / ratio) * 4);
+  {
+    const char* e = getenv("OPUS_QSA_MT_NB");
+    qmt_nb = e ? uint32_t(atoi(e)) : 16384u;
+    if (qmt_nb && cap / ratio >= qmt_nb && !share) {
+      qmt_cmax = (cap / ratio + QMT_CH - 1) / QMT_CH;
+      qmt_h = C.buf(size_t(MAXM) * 1024 * 4);
+      qmt_c = C.buf(size_t(MAXM) * (2 * qmt_cmax + 2) * 4);
+      memset(qmt_h.contents, 0, qmt_h.length);
+      k_qsa_mt = C.pipe(at, "qsa_mt");
+    } else {
+      qmt_nb = 0;
+    }
+  }
   nsel_trunk = C.buf(M * 4);
   nsel_mtp = C.buf(M * 4);
   nsel = nsel_trunk;

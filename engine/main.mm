@@ -873,6 +873,60 @@ int main(int argc, char** argv) {
       std::sort(v.rbegin(), v.rend());
       printf("M=%u  step %.3f ms (unprofiled)  sum of ops %.3f ms (profiled)\n", M, plain / steps, tot);
       for (auto& [ms, k] : v) printf("  %-22s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
+    } else if (mode == "qsatest") {
+      // logits hash of decode/verify steps at long context: opus <pack> qsatest <ids.bin> <ctx>
+      // Compare a run with OPUS_QSA_MT_NB=0 (one-threadgroup select) against the default (chunked select).
+      const uint32_t N = atoi(argv[4]);
+      if (ids.size() < N + 64) { fprintf(stderr, "qsatest: ids too short\n"); return 2; }
+      for (size_t i = 0; i < N; i += opus::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(N, i + opus::MP)));
+      uint64_t h = 1469598103934665603ull;
+      size_t off = N;
+      for (uint32_t M : {1u, 1u, 4u, 4u, 16u, 16u, 1u}) {
+        auto toks = m.step(std::vector<uint32_t>(ids.begin() + off, ids.begin() + off + M));
+        off += M;
+        const uint8_t* p = (const uint8_t*)m.logits.contents;
+        for (size_t b = 0; b < size_t(M) * m.lm_head.N * 4; b++) h = (h ^ p[b]) * 1099511628211ull;
+        for (uint32_t t : toks) h = (h ^ t) * 1099511628211ull;
+      }
+      printf("qsatest ctx %u qmt_nb %u blocks %u hash %016llx\n", N, m.qmt_nb, N / m.ratio, (unsigned long long)h);
+    } else if (mode == "ctxprof") {
+      // decode step time vs context, one prefill: opus <pack> ctxprof <ids.bin> <ctx,ctx,...> [steps]
+      // At each checkpoint: unprofiled M=1 / M=4 step time, greedy and sampled (T=1, top_p .95, top_k 20),
+      // then one profiled M=4 step; the probe tokens are rolled back so the context keeps growing from ids.
+      std::vector<uint32_t> cps;
+      for (const char* s = argv[4]; *s;) { cps.push_back(uint32_t(strtoul(s, (char**)&s, 10))); if (*s == ',') s++; }
+      const uint32_t steps = argc > 5 ? atoi(argv[5]) : 8;
+      size_t fed = 0;
+      for (uint32_t cp : cps) {
+        if (cp > ids.size()) { fprintf(stderr, "ctxprof: ids has %zu tokens < %u\n", ids.size(), cp); break; }
+        auto tp = std::chrono::steady_clock::now();
+        for (; fed < cp; fed += std::min<size_t>(opus::MP, cp - fed))
+          m.step(std::vector<uint32_t>(ids.begin() + fed, ids.begin() + fed + std::min<size_t>(opus::MP, cp - fed)));
+        const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+        auto timed = [&](uint32_t M, float temp) {
+          m.temp = temp; m.top_p = temp > 0 ? 0.95f : 1.0f; m.top_k = temp > 0 ? 20 : 0; m.sample_seed = 0x1234ABCDull;
+          std::vector<uint32_t> t(ids.begin(), ids.begin() + M);
+          double tot = 0;
+          for (uint32_t s = 0; s < steps + 1; s++) {
+            double ms;
+            m.step(t, &ms);
+            if (s) tot += ms;  // first step warms
+            m.pos -= M; m.history.resize(m.history.size() - M);
+          }
+          return tot / steps;
+        };
+        const double g1 = timed(1, 0), g4 = timed(4, 0), s1 = timed(1, 1.0f), s4 = timed(4, 1.0f);
+        m.temp = 0; m.top_p = 1.0f; m.top_k = 0;
+        std::map<std::string, double> prof;
+        { std::vector<uint32_t> t(ids.begin(), ids.begin() + 4);
+          for (uint32_t s = 0; s < 3; s++) { m.step(t, nullptr, nullptr, &prof); m.pos -= 4; m.history.resize(m.history.size() - 4); } }
+        printf("CTX %u  prefill+%.1fs  M1 %.3f ms  M4 %.3f ms  M1T1 %.3f ms  M4T1 %.3f ms  |", cp, pf_s, g1, g4, s1, s4);
+        for (const char* k : {"qsa_sc", "qsa", "attn_rows", "attn_blocks", "attn_prep", "attn_merge", "sample", "argmax"})
+          if (prof.count(k)) printf(" %s %.3f", k, prof[k] / 3);
+        printf("\n");
+        fflush(stdout);
+      }
     } else if (mode == "idletest") {
       // first-step latency after an idle gap: opus <pack> idletest <ids.bin> <idle seconds>
       const int idle = argc > 4 ? atoi(argv[4]) : 20;
