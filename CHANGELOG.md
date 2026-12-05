@@ -42,6 +42,21 @@ encode to exactly the same token ids as before. `DANKATTN_QWEN4_ENCODER=0` resto
   with what follows. A forced lone `<` between Qwen4 tool parameters made the model write another parameter
   instead of `</function>`, and the call never closed. `DANKATTN_FF_HOLD_LAST=0` restores full spans.
 
+### Qwen4 long-context decode and sampling (same tokens, faster)
+- **Indexer block selection spread over the GPU:** at long context the QSA top-512 block select ran on one
+  threadgroup per row and became the largest part of a decode step. Decode and verify rows with 64K+ tokens of
+  context now select in 4,096-block chunks across the GPU, with the exact same blocks. On an M5 Ultra
+  (W4 pack, speculation off): 1M context 74 -> 94 tok/s, 512K 90 -> 102 tok/s; at 512K with speculation and
+  T=1, 174 -> 191 tok/s. `OPUS_QSA_MT_NB=0` keeps the old kernel; `OPUS_QSA_MT_NB=<blocks>` moves the threshold.
+- **Two-stage sampling:** top-k/top-p/Gumbel sampling over the 248K vocabulary ran on one threadgroup per row
+  (~0.3 ms of every sampled step). Each 8,192-token chunk now takes its own top-K in parallel and a merge picks
+  the same token as before: ~0.25 ms saved per sampled step for the verify and DFlash2 draft rows (about 3%
+  at T>0). `OPUS_SAMPLE2=0` keeps the old kernel.
+- New CLI modes: `ctxprof` (decode step time against context, one prefill) and `qsatest` (logits hash of
+  decode/verify steps at long context, to compare kernels).
+- `tests/golden_ids8k_kv8.sha256` updated to the score hash the current engine produces with `OPUS_KV8=1` on the
+  `pack-qwen4-35b-w4g64-cal` trunk (the old hash did not match `60259c2` either).
+
 ### Engine fixes (Qwen4)
 - Chunked Gated DeltaNet prefill had two threadgroup-memory races that made long prefills nondeterministic
   (`engine/kernels/gdn_chunk.metal`); fixed, bit-identical to the race-free result, prefill +1.8%.
