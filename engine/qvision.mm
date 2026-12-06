@@ -100,6 +100,7 @@ bool QVision::load(mtl::Ctx& ctx, const std::string& dir) {
   k_ln_frag = C->pipe(vk, "vit_layernorm_frag");
   k_rope = C->pipe(vk, "qvit_qkv_rope");
   k_attn = C->pipe(vk, "vit_attn_fwd");
+  k_attn_mma = C->pipe(vk, "qvit_attn_mma");
   k_res = C->pipe(vk, "vit_bias_res");
   k_gelu_tanh = C->pipe(vk, "qvit_bias_gelu_tanh_frag");
   k_gelu_erf = C->pipe(vk, "vit_bias_gelu_frag");
@@ -131,9 +132,15 @@ std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t 
     const size_t fe = std::max({size_t(Mp) * Kp, size_t(Mp) * Ipad, size_t(Mp) * H, size_t(Mmp) * K4}) + slack * K4;
     const size_t ye = std::max({size_t(Mp) * 3u * H, size_t(Mp) * Ipad, size_t(Mmp) * K4}) + slack * K4;
     id<MTLBuffer> frag = tmp(fe * 2), y = tmp(ye * 4), out = tmp(size_t(Mm) * out_H * 4);
+    // tensor-op attention (default) reads bf16 per-head Q/K/V written by the rope pass; DANKATTN_VIT_ATTN=scalar
+    // keeps hy4's one-query-per-simdgroup kernel (f32 operands)
+    static const bool mma = !(getenv("DANKATTN_VIT_ATTN") && std::string(getenv("DANKATTN_VIT_ATTN")) == "scalar");
+    id<MTLBuffer> pk = mma ? tmp(size_t(3) * nh * M * 96 * 2) : dummy;
 
     dankattn::Rec rc;
     rc.conc = false;
+    static const bool prof = getenv("DANKATTN_VIT_PROF") != nullptr;  // per-op GPU ms to stderr
+    rc.prof = prof;
     rc.cb = [C->q commandBuffer];
     auto op = [&](const char* name, id<MTLComputePipelineState> p) {
       id<MTLComputeCommandEncoder> e = rc.op(name);
@@ -196,14 +203,22 @@ std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t 
       ln("vit.ln1", b.ln1_w, b.ln1_b);
       mmp("vit.qkv", b.qkv, frag, y, M);
       {
-        struct { uint32_t M, h, w, H, nh, hd; float theta; } a{M, h, w, H, nh, hd, theta};
+        struct { uint32_t M, h, w, H, nh, hd; float theta; uint32_t pack; } a{M, h, w, H, nh, hd, theta, mma ? 1u : 0u};
         id<MTLComputeCommandEncoder> e = op("vit.rope", k_rope);
         [e setBuffer:y offset:0 atIndex:0];
         setr(e, b.qkv_b, 1);
         [e setBytes:&a length:sizeof a atIndex:2];
+        [e setBuffer:pk offset:0 atIndex:3];
         [e dispatchThreads:MTLSizeMake(2u * nh * (hd / 2u) + H, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
       }
-      {
+      if (mma) {
+        struct { uint32_t T, N, M, H, nh, hd; float scale; } a{T, N, M, H, nh, hd, 1.0f / std::sqrt(float(hd))};
+        id<MTLComputeCommandEncoder> e = op("vit.attn", k_attn_mma);
+        [e setBuffer:pk offset:0 atIndex:0];
+        [e setBuffer:frag offset:0 atIndex:1];
+        [e setBytes:&a length:sizeof a atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, nh, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      } else {
         struct { uint32_t T, N, Mp, H, nh, hd; float scale; } a{T, N, Mp, H, nh, hd, 1.0f / std::sqrt(float(hd))};
         id<MTLComputeCommandEncoder> e = op("vit.attn", k_attn);
         [e setBuffer:y offset:0 atIndex:0];
@@ -262,6 +277,13 @@ std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t 
     [rc.cb waitUntilCompleted];
     if (rc.cb.error) mtl::die("encode_vision: command buffer failed", rc.cb.error);
     if (gpu_ms) *gpu_ms = (rc.cb.GPUEndTime - rc.cb.GPUStartTime) * 1e3;
+    if (prof) {
+      std::map<std::string, double> ops;
+      rc.resolve(ops);
+      double tot = 0;
+      for (auto& [k, v] : ops) tot += v;
+      for (auto& [k, v] : ops) fprintf(stderr, "  %-16s %8.2f ms  %5.1f%%\n", k.c_str(), v, 100.0 * v / tot);
+    }
     std::vector<float> r(size_t(Mm) * out_H);
     memcpy(r.data(), out.contents, r.size() * 4);
     return r;

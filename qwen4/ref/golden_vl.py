@@ -110,10 +110,10 @@ def main():
     tok = Tokenizer.from_file(tp)
     sid = lambda s: tok.token_to_id(s)
     head = tok.encode("<|im_start|>user\n", add_special_tokens=False).ids + [sid("<|vision_start|>")]
-    tail = tok.encode("What number is written in the image, and what shapes do you see? Answer briefly.<|im_end|>\n"
-                      "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                      "The number written in the image is 7391. There is a red circle in the lower left corner "
-                      "and a blue rectangular border around the whole picture.", add_special_tokens=False).ids
+    question = os.environ.get("QWEN4_VL_Q", "What number is written in the image, and what shapes do you see? Answer briefly.")
+    answer = os.environ.get("QWEN4_VL_A", "The number written in the image is 7391. There is a red circle in the lower left corner "
+                                          "and a blue rectangular border around the whole picture.")
+    tail = tok.encode(f"{question}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{answer}", add_special_tokens=False).ids
     tok_off = len(head)
     ids = head + [sid("<|image_pad|>")] * n + [sid("<|vision_end|>")] + tail
     np.asarray(ids, dtype=np.uint32).tofile(os.path.join(out, "ids.bin"))

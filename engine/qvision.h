@@ -37,7 +37,7 @@ struct QVision {
   dankattn::Raw patch_b, pos_embed, merge_ln_w, merge_ln_b, merge_fc1_b, merge_fc2_b;
   std::vector<Block> B;
   id<MTLComputePipelineState> k_mmp[2] = {nil, nil};  // [gs64]
-  id<MTLComputePipelineState> k_to_frag, k_patch_pos, k_ln_frag, k_rope, k_attn, k_res, k_gelu_tanh, k_gelu_erf,
+  id<MTLComputePipelineState> k_to_frag, k_patch_pos, k_ln_frag, k_rope, k_attn, k_attn_mma, k_res, k_gelu_tanh, k_gelu_erf,
       k_merge_ln, k_bias_out;
   id<MTLBuffer> dummy = nil, zero_bias = nil;
 };

@@ -3,6 +3,8 @@
 // patch rows in merge-window order, a 48x48 align_corners position grid, 2D axial RoPE on q/k,
 // tanh GELU in the block MLP, and a LayerNorm merger over 4 consecutive rows.
 #include "hy4_vit.metal"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
 
 // Merge-window row -> patch coordinates. Rows run (frame, hm, wm, 2, 2).
 static inline uint2 qvit_yx(uint loc, uint w) {
@@ -37,16 +39,27 @@ kernel void qvit_patch_pos(device float* x [[buffer(0)]], device const float* bi
 // qkv[M][3H] (+ bias) -> q, k roped in place with 2D axial RoPE; v gets its bias. After this the
 // attention kernel runs with a zero bias. Rotary layout per head (hd = 72, half = 36):
 // angle[j] = (j < 18 ? row : col) * theta^(-2 (j mod 18) / 36), dims j and j + 36 share it.
-struct QRopeArgs { uint M, h, w, H, nh, hd; float theta; };
+// pk (optional, the tensor-op attention's input): bf16 [3][nh][M][QVIT_HDP], dims hd..QVIT_HDP-1 zero.
+constant constexpr uint QVIT_HDP = 96;
+struct QRopeArgs { uint M, h, w, H, nh, hd; float theta; uint pack; };
 kernel void qvit_qkv_rope(device float* y [[buffer(0)]], device const float* b [[buffer(1)]],
-                          constant QRopeArgs& a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+                          constant QRopeArgs& a [[buffer(2)]], device bfloat* pk [[buffer(3)]],
+                          uint2 g [[thread_position_in_grid]]) {
   const uint x = g.x, row = g.y;
   const uint half_ = a.hd / 2u, npair = a.nh * half_;
   if (row >= a.M || x >= 2u * npair + a.H) return;
   device float* yr = y + size_t(row) * 3u * a.H;
+  auto P = [&](uint which, uint head, uint d) -> device bfloat& {
+    return pk[((size_t(which) * a.nh + head) * a.M + row) * QVIT_HDP + d];
+  };
   if (x >= 2u * npair) {
-    const uint c = 2u * a.H + (x - 2u * npair);
-    yr[c] += b[c];
+    const uint c = x - 2u * npair;
+    yr[2u * a.H + c] += b[2u * a.H + c];
+    if (a.pack) {
+      const uint head = c / a.hd, d = c % a.hd;
+      P(2, head, d) = bfloat(yr[2u * a.H + c]);
+      if (d < QVIT_HDP - a.hd) P(2, head, a.hd + d) = bfloat(0.0f);
+    }
     return;
   }
   const uint which = x / npair, r = x % npair;
@@ -61,6 +74,108 @@ kernel void qvit_qkv_rope(device float* y [[buffer(0)]], device const float* b [
   const float cs = precise::cos(ang), sn = precise::sin(ang);
   yr[i0] = v0 * cs - v1 * sn;
   yr[i1] = v1 * cs + v0 * sn;
+  if (a.pack) {
+    P(which, head, j) = bfloat(yr[i0]);
+    P(which, head, j + half_) = bfloat(yr[i1]);
+    if (j < QVIT_HDP - a.hd) P(which, head, a.hd + j) = bfloat(0.0f);
+  }
+}
+
+// Bidirectional FlashAttention on the M5 tensor units (matmul2d 16x32x32, bf16 operands, f32 softmax
+// and accumulators; HF runs this tower's SDPA in bf16). One simdgroup per 16-query tile of one head and
+// frame, 4 tiles per threadgroup; head dim 72 zero-padded to 96 (3 k-chunks for Q.K^T, 3 n-chunks for
+// P.V). P stays in registers: S's destination layout is P.V's left-operand layout.
+struct QAttnArgs { uint T, N, M, H, nh, hd; float scale; };
+kernel void qvit_attn_mma(device const bfloat* pk [[buffer(0)]], device bfloat* out_frag [[buffer(1)]],
+                          constant QAttnArgs& a [[buffer(2)]], uint3 g [[threadgroup_position_in_grid]],
+                          ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  const uint frame = g.z, head = g.y, q0 = (g.x * 4u + sg) * 16u;
+  if (q0 >= a.N) return;
+  const uint base = frame * a.N;
+  device const bfloat* Qh = pk + (size_t(0) * a.nh + head) * a.M * QVIT_HDP;
+  device const bfloat* Kh = pk + (size_t(1) * a.nh + head) * a.M * QVIT_HDP;
+  device const bfloat* Vh = pk + (size_t(2) * a.nh + head) * a.M * QVIT_HDP;
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+#define LEFT op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>()
+  auto qa0 = LEFT; auto qa1 = LEFT; auto qa2 = LEFT; auto xa = LEFT;
+#undef LEFT
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+#define DEST op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>()
+  auto cs = DEST; auto o0 = DEST; auto o1 = DEST; auto o2 = DEST;
+#undef DEST
+  for (int i = 0; i < 16; i++) {
+    const uint r = q0 + m0 + 8 * ((i >> 2) & 1);
+    const uint d = n0 + (i & 3) + 16 * (i >> 3);
+    device const bfloat* qr = Qh + size_t(base + min(r, a.N - 1)) * QVIT_HDP;
+    const bool ok = r < a.N;
+    qa0[i] = ok ? qr[d] : bfloat(0.0f);
+    qa1[i] = ok ? qr[32 + d] : bfloat(0.0f);
+    qa2[i] = ok ? qr[64 + d] : bfloat(0.0f);
+    o0[i] = 0.0f; o1[i] = 0.0f; o2[i] = 0.0f;
+  }
+  float m[2] = {-INFINITY, -INFINITY}, lsum[2] = {0.0f, 0.0f};
+  for (uint j0 = 0; j0 < a.N; j0 += 32) {
+    for (int i = 0; i < 16; i++) cs[i] = 0.0f;
+    for (int c = 0; c < 3; c++) {  // right operand: (n = key m0 + 8 qq, k = dim n0 + 16 hh + e)
+      for (int qq = 0; qq < 4; qq++) {
+        const uint jj = j0 + m0 + 8 * qq;
+        device const bfloat* kr = Kh + size_t(base + min(jj, a.N - 1)) * QVIT_HDP + c * 32 + n0;
+        for (int hh = 0; hh < 2; hh++) {
+          const uint2 w = jj < a.N ? *(device const uint2*)(kr + 16 * hh) : uint2(0);
+          const bfloat4 b4 = as_type<bfloat4>(w);
+          for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
+        }
+      }
+      if (c == 0) op.run(qa0, wb, cs); else if (c == 1) op.run(qa1, wb, cs); else op.run(qa2, wb, cs);
+    }
+    float s[16];
+    for (int i = 0; i < 16; i++) {
+      const uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
+      s[i] = j < a.N ? cs[i] * a.scale : -INFINITY;
+    }
+    float c[2];
+    for (int r = 0; r < 2; r++) {
+      float mb = -INFINITY;
+      for (int i = 0; i < 16; i++) if (((i >> 2) & 1) == r) mb = max(mb, s[i]);
+      mb = max(mb, simd_shuffle_xor(mb, 1));
+      mb = max(mb, simd_shuffle_xor(mb, 8));
+      const float mn = max(m[r], mb);
+      c[r] = m[r] == -INFINITY ? 0.0f : exp(m[r] - mn);
+      float bs = 0.0f;
+      for (int i = 0; i < 16; i++)
+        if (((i >> 2) & 1) == r) { s[i] = (s[i] == -INFINITY) ? 0.0f : exp(s[i] - mn); bs += s[i]; }
+      bs += simd_shuffle_xor(bs, 1);
+      bs += simd_shuffle_xor(bs, 8);
+      lsum[r] = lsum[r] * c[r] + bs;
+      m[r] = mn;
+    }
+    for (int i = 0; i < 16; i++) {
+      const float cc = c[(i >> 2) & 1];
+      o0[i] *= cc; o1[i] *= cc; o2[i] *= cc;
+      xa[i] = bfloat(s[i]);
+    }
+    for (int nc = 0; nc < 3; nc++) {  // right operand: (n = dim m0 + 8 qq, k = key n0 + 16 hh + e)
+      for (int hh = 0; hh < 2; hh++)
+        for (int e = 0; e < 4; e++) {
+          const uint jj = j0 + n0 + 16 * hh + e;
+          device const bfloat* vr = Vh + size_t(base + min(jj, a.N - 1)) * QVIT_HDP + nc * 32 + m0;
+          for (int qq = 0; qq < 4; qq++) wb[hh * 16 + qq * 4 + e] = jj < a.N ? vr[8 * qq] : bfloat(0.0f);
+        }
+      if (nc == 0) op.run(xa, wb, o0); else if (nc == 1) op.run(xa, wb, o1); else op.run(xa, wb, o2);
+    }
+  }
+  const float invL[2] = {1.0f / lsum[0], 1.0f / lsum[1]};
+  for (int i = 0; i < 16; i++) {
+    const uint r = (i >> 2) & 1, row = q0 + m0 + 8 * r;
+    if (row >= a.N) continue;
+    const uint dn = n0 + (i & 3) + 16 * (i >> 3);
+    const uint grow = base + row;
+    out_frag[frag_off(grow, head * a.hd + dn, a.H)] = bfloat(o0[i] * invL[r]);
+    out_frag[frag_off(grow, head * a.hd + 32 + dn, a.H)] = bfloat(o1[i] * invL[r]);
+    if (64 + dn < a.hd) out_frag[frag_off(grow, head * a.hd + 64 + dn, a.H)] = bfloat(o2[i] * invL[r]);
+  }
 }
 
 // Bias + tanh GELU (gelu_pytorch_tanh) to bf16 frag [Mp][Npad], zeroing c >= Nreal and m >= M.
