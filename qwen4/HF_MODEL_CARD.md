@@ -36,7 +36,6 @@ Mixed-precision quantization calibrated with importance-weighted clip search (`c
 - **PLE n-gram embedding table (~20.5B params, layer 2)**: **4-bit g32 affine** (`11.9 GiB` on SSD, mmapped with a 128 MB lock-free RAM row cache — **0 GiB wired GPU RAM**)
 - **KV caches**: runtime `kv8` on the 10 QSA layers (`10.75 KB/tok`)
 - **Vision tower**: **included** as a standalone W8-g64 sub-pack (`vision/`, 471 MB, 27 blocks, out 2048). DankAttn `v2026.12.06+` loads it automatically when present (`DANKATTN_VISION=0` skips it); older builds ignore `vision/` and run text-only.
-  Measured 2026-12-06, M5 Ultra, this pack + the tower vs the BF16 checkpoint run on CPU f32 with the real tower output (4 images: number card, shapes card, 1920×1080 table): KL **0.085** and **90.3%** top-1 over the text after the image (tensor-unit attention); the pack alone on image tokens (no tower) scores 0.938 / 63.3%. Tower cost per image 27.7 ms at 448×640, ~400 ms at 2,006 tokens.
 
 ### Quality & Determinism (vs BF16 Reference)
 
