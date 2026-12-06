@@ -1613,31 +1613,45 @@ void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0) {
     tap_row0 += skip;
     n_commit = df2_cap;
   }
+  const bool use_baked = rc.mtl4_e && mtl4 && mtl4->enabled;
+  auto bind_df2 = [&](id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
+                      const id<MTLBuffer>* bufs, const NSUInteger* offs, uint32_t count,
+                      uint32_t bi, const void* args, size_t args_len) {
+    [enc setComputePipelineState:pso];
+    if (use_baked) {
+      mtl4->bind_baked(bufs, offs, count, bi, args, args_len);
+    } else {
+      for (uint32_t i = 0; i < count; i++) {
+        if (i == bi) [enc setBytes:args length:args_len atIndex:i];
+        else [enc setBuffer:bufs[i] offset:(offs ? offs[i] : 0u) atIndex:i];
+      }
+    }
+  };
+
   const uint32_t n_taps = uint32_t(df2_target_layers.size());
   struct { uint32_t H, MP, n_taps, row0; } ca{H, MP, n_taps, tap_row0};
   id<MTLComputeCommandEncoder> e = rc.op("df2.cat", !commit_overlap);  // reads only the verify's taps
-  [e setComputePipelineState:k_df2_cat_taps];
-  [e setBuffer:df2_taps offset:0 atIndex:0];
-  [e setBuffer:df2_taps_frag offset:0 atIndex:1];
-  [e setBytes:&ca length:sizeof ca atIndex:2];
+  {
+    const id<MTLBuffer> bufs[3] = {df2_taps, df2_taps_frag, nil};
+    bind_df2(e, k_df2_cat_taps, bufs, nullptr, 3u, 2u, &ca, sizeof ca);
+  }
   [e dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
   mm(rc, "df2.fc", df2_fc, df2_taps_frag, df2_ctx_h, n_commit);
 
   struct { uint32_t H, row_off, write_f32, write_frag; float eps; } ra{H, 0u, 0u, 1u, df2_eps};
   e = rc.op("df2.hnorm");
-  [e setComputePipelineState:k_df2_rms];
-  [e setBuffer:df2_ctx_h offset:0 atIndex:0];
-  [e setBuffer:df2_hidden_norm.b offset:df2_hidden_norm.off atIndex:1];
-  [e setBuffer:df2_h_norm offset:0 atIndex:2];
-  [e setBuffer:df2_frag offset:0 atIndex:3];
-  [e setBytes:&ra length:sizeof ra atIndex:4];
+  {
+    const id<MTLBuffer> bufs[5] = {df2_ctx_h, df2_hidden_norm.b, df2_h_norm, df2_frag, nil};
+    const NSUInteger offs[5] = {0, df2_hidden_norm.off, 0, 0, 0};
+    bind_df2(e, k_df2_rms, bufs, offs, 5u, 4u, &ra, sizeof ra);
+  }
   [e dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-  // with commit_overlap (decode-sized commits): the five K/V projections run together into per-layer scratch,
-  // then the five cache writes (same arithmetic, same bits)
-  // (not with commit_overlap: split-K matmuls share the partials buffer and arrival counters, so two at once collide)
-  const bool ov = false;
+  // With commit_overlap + ksplit==1 on df2.kv (decode-sized commits): all 5 K/V projections run in parallel
+  // into per-layer scratch (no shared split-K partials/counters), then all 5 cache writes run in parallel.
+  static const bool df2_fuse = !(getenv("OPUS_DF2_FUSE") && atoi(getenv("OPUS_DF2_FUSE")) == 0);
+  const bool ov = df2_fuse && commit_overlap && n_commit <= MAXM && df2_nL > 0 && df2_L[0].kv.ksplit == 1u;
   if (ov)
     for (uint32_t l = 0; l < df2_nL; l++)
       mm(rc, "df2.kv", df2_L[l].kv, df2_frag, df2_kv_ctx_l[l], n_commit, 0, 0, 0, nil, 0, 1.0f, l == 0);
@@ -1646,12 +1660,11 @@ void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0) {
     if (!ov) mm(rc, "df2.kv", dl.kv, df2_frag, df2_kv_ctx, n_commit);
     struct { uint32_t nkv, hd, pos0, cap; float eps, rope_theta; } ka{df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_eps, df2_rope_theta};
     e = rc.op("df2.kv_ctx", !ov || l == 0);
-    [e setComputePipelineState:k_df2_kv_ctx];
-    [e setBuffer:(ov ? df2_kv_ctx_l[l] : df2_kv_ctx) offset:0 atIndex:0];
-    [e setBuffer:dl.k_norm.b offset:dl.k_norm.off atIndex:1];
-    [e setBuffer:dl.k_cache offset:0 atIndex:2];
-    [e setBuffer:dl.v_cache offset:0 atIndex:3];
-    [e setBytes:&ka length:sizeof ka atIndex:4];
+    {
+      const id<MTLBuffer> bufs[5] = {(ov ? df2_kv_ctx_l[l] : df2_kv_ctx), dl.k_norm.b, dl.k_cache, dl.v_cache, nil};
+      const NSUInteger offs[5] = {0, dl.k_norm.off, 0, 0, 0};
+      bind_df2(e, k_df2_kv_ctx, bufs, offs, 5u, 4u, &ka, sizeof ka);
+    }
     [e dispatchThreadgroups:MTLSizeMake(n_commit, df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
   }
   df2_ctx_pos += n_commit;
@@ -1672,117 +1685,125 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma) {
   idp[0] = anchor_tok;
   for (uint32_t i = 1; i < B; i++) idp[i] = df2_mask_id;
 
-  struct { uint32_t H; } ea{H};
-  id<MTLComputeCommandEncoder> e = rc.op("df2.emb");
-  [e setComputePipelineState:k_df2_embed];
-  [e setBuffer:embed.b offset:embed.off atIndex:0];
-  [e setBuffer:df2_ids offset:0 atIndex:1];
-  [e setBuffer:df2_h offset:0 atIndex:2];
-  [e setBytes:&ea length:sizeof ea atIndex:3];
-  [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  static const bool df2_fuse = !(getenv("OPUS_DF2_FUSE") && atoi(getenv("OPUS_DF2_FUSE")) == 0);
+  const bool use_baked = rc.mtl4_e && mtl4 && mtl4->enabled;
+  auto bind_df2 = [&](id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
+                      const id<MTLBuffer>* bufs, const NSUInteger* offs, uint32_t count,
+                      uint32_t bi, const void* args, size_t args_len) {
+    [enc setComputePipelineState:pso];
+    if (use_baked) {
+      mtl4->bind_baked(bufs, offs, count, bi, args, args_len);
+    } else {
+      for (uint32_t i = 0; i < count; i++) {
+        if (i == bi) [enc setBytes:args length:args_len atIndex:i];
+        else [enc setBuffer:bufs[i] offset:(offs ? offs[i] : 0u) atIndex:i];
+      }
+    }
+  };
+
+  id<MTLComputeCommandEncoder> e;
+  if (df2_fuse && df2_nL > 0) {
+    struct { uint32_t H; float eps; } era{H, df2_eps};
+    e = rc.op("df2.emb_rms");
+    const id<MTLBuffer> bufs[7] = {embed.b, df2_ids, df2_L[0].attn_norm.b, df2_h, df2_h_norm, df2_frag, nil};
+    const NSUInteger offs[7] = {embed.off, 0, df2_L[0].attn_norm.off, 0, 0, 0, 0};
+    bind_df2(e, k_df2_embed_rms, bufs, offs, 7u, 6u, &era, sizeof era);
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  } else {
+    struct { uint32_t H; } ea{H};
+    e = rc.op("df2.emb");
+    const id<MTLBuffer> bufs[4] = {embed.b, df2_ids, df2_h, nil};
+    const NSUInteger offs[4] = {embed.off, 0, 0, 0};
+    bind_df2(e, k_df2_embed, bufs, offs, 4u, 3u, &ea, sizeof ea);
+    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
 
   struct { uint32_t H, row_off, write_f32, write_frag; float eps; } ra{H, 0u, 1u, 1u, df2_eps};
   struct { uint32_t H, group_size, stage, B; } ca0{H, df2_conv_gs, 0u, B}, ca1{H, df2_conv_gs, 1u, B};
+  struct Df2Conv1RmsArgs { uint32_t H, group_size, B, rms_row_off, rms_rows, write_f32, write_frag; float eps; };
   for (uint32_t l = 0; l < df2_nL; l++) {
     auto& dl = df2_L[l];
-    e = rc.op("df2.rms");
-    [e setComputePipelineState:k_df2_rms];
-    [e setBuffer:df2_h offset:0 atIndex:0];
-    [e setBuffer:dl.attn_norm.b offset:dl.attn_norm.off atIndex:1];
-    [e setBuffer:df2_h_norm offset:0 atIndex:2];
-    [e setBuffer:df2_frag offset:0 atIndex:3];
-    [e setBytes:&ra length:sizeof ra atIndex:4];
-    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (!df2_fuse) {
+      e = rc.op("df2.rms");
+      const id<MTLBuffer> bufs[5] = {df2_h, dl.attn_norm.b, df2_h_norm, df2_frag, nil};
+      const NSUInteger offs[5] = {0, dl.attn_norm.off, 0, 0, 0};
+      bind_df2(e, k_df2_rms, bufs, offs, 5u, 4u, &ra, sizeof ra);
+      [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
 
     mm(rc, "df2.aconv", dl.attn_conv_kproj, df2_frag, df2_dyn, B);
     e = rc.op("df2.conv0");
-    [e setComputePipelineState:k_df2_conv];
-    [e setBuffer:df2_h_norm offset:0 atIndex:0];
-    [e setBuffer:df2_dyn offset:0 atIndex:1];
-    [e setBuffer:dl.attn_conv_base.b offset:dl.attn_conv_base.off atIndex:2];
-    [e setBuffer:df2_h offset:0 atIndex:3];
-    [e setBuffer:df2_h offset:0 atIndex:4];
-    [e setBuffer:df2_frag offset:0 atIndex:5];
-    [e setBytes:&ca0 length:sizeof ca0 atIndex:6];
+    {
+      const id<MTLBuffer> bufs[7] = {df2_h_norm, df2_dyn, dl.attn_conv_base.b, df2_h, df2_h, df2_frag, nil};
+      const NSUInteger offs[7] = {0, 0, dl.attn_conv_base.off, 0, 0, 0, 0};
+      bind_df2(e, k_df2_conv, bufs, offs, 7u, 6u, &ca0, sizeof ca0);
+    }
     [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     mm(rc, "df2.qkv", dl.qkv, df2_frag, df2_qkv, B);
     struct { uint32_t nh, nkv, hd, pos0; float eps, rope_theta; } qa{df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_eps, df2_rope_theta};
     e = rc.op("df2.qkv_r");
-    [e setComputePipelineState:k_df2_qkv_rope];
-    [e setBuffer:df2_qkv offset:0 atIndex:0];
-    [e setBuffer:dl.q_norm.b offset:dl.q_norm.off atIndex:1];
-    [e setBuffer:dl.k_norm.b offset:dl.k_norm.off atIndex:2];
-    [e setBuffer:df2_Q offset:0 atIndex:3];
-    [e setBuffer:df2_K_blk offset:0 atIndex:4];
-    [e setBuffer:df2_V_blk offset:0 atIndex:5];
-    [e setBytes:&qa length:sizeof qa atIndex:6];
+    {
+      const id<MTLBuffer> bufs[7] = {df2_qkv, dl.q_norm.b, dl.k_norm.b, df2_Q, df2_K_blk, df2_V_blk, nil};
+      const NSUInteger offs[7] = {0, dl.q_norm.off, dl.k_norm.off, 0, 0, 0, 0};
+      bind_df2(e, k_df2_qkv_rope, bufs, offs, 7u, 6u, &qa, sizeof qa);
+    }
     [e dispatchThreadgroups:MTLSizeMake(B, df2_nh + df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
 
     if (df2_ctx_pos > 128u) {
       const uint32_t nsp = 8u;
       struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, nsp};
       e = rc.op("df2.attn");
-      [e setComputePipelineState:k_df2_attn_split];
-      [e setBuffer:df2_Q offset:0 atIndex:0];
-      [e setBuffer:dl.k_cache offset:0 atIndex:1];
-      [e setBuffer:dl.v_cache offset:0 atIndex:2];
-      [e setBuffer:df2_K_blk offset:0 atIndex:3];
-      [e setBuffer:df2_V_blk offset:0 atIndex:4];
-      [e setBuffer:df2_apart offset:0 atIndex:5];
-      [e setBytes:&aa length:sizeof aa atIndex:6];
+      {
+        const id<MTLBuffer> bufs[7] = {df2_Q, dl.k_cache, dl.v_cache, df2_K_blk, df2_V_blk, df2_apart, nil};
+        bind_df2(e, k_df2_attn_split, bufs, nullptr, 7u, 6u, &aa, sizeof aa);
+      }
       [e dispatchThreadgroups:MTLSizeMake(B, df2_nh / 4u, nsp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       e = rc.op("df2.ared");
-      [e setComputePipelineState:k_df2_attn_reduce];
-      [e setBuffer:df2_apart offset:0 atIndex:0];
-      [e setBuffer:df2_o_frag offset:0 atIndex:1];
-      [e setBytes:&aa length:sizeof aa atIndex:2];
+      {
+        const id<MTLBuffer> bufs[3] = {df2_apart, df2_o_frag, nil};
+        bind_df2(e, k_df2_attn_reduce, bufs, nullptr, 3u, 2u, &aa, sizeof aa);
+      }
       [e dispatchThreadgroups:MTLSizeMake(B, df2_nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     } else {
       struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, 1u};
       e = rc.op("df2.attn");
-      [e setComputePipelineState:k_df2_attn];
-      [e setBuffer:df2_Q offset:0 atIndex:0];
-      [e setBuffer:dl.k_cache offset:0 atIndex:1];
-      [e setBuffer:dl.v_cache offset:0 atIndex:2];
-      [e setBuffer:df2_K_blk offset:0 atIndex:3];
-      [e setBuffer:df2_V_blk offset:0 atIndex:4];
-      [e setBuffer:df2_o_frag offset:0 atIndex:5];
-      [e setBytes:&aa length:sizeof aa atIndex:6];
+      {
+        const id<MTLBuffer> bufs[7] = {df2_Q, dl.k_cache, dl.v_cache, df2_K_blk, df2_V_blk, df2_o_frag, nil};
+        bind_df2(e, k_df2_attn, bufs, nullptr, 7u, 6u, &aa, sizeof aa);
+      }
       [e dispatchThreadgroups:MTLSizeMake(B, df2_nh / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     mm(rc, "df2.o", dl.o, df2_o_frag, df2_o_out, B);
-    e = rc.op("df2.conv1");
-    [e setComputePipelineState:k_df2_conv];
-    [e setBuffer:df2_o_out offset:0 atIndex:0];
-    [e setBuffer:df2_dyn offset:0 atIndex:1];
-    [e setBuffer:dl.attn_conv_base.b offset:dl.attn_conv_base.off atIndex:2];
-    [e setBuffer:df2_h offset:0 atIndex:3];
-    [e setBuffer:df2_h offset:0 atIndex:4];
-    [e setBuffer:df2_frag offset:0 atIndex:5];
-    [e setBytes:&ca1 length:sizeof ca1 atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (df2_fuse) {
+      Df2Conv1RmsArgs cra{H, df2_conv_gs, B, 0u, B, 1u, 1u, df2_eps};
+      e = rc.op("df2.c1_mrms");
+      const id<MTLBuffer> bufs[8] = {df2_o_out, df2_dyn, dl.attn_conv_base.b, df2_h, dl.mlp_norm.b, df2_h_norm, df2_frag, nil};
+      const NSUInteger offs[8] = {0, 0, dl.attn_conv_base.off, 0, dl.mlp_norm.off, 0, 0, 0};
+      bind_df2(e, k_df2_conv1_rms, bufs, offs, 8u, 7u, &cra, sizeof cra);
+      [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+      e = rc.op("df2.conv1");
+      const id<MTLBuffer> bufs[7] = {df2_o_out, df2_dyn, dl.attn_conv_base.b, df2_h, df2_h, df2_frag, nil};
+      const NSUInteger offs[7] = {0, 0, dl.attn_conv_base.off, 0, 0, 0, 0};
+      bind_df2(e, k_df2_conv, bufs, offs, 7u, 6u, &ca1, sizeof ca1);
+      [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    e = rc.op("df2.mrms");
-    [e setComputePipelineState:k_df2_rms];
-    [e setBuffer:df2_h offset:0 atIndex:0];
-    [e setBuffer:dl.mlp_norm.b offset:dl.mlp_norm.off atIndex:1];
-    [e setBuffer:df2_h_norm offset:0 atIndex:2];
-    [e setBuffer:df2_frag offset:0 atIndex:3];
-    [e setBytes:&ra length:sizeof ra atIndex:4];
-    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      e = rc.op("df2.mrms");
+      const id<MTLBuffer> bufs2[5] = {df2_h, dl.mlp_norm.b, df2_h_norm, df2_frag, nil};
+      const NSUInteger offs2[5] = {0, dl.mlp_norm.off, 0, 0, 0};
+      bind_df2(e, k_df2_rms, bufs2, offs2, 5u, 4u, &ra, sizeof ra);
+      [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
 
     mm(rc, "df2.mconv", dl.mlp_conv_kproj, df2_frag, df2_dyn, B);
     e = rc.op("df2.mc0");
-    [e setComputePipelineState:k_df2_conv];
-    [e setBuffer:df2_h_norm offset:0 atIndex:0];
-    [e setBuffer:df2_dyn offset:0 atIndex:1];
-    [e setBuffer:dl.mlp_conv_base.b offset:dl.mlp_conv_base.off atIndex:2];
-    [e setBuffer:df2_h offset:0 atIndex:3];
-    [e setBuffer:df2_h offset:0 atIndex:4];
-    [e setBuffer:df2_frag offset:0 atIndex:5];
-    [e setBytes:&ca0 length:sizeof ca0 atIndex:6];
+    {
+      const id<MTLBuffer> bufs[7] = {df2_h_norm, df2_dyn, dl.mlp_conv_base.b, df2_h, df2_h, df2_frag, nil};
+      const NSUInteger offs[7] = {0, 0, dl.mlp_conv_base.off, 0, 0, 0, 0};
+      bind_df2(e, k_df2_conv, bufs, offs, 7u, 6u, &ca0, sizeof ca0);
+    }
     [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     id<MTLComputePipelineState> gu_p =
@@ -1791,51 +1812,56 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma) {
     mm(rc, "df2.gu", dl.mlp_gu, df2_frag, df2_tmp, B, 0, 0, 0, gu_p, 0, 1.0f, true, 0, df2_gu_frag, nil, nil, df2_I);
     mm(rc, "df2.dn", dl.mlp_dn, df2_gu_frag, df2_dn_out, B);
 
-    e = rc.op("df2.mc1");
-    [e setComputePipelineState:k_df2_conv];
-    [e setBuffer:df2_dn_out offset:0 atIndex:0];
-    [e setBuffer:df2_dyn offset:0 atIndex:1];
-    [e setBuffer:dl.mlp_conv_base.b offset:dl.mlp_conv_base.off atIndex:2];
-    [e setBuffer:df2_h offset:0 atIndex:3];
-    [e setBuffer:df2_h offset:0 atIndex:4];
-    [e setBuffer:df2_frag offset:0 atIndex:5];
-    [e setBytes:&ca1 length:sizeof ca1 atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (df2_fuse) {
+      const bool last = (l + 1u == df2_nL);
+      const Raw& nw = last ? df2_norm : df2_L[l + 1u].attn_norm;
+      Df2Conv1RmsArgs cra{H, df2_conv_gs, B, last ? 1u : 0u, last ? gamma : B, last ? 0u : 1u, 1u, df2_eps};
+      e = rc.op(last ? "df2.mc1_fnorm" : "df2.mc1_rms");
+      const id<MTLBuffer> bufs[8] = {df2_dn_out, df2_dyn, dl.mlp_conv_base.b, df2_h, nw.b, df2_h_norm, df2_frag, nil};
+      const NSUInteger offs[8] = {0, 0, dl.mlp_conv_base.off, 0, nw.off, 0, 0, 0};
+      bind_df2(e, k_df2_conv1_rms, bufs, offs, 8u, 7u, &cra, sizeof cra);
+      [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+      e = rc.op("df2.mc1");
+      const id<MTLBuffer> bufs[7] = {df2_dn_out, df2_dyn, dl.mlp_conv_base.b, df2_h, df2_h, df2_frag, nil};
+      const NSUInteger offs[7] = {0, 0, dl.mlp_conv_base.off, 0, 0, 0, 0};
+      bind_df2(e, k_df2_conv, bufs, offs, 7u, 6u, &ca1, sizeof ca1);
+      [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
   }
 
-  // Final norm on draft rows 1..gamma -> df2_frag [gamma, H]
-  struct { uint32_t H, row_off, write_f32, write_frag; float eps; } nra{H, 1u, 0u, 1u, df2_eps};
-  e = rc.op("df2.fnorm");
-  [e setComputePipelineState:k_df2_rms];
-  [e setBuffer:df2_h offset:0 atIndex:0];
-  [e setBuffer:df2_norm.b offset:df2_norm.off atIndex:1];
-  [e setBuffer:df2_h_norm offset:0 atIndex:2];
-  [e setBuffer:df2_frag offset:0 atIndex:3];
-  [e setBytes:&nra length:sizeof nra atIndex:4];
-  [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  if (!df2_fuse) {
+    // Final norm on draft rows 1..gamma -> df2_frag [gamma, H]
+    struct { uint32_t H, row_off, write_f32, write_frag; float eps; } nra{H, 1u, 0u, 1u, df2_eps};
+    e = rc.op("df2.fnorm");
+    const id<MTLBuffer> bufs[5] = {df2_h, df2_norm.b, df2_h_norm, df2_frag, nil};
+    const NSUInteger offs[5] = {0, df2_norm.off, 0, 0, 0};
+    bind_df2(e, k_df2_rms, bufs, offs, 5u, 4u, &nra, sizeof nra);
+    [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
 
   const Lin* head = has_draft_head ? &mtp_head : &lm_head;
   mm(rc, "df2.head", *head, df2_frag, logits, gamma);
   const bool mapped = (head == &mtp_head) && has_sub_head;
   if (df2_has_sel) {
-    mm(rc, "df2.hsel", df2_sel_hproj, df2_frag, df2_hsel, gamma);
-    struct { uint32_t V_valid, V_pad, mapped; } tka{head->N, head->N, mapped ? 1u : 0u};
+    const uint32_t n_blk = (head->N <= 32768u) ? 16u : 64u;
+    struct { uint32_t V_valid, V_pad, mapped, n_blk; } tka{head->N, head->N, mapped ? 1u : 0u, n_blk};
     e = rc.op("df2.tk1");
-    [e setComputePipelineState:k_df2_topk16_p1];
-    [e setBuffer:logits offset:0 atIndex:0];
-    [e setBuffer:df2_pv offset:0 atIndex:1];
-    [e setBuffer:df2_pi offset:0 atIndex:2];
-    [e setBytes:&tka length:sizeof tka atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(gamma, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    {
+      const id<MTLBuffer> bufs[4] = {logits, df2_pv, df2_pi, nil};
+      bind_df2(e, k_df2_topk16_p1, bufs, nullptr, 4u, 3u, &tka, sizeof tka);
+    }
+    [e dispatchThreadgroups:MTLSizeMake(gamma, n_blk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    // df2.hsel reads df2_frag (ready before df2.head) and writes df2_hsel; overlaps df2.tk1 with no barrier.
+    mm(rc, "df2.hsel", df2_sel_hproj, df2_frag, df2_hsel, gamma, 0, 0, 0, nil, 0, 1.0f, !df2_fuse);
 
     e = rc.op("df2.tk2");
-    [e setComputePipelineState:k_df2_topk16_p2];
-    [e setBuffer:df2_pv offset:0 atIndex:0];
-    [e setBuffer:df2_pi offset:0 atIndex:1];
-    [e setBuffer:df2_tv offset:0 atIndex:2];
-    [e setBuffer:df2_ti offset:0 atIndex:3];
-    [e setBuffer:(mapped ? sub_ids.b : df2_ti) offset:(mapped ? sub_ids.off : 0) atIndex:4];
-    [e setBytes:&tka length:sizeof tka atIndex:5];
+    {
+      const id<MTLBuffer> bufs[6] = {df2_pv, df2_pi, df2_tv, df2_ti, (mapped ? sub_ids.b : df2_ti), nil};
+      const NSUInteger offs[6] = {0, 0, 0, 0, (mapped ? sub_ids.off : 0), 0};
+      bind_df2(e, k_df2_topk16_p2, bufs, offs, 6u, 5u, &tka, sizeof tka);
+    }
     [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     const float inv_t = temp > 0.0f ? (1.0f / temp) : -1.0f;
@@ -1847,15 +1873,11 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma) {
     struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint32_t coupled; float scale; } sa{
         gamma, anchor_tok, df2_ctx_pos + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale};
     e = rc.op("df2.sel");
-    [e setComputePipelineState:k_df2_select];
-    [e setBuffer:df2_tv offset:0 atIndex:0];
-    [e setBuffer:df2_ti offset:0 atIndex:1];
-    [e setBuffer:df2_hsel offset:0 atIndex:2];
-    [e setBuffer:df2_sel_pred_cb.b offset:df2_sel_pred_cb.off atIndex:3];
-    [e setBuffer:df2_sel_succ_cb.b offset:df2_sel_succ_cb.off atIndex:4];
-    [e setBuffer:amax_i offset:0 atIndex:5];
-    [e setBytes:&sa length:sizeof sa atIndex:6];
-    [e setBuffer:df2_sel_dbg offset:0 atIndex:7];
+    {
+      const id<MTLBuffer> bufs[8] = {df2_tv, df2_ti, df2_hsel, df2_sel_pred_cb.b, df2_sel_succ_cb.b, amax_i, nil, df2_sel_dbg};
+      const NSUInteger offs[8] = {0, 0, 0, df2_sel_pred_cb.off, df2_sel_succ_cb.off, 0, 0, 0};
+      bind_df2(e, k_df2_select, bufs, offs, 8u, 6u, &sa, sizeof sa);
+    }
     [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }

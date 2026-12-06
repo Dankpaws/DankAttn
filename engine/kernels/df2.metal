@@ -64,6 +64,46 @@ kernel void df2_embed(device const bfloat* emb [[buffer(0)]],
   for (uint c = tid; c < a.H; c += tpg) dst[c] = float(src[c]);
 }
 
+// 3b. Fused df2_embed + layer-0 RMSNorm (bit-identical to df2_embed followed by df2_rms).
+// Grid: (B, 1, 1), TG: 256 threads.
+struct Df2EmbRmsArgs { uint H; float eps; };
+kernel void df2_embed_rms(device const bfloat* emb [[buffer(0)]],
+                          device const uint* ids [[buffer(1)]],
+                          device const float* norm_w [[buffer(2)]],
+                          device float* out_h [[buffer(3)]],
+                          device float* out_f32 [[buffer(4)]],
+                          device bfloat* out_frag [[buffer(5)]],
+                          constant Df2EmbRmsArgs& a [[buffer(6)]],
+                          uint r [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint tpg [[threads_per_threadgroup]]) {
+  device const bfloat* src = emb + size_t(ids[r]) * a.H;
+  device float* dst = out_h + size_t(r) * a.H;
+  threadgroup float sm[8];
+  float s2 = 0.0f;
+  for (uint c = tid; c < a.H; c += tpg) {
+    const float v = float(src[c]);
+    dst[c] = v;
+    s2 += v * v;
+  }
+  s2 = simd_sum(s2);
+  if ((tid & 31u) == 0u) sm[tid >> 5] = s2;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float tot = 0.0f;
+    for (uint i = 0u; i < 8u; i++) tot += sm[i];
+    sm[0] = rsqrt(tot / float(a.H) + a.eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = sm[0];
+  device float* yr = out_f32 + size_t(r) * a.H;
+  for (uint c = tid; c < a.H; c += tpg) {
+    const float v = float(bfloat(dst[c] * inv * norm_w[c]));
+    yr[c] = v;
+    out_frag[frag_off(r, c, a.H)] = bfloat(v);
+  }
+}
+
 // 4. Qwen3 RMSNorm (w[c], not 1 + w[c]) writing optional f32 and/or bf16 frag.
 // Grid: (M, 1, 1), TG: 256 threads.
 struct Df2RmsArgs { uint H, row_off, write_f32, write_frag; float eps; };
@@ -127,6 +167,62 @@ kernel void df2_conv(device const float* x [[buffer(0)]],
     const float y = (b0[c] + dr[g]) * v0 + (b1[c] + dr[G + g]) * v1;
     if (a.stage == 0u) out_frag[frag_off(r, c, a.H)] = bfloat(y);
     else yr[c] = rr[c] + y;
+  }
+}
+
+// 5b. Fused stage-1 conv + residual add + next RMSNorm (bit-identical to df2_conv(stage=1) followed by df2_rms).
+// Supports both full-block norms (rms_row_off=0, rms_rows=B) and final norm (rms_row_off=1, rms_rows=gamma).
+// Grid: (B, 1, 1), TG: 256 threads.
+struct Df2Conv1RmsArgs { uint H, group_size, B, rms_row_off, rms_rows, write_f32, write_frag; float eps; };
+kernel void df2_conv1_rms(device const float* x [[buffer(0)]],
+                          device const float* dyn [[buffer(1)]],
+                          device const float* base [[buffer(2)]],
+                          device float* h_io [[buffer(3)]],
+                          device const float* norm_w [[buffer(4)]],
+                          device float* y_f32 [[buffer(5)]],
+                          device bfloat* y_frag [[buffer(6)]],
+                          constant Df2Conv1RmsArgs& a [[buffer(7)]],
+                          uint r [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint tpg [[threads_per_threadgroup]]) {
+  const uint G = a.H / a.group_size;
+  const uint dyn_stride = 4u * G;
+  const uint r_blk = r % a.B;
+  device const float* dr = dyn + size_t(r) * dyn_stride + 2u * G;
+  device const float* b0 = base + 2u * a.H;
+  device const float* b1 = b0 + a.H;
+  device const float* x0 = x + size_t(r) * a.H;
+  device const float* x1 = (r_blk > 0u) ? (x + size_t(r - 1u) * a.H) : x0;
+  device float* hr = h_io + size_t(r) * a.H;
+
+  threadgroup float sm[8];
+  float s2 = 0.0f;
+  for (uint c = tid; c < a.H; c += tpg) {
+    const uint g = c / a.group_size;
+    const float v0 = x0[c];
+    const float v1 = (r_blk > 0u) ? x1[c] : 0.0f;
+    const float y = (b0[c] + dr[g]) * v0 + (b1[c] + dr[G + g]) * v1;
+    const float hv = hr[c] + y;
+    hr[c] = hv;
+    s2 += hv * hv;
+  }
+  if (r < a.rms_row_off || r >= a.rms_row_off + a.rms_rows) return;
+  s2 = simd_sum(s2);
+  if ((tid & 31u) == 0u) sm[tid >> 5] = s2;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float tot = 0.0f;
+    for (uint i = 0u; i < 8u; i++) tot += sm[i];
+    sm[0] = rsqrt(tot / float(a.H) + a.eps);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = sm[0];
+  const uint out_r = r - a.rms_row_off;
+  device float* yr = y_f32 + size_t(out_r) * a.H;
+  for (uint c = tid; c < a.H; c += tpg) {
+    const float v = float(bfloat(hr[c] * inv * norm_w[c]));
+    if (a.write_f32) yr[c] = v;
+    if (a.write_frag) y_frag[frag_off(out_r, c, a.H)] = bfloat(v);
   }
 }
 
@@ -414,8 +510,8 @@ kernel void df2_attn_reduce(device const float* part_out [[buffer(0)]],
   out_frag[frag_off(row, k0 + 3u, K_tot)] = bfloat(out4.w);
 }
 
-// 9a. Exact Top-16 over V_valid logits (Stage 1: Grid (rows, 64, 1), TG 256).
-struct Df2TopkArgs { uint V_valid, V_pad, mapped; };
+// 9a. Exact Top-16 over V_valid logits (Stage 1: Grid (rows, n_blk, 1), TG 256).
+struct Df2TopkArgs { uint V_valid, V_pad, mapped, n_blk; };
 kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
                           device float* part_v [[buffer(1)]],
                           device uint* part_i [[buffer(2)]],
@@ -424,7 +520,7 @@ kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
                           uint tid [[thread_index_in_threadgroup]]) {
   const uint row = tg.x, blk = tg.y;
   device const float* lr = logits + size_t(row) * a.V_pad;
-  const uint stride = 64u * 256u;
+  const uint stride = a.n_blk * 256u;
   float lv[16];
   uint li[16];
   uint n = 0u;
@@ -435,7 +531,7 @@ kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
   }
   threadgroup float sm_v[8];
   threadgroup uint sm_i[8];
-  const size_t out_base = (size_t(row) * 64u + blk) * 16u;
+  const size_t out_base = (size_t(row) * a.n_blk + blk) * 16u;
   for (uint k = 0u; k < 16u; k++) {
     float bv = -1e30f; uint bi = 0xFFFFFFFFu; uint bj = 16u;
     for (uint j = 0u; j < n; j++) {
@@ -463,7 +559,7 @@ kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
   }
 }
 
-// 9b. Exact Top-16 Stage 2: merge 64 x 16 = 1024 partials -> [rows, 16] (maps through sub_ids if mapped).
+// 9b. Exact Top-16 Stage 2: merge n_blk x 16 partials -> [rows, 16] (maps through sub_ids if mapped).
 kernel void df2_topk16_p2(device const float* part_v [[buffer(0)]],
                           device const uint* part_i [[buffer(1)]],
                           device float* top_v [[buffer(2)]],
@@ -472,20 +568,22 @@ kernel void df2_topk16_p2(device const float* part_v [[buffer(0)]],
                           constant Df2TopkArgs& a [[buffer(5)]],
                           uint row [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
-  const size_t in_base = size_t(row) * 1024u;
+  const uint n_in = a.n_blk * 16u;
+  const size_t in_base = size_t(row) * n_in;
   float lv[4];
   uint li[4];
-  for (uint j = 0u; j < 4u; j++) {
-    const uint idx = j * 256u + tid;
-    lv[j] = part_v[in_base + idx];
-    li[j] = part_i[in_base + idx];
+  uint n = 0u;
+  for (uint idx = tid; idx < n_in && n < 4u; idx += 256u) {
+    lv[n] = part_v[in_base + idx];
+    li[n] = part_i[in_base + idx];
+    n++;
   }
   threadgroup float sm_v[8];
   threadgroup uint sm_i[8];
   const size_t out_base = size_t(row) * 16u;
   for (uint k = 0u; k < 16u; k++) {
     float bv = -1e30f; uint bi = 0xFFFFFFFFu; uint bj = 4u;
-    for (uint j = 0u; j < 4u; j++) {
+    for (uint j = 0u; j < n; j++) {
       if (lv[j] > bv || (lv[j] == bv && li[j] < bi)) { bv = lv[j]; bi = li[j]; bj = j; }
     }
     float sv = bv; uint si = bi;
@@ -506,7 +604,7 @@ kernel void df2_topk16_p2(device const float* part_v [[buffer(0)]],
       top_i[out_base + k] = (a.mapped && fi < a.V_valid) ? sub_ids[fi] : fi;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (bj < 4u && bi == sm_i[0]) lv[bj] = -1e30f;
+    if (bj < n && bi == sm_i[0]) lv[bj] = -1e30f;
   }
 }
 
@@ -544,7 +642,10 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
                        constant Df2SelArgs& a [[buffer(6)]],
                        device float* sel_dbg [[buffer(7)]],  // [p][17]: 16 selector scores, then the pick
                        uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float sm[8];
+  // 8 simdgroups process 8 candidates in parallel (2 iterations for 16 candidates); each lane handles 8 dims via bfloat4.
+  const uint sg = tid >> 5;
+  const uint lane = tid & 31u;
+  const uint d0 = lane * 8u;
   threadgroup float scores[16];
   threadgroup uint prev_tok;
   if (tid == 0u) prev_tok = a.anchor_tok;
@@ -553,22 +654,22 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
   const float inv_cap = (a.softcap > 0.0f) ? (1.0f / a.softcap) : 0.0f;
   for (uint p = 0u; p < a.gamma; p++) {
     const uint pt = prev_tok;
-    const float ph = float(pred_cb[size_t(pt) * 256u + tid]) * h_sel[size_t(p) * 256u + tid];
-    for (uint k = 0u; k < 16u; k++) {
+    device const bfloat4* pr = (device const bfloat4*)(pred_cb + size_t(pt) * 256u + d0);
+    device const float4* hs = (device const float4*)(h_sel + size_t(p) * 256u + d0);
+    const float4 ph0 = float4(pr[0]) * hs[0];
+    const float4 ph1 = float4(pr[1]) * hs[1];
+    for (uint it = 0u; it < 2u; it++) {
+      const uint k = sg + it * 8u;
       const uint cid = cand_ids[size_t(p) * 16u + k];
-      float prod = ph * float(succ_cb[size_t(cid) * 256u + tid]);
-      prod = simd_sum(prod);
-      if ((tid & 31u) == 0u) sm[tid >> 5] = prod;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid == 0u) {
-        float dot = 0.0f;
-        for (uint s = 0u; s < 8u; s++) dot += sm[s];
-        float sc = unary[size_t(p) * 16u + k] + dot;
+      device const bfloat4* sr = (device const bfloat4*)(succ_cb + size_t(cid) * 256u + d0);
+      const float prod = simd_sum(dot(ph0, float4(sr[0])) + dot(ph1, float4(sr[1])));
+      if (lane == 0u) {
+        float sc = unary[size_t(p) * 16u + k] + prod;
         if (a.softcap > 0.0f) sc = tanh(sc * inv_cap) * a.softcap;
         scores[k] = sc;
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
       float mx = -1e30f;
       uint pick = 0u;

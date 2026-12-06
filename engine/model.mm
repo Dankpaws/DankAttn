@@ -767,6 +767,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         l.gs = [t[@"gs"] unsignedIntValue];
         l.experts = 1;
         pick_split(l.N, l.K, l.gs, 1, big_gpu, l.sgs, l.ksplit);
+        // Small DFlash2 projections (N <= 4096) avoid split-K atomic join overhead with ksplit=1, sgs=8.
+        if (big_gpu && l.N <= 4096u && (l.K / l.gs) >= 8u && (l.K / l.gs) % 8u == 0u) {
+          l.ksplit = 1u;
+          l.sgs = 8u;
+        }
         return l;
       };
       auto draw = [&](const std::string& name) {
@@ -812,8 +817,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_df2_tap_mean = C.pipe(df2s, "df2_tap_mean");
       k_df2_cat_taps = C.pipe(df2s, "df2_cat_taps");
       k_df2_embed = C.pipe(df2s, "df2_embed");
+      k_df2_embed_rms = C.pipe(df2s, "df2_embed_rms");
       k_df2_rms = C.pipe(df2s, "df2_rms");
       k_df2_conv = C.pipe(df2s, "df2_conv");
+      k_df2_conv1_rms = C.pipe(df2s, "df2_conv1_rms");
       k_df2_kv_ctx = C.pipe(df2s, "df2_kv_ctx");
       k_df2_qkv_rope = C.pipe(df2s, "df2_qkv_rope");
       k_df2_attn = C.pipe(df2s, "df2_attn");

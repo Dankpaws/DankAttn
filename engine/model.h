@@ -337,9 +337,10 @@ struct Model {
   Raw df2_hidden_norm, df2_norm, df2_sel_pred_cb, df2_sel_succ_cb;
   std::vector<Df2Layer> df2_L;
   std::vector<id<MTLBuffer>> df2_files;
-  id<MTLComputePipelineState> k_df2_tap_mean = nil, k_df2_cat_taps = nil, k_df2_embed = nil, k_df2_rms = nil,
-      k_df2_conv = nil, k_df2_kv_ctx = nil, k_df2_qkv_rope = nil, k_df2_attn = nil, k_df2_attn_split = nil,
-      k_df2_attn_reduce = nil, k_df2_topk16_p1 = nil, k_df2_topk16_p2 = nil, k_df2_select = nil,
+  id<MTLComputePipelineState> k_df2_tap_mean = nil, k_df2_cat_taps = nil, k_df2_embed = nil, k_df2_embed_rms = nil,
+      k_df2_rms = nil, k_df2_conv = nil, k_df2_conv1_rms = nil, k_df2_kv_ctx = nil, k_df2_qkv_rope = nil,
+      k_df2_attn = nil, k_df2_attn_split = nil, k_df2_attn_reduce = nil, k_df2_topk16_p1 = nil,
+      k_df2_topk16_p2 = nil, k_df2_select = nil,
       k_mm_w4g64_epi3 = nil, k_mm_w4g128_epi3 = nil, k_mm_w8g64_epi3 = nil, k_mm_w8g128_epi3 = nil;
   id<MTLBuffer> df2_taps = nil, df2_taps_frag = nil, df2_ctx_h = nil, df2_frag = nil, df2_kv_ctx = nil,
       df2_ids = nil, df2_h = nil, df2_h_norm = nil, df2_dyn = nil, df2_qkv = nil, df2_Q = nil,
