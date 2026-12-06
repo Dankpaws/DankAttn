@@ -871,6 +871,82 @@ struct Mtl4Runtime {
     cur_slot = (cur_slot + 1u) % SLOTS;
   }
 
+  // Early-commit the current MTL4CommandBuffer, signal a CPU-visible MTLSharedEvent (without
+  // stalling the GPU!), and open the next command buffer ordered behind it on q4. Optionally
+  // writes a mid-step GPU timestamp at index 2 so verify vs commit+draft time can be split.
+  id<MTLComputeCommandEncoder> flush_and_signal(id<MTLSharedEvent> sev, uint64_t val, bool record_mid_ts = false) {
+    if (!enabled || cb_idx + 1u >= MAX_CBS) return (id<MTLComputeCommandEncoder>)proxy;
+    StepSlot& sl = slots[cur_slot];
+    const bool ab = proxy->_auto_barrier;
+    prof_end_op();
+    if (record_mid_ts && ts_step_active && cur_enc && !prof_active) {
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ts_heap atIndex:2];
+    }
+    [proxy endEncoding];
+    [sl.cbs[cb_idx] endCommandBuffer];
+    fb_commit(sl.cbs[cb_idx]);
+    const uint64_t mid = ++gpu_ev_val;
+    [q4 signalEvent:gpu_ev value:mid];
+    [q4 signalEvent:sev value:val];
+    [q4 waitForEvent:gpu_ev value:mid];
+    cb_idx++;
+    if (cb_idx > sl.max_used_cb) sl.max_used_cb = cb_idx;
+    [sl.cbs[cb_idx] beginCommandBufferWithAllocator:sl.allocs[cb_idx]];
+    cur_enc = [sl.cbs[cb_idx] computeCommandEncoder];
+    proxy->_enc = cur_enc;
+    proxy->_auto_barrier = ab;
+    [proxy resetState];
+    return (id<MTLComputeCommandEncoder>)proxy;
+  }
+
+  // Commit the final command buffer of a step and signal `ev` without waiting yet; pair with wait_deferred().
+  uint64_t commit_deferred(uint64_t& out_fb_upto) {
+    StepSlot& sl = slots[cur_slot];
+    prof_end_op();
+    if (ts_step_active && cur_enc) {
+      [cur_enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:ts_heap atIndex:1];
+    }
+    [proxy endEncoding];
+    cur_enc = nil;
+    [sl.cbs[cb_idx] endCommandBuffer];
+    fb_commit(sl.cbs[cb_idx]);
+    out_fb_upto = fb_sent_n.load(std::memory_order_relaxed);
+    const uint64_t target = ++ev_val;
+    [q4 signalEvent:ev value:target];
+    return target;
+  }
+
+  void wait_deferred(uint64_t target, uint64_t fb_upto, double* out_tot_ms = nullptr, double* out_mid_ms = nullptr) {
+    wait_event(target);
+    // The verify CB finished ~1.2 ms ago (before df2_draft), so waiting on fb_upto-1 checks verify's feedback
+    // immediately without stalling the critical path for the draft CB's async feedback thread; the draft CB's
+    // feedback is checked on the next round before any subsequent tokens are streamed.
+    static const bool fb_defer = !(getenv("OPUS_FB_DEFER") && atoi(getenv("OPUS_FB_DEFER")) == 0);
+    const uint64_t wait_upto = (fb_defer && fb_level == 0 && fb_upto > 0) ? (fb_upto - 1u) : fb_upto;
+    fb_wait_reported(wait_upto);
+    for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;
+    pending_async = false;
+    fb_finish(fb_level > 0 ? dankattn::host_now() : 0.0);
+    double tot_ms = 0.0;
+    if (ts_step_active && ts_heap) {
+      NSData* d = [ts_heap resolveCounterRange:NSMakeRange(0, out_mid_ms ? 3 : 2)];
+      if (d && d.length >= (out_mid_ms ? 3u : 2u) * sizeof(MTL4TimestampHeapEntry)) {
+        const MTL4TimestampHeapEntry* ts = (const MTL4TimestampHeapEntry*)d.bytes;
+        if (ts[0].timestamp > 0 && ts[1].timestamp >= ts[0].timestamp)
+          tot_ms = double(ts[1].timestamp - ts[0].timestamp) * ts_ms_per_tick;
+        if (out_mid_ms && ts[0].timestamp > 0 && ts[2].timestamp >= ts[0].timestamp && ts[1].timestamp > ts[0].timestamp) {
+          const double frac = double(ts[2].timestamp - ts[0].timestamp) / double(ts[1].timestamp - ts[0].timestamp);
+          *out_mid_ms = tot_ms * std::min(1.0, std::max(0.0, frac));
+        }
+      }
+    }
+    if (tot_ms <= 0.0) {
+      const double fs0 = fb_step_s0.load(std::memory_order_acquire), fe1 = fb_step_e1.load(std::memory_order_acquire);
+      if (fs0 < 1e299 && fe1 >= fs0) tot_ms = (fe1 - fs0) * 1e3;
+    }
+    if (out_tot_ms) *out_tot_ms = tot_ms;
+  }
+
   void commit_and_wait(double* out_gpu_ms = nullptr) {
     StepSlot& sl = slots[cur_slot];
     prof_end_op();

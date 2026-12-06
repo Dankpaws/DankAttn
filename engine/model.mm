@@ -458,6 +458,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   const std::map<std::string, std::string> gdn_defs =
       gdn_silu ? std::map<std::string, std::string>{{"GDN_GATE_SILU", "1"}} : std::map<std::string, std::string>{};
   k_gdn = C.pipe(ops, "gdn_step", gdn_defs);
+  k_gdn_acc = C.pipe(ops, "gdn_step_acc", gdn_defs);
   if (dense) k_ffn_act = C.pipe(ops, "ffn_act");
   k_embed = C.pipe(ops, "embed");
   k_argmax = C.pipe(ops, "argmax_rows");
@@ -482,6 +483,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_comb = C.pipe(ops, "moe_combine");
   k_ple_gate = C.pipe(ops, "ple_gate");
   k_ple_conv = C.pipe(ops, "ple_conv");
+  k_ple_conv_acc = C.pipe(ops, "ple_conv_acc");
   k_attn_prep = C.pipe(at, "attn_prep");
   k_attn_blocks = C.pipe(at, "attn_blocks");
   k_qsa = C.pipe(at, "qsa_select");
@@ -814,6 +816,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         dl.v_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
       }
       const std::string df2s = mtl::slurp(kdir + "df2.metal");
+      k_df2_gpu_accept = C.pipe(df2s, "df2_gpu_accept");
       k_df2_tap_mean = C.pipe(df2s, "df2_tap_mean");
       k_df2_cat_taps = C.pipe(df2s, "df2_cat_taps");
       k_df2_embed = C.pipe(df2s, "df2_embed");
@@ -837,6 +840,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_mm_w8g128_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"EPI", "3"}}));
       const size_t n_taps = df2_target_layers.size();
       const size_t B = df2_block;
+      df2_gpu_acc = C.buf(128);
+      df2_acc_ev = [C.dev newSharedEvent];
       df2_taps = C.buf(n_taps * size_t(MP) * H * 4);
       df2_taps_frag = C.buf(size_t((MP + 15) / 16 * 16) * n_taps * H * 2);
       df2_ctx_h = C.buf(size_t(MP) * H * 4);

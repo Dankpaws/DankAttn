@@ -9,6 +9,31 @@ static inline uint frag_off(uint m, uint k, uint K) {
   return ((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i;
 }
 
+// 0. GPU-side exact acceptance + next-draft anchor setup (1 TG, 32 threads).
+// gpu_acc layout: [0]=a, [1]=j=a+1, [2]=nt=amax_i[a], [3]=new_df2_ctx_pos, [4..19]=g[0..MV-1].
+struct Df2AccArgs { uint E, B, df2_ctx_pos, df2_mask_id; };
+kernel void df2_gpu_accept(device const uint* v_ids [[buffer(0)]],
+                           device const uint* amax_i [[buffer(1)]],
+                           device uint* gpu_acc [[buffer(2)]],
+                           device uint* df2_ids [[buffer(3)]],
+                           constant Df2AccArgs& a [[buffer(4)]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  if (tid == 0u) {
+    const uint MV = a.E + 1u;
+    for (uint r = 0u; r < MV; r++) gpu_acc[4u + r] = amax_i[r];
+    uint acc = 0u;
+    while (acc < a.E && v_ids[acc + 1u] == amax_i[acc]) acc++;
+    const uint j = acc + 1u;
+    const uint nt = amax_i[acc];
+    gpu_acc[0] = acc;
+    gpu_acc[1] = j;
+    gpu_acc[2] = nt;
+    gpu_acc[3] = a.df2_ctx_pos + j;
+    df2_ids[0] = nt;
+    for (uint i = 1u; i < a.B; i++) df2_ids[i] = a.df2_mask_id;
+  }
+}
+
 // 1. Capture completed target layer residual averaged over HC streams: taps[tap_idx, row0+r, c] = mean_s(h[r, s, c]).
 // Grid: (M, 1, 1), TG: 256 threads.
 struct Df2TapArgs { uint H, HC, MP, tap_idx, row0; };
@@ -31,13 +56,15 @@ kernel void df2_tap_mean(device const float* h [[buffer(0)]],
 
 // 2. Concatenate N_TAPS captured target layers into bf16 matmul fragment [n_commit, N_TAPS * H] for df2.fc.
 // Grid: (n_commit, 1, 1), TG: 256 threads.
-struct Df2CatArgs { uint H, MP, n_taps, row0; };
+struct Df2CatArgs { uint H, MP, n_taps, row0, use_acc; };
 kernel void df2_cat_taps(device const float* taps [[buffer(0)]],
                          device bfloat* out_frag [[buffer(1)]],
                          constant Df2CatArgs& a [[buffer(2)]],
+                         device const uint* gpu_acc [[buffer(3)]],
                          uint r [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint tpg [[threads_per_threadgroup]]) {
+  if (a.use_acc && r >= gpu_acc[1]) return;
   const uint K = a.n_taps * a.H;
   const uint src_r = a.row0 + r;
   for (uint t = 0u; t < a.n_taps; t++) {
@@ -106,15 +133,17 @@ kernel void df2_embed_rms(device const bfloat* emb [[buffer(0)]],
 
 // 4. Qwen3 RMSNorm (w[c], not 1 + w[c]) writing optional f32 and/or bf16 frag.
 // Grid: (M, 1, 1), TG: 256 threads.
-struct Df2RmsArgs { uint H, row_off, write_f32, write_frag; float eps; };
+struct Df2RmsArgs { uint H, row_off, write_f32, write_frag; float eps; uint use_acc; };
 kernel void df2_rms(device const float* x [[buffer(0)]],
                     device const float* w [[buffer(1)]],
                     device float* y_f32 [[buffer(2)]],
                     device bfloat* y_frag [[buffer(3)]],
                     constant Df2RmsArgs& a [[buffer(4)]],
+                    device const uint* gpu_acc [[buffer(5)]],
                     uint r [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]],
                     uint tpg [[threads_per_threadgroup]]) {
+  if (a.use_acc && r >= gpu_acc[1]) return;
   device const float* xr = x + size_t(a.row_off + r) * a.H;
   threadgroup float sm[8];
   float s2 = 0.0f;
@@ -228,15 +257,17 @@ kernel void df2_conv1_rms(device const float* x [[buffer(0)]],
 
 // 6. Context KV cache write: k_norm + NeoX RoPE -> ring buffer [cap, nkv, hd] (bf16).
 // Grid: (n_commit, nkv, 1), TG: 128 threads (hd == 128).
-struct Df2KvArgs { uint nkv, hd, pos0, cap; float eps, rope_theta; };
+struct Df2KvArgs { uint nkv, hd, pos0, cap; float eps, rope_theta; uint use_acc; };
 kernel void df2_kv_ctx(device const float* kv_ctx [[buffer(0)]],
                        device const float* k_norm [[buffer(1)]],
                        device bfloat* k_cache [[buffer(2)]],
                        device bfloat* v_cache [[buffer(3)]],
                        constant Df2KvArgs& a [[buffer(4)]],
+                       device const uint* gpu_acc [[buffer(5)]],
                        uint2 tg [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]]) {
   const uint row = tg.x, h = tg.y;
+  if (a.use_acc && row >= gpu_acc[1]) return;
   const uint kv_dim = a.nkv * a.hd;
   device const float* kr = kv_ctx + size_t(row) * (2u * kv_dim) + h * a.hd;
   device const float* vr = kv_ctx + size_t(row) * (2u * kv_dim) + kv_dim + h * a.hd;
@@ -266,7 +297,7 @@ kernel void df2_kv_ctx(device const float* kv_ctx [[buffer(0)]],
 
 // 7. Draft block QKV norm + NeoX RoPE -> Q [B, nh, hd] (f32), K_blk/V_blk [B, nkv, hd] (bf16).
 // Grid: (B, nh + nkv, 1), TG: 128 threads (hd == 128).
-struct Df2QkvArgs { uint nh, nkv, hd, pos0; float eps, rope_theta; };
+struct Df2QkvArgs { uint nh, nkv, hd, pos0; float eps, rope_theta; uint use_acc; };
 kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
                          device const float* q_norm [[buffer(1)]],
                          device const float* k_norm [[buffer(2)]],
@@ -274,9 +305,11 @@ kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
                          device bfloat* K_out [[buffer(4)]],
                          device bfloat* V_out [[buffer(5)]],
                          constant Df2QkvArgs& a [[buffer(6)]],
+                         device const uint* gpu_acc [[buffer(7)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
   const uint row = tg.x, idx = tg.y;
+  const uint pos0 = a.use_acc ? gpu_acc[3] : a.pos0;
   const uint q_dim = a.nh * a.hd, kv_dim = a.nkv * a.hd;
   const uint tot_dim = q_dim + 2u * kv_dim;
   const bool is_q = (idx < a.nh);
@@ -297,7 +330,7 @@ kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
 
   const uint half_d = a.hd >> 1;
   const uint d = tid % half_d;
-  const float freq = float(a.pos0 + row) * pow(a.rope_theta, -float(2u * d) / float(a.hd));
+  const float freq = float(pos0 + row) * pow(a.rope_theta, -float(2u * d) / float(a.hd));
   const float cs = cos(freq), sn = sin(freq);
   const float rot = (tid < half_d) ? (xn[d] * cs - xn[d + half_d] * sn)
                                    : (xn[d + half_d] * cs + xn[d] * sn);
@@ -312,7 +345,7 @@ kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
 
 // 8a. Non-causal SWA-2048 Block Attention (4 Q heads per TG, supports any G = nh/nkv divisible by 4).
 // Grid: (B, nh / 4, 1), TG: 128 threads (4 simdgroups).
-struct Df2AttnArgs { uint B, nh, nkv, hd, ctx_len, cap, window, n_splits; };
+struct Df2AttnArgs { uint B, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; };
 kernel void df2_attn(device const float4* Q [[buffer(0)]],
                      device const bfloat4* K_ctx [[buffer(1)]],
                      device const bfloat4* V_ctx [[buffer(2)]],
@@ -320,13 +353,15 @@ kernel void df2_attn(device const float4* Q [[buffer(0)]],
                      device const bfloat4* V_blk [[buffer(4)]],
                      device bfloat* out_frag [[buffer(5)]],
                      constant Df2AttnArgs& a [[buffer(6)]],
+                     device const uint* gpu_acc [[buffer(7)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]]) {
   const uint row = tg.x, qg = tg.y;
   const uint sg = tid >> 5, lane = tid & 31u;
   const uint h0 = qg * 4u;
   const uint kvh = h0 / (a.nh / a.nkv);
-  const uint q_abs = a.ctx_len + row;
+  const uint ctx_len = a.use_acc ? gpu_acc[3] : a.ctx_len;
+  const uint q_abs = ctx_len + row;
   const uint t_start = (q_abs + 1u > a.window) ? (q_abs + 1u - a.window) : 0u;
   const float scale = rsqrt(float(a.hd));
   const size_t q_base = size_t(row) * a.nh + h0;
@@ -340,7 +375,7 @@ kernel void df2_attn(device const float4* Q [[buffer(0)]],
   float m2 = -1e30f, l2 = 0.0f; float4 o2 = float4(0.0f);
   float m3 = -1e30f, l3 = 0.0f; float4 o3 = float4(0.0f);
 
-  for (uint t = t_start + sg; t < a.ctx_len; t += 4u) {
+  for (uint t = t_start + sg; t < ctx_len; t += 4u) {
     const uint sl = t % a.cap;
     const size_t kv_off = (size_t(sl) * a.nkv + kvh) * 32u + lane;
     const float4 k4 = float4(K_ctx[kv_off]);
@@ -400,18 +435,20 @@ kernel void df2_attn_split(device const float4* Q [[buffer(0)]],
                            device const bfloat4* V_blk [[buffer(4)]],
                            device float* part_out [[buffer(5)]],
                            constant Df2AttnArgs& a [[buffer(6)]],
+                           device const uint* gpu_acc [[buffer(7)]],
                            uint3 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
   const uint row = tg.x, qg = tg.y, sp = tg.z;
   const uint sg = tid >> 5, lane = tid & 31u;
   const uint h0 = qg * 4u;
   const uint kvh = h0 / (a.nh / a.nkv);
-  const uint q_abs = a.ctx_len + row;
+  const uint ctx_len = a.use_acc ? gpu_acc[3] : a.ctx_len;
+  const uint q_abs = ctx_len + row;
   const uint t_start = (q_abs + 1u > a.window) ? (q_abs + 1u - a.window) : 0u;
-  const uint total_ctx = (a.ctx_len > t_start) ? (a.ctx_len - t_start) : 0u;
+  const uint total_ctx = (ctx_len > t_start) ? (ctx_len - t_start) : 0u;
   const uint chunk = (total_ctx + a.n_splits - 1u) / a.n_splits;
   const uint t0 = t_start + sp * chunk;
-  const uint t1 = min(a.ctx_len, t0 + chunk);
+  const uint t1 = min(ctx_len, t0 + chunk);
 
   const float scale = rsqrt(float(a.hd));
   const size_t q_base = size_t(row) * a.nh + h0;
@@ -632,7 +669,7 @@ static inline float df2_gumbel_target(uint s0, uint s1, uint pos, uint t) {
 
 // 10. DFlash2 Candidate Path Selector (rank=256, top_k=16, greedy + coupled Gumbel-max).
 // Grid: (1, 1, 1), TG: 256 threads.
-struct Df2SelArgs { uint gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint coupled; float scale; };
+struct Df2SelArgs { uint gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint coupled; float scale; uint use_acc; };
 kernel void df2_select(device const float* unary [[buffer(0)]],
                        device const uint* cand_ids [[buffer(1)]],
                        device const float* h_sel [[buffer(2)]],
@@ -641,6 +678,7 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
                        device uint* draft_out [[buffer(5)]],
                        constant Df2SelArgs& a [[buffer(6)]],
                        device float* sel_dbg [[buffer(7)]],  // [p][17]: 16 selector scores, then the pick
+                       device const uint* gpu_acc [[buffer(8)]],
                        uint tid [[thread_index_in_threadgroup]]) {
   // 8 simdgroups process 8 candidates in parallel (2 iterations for 16 candidates); each lane handles 8 dims via bfloat4.
   const uint sg = tid >> 5;
@@ -648,7 +686,8 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
   const uint d0 = lane * 8u;
   threadgroup float scores[16];
   threadgroup uint prev_tok;
-  if (tid == 0u) prev_tok = a.anchor_tok;
+  if (tid == 0u) prev_tok = a.use_acc ? gpu_acc[2] : a.anchor_tok;
+  const uint pos0 = a.use_acc ? (gpu_acc[3] + 1u) : a.pos0;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const float inv_cap = (a.softcap > 0.0f) ? (1.0f / a.softcap) : 0.0f;
@@ -676,8 +715,8 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
       if (a.inv_temp > 0.0f) {
         for (uint k = 0u; k < 16u; k++) {
           const uint ct = cand_ids[size_t(p) * 16u + k];
-          const float g = scores[k] * a.scale * a.inv_temp + (a.coupled ? df2_gumbel_target(a.seed0, a.seed1, a.pos0 + p, ct)
-                                                              : df2_gumbel(a.seed0, a.seed1, a.pos0 + p, ct));
+          const float g = scores[k] * a.scale * a.inv_temp + (a.coupled ? df2_gumbel_target(a.seed0, a.seed1, pos0 + p, ct)
+                                                              : df2_gumbel(a.seed0, a.seed1, pos0 + p, ct));
           if (g > mx) { mx = g; pick = k; }
         }
       } else {

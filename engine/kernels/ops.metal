@@ -428,6 +428,24 @@ kernel void gdn_step(device const float* y [[buffer(0)]],
   gdn_head(y, convh, convw, S, A_log, dt_bias, nw, of, a, a.M, a.conv_par, a.row0, g3.x, qs, ks, vs, zs, os, tmp, sc, t, sg, lane);
 }
 
+// GPU-predicated commit replay (mode 2): reads M = gpu_acc[1] (a + 1) from device memory.
+kernel void gdn_step_acc(device const float* y [[buffer(0)]],
+                         device float* convh [[buffer(1)]],
+                         device const float* convw [[buffer(2)]],
+                         device float* S [[buffer(3)]],
+                         device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
+                         device const float* nw [[buffer(6)]],
+                         device bfloat* of [[buffer(7)]],
+                         constant GdnArgs& a [[buffer(8)]],
+                         device const uint* gpu_acc [[buffer(9)]],
+                         uint3 g3 [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float qs[128], ks[128], vs[128], zs[128], os[128];
+  threadgroup float tmp[32];
+  threadgroup float sc[2];
+  gdn_head(y, convh, convw, S, A_log, dt_bias, nw, of, a, gpu_acc[1], a.conv_par, a.row0, g3.x, qs, ks, vs, zs, os, tmp, sc, t, sg, lane);
+}
+
 // gdn_step for every lane of a joint step in one dispatch: threadgroup (head, 0, lane). Lane k's rows
 // are rows row0.. of the layer input (split 1), its state, conv history and parity from the table.
 struct LaneGdn { device float* S; device float* convh; uint M, row0, conv_par, pad; };
@@ -850,6 +868,24 @@ kernel void ple_conv(device float* h [[buffer(0)]], device const float* gv [[buf
   if (a.mode == 1) return;
   for (uint j = 0; j < a.hist; j++) {
     const int src = int(a.M) - int(a.hist) + int(j);
+    hout[j * W + ch] = src < 0 ? hin[(int(a.hist) + src) * W + ch] : gvn[size_t(src) * W + ch];
+  }
+}
+
+// GPU-predicated PLE history commit (mode 2): reads M = gpu_acc[1] (a + 1) from device memory.
+kernel void ple_conv_acc(device float* h [[buffer(0)]], device const float* gv [[buffer(1)]],
+                         device const float* gvn [[buffer(2)]], device float* hist [[buffer(3)]],
+                         device const float* cw [[buffer(4)]], constant PleArgs& a [[buffer(5)]],
+                         device const uint* gpu_acc [[buffer(6)]],
+                         uint ch [[thread_position_in_grid]]) {
+  (void)h; (void)gv; (void)cw;
+  const uint W = a.H * a.HC;
+  if (ch >= W) return;
+  const uint M = gpu_acc[1];
+  device const float* hin = hist + a.par * a.hist * W;
+  device float* hout = hist + (1 - a.par) * a.hist * W;
+  for (uint j = 0; j < a.hist; j++) {
+    const int src = int(M) - int(a.hist) + int(j);
     hout[j * W + ch] = src < 0 ? hin[(int(a.hist) + src) * W + ch] : gvn[size_t(src) * W + ch];
   }
 }
