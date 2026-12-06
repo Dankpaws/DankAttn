@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Faster Qwen4 speculation
+- **One GPU sync per speculation round:** draft acceptance runs on the GPU, the commit is fused with the next draft, the verify command buffer is flushed earlier, and draft feedback is deferred.
+- **DFlash2 drafter:** fused embedding / conv1 + RMSNorm, parallel `df2.kv` / `hsel`, an 8-simdgroup `df2_select`, Metal 4 tables baked once.
+- **Conditional second DFlash2 pass** when the first is confident (`DANKATTN_DF2_CHAIN`, default on, threshold `DANKATTN_DF2_CHAIN_TH=0.55`), and drafters that tap the target's final layer.
+- Protocol v0.3, W4 pack, M5 Ultra: spec on `237.8 → 246.3 tok/s`, spec off `123.8 → 126.2 tok/s`, exact `110/110` at `T=0` and `T=1` (measured on these engine sources before the renames below, which change neither output nor speed; the run is not on bench.dankpaws.com yet).
+
 ### Easier to run
 - **`dankattn run <pack dir>`** runs any DankAttn pack; the engine comes from the pack's `manifest.json`. `dankattn pull <org>/<repo>` downloads any pack repo into `models/<repo>`, after which `dankattn run <repo>` works, so a new pack can be served before the CLI knows its name. With one model installed, `dankattn run` needs no name.
 - **`dankattn models`** lists the supported models, which are installed, and the profile each gets on this Mac; `doctor` shows the same and now includes Qwen4.

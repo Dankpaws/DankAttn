@@ -29,7 +29,7 @@ Mixed-precision quantization calibrated with importance-weighted clip search (`c
 
 - **Routed MoE experts (40 layers + MTP, 256 experts, top-8, `moe_inter=512`)**: DankAttn **W4-g64** (4-bit symmetric int4, group size 64, importance-calibrated clip-searched RTN)
 - **Dense projections (GDN, QSA, routers, shared experts, Hyper-Connections, `lm_head`)**: DankAttn **W8-g128** (`hc.up` at `g64`)
-- **Speculative drafters**: **`RadixArk/Qwen4-35B-A3B-Dflash2`** W4-g64 + selector overlay (`pack-df2-00.bin`, auto-selected by default via `DANKATTN_DRAFTER=auto|dflash2|mtp|none`) + native MTP (`pack-mtp-00.bin`), both paired with the **32K-token W4 sub draft head** (`pack-dh-00.bin`, 33 MB)
+- **Speculative drafters**: **`RadixArk/Qwen4-35B-A3B-Dflash2`** W4-g64 + selector overlay (`pack-df2-00.bin`, auto-selected by default via `DANKATTN_DRAFTER=auto|dflash2|mtp|none`; engines before 2026-12-06 read `OPUS_DRAFTER`) + native MTP (`pack-mtp-00.bin`), both paired with the **32K-token W4 sub draft head** (`pack-dh-00.bin`, 33 MB)
 - **Token embeddings (`embed_tokens`) & norms/vectors**: BF16 / f32
 - **PLE n-gram embedding table (~20.5B params, layer 2)**: **4-bit g32 affine** (`11.9 GiB` on SSD, mmapped with a 128 MB lock-free RAM row cache — **0 GiB wired GPU RAM**)
 - **KV caches**: runtime `kv8` on the 10 QSA layers (`10.75 KB/tok`)
@@ -75,7 +75,7 @@ Medians over 110 SPEED-Bench prompts at `T=1.0`, one request at a time; full run
 | Plain decode | **123.8 tok/s** | `122.5` at 1K context, `112.0` at 100K |
 | Prefill 8K / 32K / 100K | **8,193 / 7,993 / 7,518 tok/s** | |
 | 2 / 4 / 8 concurrent streams (aggregate) | **225.8 / 220.4 / 211.9 tok/s** | one decode slot; streams queue |
-| Native 1M context (`cap=1,048,576` + 4 × 32K lanes) | **~48 GiB total system wired** | `DANKATTN_KV8=1`, ~38 GiB headroom on a 96 GB Mac Studio |
+| Native 1M context (`cap=1,048,576` + 4 × 32K lanes) | **~48 GiB total system wired** | `DANKATTN_KV8=1` (`OPUS_KV8=1` before 2026-12-06), ~38 GiB headroom on a 96 GB Mac Studio |
 
 ## Attribution & License
 
