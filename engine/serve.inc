@@ -84,6 +84,7 @@ void set_sampling(qwen::Model& m, const Req& q) {
   m.sample_seed = q.seed;
   m.stop_ids = q.stops;
   m.tol_off = q.flags & 8;
+  m.lk.set_prediction(q.prediction);
 }
 
 // Bring m to a start of `prefix` without feeding: keep what it holds when that is a prefix, else resume
@@ -101,10 +102,11 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix) {
   return m.pos;
 }
 
-// Bring m to exactly `prefix` (no MTP). Returns the tokens reused.
-uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st) {
+// Bring m to exactly `prefix` (optionally with MTP pass). Returns the tokens reused.
+uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st, bool with_mtp = false) {
   const uint32_t reused = resume_to(m, prefix);
-  if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), false, st);
+  if (with_mtp) m.mtp_pos = m.pos;
+  if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), with_mtp, st);
   return reused;
 }
 
@@ -678,16 +680,20 @@ struct Server {
     qwen::Model& drv = *lanes[0];
     drv.set_vision({});
     set_sampling(drv, *g[0]);  // one setting for every row of a joint step
+    static const bool group_spec_env = !(getenv("DANKATTN_GROUP_SPEC") && atoi(getenv("DANKATTN_GROUP_SPEC")) == 0);
+    const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::MAXM) &&
+                          std::all_of(g.begin(), g.end(), [](const ReqP& q) { return (q->flags & 1) != 0; });
     qwen::SpecStats pst;
-    const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst);
+    const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst, use_spec);
     const double ms_prefix = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (uint32_t k = 1; k < N; k++) lanes[k]->fork_from(drv);
     const double ms_fork = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - ms_prefix;
     // each lane's own tail; its last row gives the first token
-    std::vector<uint32_t> x(N), n(N, 0);
+    std::vector<uint32_t> x(N), n(N, 0), acc_cnt(N, 0);
     std::vector<bool> on(N, true);
     std::vector<Think> th;
     std::vector<std::deque<uint32_t>> force(N);  // tokens fed and emitted in place of the model's
+    std::vector<std::vector<uint32_t>> acc(N);   // joint speculation: accepted pairs awaiting next round
     for (auto& q : g) th.emplace_back(*q);
     std::vector<float> pre_ms(N, 0);
     std::vector<qwen::Model*> L;
@@ -695,7 +701,12 @@ struct Server {
       qwen::Model& m = *lanes[k];
       if (k) set_sampling(m, *g[k]);
       qwen::SpecStats st;
-      x[k] = m.feed(std::vector<uint32_t>(g[k]->ids.begin() + P, g[k]->ids.end()), false, &st);
+      if (use_spec) m.mtp_pos = m.pos;
+      x[k] = m.feed(std::vector<uint32_t>(g[k]->ids.begin() + P, g[k]->ids.end()), use_spec, &st);
+      if (use_spec) {
+        memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
+        m.spec_level = 0;
+      }
       pre_ms[k] = float(st.prefill_ms + (k ? 0 : pst.prefill_ms));
       L.push_back(&m);
     }
@@ -719,11 +730,51 @@ struct Server {
     }
     auto finish_lane = [&](uint32_t k) {
       const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-      end(*g[k], k ? uint32_t(P) : reused, n[k], steps, 0, pre_ms[k], wall, n[k] >= max_new[k]);
+      end(*g[k], k ? uint32_t(P) : reused, n[k], steps, acc_cnt[k], pre_ms[k], wall, n[k] >= max_new[k]);
       total += n[k];
     };
     for (uint32_t k = 0; k < N; k++) if (!on[k]) finish_lane(k);
+    bool spec_active = use_spec;
     for (;;) {
+      bool any_live = false, any_force = false;
+      for (uint32_t k = 0; k < N; k++) {
+        if (on[k]) {
+          any_live = true;
+          if (!force[k].empty()) any_force = true;
+        }
+      }
+      if (!any_live) break;
+      if (spec_active && !any_force) {
+        std::vector<std::vector<uint32_t>> out(N);
+        std::function<uint32_t(uint32_t, const std::vector<uint32_t>&)> cut = [&](uint32_t k, const std::vector<uint32_t>& e) {
+          Think tk_c = th[k];
+          uint32_t nk = n[k];
+          for (uint32_t j = 0; j < e.size(); j++)
+            if (stop_tok(k, e[j]) || tk_c.spent(e[j]) || ++nk >= max_new[k] || g[k]->cancel) return j + 1;
+          return uint32_t(e.size());
+        };
+        drv.spec_lanes_round(drv, L, x, acc, out, on, UINT32_MAX, nullptr, &cut);
+        steps++;
+        std::vector<uint32_t> done;
+        {
+          std::lock_guard<std::mutex> lk(out_mu);
+          for (uint32_t k = 0; k < N; k++) {
+            if (!on[k] || out[k].empty()) continue;
+            acc_cnt[k] += uint32_t(out[k].size()) - 1;
+            for (uint32_t t : out[k]) {
+              x[k] = t;
+              put(g[k]->rid, t);
+              if (th[k].spent(t)) force[k].assign(g[k]->force.begin(), g[k]->force.end());
+              if ((force[k].empty() && stop_tok(k, t)) || ++n[k] >= max_new[k] || g[k]->cancel) on[k] = false;
+            }
+            if (!on[k]) done.push_back(k);
+          }
+          flush();
+        }
+        for (uint32_t k : done) finish_lane(k);
+        continue;
+      }
+      spec_active = false;
       std::vector<qwen::Model*> act;
       std::vector<uint32_t> idx;
       std::vector<std::vector<uint32_t>> tk;
@@ -745,10 +796,10 @@ struct Server {
       for (uint32_t k : done) finish_lane(k);
     }
     const double ms_dec = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
-    fprintf(stderr, "dankattn: group %u x%u: shared prefix %zu (reused %u), prefix %.0f ms, fork %.0f ms, tails %.0f ms; "
+    fprintf(stderr, "dankattn: group %u x%u%s: shared prefix %zu (reused %u), prefix %.0f ms, fork %.0f ms, tails %.0f ms; "
                     "%zu tokens in %u joint steps, %.1f ms/step, decode %.1f tok/s aggregate, %.1f tok/s overall\n",
-            g[0]->grp0, N, P, reused, ms_prefix, ms_fork, ms_tails, total, steps, ms_dec / std::max(1u, steps),
-            total / std::max(1e-9, ms_dec * 1e-3),
+            g[0]->grp0, N, use_spec ? " (MTP spec)" : "", P, reused, ms_prefix, ms_fork, ms_tails, total, steps,
+            ms_dec / std::max(1u, steps), total / std::max(1e-9, ms_dec * 1e-3),
             total / std::max(1e-9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()));
   }
 

@@ -1,0 +1,414 @@
+"""2D Multi-Region Parallel Generation & Multi-Hole Infill for DankAttn (Qwen4 Split-KV/GDN Lanes).
+
+Exposes two non-1D endpoints on top of Qwen4's synchronized `start_group` lane forking
+(shared prefix prefilled once on Lane 0, KV + GDN state forked to Lanes 1..K-1, all K
+regions decoded simultaneously in lockstep via `forward_lanes`):
+
+  POST /v1/infill
+      In-place multi-hole code surgery. Pass `code` containing `[[EDIT:id]]` or `[[MASK:id]]`
+      markers plus optional per-hole `instructions`. All holes fill simultaneously and stream
+      over a 2D multi-cursor SSE protocol (`init`, `region_delta`, `region_done`, `done`),
+      then stitch cleanly back into the file.
+
+  POST /v1/parallel
+      Parallel multi-region / multi-file generation. Either pass explicit `regions`
+      (`[{"id": "parser.py", "spec": "..."}, ...]`) or omit `regions` for Auto-Skeleton mode
+      (fast 1-lane JSON contract -> K parallel forked writers).
+"""
+import asyncio, json, re, textwrap, time, uuid
+from fastapi import Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from engine_frontend import (
+    BadRequest, Splitter, Unavailable, bad_request, json_body, num, payload_too_large, unavailable,
+    PayloadTooLarge,
+)
+
+_HOLE_RE = re.compile(r"\[\[(?:EDIT|MASK):([A-Za-z0-9_.\-]+)\]\]")
+_FENCE_OPEN_RE = re.compile(r"^\s*```[A-Za-z0-9_+-]*\n")
+_FENCE_CLOSE_RE = re.compile(r"\n```\s*$")
+
+
+def _strip_fences(text: str) -> str:
+    s = _FENCE_OPEN_RE.sub("", text)
+    s = _FENCE_CLOSE_RE.sub("", s)
+    return s
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _extract_holes(code: str, holes_in):
+    """Return ordered list of {'id': str, 'instruction': str, 'marker': str}."""
+    found_markers = {}
+    ordered_ids = []
+    for m in _HOLE_RE.finditer(code):
+        hid = m.group(1)
+        if hid not in found_markers:
+            found_markers[hid] = m.group(0)
+            ordered_ids.append(hid)
+
+    if holes_in is None:
+        if not ordered_ids:
+            raise BadRequest("code must contain [[EDIT:id]] or [[MASK:id]] markers (or provide `holes`)")
+        return [{"id": hid, "instruction": "Implement this region cleanly to fit the surrounding code.", "marker": found_markers[hid]}
+                for hid in ordered_ids]
+
+    if not isinstance(holes_in, list) or not holes_in:
+        raise BadRequest("holes must be a non-empty list")
+
+    out = []
+    for i, h in enumerate(holes_in):
+        if isinstance(h, str):
+            hid, instr = h, "Implement this region cleanly to fit the surrounding code."
+        elif isinstance(h, dict):
+            hid = str(h.get("id") or f"hole_{i + 1}")
+            instr = str(h.get("instruction") or h.get("spec") or "Implement this region cleanly.")
+        else:
+            raise BadRequest("each hole must be an object {id, instruction} or string")
+        marker = found_markers.get(hid) or f"[[EDIT:{hid}]]"
+        out.append({"id": hid, "instruction": instr, "marker": marker})
+    return out
+
+
+def _normalize_block_indent(rep: str, target_indent: str) -> str:
+    """Normalize a generated infill block to `target_indent`, fixing dropped leading spaces on line 1."""
+    lines = rep.strip("\n").splitlines()
+    if not lines:
+        return ""
+    # Classic LLM quirk: line 1 starts at col 0 while lines 2+ are indented (e.g. by 4 spaces).
+    if len(lines) >= 2 and lines[0] and not lines[0][0].isspace():
+        other_indents = [len(ln) - len(ln.lstrip(" \t")) for ln in lines[1:] if ln.strip()]
+        if other_indents:
+            min_other = min(other_indents)
+            if min_other > 0:
+                lines[0] = (" " * min_other) + lines[0]
+    dedented = textwrap.dedent("\n".join(lines))
+    if not target_indent:
+        return dedented
+    return "\n".join((target_indent + ln) if ln.strip() else "" for ln in dedented.splitlines())
+
+
+def _stitch_code(code: str, holes: list[dict], filled: dict[str, str]) -> str:
+    out = code
+    for h in holes:
+        hid = h["id"]
+        if hid not in filled:
+            continue
+        raw = _strip_fences(filled[hid])
+        marker = h["marker"]
+        # Match full line containing marker so we preserve its exact leading whitespace
+        pat = re.compile(r"^([ \t]*)" + re.escape(marker) + r"[ \t]*$", re.M)
+        m = pat.search(out)
+        if m:
+            indent = m.group(1)
+            # If marker sits at col 0 directly under a `:` block header (Python), infer +4 spaces
+            if not indent:
+                prev_nl = out.rfind("\n", 0, m.start())
+                prev_prev_nl = out.rfind("\n", 0, prev_nl) if prev_nl > 0 else -1
+                prev_line = out[prev_prev_nl + 1:prev_nl] if prev_nl > 0 else ""
+                if prev_line.rstrip().endswith(":"):
+                    prev_indent = prev_line[:len(prev_line) - len(prev_line.lstrip(" \t"))]
+                    indent = prev_indent + "    "
+            rep = _normalize_block_indent(raw, indent)
+            out = out[:m.start()] + rep + out[m.end():]
+        else:
+            out = out.replace(marker, raw.rstrip("\n"), 1)
+    return out
+
+
+def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, model_id,
+                       think_end=None, no_spec=False):
+    """Attach /v1/infill and /v1/parallel routes to the FastAPI app."""
+
+    async def _run_group_stream(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
+                                thinkings: list[bool], max_new: int, temp: float, top_p: float,
+                                top_k: int, seed: int, init_payload: dict, stitch_fn=None):
+        K = len(region_meta)
+        loop = asyncio.get_running_loop()
+        merged_q: asyncio.Queue = asyncio.Queue()
+        splitters = [
+            Splitter(tok, thinkings[i], "</think>", ("<|im_end|>", "<|endoftext|>"), think_close_id=think_end)
+            for i in range(K)
+        ]
+        gid = next_gid_fn()
+        eids = []
+        t0 = time.monotonic()
+
+        def make_cb(idx: int):
+            def on_item(item):
+                loop.call_soon_threadsafe(merged_q.put_nowait, (idx, item))
+            return eng.metered(on_item)
+
+        def _submit_all():
+            out_ids = []
+            for idx in range(K):
+                grp = (gid, K, idx) if K > 1 else None
+                eid = eng.submit(
+                    prompts_ids[idx], max_new, not no_spec, temp, top_p, top_k,
+                    (seed + idx) & ((1 << 64) - 1), make_cb(idx), group=grp,
+                )
+                out_ids.append(eid)
+            return out_ids
+
+        try:
+            # Submit all K members back-to-back in one thread so they arrive in the same C++ queue drain
+            eids = await asyncio.to_thread(_submit_all)
+        except Unavailable as e:
+            for eid in eids:
+                eng.cancel(eid)
+            raise e
+
+        async def event_gen():
+            yield _sse("init", init_payload)
+            done_set = set()
+            tok_counts = [0] * K
+            texts = [""] * K
+            try:
+                while len(done_set) < K:
+                    if await request.is_disconnected():
+                        for eid in eids:
+                            eng.cancel(eid)
+                        return
+                    try:
+                        idx, item = await asyncio.wait_for(merged_q.get(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    if isinstance(item, int):
+                        tok_counts[idx] += 1
+                        _, d_content = splitters[idx].push(item)
+                        if d_content:
+                            texts[idx] += d_content
+                            yield _sse("region_delta", {
+                                "id": region_meta[idx]["id"],
+                                "index": idx,
+                                "delta": d_content,
+                            })
+                    elif isinstance(item, dict):
+                        if "error" in item:
+                            yield _sse("error", {"id": region_meta[idx]["id"], "index": idx, "error": item["error"]})
+                        done_set.add(idx)
+                        yield _sse("region_done", {
+                            "id": region_meta[idx]["id"],
+                            "index": idx,
+                            "tokens": tok_counts[idx],
+                            "text": _strip_fences(texts[idx]),
+                        })
+                wall_s = max(1e-6, time.monotonic() - t0)
+                total_toks = sum(tok_counts)
+                filled = {region_meta[i]["id"]: _strip_fences(texts[i]) for i in range(K)}
+                done_obj = {
+                    "regions": filled,
+                    "stats": {
+                        "lanes": K,
+                        "total_tokens": total_toks,
+                        "per_lane_tokens": tok_counts,
+                        "wall_s": round(wall_s, 3),
+                        "aggregate_tok_s": round(total_toks / wall_s, 1),
+                    },
+                }
+                if stitch_fn is not None:
+                    done_obj["code"] = stitch_fn(filled)
+                yield _sse("done", done_obj)
+            finally:
+                if len(done_set) < K:
+                    for eid in eids:
+                        eng.cancel(eid)
+
+        return event_gen()
+
+    async def _collect_group(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
+                             thinkings: list[bool], max_new: int, temp: float, top_p: float,
+                             top_k: int, seed: int, stitch_fn=None):
+        gen = await _run_group_stream(
+            request, region_meta, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, {}, stitch_fn,
+        )
+        final_obj = None
+        errors = []
+        async for chunk in gen:
+            if chunk.startswith("event: error\n"):
+                data_line = chunk.split("data: ", 1)[1].strip()
+                errors.append(json.loads(data_line).get("error", "unknown engine error"))
+            elif chunk.startswith("event: done\n"):
+                data_line = chunk.split("data: ", 1)[1].strip()
+                final_obj = json.loads(data_line)
+        if errors:
+            raise Unavailable("; ".join(errors))
+        return final_obj or {"regions": {}, "stats": {}}
+
+    @app.post("/v1/infill")
+    async def v1_infill(request: Request):
+        try:
+            body = await json_body(request)
+        except PayloadTooLarge as e:
+            return payload_too_large(str(e))
+        except BadRequest as e:
+            return bad_request(str(e))
+
+        code = body.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return bad_request("`code` must be a non-empty string containing [[EDIT:id]] or [[MASK:id]] markers")
+        try:
+            holes = _extract_holes(code, body.get("holes"))
+            max_lanes = max(1, int(max_lanes_fn()))
+            if len(holes) > max_lanes:
+                return bad_request(f"requested {len(holes)} parallel holes, but server has DANKATTN_LANES={max_lanes}")
+            max_new = num(body, "max_tokens", int, 512, 1, 16384)
+            temp = num(body, "temperature", float, 0.0, 0.0, 2.0)
+            top_p = num(body, "top_p", float, 1.0, 0.0, 1.0)
+            top_k = num(body, "top_k", int, 0, 0, 64)
+            seed = num(body, "seed", int, 42, 0, (1 << 63) - 1)
+        except BadRequest as e:
+            return bad_request(str(e))
+
+        global_instr = str(body.get("instructions") or "").strip()
+        effort = str(body.get("reasoning_effort") or "off")
+        stream = bool(body.get("stream", False))
+
+        # Shared prefix across ALL K lanes (prefilled once on Lane 0, forked via KV+GDN blit!)
+        hole_index = "\n".join(f"- {h['marker']}: {h['instruction']}" for h in holes)
+        shared_prefix = (
+            "You are a precision in-place code editor. Below is a source file with marked edit holes.\n"
+            + (f"Global instructions: {global_instr}\n" if global_instr else "")
+            + f"Edit holes:\n{hole_index}\n\n"
+            + f"Source file:\n```\n{code}\n```\n\n"
+        )
+
+        prompts_ids, thinkings = [], []
+        for h in holes:
+            user_msg = (
+                shared_prefix
+                + f"Task: Output ONLY the exact replacement code for {h['marker']} ({h['instruction']}). "
+                + "Preserve surrounding indentation. Do not include markdown fences, markers, or any other part of the file."
+            )
+            sub_body = {
+                "messages": [{"role": "user", "content": user_msg}],
+                "reasoning_effort": effort,
+            }
+            enc = encode_fn(sub_body)
+            ids, thinking = enc[0], enc[1]
+            prompts_ids.append(ids)
+            thinkings.append(thinking)
+
+        init_payload = {
+            "id": "infill-" + uuid.uuid4().hex[:12],
+            "model": model_id,
+            "code": code,
+            "holes": [{"id": h["id"], "marker": h["marker"], "instruction": h["instruction"], "index": i}
+                      for i, h in enumerate(holes)],
+        }
+        stitch_fn = lambda filled: _stitch_code(code, holes, filled)
+
+        try:
+            if stream:
+                gen = await _run_group_stream(
+                    request, holes, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload, stitch_fn,
+                )
+                return StreamingResponse(gen, media_type="text/event-stream")
+            res = await _collect_group(
+                request, holes, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, stitch_fn,
+            )
+            return JSONResponse({"id": init_payload["id"], "model": model_id, **res})
+        except Unavailable as e:
+            return unavailable(str(e))
+
+    @app.post("/v1/parallel")
+    async def v1_parallel(request: Request):
+        try:
+            body = await json_body(request)
+        except PayloadTooLarge as e:
+            return payload_too_large(str(e))
+        except BadRequest as e:
+            return bad_request(str(e))
+
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return bad_request("`prompt` must be a non-empty string")
+        try:
+            max_lanes = max(1, int(max_lanes_fn()))
+            max_new = num(body, "max_tokens", int, 768, 1, 16384)
+            temp = num(body, "temperature", float, 0.2, 0.0, 2.0)
+            top_p = num(body, "top_p", float, 0.95, 0.0, 1.0)
+            top_k = num(body, "top_k", int, 0, 0, 64)
+            seed = num(body, "seed", int, 42, 0, (1 << 63) - 1)
+            n_lanes = num(body, "lanes", int, min(4, max_lanes), 2, max_lanes)
+        except BadRequest as e:
+            return bad_request(str(e))
+
+        effort = str(body.get("reasoning_effort") or "off")
+        stream = bool(body.get("stream", False))
+        regions_in = body.get("regions")
+
+        regions = []
+        if regions_in is not None:
+            if not isinstance(regions_in, list) or not (1 <= len(regions_in) <= max_lanes):
+                return bad_request(f"regions must be a list of 1..{max_lanes} objects")
+            for i, r in enumerate(regions_in):
+                if not isinstance(r, dict) or not r.get("id"):
+                    return bad_request("each region must have an `id` and `spec`")
+                regions.append({"id": str(r["id"]), "spec": str(r.get("spec") or r["id"])})
+        else:
+            # Phase 1: fast 1-lane skeleton plan -> JSON list of independent regions + shared contract
+            skel_prompt = (
+                f"Decompose this task into exactly {n_lanes} independent modules/sections that can be written in parallel "
+                f"against one shared interface contract. Return ONLY valid JSON with the shape:\n"
+                f'{{"contract": "<shared types/signatures>", "regions": [{{"id": "<name>", "spec": "<what to write>"}}]}}\n\n'
+                f"Task: {prompt}"
+            )
+            s_enc = encode_fn({"messages": [{"role": "user", "content": skel_prompt}], "reasoning_effort": "off"})
+            s_ids, s_th = s_enc[0], s_enc[1]
+            try:
+                skel_res = await _collect_group(
+                    request, [{"id": "skeleton"}], [s_ids], [s_th], 512, 0.0, 1.0, 0, seed,
+                )
+            except Unavailable as e:
+                return unavailable(str(e))
+            raw = _strip_fences(skel_res["regions"].get("skeleton", "")).strip()
+            try:
+                obj = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+                contract = str(obj.get("contract") or "")
+                for r in (obj.get("regions") or [])[:max_lanes]:
+                    if isinstance(r, dict) and r.get("id"):
+                        regions.append({"id": str(r["id"]), "spec": str(r.get("spec") or r["id"])})
+                if contract:
+                    prompt = f"{prompt}\n\nShared interface contract:\n{contract}"
+            except Exception:
+                return bad_request(f"auto-skeleton failed to produce valid JSON: {raw[:200]}")
+            if not regions:
+                return bad_request("auto-skeleton produced 0 regions")
+
+        region_list = "\n".join(f"- {r['id']}: {r['spec']}" for r in regions)
+        shared_prefix = (
+            f"Project task:\n{prompt}\n\n"
+            f"All parallel regions (shared context across parallel writers):\n{region_list}\n\n"
+        )
+
+        prompts_ids, thinkings = [], []
+        for r in regions:
+            user_msg = (
+                shared_prefix
+                + f"Write ONLY region `{r['id']}` ({r['spec']}). Output complete, clean code/content directly with no other regions."
+            )
+            enc = encode_fn({"messages": [{"role": "user", "content": user_msg}], "reasoning_effort": effort})
+            ids, thinking = enc[0], enc[1]
+            prompts_ids.append(ids)
+            thinkings.append(thinking)
+
+        init_payload = {
+            "id": "par2d-" + uuid.uuid4().hex[:12],
+            "model": model_id,
+            "regions": [{"id": r["id"], "spec": r["spec"], "index": i} for i, r in enumerate(regions)],
+        }
+        try:
+            if stream:
+                gen = await _run_group_stream(
+                    request, regions, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload,
+                )
+                return StreamingResponse(gen, media_type="text/event-stream")
+            res = await _collect_group(
+                request, regions, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed,
+            )
+            return JSONResponse({"id": init_payload["id"], "model": model_id, **res})
+        except Unavailable as e:
+            return unavailable(str(e))

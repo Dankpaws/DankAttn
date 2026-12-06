@@ -929,7 +929,7 @@ void Model::reset() {
   df2_synced = false;
   conv_par = ple_par = 0;
   history.clear();
-  lk.clear();  // vspans stay: they describe the current request's prompt (set_vision), not the cache
+  lk.clear_all();  // vspans stay: they describe the current request's prompt (set_vision), not the cache
   for (auto& l : L) {
     if (l.S) memset(l.S.contents, 0, l.S.length);
     if (l.convh) memset(l.convh.contents, 0, l.convh.length);

@@ -97,6 +97,83 @@ def parse_tool_choice(body):
     raise BadRequest("tool_choice must be 'auto', 'none', 'required', or {type: 'function', function: {name}}")
 
 
+_PRED_SENTINEL = 0xFFFFFFFF
+_PRED_MAX_TOKS = 262144
+
+
+def parse_prediction(body, tok):
+    """Parse optional OpenAI `prediction` or DankAttn `speculate_buffers` into token IDs.
+
+    Supports:
+      - OpenAI standard: `{"prediction": {"type": "content", "content": "..."}}`
+        (or `content` as a list of `{"type": "text", "text": "..."}` parts)
+      - DankAttn multi-buffer extension: `{"speculate_buffers": ["file1...", "file2..."]}`
+    Multiple buffers are separated by `_PRED_SENTINEL` (0xFFFFFFFF).
+    When `response_format` is a JSON mode, also appends a JSON-string-escaped view of the
+    prediction so JSON-wrapped edits still hit the burst verifier.
+    """
+    texts = []
+    pred = body.get("prediction")
+    if pred is not None:
+        if isinstance(pred, str):
+            if pred:
+                texts.append(pred)
+        elif isinstance(pred, dict):
+            ptype = pred.get("type", "content")
+            if ptype != "content":
+                raise BadRequest("prediction.type must be 'content'")
+            content = pred.get("content")
+            if isinstance(content, str):
+                if content:
+                    texts.append(content)
+            elif isinstance(content, list):
+                parts = []
+                for p in content:
+                    if isinstance(p, str):
+                        parts.append(p)
+                    elif isinstance(p, dict) and isinstance(p.get("text"), str):
+                        parts.append(p["text"])
+                joined = "".join(parts)
+                if joined:
+                    texts.append(joined)
+            elif content is not None:
+                raise BadRequest("prediction.content must be a string or list of text parts")
+        else:
+            raise BadRequest("prediction must be an object or string")
+
+    extra = body.get("speculate_buffers")
+    if extra is not None:
+        if not isinstance(extra, list) or not all(isinstance(x, str) for x in extra):
+            raise BadRequest("speculate_buffers must be a list of strings")
+        texts.extend(x for x in extra if x)
+
+    if not texts:
+        return None
+
+    # If JSON output is requested, also index the JSON-escaped string view so
+    # escaped code inside JSON fields matches during burst verification.
+    rf = body.get("response_format")
+    want_json_view = isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
+    if want_json_view:
+        escaped = [json.dumps(t, ensure_ascii=False)[1:-1] for t in texts]
+        texts.extend(e for e, t in zip(escaped, texts) if e != t)
+
+    out = []
+    for t in texts:
+        ids = tok.encode(t, add_special_tokens=False).ids
+        if not ids:
+            continue
+        if out:
+            if len(out) + 1 >= _PRED_MAX_TOKS:
+                break
+            out.append(_PRED_SENTINEL)
+        room = _PRED_MAX_TOKS - len(out)
+        if room <= 0:
+            break
+        out.extend(ids[:room])
+    return out or None
+
+
 def effective_tools(body):
     """Return (tools_for_template, use_tools, mode, forced_name) honoring `tool_choice`."""
     mode, forced_name = parse_tool_choice(body)
@@ -422,7 +499,7 @@ class EngineProc:
                 pkt = self._pack(
                     rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
                     rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
-                    rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"),
+                    rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
                 )
             with self.load_lock:
                 self.metrics["requests_resumed_total"] += 1
@@ -520,7 +597,7 @@ class EngineProc:
     def submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb,
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
-               penalties=None):
+               penalties=None, prediction=None):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -531,6 +608,7 @@ class EngineProc:
         if penalties is not None:
             fp, pp, rp, lb = penalties
             has_pen = (fp != 0.0) or (pp != 0.0) or (rp != 1.0) or bool(lb)
+        pred_arg = list(prediction) if prediction else None
         flags_base = (
             (1 if spec else 0)
             | (2 if group else 0)
@@ -540,18 +618,19 @@ class EngineProc:
             | (64 if constrained else 0)
             | (128 if top_logprobs is not None else 0)
             | (256 if has_pen else 0)
+            | (512 if pred_arg else 0)
         )
         pen_arg = penalties if has_pen else None
         req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
-                         group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg)
+                         group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg)
         with self.streams_lock:
             self.streams[rid] = cb
             if self.RESUME_MAX and not group and not constrained:
                 self.reqs[rid] = dict(
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
                     top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
-                    top_logprobs=top_logprobs, penalties=pen_arg, gen=[], thinking=bool(think_budget), nthink=0, resumes=0,
-                    t0=time.monotonic(),
+                    top_logprobs=top_logprobs, penalties=pen_arg, prediction=pred_arg, gen=[], thinking=bool(think_budget),
+                    nthink=0, resumes=0, t0=time.monotonic(),
                 )
         try:
             with self.write_lock:
@@ -569,7 +648,7 @@ class EngineProc:
         return await asyncio.to_thread(self.submit, *args, **kwargs)
 
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
-              group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None):
+              group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None):
         """Encode one OPUS request record."""
         req = struct.pack("<III", 0x5355504F, rid, len(ids)) + struct.pack(f"<{len(ids)}I", *ids)
         req += struct.pack("<III", max_new, flags, len(stops)) + struct.pack(f"<{len(stops)}I", *stops)
@@ -598,6 +677,8 @@ class EngineProc:
             for tid, bias in lb:
                 parts.append(struct.pack("<If", int(tid), float(bias)))
             req = b"".join(parts)
+        if prediction:
+            req += struct.pack("<I", len(prediction)) + struct.pack(f"<{len(prediction)}I", *prediction)
         return req
 
     def send_mask(self, rid, allowed_ids):
