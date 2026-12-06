@@ -1,6 +1,7 @@
 // Shared CLI helpers (binary token-ID loading, FNV-1a logit hashing, CSV parsing) for DankAttn binaries.
 #pragma once
 #include "../mtl.h"
+#include "env.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>

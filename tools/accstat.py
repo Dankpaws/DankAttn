@@ -1,4 +1,4 @@
-"""Draft acceptance summary from an OPUS_CONFLOG=1 OPUS_TRACE=1 spec run's stderr."""
+"""Draft acceptance summary from a DANKATTN_CONFLOG=1 DANKATTN_TRACE=1 spec run's stderr."""
 import sys, re, collections
 
 t = collections.Counter(); g = collections.Counter()

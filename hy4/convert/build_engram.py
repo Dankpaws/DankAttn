@@ -1,4 +1,4 @@
-"""Engram table for an opus-hy4 pack: every layer's BF16 rows packed as either:
+"""Engram table for a DankAttn Hy4 pack: every layer's BF16 rows packed as either:
   - f8_e4m3 (96 B/row, 59.0 GiB): row * 448 / amax(row), matching HF's _fp8_round_trip
   - u4_g32  (60 B/row, 36.9 GiB): affine 4-bit group-32 (48 B packed nibbles + 3 x fp16 (scale, bias))
 

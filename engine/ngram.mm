@@ -10,7 +10,7 @@
 #include <map>
 #include <dispatch/dispatch.h>
 
-namespace opus {
+namespace qwen {
 
 static inline float bf2f(uint16_t v) { uint32_t u = uint32_t(v) << 16; float f; memcpy(&f, &u, 4); return f; }
 static inline uint16_t f2bf(float f) {
@@ -51,7 +51,7 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
     shards.push_back(sh);
   }
   rows_per_shard = shards[0].rows;
-  const size_t cache_mb = getenv("OPUS_NG_CACHE_MB") ? size_t(atoll(getenv("OPUS_NG_CACHE_MB"))) : 128u;
+  const size_t cache_mb = getenv("DANKATTN_NG_CACHE_MB") ? size_t(atoll(getenv("DANKATTN_NG_CACHE_MB"))) : 128u;
   if (cache_mb > 0 && dim > 0) {
     // slot layout: [uint32_t seq][uint32_t pad][uint64_t row][uint16_t bf16[dim]]
     cache_stride = ((16u + size_t(dim) * 2u) + 15u) & ~size_t(15u);
@@ -145,11 +145,11 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
   for (size_t i = 0; i < NR; i++)
     if (missp[i]) misses.push_back(i);
   if (misses.empty()) return;
-  // OPUS_NG_WILLNEED=0 turns it off. Ask for every page the missed rows touch before reading any.
-  // OPUS_NG_WILLNEED=2 forces it on every call (the pre-2026-12-04 behaviour); default 1 is adaptive: a mincore
+  // DANKATTN_NG_WILLNEED=0 turns it off. Ask for every page the missed rows touch before reading any.
+  // DANKATTN_NG_WILLNEED=2 forces it on every call (the pre-2026-12-04 behaviour); default 1 is adaptive: a mincore
   // probe of up to 64 missed rows' code pages skips the advice when >= 90% are already resident, where it only
   // costs syscalls (warm 8K prefill: first-chunk fetch 30-40 ms with it, 4 ms without, measured 2026-12-04).
-  static const int willneed_mode = getenv("OPUS_NG_WILLNEED") ? atoi(getenv("OPUS_NG_WILLNEED")) : 1;
+  static const int willneed_mode = getenv("DANKATTN_NG_WILLNEED") ? atoi(getenv("DANKATTN_NG_WILLNEED")) : 1;
   bool willneed = willneed_mode != 0;
   if (willneed_mode == 1) {
     const uintptr_t pg = uintptr_t(getpagesize());
@@ -195,8 +195,8 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
     if (nb <= 1) advise(0);
     else dispatch_apply(nb, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), advise);
   }
-  // OPUS_NG_SERIAL=n: fetch serially when there are at most n rows
-  static const size_t serial_max = getenv("OPUS_NG_SERIAL") ? size_t(atoll(getenv("OPUS_NG_SERIAL"))) : 0;
+  // DANKATTN_NG_SERIAL=n: fetch serially when there are at most n rows
+  static const size_t serial_max = getenv("DANKATTN_NG_SERIAL") ? size_t(atoll(getenv("DANKATTN_NG_SERIAL"))) : 0;
   const size_t* mp = misses.data();
   auto fetch = ^(size_t mi) {
     const size_t i = mp[mi];
@@ -261,4 +261,4 @@ void NgramTable::rows_frag_at(const std::vector<uint32_t>& hist, uint32_t M, uin
   scatter_frag(rows.data(), M, K, row0, frag);
 }
 
-}  // namespace opus
+}  // namespace qwen

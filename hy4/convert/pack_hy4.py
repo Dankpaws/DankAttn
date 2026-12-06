@@ -1,4 +1,4 @@
-"""Hy4-flash BF16 checkpoint -> opus-hy4 pack.
+"""Hy4-flash BF16 checkpoint -> DankAttn Hy4 pack (manifest format id "opus-hy4-pack-v0", frozen).
 
   python3 pack_hy4.py <bf16 ckpt> <out pack> [importance stats.pt]
 

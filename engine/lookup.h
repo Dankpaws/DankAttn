@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace opus_lookup {
+namespace dankattn::lookup {
 
 struct Lookup {
   static constexpr uint32_t N = 3, CAND = 48, MAXLEN = 64, NB = 4;
@@ -87,4 +87,4 @@ struct Lookup {
   }
 };
 
-}  // namespace opus_lookup
+}  // namespace dankattn::lookup

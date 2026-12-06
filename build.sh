@@ -1,8 +1,10 @@
 #!/bin/sh
 # Unified build script for DankAttn Metal 4 engines on Apple Silicon.
 # Usage:
-#   sh build.sh [all|hy4|inkling2|ernie55|flash|bench] [output_path] [extra clang flags...]
-#   sh build.sh build/dankattn [extra clang flags...]   (legacy Flash-Next output path)
+#   sh build.sh [all|qwen4|hy4|inkling2|ernie55|bench] [output_path] [extra clang flags...]
+#   sh build.sh build/dankattn [extra clang flags...]   (Qwen engine to an explicit path)
+# qwen4 builds build/dankattn, the engine for Qwen4 (MoE and dense) and Qwen3.8-Flash-Next packs; `flash` and
+# `opus` are older names for the same target.
 set -e
 cd "$(dirname "$0")"
 
@@ -10,14 +12,15 @@ CXX="${CXX:-clang++}"
 CXXFLAGS="-std=c++20 -fobjc-arc -O2 -Wno-deprecated-declarations"
 FRAMEWORKS="-framework Metal -framework Foundation"
 
-# Prefill rows per step (OPUS_MP, compile time). 4096 on Macs with >= 64 GB: on the 64-core M5 Ultra it
+# Prefill rows per step (DANKATTN_MP, compile time). 4096 on Macs with >= 64 GB: on the 64-core M5 Ultra it
 # prefills 9-13% faster than 2048 (Qwen4-35B-A3B, 8K-32K, measured 2026-12-04) for +2.6 GiB of buffers.
-# Smaller Macs keep 2048. An explicit -DOPUS_MP=... in the extra flags wins; DANKATTN_MP=n also sets it.
+# Smaller Macs keep 2048. An explicit -DDANKATTN_MP=... (or the older -DOPUS_MP=...) in the extra flags wins;
+# DANKATTN_MP=n in the environment also sets it.
 mp_flag() {
-  case " $* " in *" -DOPUS_MP="*) return ;; esac
-  if [ -n "$DANKATTN_MP" ]; then echo "-DOPUS_MP=$DANKATTN_MP"; return; fi
+  case " $* " in *" -DDANKATTN_MP="*|*" -DOPUS_MP="*) return ;; esac
+  if [ -n "${DANKATTN_MP:-}" ]; then echo "-DDANKATTN_MP=$DANKATTN_MP"; return; fi
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-  [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DOPUS_MP=4096"
+  [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DDANKATTN_MP=4096"
 }
 
 build_one() {
@@ -64,7 +67,7 @@ case "$target" in
   ernie55)
     build_one "${out:-build/dankattn-ernie55}" "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
     ;;
-  flash|opus)
+  qwen4|flash|opus)
     build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/main.mm $FRAMEWORKS
     ;;
   bench)
@@ -76,7 +79,7 @@ case "$target" in
     build_one "build/moe_bw"        "$@" bench/moe_bw.mm $FRAMEWORKS
     ;;
   *)
-    echo "usage: sh build.sh [all|hy4|inkling2|ernie55|flash|bench] [out] [extra clang flags...]" >&2
+    echo "usage: sh build.sh [all|qwen4|hy4|inkling2|ernie55|bench] [out] [extra clang flags...]" >&2
     exit 2
     ;;
 esac

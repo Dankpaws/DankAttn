@@ -1,7 +1,7 @@
 // Determinism of mm2's split-K reduce in isolation: the hc down shape (K 10240 -> N 352, W8 g128,
 // 10 K splits x 8 simdgroups) run R times on fixed random inputs; every output must equal the first,
 // bit for bit. red 0 = the atomic last-arrival reduce (what decode uses), red 2 = partials joined by a
-// second dispatch (OPUS_RED2), as a control. Run plain and under MTL_SHADER_VALIDATION=1.
+// second dispatch (DANKATTN_RED2), as a control. Run plain and under MTL_SHADER_VALIDATION=1.
 //   bench/valrace [kernel tree] [reps] [M]
 #include "../engine/mtl.h"
 #include <random>

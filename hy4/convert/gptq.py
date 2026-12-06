@@ -1,7 +1,7 @@
 """Group-wise symmetric GPTQ quantizer compatible with convert/pack.py (W4/W8, f16 group scales).
 
 Produces (int8 codes [N, K], f32 scales [N, K // gs]) drop-in compatible with
-convert/layout.py (pack_codes / pack_scales) and opus-hy4 Metal kernels.
+convert/layout.py (pack_codes / pack_scales) and DankAttn Hy4 Metal kernels.
 """
 import os
 import sys

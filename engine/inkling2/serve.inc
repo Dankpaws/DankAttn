@@ -117,7 +117,7 @@ struct Active {
   uint32_t b = 0;  // next token to emit (sampled, not yet fed)
   bool prefilling = true, spec = false, thinking = false, length = false;
   uint32_t nthink = 0, n = 0, rounds = 0, accepted = 0;
-  std::unique_ptr<opus_lookup::Lookup> lk;
+  std::unique_ptr<dankattn::lookup::Lookup> lk;
   bool is_stop(const ink2::Model& m, uint32_t t) const {
     return dankattn::sched::is_stop_token(m.eos, *q, t);
   }
@@ -351,14 +351,14 @@ static void run_fpr(ink2::Model& m, const ReqP& q, uint32_t n_lanes, uint32_t dr
     std::vector<float> confs;
     bool done = false, pruned = false, length = false;
     uint32_t rounds = 0, accepted = 0;
-    std::unique_ptr<opus_lookup::Lookup> lk;
+    std::unique_ptr<dankattn::lookup::Lookup> lk;
   };
   std::vector<FprLane> fls(K);
   for (uint32_t k = 0; k < K; k++) {
     fls[k].lane = int(k);
     fls[k].b = b0;
     fls[k].b_conf = conf0;
-    fls[k].lk = std::make_unique<opus_lookup::Lookup>();
+    fls[k].lk = std::make_unique<dankattn::lookup::Lookup>();
   }
 
   // Mode 2 (Parallel Section Fill): batch all K lanes' short section prompts via step_lanes() + mtp_commit_lanes()!
@@ -770,7 +770,7 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
     static const bool spec_constrained = !getenv("DANKATTN_SPEC_CONSTRAINED") || atoi(getenv("DANKATTN_SPEC_CONSTRAINED")) != 0;
     a.spec = (q->flags & 1) && m.has_mtp && (spec_constrained || !(q->flags & (64u | 128u | 256u)));
     a.thinking = (q->flags & 4) != 0;
-    a.lk = std::make_unique<opus_lookup::Lookup>();
+    a.lk = std::make_unique<dankattn::lookup::Lookup>();
     busy[ln] = true;
     active.push_back(std::move(a));
   }

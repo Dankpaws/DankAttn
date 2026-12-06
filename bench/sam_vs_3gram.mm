@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
   const size_t N = std::min<size_t>(toks.size(), 4096);
   const size_t split = N * 3 / 4;
 
-  opus_lookup::Lookup lk3;
+  dankattn::lookup::Lookup lk3;
   dankattn::SamLookup sam;
 
   std::vector<uint32_t> hist(toks.begin(), toks.begin() + split);
@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
     lk3_us += std::chrono::duration<double, std::micro>(a1 - a0).count();
     sam_us += std::chrono::duration<double, std::micro>(a2 - a1).count();
 
-    if (p3 != opus_lookup::Lookup::NONE) {
+    if (p3 != dankattn::lookup::Lookup::NONE) {
       lk3_hits++; lk3_mlen += len3;
       for (size_t k = 0; k < 8 && p3 + k < hist.size() && hist[p3 + k] == toks[i + k]; k++) lk3_acc++;
     }

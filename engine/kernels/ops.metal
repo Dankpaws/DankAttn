@@ -1,4 +1,4 @@
-// opus row ops for qwen4_exp. Every kernel processes rows independently (or, for the
+// Row ops for the Qwen engine (qwen4_exp / qwen4_moe / qwen4). Every kernel processes rows independently (or, for the
 // GatedDeltaNet recurrence, strictly in row order), with a fixed threadgroup shape and a
 // fixed reduction order, so a row's bits never depend on how many rows share the step.
 //
@@ -119,7 +119,7 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
     }
 #else
     // ascending by expert id (ids are distinct): each of the first topk threads writes its entry at its rank, the
-    // order the single-thread insertion sort (HC_SORT1, OPUS_HC_SORT1=1) produces, without its serial chain
+    // order the single-thread insertion sort (HC_SORT1, DANKATTN_HC_SORT1=1) produces, without its serial chain
     if (tid < a.topk) {
       const uint id = topi[row * a.topk + tid];
       uint rank = 0;

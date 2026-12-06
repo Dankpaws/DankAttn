@@ -4,8 +4,14 @@
 set -e
 T=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${1:-$T/build/dankattn-hy4}
-PACK=${2:-$T/pack-g64-gptq-v3}
+# same pack choice as serve_hy4.sh
+if [ -n "${2:-}" ]; then PACK="$2"
+elif [ -n "${HY4_PACK:-}" ]; then PACK="$HY4_PACK"
+elif [ -d "$T/models/pack-dfly2b6" ]; then PACK="$T/models/pack-dfly2b6"
+else PACK="$T/models/pack-v4-h128-w6"; fi
+# token-id prompts (ids3k.bin, ids12k.bin, chat_*.bin, edit_spec.bin) are not in the repo; tools/mkids.py makes them
 DEV=${HY4_DEV:-$HOME/hy4-dev}
+[ -f "$DEV/ids3k.bin" ] || { echo "no prompts in $DEV (set HY4_DEV=<dir with ids3k.bin, ids12k.bin, chat_*.bin, edit_spec.bin>)"; exit 2; }
 
 sh "$T/hy4/serve_hy4.sh" stop
 sleep 2

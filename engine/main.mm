@@ -1,7 +1,7 @@
 #include <unistd.h>
-// opus CLI: teacher-forced scoring and greedy generation on an opus pack.
-//   opus <pack> score <ids.bin> <logits_out.f16>   all-position logits (f16) for fidelity checks
-//   opus <pack> gen <ids.bin> <n>                    prefill in 16-row steps, then greedy decode
+// DankAttn Qwen engine CLI (build/dankattn): scoring, generation, exactness tests and serving on a Qwen pack.
+//   dankattn <pack> score <ids.bin> <logits_out.f16>   all-position logits (f16) for fidelity checks
+//   dankattn <pack> gen <ids.bin> <n>                    prefill in 16-row steps, then greedy decode
 #include "model.h"
 #include "core/cli.h"
 #include <chrono>
@@ -20,14 +20,15 @@ using dankattn::cli::read_ids;
 #include "serve.inc"
 
 int main(int argc, char** argv) {
+  dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
-    if (argc < 3) { fprintf(stderr, "usage: opus <pack> score|gen|spec|vtest|prof|serve ...\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: dankattn <pack> score|gen|spec|vtest|prof|serve ...\n"); return 2; }
     std::string mode = argv[2];
     if (mode == "serve") return serve::main(argc, argv);
     auto ids = read_ids(argv[3]);
-    opus::Model m(argv[1], getenv("OPUS_CLI_CAP") ? atoi(getenv("OPUS_CLI_CAP")) : 32768);
+    qwen::Model m(argv[1], getenv("DANKATTN_CLI_CAP") ? atoi(getenv("DANKATTN_CLI_CAP")) : 32768);
     if (mode == "score") {
-      // opus <pack> score <ids.bin> <out.f16> [npre]: with npre, the first npre tokens go through the
+      // dankattn <pack> score <ids.bin> <out.f16> [npre]: with npre, the first npre tokens go through the
       // prefill path (MP-row chunks, as served); rows 0 .. npre-1 are written as zeros (protocol quality
       // tier "pf256" layout), npre .. T-1 come from the decode/verify path on that cache
       FILE* f = fopen(argv[4], "wb");
@@ -37,15 +38,15 @@ int main(int argc, char** argv) {
       if (argc > 5 && atoi(argv[5]) > 0) {
         i0 = size_t(atoi(argv[5]));
         std::vector<float> lg;
-        for (size_t i = 0; i < i0; i += opus::MP) {
-          std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(i0, i + opus::MP));
+        for (size_t i = 0; i < i0; i += qwen::MP) {
+          std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(i0, i + qwen::MP));
           m.forward(chunk, 0, nullptr, &lg);
         }
         std::vector<__fp16> z(size_t(m.vocab), __fp16(0.0f));
         for (size_t r = 0; r < i0; r++) fwrite(z.data(), 2, z.size(), f);
       }
-      for (size_t i = i0; i < ids.size(); i += opus::MAXM) {
-        std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + opus::MAXM));
+      for (size_t i = i0; i < ids.size(); i += qwen::MAXM) {
+        std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + qwen::MAXM));
         std::vector<float> lg;
         double ms;
         m.step(chunk, &ms, &lg);
@@ -58,14 +59,14 @@ int main(int argc, char** argv) {
       fclose(f);
       fprintf(stderr, "scored %zu tokens, GPU %.1f ms, logits hash %016llx\n", ids.size(), gms, xh);
     } else if (mode == "nll") {
-      // teacher-forced mean NLL of a token sequence: opus <pack> nll <ids.bin>
+      // teacher-forced mean NLL of a token sequence: dankattn <pack> nll <ids.bin>
       // The quality number for any lossy path (tolerant accept, kv8, gdn8, low-bit weights):
       // same units as the golden NLL, so a change can be compared against a reorder.
       const size_t NV = m.lm_head.N;
       double s = 0;
       size_t cnt = 0;
-      for (size_t i = 0; i + 1 < ids.size(); i += opus::MAXM) {
-        const size_t e = std::min(ids.size() - 1, i + opus::MAXM);
+      for (size_t i = 0; i + 1 < ids.size(); i += qwen::MAXM) {
+        const size_t e = std::min(ids.size() - 1, i + qwen::MAXM);
         std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + e);
         std::vector<float> lg;
         double ms;
@@ -82,15 +83,15 @@ int main(int argc, char** argv) {
       }
       printf("nll %.4f over %zu tokens\n", cnt ? s / double(cnt) : 0.0, cnt);
     } else if (mode == "spec") {
-      // speculative (MTP) vs plain greedy: opus <pack> spec <ids.bin> <n>
+      // speculative (MTP) vs plain greedy: dankattn <pack> spec <ids.bin> <n>
       int n = argc > 4 ? atoi(argv[4]) : 64;
       if (argc > 5) { m.temp = atof(argv[5]); m.top_p = 0.95f; m.top_k = 20; m.sample_seed = 0x1234ABCDull; }
       std::vector<uint32_t> prompt(ids.begin(), ids.end());
       auto t0 = std::chrono::steady_clock::now();
-      opus::SpecStats st;
+      qwen::SpecStats st;
       m.t_encode = m.t_host = 0;
       auto sp = m.generate_spec(prompt, n, &st);
-      if (const char* p = getenv("OPUS_SPEC_IDS")) {
+      if (const char* p = getenv("DANKATTN_SPEC_IDS")) {
         if (FILE* g = fopen(p, "wb")) { fwrite(sp.data(), 4, sp.size(), g); fclose(g); }
       }
       fprintf(stderr, "spec CPU: encode %.1f ms, host prep %.1f ms\n", m.t_encode, m.t_host);
@@ -98,8 +99,8 @@ int main(int argc, char** argv) {
       // plain greedy
       m.reset();
       std::vector<uint32_t> last;
-      for (size_t i = 0; i < prompt.size(); i += opus::MP)
-        last = m.step(std::vector<uint32_t>(prompt.begin() + i, prompt.begin() + std::min(prompt.size(), i + opus::MP)));
+      for (size_t i = 0; i < prompt.size(); i += qwen::MP)
+        last = m.step(std::vector<uint32_t>(prompt.begin() + i, prompt.begin() + std::min(prompt.size(), i + qwen::MP)));
       std::vector<uint32_t> pl{last.back()};
       double dec_ms = 0;
       auto t2 = std::chrono::steady_clock::now();
@@ -128,7 +129,7 @@ int main(int argc, char** argv) {
       return same == pl.size() ? 0 : 1;
     } else if (mode == "ptest") {
       // prefill (one big chunk) vs decode-path chunks (16 rows): the next-token logits and the
-      // continuation must be bit-identical. opus <pack> ptest <ids.bin> <T> <gen>
+      // continuation must be bit-identical. dankattn <pack> ptest <ids.bin> <T> <gen>
       const size_t T = std::min<size_t>(ids.size(), argc > 4 ? atoi(argv[4]) : 300);
       const int G = argc > 5 ? atoi(argv[5]) : 8;
       std::vector<uint32_t> p(ids.begin(), ids.begin() + T);
@@ -154,19 +155,19 @@ int main(int argc, char** argv) {
         return out;
       };
       std::vector<float> a, b;
-      auto oa = run(opus::MAXM, a), ob = run(opus::MP, b);
+      auto oa = run(qwen::MAXM, a), ob = run(qwen::MP, b);
       bool same = memcmp(a.data(), b.data(), a.size() * 4) == 0 && oa == ob;
-      if (const char* dp = getenv("OPUS_PTEST_DUMP")) {  // debug: <dp>.a / <dp>.b final logits, continuations on stderr
+      if (const char* dp = getenv("DANKATTN_PTEST_DUMP")) {  // debug: <dp>.a / <dp>.b final logits, continuations on stderr
         FILE* fa = fopen((std::string(dp) + ".a").c_str(), "wb"); fwrite(a.data(), 4, a.size(), fa); fclose(fa);
         FILE* fb = fopen((std::string(dp) + ".b").c_str(), "wb"); fwrite(b.data(), 4, b.size(), fb); fclose(fb);
         for (auto* o : {&oa, &ob}) { for (auto t : *o) fprintf(stderr, " %u", t); fprintf(stderr, "\n"); }
       }
-      printf("ptest: %zu-token prompt, 16-row vs %u-row prefill: logits %s, continuation %s\n", T, opus::MP,
+      printf("ptest: %zu-token prompt, 16-row vs %u-row prefill: logits %s, continuation %s\n", T, qwen::MP,
              memcmp(a.data(), b.data(), a.size() * 4) == 0 ? "bit-identical" : "DIFFER", oa == ob ? "identical" : "DIFFERS");
       return same ? 0 : 1;
     } else if (mode == "pftest") {
       // serving-path prefill timing (feed(), with the background n-gram fetch):
-      // opus <pack> pftest <ids.bin> <T> [reps] [spec 0|1]. Rep r prefills ids[r*T .. (r+1)*T) after a reset,
+      // dankattn <pack> pftest <ids.bin> <T> [reps] [spec 0|1]. Rep r prefills ids[r*T .. (r+1)*T) after a reset,
       // so each rep hashes fresh n-grams (cold row cache) unless the file is shorter (then it wraps to 0).
       const size_t T = argc > 4 ? size_t(atoi(argv[4])) : 8192;
       const int R = argc > 5 ? atoi(argv[5]) : 3;
@@ -178,7 +179,7 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> p(ids.begin() + o, ids.begin() + o + T);
         m.reset();
         m.t_host = m.t_encode = m.t_ngwait = 0;
-        opus::SpecStats st;
+        qwen::SpecStats st;
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t x = m.feed(p, sp, &st);
         const double w = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -186,21 +187,21 @@ int main(int argc, char** argv) {
         fprintf(stderr, "pftest rep %d (offset %zu): %zu tokens, wall %.1f ms (%.0f tok/s), GPU %.1f ms (%.0f tok/s), host prep %.1f ms, encode %.1f ms, ngram wait %.1f ms, next token %u\n",
                 r, o, T, w, T / (w * 1e-3), st.prefill_ms, T / (st.prefill_ms * 1e-3), m.t_host, m.t_encode, m.t_ngwait, x);
       }
-      printf("pftest: %zu tokens x %d reps, next-token chain %016llx, buffers %.2f GiB (MP %u)\n", T, R, hsum, m.C.allocated / 1073741824.0, opus::MP);
+      printf("pftest: %zu tokens x %d reps, next-token chain %016llx, buffers %.2f GiB (MP %u)\n", T, R, hsum, m.C.allocated / 1073741824.0, qwen::MP);
     } else if (mode == "ctest") {
       // checkpoint resume: conversation A, then prompt B sharing only a prefix with A; the
-      // continuation of B must equal a fresh run of B. opus <pack> ctest <ids.bin> <spec 0|1>
+      // continuation of B must equal a fresh run of B. dankattn <pack> ctest <ids.bin> <spec 0|1>
       const bool sp = argc > 4 && atoi(argv[4]);
       std::vector<uint32_t> A(ids.begin(), ids.begin() + 5000), B(ids.begin(), ids.begin() + 4500);
       B.insert(B.end(), ids.begin() + 6000, ids.begin() + 6500);
-      auto run = [&](const std::vector<uint32_t>& p, opus::SpecStats* st) {
+      auto run = [&](const std::vector<uint32_t>& p, qwen::SpecStats* st) {
         std::vector<uint32_t> o;
         m.generate(p, 24, sp, [&](uint32_t t) { o.push_back(t); return true; }, st);
         return o;
       };
       m.reset();
       run(A, nullptr);
-      opus::SpecStats st;
+      qwen::SpecStats st;
       auto b1 = run(B, &st);
       m.reset();
       auto b2 = run(B, nullptr);
@@ -208,16 +209,16 @@ int main(int argc, char** argv) {
              b1 == b2 ? "identical" : "DIFFERS");
       return b1 == b2 ? 0 : 1;
     } else if (mode == "btest") {
-      // effective weight bandwidth of joint decode steps: opus <pack> btest <ids.bin> [T] [warm]
+      // effective weight bandwidth of joint decode steps: dankattn <pack> btest <ids.bin> [T] [warm]
       // Independent lanes (lane k at ids[k * stride ..], warmed with `warm` tokens), T joint one-row steps per
       // lane count (BTEST_LANES, default 1,2,4,8,12,16). Bytes per step: every dense matmul's weights (counted
       // in mm, per op tag), distinct experts per layer x the expert gate|up / down bytes, the KV and block keys
       // attention reads; reported against GPU time. BTEST_PROF=1 adds a profiled pass per lane count: each op
       // tag's GPU time (per-op timestamps: an op's own duration, they do not sum to the step), bytes and GB/s.
-      // OPUS_SKIP=<tag> (timing ablation) gives an op's in-chain cost as the drop in ms/step.
+      // DANKATTN_SKIP=<tag> (timing ablation) gives an op's in-chain cost as the drop in ms/step.
       const uint32_t T = argc > 4 ? atoi(argv[4]) : 24, WARM = argc > 5 ? atoi(argv[5]) : 1024;
-      const opus::Layer& l0 = m.L[0];
-      auto lb = [](const opus::Lin& w) { return double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2; };
+      const qwen::Layer& l0 = m.L[0];
+      auto lb = [](const qwen::Lin& w) { return double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2; };
       const double gub = lb(l0.moe_gu), dnb = lb(l0.moe_dn), ebytes = gub + dnb;
       uint32_t nattn = 0;
       for (auto& l : m.L) nattn += l.attn;
@@ -227,20 +228,20 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < s.size();) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); counts.push_back(atoi(s.substr(i, j - i).c_str())); i = j + 1; }
       }
       const uint32_t NMAX = *std::max_element(counts.begin(), counts.end());
-      if (NMAX > uint32_t(opus::NSLOT) || NMAX > opus::MAXM) mtl::die("btest: more lanes than NSLOT or MAXM");
+      if (NMAX > uint32_t(qwen::NSLOT) || NMAX > qwen::MAXM) mtl::die("btest: more lanes than NSLOT or MAXM");
       const size_t STR = (ids.size() - WARM - T - 1) / NMAX;
-      std::vector<opus::Model*> L{&m};
-      for (uint32_t k = 1; k < NMAX; k++) L.push_back(new opus::Model(argv[1], m.cap, &m));
+      std::vector<qwen::Model*> L{&m};
+      for (uint32_t k = 1; k < NMAX; k++) L.push_back(new qwen::Model(argv[1], m.cap, &m));
       m.dump_nslots = m.C.buf(size_t(m.nL) * 4);
       const bool prof = getenv("BTEST_PROF") != nullptr;
       printf("btest: one expert %.2f MB (gate|up + down), %u attention layers, warm %u tokens%s%s\n", ebytes / 1e6, nattn, WARM,
-             getenv("OPUS_SKIP") ? ", OPUS_SKIP=" : "", getenv("OPUS_SKIP") ? getenv("OPUS_SKIP") : "");
+             getenv("DANKATTN_SKIP") ? ", DANKATTN_SKIP=" : "", getenv("DANKATTN_SKIP") ? getenv("DANKATTN_SKIP") : "");
       for (uint32_t NL : counts) {
         for (uint32_t k = 0; k < NL; k++) {  // every lane count starts from the same warm state
           L[k]->reset();
           L[k]->feed(std::vector<uint32_t>(ids.begin() + k * STR, ids.begin() + k * STR + WARM), false, nullptr);
         }
-        std::vector<opus::Model*> act(L.begin(), L.begin() + NL);
+        std::vector<qwen::Model*> act(L.begin(), L.begin() + NL);
         double gms = 0, dense = 0, experts = 0, kv = 0, ex_layers = 0;
         std::map<std::string, double> tag_bytes, tag_ms;
         for (uint32_t t = 0; t < T; t++) {
@@ -298,9 +299,9 @@ int main(int argc, char** argv) {
       }
       return 0;
     } else if (mode == "dtest") {
-      // per-layer dump: opus <pack> dtest <ids.bin> <out> [P] [M]. Prefills ids[0:P], then one mode-0 step
+      // per-layer dump: dankattn <pack> dtest <ids.bin> <out> [P] [M]. Prefills ids[0:P], then one mode-0 step
       // of ids[P:P+M] writing every layer's residual streams and pending MoE output (f32) to <out>, then the
-      // step's logits. Compare two builds (e.g. OPUS_MAXM 16 vs 32) layer by layer.
+      // step's logits. Compare two builds (e.g. DANKATTN_MAXM 16 vs 32) layer by layer.
       const uint32_t P = argc > 5 ? atoi(argv[5]) : 300, M = argc > 6 ? atoi(argv[6]) : 32;
       const size_t W = size_t(m.H) * m.HC;
       m.dump_h = m.C.buf(size_t(m.nL) * M * W * 4);
@@ -320,13 +321,13 @@ int main(int argc, char** argv) {
       printf("dtest: %u layers x %u rows, W %zu, H %u, logits rows %zu\n", m.nL, M, W, m.H, lg.size() / m.vocab);
       return 0;
     } else if (mode == "sctest") {
-      // state-copy ordering: opus <pack> sctest <ids.bin> <P> <iters>
+      // state-copy ordering: dankattn <pack> sctest <ids.bin> <P> <iters>
       //  A: prefill P; then iters x (snapshot, a 64-token forward that rewrites the recurrent state, rollback):
       //     the state must hash the same as before every round (a snapshot torn by the forward would not)
       //  B: prefill 2P (the checkpoint at P is copied while the second chunk runs), restore it, and compare with
       //     a fresh prefill of P (needs deterministic prefill)
       const uint32_t P = atoi(argv[4]), N = argc > 5 ? atoi(argv[5]) : 20;
-      auto hs = [&](opus::Model& x) {
+      auto hs = [&](qwen::Model& x) {
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](id<MTLBuffer> b, size_t n) { const uint64_t* q = (const uint64_t*)b.contents; for (size_t i = 0; i < n / 8; i++) { h ^= q[i]; h *= 1099511628211ull; } };
         for (auto& l : x.L) for (id<MTLBuffer> b : {l.S, l.convh, l.plehist}) if (b) mix(b, b.length);
@@ -347,7 +348,7 @@ int main(int argc, char** argv) {
           [bl endEncoding];
           [cb commit];
         }
-        opus::Checkpoint s0 = m.snapshot();
+        qwen::Checkpoint s0 = m.snapshot();
         m.forward(std::vector<uint32_t>(ids.begin() + P, ids.begin() + P + 64), 0);
         m.rollback(s0);
         m.ckpt_pool.push_back(s0.blob);
@@ -364,7 +365,7 @@ int main(int argc, char** argv) {
       printf("sctest P=%u: A snapshot/rollback %d/%u torn, B checkpoint restore %d/%u differ\n", P, badA, N, badB, N);
       return badA || badB;
     } else if (mode == "fstest") {
-      // first step after a checkpoint: opus <pack> fstest <ids.bin> <P> <iters>. Each iteration: reset, prefill P
+      // first step after a checkpoint: dankattn <pack> fstest <ids.bin> <P> <iters>. Each iteration: reset, prefill P
       // (its last chunk saves a checkpoint), then one 8-row step (timed, wall and GPU) and a second (control)
       const uint32_t P = atoi(argv[4]), N = argc > 5 ? atoi(argv[5]) : 20;
       std::vector<double> w1, g1, w2, g2;
@@ -384,11 +385,11 @@ int main(int argc, char** argv) {
              med(w1), med(g1), med(w2), med(g2), N);
       return 0;
     } else if (mode == "ftest") {
-      // fork: opus <pack> ftest <ids.bin> [T]. For several fork points f, slot A prefills ids[0:f], slot B
+      // fork: dankattn <pack> ftest <ids.bin> [T]. For several fork points f, slot A prefills ids[0:f], slot B
       // becomes its copy (fork_from); both then prefill ids[f:f+300] and decode T teacher-forced tokens.
       // B's logits must equal A's bit for bit at every position.
       const uint32_t T = argc > 4 ? atoi(argv[4]) : 32;
-      opus::Model B(argv[1], m.cap, &m);
+      qwen::Model B(argv[1], m.cap, &m);
       const uint32_t V = m.vocab;
       int bad = 0;
       for (size_t f : {size_t(1), size_t(700), size_t(1024), size_t(2049), size_t(4321)}) {
@@ -396,7 +397,7 @@ int main(int argc, char** argv) {
         m.reset();
         B.reset();
         m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + f), false, nullptr);
-        if (!getenv("OPUS_FTEST_NOFORK")) B.fork_from(m);  // negative control: B starts empty
+        if (!getenv("DANKATTN_FTEST_NOFORK")) B.fork_from(m);  // negative control: B starts empty
         std::vector<uint32_t> tail(ids.begin() + f, ids.begin() + f + 300);
         m.feed(tail, false, nullptr);
         B.feed(tail, false, nullptr);
@@ -412,17 +413,17 @@ int main(int argc, char** argv) {
       }
       return bad;
     } else if (mode == "kvtest") {
-      // kv8 fidelity: opus <pack> kvtest <ids.bin> [N] [every]. Two models on the same weights, A with bf16
+      // kv8 fidelity: dankattn <pack> kvtest <ids.bin> [N] [every]. Two models on the same weights, A with bf16
       // K/V caches and B with kv8, read ids[0:N] teacher-forced in 16-row steps; on every `every`-th step,
       // per row KL(A || B) and top-1 agreement over the full vocabulary, by context depth.
       const size_t N = argc > 4 ? size_t(atol(argv[4])) : ids.size();
       const uint32_t every = argc > 5 ? uint32_t(atoi(argv[5])) : 4;
-      if (N > ids.size() || N + 16 > m.cap) mtl::die("kvtest: N exceeds ids or OPUS_CLI_CAP");
-      opus::kv8_force = 0;
-      opus::Model A(argv[1], m.cap, &m);
-      opus::kv8_force = 1;
-      opus::Model B(argv[1], m.cap, &m);
-      opus::kv8_force = -1;
+      if (N > ids.size() || N + 16 > m.cap) mtl::die("kvtest: N exceeds ids or DANKATTN_CLI_CAP");
+      qwen::kv8_force = 0;
+      qwen::Model A(argv[1], m.cap, &m);
+      qwen::kv8_force = 1;
+      qwen::Model B(argv[1], m.cap, &m);
+      qwen::kv8_force = -1;
       if (A.kv8 || !B.kv8) mtl::die("kvtest: kv8 override did not take");
       const uint32_t V = m.vocab;
       const size_t edges[] = {2048, 8192, 32768, 131072, SIZE_MAX};
@@ -463,13 +464,13 @@ int main(int argc, char** argv) {
                             kl[b] / rows[b], klmax[b], 100.0 * agree[b] / rows[b]);
       return 0;
     } else if (mode == "kftest") {
-      // fork from a checkpoint: opus <pack> kftest <ids.bin> [T]. For several prompt splits f, model A
+      // fork from a checkpoint: dankattn <pack> kftest <ids.bin> [T]. For several prompt splits f, model A
       // prefills ids[0:f+1500] (it runs ahead of the fork point, as a busy donor lane does), B forks from
       // A's newest checkpoint at or below f (fork_prefix) and prefills the rest of ids[0:f+300]; reference
       // R prefills ids[0:f+300] from scratch. B and R then decode T teacher-forced tokens: logits must be
       // equal bit for bit at every position.
       const uint32_t T = argc > 4 ? atoi(argv[4]) : 32;
-      opus::Model B(argv[1], m.cap, &m), R(argv[1], m.cap, &m);
+      qwen::Model B(argv[1], m.cap, &m), R(argv[1], m.cap, &m);
       const uint32_t V = m.vocab;
       int bad = 0;
       for (size_t f : {size_t(2100), size_t(3000), size_t(4500), size_t(5333)}) {
@@ -492,7 +493,7 @@ int main(int argc, char** argv) {
       }
       return bad;
     } else if (mode == "ntest") {
-      // n lanes: opus <pack> ntest <idsA.bin> <idsB.bin> [NL] [T] [rows] [stride] [OFF]
+      // n lanes: dankattn <pack> ntest <idsA.bin> <idsB.bin> [NL] [T] [rows] [stride] [OFF]
       // Lane 0 reads idsA[i]; lane k>0 reads idsB[OFF + k*STR + i] after a solo warmup of OFF tokens, so the
       // lanes sit at unrelated positions. Each lane is first run ALONE (decode + RA-row verify blocks) to
       // record the reference logits at every position. Then all lanes run TOGETHER: joint decode, then joint
@@ -501,8 +502,8 @@ int main(int argc, char** argv) {
       const uint32_t RA = argc > 7 ? atoi(argv[7]) : 1, STR = argc > 8 ? atoi(argv[8]) : 32;
       const uint32_t OFF = argc > 9 ? atoi(argv[9]) : 5;
       auto idsB = read_ids(argv[4]);
-      if (NL < 2 || NL > uint32_t(opus::NSLOT)) mtl::die("ntest: 2..NSLOT lanes");
-      if (uint64_t(NL) * RA > opus::MAXM) mtl::die("ntest: NL * rows exceeds MAXM");
+      if (NL < 2 || NL > uint32_t(qwen::NSLOT)) mtl::die("ntest: 2..NSLOT lanes");
+      if (uint64_t(NL) * RA > qwen::MAXM) mtl::die("ntest: NL * rows exceeds MAXM");
       const uint32_t V = m.vocab;
       auto tok_of = [&](uint32_t k, size_t i) -> uint32_t {
         if (k == 0) return ids[i];
@@ -510,8 +511,8 @@ int main(int argc, char** argv) {
         if (j >= idsB.size()) mtl::die("ntest: lane past the end of idsB");
         return idsB[j];
       };
-      std::vector<opus::Model*> L;
-      for (uint32_t k = 0; k < NL; k++) L.push_back(k ? new opus::Model(argv[1], m.cap, &m) : &m);
+      std::vector<qwen::Model*> L;
+      for (uint32_t k = 0; k < NL; k++) L.push_back(k ? new qwen::Model(argv[1], m.cap, &m) : &m);
       // ---- solo reference: decode T positions, then verify the same positions in RA-row blocks
       std::vector<std::vector<std::vector<float>>> S(NL), SV(NL);
       for (uint32_t k = 0; k < NL; k++) { S[k].resize(T); SV[k].resize(T); }
@@ -570,7 +571,7 @@ int main(int argc, char** argv) {
       double vsum = 0;
       uint32_t seedr = 777;
       while ([&] { for (uint32_t k = 0; k < NL; k++) if (ptr[k] < T) return true; return false; }()) {
-        std::vector<opus::Model*> ln;
+        std::vector<qwen::Model*> ln;
         std::vector<std::vector<uint32_t>> tk;
         std::vector<uint32_t> nb(NL, 0), row0(NL, 0), lidx(NL, 0);
         uint32_t acc = 0;
@@ -602,28 +603,28 @@ int main(int argc, char** argv) {
              NL, RA, vok, vtot, vsum / std::max<size_t>(vsteps, 1), vsteps);
       return (vok == vtot && ok == tot) ? 0 : 1;
     } else if (mode == "laneprof") {
-      // step-time curve: opus <pack> laneprof <idsA.bin> <idsB.bin> [rows per lane] [STR] [OFF] [throwoff]
+      // step-time curve: dankattn <pack> laneprof <idsA.bin> <idsB.bin> [rows per lane] [STR] [OFF] [throwoff]
       // Times a joint step at N = 1..NSLOT lanes with `rows` rows each, no correctness work, then the same
       // N lanes served one after another (N x solo step). throwoff=0 enumerates tl_list lanes properly.
       auto idsB = read_ids(argv[4]);
       const uint32_t R = argc > 5 ? atoi(argv[5]) : 1, STR = argc > 6 ? atoi(argv[6]) : 40;
       const uint32_t OFF = argc > 7 ? atoi(argv[7]) : 6;
       const size_t T = 64;
-      std::vector<opus::Model*> L;
-      for (uint32_t k = 0; k < uint32_t(opus::NSLOT); k++) L.push_back(k ? new opus::Model(argv[1], m.cap, &m) : &m);
+      std::vector<qwen::Model*> L;
+      for (uint32_t k = 0; k < uint32_t(qwen::NSLOT); k++) L.push_back(k ? new qwen::Model(argv[1], m.cap, &m) : &m);
       auto tok_of = [&](uint32_t k, size_t i) -> uint32_t {
         if (k == 0) return ids[i];
         const size_t j = OFF + size_t(k) * STR + i;
         return j < idsB.size() ? idsB[j] : ids[i];
       };
       for (auto* p : L) p->reset();
-      for (uint32_t k = 1; k < uint32_t(opus::NSLOT); k++)
+      for (uint32_t k = 1; k < uint32_t(qwen::NSLOT); k++)
         for (size_t i = 0; i < OFF; i++) L[k]->forward({tok_of(k, i)}, 0);
-      printf("laneprof: %u rows per lane, MAXM %u\n", R, opus::MAXM);
+      printf("laneprof: %u rows per lane, MAXM %u\n", R, qwen::MAXM);
       double prev = 0;
-      for (uint32_t N = 1; N <= uint32_t(opus::NSLOT); N++) {
-        if (uint64_t(N) * R > opus::MAXM) break;
-        std::vector<opus::Model*> ln(L.begin(), L.begin() + N);
+      for (uint32_t N = 1; N <= uint32_t(qwen::NSLOT); N++) {
+        if (uint64_t(N) * R > qwen::MAXM) break;
+        std::vector<qwen::Model*> ln(L.begin(), L.begin() + N);
         auto batch = [&](uint32_t base) {
           std::vector<std::vector<uint32_t>> tk(N);
           for (uint32_t k = 0; k < N; k++)
@@ -646,7 +647,7 @@ int main(int argc, char** argv) {
       }
       return 0;
     } else if (mode == "jtest") {
-      // joint speculation: opus <pack> jtest <ids.bin> <n> [NL] [spec 0|1]
+      // joint speculation: dankattn <pack> jtest <ids.bin> <n> [NL] [spec 0|1]
       // NL lanes each generate n tokens from a distinct slice of ids: first alone through generate()
       // (the reference), then together through generate_spec_lanes. Token streams must be identical.
       const uint32_t ntok = argc > 4 ? atoi(argv[4]) : 48;
@@ -656,13 +657,13 @@ int main(int argc, char** argv) {
       if (ids.size() < SL * NL) mtl::die("jtest: prompt file too short for NL lanes");
       std::vector<std::vector<uint32_t>> prompts(NL);
       for (uint32_t k = 0; k < NL; k++) prompts[k].assign(ids.begin() + k * SL, ids.begin() + k * SL + SL);
-      std::vector<opus::Model*> L;
-      for (uint32_t k = 0; k < NL; k++) L.push_back(k ? new opus::Model(argv[1], m.cap, &m) : &m);
+      std::vector<qwen::Model*> L;
+      for (uint32_t k = 0; k < NL; k++) L.push_back(k ? new qwen::Model(argv[1], m.cap, &m) : &m);
       // reference: each lane alone, spec or plain
       std::vector<std::vector<uint32_t>> ref(NL);
       double solo_wall = 0;
       for (uint32_t k = 0; k < NL; k++) {
-        opus::SpecStats s1;
+        qwen::SpecStats s1;
         L[k]->reset();
         const auto t0 = std::chrono::steady_clock::now();
         if (sp) ref[k] = L[k]->generate_spec(prompts[k], ntok, &s1);
@@ -675,7 +676,7 @@ int main(int argc, char** argv) {
       for (auto& r : ref)
         if (auto it = std::find(r.begin(), r.end(), m.eos); it != r.end()) r.erase(it + 1, r.end());
       // joint
-      opus::SpecStats sj;
+      qwen::SpecStats sj;
       m.t_encode = m.t_host = 0;
       const auto j0 = std::chrono::steady_clock::now();
       auto got = m.generate_spec_lanes(m, L, prompts, ntok, &sj);
@@ -711,14 +712,14 @@ int main(int argc, char** argv) {
              NL * ntok * 1000.0 / joint_wall);
       return ok == tot ? 0 : 1;
     } else if (mode == "ltest") {
-      // lanes: opus <pack> ltest <idsA.bin> <idsB.bin> [T] [rowsA] [rowsB]
+      // lanes: dankattn <pack> ltest <idsA.bin> <idsB.bin> [T] [rowsA] [rowsB]
       // Two conversations, each run alone (one token per step), then together: (1) one token per lane
       // per joint step, (2) joint verify blocks of rowsA / rowsB rows with pseudo-random acceptance and
       // per-lane commits. Every position's logits must equal the solo run's bit for bit.
       auto idsB = read_ids(argv[4]);
       const size_t T = std::min<size_t>(std::min(ids.size(), idsB.size() - (argc > 8 ? atoi(argv[8]) : 5)), argc > 5 ? atoi(argv[5]) : 32);
       const uint32_t RA = argc > 6 ? atoi(argv[6]) : 3, RB = argc > 7 ? atoi(argv[7]) : 5, OFF = argc > 8 ? atoi(argv[8]) : 5;
-      opus::Model m2(argv[1], m.cap, &m);
+      qwen::Model m2(argv[1], m.cap, &m);
       const uint32_t V = m.vocab;
       std::vector<std::vector<float>> SA(T), SB(T + OFF);
       double solo_ms = 0, ms = 0;
@@ -748,7 +749,7 @@ int main(int argc, char** argv) {
       uint32_t seedr = 12345;
       double vms = 0;
       while (iA < T || iB < T) {
-        std::vector<opus::Model*> ln;
+        std::vector<qwen::Model*> ln;
         std::vector<std::vector<uint32_t>> tk;
         uint32_t nA = 0, nB = 0;
         if (iA < T) { nA = uint32_t(std::min<size_t>(RA, T - iA)); ln.push_back(&m); tk.emplace_back(ids.begin() + iA, ids.begin() + iA + nA); }
@@ -814,10 +815,10 @@ int main(int argc, char** argv) {
       printf("vtest: %zu positions, %zu verify blocks: %zu/%zu bit-identical, max |diff| %.3g (pos %zu)\n", T, blocks, same, T, maxd, worst);
       return same == T ? 0 : 1;
     } else if (mode == "rtest") {
-      // expert sharing inside a block of M rows (last layer's routing): opus <pack> rtest <ids.bin> <M> <ctx>
+      // expert sharing inside a block of M rows (last layer's routing): dankattn <pack> rtest <ids.bin> <M> <ctx>
       const uint32_t M = argc > 4 ? atoi(argv[4]) : 16, ctx = argc > 5 ? atoi(argv[5]) : 512;
-      for (size_t i = 0; i < ctx; i += opus::MP)
-        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + opus::MP, ctx)));
+      for (size_t i = 0; i < ctx; i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, ctx)));
       double sum = 0; uint32_t blocks = 0, mn = 1u << 30, mx = 0;
       for (size_t i = ctx; i + M <= ids.size() && blocks < 40; i += M, blocks++) {
         m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + i + M));
@@ -830,10 +831,10 @@ int main(int argc, char** argv) {
       printf("rtest M=%u: %u blocks, distinct experts per block mean %.1f (min %u, max %u) of %u slots -> %.0f%% of the slot path's expert bytes\n",
              M, blocks, sum / blocks, mn, mx, M * m.topk, 100.0 * sum / blocks / (M * m.topk));
     } else if (mode == "mprof") {
-      // per-op GPU time of one single-row MTP draft call: opus <pack> mprof <ids.bin> [steps]
+      // per-op GPU time of one single-row MTP draft call: dankattn <pack> mprof <ids.bin> [steps]
       const uint32_t steps = argc > 4 ? atoi(argv[4]) : 40;
-      for (size_t i = 0; i < 256 && i < ids.size(); i += opus::MP)
-        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + opus::MP, 256)));
+      for (size_t i = 0; i < 256 && i < ids.size(); i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, 256)));
       std::map<std::string, double> prof;
       double plain = 0;
       for (uint32_t s = 0; s < steps; s++) {
@@ -851,11 +852,11 @@ int main(int argc, char** argv) {
       printf("MTP draft call %.3f ms (unprofiled)  sum of ops %.3f ms (profiled)\n", plain / steps, tot);
       for (auto& [ms, k] : v) printf("  %-22s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
     } else if (mode == "prof") {
-      // per-op GPU time of decode steps at M rows: opus <pack> prof <ids.bin> <M> <steps>
+      // per-op GPU time of decode steps at M rows: dankattn <pack> prof <ids.bin> <M> <steps>
       uint32_t M = argc > 4 ? atoi(argv[4]) : 1, steps = argc > 5 ? atoi(argv[5]) : 20;
-      const uint32_t warm = getenv("OPUS_PROF_CTX") ? atoi(getenv("OPUS_PROF_CTX")) : 256;
-      for (size_t i = 0; i < warm && i < ids.size(); i += opus::MP)
-        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + opus::MP, warm)));
+      const uint32_t warm = getenv("DANKATTN_PROF_CTX") ? atoi(getenv("DANKATTN_PROF_CTX")) : 256;
+      for (size_t i = 0; i < warm && i < ids.size(); i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, warm)));
       std::map<std::string, double> prof;
       double plain = 0;
       for (uint32_t s = 0; s < steps; s++) {
@@ -874,12 +875,12 @@ int main(int argc, char** argv) {
       printf("M=%u  step %.3f ms (unprofiled)  sum of ops %.3f ms (profiled)\n", M, plain / steps, tot);
       for (auto& [ms, k] : v) printf("  %-22s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
     } else if (mode == "qsatest") {
-      // logits hash of decode/verify steps at long context: opus <pack> qsatest <ids.bin> <ctx>
-      // Compare a run with OPUS_QSA_MT_NB=0 (one-threadgroup select) against the default (chunked select).
+      // logits hash of decode/verify steps at long context: dankattn <pack> qsatest <ids.bin> <ctx>
+      // Compare a run with DANKATTN_QSA_MT_NB=0 (one-threadgroup select) against the default (chunked select).
       const uint32_t N = atoi(argv[4]);
       if (ids.size() < N + 64) { fprintf(stderr, "qsatest: ids too short\n"); return 2; }
-      for (size_t i = 0; i < N; i += opus::MP)
-        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(N, i + opus::MP)));
+      for (size_t i = 0; i < N; i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(N, i + qwen::MP)));
       uint64_t h = 1469598103934665603ull;
       size_t off = N;
       for (uint32_t M : {1u, 1u, 4u, 4u, 16u, 16u, 1u}) {
@@ -891,7 +892,7 @@ int main(int argc, char** argv) {
       }
       printf("qsatest ctx %u qmt_nb %u blocks %u hash %016llx\n", N, m.qmt_nb, N / m.ratio, (unsigned long long)h);
     } else if (mode == "ctxprof") {
-      // decode step time vs context, one prefill: opus <pack> ctxprof <ids.bin> <ctx,ctx,...> [steps]
+      // decode step time vs context, one prefill: dankattn <pack> ctxprof <ids.bin> <ctx,ctx,...> [steps]
       // At each checkpoint: unprofiled M=1 / M=4 step time, greedy and sampled (T=1, top_p .95, top_k 20),
       // then one profiled M=4 step; the probe tokens are rolled back so the context keeps growing from ids.
       std::vector<uint32_t> cps;
@@ -901,8 +902,8 @@ int main(int argc, char** argv) {
       for (uint32_t cp : cps) {
         if (cp > ids.size()) { fprintf(stderr, "ctxprof: ids has %zu tokens < %u\n", ids.size(), cp); break; }
         auto tp = std::chrono::steady_clock::now();
-        for (; fed < cp; fed += std::min<size_t>(opus::MP, cp - fed))
-          m.step(std::vector<uint32_t>(ids.begin() + fed, ids.begin() + fed + std::min<size_t>(opus::MP, cp - fed)));
+        for (; fed < cp; fed += std::min<size_t>(qwen::MP, cp - fed))
+          m.step(std::vector<uint32_t>(ids.begin() + fed, ids.begin() + fed + std::min<size_t>(qwen::MP, cp - fed)));
         const double pf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
         auto timed = [&](uint32_t M, float temp) {
           m.temp = temp; m.top_p = temp > 0 ? 0.95f : 1.0f; m.top_k = temp > 0 ? 20 : 0; m.sample_seed = 0x1234ABCDull;
@@ -928,7 +929,7 @@ int main(int argc, char** argv) {
         fflush(stdout);
       }
     } else if (mode == "idletest") {
-      // first-step latency after an idle gap: opus <pack> idletest <ids.bin> <idle seconds>
+      // first-step latency after an idle gap: dankattn <pack> idletest <ids.bin> <idle seconds>
       const int idle = argc > 4 ? atoi(argv[4]) : 20;
       m.step(std::vector<uint32_t>(ids.begin(), ids.begin() + 64));
       auto timed = [&](const char* tag) {
@@ -948,8 +949,8 @@ int main(int argc, char** argv) {
       double pre_ms = 0;
       std::vector<uint32_t> last;
       auto t0 = std::chrono::steady_clock::now();
-      for (size_t i = 0; i < ids.size(); i += opus::MP) {
-        std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + opus::MP));
+      for (size_t i = 0; i < ids.size(); i += qwen::MP) {
+        std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + qwen::MP));
         double ms;
         last = m.step(chunk, &ms);
         pre_ms += ms;

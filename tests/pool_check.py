@@ -1,4 +1,4 @@
-"""Pool-mode serving check against a live engine started with OPUS_POOL=1.
+"""Pool-mode serving check against a live engine started with DANKATTN_POOL=1.
 Usage: python3 pool_check.py [base_url]. Each phase prints PASS/FAIL; engine-side placement is read from
 the engine log by the caller (lines "dankattn: lane k req ..." vs "dankattn: slot k req ...")."""
 import http.client, json, sys, threading, time, urllib.parse

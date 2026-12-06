@@ -1,6 +1,6 @@
 // Zero-overhead Suffix Automaton (SAM) context-continuation index for speculative decoding.
 //
-// Drop-in upgrade over fixed 3-gram `opus_lookup::Lookup` (engine/lookup.h):
+// Drop-in upgrade over fixed 3-gram `dankattn::lookup::Lookup` (engine/lookup.h):
 //   - O(1) amortized append per committed token
 //   - Finds the EXACT longest matching suffix of ANY length (not capped at 3-gram + 48 collisions)
 //   - Tracks most-recent occurrence `endpos` for every equivalence class so drafts always pull

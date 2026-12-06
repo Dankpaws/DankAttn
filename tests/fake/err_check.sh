@@ -1,12 +1,12 @@
 #!/bin/sh
 # err_check.sh <server.py> [pack_dir]: run the front end on :8399 against the fake engine and exercise every error path
 S=$1
-PACK=${2:-${OPUS_PACK:-$HOME/opus/pack}}
+PACK=${2:-${DANKATTN_PACK:?pass a pack dir (only its tokenizer and chat template are read)}}
 PY=${PYTHON:-python3}
-mkdir -p /tmp/hcb/fake/bin /tmp/hcb/fake/src
-cp "$(dirname "$0")/fake_engine.py" /tmp/hcb/fake/bin/opus && chmod +x /tmp/hcb/fake/bin/opus
+mkdir -p /tmp/hcb/fake/bin
+cp "$(dirname "$0")/fake_engine.py" /tmp/hcb/fake/bin/dankattn && chmod +x /tmp/hcb/fake/bin/dankattn
 DANKATTN_CRASH_MAX=${DANKATTN_CRASH_MAX:-10} "$PY" "$S" --pack "$PACK" \
-  --engine /tmp/hcb/fake/bin/opus --port 8399 --cap 4096 > /tmp/hcb/fake/server.log 2>&1 < /dev/null &
+  --engine /tmp/hcb/fake/bin/dankattn --port 8399 --cap 4096 > /tmp/hcb/fake/server.log 2>&1 < /dev/null &
 fe=$!
 for i in $(seq 1 60); do curl -sf -m 1 localhost:8399/v1/models >/dev/null && break; sleep 0.5; done
 big=$(python3 -c 'import json;print(json.dumps({"messages":[{"role":"user","content":" ".join("w%d"%i for i in range(3000))}],"max_tokens":20}))')
@@ -48,7 +48,7 @@ grep -iE "Traceback|Error" /tmp/hcb/fake/server.log | head -5
 grep -E "holding|resuming" /tmp/hcb/fake/server.log
 # resume off: the old behaviour (crash -> 503)
 DANKATTN_RESUME=0 "$PY" "$S" --pack "$PACK" \
-  --engine /tmp/hcb/fake/bin/opus --port 8399 --cap 4096 > /tmp/hcb/fake/server0.log 2>&1 < /dev/null &
+  --engine /tmp/hcb/fake/bin/dankattn --port 8399 --cap 4096 > /tmp/hcb/fake/server0.log 2>&1 < /dev/null &
 fe=$!
 for i in $(seq 1 60); do curl -sf -m 1 localhost:8399/v1/models >/dev/null && break; sleep 0.5; done
 req "DANKATTN_RESUME=0: crash -> 503" "{$M,\"max_tokens\":9}"

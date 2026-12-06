@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include <chrono>
 
-namespace opus {
+namespace qwen {
 
 using dankattn::jload;
 using dankattn::new_sample_buffer;
@@ -33,7 +33,7 @@ constexpr size_t PROF_OPS = dankattn::Rec::PROF_OPS;
 struct Rec : dankattn::Rec {
   Rec() {
     conc = false;
-    static const std::string skip = getenv("OPUS_SKIP") ? "," + std::string(getenv("OPUS_SKIP")) + "," : "";
+    static const std::string skip = getenv("DANKATTN_SKIP") ? "," + std::string(getenv("DANKATTN_SKIP")) + "," : "";
     skip_csv = &skip;
   }
 };
@@ -46,7 +46,7 @@ struct Rec : dankattn::Rec {
 // Measured splits for the dense decode shapes (bench/mmchain SWEEP, 2026-11-14, M5 Ultra, cold weights,
 // scored M1 + 2 M4 + M8): fewer simdgroups per threadgroup and more threadgroup splits beat the
 // generic pick, because the threadgroup-level reduce (a barrier on the slowest simdgroup) costs more
-// than the atomic last-arrival join. {N, K, gs, sgs, ksplit, grouped}; OPUS_SPLIT_TAB=0 restores the generic pick.
+// than the atomic last-arrival join. {N, K, gs, sgs, ksplit, grouped}; DANKATTN_SPLIT_TAB=0 restores the generic pick.
 static const uint32_t split_tab[][6] = {
     {352, 10240, 128, 4, 10, 0},   // hc down: 13.4/15.2/17.6 -> 11.9/13.7/16.1 us at 1/4/8 rows
     {10240, 320, 64, 1, 1, 0},     // hc up: 9.8/9.9/10.0 -> 9.2/9.2/9.3
@@ -91,9 +91,9 @@ static const uint32_t split_tab_small[][6] = {
 
 static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit) {
   const uint32_t G = K / gs, nf = N / 32 * slots;
-  static const bool tab = !(getenv("OPUS_SPLIT_TAB") && atoi(getenv("OPUS_SPLIT_TAB")) == 0);
-  // sweep aid: OPUS_SPLIT_OVR="N:K:sgs:ksplit[:grouped][,...]" (grouped defaults to 0)
-  if (const char* o = getenv("OPUS_SPLIT_OVR")) {
+  static const bool tab = !(getenv("DANKATTN_SPLIT_TAB") && atoi(getenv("DANKATTN_SPLIT_TAB")) == 0);
+  // sweep aid: DANKATTN_SPLIT_OVR="N:K:sgs:ksplit[:grouped][,...]" (grouped defaults to 0)
+  if (const char* o = getenv("DANKATTN_SPLIT_OVR")) {
     for (const char* p = o; p && *p;) {
       unsigned n, k, s, x, g = 0;
       const int got = sscanf(p, "%u:%u:%u:%u:%u", &n, &k, &s, &x, &g);
@@ -112,8 +112,8 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool
   for (uint32_t s = 1; s <= G; s++)
     if (G % s == 0 && nf * s >= 1024) { s_tot = s; break; }
   // experiment: override the slice count of the hc down (K = 4H) / up (N = 4H) matmuls
-  if (getenv("OPUS_DN_S") && K == 10240 && G % atoi(getenv("OPUS_DN_S")) == 0) s_tot = atoi(getenv("OPUS_DN_S"));
-  if (getenv("OPUS_UP_S") && N == 10240 && G % atoi(getenv("OPUS_UP_S")) == 0) s_tot = atoi(getenv("OPUS_UP_S"));
+  if (getenv("DANKATTN_DN_S") && K == 10240 && G % atoi(getenv("DANKATTN_DN_S")) == 0) s_tot = atoi(getenv("DANKATTN_DN_S"));
+  if (getenv("DANKATTN_UP_S") && N == 10240 && G % atoi(getenv("DANKATTN_UP_S")) == 0) s_tot = atoi(getenv("DANKATTN_UP_S"));
   for (;;) {
     sgs = 1;
     for (uint32_t c = 8; c >= 2; c--)
@@ -137,8 +137,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   } else if (share && share->mtl4 && share->mtl4->enabled) {
     mtl4 = share->mtl4;
   }
-  const bool want_state_rs = getenv("OPUS_RESIDENCY_STATE") &&
-                             (!getenv("OPUS_RESIDENCY_MS") || atoll(getenv("OPUS_RESIDENCY_MS")) > 0);
+  const bool want_state_rs = getenv("DANKATTN_RESIDENCY_STATE") &&
+                             (!getenv("DANKATTN_RESIDENCY_MS") || atoll(getenv("DANKATTN_RESIDENCY_MS")) > 0);
   C.track = want_state_rs || (mtl4 && mtl4->enabled);
   NSDictionary* man = jload(dir + "/manifest.json");
   NSDictionary* cfg = man[@"config"];
@@ -192,7 +192,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   id<MTLResidencySet> rs;
   {
     MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
-    d.label = @"opus-weights";
+    d.label = @"dankattn-weights";
     NSError* e = nil;
     rs = [C.dev newResidencySetWithDescriptor:d error:&e];
     if (!rs) mtl::die("residency set", e);
@@ -210,8 +210,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   [C.q addResidencySet:rs];
   if (mtl4 && mtl4->enabled) mtl4->add_residency_set(rs);
   // macOS drops the wiring a few seconds after the GPU goes idle, so the first step of the next
-  // request pays for wiring the pack again. OPUS_RESIDENCY_MS > 0 asks again on a timer (0 = off).
-  residency.start({rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+  // request pays for wiring the pack again. DANKATTN_RESIDENCY_MS > 0 asks again on a timer (0 = off).
+  residency.start({rs}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
   }
 
   NSDictionary* T = man[@"tensors"];
@@ -337,7 +337,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     mtp_fc_hid = lin("MTP.fc_hid");
     mtp_norm_emb = raw("MTP.norm_emb");
     mtp_norm_hid = raw("MTP.norm_hid");
-    if (T[@"MTP.lm_head_sub"] && !(getenv("OPUS_FULL_DRAFT_HEAD") && atoi(getenv("OPUS_FULL_DRAFT_HEAD")) != 0)) {
+    if (T[@"MTP.lm_head_sub"] && !(getenv("DANKATTN_FULL_DRAFT_HEAD") && atoi(getenv("DANKATTN_FULL_DRAFT_HEAD")) != 0)) {
       mtp_head = lin("MTP.lm_head_sub");
       sub_ids = raw("MTP.lm_head_sub_ids");
       has_draft_head = has_sub_head = true;
@@ -358,9 +358,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   std::string ops = mtl::slurp(kdir + "ops.metal");
   std::string at = mtl::slurp(kdir + "attn.metal");
   std::map<std::string, std::string> b16 = {{"XMASK", "1"}};
-  if (getenv("OPUS_PF")) b16["PF"] = getenv("OPUS_PF");
-  if (getenv("OPUS_XMASK") && atoi(getenv("OPUS_XMASK")) == 0) b16.erase("XMASK");
-  if (getenv("OPUS_XFIRST") && atoi(getenv("OPUS_XFIRST")) != 0) b16["XFIRST"] = "1";
+  if (getenv("DANKATTN_PF")) b16["PF"] = getenv("DANKATTN_PF");
+  if (getenv("DANKATTN_XMASK") && atoi(getenv("DANKATTN_XMASK")) == 0) b16.erase("XMASK");
+  if (getenv("DANKATTN_XFIRST") && atoi(getenv("DANKATTN_XFIRST")) != 0) b16["XFIRST"] = "1";
   auto with = [&](std::map<std::string, std::string> m, std::map<std::string, std::string> extra) {
     for (auto& [k, v] : extra) m[k] = v;
     return m;
@@ -390,26 +390,26 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_epi1[b4][gi] = mm2pipe(with(d, {{"EPI", "1"}}));
       k_epi2[b4][gi] = mm2pipe(with(d, {{"EPI", "2"}}));
     }
-  use_mmp = !getenv("OPUS_NO_MMP");
-  pf_mm = getenv("OPUS_PF_MM") != nullptr;
-  red2 = getenv("OPUS_RED2") ? atoi(getenv("OPUS_RED2")) != 0 : red2;
-  rmask_ok = !(getenv("OPUS_RMASK") && !atoi(getenv("OPUS_RMASK")));
+  use_mmp = !getenv("DANKATTN_NO_MMP");
+  pf_mm = getenv("DANKATTN_PF_MM") != nullptr;
+  red2 = getenv("DANKATTN_RED2") ? atoi(getenv("DANKATTN_RED2")) != 0 : red2;
+  rmask_ok = !(getenv("DANKATTN_RMASK") && !atoi(getenv("DANKATTN_RMASK")));
   {
     auto mbv = [](const char* k, double d) { return size_t((getenv(k) ? atof(getenv(k)) : d) * 1048576) & ~size_t(4095); };
-    const bool ride = getenv("OPUS_RIDE") ? (atoi(getenv("OPUS_RIDE")) != 0) : big_gpu;
+    const bool ride = getenv("DANKATTN_RIDE") ? (atoi(getenv("DANKATTN_RIDE")) != 0) : big_gpu;
     if (ride) {
-      pf_hc = mbv("OPUS_PF_HC", 2);
-      pf_gdn = mbv("OPUS_PF_GDN", 2);
-      pf_route = mbv("OPUS_PF_ROUTE", 2);
-      pf_comb = mbv("OPUS_PF_COMB", 2);
+      pf_hc = mbv("DANKATTN_PF_HC", 2);
+      pf_gdn = mbv("DANKATTN_PF_GDN", 2);
+      pf_route = mbv("DANKATTN_PF_ROUTE", 2);
+      pf_comb = mbv("DANKATTN_PF_COMB", 2);
     } else {
       pf_hc = pf_gdn = pf_route = pf_comb = 0;
     }
   }
-  if (getenv("OPUS_PF_MB")) pf_mb = size_t(atof(getenv("OPUS_PF_MB")) * 1048576) & ~size_t(4095);
-  if (getenv("OPUS_MMP_MIN")) mmp_min = uint32_t(atoi(getenv("OPUS_MMP_MIN")));
-  if (getenv("OPUS_MMP_CH")) mmp_ch = uint32_t(atoi(getenv("OPUS_MMP_CH")));
-  attn_mma = !getenv("OPUS_ATTN_SCALAR") && hd == 256 && nh / nkv <= 16;
+  if (getenv("DANKATTN_PF_MB")) pf_mb = size_t(atof(getenv("DANKATTN_PF_MB")) * 1048576) & ~size_t(4095);
+  if (getenv("DANKATTN_MMP_MIN")) mmp_min = uint32_t(atoi(getenv("DANKATTN_MMP_MIN")));
+  if (getenv("DANKATTN_MMP_CH")) mmp_ch = uint32_t(atoi(getenv("DANKATTN_MMP_CH")));
+  attn_mma = !getenv("DANKATTN_ATTN_SCALAR") && hd == 256 && nh / nkv <= 16;
   for (int gi = 0; gi < 2; gi++)
     k_frag_q8[gi] = C.pipe(mm, "frag_q8", with(b16, {{"GS", gi ? "64" : "128"}}));
   for (int gi = 0; gi < 2; gi++)
@@ -437,14 +437,14 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   }
   k_mm_w4g128_grp_x2 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}, {"XMODE", "2"}}));
   k_mm_w8g64_x1 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"XMODE", "1"}}));
-  hct = getenv("OPUS_HCT") ? atoi(getenv("OPUS_HCT")) : 1024;
-  if (getenv("OPUS_PIPEINFO")) {
+  hct = getenv("DANKATTN_HCT") ? atoi(getenv("DANKATTN_HCT")) : 1024;
+  if (getenv("DANKATTN_PIPEINFO")) {
     for (auto [n, pp] : std::vector<std::pair<const char*, id<MTLComputePipelineState>>>{{"w8g128", k_mm_w8g128}, {"w4g64grp", k_mm_w4g64_grp}, {"epi1w8", k_epi1[0][0]}, {"epi2w8g64", k_epi2[0][1]}, {"epi3g64", k_epi3[0][1]}})
       fprintf(stderr, "pipe %-10s maxThreads %lu simdWidth %lu\n", n, (unsigned long)pp.maxTotalThreadsPerThreadgroup, (unsigned long)pp.threadExecutionWidth);
   }
   {  // hc_pre keeps a (row, stream)'s H values in registers sized at compile time (2560 = Flash-Next)
     std::map<std::string, std::string> hd_ = {{"HCT", std::to_string(hct)}};
-    if (getenv("OPUS_HC_SORT1")) hd_["HC_SORT1"] = "1";  // the old single-thread routing sort in hc_pre (A/B)
+    if (getenv("DANKATTN_HC_SORT1")) hd_["HC_SORT1"] = "1";  // the old single-thread routing sort in hc_pre (A/B)
     if (H > 2560) hd_["HC_HMAX"] = std::to_string(H);
     k_hc_pre = C.pipe(ops, "hc_pre", hd_);
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
@@ -488,7 +488,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_attn_blocks = C.pipe(at, "attn_blocks");
   k_qsa = C.pipe(at, "qsa_select");
   k_qsa_scores = C.pipe(at, "qsa_scores");
-  if (kv8 && !attn_mma) mtl::die("OPUS_KV8 needs the matrix-unit attention (hd 256, no OPUS_ATTN_SCALAR)");
+  if (kv8 && !attn_mma) mtl::die("DANKATTN_KV8 needs the matrix-unit attention (hd 256, no DANKATTN_ATTN_SCALAR)");
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");
   if (attn_mma) {
@@ -496,7 +496,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     k_attn_rows_pf = C.pipe(at, "attn_rows_pf_mma");
     k_attn_rows_pf2 = C.pipe(at, "attn_rows_pf2_mma");
   }
-  lane_batch = !(getenv("OPUS_LANE_BATCH") && atoi(getenv("OPUS_LANE_BATCH")) == 0) && attn_mma;
+  lane_batch = !(getenv("DANKATTN_LANE_BATCH") && atoi(getenv("DANKATTN_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {
     k_gdn_lanes = C.pipe(ops, "gdn_lanes", gdn_defs);
     const std::map<std::string, std::string> ld = {{"LANES", "1"}};
@@ -558,7 +558,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_gather = C.pipe(ops, "moe_gather");
   k_comb_tiles = C.pipe(ops, "moe_combine_tiles");
   k_sample = C.pipe(ops, "sample_rows");
-  if (!(getenv("OPUS_SAMPLE2") && atoi(getenv("OPUS_SAMPLE2")) == 0)) {
+  if (!(getenv("DANKATTN_SAMPLE2") && atoi(getenv("DANKATTN_SAMPLE2")) == 0)) {
     k_sample_chunk = C.pipe(ops, "sample_chunk");
     k_sample_merge = C.pipe(ops, "sample_merge");
   }
@@ -664,7 +664,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   scores = share ? share->scores : C.buf(size_t(M) * (cap / ratio + 1) * 4);
   sel = C.buf(size_t(M) * (budget / ratio) * 4);
   {
-    const char* e = getenv("OPUS_QSA_MT_NB");
+    const char* e = getenv("DANKATTN_QSA_MT_NB");
     qmt_nb = e ? uint32_t(atoi(e)) : 16384u;
     if (qmt_nb && cap / ratio >= qmt_nb && !share) {
       qmt_cmax = (cap / ratio + QMT_CH - 1) / QMT_CH;
@@ -699,7 +699,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
   // Optional DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-*.bin)
   {
-    const char* dp_env = getenv("OPUS_DRAFTER");
+    const char* dp_env = getenv("DANKATTN_DRAFTER");
     std::string dpref = dp_env ? dp_env : "auto";
     NSData* df2jd = (dpref == "auto" || dpref == "dflash2")
                         ? [NSData dataWithContentsOfFile:@((dir + "/dflash2_manifest.json").c_str())]
@@ -724,10 +724,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       if (dc[@"final_logit_softcapping"] && dc[@"final_logit_softcapping"] != [NSNull null])
         df2_softcap = [dc[@"final_logit_softcapping"] floatValue];
       df2_has_sel = dc[@"has_selector"] && [dc[@"has_selector"] boolValue] &&
-                    !(getenv("OPUS_DF2_NO_SEL") && atoi(getenv("OPUS_DF2_NO_SEL")) != 0);
+                    !(getenv("DANKATTN_DF2_NO_SEL") && atoi(getenv("DANKATTN_DF2_NO_SEL")) != 0);
       df2_target_layers.clear();
       for (NSNumber* tl in dc[@"target_layer_ids"]) df2_target_layers.push_back([tl unsignedIntValue]);
-      const int tap_off = getenv("OPUS_DF2_TAP_OFF") ? atoi(getenv("OPUS_DF2_TAP_OFF")) : 0;
+      const int tap_off = getenv("DANKATTN_DF2_TAP_OFF") ? atoi(getenv("DANKATTN_DF2_TAP_OFF")) : 0;
       df2_tap_at_layer.assign(nL + 1, -1);
       for (size_t ti = 0; ti < df2_target_layers.size(); ti++) {
         const int cap_li = int(df2_target_layers[ti]) + 1 + tap_off;
@@ -737,7 +737,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         df2_files = share->df2_files;
       } else {
         MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
-        d.label = @"opus-df2-weights";
+        d.label = @"dankattn-df2-weights";
         NSError* e = nil;
         id<MTLResidencySet> rs = [C.dev newResidencySetWithDescriptor:d error:&e];
         if (!rs) mtl::die("df2 residency set", e);
@@ -752,7 +752,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         [rs requestResidency];
         [C.q addResidencySet:rs];
         if (mtl4 && mtl4->enabled) mtl4->add_residency_set(rs);
-        residency.start({rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+        residency.start({rs}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
       }
       NSDictionary* DT = dman[@"tensors"];
       auto dlin = [&](const std::string& name) {
@@ -870,7 +870,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         df2_ti = C.buf(B * 16u * 4);
         df2_sel_dbg = C.buf(B * 17u * 4);
       }
-      fprintf(stderr, "opus: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
+      fprintf(stderr, "dankattn: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
               df2_nL, df2_block, df2_window, n_taps, int(df2_has_sel), has_sub_head ? "sub" : (has_draft_head ? "w4" : "lm_head"));
     }
   }
@@ -878,13 +878,13 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     if (mtl4 && mtl4->enabled) {
       mtl4->add_buffers(C.made);
       if (!share && mtl4->own_rs) {
-        residency.start({mtl4->own_rs}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+        residency.start({mtl4->own_rs}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
       }
     }
     if (want_state_rs) {
       // this conversation's state and scratch: kept wired the same way as the weights
       MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
-      d.label = @"opus-state";
+      d.label = @"dankattn-state";
       NSError* e = nil;
       id<MTLResidencySet> ss = [C.dev newResidencySetWithDescriptor:d error:&e];
       if (!ss) mtl::die("residency set", e);
@@ -892,14 +892,14 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       [ss commit];
       [ss requestResidency];
       [C.q addResidencySet:ss];
-      residency.start({ss}, getenv("OPUS_RESIDENCY_MS") ? atoll(getenv("OPUS_RESIDENCY_MS")) : 1000);
+      residency.start({ss}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
     }
     C.track = false;
     C.made.clear();
   }
   reset();
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  fprintf(stderr, "opus: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
+  fprintf(stderr, "dankattn: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
           files.size(), nL, cap, secs, kdir.c_str());
   mtl::check_wired_limit(total + C.allocated, C.dev);
 }
@@ -936,8 +936,8 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   }
   if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
-    static const bool pf_fast = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
-    static const bool pf_i8 = !(getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) == 0);
+    static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
+    static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
     const bool use_i8 = pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
@@ -970,11 +970,11 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e dispatchThreadgroups:MTLSizeMake((use_i8 || nf2) ? ((w.N / 32 + 1) / 2) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
     return;
   }
-  static const int sm_mode = getenv("OPUS_MM_SM") ? atoi(getenv("OPUS_MM_SM")) : 1;
+  static const int sm_mode = getenv("DANKATTN_MM_SM") ? atoi(getenv("DANKATTN_MM_SM")) : 1;
   // Shapes measured faster on mm_sm than mm2 in the decode chain (M5 Ultra, 2026-12-05, steps of 1-4 rows, kv8):
   // Qwen4-35B-A3B HC down (EPI 1, 288 x 8192) at ksplit 4 x 8 simdgroups and moe.in (1312 x 2048) at mm_sm's
-  // narrow pick (ksplit 1). Big GPUs only (not measured on the MacBook). OPUS_SM_TAB=0 turns the table off.
-  static const bool sm_tab_on = !(getenv("OPUS_SM_TAB") && atoi(getenv("OPUS_SM_TAB")) == 0);
+  // narrow pick (ksplit 1). Big GPUs only (not measured on the MacBook). DANKATTN_SM_TAB=0 turns the table off.
+  static const bool sm_tab_on = !(getenv("DANKATTN_SM_TAB") && atoi(getenv("DANKATTN_SM_TAB")) == 0);
   static const uint32_t sm_tab[][5] = {  // {N, K, epi, ksplit, sgs}
       {288, 8192, 1, 4, 8},
       {1312, 2048, 0, 1, 16},
@@ -1170,10 +1170,10 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
 // -> up (silu fused into its input load) -> mix -> x. inject: 0 none, 1 rows of o, 2 MoE decode, 3 MoE prefill tiles.
 void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject,
                      id<MTLBuffer> o) {
-  // Timing probe (OPUS_HC_DUP=pre,dn,up): encode a second, output-identical copy of an HC stage in the chain;
+  // Timing probe (DANKATTN_HC_DUP=pre,dn,up): encode a second, output-identical copy of an HC stage in the chain;
   // the step-time delta is that stage's in-situ cost. hc_pre's copy runs without inject (h is already
   // injected, so it rewrites the same hn/hnf); mm.dn/mm.up are pure functions of their inputs.
-  static const std::string dup = getenv("OPUS_HC_DUP") ? "," + std::string(getenv("OPUS_HC_DUP")) + "," : "";
+  static const std::string dup = getenv("DANKATTN_HC_DUP") ? "," + std::string(getenv("DANKATTN_HC_DUP")) + "," : "";
   encode_hc_pre(rc, norm, M, inject, o, pf_take);
   if (!dup.empty() && dup.find(",pre,") != std::string::npos) encode_hc_pre(rc, norm, M, 0, nil, 0);
   if (fused_layout) {

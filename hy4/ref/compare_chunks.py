@@ -1,6 +1,6 @@
 # compare_chunks.py <dir>: 24 chunks x 512 of wikitext-2: KL(golden || engine), top-1, NLL; all positions and the second half (llama-perplexity scores positions 256..511)
 import numpy as np, sys
-d = sys.argv[1]  # dir with golden/gNN.npz (golden_chunks.py) and eNN.f16 (opus-hy4 score of cNN.bin)
+d = sys.argv[1]  # dir with golden/gNN.npz (golden_chunks.py) and eNN.f16 (dankattn-hy4 score of cNN.bin)
 def lsm(x):
     x = x - x.max(-1, keepdims=True); return x - np.log(np.exp(x).sum(-1, keepdims=True))
 R = {"all": [], "half": []}

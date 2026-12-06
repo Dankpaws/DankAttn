@@ -1,7 +1,8 @@
-"""BF16 Qwen3.8-Flash-Next (qwen4_exp), Qwen4-MoE or dense Qwen4 -> opus pack v0.
+"""BF16 Qwen3.8-Flash-Next (qwen4_exp), Qwen4-MoE or dense Qwen4 -> DankAttn pack
+(manifest format "opus-pack-v0": a frozen identifier that published packs carry).
 
 Dense Qwen4 replaces each layer's MoE with a SwiGLU (L<i>.ffn.gu / .ffn.dn, W8 g128 unless
-OPUS_FFN_BITS says otherwise); everything else is shared by all three.
+DANKATTN_FFN_BITS says otherwise); everything else is shared by all three.
 
 Every linear weight becomes register-direct int4/int8 codes with f16 group scales (see
 convert/layout.py). Projections that share an input are concatenated into one matrix so
@@ -12,13 +13,19 @@ the engine issues one matmul per input. Precision plan v0 (pinned in the manifes
   small vectors       f32
 The PLE n-gram table is not packed here (v0 reads it from SSD; see manifest "ngram").
 """
-import json, math, os, sys, time
+import json, math, os, re, sys, time
 import numpy as np
 import torch
 from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
 from convert.layout import pack_codes, pack_scales
+
+
+def _env(k, d=None):
+    """DANKATTN_<k>, else the pre-2026-12 spelling OPUS_<k>."""
+    return os.environ.get("DANKATTN_" + k, os.environ.get("OPUS_" + k, d))
 
 torch.set_num_threads(os.cpu_count())
 PAGE = 16384
@@ -187,6 +194,18 @@ class Writer:
             self.cur.close()
 
 
+def guess_repo(src):
+    """Hub id for the manifest: from a Hugging Face cache path (models--Org--Name/snapshots/<rev>), else the
+    directory name. DANKATTN_SOURCE_REPO / DANKATTN_SOURCE_REV override both guesses."""
+    m = re.search(r"models--([^/]+)--([^/]+)/snapshots/", os.path.abspath(src))
+    return f"{m.group(1)}/{m.group(2)}" if m else os.path.basename(os.path.normpath(src))
+
+
+def guess_rev(src):
+    m = re.search(r"/snapshots/([0-9a-f]{40})", os.path.abspath(src))
+    return m.group(1) if m else "unknown"
+
+
 def main(src, out):
     t0 = time.time()
     idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
@@ -208,8 +227,8 @@ def main(src, out):
     # hyper-connection layers are the same code in transformers for all three
     dense = "num_experts" not in tc
     assert not (dense and tc.get("ple_layer_ids")), "dense Qwen4 with PLE layers is not a known layout"
-    ffn_bits = int(os.environ.get("OPUS_FFN_BITS", "8"))
-    dgs = int(os.environ.get("OPUS_DENSE_GS", "128"))  # W8 dense group size (64 halves hc/GDN gate error)
+    ffn_bits = int(_env("FFN_BITS", "8"))
+    dgs = int(_env("DENSE_GS", "128"))  # W8 dense group size (64 halves hc/GDN gate error)
     # GDN output gate: transformers uses output_gate_type, else hidden_act. Written out so the
     # engine reads one key (Flash-Next sets sigmoid; Qwen4 configs may leave it unset = silu).
     gate = tc.get("output_gate_type") or tc["hidden_act"]
@@ -264,7 +283,7 @@ def main(src, out):
         m = p + "mlp."
         if dense:
             # Qwen4 dense SwiGLU: [gate; up] in plain halves (the engine's ffn_act reads gate at
-            # j and up at I + j), down separate. Bits via OPUS_FFN_BITS (default W8 g128 like the
+            # j and up at I + j), down separate. Bits via DANKATTN_FFN_BITS (default W8 g128 like the
             # other dense weights; the real-model precision plan is still open).
             gu = torch.cat([T(m + "gate_proj.weight"), T(m + "up_proj.weight")], 0)
             rel[d + ".ffn.gu"] = W.linear(d + ".ffn.gu", gu, ffn_bits, 128, imp_key=d + ".ffn.gu")
@@ -278,11 +297,11 @@ def main(src, out):
         rows = {"router": [0, n[0]], "sgate_proj": [n[0], sum(n[:2])], "sup": [sum(n[:2]), sum(n[:3])], "sgate": [sum(n[:3]), sum(n)]}
         rel[d + ".moe.in"] = W.linear(d + ".moe.in", cat, 8, dgs, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
         rel[d + ".moe.sdown"] = W.linear(d + ".moe.sdown", T(m + "shared_expert.down_proj.weight"), 8, dgs)
-        egs = int(os.environ.get("OPUS_EXPERT_GS", "128"))
-        # per-layer expert precision: OPUS_EXPERT_BITS (default 4) for all layers, then
-        # OPUS_EXPERT_W8 = comma list of "<L>" (gate|up and down), "<L>gu" or "<L>dn" at 8 bits
-        eb = int(os.environ.get("OPUS_EXPERT_BITS", "4"))
-        w8 = set(x.strip() for x in os.environ.get("OPUS_EXPERT_W8", "").split(",") if x.strip())
+        egs = int(_env("EXPERT_GS", "128"))
+        # per-layer expert precision: DANKATTN_EXPERT_BITS (default 4) for all layers, then
+        # DANKATTN_EXPERT_W8 = comma list of "<L>" (gate|up and down), "<L>gu" or "<L>dn" at 8 bits
+        eb = int(_env("EXPERT_BITS", "4"))
+        w8 = set(x.strip() for x in _env("EXPERT_W8", "").split(",") if x.strip())
         bgu = 8 if (str(L) in w8 or f"{L}gu" in w8) else eb
         bdn = 8 if (str(L) in w8 or f"{L}dn" in w8) else eb
         rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", T(m + "experts.gate_up_proj", torch.bfloat16)[:, gu_rows(tc["moe_intermediate_size"])], bgu, egs)
@@ -296,21 +315,20 @@ def main(src, out):
             W.raw(d + ".ple.conv", T(q + "conv1d.weight").reshape(-1, tc["ple_conv_kernel_size"]).numpy())
         print(f"layer {L:2d} done {time.time() - t0:6.0f}s  experts rel.err gu {rel[d + '.moe.gu']:.2e} dn {rel[d + '.moe.dn']:.2e}", flush=True)
     hc("mix", pre + "hyper_connection_mixer.")
-    rel["lm_head"] = W.linear("lm_head", T("lm_head.weight"), int(os.environ.get("OPUS_LMHEAD_BITS", "8")), 128)
+    rel["lm_head"] = W.linear("lm_head", T("lm_head.weight"), int(_env("LMHEAD_BITS", "8")), 128)
     W.close()
-    source = dict(repo=os.environ.get("OPUS_SOURCE_REPO", "Qwen/Qwen3.8-Flash-Next"),
-                  revision=os.environ.get("OPUS_SOURCE_REV", "7ecef55a2e549814c62143fcf8b5be457695e3b9"))
+    source = dict(repo=_env("SOURCE_REPO") or guess_repo(src), revision=_env("SOURCE_REV") or guess_rev(src))
     if "mini" in cfg:  # tools/mini_qwen4.py fixture
         source = dict(repo="mini_qwen4", revision=json.dumps(cfg["mini"], sort_keys=True))
     default_prec = (f"ffn W{ffn_bits}g128 clip-RTN; other dense W8g128 (hc.up g64); embed bf16; vectors f32; activations bf16" if dense
-                    else f"experts W{os.environ.get('OPUS_EXPERT_BITS', '4')}g{os.environ.get('OPUS_EXPERT_GS', '128')} clip-RTN (W8: {os.environ.get('OPUS_EXPERT_W8', 'none')}); dense W8g{os.environ.get('OPUS_DENSE_GS', '128')} (hc.up g64, lm_head g128); embed bf16; vectors f32; activations bf16")
+                    else f"experts W{_env('EXPERT_BITS', '4')}g{_env('EXPERT_GS', '128')} clip-RTN (W8: {_env('EXPERT_W8', 'none')}); dense W8g{_env('DENSE_GS', '128')} (hc.up g64, lm_head g128); embed bf16; vectors f32; activations bf16")
     layout = {"hc_up": "streams_interleaved_8"}
     if dense:
         layout["ffn_gu"] = "gate_then_up"
     else:
         layout["moe_gu"] = "gate_up_interleaved_16"
     man = dict(format="opus-pack-v0", source=source, model_type=cfg.get("model_type", "qwen4_exp"),
-               precision=os.environ.get("OPUS_PRECISION", default_prec),
+               precision=_env("PRECISION", default_prec),
                config=tc, files=W.files, tensors=W.tensors, rel_mse=rel, layout=layout)
     json.dump(man, open(os.path.join(out, "manifest.json"), "w"), indent=1)
     print("done", time.time() - t0, "s")

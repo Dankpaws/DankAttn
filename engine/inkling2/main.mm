@@ -17,6 +17,7 @@
 static std::vector<uint32_t> read_ids_bin(const std::string& p) { return dankattn::cli::read_ids(p); }
 
 int main(int argc, char** argv) {
+  dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
     if (argc < 3) {
       fprintf(stderr,
@@ -371,7 +372,7 @@ int main(int argc, char** argv) {
       struct LS {
         std::vector<uint32_t> hist, out;
         uint32_t anchor = 0, pending = 0, pending_r0 = 0, rounds = 0, acc = 0;
-        opus_lookup::Lookup lk;
+        dankattn::lookup::Lookup lk;
       };
       std::vector<LS> ls(nl);
       for (uint32_t k = 0; k < nl; k++) {
@@ -670,7 +671,7 @@ int main(int argc, char** argv) {
       }
 
       std::vector<uint32_t> hist = prompt_ids;
-      opus_lookup::Lookup lk;
+      dankattn::lookup::Lookup lk;
 
       std::vector<uint32_t> spec_toks;
       spec_toks.reserve(n_gen + 16);

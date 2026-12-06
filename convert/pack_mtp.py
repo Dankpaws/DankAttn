@@ -1,11 +1,11 @@
-"""Append the native MTP head (mtp.*) to an existing opus pack: one extra pack file and
+"""Append the native MTP head (mtp.*) to an existing DankAttn Qwen pack: one extra pack file and
 the tensors merged into manifest.json. Same precision plan as the trunk."""
 import json, math, os, sys
 import torch
 from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from convert.pack import Writer, hc_up_rows, gu_rows
+from convert.pack import Writer, _env, gu_rows, hc_up_rows
 
 src, out = sys.argv[1], sys.argv[2]
 man = json.load(open(os.path.join(out, "manifest.json")))
@@ -68,11 +68,11 @@ ws = [T(m + "gate.weight"), T(m + "shared_expert.gate_proj.weight"), T(m + "shar
 cat = torch.cat(ws, 0)
 rel[d + ".moe.in"] = W.linear(d + ".moe.in", cat, 8, 128, n_pad=32 * math.ceil(cat.shape[0] / 32))
 rel[d + ".moe.sdown"] = W.linear(d + ".moe.sdown", T(m + "shared_expert.down_proj.weight"), 8, 128)
-egs = int(os.environ.get("OPUS_EXPERT_GS", "128"))
+egs = int(_env("EXPERT_GS", "128"))
 gu = T(m + "experts.gate_up_proj", torch.bfloat16)
 if man.get("layout", {}).get("moe_gu"):
     gu = gu[:, gu_rows(tc["moe_intermediate_size"])]
-mb = int(os.environ.get("OPUS_MTP_EXPERT_BITS", "4"))  # draft-only experts
+mb = int(_env("MTP_EXPERT_BITS", "4"))  # draft-only experts
 rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", gu, mb, egs)
 rel[d + ".moe.dn"] = W.linear_experts(d + ".moe.dn", T(m + "experts.down_proj", torch.bfloat16), mb, egs)
 hc(d + ".mix", "mtp.hyper_connection_mixer.")

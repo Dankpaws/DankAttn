@@ -1,4 +1,4 @@
-"""Engine logits (opus-hy4 score, f16 [T][V]) vs the golden (npz logits [T][V]).
+"""Engine logits (dankattn-hy4 score, f16 [T][V]) vs the golden (npz logits [T][V]).
 
   python3 compare.py golden.npz engine.f16 [more.f16 ...]
 Prints mean KL(golden || engine), top-1 agreement and both NLLs of the next token.

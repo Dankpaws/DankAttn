@@ -12,6 +12,12 @@ from anthropic_compat import register_anthropic_routes
 from json_schema_dfa import JsonSchemaDFA, VocabMasker, parse_response_format, schema_system_hint, validate_json_schema
 from responses_compat import register_responses_routes
 
+# Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
+# unless that is set, before any front end reads its settings; the engine child inherits the result.
+for _k, _v in list(os.environ.items()):
+    if _k.startswith("OPUS_"):
+        os.environ.setdefault("DANKATTN_" + _k[5:], _v)
+
 
 class Unavailable(Exception):
     pass

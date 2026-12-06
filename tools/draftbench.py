@@ -1,5 +1,5 @@
 # The prose, edit and agentic prompts of prosebench / editbench / agentbench sent to any
-# OpenAI-compatible server (opus or oMLX), to compare drafters on identical requests.
+# OpenAI-compatible server (DankAttn or oMLX), to compare drafters on identical requests.
 #   draftbench.py <port> [model] [out.json]
 # Prints tokens and wall tok/s per group; the drafter statistics come from each server's own log.
 import json, os, sys, time, urllib.request
@@ -15,7 +15,7 @@ def cases_of(name):
     src = open(os.path.join(here, name)).read()
     head = src[:src.index("\nres")]  # everything before the request loop
     g = {"__file__": os.path.join(here, name)}
-    argv, sys.argv = sys.argv, [name, "0", os.path.join(here, "..", "server", "opus_server.py")]
+    argv, sys.argv = sys.argv, [name, "0", os.path.join(here, "..", "server", "dankattn_server.py")]
     try:
         exec(compile(head, name, "exec"), g)
     finally:

@@ -1,4 +1,4 @@
-"""Append Hy4-flash's DFly2 drafter (model.dfly_layers.*) to an opus-hy4 pack.
+"""Append Hy4-flash's DFly2 drafter (model.dfly_layers.*) to a DankAttn Hy4 pack.
 
   python3 pack_dfly.py <bf16 ckpt> <pack>
 

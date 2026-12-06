@@ -917,7 +917,7 @@ struct Mtl4Runtime {
     // The verify CB finished ~1.2 ms ago (before df2_draft), so waiting on fb_upto-1 checks verify's feedback
     // immediately without stalling the critical path for the draft CB's async feedback thread; the draft CB's
     // feedback is checked on the next round before any subsequent tokens are streamed.
-    static const bool fb_defer = !(getenv("OPUS_FB_DEFER") && atoi(getenv("OPUS_FB_DEFER")) == 0);
+    static const bool fb_defer = !(getenv("DANKATTN_FB_DEFER") && atoi(getenv("DANKATTN_FB_DEFER")) == 0);
     const uint64_t wait_upto = (fb_defer && fb_level == 0 && fb_upto > 0) ? (fb_upto - 1u) : fb_upto;
     fb_wait_reported(wait_upto);
     for (uint32_t s = 0; s < SLOTS; s++) slots[s].pending_ev = 0;

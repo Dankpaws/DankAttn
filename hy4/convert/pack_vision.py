@@ -1,4 +1,4 @@
-"""Append Hy4-flash's vision tower (vit.*) to an opus-hy4 pack (or write a standalone vision pack).
+"""Append Hy4-flash's vision tower (vit.*) to a DankAttn Hy4 pack (or write a standalone vision pack).
 
   python3 pack_vision.py <bf16 ckpt> <pack>
 

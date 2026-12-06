@@ -5,7 +5,7 @@
 //                 f32 temperature (<= 0 greedy), f32 top_p, u32 top_k, u64 seed,
 //                 then for a group member (flags & 2): group id, group size, member index,
 //                 then for a thinking budget (flags & 4): budget, end-of-thinking token, nforce, force[nforce];
-//                 flags & 8: exact acceptance for this request (no OPUS_TOL), no extra fields
+//                 flags & 8: exact acceptance for this request (no DANKATTN_TOL), no extra fields
 //                 flags & 64 / 128 / 256: constrained decoding (OPMK masks, OPFF jump-forward spans from the front
 //                 end), logprobs, sampling penalties (fields: core/proto.h). Such a request runs on a slot, one row
 //                 per step, sampled by the shared exact sampler (exact_run below).
@@ -14,17 +14,17 @@
 //        accepted, flags (1 = the reply reached its token limit: max_new or the capacity), f32 prefill_ms_gpu,
 //        wall_ms}; 0xFFFFFFFE then u32 length and an error message; (0, 0xFFFFFFFD) once, when ready to serve
 //
-// A lone request runs alone on a conversation slot (OPUS_SLOTS), speculation included. A group (the
+// A lone request runs alone on a conversation slot (DANKATTN_SLOTS), speculation included. A group (the
 // branches of one fanout, see the front end's start_group) waits until all its members have arrived,
-// then runs on the lane slots (OPUS_LANES, each OPUS_LANE_CAP tokens): the members' longest common
+// then runs on the lane slots (DANKATTN_LANES, each DANKATTN_LANE_CAP tokens): the members' longest common
 // prefix is prefilled once on lane 0 (resuming from what lane 0 already holds), forked into the other
 // lanes, each lane prefills its own tail, and every lane then decodes one row per joint step
 // (forward_lanes, bit-identical to decoding alone). Lone requests wait while a group runs.
 //
-// Pool mode (OPUS_POOL=1): lone requests also run on the lanes, so independent conversations (a lead's
+// Pool mode (DANKATTN_POOL=1): lone requests also run on the lanes, so independent conversations (a lead's
 // subagents, several chats) decode together. A request goes to a conversation slot when a slot already
 // holds its conversation or it does not fit a lane; to the lane that holds its conversation; otherwise
-// to a lane while the slots are busy with a recently used conversation (OPUS_SLOT_PROTECT_S) or lanes are
+// to a lane while the slots are busy with a recently used conversation (DANKATTN_SLOT_PROTECT_S) or lanes are
 // running, else to a slot. Lane requests join the running joint step between steps: the lane resumes
 // from what it holds (prefill_to), its last prompt token gives the first token, then it decodes one row
 // per step; each row samples with its own request's settings, so a reply equals the same request run
@@ -53,7 +53,7 @@ void flush() { fflush(stdout); }
 void error(const Req& q, const std::string& msg) {
   std::lock_guard<std::mutex> g(out_mu);
   dankattn::proto::send_err(q.rid, msg);
-  fprintf(stderr, "opus: rid %u refused: %s\n", q.rid, msg.c_str());
+  fprintf(stderr, "dankattn: rid %u refused: %s\n", q.rid, msg.c_str());
 }
 void end(const Req& q, uint32_t reused, uint32_t n, uint32_t rounds, uint32_t accepted, float prefill_ms, float wall_ms,
          bool length = false) {
@@ -77,7 +77,7 @@ struct Think {
   }
 };
 
-void set_sampling(opus::Model& m, const Req& q) {
+void set_sampling(qwen::Model& m, const Req& q) {
   m.temp = q.temp;
   m.top_p = q.top_p;
   m.top_k = q.top_k ? std::min<uint32_t>(q.top_k, 64) : 64;
@@ -88,7 +88,7 @@ void set_sampling(opus::Model& m, const Req& q) {
 
 // Bring m to a start of `prefix` without feeding: keep what it holds when that is a prefix, else resume
 // from a checkpoint, else start over. Returns the tokens kept (m.pos).
-uint32_t resume_to(opus::Model& m, const std::vector<uint32_t>& prefix) {
+uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix) {
   size_t c = 0;
   while (c < m.history.size() && c < prefix.size() && m.history[c] == prefix[c]) c++;
   if (c == m.history.size() && c <= prefix.size()) {
@@ -100,7 +100,7 @@ uint32_t resume_to(opus::Model& m, const std::vector<uint32_t>& prefix) {
 }
 
 // Bring m to exactly `prefix` (no MTP). Returns the tokens reused.
-uint32_t prefill_to(opus::Model& m, const std::vector<uint32_t>& prefix, opus::SpecStats* st) {
+uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st) {
   const uint32_t reused = resume_to(m, prefix);
   if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), false, st);
   return reused;
@@ -109,12 +109,12 @@ uint32_t prefill_to(opus::Model& m, const std::vector<uint32_t>& prefix, opus::S
 // ExactHook for a request with EXACT_FLAGS: generate() drafts with DFlash2, and every verify row is sampled
 // here by the shared exact sampler under the request's mask (as Hy4's step_constrained_lane), so the reply
 // equals exact_run's token for token, in fewer steps.
-struct ServeHook : opus::ExactHook {
+struct ServeHook : qwen::ExactHook {
   dankattn::sched::Inbox& in;
   const Req& q;
-  opus::Model& m;
+  qwen::Model& m;
   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
-  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, opus::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; }
+  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
     return in.pop_ctrl(q.rid, q.cancel, is_ff, ids);
@@ -143,7 +143,7 @@ struct ServeHook : opus::ExactHook {
 // Each step's logits are sampled by dankattn::sched::sample_or_jump_forward_gpu: under the front end's
 // OPMK mask for this token, or after feeding an OPFF span of forced tokens in one forward pass. No
 // speculation, so the slot's draft state is marked stale for the next speculative request.
-uint32_t exact_run(opus::Model& m, const Req& q, uint32_t max_new, opus::SpecStats& st, bool& length) {
+uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecStats& st, bool& length) {
   auto& in = inbox_state();
   const auto tp = std::chrono::steady_clock::now();
   st.reused = prefill_to(m, std::vector<uint32_t>(q.ids.begin(), q.ids.end() - 1), &st);
@@ -160,14 +160,14 @@ uint32_t exact_run(opus::Model& m, const Req& q, uint32_t max_new, opus::SpecSta
     if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
     return false;
   };
-  auto row_off = [&](size_t M) { return (M > opus::MAXM ? 0 : M - 1) * size_t(m.vocab) * 4; };
+  auto row_off = [&](size_t M) { return (M > qwen::MAXM ? 0 : M - 1) * size_t(m.vocab) * 4; };
   auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {  // forced span: one forward pass
     double ms = 0;
-    for (size_t i = 0; i < f.size(); i += opus::MP) {
-      std::vector<uint32_t> c(f.begin() + i, f.begin() + std::min(f.size(), i + opus::MP));
+    for (size_t i = 0; i < f.size(); i += qwen::MP) {
+      std::vector<uint32_t> c(f.begin() + i, f.begin() + std::min(f.size(), i + qwen::MP));
       m.step(c, &ms);
       st.verify_ms += ms;
-      if (i + opus::MP >= f.size()) return row_off(c.size());
+      if (i + qwen::MP >= f.size()) return row_off(c.size());
     }
     return 0;
   };
@@ -195,7 +195,7 @@ uint32_t exact_run(opus::Model& m, const Req& q, uint32_t max_new, opus::SpecSta
 }
 
 struct Server {
-  std::vector<std::unique_ptr<opus::Model>> slots, lanes;
+  std::vector<std::unique_ptr<qwen::Model>> slots, lanes;
   std::vector<uint64_t> used;
   uint64_t tick = 0;
   size_t KEEP_MIN = 2048, LOSE_MAX = 256;
@@ -204,8 +204,8 @@ struct Server {
   bool pool = false;
   double slot_protect_s = 600;
   size_t lane_min_out = 2048;  // a lane takes a request only with this much room left for its reply
-  bool share_prefix = true;    // OPUS_SHARE_PREFIX: a new lane request may fork from another model's checkpoint
-  bool lane_spec = true;       // OPUS_LANE_SPEC: joint MTP speculation on the lanes (at most MAXM/2 running)
+  bool share_prefix = true;    // DANKATTN_SHARE_PREFIX: a new lane request may fork from another model's checkpoint
+  bool lane_spec = true;       // DANKATTN_LANE_SPEC: joint MTP speculation on the lanes (at most MAXM/2 running)
   uint64_t spec_rounds = 0;
   std::vector<std::chrono::steady_clock::time_point> slot_at;  // last use of each slot
   std::vector<uint64_t> lane_used;  // LRU tick per lane
@@ -244,7 +244,7 @@ struct Server {
     return c;
   }
   // m holds a conversation this request continues (at most LOSE_MAX of its tokens dropped)
-  bool extends(const opus::Model& m, const Req& q) const {
+  bool extends(const qwen::Model& m, const Req& q) const {
     const auto& h = m.history;
     return !h.empty() && h.size() - common(h, q.ids) <= LOSE_MAX;
   }
@@ -297,7 +297,7 @@ struct Server {
   void finish_run(Run& r) {
     const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - r.t0).count() * 1e3f;
     lane_used[r.lane] = ++tick;
-    fprintf(stderr, "opus: lane %u req prompt %zu (reused %u%s) gen %u in %u joint steps, prefill %.0f ms, %.1f tok/s wall%s\n",
+    fprintf(stderr, "dankattn: lane %u req prompt %zu (reused %u%s) gen %u in %u joint steps, prefill %.0f ms, %.1f tok/s wall%s\n",
             r.lane, r.q->ids.size(), r.reused,
             r.forked ? (", forked " + std::to_string(r.forked) + " in " + std::to_string(int(r.fork_ms)) + " ms").c_str() : "",
             r.n, r.steps, r.pre_ms, r.n / std::max(1e-9, wall * 1e-3),
@@ -325,9 +325,9 @@ struct Server {
       flush();
     }
     if (!on) return false;
-    opus::Model& m = *lanes[r.lane];
+    qwen::Model& m = *lanes[r.lane];
     m.mtp_pos = m.pos;
-    opus::SpecStats st;
+    qwen::SpecStats st;
     r.x = m.feed(seq, true, &st);
     memcpy(m.seed_h_lane[r.lane].contents, m.seed_h.contents, m.seed_h.length);
     m.spec_level = 0;
@@ -340,7 +340,7 @@ struct Server {
   // one joint speculation round over every running lane (all admitted with the MTP pass)
   void spec_step() {
     const uint32_t NL = uint32_t(lanes.size());
-    std::vector<opus::Model*> L;
+    std::vector<qwen::Model*> L;
     for (auto& l : lanes) L.push_back(l.get());
     std::vector<Run*> by(NL, nullptr);
     std::vector<bool> live(NL, false);
@@ -393,19 +393,19 @@ struct Server {
     r->lane = k;
     if (q->ids.empty() || !q->max_new) { error(*q, "empty prompt or max_tokens 0"); forget(q->rid); return; }
     r->max_new = std::min<uint32_t>(q->max_new, uint32_t(lanes[k]->cap - q->ids.size() - 8));
-    opus::Model& m = *lanes[k];
+    qwen::Model& m = *lanes[k];
     set_sampling(m, *q);
-    opus::SpecStats st;
+    qwen::SpecStats st;
     const std::vector<uint32_t> head(q->ids.begin(), q->ids.end() - 1);
     // what this lane can resume by itself: an exact extension, else its newest checkpoint inside the prefix
     const size_t c_own = common(m.history, head);
     const size_t own = c_own == m.history.size() ? c_own : m.ckpt_below(c_own);
     // another lane or slot may hold a longer start of this prompt (subagents share their system prompt):
     // fork from its newest checkpoint inside the shared part
-    opus::Model* donor = nullptr;
+    qwen::Model* donor = nullptr;
     size_t dp = 0;
     if (share_prefix) {
-      auto consider = [&](opus::Model& d) {
+      auto consider = [&](qwen::Model& d) {
         if (&d == &m) return;
         const size_t p = d.ckpt_below(common(d.history, head));
         if (p > dp) { dp = p; donor = &d; }
@@ -445,7 +445,7 @@ struct Server {
   }
   // one joint step over every running lane
   void pool_step() {
-    std::vector<opus::Model*> act;
+    std::vector<qwen::Model*> act;
     std::vector<std::vector<uint32_t>> tk;
     for (auto& r : runs) { act.push_back(lanes[r->lane].get()); tk.push_back({r->x}); }
     auto out = lanes[0]->forward_lanes(act, tk, 0);
@@ -453,7 +453,7 @@ struct Server {
     pool_rows += runs.size();
     for (auto& r : runs)
       if (r->spec) {  // a plain step between speculation rounds: the draft cache skips this position
-        opus::Model& m = *lanes[r->lane];
+        qwen::Model& m = *lanes[r->lane];
         r->acc.clear();
         m.mtp_pos = m.pos;
         m.spec_level = 0;
@@ -516,9 +516,9 @@ struct Server {
     if (q.ids.empty() || !max_new) { error(q, "empty prompt or max_tokens 0"); return; }
     used[si] = ++tick;
     if (si < slot_at.size()) slot_at[si] = std::chrono::steady_clock::now();
-    opus::Model& m = *slots[si];
+    qwen::Model& m = *slots[si];
     set_sampling(m, q);
-    opus::SpecStats st;
+    qwen::SpecStats st;
     const auto t0 = std::chrono::steady_clock::now();
     Think th(q);
     bool spent = false;
@@ -528,7 +528,7 @@ struct Server {
       put(q.rid, t);
       flush();
     };
-    static const bool exact_spec = !(getenv("OPUS_EXACT_SPEC") && atoi(getenv("OPUS_EXACT_SPEC")) == 0);
+    static const bool exact_spec = !(getenv("DANKATTN_EXACT_SPEC") && atoi(getenv("DANKATTN_EXACT_SPEC")) == 0);
     if ((q.flags & EXACT_FLAGS) && exact_spec && (q.flags & 1) && m.has_df2) {
       ServeHook hook(inbox_state(), q, m);
       m.exact_hook = &hook;
@@ -538,7 +538,7 @@ struct Server {
       }, &st);
       m.exact_hook = nullptr;
       const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-      fprintf(stderr, "opus: slot %u exact spec req (flags %u) prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round), prefill %.0f ms, %.1f tok/s wall%s\n",
+      fprintf(stderr, "dankattn: slot %u exact spec req (flags %u) prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round), prefill %.0f ms, %.1f tok/s wall%s\n",
               si, q.flags & EXACT_FLAGS, q.ids.size(), st.reused, n, st.rounds, double(n) / std::max(1u, st.rounds), st.prefill_ms,
               n / std::max(1e-9, double(wall) * 1e-3), q.cancel ? " (cancelled)" : "");
       end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new);
@@ -548,7 +548,7 @@ struct Server {
       bool length = false;
       const uint32_t n = exact_run(m, q, max_new, st, length);
       const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-      fprintf(stderr, "opus: slot %u exact req (flags %u) prompt %zu (reused %u) gen %u, prefill %.0f ms, %.1f tok/s wall%s\n",
+      fprintf(stderr, "dankattn: slot %u exact req (flags %u) prompt %zu (reused %u) gen %u, prefill %.0f ms, %.1f tok/s wall%s\n",
               si, q.flags & EXACT_FLAGS, q.ids.size(), st.reused, n, st.prefill_ms, n / std::max(1e-9, double(wall) * 1e-3),
               q.cancel ? " (cancelled)" : "");
       end(q, st.reused, n, n, 0, float(st.prefill_ms), wall, length);
@@ -570,7 +570,7 @@ struct Server {
       p2.insert(p2.end(), q.force.begin(), q.force.end());
       for (uint32_t t : q.force) say(t);
       n += uint32_t(q.force.size());
-      opus::SpecStats st2;
+      qwen::SpecStats st2;
       n += m.generate(p2, max_new - n, q.flags & 1, [&](uint32_t t) {
         say(t);
         return !q.cancel && std::find(q.stops.begin(), q.stops.end(), t) == q.stops.end();
@@ -583,12 +583,12 @@ struct Server {
       st.wall_ms += st2.wall_ms;
     }
     const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-    fprintf(stderr, "opus: slot %u req prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round, %.2f rows/round), lookup %u/%u accepted, streak %u chunks (%u rolled back, %u tokens), prefill %.0f ms, decode %.1f tok/s GPU, %.1f tok/s wall%s\n",
+    fprintf(stderr, "dankattn: slot %u req prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round, %.2f rows/round), lookup %u/%u accepted, streak %u chunks (%u rolled back, %u tokens), prefill %.0f ms, decode %.1f tok/s GPU, %.1f tok/s wall%s\n",
             si, q.ids.size(), st.reused, n, st.rounds, double(n) / std::max(1u, st.rounds), double(st.rows) / std::max(1u, st.rounds),
             st.lk_accepted, st.lk_tested, st.streak_chunks, st.streak_fail, st.streak_tokens, st.prefill_ms,
             n / std::max(1e-9, (st.verify_ms + st.draft_ms) * 1e-3), n / std::max(1e-9, st.wall_ms * 1e-3),
             q.cancel ? " (cancelled)" : "");
-    if (st.tol_accepted) fprintf(stderr, "opus: tolerant acceptance took %u of %u tokens\n", st.tol_accepted, n);
+    if (st.tol_accepted) fprintf(stderr, "dankattn: tolerant acceptance took %u of %u tokens\n", st.tol_accepted, n);
     end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new);
   }
 
@@ -596,7 +596,7 @@ struct Server {
     std::sort(g.begin(), g.end(), [](const ReqP& a, const ReqP& b) { return a->grp2 < b->grp2; });
     const uint32_t N = uint32_t(g.size());
     auto refuse = [&](const std::string& why) { for (auto& q : g) error(*q, "group of " + std::to_string(N) + " refused: " + why); };
-    if (N > lanes.size()) { refuse("the server has " + std::to_string(lanes.size()) + " lanes (OPUS_LANES)"); return; }
+    if (N > lanes.size()) { refuse("the server has " + std::to_string(lanes.size()) + " lanes (DANKATTN_LANES)"); return; }
     const uint32_t cap = lanes[0]->cap;
     std::vector<uint32_t> max_new(N);
     for (uint32_t k = 0; k < N; k++) {
@@ -604,7 +604,7 @@ struct Server {
       if (q.ids.empty() || !q.max_new) { refuse("member " + std::to_string(k) + " has an empty prompt or max_tokens 0"); return; }
       if (q.ids.size() + 9 > cap) {
         refuse("member " + std::to_string(k) + " prompt of " + std::to_string(q.ids.size()) +
-               " tokens exceeds the lane capacity of " + std::to_string(cap) + " (OPUS_LANE_CAP)");
+               " tokens exceeds the lane capacity of " + std::to_string(cap) + " (DANKATTN_LANE_CAP)");
         return;
       }
       max_new[k] = std::min<uint32_t>(q.max_new, uint32_t(cap - q.ids.size() - 8));
@@ -618,9 +618,9 @@ struct Server {
       P = c;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    opus::Model& drv = *lanes[0];
+    qwen::Model& drv = *lanes[0];
     set_sampling(drv, *g[0]);  // one setting for every row of a joint step
-    opus::SpecStats pst;
+    qwen::SpecStats pst;
     const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst);
     const double ms_prefix = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (uint32_t k = 1; k < N; k++) lanes[k]->fork_from(drv);
@@ -632,11 +632,11 @@ struct Server {
     std::vector<std::deque<uint32_t>> force(N);  // tokens fed and emitted in place of the model's
     for (auto& q : g) th.emplace_back(*q);
     std::vector<float> pre_ms(N, 0);
-    std::vector<opus::Model*> L;
+    std::vector<qwen::Model*> L;
     for (uint32_t k = 0; k < N; k++) {
-      opus::Model& m = *lanes[k];
+      qwen::Model& m = *lanes[k];
       if (k) set_sampling(m, *g[k]);
-      opus::SpecStats st;
+      qwen::SpecStats st;
       x[k] = m.feed(std::vector<uint32_t>(g[k]->ids.begin() + P, g[k]->ids.end()), false, &st);
       pre_ms[k] = float(st.prefill_ms + (k ? 0 : pst.prefill_ms));
       L.push_back(&m);
@@ -666,7 +666,7 @@ struct Server {
     };
     for (uint32_t k = 0; k < N; k++) if (!on[k]) finish_lane(k);
     for (;;) {
-      std::vector<opus::Model*> act;
+      std::vector<qwen::Model*> act;
       std::vector<uint32_t> idx;
       std::vector<std::vector<uint32_t>> tk;
       for (uint32_t k = 0; k < N; k++)
@@ -687,7 +687,7 @@ struct Server {
       for (uint32_t k : done) finish_lane(k);
     }
     const double ms_dec = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();
-    fprintf(stderr, "opus: group %u x%u: shared prefix %zu (reused %u), prefix %.0f ms, fork %.0f ms, tails %.0f ms; "
+    fprintf(stderr, "dankattn: group %u x%u: shared prefix %zu (reused %u), prefix %.0f ms, fork %.0f ms, tails %.0f ms; "
                     "%zu tokens in %u joint steps, %.1f ms/step, decode %.1f tok/s aggregate, %.1f tok/s overall\n",
             g[0]->grp0, N, P, reused, ms_prefix, ms_fork, ms_tails, total, steps, ms_dec / std::max(1u, steps),
             total / std::max(1e-9, ms_dec * 1e-3),
@@ -755,7 +755,7 @@ struct Server {
       }
       if (!runs.empty()) {
         const bool all_spec = std::all_of(runs.begin(), runs.end(), [](auto& r) { return r->spec && r->force.empty(); });
-        if (lane_spec && all_spec && runs.size() * 2 <= opus::MAXM) spec_step();
+        if (lane_spec && all_spec && runs.size() * 2 <= qwen::MAXM) spec_step();
         else pool_step();
       }
       const auto now = std::chrono::steady_clock::now();
@@ -842,48 +842,48 @@ int main(int argc, char** argv) {
   uint32_t cap = argc > 3 ? atoi(argv[3]) : 131072;
   auto env = [](const char* k, long d) { return getenv(k) ? atol(getenv(k)) : d; };
   Server S;
-  // Conversation slots (OPUS_SLOTS, default 1): each keeps one conversation's caches, so
+  // Conversation slots (DANKATTN_SLOTS, default 1): each keeps one conversation's caches, so
   // requests that alternate between conversations do not re-prefill each other's context.
   // All slots share the weights and the per-step scratch; a slot costs only its own state.
-  const uint32_t NS = uint32_t(std::max(1L, env("OPUS_SLOTS", 1)));
-  S.KEEP_MIN = size_t(env("OPUS_SLOT_KEEP", 2048));
-  S.LOSE_MAX = size_t(env("OPUS_SLOT_LOSE", 256));
-  S.group_wait_s = double(env("OPUS_GROUP_WAIT_S", 60));
-  S.slot_protect_s = double(env("OPUS_SLOT_PROTECT_S", 600));
-  S.lane_min_out = size_t(env("OPUS_LANE_MIN_OUT", 2048));
-  S.share_prefix = env("OPUS_SHARE_PREFIX", 1) != 0;
-  S.lane_spec = env("OPUS_LANE_SPEC", 1) != 0;
-  S.slots.emplace_back(new opus::Model(argv[1], cap));
-  // extra slots hold shorter conversations by default (OPUS_SLOT_CAP tokens, default cap / 2)
-  const uint32_t cap2 = getenv("OPUS_SLOT_CAP") ? std::min<uint32_t>(cap, atoi(getenv("OPUS_SLOT_CAP"))) : cap / 2;
-  for (uint32_t i = 1; i < NS; i++) S.slots.emplace_back(new opus::Model(argv[1], cap2, S.slots[0].get()));
+  const uint32_t NS = uint32_t(std::max(1L, env("DANKATTN_SLOTS", 1)));
+  S.KEEP_MIN = size_t(env("DANKATTN_SLOT_KEEP", 2048));
+  S.LOSE_MAX = size_t(env("DANKATTN_SLOT_LOSE", 256));
+  S.group_wait_s = double(env("DANKATTN_GROUP_WAIT_S", 60));
+  S.slot_protect_s = double(env("DANKATTN_SLOT_PROTECT_S", 600));
+  S.lane_min_out = size_t(env("DANKATTN_LANE_MIN_OUT", 2048));
+  S.share_prefix = env("DANKATTN_SHARE_PREFIX", 1) != 0;
+  S.lane_spec = env("DANKATTN_LANE_SPEC", 1) != 0;
+  S.slots.emplace_back(new qwen::Model(argv[1], cap));
+  // extra slots hold shorter conversations by default (DANKATTN_SLOT_CAP tokens, default cap / 2)
+  const uint32_t cap2 = getenv("DANKATTN_SLOT_CAP") ? std::min<uint32_t>(cap, atoi(getenv("DANKATTN_SLOT_CAP"))) : cap / 2;
+  for (uint32_t i = 1; i < NS; i++) S.slots.emplace_back(new qwen::Model(argv[1], cap2, S.slots[0].get()));
   // several slots share the RAM: fewer checkpoints each (branch points stay pinned regardless)
   if (NS > 1) for (auto& sl : S.slots) { sl->ckpt_keep = 4; sl->ckpt_far = 16384; }
-  // checkpoint retention (~120 MB each): OPUS_CKPT_KEEP newest plus one every OPUS_CKPT_FAR tokens per slot,
-  // OPUS_LANE_CKPT_KEEP / OPUS_LANE_CKPT_FAR per lane (far must be a multiple of the 1,024 spacing)
+  // checkpoint retention (~120 MB each): DANKATTN_CKPT_KEEP newest plus one every DANKATTN_CKPT_FAR tokens per slot,
+  // DANKATTN_LANE_CKPT_KEEP / DANKATTN_LANE_CKPT_FAR per lane (far must be a multiple of the 1,024 spacing)
   for (auto& sl : S.slots) {
-    sl->ckpt_keep = size_t(env("OPUS_CKPT_KEEP", long(sl->ckpt_keep)));
-    sl->ckpt_far = size_t(env("OPUS_CKPT_FAR", long(sl->ckpt_far)));
+    sl->ckpt_keep = size_t(env("DANKATTN_CKPT_KEEP", long(sl->ckpt_keep)));
+    sl->ckpt_far = size_t(env("DANKATTN_CKPT_FAR", long(sl->ckpt_far)));
   }
-  // lane slots for groups (OPUS_LANES, at most NSLOT, all OPUS_LANE_CAP tokens: a joint step needs equal capacities)
-  const uint32_t NL = uint32_t(std::min<long>(env("OPUS_LANES", 0), opus::NSLOT));
-  const uint32_t lcap = uint32_t(std::min<long>(env("OPUS_LANE_CAP", 16384), cap));
+  // lane slots for groups (DANKATTN_LANES, at most NSLOT, all DANKATTN_LANE_CAP tokens: a joint step needs equal capacities)
+  const uint32_t NL = uint32_t(std::min<long>(env("DANKATTN_LANES", 0), qwen::NSLOT));
+  const uint32_t lcap = uint32_t(std::min<long>(env("DANKATTN_LANE_CAP", 16384), cap));
   for (uint32_t i = 0; i < NL; i++) {
-    S.lanes.emplace_back(new opus::Model(argv[1], lcap, S.slots[0].get()));
-    S.lanes.back()->ckpt_keep = size_t(env("OPUS_LANE_CKPT_KEEP", 2));
-    S.lanes.back()->ckpt_far = size_t(env("OPUS_LANE_CKPT_FAR", 16384));
+    S.lanes.emplace_back(new qwen::Model(argv[1], lcap, S.slots[0].get()));
+    S.lanes.back()->ckpt_keep = size_t(env("DANKATTN_LANE_CKPT_KEEP", 2));
+    S.lanes.back()->ckpt_far = size_t(env("DANKATTN_LANE_CKPT_FAR", 16384));
   }
   S.used.assign(NS, 0);
   S.slot_at.assign(NS, std::chrono::steady_clock::now() - std::chrono::hours(24));
   S.lane_used.assign(NL, 0);
-  S.pool = NL > 0 && env("OPUS_POOL", 0) != 0;
+  S.pool = NL > 0 && env("DANKATTN_POOL", 0) != 0;
   {
     size_t tot = S.slots[0]->C.allocated;
     for (size_t i = 1; i < NS; i++) tot += S.slots[i]->C.allocated - S.slots[0]->C.allocated;
     for (auto& l : S.lanes) tot += l->C.allocated - S.slots[0]->C.allocated;
-    fprintf(stderr, "opus: state buffers %.1f GiB in %u slot(s) and %u lane(s) of %u tokens\n", tot / 1073741824.0, NS, NL, lcap);
+    fprintf(stderr, "dankattn: state buffers %.1f GiB in %u slot(s) and %u lane(s) of %u tokens\n", tot / 1073741824.0, NS, NL, lcap);
   }
-  if (env("OPUS_WARM", 1) != 0) {
+  if (env("DANKATTN_WARM", 1) != 0) {
     // first use of each pipeline and code path costs ~0.3 s: pay it now, not on the first request
     const auto tw = std::chrono::steady_clock::now();
     std::vector<uint32_t> w(2100);
@@ -893,15 +893,15 @@ int main(int argc, char** argv) {
       S.slots[0]->reset();
     }
     if (NL > 1) {
-      std::vector<opus::Model*> L;
+      std::vector<qwen::Model*> L;
       std::vector<std::vector<uint32_t>> t;
       for (auto& l : S.lanes) { l->feed({w.begin(), w.begin() + 40}, false); L.push_back(l.get()); t.push_back({w[40]}); }
       S.lanes[0]->forward_lanes(L, t, 0);
       for (auto& l : S.lanes) l->reset();
     }
-    fprintf(stderr, "opus: warm-up %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
+    fprintf(stderr, "dankattn: warm-up %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
   }
-  fprintf(stderr, "opus: serving (cap %u tokens, mtp %s, %u conversation slots, %u lanes%s)\n", cap,
+  fprintf(stderr, "dankattn: serving (cap %u tokens, mtp %s, %u conversation slots, %u lanes%s)\n", cap,
           S.slots[0]->has_mtp ? "on" : "off", NS, NL, S.pool ? ", pool" : "");
   {
     std::lock_guard<std::mutex> g(out_mu);

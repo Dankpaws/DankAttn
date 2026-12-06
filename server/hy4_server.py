@@ -32,7 +32,7 @@ ap.add_argument("--port", type=int, default=8341)
 ap.add_argument("--model-id", default="hy4-flash")
 ap.add_argument("--no-spec", action="store_true")
 ap.add_argument("--thinking-budget", type=int,
-                default=int(os.environ.get("DANKATTN_THINK_BUDGET", os.environ.get("OPUS_THINK_BUDGET", "0"))),
+                default=int(os.environ.get("DANKATTN_THINK_BUDGET", "0")),
                 help="default cap on thinking tokens (0: none); a request's thinking_budget overrides it")
 ap.add_argument("--idle-unload", type=float,
                 default=float(os.environ.get("DANKATTN_IDLE_UNLOAD", "0")),

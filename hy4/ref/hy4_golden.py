@@ -2,7 +2,7 @@
 
 Follows transformers PR #50903 (modeling_hy_v4_flash.py @ c2ec850) op for op, text path only,
 no cache: a prompt is one sequence. Every op runs in f32; weights are read from the BF16
-checkpoint and widened. This is the fidelity oracle opus-hy4 packs are measured against and
+checkpoint and widened. This is the fidelity oracle DankAttn Hy4 packs are measured against and
 the source of the per-channel activation statistics the converter weights its quantization by.
 
   python3 hy4_golden.py <ckpt> <ids.npy|ids.bin> <out.npz> [--stats stats.pt] [--keep N] [--dump]

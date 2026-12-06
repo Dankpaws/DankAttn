@@ -253,6 +253,7 @@ static int ltest(ernie55::Model& m, const std::vector<uint32_t>& a, const std::v
 }
 
 int main(int argc, char** argv) {
+  dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
     if (argc < 3) {
       fprintf(stderr, "usage: dankattn-ernie55 <pack|url> score|gen|bench|suite|serve [args]\n");

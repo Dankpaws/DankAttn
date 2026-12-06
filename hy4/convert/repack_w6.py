@@ -1,4 +1,4 @@
-"""Fast W6 repacker for an existing opus-hy4 pack.
+"""Fast W6 repacker for an existing DankAttn Hy4 pack.
 
 Copies W4 routed experts (L*.moe.gu, L*.moe.dn), DFly2 draft weights (D*, DF.*, lm_head_w4),
 all raw tensors (embed, norms, HC, indexer, engram vectors), engram.bin (hardlinked), and

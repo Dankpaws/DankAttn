@@ -189,7 +189,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     }
     }
-    static const bool attn_pf = !(getenv("OPUS_ATTN_PF") && atoi(getenv("OPUS_ATTN_PF")) == 0);
+    static const bool attn_pf = !(getenv("DANKATTN_ATTN_PF") && atoi(getenv("DANKATTN_ATTN_PF")) == 0);
     if (!sparse && M > MAXM && attn_mma && attn_pf) {
       e = rc.op("attn_pf");
       [e setComputePipelineState:k_attn_prefill];
@@ -201,7 +201,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBytes:&aa length:sizeof aa atIndex:5];
       [e dispatchThreadgroups:MTLSizeMake((M + 15) / 16, nh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else if (sparse && M > MAXM && attn_mma && attn_pf) {
-      static const bool attn_pf2 = !(getenv("OPUS_ATTN_PF2") && atoi(getenv("OPUS_ATTN_PF2")) == 0);
+      static const bool attn_pf2 = !(getenv("DANKATTN_ATTN_PF2") && atoi(getenv("DANKATTN_ATTN_PF2")) == 0);
       const bool use_pf2 = attn_pf2 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512);
       e = rc.op("attn_rows_pf");
       [e setComputePipelineState:(use_pf2 ? k_attn_rows_pf2 : k_attn_rows_pf)];
@@ -320,8 +320,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:sgate offset:0 atIndex:4];
     [e setBytes:&ra length:sizeof ra atIndex:5];
     [e dispatchThreadgroups:MTLSizeMake((M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    static const bool use_mmpg = getenv("OPUS_MMPG") ? (atoi(getenv("OPUS_MMPG")) != 0) : big_gpu;
-    static const bool pf_fast_moe = !(getenv("OPUS_PF_FAST") && atoi(getenv("OPUS_PF_FAST")) == 0);
+    static const bool use_mmpg = getenv("DANKATTN_MMPG") ? (atoi(getenv("DANKATTN_MMPG")) != 0) : big_gpu;
+    static const bool pf_fast_moe = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
     if (use_mmpg && fused_layout && (l.moe_gu.bits == 4 || l.moe_gu.bits == 8) && (l.moe_dn.bits == 4 || l.moe_dn.bits == 8)) {
       const bool fast_gu = pf_fast_moe || (l.moe_gu.sgs == 1 && l.moe_gu.ksplit == 1);
       const bool fast_dn = pf_fast_moe || (l.moe_dn.sgs == 1 && l.moe_dn.ksplit == 1);
@@ -343,7 +343,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBuffer:wtile offset:0 atIndex:8];
       [e setBuffer:mmpg_ind offset:0 atIndex:9];
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-      static const bool pf_i8_moe = !(getenv("OPUS_PF_I8") && atoi(getenv("OPUS_PF_I8")) == 0);
+      static const bool pf_i8_moe = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
       const bool i8_gu = pf_i8_moe && fast_gu && attn_mma && (l.moe_gu.gs == 64 || l.moe_gu.gs == 128);
       const bool i8_dn = pf_i8_moe && fast_dn && attn_mma && (l.moe_dn.gs == 64 || l.moe_dn.gs == 128);
       auto enc_q8 = [&](id<MTLBuffer> src, uint32_t rows, uint32_t K, uint32_t gs) {
@@ -518,7 +518,7 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
     pf = {};
     return;
   }
-  static const bool use_gdn_chunk = !(getenv("OPUS_GDN_CHUNK") && atoi(getenv("OPUS_GDN_CHUNK")) == 0);
+  static const bool use_gdn_chunk = !(getenv("DANKATTN_GDN_CHUNK") && atoi(getenv("DANKATTN_GDN_CHUNK")) == 0);
   if (use_gdn_chunk && k_gdn_chunk_wy && M >= 64) {
     const uint32_t nch = (M + 31u) / 32u;
     e = rc.op("gdn.wy");
@@ -667,10 +667,10 @@ void Model::begin(Rec& rc, std::map<std::string, double>* profile) {
     return;
   }
   rc.cb = [C.q commandBuffer];
-  rc.conc = getenv("OPUS_CONC") != nullptr;
+  rc.conc = getenv("DANKATTN_CONC") != nullptr;
   if (rc.prof) rc.ext_pool = &prof_pool;
-  static const uint32_t chunk0 = getenv("OPUS_CHUNK0") ? atoi(getenv("OPUS_CHUNK0")) : 4;
-  static const uint32_t chunk = getenv("OPUS_CHUNK") ? atoi(getenv("OPUS_CHUNK")) : 256;
+  static const uint32_t chunk0 = getenv("DANKATTN_CHUNK0") ? atoi(getenv("DANKATTN_CHUNK0")) : 4;
+  static const uint32_t chunk = getenv("DANKATTN_CHUNK") ? atoi(getenv("DANKATTN_CHUNK")) : 256;
   if (!rc.prof) { rc.chunk0 = chunk0; rc.chunk = chunk; }
 }
 
@@ -691,7 +691,7 @@ double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
   if (rc.prof) [C.dev sampleTimestamps:&c0 gpuTimestamp:&g0];
   mtl::last_use().store(mtl::now_s());
   [rc.cb commit];
-  static const bool spin = getenv("OPUS_SPIN") != nullptr;
+  static const bool spin = getenv("DANKATTN_SPIN") != nullptr;
   if (spin) {  // poll instead of sleeping on the completion: avoids the scheduler wake-up latency
     while (rc.cb.status < MTLCommandBufferStatusCompleted) {
 #if defined(__arm64__)
@@ -748,7 +748,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   pre_frag_M = 0;
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel.contents)[r] = 0xFFFFFFFFu;
   t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
-  static const bool hdbg = getenv("OPUS_HOST_DBG") != nullptr;
+  static const bool hdbg = getenv("DANKATTN_HOST_DBG") != nullptr;
   if (hdbg && M > 16) {
     const auto th2 = std::chrono::steady_clock::now();
     fprintf(stderr, "host M=%u: rope %.2f ms, ple(%s) %.2f ms\n", M, std::chrono::duration<double, std::milli>(th1 - th0).count(),
@@ -787,7 +787,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
   [e setBytes:&ea length:sizeof ea atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   uint32_t pending = 0;
-  static const bool early_flush = !(getenv("OPUS_EARLY_FLUSH") && atoi(getenv("OPUS_EARLY_FLUSH")) == 0);
+  static const bool early_flush = !(getenv("DANKATTN_EARLY_FLUSH") && atoi(getenv("DANKATTN_EARLY_FLUSH")) == 0);
   for (uint32_t li = 0; li < nL; li++) {
     encode_layer(rc, L[li], M, p0, mode, pending);
     if (early_flush && rc.mtl4_e && !rc.prof && li == 2u && M <= MAXM) rc.mtl4_e = mtl4->flush();
@@ -1709,7 +1709,7 @@ void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0, id<
 
   // With commit_overlap + ksplit==1 on df2.kv (decode-sized commits): all 5 K/V projections run in parallel
   // into per-layer scratch (no shared split-K partials/counters), then all 5 cache writes run in parallel.
-  static const bool df2_fuse = !(getenv("OPUS_DF2_FUSE") && atoi(getenv("OPUS_DF2_FUSE")) == 0);
+  static const bool df2_fuse = !(getenv("DANKATTN_DF2_FUSE") && atoi(getenv("DANKATTN_DF2_FUSE")) == 0);
   const bool ov = df2_fuse && commit_overlap && n_commit <= MAXM && df2_nL > 0 && df2_L[0].kv.ksplit == 1u;
   if (ov)
     for (uint32_t l = 0; l < df2_nL; l++)
@@ -1749,7 +1749,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   const uint32_t use_acc = gpu_acc ? 1u : 0u;
   id<MTLBuffer> acc_buf = gpu_acc ? gpu_acc : df2_gpu_acc;
 
-  static const bool df2_fuse = !(getenv("OPUS_DF2_FUSE") && atoi(getenv("OPUS_DF2_FUSE")) == 0);
+  static const bool df2_fuse = !(getenv("DANKATTN_DF2_FUSE") && atoi(getenv("DANKATTN_DF2_FUSE")) == 0);
   const bool use_baked = rc.mtl4_e && mtl4 && mtl4->enabled;
   auto bind_df2 = [&](id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
                       const id<MTLBuffer>* bufs, const NSUInteger* offs, uint32_t count,
@@ -1930,11 +1930,11 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     const float inv_t = temp > 0.0f ? (1.0f / temp) : -1.0f;
-    // OPUS_DF2_GUMBEL=0: the selector's own (uncoupled) noise hash, as before 2026-12-05
-    static const uint32_t coupled = !(getenv("OPUS_DF2_GUMBEL") && atoi(getenv("OPUS_DF2_GUMBEL")) == 0);
-    // OPUS_DF2_SEL_SCALE: selector scores times this before the noise. The packed scores are under-dispersed against the
+    // DANKATTN_DF2_GUMBEL=0: the selector's own (uncoupled) noise hash, as before 2026-12-05
+    static const uint32_t coupled = !(getenv("DANKATTN_DF2_GUMBEL") && atoi(getenv("DANKATTN_DF2_GUMBEL")) == 0);
+    // DANKATTN_DF2_SEL_SCALE: selector scores times this before the noise. The packed scores are under-dispersed against the
     // target's logits: on 110 SPEED-Bench prompts at T=1 (2026-12-05) 1.25-2.0 all beat 1.0, 1.5 gave 2.59 -> 2.74 tok/round
-    static const float sel_scale = getenv("OPUS_DF2_SEL_SCALE") ? float(atof(getenv("OPUS_DF2_SEL_SCALE"))) : 1.5f;
+    static const float sel_scale = getenv("DANKATTN_DF2_SEL_SCALE") ? float(atof(getenv("DANKATTN_DF2_SEL_SCALE"))) : 1.5f;
     struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint32_t coupled; float scale; uint32_t use_acc; } sa{
         gamma, anchor_tok, df2_ctx_pos + pos_off + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale, use_acc};
     e = rc.op("df2.sel");
@@ -1973,7 +1973,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
 }
 
 uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st) {
-  static const bool PRE_ROWS = !(getenv("OPUS_PRE_ROWS") && atoi(getenv("OPUS_PRE_ROWS")) == 0);
+  static const bool PRE_ROWS = !(getenv("DANKATTN_PRE_ROWS") && atoi(getenv("DANKATTN_PRE_ROWS")) == 0);
   uint32_t last = 0;
   size_t i = 0;
   dispatch_group_t grp = nil;
@@ -2045,7 +2045,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
   return last;
 }
 
-// Tolerant acceptance (OPUS_TOL), one verify row: may draft c stand in for g, the token the target
+// Tolerant acceptance (DANKATTN_TOL), one verify row: may draft c stand in for g, the token the target
 // emitted? p(c)/p(g) = exp(z_c - z_g), so the test is a logit difference, scaled by the temperature
 // (the sampling distribution at T is p^(1/T)). A stop token (eos or any of the request's stops) is
 // never a near-tie in either direction. A sampled row also needs c inside sample_rows' own support
@@ -2055,10 +2055,10 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
                    uint32_t top_k) {
   if (tol <= 0.0f || c >= NV) return false;
   if (lg[g] - lg[c] > tol * (temp > 0.0f ? temp : 1.0f)) return false;
-  // OPUS_TOL_TRACE=1: log each near-tie refused for a stop token or for falling outside the support
-  static const bool trace = getenv("OPUS_TOL_TRACE") != nullptr;
+  // DANKATTN_TOL_TRACE=1: log each near-tie refused for a stop token or for falling outside the support
+  static const bool trace = getenv("DANKATTN_TOL_TRACE") != nullptr;
   if (stop) {
-    if (trace) fprintf(stderr, "opus: tol refused stop (draft %u, target %u)\n", c, g);
+    if (trace) fprintf(stderr, "dankattn: tol refused stop (draft %u, target %u)\n", c, g);
     return false;
   }
   if (temp <= 0.0f) return true;
@@ -2084,7 +2084,7 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
     for (uint32_t i = 0; i < at && in; i++)  // sample_rows keeps the prefix up to the first cumulative >= top_p
       in = (cum += std::exp(tv[i] / temp - mx) / den) < top_p;
   }
-  if (!in && trace) fprintf(stderr, "opus: tol refused support (draft %u rank %u of K %u, T %.3g, top_p %.3g)\n", c, at, K, temp, top_p);
+  if (!in && trace) fprintf(stderr, "dankattn: tol refused support (draft %u rank %u of K %u, T %.3g, top_p %.3g)\n", c, at, K, temp, top_p);
   return in;
 }
 
@@ -2142,7 +2142,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   } else {
     x = feed(suffix, spec, st);
   }
-  if (getenv("OPUS_PFT"))
+  if (getenv("DANKATTN_PFT"))
     fprintf(stderr, "prefill: setup %.0f ms; %zu tokens, wall %.0f ms, GPU %.0f ms, host prep %.0f ms, encode %.0f ms\n",
             std::chrono::duration<double, std::milli>(tf0 - tg0).count(), suffix.size(),
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count(), st ? st->prefill_ms : 0.0,
@@ -2177,20 +2177,20 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     SpecStats* st; std::chrono::steady_clock::time_point t0;
     ~LoopWall() { if (st) st->wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
   } loop_wall{st, loop_t0};
-  static const bool LK_ON = !(getenv("OPUS_LK") && atoi(getenv("OPUS_LK")) == 0);
-  static const bool DF2_SCHED = !(getenv("OPUS_DF2_SCHED") && atoi(getenv("OPUS_DF2_SCHED")) == 0);
-  static const bool DF2_CHAIN = !(getenv("OPUS_DF2_CHAIN") && atoi(getenv("OPUS_DF2_CHAIN")) == 0);
-  static const double DF2_CHAIN_TH = getenv("OPUS_DF2_CHAIN_TH") ? atof(getenv("OPUS_DF2_CHAIN_TH")) : 0.55;
+  static const bool LK_ON = !(getenv("DANKATTN_LK") && atoi(getenv("DANKATTN_LK")) == 0);
+  static const bool DF2_SCHED = !(getenv("DANKATTN_DF2_SCHED") && atoi(getenv("DANKATTN_DF2_SCHED")) == 0);
+  static const bool DF2_CHAIN = !(getenv("DANKATTN_DF2_CHAIN") && atoi(getenv("DANKATTN_DF2_CHAIN")) == 0);
+  static const double DF2_CHAIN_TH = getenv("DANKATTN_DF2_CHAIN_TH") ? atof(getenv("DANKATTN_DF2_CHAIN_TH")) : 0.55;
   float dprob[16] = {};      // this round's DFlash2 selector probability per draft position
   double draft_ms_last = 0;  // this round's draft GPU ms (realised throughput for the scheduler)
-  static const double PMIN = getenv("OPUS_PMIN") ? atof(getenv("OPUS_PMIN")) : 0.15;
+  static const double PMIN = getenv("DANKATTN_PMIN") ? atof(getenv("DANKATTN_PMIN")) : 0.15;
   // Streak mode: once the lookup has predicted SMIN tokens in a row, bet a chunk of at most half
   // that run on the continuation and verify it through the PREFILL path (mode 0, ~0.45 ms per
   // row, bit-identical to the decode path) with a prediction for every row. All rows right:
   // the chunk is already committed. A wrong row: roll the recurrent state back to the
   // snapshot and feed the accepted prefix again. Either way the emitted tokens are exactly
   // what plain decoding emits.
-  static const uint32_t SMIN = getenv("OPUS_STREAK_MIN") ? uint32_t(atoi(getenv("OPUS_STREAK_MIN"))) : 48;
+  static const uint32_t SMIN = getenv("DANKATTN_STREAK_MIN") ? uint32_t(atoi(getenv("DANKATTN_STREAK_MIN"))) : 48;
   uint32_t good = 0;     // consecutive accepted tokens that the lookup proposed
   bool pending = false;  // a verify is waiting for its commit
   auto is_stop = [&](uint32_t t) { return t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
@@ -2216,7 +2216,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     first = true;
   };
   bool stopped = false;
-  static const bool SINGLE_SYNC = !(getenv("OPUS_SINGLE_SYNC") && atoi(getenv("OPUS_SINGLE_SYNC")) == 0);
+  static const bool SINGLE_SYNC = !(getenv("DANKATTN_SINGLE_SYNC") && atoi(getenv("DANKATTN_SINGLE_SYNC")) == 0);
   bool have_draft = false;
   std::vector<uint32_t> pre_d;
   float pre_dprob[16] = {};
@@ -2271,7 +2271,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           const uint32_t last = feed(std::vector<uint32_t>(v.begin(), v.begin() + a + 1), true, &tmp);
           ms2 = tmp.prefill_ms;
           if (last != nt) {  // exactness broken: continue from the re-fed (committed) state instead of exiting
-            fprintf(stderr, "opus: WARNING streak re-feed gave token %u where the chunk gave %u (exactness broken)\n", last, nt);
+            fprintf(stderr, "dankattn: WARNING streak re-feed gave token %u where the chunk gave %u (exactness broken)\n", last, nt);
             nt = last;
           }
           good = 0;
@@ -2288,7 +2288,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           st->lk_accepted += a;
           st->streak_chunks++;
           st->streak_fail += a + 1 != nr;
-          if (getenv("OPUS_TRACE")) fprintf(stderr, "TRACE streak rows %u accepted %u %s\n", nr, a, a + 1 != nr ? "ROLLBACK" : "ok");
+          if (getenv("DANKATTN_TRACE")) fprintf(stderr, "TRACE streak rows %u accepted %u %s\n", nr, a, a + 1 != nr ? "ROLLBACK" : "ok");
           st->streak_tokens += a + 1;
           st->streak_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
         }
@@ -2303,20 +2303,20 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       good = 0;  // no usable continuation: earn the next streak again
     }
-    static const bool conflog = getenv("OPUS_CONFLOG") != nullptr;
-    static const bool trace = getenv("OPUS_TRACE") != nullptr;
-    static const uint32_t KLO = getenv("OPUS_KLO") ? atoi(getenv("OPUS_KLO")) : 3;
-    static const double KTH = getenv("OPUS_KTH") ? atof(getenv("OPUS_KTH")) : 0.8;
-    // Confidence-adaptive chain (OPUS_CONF=0 disables): each draft's argmax margin (best logit
+    static const bool conflog = getenv("DANKATTN_CONFLOG") != nullptr;
+    static const bool trace = getenv("DANKATTN_TRACE") != nullptr;
+    static const uint32_t KLO = getenv("DANKATTN_KLO") ? atoi(getenv("DANKATTN_KLO")) : 3;
+    static const double KTH = getenv("DANKATTN_KTH") ? atof(getenv("DANKATTN_KTH")) : 0.8;
+    // Confidence-adaptive chain (DANKATTN_CONF=0 disables): each draft's argmax margin (best logit
     // minus runner-up) maps to an acceptance estimate through conf_rate, calibrated online.
     // While the chain so far is likely to survive, more drafts are chained in a follow-up
     // command buffer; verify rows whose cumulative estimate falls below CTH are not spent.
-    static const bool CONF_ON = !(getenv("OPUS_CONF") && atoi(getenv("OPUS_CONF")) == 0);
-    static const bool CONF_ALL = getenv("OPUS_CONF_ALL") != nullptr;
-    static const double CTH = getenv("OPUS_CTH") ? atof(getenv("OPUS_CTH")) : 0.15;
-    static const double XTH = getenv("OPUS_XTH") ? atof(getenv("OPUS_XTH")) : 0.40;
-    static const uint32_t XN = getenv("OPUS_XN") ? atoi(getenv("OPUS_XN")) : 2;
-    static const uint32_t KMAX = getenv("OPUS_KMAX") ? atoi(getenv("OPUS_KMAX")) : 13;
+    static const bool CONF_ON = !(getenv("DANKATTN_CONF") && atoi(getenv("DANKATTN_CONF")) == 0);
+    static const bool CONF_ALL = getenv("DANKATTN_CONF_ALL") != nullptr;
+    static const double CTH = getenv("DANKATTN_CTH") ? atof(getenv("DANKATTN_CTH")) : 0.15;
+    static const double XTH = getenv("DANKATTN_XTH") ? atof(getenv("DANKATTN_XTH")) : 0.40;
+    static const uint32_t XN = getenv("DANKATTN_XN") ? atoi(getenv("DANKATTN_XN")) : 2;
+    static const uint32_t KMAX = getenv("DANKATTN_KMAX") ? atoi(getenv("DANKATTN_KMAX")) : 13;
     // rows past the reply's remaining room can never be emitted, and near the slot's capacity they would
     // write K/V and draft-head rows past its end: the chain holds at most EMAX tokens after x
     const uint32_t EMAX = std::min<uint32_t>(MAXM - 1, max_new - n - 1);
@@ -2335,14 +2335,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         if (st) st->drafts_made += K;
       } else {
         K = std::min<uint32_t>(df2_block - 1u, std::max<uint32_t>(1u, EMAX));
-        // OPUS_DPROF=N: per-op GPU time of the commit + draft command buffer, printed every N rounds (profiled rounds run slower)
-        static const uint32_t dprof_n = getenv("OPUS_DPROF") ? uint32_t(atoi(getenv("OPUS_DPROF"))) : 0;
+        // DANKATTN_DPROF=N: per-op GPU time of the commit + draft command buffer, printed every N rounds (profiled rounds run slower)
+        static const uint32_t dprof_n = getenv("DANKATTN_DPROF") ? uint32_t(atoi(getenv("DANKATTN_DPROF"))) : 0;
         static std::map<std::string, double> dprof;
         static uint32_t dprof_rounds = 0;
         Rec rc;
         begin(rc, dprof_n ? &dprof : nullptr);
-        // OPUS_COMMIT_OVL=0: the trunk replay layers, the drafter's context commit and its five K/V layers serialized again
-        static const bool covl = !(getenv("OPUS_COMMIT_OVL") && atoi(getenv("OPUS_COMMIT_OVL")) == 0);
+        // DANKATTN_COMMIT_OVL=0: the trunk replay layers, the drafter's context commit and its five K/V layers serialized again
+        static const bool covl = !(getenv("DANKATTN_COMMIT_OVL") && atoi(getenv("DANKATTN_COMMIT_OVL")) == 0);
         if (!first) {
           commit_overlap = covl;
           encode_commit(rc, a_prev + 1);
@@ -2554,10 +2554,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     auto tq1 = std::chrono::steady_clock::now();
     tB += std::chrono::duration<double, std::milli>(tq1 - tq0).count();
     for (uint32_t r = 0; r < MV; r++) ((uint32_t*)nsel_trunk.contents)[r] = 0xFFFFFFFFu;
-    // OPUS_ASYNC_ROWS=0 turns it off. The verify's n-gram rows (random reads from a ~32 GB SSD-resident table, ~1 ms
+    // DANKATTN_ASYNC_ROWS=0 turns it off. The verify's n-gram rows (random reads from a ~32 GB SSD-resident table, ~1 ms
     // a round when cold) are fetched on another thread while the host encodes and the GPU runs the
     // layers before the first PLE layer, which waits for ple_event
-    static const bool ASYNC_ROWS = !(getenv("OPUS_ASYNC_ROWS") && !atoi(getenv("OPUS_ASYNC_ROWS")));
+    static const bool ASYNC_ROWS = !(getenv("DANKATTN_ASYNC_ROWS") && !atoi(getenv("DANKATTN_ASYNC_ROWS")));
     dispatch_group_t rows_grp = nil;
     pending_toks = v;
     if (ngram) {  // no table without PLE layers (dense Qwen4)
@@ -2582,14 +2582,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
     }
     tC += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq1).count();
-    if (getenv("OPUS_HOSTT") && ++tn % 50 == 0) fprintf(stderr, "host/round: chain %.3f ms, rope %.3f ms, ngram %.3f ms\n", tA / tn, tB / tn, tC / tn);
+    if (getenv("DANKATTN_HOSTT") && ++tn % 50 == 0) fprintf(stderr, "host/round: chain %.3f ms, rope %.3f ms, ngram %.3f ms\n", tA / tn, tB / tn, tC / tn);
     t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
     if (pos + MV > cap) mtl::die("verify: KV capacity exceeded");
-    static const float TOL_ENV = getenv("OPUS_TOL") ? float(atof(getenv("OPUS_TOL"))) : 0.0f;
+    static const float TOL_ENV = getenv("DANKATTN_TOL") ? float(atof(getenv("DANKATTN_TOL"))) : 0.0f;
     const float TOL = (tol_off || xh) ? 0.0f : TOL_ENV;
-    static FILE* dlog = getenv("OPUS_DLOG") ? fopen(getenv("OPUS_DLOG"), "a") : nullptr;
-    static const bool dconf = getenv("OPUS_DCONF") != nullptr;
-    static const uint32_t dprof_n_chk = getenv("OPUS_DPROF") ? uint32_t(atoi(getenv("OPUS_DPROF"))) : 0;
+    static FILE* dlog = getenv("DANKATTN_DLOG") ? fopen(getenv("DANKATTN_DLOG"), "a") : nullptr;
+    static const bool dconf = getenv("DANKATTN_DCONF") != nullptr;
+    static const uint32_t dprof_n_chk = getenv("DANKATTN_DPROF") ? uint32_t(atoi(getenv("DANKATTN_DPROF"))) : 0;
     const bool fuse_round = SINGLE_SYNC && has_df2 && df2_has_sel && !xh && TOL == 0.0f && !dlog && !dconf &&
                             !dprof_n_chk && !forced_round && mtl4 && mtl4->enabled && (max_new - n > 1u);
     if (fuse_round) {
@@ -2606,7 +2606,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       [ea dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
       const uint64_t acc_target = ++df2_acc_val;
       rv.mtl4_e = mtl4->flush_and_signal(df2_acc_ev, acc_target, /*record_mid_ts=*/true);
-      static const bool covl = !(getenv("OPUS_COMMIT_OVL") && atoi(getenv("OPUS_COMMIT_OVL")) == 0);
+      static const bool covl = !(getenv("DANKATTN_COMMIT_OVL") && atoi(getenv("DANKATTN_COMMIT_OVL")) == 0);
       commit_overlap = covl;
       encode_commit(rv, MV, df2_gpu_acc);
       encode_df2_commit(rv, MV, 0, df2_gpu_acc);
@@ -2764,10 +2764,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         }
       }
     }
-    // Tolerant acceptance (OPUS_TOL > 0, greedy only, off by default): a draft that is not the
+    // Tolerant acceptance (DANKATTN_TOL > 0, greedy only, off by default): a draft that is not the
     // target's top token is still accepted when the target scores it within TOL logits of the
     // top. The output then differs from strict greedy decoding only at such near-ties.
-    // OPUS_TOL > 0 accepts a draft that is not the target's token when the target's own logits
+    // DANKATTN_TOL > 0 accepts a draft that is not the target's token when the target's own logits
     // score it within a likelihood ratio of the token it did emit: p(c)/p(g) = exp(z_c - z_g), so
     // the softmax denominator cancels and the test is a logit difference. At temperature T the
     // sampling distribution is p^(1/T), so the window scales with T. A greedy row has g = argmax,
@@ -2796,7 +2796,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       df2_sched.observe(MV, vms);
       df2_sched.lam = 0.95 * df2_sched.lam + 0.05 * (double(a + 1) / std::max(1e-3, vms + draft_ms_last));
     }
-    // OPUS_DLOG=<file>: one line per DFlash2 round for offline policy analysis (the emitted stream is the target's
+    // DANKATTN_DLOG=<file>: one line per DFlash2 round for offline policy analysis (the emitted stream is the target's
     // own samples, so later rounds give the true token at every drafted position):
     // R <anchor pos> <K> <Keff> <rows> <accepted> <nt> | <chain> | per position p < K: <pick> <16 candidate ids> <16 scores>
     if (dlog && has_df2 && df2_has_sel && !forced_round) {
@@ -2811,8 +2811,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         for (int k = 0; k < 16; k++) fprintf(dlog, " %.3f", sd[p * 17 + k]);
       }
       fprintf(dlog, " | %.3f %.3f", vms, draft_ms_last);
-      // OPUS_DLOG_TGT=1: the target's 20 highest logits (id, logit) of every verify row (row r predicts anchor + 1 + r)
-      static const bool dlog_tgt = getenv("OPUS_DLOG_TGT") != nullptr;
+      // DANKATTN_DLOG_TGT=1: the target's 20 highest logits (id, logit) of every verify row (row r predicts anchor + 1 + r)
+      static const bool dlog_tgt = getenv("DANKATTN_DLOG_TGT") != nullptr;
       if (dlog_tgt) {
         const float* lg = (const float*)logits.contents;
         const size_t NV = lm_head.N;
@@ -3037,7 +3037,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   const size_t W = size_t(H) * HC;
   double dms = 0;
   // each draft pass is one batched MTP step over the lanes that draft in it (mtp_lanes)
-  static const bool SERIAL = getenv("OPUS_MTP_SERIAL") != nullptr;  // A/B: the lanes' MTP calls one by one
+  static const bool SERIAL = getenv("DANKATTN_MTP_SERIAL") != nullptr;  // A/B: the lanes' MTP calls one by one
   auto draft_pass = [&](uint32_t j) {  // j = 0: accept calls, else chained single j
     std::vector<Model*> ml;
     std::vector<std::vector<uint32_t>> mt;
@@ -3105,11 +3105,11 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     Model& m = *lanes[k];
     const auto& t = tk[i];
     uint32_t a = 0;
-    // Tolerant acceptance, the same rule as generate_spec's (OPUS_TOL, greedy lanes only): a draft
+    // Tolerant acceptance, the same rule as generate_spec's (DANKATTN_TOL, greedy lanes only): a draft
     // that is not this lane's top token is still accepted when the lane's own verify logits score
     // it within TOL of the top. The lane's logits and amax_v are the rows of this round's verify,
     // which has already completed; the commit encoded below does not touch them.
-    static const float TOL_L_ENV = getenv("OPUS_TOL") ? float(atof(getenv("OPUS_TOL"))) : 0.0f;
+    static const float TOL_L_ENV = getenv("DANKATTN_TOL") ? float(atof(getenv("DANKATTN_TOL"))) : 0.0f;
     const float TOL_L = m.tol_off ? 0.0f : TOL_L_ENV;
     const size_t NVL = drv.lm_head.N;
     auto lane_stop = [&](uint32_t t) { return t == m.eos || std::find(m.stop_ids.begin(), m.stop_ids.end(), t) != m.stop_ids.end(); };
@@ -3190,4 +3190,4 @@ void Model::copy_mtp_to_seed(uint32_t row) {
   memcpy(seed_h.contents, (const float*)mtp_h.contents + size_t(row) * H * HC, size_t(H) * HC * 4);
 }
 
-}  // namespace opus
+}  // namespace qwen

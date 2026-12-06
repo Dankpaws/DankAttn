@@ -72,7 +72,7 @@ struct LookupProp {
   std::vector<uint32_t> tail;
   std::vector<uint8_t> src;   // 0=DSpark, 1=Lookup, 2=Both
   std::vector<uint32_t> clen; // match length when proposed
-  uint32_t cp = opus_lookup::Lookup::NONE;
+  uint32_t cp = dankattn::lookup::Lookup::NONE;
   uint32_t cl = 0;
   bool lk_only = false;
 };
@@ -82,17 +82,17 @@ inline bool lookup_merge_enabled() {
   return en != 0;
 }
 
-inline LookupProp lookup_prepare(opus_lookup::Lookup& lk, const std::vector<uint32_t>& hist, uint32_t anchor,
+inline LookupProp lookup_prepare(dankattn::lookup::Lookup& lk, const std::vector<uint32_t>& hist, uint32_t anchor,
                                  uint32_t cmax, bool use_lookup) {
   LookupProp lp;
   if (!use_lookup || cmax == 0 || hist.size() < 4) return lp;
   lk.sync(hist, false);
-  const size_t tlen = std::min<size_t>(hist.size(), opus_lookup::Lookup::MAXLEN - 1u);
+  const size_t tlen = std::min<size_t>(hist.size(), dankattn::lookup::Lookup::MAXLEN - 1u);
   lp.tail.reserve(tlen + 1u + cmax);
   lp.tail.insert(lp.tail.end(), hist.end() - long(tlen), hist.end());
   lp.tail.push_back(anchor);
   lp.cp = lk.find(hist, lp.tail, &lp.cl);
-  if (lp.cp == opus_lookup::Lookup::NONE) return lp;
+  if (lp.cp == dankattn::lookup::Lookup::NONE) return lp;
 
   if (!lookup_merge_enabled()) {
     // Legacy: skip DSpark on any mlen >= 4 match
@@ -103,11 +103,11 @@ inline LookupProp lookup_prepare(opus_lookup::Lookup& lk, const std::vector<uint
   static const double skip_rate = getenv("INK_LK_SKIP_RATE") ? atof(getenv("INK_LK_SKIP_RATE")) : 0.65;
   const uint32_t avail = (lp.cp < hist.size()) ? uint32_t(hist.size() - lp.cp) : 0u;
   lp.lk_only = (lp.cl >= skip_len && avail >= std::min<uint32_t>(4u, cmax) &&
-                lk.rate[opus_lookup::Lookup::bucket(lp.cl)] >= skip_rate);
+                lk.rate[dankattn::lookup::Lookup::bucket(lp.cl)] >= skip_rate);
   return lp;
 }
 
-inline std::vector<uint32_t> lookup_merge(const opus_lookup::Lookup& lk, const std::vector<uint32_t>& hist,
+inline std::vector<uint32_t> lookup_merge(const dankattn::lookup::Lookup& lk, const std::vector<uint32_t>& hist,
                                           LookupProp& lp, const std::vector<uint32_t>& d_toks,
                                           const std::vector<float>& d_probs, uint32_t cmax, float draft_cut,
                                           bool big_gpu, uint32_t active_lanes = 1) {
@@ -138,9 +138,9 @@ inline std::vector<uint32_t> lookup_merge(const opus_lookup::Lookup& lk, const s
   while (out.size() < cmax) {
     const uint32_t i = uint32_t(out.size());
     const bool hm = dr_ok && i < K;
-    const bool hl = (cp != opus_lookup::Lookup::NONE && cp < hist.size());
+    const bool hl = (cp != dankattn::lookup::Lookup::NONE && cp < hist.size());
     if (!hm && !hl) break;
-    const double pl = hl ? lk.rate[opus_lookup::Lookup::bucket(cl)] : 0.0;
+    const double pl = hl ? lk.rate[dankattn::lookup::Lookup::bucket(cl)] : 0.0;
     const double pm = hm ? std::min(1.0, std::max(0.0, double(d_probs[i]) * p_scale)) : 0.0;
     uint32_t t;
     uint8_t s;
@@ -172,12 +172,12 @@ inline std::vector<uint32_t> lookup_merge(const opus_lookup::Lookup& lk, const s
   return out;
 }
 
-inline void lookup_update(opus_lookup::Lookup& lk, const LookupProp& lp, uint32_t accepted) {
+inline void lookup_update(dankattn::lookup::Lookup& lk, const LookupProp& lp, uint32_t accepted) {
   if (!lookup_merge_enabled() || lp.src.empty()) return;
   const uint32_t n = uint32_t(lp.src.size());
   for (uint32_t i = 0; i < n && i <= accepted; i++) {
     if (lp.src[i] != 1u) continue;
-    double& r = lk.rate[opus_lookup::Lookup::bucket(lp.clen[i])];
+    double& r = lk.rate[dankattn::lookup::Lookup::bucket(lp.clen[i])];
     r = 0.9 * r + 0.1 * (i < accepted ? 1.0 : 0.0);
   }
 }

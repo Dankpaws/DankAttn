@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace opus {
+namespace qwen {
 
 struct NgramTable {
   struct Shard { const uint8_t *w, *s, *b; uint64_t rows; };
@@ -31,4 +31,4 @@ struct NgramTable {
   void rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* out) const;
 };
 
-}  // namespace opus
+}  // namespace qwen

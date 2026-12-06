@@ -1,4 +1,4 @@
-// opus-hy4 speculation round, shared by `spec` (main.mm) and `serve` (serve.inc): DFly2 drafts merged with
+// dankattn-hy4 speculation round, shared by `spec` (main.mm) and `serve` (serve.inc): DFly2 drafts merged with
 // context-lookup drafts. The lookup indexes every 3-gram of the committed history; where the current tail
 // occurred before, what followed it there is a proposal (OpenCode traffic copies a lot: file contents, tool
 // arguments, earlier code). Every proposal goes through the exact verify, so output equals plain decoding;
@@ -10,15 +10,15 @@
 
 namespace hy4spec {
 
-// Unified lookup wrapper dispatching to 3-gram opus_lookup::Lookup (default) or Suffix Automaton (HY4_SAM=1).
+// Unified lookup wrapper dispatching to 3-gram dankattn::lookup::Lookup (default) or Suffix Automaton (HY4_SAM=1).
 struct Lookup {
-  static constexpr uint32_t NONE = opus_lookup::Lookup::NONE;
-  static constexpr uint32_t MAXLEN = opus_lookup::Lookup::MAXLEN;
-  static constexpr uint32_t NB = opus_lookup::Lookup::NB;
-  opus_lookup::Lookup lk3;
+  static constexpr uint32_t NONE = dankattn::lookup::Lookup::NONE;
+  static constexpr uint32_t MAXLEN = dankattn::lookup::Lookup::MAXLEN;
+  static constexpr uint32_t NB = dankattn::lookup::Lookup::NB;
+  dankattn::lookup::Lookup lk3;
   dankattn::SamLookup sam;
   double rate[NB] = {0.30, 0.50, 0.70, 0.85};
-  static uint32_t bucket(uint32_t len) { return opus_lookup::Lookup::bucket(len); }
+  static uint32_t bucket(uint32_t len) { return dankattn::lookup::Lookup::bucket(len); }
   void sync(const std::vector<uint32_t>& hist, bool check) {
     if (hy4::cfg().sam_lookup) sam.sync(hist, check);
     else lk3.sync(hist, check);

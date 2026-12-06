@@ -121,7 +121,7 @@ struct Ctx {
     if (!b) die("buffer alloc");
     allocated += bytes;
     if (track) made.push_back(b);
-    static const bool log = getenv("DANKATTN_BUFLOG") != nullptr || getenv("OPUS_BUFLOG") != nullptr;
+    static const bool log = getenv("DANKATTN_BUFLOG") != nullptr;
     if (log && bytes >= (size_t(48) << 20)) fprintf(stderr, "buf line %d: %.0f MB\n", line, bytes / 1048576.0);
     return b;
   }
@@ -227,13 +227,12 @@ struct Ctx {
   }
 };
 
-// The source tree this binary belongs to: DANKATTN_ROOT (or OPUS_ROOT), else the parent of the executable's
+// The source tree this binary belongs to: DANKATTN_ROOT, else the parent of the executable's
 // directory (build/dankattn-hy4 -> the tree). Kernels are read from there, never from the working
 // directory, so a binary cannot pick up another tree's kernels.
 inline const std::string& tree_root() {
   static const std::string r = [] {
     if (const char* e = getenv("DANKATTN_ROOT")) return std::string(e);
-    if (const char* e = getenv("OPUS_ROOT")) return std::string(e);
     char buf[4096], real[4096];
     uint32_t n = sizeof buf;
     if (_NSGetExecutablePath(buf, &n) != 0 || !realpath(buf, real)) return std::string(".");
@@ -245,13 +244,12 @@ inline const std::string& tree_root() {
 }
 
 // Seconds (steady clock) of the last GPU work in this process: the residency refresh keeps the
-// pack wired only for a window after it (OPUS_RESIDENCY_WINDOW_S, default 900; 0 = always).
+// pack wired only for a window after it (DANKATTN_RESIDENCY_WINDOW_S, default 900; 0 = always).
 inline std::atomic<int64_t>& last_use() { static std::atomic<int64_t> t{0}; return t; }
 inline int64_t now_s() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 inline bool keep_warm() {
   static const int64_t win = [] {
     if (const char* e = getenv("DANKATTN_RESIDENCY_WINDOW_S")) return atoll(e);
-    if (const char* e = getenv("OPUS_RESIDENCY_WINDOW_S")) return atoll(e);
     return int64_t(900);
   }();
   return win <= 0 || now_s() - last_use().load() < win;

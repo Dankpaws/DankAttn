@@ -81,7 +81,7 @@ struct VisImg {
   std::vector<uint16_t> pixels;  // bf16 [T * h * w * 768]
 };
 
-struct OpusReq {
+struct Request {
   uint32_t rid = 0, max_new = 0, flags = 0;
   uint32_t grp0 = 0, grp1 = 0, grp2 = 0;  // flags & 2: (gid, gsize, gindex) or (fpr_lanes, fpr_quorum, fpr_opts)
   std::vector<std::vector<uint32_t>> fpr_suffixes;  // inkling2 mode == 2 per-lane section prompts
@@ -107,7 +107,7 @@ struct ReadOpts {
 };
 
 // Read the next OPUS, OPCX, OPMK, OPFF, or OPSM packet from `in`.
-inline PacketKind read_packet(OpusReq& out_req, uint32_t& out_ctrl_rid,
+inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
                               const ReadOpts& opts = {}, FILE* in = stdin,
                               std::vector<uint32_t>* out_mask_ids = nullptr,
                               std::vector<std::vector<uint32_t>>* out_spec_masks = nullptr) {
@@ -239,7 +239,7 @@ inline PacketKind read_packet(OpusReq& out_req, uint32_t& out_ctrl_rid,
 // Empty if every token the request feeds the model (prompt ids, fanout suffixes) is below `vocab`, else why not.
 // The embedding kernels (h4_embed, ink_embed, e5_embed, embed) index their tables with these ids unbounded, and
 // /v1/completions passes client token IDs through, so every engine checks this before admitting a request.
-inline std::string bad_token_ids(const OpusReq& q, uint32_t vocab) {
+inline std::string bad_token_ids(const Request& q, uint32_t vocab) {
   auto why = [&](const char* what, size_t i, uint32_t t) {
     return std::string(what) + " token " + std::to_string(i) + " has id " + std::to_string(t) +
            ", outside the vocabulary [0, " + std::to_string(vocab) + ")";

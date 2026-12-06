@@ -7,15 +7,15 @@
 #     envelope; every other fixture must land inside 3x of its KL and within 0.5 points of its top-1
 #     agreement (random-weight fixtures have flat logits, so bf16 noise flips ~1.2% of argmaxes even on
 #     the control: measured 2026-12-03, control top-1 0.9869, KL 3.1e-06).
-#  2. the internal exactness checks of tests/exact.sh (each line must say identical).
+#  2. the engine's internal exactness checks on each fixture: vtest, ptest, ctest, spec (each line must say identical).
 # Fixtures: exp-sigmoid (control), moe-unset (qwen4_moe, gate unset -> silu), dense-unset
 # (qwen4 dense, silu), dense-sigmoid (dense with the Flash-Next gate: isolates the SwiGLU path).
-#   B=path/to/opus D=dir/with/mini-*-pack,golden,ids2600.bin sh tests/qwen4.sh
-B=${B:-../build/opus}
+#   B=build/dankattn D=dir/with/mini-*-pack,golden,ids2600.bin sh tests/qwen4.sh
 D=${D:-$HOME/qwen4-fixtures}
 T=${TMPDIR:-/tmp}/qwen4-suite.$$
 mkdir -p "$T"
 here=$(cd "$(dirname "$0")" && pwd)
+B=${B:-$here/../build/dankattn}
 fail=0
 for v in exp-sigmoid moe-unset dense-unset dense-sigmoid; do
   p=$D/mini-$v-pack

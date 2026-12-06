@@ -1,10 +1,35 @@
 // Shared typed environment-variable helpers for DankAttn engines.
 #pragma once
+#include <crt_externs.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace dankattn {
+
+// Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix (the engine's original name).
+// Every engine's main() calls this first: each OPUS_<X> in the environment is copied to DANKATTN_<X>
+// unless that is already set, so old scripts and kill switches keep working; one stderr line names them.
+inline void adopt_legacy_env() {
+  std::vector<std::pair<std::string, std::string>> found;
+  for (char** e = *_NSGetEnviron(); e && *e; e++) {
+    if (strncmp(*e, "OPUS_", 5) != 0) continue;
+    const char* eq = strchr(*e, '=');
+    if (eq) found.emplace_back(std::string(*e + 5, size_t(eq - *e - 5)), std::string(eq + 1));
+  }
+  std::string names;
+  for (auto& [k, v] : found) {  // setenv may move environ, so it runs after the scan
+    const std::string nk = "DANKATTN_" + k;
+    if (getenv(nk.c_str())) continue;
+    setenv(nk.c_str(), v.c_str(), 0);
+    names += (names.empty() ? "OPUS_" : ", OPUS_") + k;
+  }
+  if (!names.empty()) fprintf(stderr, "dankattn: read %s as DANKATTN_* (the OPUS_ prefix is deprecated)\n", names.c_str());
+}
 
 inline int env_i(const char* k, int d) { const char* e = getenv(k); return e ? atoi(e) : d; }
 inline uint32_t env_u(const char* k, uint32_t d) { const char* e = getenv(k); return e ? uint32_t(atoi(e)) : d; }

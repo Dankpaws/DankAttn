@@ -16,17 +16,24 @@
 #include <memory>
 #include <unordered_map>
 
-namespace opus {
+namespace qwen {
 
-#ifndef OPUS_MAXM
-#define OPUS_MAXM 16
+// Build-time sizes. The old -DOPUS_MAXM / -DOPUS_MP spellings still work.
+#if defined(OPUS_MAXM) && !defined(DANKATTN_MAXM)
+#define DANKATTN_MAXM OPUS_MAXM
 #endif
-constexpr uint32_t MAXM = OPUS_MAXM;   // decode / verify rows per step
+#if defined(OPUS_MP) && !defined(DANKATTN_MP)
+#define DANKATTN_MP OPUS_MP
+#endif
+#ifndef DANKATTN_MAXM
+#define DANKATTN_MAXM 16
+#endif
+constexpr uint32_t MAXM = DANKATTN_MAXM;   // decode / verify rows per step
 constexpr uint32_t ASPLIT = 16; // attention key splits per row (SMAX in attn.metal)
-#ifndef OPUS_MP
-#define OPUS_MP 2048
+#ifndef DANKATTN_MP
+#define DANKATTN_MP 2048
 #endif
-constexpr uint32_t MP = OPUS_MP;  // prefill rows per step
+constexpr uint32_t MP = DANKATTN_MP;  // prefill rows per step
 constexpr int NSLOT = 16;       // per-call RoPE / token slots inside one command buffer
 constexpr uint32_t MAXD = 7;    // most MTP drafts per round
 
@@ -109,7 +116,7 @@ struct Lookup {
   uint32_t find(const std::vector<uint32_t>& hist, const std::vector<uint32_t>& tail, uint32_t* len) const;
 };
 
-// Confidence-scheduled DFlash2 verify width (OPUS_DF2_SCHED=0 disables). The drafter's selector scores
+// Confidence-scheduled DFlash2 verify width (DANKATTN_DF2_SCHED=0 disables). The drafter's selector scores
 // 16 candidates per position; the softmax probability of its pick is a calibrated acceptance estimate
 // (measured 2026-12-04 on 33 SPEED-Bench prompts: bins match their acceptance within a few points at
 // every position). Each round verifies the k drafts (0..K) that maximise E[tokens] - lam * cost(k + 1):
@@ -167,11 +174,11 @@ struct GdnArgs { uint32_t M, split, N, nk, nv, dk, dv, conv_par, mode, row0 = 0;
 struct NgramTable;
 struct Rec;  // CPU-side PLE n-gram rows (engine/ngram.mm)
 
-// kv8 for Models built from now on: -1 = from OPUS_KV8, else 0/1 (kvtest builds one of each)
+// kv8 for Models built from now on: -1 = from DANKATTN_KV8, else 0/1 (kvtest builds one of each)
 inline int kv8_force = -1;
 inline bool kv8_default() {
   if (kv8_force >= 0) return kv8_force != 0;
-  const char* e = getenv("OPUS_KV8");
+  const char* e = getenv("DANKATTN_KV8");
   return e && atoi(e) != 0;
 }
 
@@ -220,10 +227,10 @@ struct Model {
   uint64_t ple_wait = 0, ple_counter = 0;  // > 0: wait for ple_event >= ple_wait before PLE
   id<MTLComputePipelineState> k_qsa_scores;
   // long-context block select (attn.metal qsa_mt): decode/verify rows with >= qmt_nb blocks
-  // (OPUS_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row
+  // (DANKATTN_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row
   static constexpr uint32_t QMT_CH = 4096;
   id<MTLComputePipelineState> k_qsa_mt = nil;
-  // two-stage sampling (ops.metal sample_chunk / sample_merge; OPUS_SAMPLE2=0 keeps sample_rows)
+  // two-stage sampling (ops.metal sample_chunk / sample_merge; DANKATTN_SAMPLE2=0 keeps sample_rows)
   id<MTLComputePipelineState> k_sample_chunk = nil, k_sample_merge = nil;
   id<MTLBuffer> samp_cand = nil;
   uint32_t samp_rows = 0;
@@ -253,7 +260,7 @@ struct Model {
   struct Pf { id<MTLBuffer> b = nil; size_t off = 0, bytes = 0; } pf;
   size_t pf_mb = size_t(16) << 20, pf_take = 0;
   id<MTLBuffer> pf_sink;
-  size_t pf_hc = 0, pf_gdn = 0, pf_route = 0, pf_comb = 0;  // bytes carried per op (OPUS_PF_HC/GDN/ROUTE/COMB, MB)
+  size_t pf_hc = 0, pf_gdn = 0, pf_route = 0, pf_comb = 0;  // bytes carried per op (DANKATTN_PF_HC/GDN/ROUTE/COMB, MB)
   // acceptance estimate of an MTP draft by argmax margin (best logit - runner-up), calibrated online
   double conf_rate[6] = {0.35, 0.42, 0.58, 0.85, 0.90, 0.97};
   static uint32_t conf_bin(float m) { return m < 1.0f ? 0 : m < 2.0f ? 1 : m < 3.0f ? 2 : m < 5.0f ? 3 : m < 8.0f ? 4 : 5; }
@@ -264,7 +271,7 @@ struct Model {
   // mm2 TILES 2 / 4 variants of each decode pipeline (builds with MAXM > 16): steps of 17..64 rows
   std::map<void*, std::array<id<MTLComputePipelineState>, 2>> mm2_tiled;
   static uint32_t tiles_for(uint32_t M) { return M <= 16 ? 1 : M <= 32 ? 2 : 4; }
-  bool rmask_on = false;  // decode MoE: moe_route wrote rmask for this step's slots (OPUS_RMASK=0 disables)
+  bool rmask_on = false;  // decode MoE: moe_route wrote rmask for this step's slots (DANKATTN_RMASK=0 disables)
   bool rmask_ok = true;
   bool pipe_is_gather(id<MTLComputePipelineState> p) const {
     for (int b = 0; b < 2; b++)
@@ -272,7 +279,7 @@ struct Model {
         if (p && (p == k_epi3_ga[b][g] || p == k_grp_ga[b][g])) return true;
     return false;
   }
-  bool red2 = false;   // join mm2's ksplit partials with a second dispatch instead of atomics (OPUS_RED2)  // also ride on ungrouped mm2 dispatches (measured: no net gain)
+  bool red2 = false;   // join mm2's ksplit partials with a second dispatch instead of atomics (DANKATTN_RED2)  // also ride on ungrouped mm2 dispatches (measured: no net gain)
   // binds the prefetch buffers of an ops.metal kernel whose work grid is (gx, gy, 1) and returns
   // the extra z layers to dispatch; takes up to `take` bytes from pf
   uint32_t pf_ride(id<MTLComputeCommandEncoder> e, uint32_t gx, uint32_t gy, uint32_t tpt, size_t take) {
@@ -377,7 +384,7 @@ struct Model {
   std::vector<uint32_t> pending_toks;
   // sampling (temp <= 0: greedy)
   float temp = 0.0f, top_p = 1.0f;
-  bool tol_off = false;  // this request asked for exact acceptance (request flags & 8): OPUS_TOL does not apply
+  bool tol_off = false;  // this request asked for exact acceptance (request flags & 8): DANKATTN_TOL does not apply
   uint32_t top_k = 20;
   uint64_t sample_seed = 0;
   // joint steps: each row sampled with its own lane's settings and position (forward_lanes fills this
@@ -396,7 +403,7 @@ struct Model {
   size_t ckpt_bytes() const;
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
-  dankattn::ResidencyKeeper residency;  // residency refresh (OPUS_RESIDENCY_MS)
+  dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
   uint32_t cap = 0;        // KV capacity (tokens)
   uint32_t pos = 0;        // tokens already in the cache
@@ -452,7 +459,7 @@ struct Model {
   void encode_ple_lanes(Rec& rc, Layer& l, size_t li, int mode);
   void encode_gdn_lanes(Rec& rc, Layer& l, size_t li, int mode);
   void encode_attn_lanes(Rec& rc, Layer& l, size_t li);
-  // Lane-batched stateful ops (OPUS_LANE_BATCH, default on): one dispatch per layer for every lane of a
+  // Lane-batched stateful ops (DANKATTN_LANE_BATCH, default on): one dispatch per layer for every lane of a
   // joint step; each lane's state is found through a table of buffer addresses, each row's lane in rowlane
   bool lane_batch = true;
   id<MTLComputePipelineState> k_gdn_lanes, k_attn_prep_l, k_attn_blocks_l, k_attn_rows_l, k_attn_merge_l;
@@ -499,4 +506,4 @@ struct Model {
   void hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o);
 };
 
-}  // namespace opus
+}  // namespace qwen

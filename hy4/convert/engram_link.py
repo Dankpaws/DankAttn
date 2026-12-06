@@ -1,4 +1,4 @@
-"""Point an opus-hy4 pack at a GGUF's fp8 Engram table instead of copying 63 GB.
+"""Point a DankAttn Hy4 pack at a GGUF's fp8 Engram table instead of copying 63 GB.
 
   python3 engram_link.py <pack> <gguf (local, for metadata)> <gguf path the engine opens> [bf16 ckpt]
 

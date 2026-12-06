@@ -23,7 +23,7 @@
 
 namespace dankattn::sched {
 
-using Req = proto::OpusReq;
+using Req = proto::Request;
 using ReqP = std::shared_ptr<Req>;
 
 // Thread-safe OPUS/OPCX/OPMK/OPFF packet reader, request inbox, cancel tracker, and control queue.

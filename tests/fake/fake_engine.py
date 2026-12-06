@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Stand-in for `opus <pack> serve <cap>` speaking the front end's stdin/stdout protocol, for testing
-opus_server.py's error handling without a GPU. Behaviour by request:
+"""Stand-in for `dankattn <pack> serve <cap>` speaking the front end's stdin/stdout protocol, for testing
+the front ends' error handling without a GPU. Behaviour by request:
   prompt + 8 > cap        -> refused like the engine: "prompt of N tokens exceeds the context capacity of CAP"
   start_group flag        -> refused: "group 1: 1 of 2 members arrived"
   max_tokens == 7         -> two tokens, then an error record (engine failure mid-stream)
@@ -17,7 +17,7 @@ instead of the three tokens; END carries the length flag when the list is longer
 Sends the ready record first, as the engine does after its warm-up."""
 import os, struct, sys
 
-cap = int(sys.argv[3]) if len(sys.argv) > 3 else int(os.environ.get("HY4_CAP", "4096"))  # opus: argv; hy4: env
+cap = int(sys.argv[3]) if len(sys.argv) > 3 else int(os.environ.get("HY4_CAP", "4096"))  # Qwen engine: argv; hy4: env
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 TOKENS = [9707, 11, 1879]  # any ids; the front end only decodes them
 REPLIES = None

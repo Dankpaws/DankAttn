@@ -1,8 +1,8 @@
-// opus-hy4 CLI
-//   opus-hy4 <pack> score <ids.bin> <logits.f16>   teacher-forced logits of every position (16-row steps)
-//   opus-hy4 <pack> gen <ids.bin> <n>               prefill in 16-row steps, then greedy decode
-//   opus-hy4 <pack> prof <ids.bin>                  per-op GPU ms of one decode step after the prompt
-//   opus-hy4 <pack> vtest <ids.bin>                 rows of a 16-row step == the same tokens one at a time
+// dankattn-hy4 CLI
+//   dankattn-hy4 <pack> score <ids.bin> <logits.f16>   teacher-forced logits of every position (16-row steps)
+//   dankattn-hy4 <pack> gen <ids.bin> <n>               prefill in 16-row steps, then greedy decode
+//   dankattn-hy4 <pack> prof <ids.bin>                  per-op GPU ms of one decode step after the prompt
+//   dankattn-hy4 <pack> vtest <ids.bin>                 rows of a 16-row step == the same tokens one at a time
 #include "hy4.h"
 #include "../core/cli.h"
 #include <map>
@@ -34,17 +34,18 @@ static void prefill(hy4::Model& m, const std::vector<uint32_t>& ids, double* ms,
 }
 
 int main(int argc, char** argv) {
+  dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   // HY4_QOS=1 (default on): run the engine thread (it commits every command buffer) at user-interactive QoS
   // to avoid 16.7 / 33 ms 60 Hz frame-boundary GPU-queue stalls on short draft command buffers (100% bit-exact).
   if (hy4::env_b("HY4_QOS", true)) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   @autoreleasepool {
-    if (argc < 3) { fprintf(stderr, "usage: opus-hy4 <pack> serve | score|gen|spec|prof|pprof|vtest|ptest <ids.bin> ...\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: dankattn-hy4 <pack> serve | score|gen|spec|prof|pprof|vtest|ptest <ids.bin> ...\n"); return 2; }
     const std::string mode = argv[2];
-    if (mode == "serve") {  // opus-hy4 <pack> serve  (HY4_CAP tokens)
+    if (mode == "serve") {  // dankattn-hy4 <pack> serve  (HY4_CAP tokens)
       hy4::Model m(argv[1], getenv("HY4_CAP") ? atoi(getenv("HY4_CAP")) : 262144);
       return serve::main(m);
     }
-    if (mode == "vittest") {  // opus-hy4 <pack> vittest <golden.bin>
+    if (mode == "vittest") {  // dankattn-hy4 <pack> vittest <golden.bin>
       hy4::Model m(argv[1], getenv("HY4_CAP") ? atoi(getenv("HY4_CAP")) : 4096);
       if (!m.has_vision) { fprintf(stderr, "vittest: pack has no vision tower\n"); return 2; }
       std::string raw = mtl::slurp(argv[3]);
@@ -82,7 +83,7 @@ int main(int argc, char** argv) {
     hy4::Model m(argv[1], cap);
     if (getenv("HY4_TEMP")) { m.temp = float(atof(getenv("HY4_TEMP"))); m.seed = getenv("HY4_SEED") ? strtoull(getenv("HY4_SEED"), nullptr, 10) : 1; }
     if (mode == "bench") {
-      // opus-hy4 <pack> bench <ids.bin> [rows,...]: prefill the prompt in MR-row chunks (GPU tok/s), then the
+      // dankattn-hy4 <pack> bench <ids.bin> [rows,...]: prefill the prompt in MR-row chunks (GPU tok/s), then the
       // mean GPU and wall ms of an R-row step after it (verify-sized steps, truncated back), 3 warm + 10 timed
       double pms;
       std::vector<uint32_t> pre(ids.begin(), ids.end() - 16);
@@ -171,7 +172,7 @@ int main(int argc, char** argv) {
       for (auto& [ms, k] : v) fprintf(stderr, "%-16s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
       fprintf(stderr, "sum of ops %.3f ms (profiled step)\n", tot);
     } else if (mode == "opgap") {
-      // opus-hy4 <pack> opgap <ids.bin> [rows,...] [rounds]: every op of a verify step, ranked by what removing it
+      // dankattn-hy4 <pack> opgap <ids.bin> [rows,...] [rounds]: every op of a verify step, ranked by what removing it
       // saves (unprofiled GPU ms, interleaved with the base). At 1 row the cost is value-independent (always 16
       // experts / layer); at more rows a skip perturbs routing, so the delta is also given corrected for the change in
       // routed experts at the measured MoE slope (gu + dn = 3.95 us per expert per layer, 2026-11-28).
@@ -244,7 +245,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "opgap rows %u sum of savings %.3f ms of %.3f\n", R, tot, b);
       }
     } else if (mode == "moegap") {
-      // opus-hy4 <pack> moegap <ids.bin> [rows,...] [rounds]: MoE gap probe (Model::moe_probe). Per row count:
+      // dankattn-hy4 <pack> moegap <ids.bin> [rows,...] [rounds]: MoE gap probe (Model::moe_probe). Per row count:
       // routed experts per layer, then unprofiled GPU ms of a verify step with a duplicate gu / dn encoded before
       // the real one (cold = another layer's weights, hot = the same, nop = same grid, nslots 0), interleaved.
       std::vector<uint32_t> pre(ids.begin(), ids.end() - 16);
