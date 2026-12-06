@@ -3,12 +3,14 @@ base_model: Qwen/Qwen4-35B-A3B
 base_model_relation: quantized
 license: apache-2.0
 library_name: dankattn
-pipeline_tag: text-generation
+pipeline_tag: image-text-to-text
 tags:
   - apple-silicon
   - metal
   - moe
   - 4-bit
+  - vision
+  - multimodal
   - speculative-decoding
   - mtp
   - dflash2
@@ -17,7 +19,7 @@ tags:
 
 # Qwen4-35B-A3B (DankAttn Pack: `pack-qwen4-35b-w4g64-cal` — 32 GB+ Macs)
 
-Pre-packed weights for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`qwen4_moe`) formatted for the [DankAttn](https://github.com/Dankpaws/DankAttn) Metal 4 inference engine on Apple Silicon (requires DankAttn **`v2026.12.04+`** for DFlash2; **`v2026.12.05+`** recommended: its DFlash2 drafts sample with the verifier's noise, +16.6% speculative decoding at `T=1`).
+Pre-packed weights for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`qwen4_moe`) formatted for the [DankAttn](https://github.com/Dankpaws/DankAttn) Metal 4 inference engine on Apple Silicon (requires DankAttn **`v2026.12.06+`** for native vision + faster DFlash2; older builds ignore `vision/` and remain text-only).
 
 Includes the full 40-layer hybrid text decoder (30 Gated DeltaNet linear-attention layers + 10 Qwen Sparse Attention `kv8` layers, 4-stream Hyper-Connections, 256-expert top-8 MoE + shared expert), the native **MTP** drafter (`pack-mtp-00.bin`), the **32K-token W4 sub draft head** (`pack-dh-00.bin`), the standalone **`RadixArk/Qwen4-35B-A3B-Dflash2`** overlay drafter (`pack-df2-00.bin` + `dflash2_manifest.json`, drafts up to 8 tokens in one 5-layer pass), the SSD-resident 4-bit PLE n-gram table (`ngram.bin` + `ngram.json`), `manifest.json`, `tokenizer.json`, and `chat_template.jinja`.
 
@@ -33,7 +35,8 @@ Mixed-precision quantization calibrated with importance-weighted clip search (`c
 - **Token embeddings (`embed_tokens`) & norms/vectors**: BF16 / f32
 - **PLE n-gram embedding table (~20.5B params, layer 2)**: **4-bit g32 affine** (`11.9 GiB` on SSD, mmapped with a 128 MB lock-free RAM row cache — **0 GiB wired GPU RAM**)
 - **KV caches**: runtime `kv8` on the 10 QSA layers (`10.75 KB/tok`)
-- **Vision tower**: omitted (text-only engine)
+- **Vision tower**: **included** as a standalone W8-g64 sub-pack (`vision/`, 471 MB, 27 blocks, out 2048). DankAttn `v2026.12.06+` loads it automatically when present (`DANKATTN_VISION=0` skips it); older builds ignore `vision/` and run text-only.
+  Measured 2026-12-06, M5 Ultra, this pack + the tower vs the BF16 checkpoint run on CPU f32 with the real tower output (4 images: number card, shapes card, 1920×1080 table): KL **0.085** and **90.3%** top-1 over the text after the image (tensor-unit attention); the pack alone on image tokens (no tower) scores 0.938 / 63.3%. Tower cost per image 27.7 ms at 448×640, ~400 ms at 2,006 tokens.
 
 ### Quality & Determinism (vs BF16 Reference)
 
@@ -48,15 +51,15 @@ Measured on 5 × 512-token held-out docs + code sequences against the PyTorch f3
 
 - **Apple Silicon with Metal 4 / `MetalPerformancePrimitives`** (M5 MacBook Pro 32 GB, M5 Ultra Mac Studio 96 GB).
 - **Unified Memory**: **~21.7 GB** mapped weights + ~2 GB GPU state at 64k–128k context (**fits stock 32 GB MacBook Pro** with `wired_limit_mb=0`), or **48.3 GiB total system wired** at native **1M (`1,048,576`) context + 4×32K lanes** on 96 GB Mac Studio.
-- **Storage**: **~32.5 GB** on local SSD (`~20.6 GB` trunk + MTP + draft head + DFlash2 + `11.9 GiB` `ngram.bin`).
+- **Storage**: **~33.0 GB** on local SSD (`~20.6 GB` trunk + MTP + draft head + DFlash2 + `471 MB` `vision/` + `11.9 GiB` `ngram.bin`).
 
 ## Quickstart
 
 ```sh
-# 1. Install or update DankAttn (v2026.12.05+)
+# 1. Install or update DankAttn (v2026.12.06+)
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
 
-# 2. Download this pack (~32.5 GB)
+# 2. Download this pack (~33.0 GB, includes vision/)
 dankattn pull qwen4-35b
 
 # 3. Run OpenAI-compatible server (auto-sizes context for 32 GB vs 64 GB+ Macs)
