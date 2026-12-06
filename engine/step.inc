@@ -4,6 +4,22 @@
 void Model::set_rope(uint32_t p0, uint32_t M, int slot) {
   rope = rope_slot[slot];
   rope_blk = rope_blk_slot[slot];
+  if (!vspans.empty()) {  // image conversation: 3D positions (block keys at their first token's position)
+    std::vector<std::array<uint32_t, 3>> ps(M), pb(M);
+    for (uint32_t r = 0; r < M; r++) {
+      pos3(p0 + r, ps[r].data());
+      pos3(((p0 + r) / ratio) * ratio, pb[r].data());
+    }
+    rope_rows3(rope_theta, rot, vision->mrope_section, ps, (float*)rope.contents);
+    std::vector<float> tmp(2 * M * rot);
+    rope_rows3(rope_theta, rot, vision->mrope_section, pb, tmp.data());
+    float* rb = (float*)rope_blk.contents;
+    for (uint32_t r = 0; r < M; r++) {
+      memcpy(rb + r * 2 * rot, tmp.data() + r * rot, rot * 4);
+      memcpy(rb + r * 2 * rot + rot, tmp.data() + (M + r) * rot, rot * 4);
+    }
+    return;
+  }
   std::vector<uint32_t> ps(M), pb(M);
   for (uint32_t r = 0; r < M; r++) {
     ps[r] = p0 + r;
@@ -733,6 +749,8 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   nsel = nsel_trunk;
   auto th0 = std::chrono::steady_clock::now();
   set_rope(p0, M);
+  if (mode == 0) vis_prepare(p0, M);
+  else vis_rows = 0;
   const auto th1 = std::chrono::steady_clock::now();
   pending_toks = toks;
   const bool had_pre = pre_frag_M == M && !pre_frag.empty();
@@ -758,6 +776,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   Rec rc;
   begin(rc, profile);
   const uint32_t MH = encode_trunk(rc, M, mode, p0);
+  vis_rows = 0;
   const double ms = finish(rc, profile);
   if (gpu_ms) *gpu_ms = ms;
   if (mode == 0) {
@@ -786,6 +805,15 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
   [e setBuffer:h offset:0 atIndex:2];
   [e setBytes:&ea length:sizeof ea atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  if (vis_rows == M) {  // image rows: the tower's embeddings replace <|image_pad|>'s (vis_prepare)
+    e = rc.op("embed_vis");
+    [e setComputePipelineState:k_embed_vis];
+    [e setBuffer:vis_rowmap offset:0 atIndex:0];
+    [e setBuffer:vis_step offset:0 atIndex:1];
+    [e setBuffer:h offset:0 atIndex:2];
+    [e setBytes:&ea length:sizeof ea atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  }
   uint32_t pending = 0;
   static const bool early_flush = !(getenv("DANKATTN_EARLY_FLUSH") && atoi(getenv("DANKATTN_EARLY_FLUSH")) == 0);
   for (uint32_t li = 0; li < nL; li++) {
@@ -1027,17 +1055,34 @@ struct LaneGdnH { uint64_t S, convh; uint32_t M, row0, conv_par, pad; };
 
 void Model::lanes_tables() {
   std::vector<uint32_t> ps, pb;
+  std::vector<std::array<uint32_t, 3>> ps3, pb3;
+  bool m3 = false;
+  for (auto& ln : jl) m3 = m3 || !ln.m->vspans.empty();
   uint8_t* rl = (uint8_t*)rowlane.contents;
   for (size_t k = 0; k < jl.size(); k++)
     for (uint32_t r = 0; r < jl[k].M; r++) {
       ps.push_back(jl[k].p0 + r);
       pb.push_back(((jl[k].p0 + r) / ratio) * ratio);
+      if (m3) {
+        std::array<uint32_t, 3> a, b;
+        jl[k].m->pos3(ps.back(), a.data());
+        jl[k].m->pos3(pb.back(), b.data());
+        for (auto& s : jl[k].m->vspans)
+          if (ps.back() >= s.kv0 && ps.back() < s.kv0 + s.n) mtl::die("joint step: image rows on a lane (slot path only)");
+        ps3.push_back(a);
+        pb3.push_back(b);
+      }
       rl[jl[k].row0 + r] = uint8_t(k);
     }
   const uint32_t M = uint32_t(ps.size());
-  rope_rows(rope_theta, rot, ps, (float*)rope_lanes.contents);
   std::vector<float> tmp(2 * M * rot);
-  rope_rows(rope_theta, rot, pb, tmp.data());
+  if (m3) {  // rope_rows3 equals rope_rows on text rows, so lanes without images keep their bits
+    rope_rows3(rope_theta, rot, vision->mrope_section, ps3, (float*)rope_lanes.contents);
+    rope_rows3(rope_theta, rot, vision->mrope_section, pb3, tmp.data());
+  } else {
+    rope_rows(rope_theta, rot, ps, (float*)rope_lanes.contents);
+    rope_rows(rope_theta, rot, pb, tmp.data());
+  }
   float* rb = (float*)rope_blk_lanes.contents;
   for (uint32_t r = 0; r < M; r++) {
     memcpy(rb + r * 2 * rot, tmp.data() + r * rot, rot * 4);
@@ -1565,6 +1610,8 @@ void Model::fork_from(const Model& src) {
   conv_par = src.conv_par;
   ple_par = src.ple_par;
   history = src.history;
+  vspans.clear();  // positions only: pixels and embeddings stay with the source's request
+  for (const auto& s : src.vspans) vspans.push_back({s.kv0, s.n, s.hm, s.wm, s.hash, nullptr, nullptr});
   lk.clear();
   mtp_synced = false;
   mtp_pos = 0;
@@ -1625,6 +1672,9 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   conv_par = ck->conv_par;
   ple_par = ck->ple_par;
   history.assign(src.history.begin(), src.history.begin() + long(P));
+  vspans.clear();
+  for (const auto& s : src.vspans)
+    if (s.kv0 < P) vspans.push_back({s.kv0, s.n, s.hm, s.wm, s.hash, nullptr, nullptr});
   lk.clear();
   mtp_synced = false;
   mtp_pos = 0;
@@ -2098,13 +2148,15 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   if (xh && !(spec && has_df2)) mtl::die("generate: exact speculation needs DFlash2");
   const auto tg0 = std::chrono::steady_clock::now();
   size_t reuse = 0;
-  if (prompt.size() > history.size() && std::equal(history.begin(), history.end(), prompt.begin()) &&
+  const size_t vcap = vis_reuse_cap;  // set_vision: an image differs from what this conversation holds
+  vis_reuse_cap = SIZE_MAX;
+  if (prompt.size() > history.size() && history.size() <= vcap && std::equal(history.begin(), history.end(), prompt.begin()) &&
       (!spec || (has_df2 ? df2_synced : mtp_synced))) {
     reuse = history.size();
   } else {
     // longest common prefix; resume from the last recurrent-state checkpoint inside it
     size_t common = 0;
-    while (common < history.size() && common < prompt.size() - 1 && history[common] == prompt[common]) common++;
+    while (common < history.size() && common < prompt.size() - 1 && common < vcap && history[common] == prompt[common]) common++;
     if (common >= CKPT) {  // a branch point: later prefills keep the checkpoint just below it
       branch_pts.erase(std::remove(branch_pts.begin(), branch_pts.end(), common), branch_pts.end());
       branch_pts.push_back(common);

@@ -348,6 +348,18 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   mix_norm = raw("mix.norm");
   lm_head = lin("lm_head");
   embed = raw("embed");
+  if (share) {
+    vision = share->vision;
+  } else if (!(getenv("DANKATTN_VISION") && atoi(getenv("DANKATTN_VISION")) == 0)) {
+    auto v = std::make_shared<QVision>();
+    if (v->load(C, dir + "/vision")) {
+      if (v->out_H != H) mtl::die("vision sub-pack: out_hidden_size != hidden_size");
+      if (!v->mrope_interleaved || v->mrope_section[0] + v->mrope_section[1] + v->mrope_section[2] != rot / 2)
+        mtl::die("vision sub-pack: only interleaved MRoPE with sections summing to rot / 2 is supported");
+      vision = v;
+      fprintf(stderr, "dankattn: vision tower %u blocks, %.0f MB\n", v->nL, v->mapped_bytes / 1e6);
+    }
+  }
 
   // kernels
   const std::string kdir = mtl::tree_root() + "/engine/kernels/";
@@ -458,6 +470,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_gdn_acc = C.pipe(ops, "gdn_step_acc", gdn_defs);
   if (dense) k_ffn_act = C.pipe(ops, "ffn_act");
   k_embed = C.pipe(ops, "embed");
+  if (vision) k_embed_vis = C.pipe(ops, "embed_vis");
   k_argmax = C.pipe(ops, "argmax_rows");
   k_route = C.pipe(ops, "moe_route");
   k_plan = C.pipe(ops, "moe_plan");
@@ -652,6 +665,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     rope_blk_slot[i] = C.buf(size_t(2) * MAXM * rot * 4);
   }
   draft_out = C.buf(64);
+  if (vision) {
+    vis_step = C.buf(size_t(MP) * H * 2);
+    vis_rowmap = C.buf(size_t(MP) * 4);
+  }
   h_last_row = C.buf(size_t(W) * 4);
   for (int i = 0; i < NSLOT; i++) mtp_ids[i] = C.buf(MP * 4);
   q = share ? share->q : C.buf(size_t(M) * nh * hd * 4);
@@ -912,7 +929,7 @@ void Model::reset() {
   df2_synced = false;
   conv_par = ple_par = 0;
   history.clear();
-  lk.clear();
+  lk.clear();  // vspans stay: they describe the current request's prompt (set_vision), not the cache
   for (auto& l : L) {
     if (l.S) memset(l.S.contents, 0, l.S.length);
     if (l.convh) memset(l.convh.contents, 0, l.convh.length);
@@ -1216,5 +1233,24 @@ static void rope_rows(double theta, uint32_t rot, const std::vector<uint32_t>& p
     }
 }
 
+// Interleaved MRoPE (HF Qwen4 recomposition_frequencies): frequency j of the rot / 2 takes the H position
+// when j % 3 == 1 and j < 3 * sec[1], W when j % 3 == 2 and j < 3 * sec[2], else T. With t = h = w this is
+// rope_rows exactly, so text rows of an image conversation get the same bits as without images.
+static void rope_rows3(double theta, uint32_t rot, const uint32_t sec[3], const std::vector<std::array<uint32_t, 3>>& p,
+                       float* out) {
+  const size_t M = p.size();
+  const uint32_t half = rot / 2;
+  for (size_t r = 0; r < M; r++)
+    for (uint32_t i = 0; i < rot; i++) {
+      const uint32_t j = i % half;
+      const int d = (j % 3 == 1 && j < 3 * sec[1]) ? 1 : (j % 3 == 2 && j < 3 * sec[2]) ? 2 : 0;
+      const double inv = 1.0 / std::pow(theta, double(2 * j) / double(rot));
+      const double ang = double(p[r][d]) * inv;
+      out[r * rot + i] = float(std::cos(ang));
+      out[(M + r) * rot + i] = float(std::sin(ang));
+    }
+}
+
 #include "step.inc"
+#include "vision.inc"
 

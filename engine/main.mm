@@ -74,6 +74,23 @@ int main(int argc, char** argv) {
     }
     auto ids = read_ids(argv[3]);
     qwen::Model m(argv[1], getenv("DANKATTN_CLI_CAP") ? atoi(getenv("DANKATTN_CLI_CAP")) : 32768);
+    // DANKATTN_VIS_SPAN=<pix.bin>:<tok_off>:<gh>:<gw> (fidelity tests): one image, bf16 [gh*gw][768]
+    // merge-window patches, whose <|image_pad|> run starts at ids[tok_off]
+    std::vector<uint16_t> vis_pix;
+    if (const char* vs = getenv("DANKATTN_VIS_SPAN")) {
+      char path[1024];
+      unsigned off = 0, gh = 0, gw = 0;
+      if (sscanf(vs, "%1023[^:]:%u:%u:%u", path, &off, &gh, &gw) != 4) { fprintf(stderr, "bad DANKATTN_VIS_SPAN\n"); return 2; }
+      std::string b = mtl::slurp(path);
+      if (b.size() != size_t(gh) * gw * 768 * 2) { fprintf(stderr, "DANKATTN_VIS_SPAN: pixel file size\n"); return 2; }
+      vis_pix.resize(b.size() / 2);
+      memcpy(vis_pix.data(), b.data(), b.size());
+      const uint32_t n = gh * gw / 4;
+      for (uint32_t i = 0; i < n; i++)
+        if (off + i >= ids.size() || ids[off + i] != m.vision->image_token_id) { fprintf(stderr, "DANKATTN_VIS_SPAN: ids are not image pads there\n"); return 2; }
+      m.set_vision({{off, n, gh / 2, gw / 2, 1, vis_pix.data(), nullptr}});
+      fprintf(stderr, "vision span: %u tokens at %u, grid %ux%u\n", n, off, gh, gw);
+    }
     if (mode == "score") {
       // dankattn <pack> score <ids.bin> <out.f16> [npre]: with npre, the first npre tokens go through the
       // prefill path (MP-row chunks, as served); rows 0 .. npre-1 are written as zeros (protocol quality

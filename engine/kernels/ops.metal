@@ -472,6 +472,13 @@ kernel void embed(device const uint* ids [[buffer(0)]], device const bfloat* E [
   for (uint e = tid; e < a.H * a.HC; e += ntid) h[size_t(row) * a.H * a.HC + e] = float(E[size_t(id) * a.H + e % a.H]);
 }
 
+// After embed on a step with image rows: rows flagged in vmap take the vision tower's bf16 row instead.
+kernel void embed_vis(device const uint* vmap [[buffer(0)]], device const bfloat* V [[buffer(1)]],
+                      device float* h [[buffer(2)]], constant EmbArgs& a [[buffer(3)]], TGARGS) {
+  if (!vmap[row]) return;
+  for (uint e = tid; e < a.H * a.HC; e += ntid) h[size_t(row) * a.H * a.HC + e] = float(V[size_t(row) * a.H + e % a.H]);
+}
+
 struct ArgArgs { uint M, split, N; };
 // argmax per row over partials; ties go to the lowest index.
 kernel void argmax_rows(device const float* y [[buffer(0)]], device uint* out [[buffer(1)]],

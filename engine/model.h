@@ -3,6 +3,7 @@
 #include "core/pack.h"
 #include "core/mtl4.h"
 #include "mtl.h"
+#include "qvision.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -410,6 +411,30 @@ struct Model {
   uint32_t conv_par = 0, ple_par = 0;
   std::vector<uint32_t> history;  // all tokens fed so far (for PLE n-grams)
   Lookup lk;                      // context-continuation draft index over history
+
+  // Vision (<pack>/vision, Qwen4 VL). vspans: the image spans of this conversation in kv order. Empty means
+  // text only, and every position path is then the plain 1D one (bit-identical to a text-only build). With
+  // spans, rope positions follow HF get_rope_index (interleaved MRoPE): image token i of a span starting
+  // at text position s sits at (s, s + i / wm, s + i % wm), and text after it continues at s + max(hm, wm).
+  struct VisSpan {
+    uint32_t kv0 = 0, n = 0, hm = 0, wm = 0;  // first kv index; tokens (= hm * wm, merged grid)
+    uint64_t hash = 0;                        // the front end's image fingerprint
+    const uint16_t* pix = nullptr;            // bf16 [4 n][768] merge-window patches, request lifetime only
+    std::shared_ptr<std::vector<uint16_t>> emb;  // bf16 [n][H] once encoded (request lifetime)
+  };
+  std::shared_ptr<QVision> vision;  // shared by every Model on the pack
+  std::vector<VisSpan> vspans;
+  size_t vis_reuse_cap = SIZE_MAX;  // one-shot: generate / resume_to keep at most this many tokens
+  double vis_ms = 0;                // tower GPU ms since the last vis_release
+  id<MTLBuffer> vis_step = nil, vis_rowmap = nil;  // this forward's image rows (bf16 [MP][H]) and row flags
+  uint32_t vis_rows = 0;                           // > 0: the step's embed is followed by embed_vis
+  id<MTLComputePipelineState> k_embed_vis = nil;
+  void pos3(uint32_t kv, uint32_t p[3]) const;
+  // Adopt a request's spans (kv order). Checkpoints past the first span that differs from what this
+  // conversation holds are dropped and the next resume keeps at most that many tokens. Returns that point.
+  size_t set_vision(std::vector<VisSpan> sp);
+  void vis_release();                          // after a request: pixels and embeddings go, positions stay
+  void vis_prepare(uint32_t p0, uint32_t M);  // encode (once) and stage the image rows of p0 .. p0+M-1
 
   // share: another Model on the same pack whose device, pipelines and (read-only) weight buffers
   // this one reuses; it then only owns its own conversation state

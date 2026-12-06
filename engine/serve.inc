@@ -89,8 +89,10 @@ void set_sampling(qwen::Model& m, const Req& q) {
 // Bring m to a start of `prefix` without feeding: keep what it holds when that is a prefix, else resume
 // from a checkpoint, else start over. Returns the tokens kept (m.pos).
 uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix) {
+  const size_t vcap = m.vis_reuse_cap;  // set_vision: keep nothing at or past an image that changed
+  m.vis_reuse_cap = SIZE_MAX;
   size_t c = 0;
-  while (c < m.history.size() && c < prefix.size() && m.history[c] == prefix[c]) c++;
+  while (c < m.history.size() && c < prefix.size() && c < vcap && m.history[c] == prefix[c]) c++;
   if (c == m.history.size() && c <= prefix.size()) {
     // m holds a prefix of `prefix`
   } else if (!m.restore_ckpt(c)) {
@@ -104,6 +106,28 @@ uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::S
   const uint32_t reused = resume_to(m, prefix);
   if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), false, st);
   return reused;
+}
+
+// A request's images as Model spans (kv order), or an error message. Each image is one still frame
+// (T = 1), its patches in merge-window order, 768 bf16 values each, and its <|image_pad|> run starts at tok_off.
+std::string vision_spans(const qwen::Model& m, const Req& q, std::vector<qwen::Model::VisSpan>& sp) {
+  sp.clear();
+  if (q.imgs.empty()) return "";
+  if (!m.vision) return "this pack has no vision tower (<pack>/vision)";
+  for (const auto& im : q.imgs) {
+    if (im.T != 1) return "video input is not supported (image T must be 1)";
+    if (!im.h || !im.w || im.h % 2 || im.w % 2) return "image patch grid must be positive and even";
+    const uint32_t n = im.h * im.w / 4;
+    if (size_t(im.tok_off) + n > q.ids.size()) return "image tokens run past the prompt";
+    for (uint32_t i = 0; i < n; i++)
+      if (q.ids[im.tok_off + i] != m.vision->image_token_id) return "image token count does not match its patch grid";
+    if (im.pixels.size() != size_t(im.h) * im.w * 768) return "image pixel payload size does not match its grid";
+    sp.push_back({im.tok_off, n, im.h / 2, im.w / 2, im.hash, im.pixels.data(), nullptr});
+  }
+  std::sort(sp.begin(), sp.end(), [](auto& a, auto& b) { return a.kv0 < b.kv0; });
+  for (size_t i = 1; i < sp.size(); i++)
+    if (sp[i].kv0 < sp[i - 1].kv0 + sp[i - 1].n) return "image token runs overlap";
+  return "";
 }
 
 // ExactHook for a request with EXACT_FLAGS: generate() drafts with DFlash2, and every verify row is sampled
@@ -268,6 +292,7 @@ struct Server {
   bool to_lane(const Req& q, bool crowded) const {
     if (!pool || lanes.empty() || !fits_lane(q)) return false;
     if (q.flags & EXACT_FLAGS) return false;  // exact_run is a slot path
+    if (!q.imgs.empty()) return false;        // image rows prefill on a slot (forward), not in joint steps
     for (auto& s : slots) if (extends(*s, q)) return false;
     if (lane_of(q) >= 0 || !runs.empty() || crowded) return true;
     const auto now = std::chrono::steady_clock::now();
@@ -419,6 +444,7 @@ struct Server {
       r->forked = uint32_t(dp);
       r->fork_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tf).count();
     }
+    m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
     r->spec = lane_spec && m.has_mtp && (q->flags & 1);
     if (r->spec) {
       // as generate() with speculation: the remaining prompt goes through the MTP pass too, whose last row
@@ -514,9 +540,14 @@ struct Server {
       max_new = uint32_t(slots[0]->cap - q.ids.size() - 8);
     }
     if (q.ids.empty() || !max_new) { error(q, "empty prompt or max_tokens 0"); return; }
+    std::vector<qwen::Model::VisSpan> vsp;
+    if (const std::string verr = vision_spans(*slots[si], q, vsp); !verr.empty()) { error(q, verr); return; }
     used[si] = ++tick;
     if (si < slot_at.size()) slot_at[si] = std::chrono::steady_clock::now();
     qwen::Model& m = *slots[si];
+    m.set_vision(std::move(vsp));
+    // pixels and embeddings live for this request only (positions stay with the conversation)
+    struct VisDone { qwen::Model& m; ~VisDone() { if (m.vis_ms > 0) fprintf(stderr, "dankattn: vision tower %.1f ms\n", m.vis_ms); m.vis_release(); } } vis_done{m};
     set_sampling(m, q);
     qwen::SpecStats st;
     const auto t0 = std::chrono::steady_clock::now();
@@ -617,8 +648,11 @@ struct Server {
       while (c < P && q->ids[c] == g[0]->ids[c]) c++;
       P = c;
     }
+    for (auto& q : g)
+      if (!q->imgs.empty()) { refuse("images in fanout groups are not supported (send them as a lone request)"); return; }
     const auto t0 = std::chrono::steady_clock::now();
     qwen::Model& drv = *lanes[0];
+    drv.set_vision({});
     set_sampling(drv, *g[0]);  // one setting for every row of a joint step
     qwen::SpecStats pst;
     const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst);
@@ -780,7 +814,7 @@ struct Server {
     // exact rows (constrained / logprobs / penalties) sample on the GPU: identical tokens to the CPU sampler
     // (7/7 seeded replies, 2026-12-04), 1.5x faster replies with wide masks. DANKATTN_GPU_SAMPLE=0: CPU.
     setenv("DANKATTN_GPU_SAMPLE", "1", 0);
-    in.start_reader();
+    in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr});
     if (pool) { run_pool(); in.join(); return; }
     std::deque<ReqP> lone_q;
     std::map<uint32_t, std::vector<ReqP>> pending;  // group id -> members so far
