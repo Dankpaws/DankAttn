@@ -810,6 +810,15 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
   }
   encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (M > MAXM && MH == 1) ? p0 + M - 1 : p0);
   if (M <= MAXM) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
+  if (has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0) {
+    struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
+    id<MTLComputeCommandEncoder> e = rc.op("df2.tap", M > MAXM);
+    [e setComputePipelineState:k_df2_tap_mean];
+    [e setBuffer:(M > MAXM ? h_tgt : h) offset:0 atIndex:0];
+    [e setBuffer:df2_taps offset:0 atIndex:1];
+    [e setBytes:&ta length:sizeof ta atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
   return MH;
 }
 

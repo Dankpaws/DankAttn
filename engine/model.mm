@@ -728,10 +728,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       df2_target_layers.clear();
       for (NSNumber* tl in dc[@"target_layer_ids"]) df2_target_layers.push_back([tl unsignedIntValue]);
       const int tap_off = getenv("OPUS_DF2_TAP_OFF") ? atoi(getenv("OPUS_DF2_TAP_OFF")) : 0;
-      df2_tap_at_layer.assign(nL, -1);
+      df2_tap_at_layer.assign(nL + 1, -1);
       for (size_t ti = 0; ti < df2_target_layers.size(); ti++) {
         const int cap_li = int(df2_target_layers[ti]) + 1 + tap_off;
-        if (cap_li >= 0 && cap_li < int(nL)) df2_tap_at_layer[cap_li] = int(ti);
+        if (cap_li >= 0 && cap_li <= int(nL)) df2_tap_at_layer[cap_li] = int(ti);
       }
       if (share) {
         df2_files = share->df2_files;
