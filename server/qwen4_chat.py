@@ -95,10 +95,13 @@ class Qwen4Prompt:
         self.tok = SegmentTokenizer(tokenizer_json)
         self.enc = Qwen4ChatEncoder(self.tok)
 
-    def encode(self, body: dict) -> tuple[list[int], bool]:
-        """Request body -> (prompt ids, whether generation starts inside a thinking block)."""
+    def encode(self, body: dict, keep_vision: bool = False) -> tuple[list[int], bool]:
+        """Request body -> (prompt ids, whether generation starts inside a thinking block).
+
+        keep_vision: image parts render as <|vision_start|><|image_pad|><|vision_end|> (one pad per image,
+        expanded by the caller to the image's token count); otherwise they are dropped, as before."""
         enable, effort, preserve = thinking_controls(body)
-        msgs = normalize_messages(body)
+        msgs = normalize_messages(body, keep_vision=keep_vision)
         tools, _, _, _ = effective_tools(body)
         try:
             segs = self.enc.encode(msgs, tools, add_generation_prompt=True, enable_thinking=enable,

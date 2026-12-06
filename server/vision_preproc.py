@@ -217,6 +217,58 @@ def preprocess_image(url_or_path: str, max_pixels: int = MAX_PIXELS, allow_local
     }
 
 
+# Qwen4 VL (Qwen2VLImageProcessor, preprocessor_config.json of Qwen/Qwen4-35B-A3B): bicubic resize to a
+# multiple of 32 inside [65,536, max] pixels, (x / 255 - 0.5) / 0.5, 16 px patches in merge-window order.
+# The checkpoint allows 16.7 MP; the tower's attention is quadratic in patches, so the default cap is
+# DANKATTN_QWEN_MAX_PIXELS (2,097,152 px = 8,192 patches = 2,048 image tokens).
+QWEN_MIN_PIXELS = 65536
+QWEN_MAX_PIXELS = int(os.environ.get("DANKATTN_QWEN_MAX_PIXELS", str(2097152)))
+
+
+def _qwen_smart_resize(height: int, width: int, factor: int = FACTOR, min_pixels: int = QWEN_MIN_PIXELS,
+                       max_pixels: int = QWEN_MAX_PIXELS) -> tuple[int, int]:
+    """transformers' qwen2_vl smart_resize (no edge cap: the tower interpolates its position grid)."""
+    if height <= 0 or width <= 0:
+        raise ValueError(f"invalid image dimensions {width}x{height}")
+    if max(height, width) / min(height, width) > 200:
+        raise ValueError(f"absolute aspect ratio must be smaller than 200, got {max(height, width) / min(height, width)}")
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return int(h_bar), int(w_bar)
+
+
+def qwen_patches(img: "Image.Image", max_pixels: int = QWEN_MAX_PIXELS) -> dict:
+    """RGB PIL image -> Qwen4 VL engine input: one still frame, bf16 [h*w][768] (c, y, x) patches in
+    merge-window order (the engine fills both temporal slices with this frame, as the processor does)."""
+    orig_w, orig_h = img.size
+    new_h, new_w = _qwen_smart_resize(orig_h, orig_w, max_pixels=max_pixels)
+    if (new_w, new_h) != (orig_w, orig_h):
+        img = img.resize((new_w, new_h), Image.Resampling.BICUBIC)
+    arr = np.asarray(img, dtype=np.float32) * np.float32(1.0 / 255.0)
+    arr = (arr - np.float32(0.5)) / np.float32(0.5)
+    hp, wp = new_h // PATCH_SIZE, new_w // PATCH_SIZE
+    hm, wm = hp // MERGE_SIZE, wp // MERGE_SIZE
+    # [hm, 2, 16, wm, 2, 16, 3] -> [hm, wm, 2, 2, 3, 16, 16] -> [hp * wp, 768]
+    patches = arr.reshape(hm, MERGE_SIZE, PATCH_SIZE, wm, MERGE_SIZE, PATCH_SIZE, 3)
+    patches = patches.transpose(0, 3, 1, 4, 6, 2, 5).reshape(hp * wp, -1)
+    pixels_bf16 = _f32_to_bf16_bytes(patches)
+    hash_u64 = int.from_bytes(hashlib.sha256(pixels_bf16).digest()[:8], "little")
+    return {"T": 1, "h": hp, "w": wp, "n_tokens": hm * wm, "hash_u64": hash_u64, "pixels_bf16": pixels_bf16}
+
+
+def preprocess_image_qwen(url_or_path: str, max_pixels: int = QWEN_MAX_PIXELS, allow_local_media: str = "") -> dict:
+    raw = load_image_bytes(url_or_path, allow_local_media=allow_local_media)
+    return qwen_patches(Image.open(io.BytesIO(raw)).convert("RGB"), max_pixels=max_pixels)
+
+
 def extract_image_urls(messages: list[dict]) -> list[str]:
     """Extract all OpenAI image_url / image entries from messages in template order."""
     urls = []

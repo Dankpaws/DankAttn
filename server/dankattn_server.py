@@ -37,6 +37,8 @@ ap.add_argument("--thinking-budget", type=int,
 ap.add_argument("--idle-unload", type=float, default=float(os.environ.get("DANKATTN_IDLE_UNLOAD", "0")),
                 help="stop the engine after N idle seconds to release its memory (0: stay loaded); the next request "
                      "restarts it and prefills its prompt again")
+ap.add_argument("--allow-local-media", default=os.environ.get("DANKATTN_ALLOW_LOCAL_MEDIA", ""),
+                help="optional directory from which file:// or local image paths may be loaded (default: disabled)")
 add_security_args(ap)
 args = ap.parse_args()
 
@@ -109,11 +111,19 @@ if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
 else:
     EFFORT_QWEN4 = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
 
+# Images: a pack with a vision tower (<pack>/vision, convert/pack_vision.py) on the Qwen4 encoder path.
+# Without one, image parts are dropped as before.
+VISION = QWEN4 is not None and os.path.exists(os.path.join(args.pack, "vision", "manifest.json")) and \
+    os.environ.get("DANKATTN_VISION", "1") != "0"
+if VISION:
+    from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image_qwen
+    IMAGE_PAD_ID = tok.token_to_id("<|image_pad|>")
+
 
 def encode(body):
     """Request body -> (prompt ids, whether generation starts inside a thinking block)."""
     if QWEN4 is not None:
-        return QWEN4.encode(body)
+        return QWEN4.encode(body, keep_vision=VISION)
     prompt = render(body)
     return tok.encode(prompt, add_special_tokens=False).ids, prompt.rstrip().endswith("<think>")
 
@@ -157,7 +167,7 @@ app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: max(LANES, 1), render, tok,
-    extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES}},
+    extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES, "vision": VISION}},
     encode_fn=lambda body: encode(body)[0],
 )
 
@@ -193,6 +203,31 @@ async def chat(request: Request):
         return bad_request(str(e))
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
+    vision_imgs = None
+    if VISION and IMAGE_PAD_ID in ids:
+        # one <|image_pad|> per image from the encoder, in message order; each becomes the image's token run
+        try:
+            urls = extract_image_urls(body["messages"])
+        except ValueError as e:
+            return bad_request(str(e))
+        if len(urls) > MAX_IMAGES:
+            return bad_request(f"too many images ({len(urls)} > {MAX_IMAGES})")
+        if ids.count(IMAGE_PAD_ID) != len(urls):
+            return bad_request(f"image placeholder mismatch: encoder emitted {ids.count(IMAGE_PAD_ID)}, request had {len(urls)}")
+        try:
+            vision_imgs = await asyncio.to_thread(
+                lambda: [preprocess_image_qwen(u, allow_local_media=args.allow_local_media) for u in urls])
+        except Exception as e:
+            return bad_request(f"image preprocessing failed: {e}")
+        out, k = [], 0
+        for t in ids:
+            if t == IMAGE_PAD_ID:
+                vision_imgs[k]["tok_off"] = len(out)
+                out.extend([IMAGE_PAD_ID] * vision_imgs[k]["n_tokens"])
+                k += 1
+            else:
+                out.append(t)
+        ids = out
     eff_tools, use_tools, _, _ = effective_tools(body)
     parse_stream_options(body)  # validates stream_options (raises BadRequest)
     spec = not args.no_spec
@@ -242,7 +277,8 @@ async def chat(request: Request):
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
                                      group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
-                                     constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties)
+                                     constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
+                                     vision_imgs=vision_imgs)
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:
