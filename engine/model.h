@@ -2,6 +2,7 @@
 #pragma once
 #include "core/pack.h"
 #include "core/mtl4.h"
+#include "core/burst_edit.h"
 #include "mtl.h"
 #include <cstdint>
 #include <string>
@@ -91,30 +92,8 @@ struct SpecStats {
   double streak_ms = 0;
 };
 
-// Context-continuation drafts: an index of every LK_N-gram of the committed history. A draft
-// chain may continue from the place the current tail last occurred. Drafts only: every
-// proposed token still goes through the exact verify, so a stale or wrong entry costs rows,
-// never correctness.
-struct Lookup {
-  static constexpr uint32_t LK_N = 3, CAND = 48, MAXLEN = 64, NB = 4;
-  static constexpr uint32_t NONE = 0xFFFFFFFFu;
-  std::unordered_map<uint64_t, std::vector<uint32_t>> at;  // key -> continuation positions, ascending
-  size_t n = 0;                                            // continuation positions < n are indexed
-  double rate[NB] = {0.30, 0.50, 0.70, 0.85};              // EMA acceptance by match-length bucket
-  static uint64_t key(const uint32_t* t) {
-    uint64_t h = 1469598103934665603ull;
-    for (uint32_t i = 0; i < LK_N; i++) { h ^= t[i]; h *= 1099511628211ull; }
-    return h;
-  }
-  static uint32_t bucket(uint32_t len) { return len <= 4 ? 0 : len <= 8 ? 1 : len <= 16 ? 2 : 3; }
-  void clear() { at.clear(); n = 0; }
-  void sync(const std::vector<uint32_t>& hist);
-  // Drop the entries for continuation positions >= newsize; call BEFORE hist is shortened.
-  void truncate(const std::vector<uint32_t>& hist, size_t newsize);
-  // Longest backward match of `tail` ending inside hist; returns the continuation position
-  // (hist[p] is the proposed next token) or NONE, and the match length.
-  uint32_t find(const std::vector<uint32_t>& hist, const std::vector<uint32_t>& tail, uint32_t* len) const;
-};
+// Context-continuation + prediction-buffer burst index lives in engine/core/burst_edit.h.
+using Lookup = dankattn::BurstEdit;
 
 // Confidence-scheduled DFlash2 verify width (DANKATTN_DF2_SCHED=0 disables). The drafter's selector scores
 // 16 candidates per position; the softmax probability of its pick is a calibrated acceptance estimate

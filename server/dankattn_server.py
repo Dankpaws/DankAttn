@@ -18,11 +18,12 @@ from fastapi import FastAPI, Request
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, ConstrainedDriver, EngineProc, parse_logit_bias, parse_tool_choice, PayloadTooLarge, Splitter, Unavailable,
+    BadRequest, ConstrainedDriver, EngineProc, parse_logit_bias, parse_prediction, parse_tool_choice, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, num, parse_stream_options, payload_too_large,
     register_common_routes, run_chat_completion, safe_template_kwargs, unavailable,
 )
+from parallel_2d import register_2d_routes
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -157,8 +158,12 @@ app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: max(LANES, 1), render, tok,
-    extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES}},
+    extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES, "parallel_2d": True}},
     encode_fn=lambda body: encode(body)[0],
+)
+register_2d_routes(
+    app, eng, tok, encode, lambda: next(gids), lambda: max(LANES, 1), args.model_id,
+    think_end=THINK_END, no_spec=args.no_spec,
 )
 
 
@@ -239,10 +244,12 @@ async def chat(request: Request):
         loop.call_soon_threadsafe(q.put_nowait, item)
 
     cb = eng.metered(track)
+    pred_ids = parse_prediction(body, tok)
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
                                      group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
-                                     constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties)
+                                     constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
+                                     prediction=pred_ids)
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:

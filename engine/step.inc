@@ -1492,17 +1492,8 @@ bool Model::restore_ckpt(size_t common) {
   conv_par = c.conv_par;
   ple_par = c.ple_par;
   history.resize(pos);
-  lk.clear();
+  lk.clear_all();
   return true;
-}
-
-void Lookup::truncate(const std::vector<uint32_t>& hist, size_t newsize) {
-  const size_t lo = std::max<size_t>(newsize, LK_N);
-  for (size_t p = std::min(n, hist.size()); p-- > lo;) {
-    auto it = at.find(key(&hist[p - LK_N]));
-    if (it != at.end() && !it->second.empty() && it->second.back() == p) it->second.pop_back();
-  }
-  n = std::min(n, lo);
 }
 
 Checkpoint Model::snapshot() {
@@ -1517,7 +1508,7 @@ Checkpoint Model::snapshot() {
 
 void Model::rollback(const Checkpoint& c) {
   state_copy(ckpt_copies(*this, c.blob, false), true);
-  lk.truncate(history, c.pos);
+  lk.truncate_history(c.pos);
   pos = c.pos;
   conv_par = c.conv_par;
   ple_par = c.ple_par;
@@ -1558,6 +1549,12 @@ void Model::fork_from(const Model& src) {
       if (a) cp(a, b, a.length);
   }
   cp(src.h_last_row, h_last_row, size_t(H) * HC * 4);
+  const bool copy_mtp = has_mtp && mtp.attn && src.mtp_synced;
+  if (copy_mtp) {
+    kv_copy(bl, src.mtp, src.cap, mtp, P);
+    cp(src.mtp.rawk, mtp.rawk, P * ihd * 2);
+    cp(src.mtp.bk, mtp.bk, (P / ratio) * ihd * 4);
+  }
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
@@ -1565,9 +1562,9 @@ void Model::fork_from(const Model& src) {
   conv_par = src.conv_par;
   ple_par = src.ple_par;
   history = src.history;
-  lk.clear();
-  mtp_synced = false;
-  mtp_pos = 0;
+  lk.clear_all();
+  mtp_synced = copy_mtp;
+  mtp_pos = copy_mtp ? src.mtp_pos : 0;
 }
 
 size_t Model::ckpt_below(size_t common) const {
@@ -1625,35 +1622,10 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   conv_par = ck->conv_par;
   ple_par = ck->ple_par;
   history.assign(src.history.begin(), src.history.begin() + long(P));
-  lk.clear();
+  lk.clear_all();
   mtp_synced = false;
   mtp_pos = 0;
   return P;
-}
-
-void Lookup::sync(const std::vector<uint32_t>& hist) {
-  if (n > hist.size()) clear();
-  for (size_t p = std::max<size_t>(n, LK_N); p < hist.size(); p++) at[key(&hist[p - LK_N])].push_back(uint32_t(p));
-  n = std::max<size_t>(hist.size(), LK_N);
-}
-
-uint32_t Lookup::find(const std::vector<uint32_t>& hist, const std::vector<uint32_t>& tail, uint32_t* len) const {
-  *len = 0;
-  if (tail.size() < LK_N) return NONE;
-  auto it = at.find(key(&tail[tail.size() - LK_N]));
-  if (it == at.end()) return NONE;
-  const auto& v = it->second;
-  uint32_t best = NONE, bl = 0, seen = 0;
-  for (size_t i = v.size(); i-- > 0 && seen < CAND; seen++) {  // most recent first
-    const uint32_t p = v[i];
-    if (p >= hist.size()) continue;
-    uint32_t m = 0;
-    while (m < MAXLEN && m < p && m < tail.size() && hist[p - 1 - m] == tail[tail.size() - 1 - m]) m++;
-    if (m > bl) { bl = m; best = p; }
-  }
-  if (bl < LK_N) return NONE;  // hash collision or stale entry
-  *len = bl;
-  return best;
 }
 
 // Feed tokens through the trunk (and the MTP head, when speculating) and return the trunk's
@@ -2184,14 +2156,24 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   float dprob[16] = {};      // this round's DFlash2 selector probability per draft position
   double draft_ms_last = 0;  // this round's draft GPU ms (realised throughput for the scheduler)
   static const double PMIN = getenv("DANKATTN_PMIN") ? atof(getenv("DANKATTN_PMIN")) : 0.15;
-  // Streak mode: once the lookup has predicted SMIN tokens in a row, bet a chunk of at most half
-  // that run on the continuation and verify it through the PREFILL path (mode 0, ~0.45 ms per
-  // row, bit-identical to the decode path) with a prediction for every row. All rows right:
-  // the chunk is already committed. A wrong row: roll the recurrent state back to the
-  // snapshot and feed the accepted prefix again. Either way the emitted tokens are exactly
-  // what plain decoding emits.
-  static const uint32_t SMIN = getenv("DANKATTN_STREAK_MIN") ? uint32_t(atoi(getenv("DANKATTN_STREAK_MIN"))) : 48;
-  uint32_t good = 0;     // consecutive accepted tokens that the lookup proposed
+  // Burst speculative editing (DANKATTN_BURST_EDIT=0 restores legacy SMIN=48 streak behavior):
+  // verifies 16..SROWS tokens in one prefill-path forward pass (mode 0, ~0.45 ms/row, bit-identical
+  // to decode) using forward-cursor tracking and AIMD burst sizing over explicit prediction buffers
+  // or conversation history.
+  static const bool BURST_EDIT = !(getenv("DANKATTN_BURST_EDIT") && atoi(getenv("DANKATTN_BURST_EDIT")) == 0);
+  static const bool SMIN_SET = getenv("DANKATTN_STREAK_MIN") != nullptr;
+  static const uint32_t SMIN = SMIN_SET ? uint32_t(atoi(getenv("DANKATTN_STREAK_MIN"))) : (BURST_EDIT ? 16u : 48u);
+  lk.enabled = BURST_EDIT;
+  lk.hist_smin = SMIN;
+  lk.good = 0;
+  lk.cooldown = 0;
+  lk.bursts_seen = 0;
+  lk.burst_bet = 32;
+  if (!lk.has_prediction()) {
+    lk.cursor_src = Lookup::SRC_NONE;
+    lk.cursor_pos = Lookup::NONE;
+    lk.cursor_age = 0;
+  }
   bool pending = false;  // a verify is waiting for its commit
   auto is_stop = [&](uint32_t t) { return t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
   auto settle = [&] {    // commit the last verify and feed its accept pairs to the drafter
@@ -2224,84 +2206,84 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   std::deque<uint32_t> forced_q;      // exact: forced tokens (OPFF) already emitted, not yet fed
   std::vector<uint32_t> after_mask;   // exact: the mask for the token after the forced span
   while (n < max_new) {
-    if (!xh && LK_ON && SMIN && good >= SMIN && max_new - n >= 24) {
-      if (pending) settle();
-      lk.sync(history);
+    if (!xh && LK_ON && (lk.has_prediction() || SMIN > 0) && max_new - n >= 16) {
+      lk.sync_history(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
       tail.push_back(x);
-      uint32_t cl = 0;
-      const uint32_t cp = lk.find(history, tail, &cl);
-      const uint32_t bet = good >= 512 ? 256 : good >= 256 ? 128 : good >= 128 ? 64 : 32;
-      uint32_t nr = 0;
-      if (cp != Lookup::NONE && cl >= 16) {
-        nr = std::min<uint32_t>(std::min<uint32_t>(bet, SROWS), max_new - n);
-        nr = uint32_t(std::min<size_t>(nr, history.size() - cp + 1));
-      }
-      std::vector<uint32_t> v{x};
-      for (uint32_t i = 0; i + 1 < nr; i++) {
-        v.push_back(history[cp + i]);
-        if (is_stop(history[cp + i])) break;
-      }
-      nr = uint32_t(v.size());
-      if (nr >= 24) {
-        const auto ts0 = std::chrono::steady_clock::now();
-        Checkpoint s0 = snapshot();
-        double ms = 0;
-        want_all = true;
-        const std::vector<uint32_t> g = forward(v, 0, &ms);
-        want_all = false;
-        uint32_t a = 0;
-        while (a + 1 < nr && g[a] == v[a + 1]) a++;
-        uint32_t nt = g[a];
-        double ms2 = 0;
-        if (a + 1 == nr) {  // every row right: committed as fed; pair the rows for the drafter
-          if (has_df2) {
-            df2_commit(nr, 0, &ms2);
+      const auto bp = lk.plan_burst(tail, max_new - n, SROWS);
+      if (bp.fire) {
+        if (pending) settle();
+        const auto& src_buf = lk.buf_of(bp.src);
+        std::vector<uint32_t> v{x};
+        v.reserve(bp.rows);
+        for (uint32_t i = 0; i + 1 < bp.rows && bp.pos + i < src_buf.size(); i++) {
+          const uint32_t tok_i = src_buf[bp.pos + i];
+          if (tok_i == dankattn::FlatNgramIndex::SENTINEL || tok_i >= vocab) break;
+          v.push_back(tok_i);
+          if (is_stop(tok_i)) break;
+        }
+        const uint32_t nr = uint32_t(v.size());
+        const uint32_t min_burst = lk.has_prediction() ? 16u : 24u;
+        if (nr >= min_burst) {
+          const auto ts0 = std::chrono::steady_clock::now();
+          Checkpoint s0 = snapshot();
+          double ms = 0;
+          want_all = true;
+          const std::vector<uint32_t> g = forward(v, 0, &ms);
+          want_all = false;
+          uint32_t a = 0;
+          while (a + 1 < nr && g[a] == v[a + 1]) a++;
+          uint32_t nt = g[a];
+          double ms2 = 0;
+          if (a + 1 == nr) {  // every row right: committed as fed; pair the rows for the drafter
+            if (has_df2) {
+              df2_commit(nr, 0, &ms2);
+            } else {
+              std::vector<uint32_t> t(v.begin() + 1, v.end());
+              t.push_back(nt);
+              const auto d = mtp_forward(t, h_tgt, 0, &ms2);
+              seed = d.back();
+              copy_mtp_to_seed(nr - 1);
+            }
           } else {
-            std::vector<uint32_t> t(v.begin() + 1, v.end());
-            t.push_back(nt);
-            const auto d = mtp_forward(t, h_tgt, 0, &ms2);
-            seed = d.back();
-            copy_mtp_to_seed(nr - 1);
+            rollback(s0);
+            SpecStats tmp;
+            const uint32_t last = feed(std::vector<uint32_t>(v.begin(), v.begin() + a + 1), true, &tmp);
+            ms2 = tmp.prefill_ms;
+            if (last != nt) {  // exactness broken: continue from the re-fed (committed) state instead of exiting
+              fprintf(stderr, "dankattn: WARNING streak re-feed gave token %u where the chunk gave %u (exactness broken)\n", last, nt);
+              nt = last;
+            }
           }
-          good += a;
-        } else {
-          rollback(s0);
-          SpecStats tmp;
-          const uint32_t last = feed(std::vector<uint32_t>(v.begin(), v.begin() + a + 1), true, &tmp);
-          ms2 = tmp.prefill_ms;
-          if (last != nt) {  // exactness broken: continue from the re-fed (committed) state instead of exiting
-            fprintf(stderr, "dankattn: WARNING streak re-feed gave token %u where the chunk gave %u (exactness broken)\n", last, nt);
-            nt = last;
+          lk.on_burst_result(bp.src, bp.pos, nr, a, SROWS);
+          ckpt_pool.push_back(s0.blob);
+          if (st) {
+            st->verify_ms += ms + ms2;
+            st->rounds++;
+            st->rows += nr;
+            st->drafted += nr - 1;
+            st->accepted += a;
+            st->lk_proposed += nr - 1;
+            st->lk_tested += std::min(a + 1, nr - 1);
+            st->lk_accepted += a;
+            st->streak_chunks++;
+            st->streak_fail += a + 1 != nr;
+            if (getenv("DANKATTN_TRACE"))
+              fprintf(stderr, "TRACE burst src %u rows %u accepted %u next_bet %u %s\n",
+                      uint32_t(bp.src), nr, a, lk.burst_bet, a + 1 != nr ? "ROLLBACK" : "ok");
+            st->streak_tokens += a + 1;
+            st->streak_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
           }
-          good = 0;
+          x = nt;
+          first = true;
+          have_draft = false;
+          bool go = true;
+          for (uint32_t k = 0; k < a && go; k++) go = cb(v[k + 1]) && ++n < max_new;
+          if (go) go = cb(nt) && ++n < max_new;
+          if (!go) { stopped = true; break; }
+          continue;
         }
-        ckpt_pool.push_back(s0.blob);
-        if (st) {
-          st->verify_ms += ms + ms2;
-          st->rounds++;
-          st->rows += nr;
-          st->drafted += nr - 1;
-          st->accepted += a;
-          st->lk_proposed += nr - 1;
-          st->lk_tested += std::min(a + 1, nr - 1);
-          st->lk_accepted += a;
-          st->streak_chunks++;
-          st->streak_fail += a + 1 != nr;
-          if (getenv("DANKATTN_TRACE")) fprintf(stderr, "TRACE streak rows %u accepted %u %s\n", nr, a, a + 1 != nr ? "ROLLBACK" : "ok");
-          st->streak_tokens += a + 1;
-          st->streak_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-        }
-        x = nt;
-        first = true;
-        have_draft = false;
-        bool go = true;
-        for (uint32_t k = 0; k < a && go; k++) go = cb(v[k + 1]) && ++n < max_new;
-        if (go) go = cb(nt) && ++n < max_new;
-        if (!go) { stopped = true; break; }
-        continue;
       }
-      good = 0;  // no usable continuation: earn the next streak again
     }
     static const bool conflog = getenv("DANKATTN_CONFLOG") != nullptr;
     static const bool trace = getenv("DANKATTN_TRACE") != nullptr;
@@ -2484,8 +2466,9 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
 
     // candidate chain c (rows 1..E of the verify); src: 0 MTP, 1 lookup, 2 both agree
     auto th0 = std::chrono::steady_clock::now();
-    std::vector<uint32_t> c, clen;
+    std::vector<uint32_t> c, clen, mpos;
     std::vector<uint8_t> src;
+    std::vector<Lookup::Source> msrc;
     uint32_t jd = 0;  // leading chain tokens equal to the MTP drafts
     if (forced_round) {
       while (!forced_q.empty() && c.size() < EMAX) {
@@ -2494,26 +2477,31 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       src.assign(c.size(), 3);
       clen.assign(c.size(), 0);
+      msrc.assign(c.size(), Lookup::SRC_NONE);
+      mpos.assign(c.size(), Lookup::NONE);
     } else if (LK_ON) {
-      lk.sync(history);
+      lk.sync_history(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
       tail.push_back(x);
-      uint32_t cl = 0, cp = lk.find(history, tail, &cl);
+      auto mlk = lk.find(tail);
       bool mtp_ok = true;
       double p = 1.0;
       while (c.size() < EMAX) {
         const uint32_t i = uint32_t(c.size());
         const bool hm = mtp_ok && i < Keff;
-        const bool hl = cp != Lookup::NONE && cp < history.size();
+        const bool hl = lk.can_advance(mlk) && lk.token_at(mlk) < vocab;
         if (!hm && !hl) break;
-        const double pl = hl ? lk.rate[Lookup::bucket(cl)] : 0.0;
+        const uint32_t ltok = hl ? lk.token_at(mlk) : 0u;
+        const double pl = hl ? lk.rate_of(mlk.src, mlk.len) : 0.0;
         uint32_t t;
         uint8_t s;
+        Lookup::Source used_src = Lookup::SRC_NONE;
+        uint32_t used_pos = Lookup::NONE;
         const double pm = hm ? pc(i) : 0.0;
-        if (hm && hl && d[i] == history[cp]) { t = d[i]; s = 2; p *= std::max(pm, pl); }
+        if (hm && hl && d[i] == ltok) { t = d[i]; s = 2; used_src = mlk.src; used_pos = mlk.pos; p *= std::max(pm, pl); }
         else if (hm && (!hl || pl <= pm)) { t = d[i]; s = 0; p *= pm; }
         else {
-          t = history[cp]; s = 1; p *= pl;
+          t = ltok; s = 1; used_src = mlk.src; used_pos = mlk.pos; p *= pl;
           if (hm && st) st->lk_override++;
           mtp_ok = false;
         }
@@ -2521,17 +2509,21 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         if (jd == i && i < K && t == d[i]) jd++;
         c.push_back(t);
         src.push_back(s);
-        clen.push_back(cl);
+        clen.push_back(mlk.len);
+        msrc.push_back(used_src);
+        mpos.push_back(used_pos);
         tail.push_back(t);
         if (is_stop(t)) break;
-        if (hl && history[cp] == t) { cp++; cl++; }
-        else cp = lk.find(history, tail, &cl);
+        if (hl && ltok == t) { mlk.pos++; mlk.len++; }
+        else mlk = lk.find(tail);
       }
     } else {
       const uint32_t ne = std::min(Keff, EMAX);
       c.assign(d.begin(), d.begin() + ne);
       src.assign(ne, 0);
       clen.assign(ne, 0);
+      msrc.assign(ne, Lookup::SRC_NONE);
+      mpos.assign(ne, Lookup::NONE);
       jd = ne;
     }
     if (xh && !forced_round && !c.empty() && !xmask.empty() && std::find(xmask.begin(), xmask.end(), c[0]) == xmask.end()) {
@@ -2637,7 +2629,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       if (trace) {
         std::string pat;
         for (uint32_t i = 0; i < E; i++) pat += src[i] == 0 ? 'm' : src[i] == 1 ? 'L' : 'b';
-        fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u\n", K, MV, a, pat.c_str(), good);
+        fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u\n", K, MV, a, pat.c_str(), lk.good);
       }
       {
         uint32_t tested = 0, ok = 0;
@@ -2651,13 +2643,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       for (uint32_t i = 0; i < E && i <= a; i++) {
         if (src[i] != 1) continue;
-        double& r = lk.rate[Lookup::bucket(clen[i])];
-        r = 0.9 * r + 0.1 * (i < a ? 1.0 : 0.0);
+        lk.update_rate(msrc[i], clen[i], i < a);
         if (st) { st->lk_tested++; st->lk_accepted += i < a; }
       }
       if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
-      for (uint32_t i = 0; i < a; i++) good = src[i] != 0 ? good + 1 : 0;
-      if (a < E) good = 0;
+      lk.on_verify_round(E, a, msrc.data(), mpos.data());
       pending = false;
       first = false;
       a_prev = a;
@@ -2665,7 +2655,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       bool go = true;
       for (uint32_t k = 0; k < a && go; k++) go = cb(c[k]) && ++n < max_new;
       if (go) go = cb(nt) && ++n < max_new;
-      if (go && LK_ON) lk.sync(history);  // overlapped with GPU commit + df2_draft
+      if (go && LK_ON) lk.sync_history(history);  // overlapped with GPU commit + df2_draft
 
       double tot_ms = 0.0, vms_split = 0.0;
       mtl4->wait_deferred(ev_target, fb_upto, &tot_ms, &vms_split);
@@ -2855,7 +2845,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (trace) {
       std::string pat;
       for (uint32_t i = 0; i < E; i++) pat += src[i] == 0 ? 'm' : src[i] == 1 ? 'L' : 'b';
-      fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u\n", K, MV, a, pat.c_str(), good);
+      fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u\n", K, MV, a, pat.c_str(), lk.good);
     }
     // per-draft MTP acceptance over the drafts whose outcome is known: d[i] is conditioned on
     // d[0..i-1], so it counts only while the chain followed the drafts (i <= jd); the true
@@ -2876,15 +2866,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     // lookup acceptance by match length, over lookup-only tokens that were actually tested
     for (uint32_t i = 0; i < E && i <= a; i++) {
       if (src[i] != 1) continue;
-      double& r = lk.rate[Lookup::bucket(clen[i])];
-      r = 0.9 * r + 0.1 * (i < a ? 1.0 : 0.0);
+      lk.update_rate(msrc[i], clen[i], i < a);
       if (st) { st->lk_tested++; st->lk_accepted += i < a; }
     }
     if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
-    // the streak counter: accepted tokens the lookup proposed, broken by any rejection or by an
-    // accepted token it did not propose
-    for (uint32_t i = 0; i < a; i++) good = src[i] != 0 ? good + 1 : 0;
-    if (a < E) good = 0;
+    lk.on_verify_round(E, a, msrc.data(), mpos.data());
     pending = true;
     // MTP cache: the chained calls appended pairs for d[0..K-2]; keep those that were accepted
     const uint32_t keep = std::min(std::min(a, appended), jd);

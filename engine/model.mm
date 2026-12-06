@@ -912,7 +912,7 @@ void Model::reset() {
   df2_synced = false;
   conv_par = ple_par = 0;
   history.clear();
-  lk.clear();
+  lk.clear_all();
   for (auto& l : L) {
     if (l.S) memset(l.S.contents, 0, l.S.length);
     if (l.convh) memset(l.convh.contents, 0, l.convh.length);

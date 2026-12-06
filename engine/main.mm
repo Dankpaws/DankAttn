@@ -86,6 +86,22 @@ int main(int argc, char** argv) {
       // speculative (MTP) vs plain greedy: dankattn <pack> spec <ids.bin> <n>
       int n = argc > 4 ? atoi(argv[4]) : 64;
       if (argc > 5) { m.temp = atof(argv[5]); m.top_p = 0.95f; m.top_k = 20; m.sample_seed = 0x1234ABCDull; }
+      if (const char* pf = getenv("DANKATTN_PRED_FILE")) {
+        FILE* f = fopen(pf, "rb");
+        if (f) {
+          fseek(f, 0, SEEK_END);
+          const long sz = ftell(f);
+          fseek(f, 0, SEEK_SET);
+          if (sz > 0) {
+            std::vector<uint32_t> pred(size_t(sz) / 4u);
+            if (fread(pred.data(), 4, pred.size(), f) == pred.size()) {
+              m.lk.set_prediction(pred);
+              fprintf(stderr, "spec: loaded %zu prediction tokens from %s\n", pred.size(), pf);
+            }
+          }
+          fclose(f);
+        }
+      }
       std::vector<uint32_t> prompt(ids.begin(), ids.end());
       auto t0 = std::chrono::steady_clock::now();
       qwen::SpecStats st;

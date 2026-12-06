@@ -94,6 +94,7 @@ struct Request {
   uint32_t top_logprobs = 0;  // flags & 128: emit per-token logprobs + top_logprobs (0..20)
   float freq_pen = 0.0f, pres_pen = 0.0f, rep_pen = 1.0f;  // flags & 256: sampling penalties
   std::vector<std::pair<uint32_t, float>> logit_bias;      // flags & 256: per-token logit bias
+  std::vector<uint32_t> prediction;                        // flags & 512: predicted/file buffer tokens (0xFFFFFFFF separates buffers)
   mutable std::unordered_map<uint32_t, uint32_t> seen_counts;  // incremental generated-token counts for penalties
   std::atomic<bool> cancel{false};
   std::chrono::steady_clock::time_point arrived = std::chrono::steady_clock::now();
@@ -230,8 +231,15 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     for (uint32_t k = 0; k < ph.n_bias; k++) {
       struct { uint32_t id; float bias; } __attribute__((packed)) eb;
       if (!rd(&eb, sizeof eb, in)) return PacketKind::Eof;
-      out_req.logit_bias[k] = {eb.id, eb.bias};
+      out_req.logit_bias[k] = {uint32_t(eb.id), float(eb.bias)};
     }
+  }
+  if (out_req.flags & 512u) {
+    uint32_t n_pred = 0;
+    if (!rd(&n_pred, 4, in)) return PacketKind::Eof;
+    if (n_pred > 262144u) return PacketKind::Eof;  // defensive cap against malformed packets
+    out_req.prediction.resize(n_pred);
+    if (n_pred && !rd(out_req.prediction.data(), size_t(n_pred) * 4u, in)) return PacketKind::Eof;
   }
   return PacketKind::Request;
 }
