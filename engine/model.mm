@@ -111,9 +111,6 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool
   uint32_t s_tot = G;
   for (uint32_t s = 1; s <= G; s++)
     if (G % s == 0 && nf * s >= 1024) { s_tot = s; break; }
-  // experiment: override the slice count of the hc down (K = 4H) / up (N = 4H) matmuls
-  if (getenv("DANKATTN_DN_S") && K == 10240 && G % atoi(getenv("DANKATTN_DN_S")) == 0) s_tot = atoi(getenv("DANKATTN_DN_S"));
-  if (getenv("DANKATTN_UP_S") && N == 10240 && G % atoi(getenv("DANKATTN_UP_S")) == 0) s_tot = atoi(getenv("DANKATTN_UP_S"));
   for (;;) {
     sgs = 1;
     for (uint32_t c = 8; c >= 2; c--)
