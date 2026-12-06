@@ -4,7 +4,7 @@ file and write a new manifest that points everything else at the base pack's fil
 The out dir gets manifest.json + pack-ovl-00.bin; the base files are referenced by path
 (relative paths in manifest "files"), so nothing is copied.
 """
-import json, math, os, re, sys
+import json, os, re, sys
 import torch
 from safetensors import safe_open
 

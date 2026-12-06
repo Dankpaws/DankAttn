@@ -65,14 +65,6 @@ const char* power_mode_name() {
 
 namespace {
 
-std::string read_text(const std::string& p) {
-  std::ifstream f(p);
-  if (!f) mtl::die(("cannot read " + p).c_str());
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
-
 using dankattn::mmap_file;
 
 // Kernel argument structs matching engine/kernels/inkling2.metal

@@ -1,7 +1,6 @@
 # Token ids of a chat prompt, for the engine CLI tests (spec / ptest / prof).
 #   mkids.py <pack> <out.bin> rewrite|toolcall <source file> [lines]
 import json, os, struct, sys
-import jinja2
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 

@@ -14,7 +14,6 @@ sys.path.insert(0, _HERE)
 import jinja2
 from tokenizers import Tokenizer
 from fastapi import FastAPI, Request
-from fastapi.responses import Response, StreamingResponse
 import uvicorn
 
 from engine_frontend import (
@@ -179,7 +178,6 @@ async def chat(request: Request):
         sids = tok.encode(s, add_special_tokens=False).ids
         if len(sids) == 1:
             extra_stops.append(sids[0])
-    max_stop_len = max((len(s) for s in stop_strs), default=0)
     thinking = prompt.endswith(THINK_OPEN)
     _, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec

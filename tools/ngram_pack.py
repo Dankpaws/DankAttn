@@ -11,7 +11,6 @@ ngram_heads_vocab_sizes), so a rule change upstream fails here instead of silent
 Reports the table's relative MSE from quantization.
 """
 import json, os, sys, time
-import numpy as np
 import torch
 from safetensors import safe_open
 

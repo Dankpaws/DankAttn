@@ -10,7 +10,7 @@
 //   D  C + PRE extra threadgroups of 1024 threads that only read this stage's weights
 //   E  serial per split: threadgroup = SL / SGS simdgroups, each walks SGS slices; barrier reduce
 //   F  E + PRE prefetch threadgroups
-// Run from ~/opus-next/src: serial
+// Run from the tree root: serial
 #include "../engine/mtl.h"
 
 static const char* kSrc = R"(

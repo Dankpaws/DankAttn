@@ -6,7 +6,7 @@ Layers are concatenated in order; writes engram.bin into the pack and updates ma
 
   python3 build_engram.py <bf16 ckpt> <pack> [--dtype f8_e4m3|u4_g32]
 """
-import argparse, json, os, sys, time
+import argparse, json, os, time
 import torch
 from safetensors import safe_open
 

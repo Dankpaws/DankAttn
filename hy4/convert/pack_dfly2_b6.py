@@ -14,7 +14,6 @@ Env overrides:
   HY4_DFLY_EGS=64      routed MoE gu group size (default 64)
 """
 import json, math, os, sys, time
-import numpy as np
 import torch
 from safetensors import safe_open
 

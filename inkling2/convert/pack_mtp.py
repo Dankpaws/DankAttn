@@ -15,7 +15,6 @@ import json
 import os
 import sys
 import time
-import numpy as np
 import torch
 from safetensors import safe_open
 

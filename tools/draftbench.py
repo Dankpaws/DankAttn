@@ -2,7 +2,7 @@
 # OpenAI-compatible server (opus or oMLX), to compare drafters on identical requests.
 #   draftbench.py <port> [model] [out.json]
 # Prints tokens and wall tok/s per group; the drafter statistics come from each server's own log.
-import importlib.util, io, json, os, sys, time, urllib.request, contextlib
+import json, os, sys, time, urllib.request
 
 port = sys.argv[1]
 model = sys.argv[2] if len(sys.argv) > 2 else None

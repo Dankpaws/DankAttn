@@ -7,7 +7,7 @@ the source of the per-channel activation statistics the converter weights its qu
 
   python3 hy4_golden.py <ckpt> <ids.npy|ids.bin> <out.npz> [--stats stats.pt] [--keep N] [--dump]
 """
-import json, math, os, sys, time
+import json, os, sys, time
 import numpy as np
 import torch
 import torch.nn.functional as F

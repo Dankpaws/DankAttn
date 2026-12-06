@@ -4,7 +4,7 @@
 // then [big op: stream BIG MB of this stage's own weights]. With prefetch, the small op's
 // grid grows by threadgroups that read the first PRE MB of the big op's range and discard it.
 // 48 stages over distinct ranges, so every big read is cold unless prefetched.
-// Run from ~/opus-next/src: ridealong
+// Run from the tree root: ridealong
 #include "../engine/mtl.h"
 
 static const char* kSrc = R"(

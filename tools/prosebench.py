@@ -1,4 +1,4 @@
-# Prose-heavy requests against an opus server (explanations, essays, reasoning with thinking on).
+# Prose-heavy requests against a DankAttn server (explanations, essays, reasoning with thinking on).
 #   prosebench.py <port> [out.json]      TEMP=0.7 for sampled runs
 # Prints decode tok/s per case and the token-weighted total; writes texts for A/B diffing.
 import json, os, sys, urllib.request
@@ -23,7 +23,7 @@ for name, prompt, think, max_tokens in CASES:
     r = json.loads(urllib.request.urlopen(urllib.request.Request(
         U, json.dumps(body).encode(), {"content-type": "application/json"}), timeout=900).read())
     u, m = r["usage"], r["choices"][0]["message"]
-    o = u["opus"]
+    o = u["dankattn"]
     gen, dec_s = u["completion_tokens"], (o["wall_ms"] - o["prefill_ms"]) / 1e3
     tot_tok += gen; tot_s += dec_s
     print(f"{name:13s} gen {gen:4d} rounds {o['spec_rounds']:4d} tok/round {gen / max(1, o['spec_rounds']):5.2f}  decode {gen / dec_s:6.1f} tok/s")

@@ -131,11 +131,6 @@ struct Inbox {
     return true;
   }
 
-  bool pop_mask(uint32_t rid, const std::atomic<bool>& cancel, std::vector<uint32_t>& out) {
-    bool is_ff = false;
-    return pop_ctrl(rid, cancel, is_ff, out);
-  }
-
   // Wait while idle until either EOF or a queued request is ready (and `extra_ready()` is true).
   // Returns false when the stream is closed and the inbox is empty.
   template <typename Pred>

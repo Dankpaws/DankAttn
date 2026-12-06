@@ -29,7 +29,6 @@ Layout (all W = register-direct mm2/mmp weight, R = raw):
   V.merge.newline R f32   [3072]          (vit.perceive.image_newline)
 """
 import json, math, os, sys, time
-import numpy as np
 import torch
 from safetensors import safe_open
 

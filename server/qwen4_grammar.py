@@ -28,7 +28,6 @@ its values), anything else as JSON. Other tools' keys and values are free text. 
 """
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 from json_schema_dfa import JsonSchemaDFA, _resolve_ref

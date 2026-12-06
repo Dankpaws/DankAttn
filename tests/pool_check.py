@@ -1,6 +1,6 @@
 """Pool-mode serving check against a live engine started with OPUS_POOL=1.
 Usage: python3 pool_check.py [base_url]. Each phase prints PASS/FAIL; engine-side placement is read from
-the engine log by the caller (lines "opus: lane k req ..." vs "opus: slot k req ...")."""
+the engine log by the caller (lines "dankattn: lane k req ..." vs "dankattn: slot k req ...")."""
 import http.client, json, sys, threading, time, urllib.parse
 
 U = urllib.parse.urlparse(sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18340")
@@ -71,7 +71,7 @@ print(f"      together: {toks} tokens in {wall:.1f} s = {toks / wall:.0f} tok/s 
 conv = [PROMPTS[i][0] + [{"role": "assistant", "content": tog[i]["content"]},
                          {"role": "user", "content": "Now say the same thing in one sentence."}] for i in range(4)]
 b2 = together([lambda m=m: post(m) for m in conv])
-reused = [b["usage"]["opus"]["reused_prompt_tokens"] if "usage" in b else -1 for b in b2]
+reused = [b["usage"]["dankattn"]["reused_prompt_tokens"] if "usage" in b else -1 for b in b2]
 prompt = [b["usage"]["prompt_tokens"] if "usage" in b else -1 for b in b2]
 check("B: turn 2 resumes its lane (reused >= 80% of the prompt)", all(r >= 0.8 * p > 0 for r, p in zip(reused, prompt)),
       list(zip(reused, prompt)))
@@ -88,8 +88,8 @@ c2 = post(lc + [{"role": "assistant", "content": c1.get("content", "")}, {"role"
           max_tokens=30)
 u2 = c2.get("usage", {})
 check("C: long conversation resumed on the slot after the newcomer",
-      u2.get("opus", {}).get("reused_prompt_tokens", 0) >= 0.9 * u2.get("prompt_tokens", 1), u2)
-print(f"      newcomer reused {small.get('usage', {}).get('opus', {}).get('reused_prompt_tokens')}", flush=True)
+      u2.get("dankattn", {}).get("reused_prompt_tokens", 0) >= 0.9 * u2.get("prompt_tokens", 1), u2)
+print(f"      newcomer reused {small.get('usage', {}).get('dankattn', {}).get('reused_prompt_tokens')}", flush=True)
 
 # D. a request arriving mid-decode joins the running step
 X = (user("Count from 1 to 120, one number per line."), dict(max_tokens=500))
@@ -117,7 +117,7 @@ th[0].start(); time.sleep(0.05); th[1].start(); time.sleep(2.0); th[2].start()
 for t in th:
     t.join()
 check("F: siblings equal their alone runs", all(res[i].get("text") == fa[i].get("text") for i in range(3)))
-print("      sibling reused:", [res[i]["usage"]["opus"]["reused_prompt_tokens"] for i in range(3)],
+print("      sibling reused:", [res[i]["usage"]["dankattn"]["reused_prompt_tokens"] for i in range(3)],
       "of", [res[i]["usage"]["prompt_tokens"] for i in range(3)], flush=True)
 
 # E. eight at once, greedy, thinking off: aggregate throughput

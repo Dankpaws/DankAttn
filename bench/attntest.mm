@@ -1,6 +1,6 @@
 // attn_rows vs attn_rows_mma against an f64 reference on synthetic q / K / V (all tokens
 // attended, nsel = all). Partials are merged in f64 on the CPU, so only the row kernels
-// are compared. Run from ~/opus/src: attntest [qscale]
+// are compared. Run from the tree root: attntest [qscale]
 #include "../engine/mtl.h"
 #include <cmath>
 #include <random>

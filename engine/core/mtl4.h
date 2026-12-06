@@ -790,10 +790,6 @@ struct Mtl4Runtime {
     proxy->_barrier_done = true;
   }
 
-  void copy_buffer(id<MTLBuffer> src, size_t soff, id<MTLBuffer> dst, size_t doff, size_t sz) {
-    copy_buffers({{src, soff, dst, doff, sz}});
-  }
-
   // ---- State copies (checkpoints, snapshots) committed to q4 without a CPU wait. They used to go to the legacy
   // queue, which nothing orders against q4: the next step could overwrite recurrent state the copy had not read
   // yet. Now the copy is its own q4 command buffer (after all earlier q4 work), and the next step encodes

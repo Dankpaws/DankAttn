@@ -7,7 +7,7 @@ W8g128 weights unpacked from <vision pack> on a synthetic test image (default 25
 16x16 patches -> 8x(8+1) = 72 merged visual tokens). Also writes a binary golden file
 containing (grid_thw, pixel_values bf16, ref_bf16 f32, ref_w8 f32) for C++/Metal validation.
 """
-import json, math, os, struct, sys
+import json, os, struct, sys
 import numpy as np
 import torch
 import torch.nn.functional as F

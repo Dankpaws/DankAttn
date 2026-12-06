@@ -16,7 +16,6 @@ sys.path.insert(0, _HERE)
 import numpy as np
 from tokenizers import Tokenizer
 from fastapi import FastAPI, Request
-from fastapi.responses import Response, StreamingResponse
 import uvicorn
 
 from engine_frontend import (
@@ -418,7 +417,6 @@ async def chat(request: Request):
         sids = ernie_tok._ordinary.encode(s, add_special_tokens=False).ids
         if len(sids) == 1:
             extra_stops.append(sids[0])
-    max_stop_len = max((len(s) for s in stop_strs), default=0)
     thinking = bool(rendered.generation_prefix) and rendered.generation_prefix[-1].text.endswith(THINK_OPEN)
     tools, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec

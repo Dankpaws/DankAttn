@@ -35,7 +35,7 @@ for turn in range(3):
         wall = time.time() - t0
         tot_wall += wall
         u, c = r["usage"], r["choices"][0]["message"]["content"]
-        o = u["opus"]
+        o = u["dankattn"]
         print(f"{name}{turn + 1}: prompt {u['prompt_tokens']:6d} reused {o['reused_prompt_tokens']:6d} prefill {o['prefill_ms']:7.0f} ms  request {wall:5.2f} s")
         msgs.append({"role": "assistant", "content": c})
         res[f"{name}{turn + 1}"] = c

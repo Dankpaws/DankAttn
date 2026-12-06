@@ -4,7 +4,7 @@
 //     2 GB eviction stream), warm (read twice), and after the CPU summed it.
 //  2. Second command queue: does a stream on queue B overlap a dependent chain on queue A?
 //     (bench/rbarrier showed an encoder cannot overlap them within one command buffer.)
-// Run from ~/opus-next/src: prefetch
+// Run from the tree root: prefetch
 #include "../engine/mtl.h"
 #include <chrono>
 #include <dispatch/dispatch.h>

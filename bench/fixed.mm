@@ -8,7 +8,7 @@
 //   V3  + per-group scale fma into a float accumulator
 //   V4  + threadgroup-memory reduce across simdgroups behind a threadgroup barrier
 //   V5  + cross-threadgroup atomics (store, fence, counter, last arrival re-reads) [ksplit 2]
-// Run from ~/opus-next/src: fixed
+// Run from the tree root: fixed
 #include "../engine/mtl.h"
 
 static const char* kSrc = R"(

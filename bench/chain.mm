@@ -1,6 +1,6 @@
 // What a cache-resident weight set is worth to a chain of dependent small matmuls: 48 serial
 // mm2 dispatches of one decode shape (M = 1), each stage with its own weights (cold DRAM)
-// vs all stages on one weight set (SLC-resident after the first). Run from ~/opus/src.
+// vs all stages on one weight set (SLC-resident after the first). Run from the tree root.
 #include "../engine/mtl.h"
 #include <random>
 

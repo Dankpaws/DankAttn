@@ -14,7 +14,6 @@ sys.path.insert(0, _HERE)
 import jinja2
 from tokenizers import Tokenizer
 from fastapi import FastAPI, Request
-from fastapi.responses import Response, StreamingResponse
 import uvicorn
 
 from engine_frontend import (
@@ -176,7 +175,7 @@ async def chat(request: Request):
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
     eff_tools, use_tools, _, _ = effective_tools(body)
-    stream_usage_mode = parse_stream_options(body)
+    parse_stream_options(body)  # validates stream_options (raises BadRequest)
     spec = not args.no_spec
     budget = 0
     if thinking:

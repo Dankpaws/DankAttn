@@ -10,7 +10,7 @@
 //         5     W4 nibbles loaded, -8, used as int8 directly
 //         6     W8 bytes, int8 -> bfloat through as_type of a 256-entry LUT-free bit trick (see below)
 //   SCALE 0/1   per-group fma into a float accumulator every 4 k-steps
-// Run from ~/opus-next/src: innerloop
+// Run from the tree root: innerloop
 #include "../engine/mtl.h"
 
 static const char* kSrc = R"(

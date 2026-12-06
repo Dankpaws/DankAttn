@@ -1,4 +1,4 @@
-# Agentic edit-style requests against an opus server: tool calls that copy spans of a file the
+# Agentic edit-style requests against a DankAttn server: tool calls that copy spans of a file the
 # model has just been shown (the common shape of coding-agent output).
 #   editbench.py <port> [out.json]      TEMP=0.7 for sampled runs
 import json, os, sys, urllib.request
@@ -7,7 +7,7 @@ port = sys.argv[1]
 out_path = sys.argv[2] if len(sys.argv) > 2 else None
 U = f"http://127.0.0.1:{port}/v1/chat/completions"
 here = os.path.dirname(os.path.abspath(__file__))
-srv = open(os.path.join(here, "..", "server", "opus_server.py")).read().split("\n")
+srv = open(os.path.join(here, "..", "server", "dankattn_server.py")).read().split("\n")
 eng = open(os.path.join(here, "..", "engine", "main.mm")).read().split("\n")
 
 def fn(name, desc, props, req):
@@ -22,16 +22,16 @@ def show(name, lines, a, b):
     return f"Here is {name} (lines {a + 1}-{b}):\n\n```\n" + "\n".join(lines[a:b]) + "\n```\n\n"
 
 CASES = [
-    ("small_edit", show("server/opus_server.py", srv, 0, 140) +
+    ("small_edit", show("server/dankattn_server.py", srv, 0, 140) +
      "Use edit_file to change the default port from its current value to 9000. Keep old_string to the one line that changes.", 300),
-    ("func_edit", show("server/opus_server.py", srv, 0, 140) +
+    ("func_edit", show("server/dankattn_server.py", srv, 0, 140) +
      "Use edit_file to add a `timeout: float = 30.0` keyword parameter to the first function defined in this file and use it "
      "where sensible. old_string must be the complete original function and new_string the complete updated function.", 900),
     ("block_move", show("engine/main.mm", eng, 0, 110) +
      "Use edit_file to wrap the body of the `score` mode branch in an `@autoreleasepool { ... }` block. old_string must be the "
      "complete branch and new_string the complete updated branch.", 900),
-    ("write_copy", show("server/opus_server.py", srv, 0, 90) +
-     "Use write_file to create server/opus_server_min.py containing only the imports and the first two top-level definitions "
+    ("write_copy", show("server/dankattn_server.py", srv, 0, 90) +
+     "Use write_file to create server/dankattn_server_min.py containing only the imports and the first two top-level definitions "
      "from this file, unchanged.", 900),
     ("bash_call", "Use the bash tool to find every Python file under the current directory modified in the last two days and "
      "count their lines, sorted by line count.", 200),
@@ -47,7 +47,7 @@ for name, prompt, max_tokens in CASES:
     r = json.loads(urllib.request.urlopen(urllib.request.Request(
         U, json.dumps(body).encode(), {"content-type": "application/json"}), timeout=900).read())
     u, m = r["usage"], r["choices"][0]["message"]
-    o = u["opus"]
+    o = u["dankattn"]
     gen, dec_s = u["completion_tokens"], (o["wall_ms"] - o["prefill_ms"]) / 1e3
     tot_tok += gen; tot_s += dec_s
     calls = [c["function"]["name"] for c in m.get("tool_calls") or []]

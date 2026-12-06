@@ -1,5 +1,5 @@
 # Per-tensor shape census of the BF16 checkpoint from safetensors headers (HTTP range reads).
-import json, struct, sys, urllib.request, collections, re
+import json, struct, sys, urllib.request
 REPO, REV = "Qwen/Qwen3.8-Flash-Next", "7ecef55a2e549814c62143fcf8b5be457695e3b9"
 base = f"https://huggingface.co/{REPO}/resolve/{REV}/"
 idx = json.load(urllib.request.urlopen(base + "model.safetensors.index.json"))
