@@ -53,7 +53,8 @@ dankattn run qwen4-35b
 ```
 
 That starts an OpenAI-compatible server. DankAttn sizes itself to your Mac's memory
-and prints what it picked. If something looks wrong, run `dankattn doctor`. The big
+and prints what it picked. `dankattn models` shows what fits your Mac, and any pack directory runs as
+`dankattn run <dir>`. If something looks wrong, run `dankattn doctor`. The big
 models may need macOS to allow more GPU memory. DankAttn prints the exact
 command when that happens.
 

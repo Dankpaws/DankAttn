@@ -35,6 +35,8 @@ ap.add_argument("--no-spec", action="store_true")
 ap.add_argument("--thinking-budget", type=int,
                 default=int(os.environ.get("E5_THINK_BUDGET", "0")),
                 help="default cap on thinking tokens (0: none); a request's thinking_budget overrides it")
+ap.add_argument("--idle-unload", type=float, default=float(os.environ.get("DANKATTN_IDLE_UNLOAD", "0")),
+                help="stop the engine after N idle seconds to release its memory (0: stay loaded)")
 ap.add_argument("--trust-remote-code", action="store_true",
                 help="load encoding_ernie.py / decoding_ernie.py from --pack instead of the vendored copies (off by default)")
 add_security_args(ap)
@@ -283,6 +285,7 @@ eng = EngineProc(
     default_stops=STOPS,
     think_end=THINK_END,
     think_force=THINK_FORCE,
+    idle_unload_s=args.idle_unload,
 )
 splicer = SegmentPrefixSplicer(ernie_tok, max_held=16)
 

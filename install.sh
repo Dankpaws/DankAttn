@@ -119,7 +119,7 @@ PYTHON="$PY" sh "$HOME_DIR/tools/setup_venv.sh" || die "Python environment setup
 # Build Metal 4 engine binaries
 if [ "$SKIP_BUILD" -eq 0 ]; then
   say "Compiling Qwen4-35B-A3B engine..."
-  sh "$HOME_DIR/build.sh" flash
+  sh "$HOME_DIR/build.sh" qwen4
   say "Compiling Inkling-2-Mini engine..."
   sh "$HOME_DIR/inkling2/build_inkling2.sh"
   say "Compiling Hy4-flash engine..."
@@ -153,13 +153,17 @@ fi
 echo "Next steps:"
 echo "  1. Check your hardware & auto-sized profile:"
 echo "       dankattn doctor"
-echo "  2. Download Inkling-2-Mini (~19 GB, runs on 32 GB+ Apple Silicon):"
-echo "       dankattn pull inkling2"
+echo "  2. Download Qwen4-35B-A3B (W4, runs on 32 GB+ Apple Silicon):"
+echo "       dankattn pull qwen4-35b"
 echo "  3. Start the OpenAI-compatible server (foreground, Ctrl-C to stop):"
-echo "       dankattn run inkling2"
+echo "       dankattn run qwen4-35b"
 echo "     Or run in the background:"
-echo "       dankattn serve inkling2 start"
-echo "       dankattn serve inkling2 smoke"
+echo "       dankattn serve qwen4-35b start"
+echo "       dankattn serve qwen4-35b smoke"
+if [ "$RAM_GB" -ge 64 ]; then
+  echo "     With ${RAM_GB} GB you can also run the W8 pack (closer to BF16, a little slower): qwen4-35b-w8"
+fi
+echo "  All models and what fits this Mac:  dankattn models"
 if [ "$RAM_GB" -ge 96 ]; then
   echo ""
   echo "Your Mac has ${RAM_GB} GB unified memory — it can also run Hy4-flash (220B MoE):"

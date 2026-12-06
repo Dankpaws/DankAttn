@@ -1,7 +1,7 @@
 """Single-port multi-model router for DankAttn.
 
 Exposes one OpenAI + Anthropic-compatible HTTP port (default :8340) over multiple DankAttn
-model servers (`hy4`, `ernie55`, `inkling2`). Because 80+ GB packs are RAM-exclusive on a
+model servers (`qwen4-35b`, `qwen4-35b-w8`, `hy4`, `ernie55`, `inkling2`). Because 80+ GB packs are RAM-exclusive on a
 96 GB Mac Studio, the router keeps at most one backend process resident at a time: when a
 request arrives for a different `model`, it drains and stops the active backend, starts the
 requested backend (waking fast via MTLBinaryArchive + SSD prefix cache), and proxies the
@@ -35,7 +35,44 @@ sys.path.insert(0, _HERE)
 from engine_frontend import add_security_args, install_security_middleware, json_body, payload_too_large, PayloadTooLarge
 
 
+def _ram_gb() -> int:
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1 << 30)
+    except (ValueError, OSError):
+        return 0
+
+
+def _qwen4_cap(w8: bool) -> int:
+    """Context per RAM tier, as bin/dankattn sizes it (resolve_qwen4_profile)."""
+    ram = _ram_gb()
+    if ram >= 96:
+        return 1048576
+    if ram >= 64:
+        return 131072 if w8 else 262144
+    return 65536 if ram >= 32 or ram == 0 else 32768
+
+
 DEFAULT_SPECS = [
+    {
+        "id": "qwen4-35b-a3b",
+        "aliases": ["qwen4-35b", "qwen4"],
+        "server": os.path.join(_HERE, "dankattn_server.py"),
+        "engine": os.path.join(_ROOT, "build", "dankattn"),
+        "pack_candidates": ["pack-qwen4-35b-w4g64-cal"],
+        "port": 18354,
+        "cap": _qwen4_cap(False),
+        "env": {"DANKATTN_KV8": "1"},
+    },
+    {
+        "id": "qwen4-35b-a3b-w8",
+        "aliases": ["qwen4-35b-w8", "qwen4-w8"],
+        "server": os.path.join(_HERE, "dankattn_server.py"),
+        "engine": os.path.join(_ROOT, "build", "dankattn"),
+        "pack_candidates": ["pack-qwen4-35b-e8m8-dh64"],
+        "port": 18355,
+        "cap": _qwen4_cap(True),
+        "env": {"DANKATTN_KV8": "1"},
+    },
     {
         "id": "hy4-flash",
         "aliases": ["hy4", "hy4-v4"],
@@ -141,7 +178,7 @@ class ModelRouter:
             ]
             if self.idle_unload_s > 0:
                 cmd += ["--idle-unload", str(self.idle_unload_s)]
-            self.proc = subprocess.Popen(cmd, env=os.environ.copy())
+            self.proc = subprocess.Popen(cmd, env={**spec.get("env", {}), **os.environ})  # the caller's env wins
             self.active_id = spec["id"]
             ok = await asyncio.to_thread(self._wait_ready_sync, spec["port"])
             if not ok:
@@ -214,7 +251,7 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
         router.inflight += 1
         if body.get("stream"):
             try:
-                resp = await asyncio.to_thread(urllib.request.urlopen, req, 600.0)
+                resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=600.0)
             except urllib.error.HTTPError as e:
                 router.inflight -= 1
                 return Response(content=e.read(), status_code=e.code, media_type="application/json")
@@ -237,7 +274,7 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
 
         try:
             def _do():
-                with urllib.request.urlopen(req, 600.0) as r:
+                with urllib.request.urlopen(req, timeout=600.0) as r:
                     return r.status, r.read()
             status, payload = await asyncio.to_thread(_do)
             return Response(content=payload, status_code=status, media_type="application/json")

@@ -37,13 +37,13 @@ main() {
     built=1
   fi
   if [ "$target" = "qwen4" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn ]; }; then
-    sh build.sh flash
+    sh build.sh qwen4
     built=1
   fi
 
   if [ "$built" -eq 0 ]; then
     echo "No existing binaries found in build/. Build one with:"
-    echo "  sh build.sh flash               # Qwen4-35B-A3B"
+    echo "  sh build.sh qwen4               # Qwen4-35B-A3B"
     echo "  sh inkling2/build_inkling2.sh   # Inkling-2-Mini"
     echo "  sh hy4/build_hy4.sh             # Hy4-flash"
     echo "  sh ernie55/build_ernie55.sh     # ERNIE-5.5-Flash-Preview"

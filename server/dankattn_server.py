@@ -1,8 +1,9 @@
-"""OpenAI-compatible HTTP front end for DankAttn (Flash-Next / Mac Studio).
+"""OpenAI-compatible HTTP front end for DankAttn's Qwen engine (build/dankattn): Qwen4 (MoE and dense)
+and Qwen3.8-Flash-Next packs.
 
 Uses server/engine_frontend.py for engine supervision, binary framing, and common routes;
-this module carries Flash-Next's chat template, fanout start_group support, <think> split,
-and Qwen XML tool-call parsing.
+this module carries the prompt encoding (Qwen's token-space encoder for Qwen4 packs, the Jinja
+template otherwise), fanout start_group support, <think> split, and tool-call parsing.
 
   python3 server/dankattn_server.py --pack ./pack --port 8340
 """
@@ -28,13 +29,30 @@ ap.add_argument("--pack", required=True)
 ap.add_argument("--engine", default=os.path.abspath(os.path.join(_HERE, "..", "build", "dankattn")))
 ap.add_argument("--cap", type=int, default=131072)
 ap.add_argument("--port", type=int, default=8340)
-ap.add_argument("--model-id", default="qwen38-flash-next")
+ap.add_argument("--model-id", default=None, help="id in /v1/models (default: from the pack's source repo)")
 ap.add_argument("--no-spec", action="store_true")
 ap.add_argument("--thinking-budget", type=int,
-                default=int(os.environ.get("DANKATTN_THINK_BUDGET", os.environ.get("OPUS_THINK_BUDGET", "0"))),
+                default=int(os.environ.get("DANKATTN_THINK_BUDGET", "0")),
                 help="default cap on thinking tokens (0: none); a request's thinking_budget or reasoning_effort overrides it")
+ap.add_argument("--idle-unload", type=float, default=float(os.environ.get("DANKATTN_IDLE_UNLOAD", "0")),
+                help="stop the engine after N idle seconds to release its memory (0: stay loaded); the next request "
+                     "restarts it and prefills its prompt again")
 add_security_args(ap)
 args = ap.parse_args()
+
+
+def default_model_id(pack):
+    """Hub repo name of the checkpoint the pack was converted from (manifest source.repo), lowercased:
+    Qwen/Qwen4-35B-A3B -> qwen4-35b-a3b. Packs without one keep the old default."""
+    try:
+        repo = (json.load(open(os.path.join(pack, "manifest.json"))).get("source") or {}).get("repo") or ""
+    except (OSError, ValueError):
+        repo = ""
+    return repo.rsplit("/", 1)[-1].lower() if "/" in repo else "qwen38-flash-next"
+
+
+if args.model_id is None:
+    args.model_id = default_model_id(args.pack)
 
 tok = Tokenizer.from_file(os.path.join(args.pack, "tokenizer.json"))
 template_src = open(os.path.join(args.pack, "chat_template.jinja")).read()
@@ -44,7 +62,7 @@ THINK_END = tok.token_to_id("</think>")
 THINK_FORCE = tok.encode("\n\n</think>\n\n", add_special_tokens=False).ids
 EFFORT_BUDGET = {"low": 2048, "medium": 8192}
 
-LANES = int(os.environ.get("OPUS_LANES", "0"))
+LANES = int(os.environ.get("DANKATTN_LANES", "0"))
 groups = {}
 gids = itertools.count(1)
 
@@ -53,6 +71,7 @@ eng = EngineProc(
     default_stops=STOPS,
     think_end=THINK_END,
     think_force=THINK_FORCE,
+    idle_unload_s=args.idle_unload,
 )
 
 
@@ -222,7 +241,7 @@ async def chat(request: Request):
     cb = eng.metered(track)
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                                     group=grp, think_budget=budget, strict=body.get("opus_strict") is True,
+                                     group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
                                      constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties)
         if cdrv is not None:
             cdrv.start(eid)

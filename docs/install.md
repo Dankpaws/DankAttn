@@ -40,7 +40,7 @@ dankattn pull ernie55
 dankattn run ernie55
 ```
 
-`dankattn` inspects your Mac's unified memory and prints the exact profile it selects at startup — it never throttles speed, and any explicit flag or `OPUS_*` / `INK_*` / `HY4_*` / `E5_*` env var overrides it:
+`dankattn` inspects your Mac's unified memory and prints the exact profile it selects at startup — it never throttles speed, and any explicit flag or `DANKATTN_*` (Qwen4) / `INK_*` / `HY4_*` / `E5_*` env var overrides it (the Qwen4 engine's older `OPUS_*` names still work):
 
 | Unified RAM | Auto-sized `qwen4-35b` (W4) | Auto-sized `qwen4-35b-w8` |
 | :--- | :--- | :--- |
@@ -48,7 +48,7 @@ dankattn run ernie55
 | **64 GB** | `cap=262144` | `cap=131072` |
 | **32 GB** | `cap=65536` | `cap=65536` (warns: 64 GB+ recommended) |
 
-Both Qwen4 profiles run DFlash2 speculation with MTP available (`OPUS_DRAFTER=auto|dflash2|mtp|none`) and an int8 K/V cache (`OPUS_KV8=1`); `--cap` / `OPUS_CAP` overrides the context.
+Both Qwen4 profiles run DFlash2 speculation with MTP available (`DANKATTN_DRAFTER=auto|dflash2|mtp|none`) and an int8 K/V cache (`DANKATTN_KV8=1`); `--cap` / `DANKATTN_CAP` overrides the context. One request decodes at a time unless you add lanes: `--lanes 4` serves four more concurrent requests beside the main slot, each with `--side-cap` tokens of context (default 32K).
 
 | Unified RAM | Auto-sized `inkling2` profile | Notes |
 | :--- | :--- | :--- |
@@ -58,7 +58,9 @@ Both Qwen4 profiles run DFlash2 speculation with MTP available (`OPUS_DRAFTER=au
 
 Useful commands:
 - `dankattn doctor` — verify chip, RAM, `iogpu.wired_limit_mb`, toolchain, downloaded packs, and auto-sized profiles.
-- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request.
+- `dankattn models` — which models are installed and the profile each gets on this Mac.
+- `dankattn run ~/path/to/pack` — run any DankAttn pack directory; the engine comes from its `manifest.json`. `dankattn pull <org>/<repo>` downloads any pack repo into `models/<repo>`, after which `dankattn run <repo>` works.
+- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model; Qwen4 has no SSD prefix cache yet, so its first request after a wake prefills its prompt again.
 - `dankattn update` — pull the latest release and rebuild installed binaries (~4 seconds).
 
 ## Requirements

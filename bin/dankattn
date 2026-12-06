@@ -19,6 +19,10 @@ resolve_root() {
 
 ROOT="${DANKATTN_HOME:-$(resolve_root)}"
 
+# Supported models, in the order help and doctor list them
+MODELS="qwen4-35b qwen4-35b-w8 inkling2 hy4 ernie55"
+MODEL_ARGS="<qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55|pack dir>"
+
 say()  { printf '[dankattn] %s\n' "$*"; }
 warn() { printf '[dankattn] WARNING: %s\n' "$*" >&2; }
 die()  { printf '[dankattn] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -58,88 +62,77 @@ detect_wired_limit_mb() {
   fi
 }
 
-model_meta() {
-  # Sets: M_NAME, M_HF_REPO, M_PACK_DIRNAME, M_BIN, M_BUILD_SCRIPT, M_DEFAULT_PORT
+family_meta() {
+  # $1 = engine family. Sets: M_BIN, M_BUILD (build.sh target), M_SERVER, M_DEFAULT_PORT, M_LOG
   case "$1" in
-    inkling2|inkling|inkling-2-mini|ink)
-      M_NAME="inkling2"
-      M_HF_REPO="Dankpaws/Inkling-2-Mini-DankAttn-w8"
-      M_PACK_DIRNAME="pack-inkling2-mini-w8"
-      M_BIN="$ROOT/build/dankattn-inkling2"
-      M_BUILD_SCRIPT="$ROOT/inkling2/build_inkling2.sh"
-      M_DEFAULT_PORT="8342"
-      ;;
-    hy4|hy4-flash|hy4-v4)
-      M_NAME="hy4"
-      M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-v4-h128-w6"
-      M_PACK_DIRNAME="pack-v4-h128-w6"
-      M_BIN="$ROOT/build/dankattn-hy4"
-      M_BUILD_SCRIPT="$ROOT/hy4/build_hy4.sh"
-      M_DEFAULT_PORT="8341"
-      ;;
-    hy4-v3)
-      M_NAME="hy4"
-      M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3"
-      M_PACK_DIRNAME="pack-g64-gptq-v3"
-      M_BIN="$ROOT/build/dankattn-hy4"
-      M_BUILD_SCRIPT="$ROOT/hy4/build_hy4.sh"
-      M_DEFAULT_PORT="8341"
-      ;;
-    ernie55|ernie|ernie-5.5|ernie-5.5-flash)
-      M_NAME="ernie55"
-      M_HF_REPO="Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32"
-      M_PACK_DIRNAME="pack-ernie55-w2-g32-w8attn"
-      M_BIN="$ROOT/build/dankattn-ernie55"
-      M_BUILD_SCRIPT="$ROOT/ernie55/build_ernie55.sh"
-      M_DEFAULT_PORT="8343"
-      ;;
+    qwen)     M_BIN="$ROOT/build/dankattn";          M_BUILD=qwen4;    M_SERVER=server/dankattn_server.py; M_DEFAULT_PORT=8344; M_LOG="$ROOT/qwen4-server.log" ;;
+    inkling2) M_BIN="$ROOT/build/dankattn-inkling2"; M_BUILD=inkling2; M_SERVER=server/inkling2_server.py; M_DEFAULT_PORT=8342; M_LOG="$ROOT/inkling2-server.log" ;;
+    hy4)      M_BIN="$ROOT/build/dankattn-hy4";      M_BUILD=hy4;      M_SERVER=server/hy4_server.py;      M_DEFAULT_PORT=8341; M_LOG="$ROOT/hy4-server.log" ;;
+    ernie55)  M_BIN="$ROOT/build/dankattn-ernie55";  M_BUILD=ernie55;  M_SERVER=server/ernie55_server.py;  M_DEFAULT_PORT=8343; M_LOG="$ROOT/ernie55-server.log" ;;
+    *) die "internal: unknown engine family '$1'" ;;
+  esac
+  M_FAMILY="$1"
+}
+
+model_meta() {
+  # $1 = model name or alias. Sets: M_NAME, M_HF_REPO, M_PACK_DIRNAME, M_MODEL_ID, M_PACK_PATH (empty), family vars
+  M_PACK_PATH=""
+  M_MODEL_ID=""
+  case "$1" in
     qwen4|qwen4-35b|qwen4-35b-a3b)
-      M_NAME="qwen4-35b"
-      M_HF_REPO="Dankpaws/Qwen4-35B-A3B-DankAttn-w4g64"
-      M_PACK_DIRNAME="pack-qwen4-35b-w4g64-cal"
-      M_BIN="$ROOT/build/dankattn"
-      M_BUILD_SCRIPT="$ROOT/build.sh"
-      M_DEFAULT_PORT="8344"
-      ;;
+      M_NAME="qwen4-35b"; M_HF_REPO="Dankpaws/Qwen4-35B-A3B-DankAttn-w4g64"
+      M_PACK_DIRNAME="pack-qwen4-35b-w4g64-cal"; M_MODEL_ID="qwen4-35b-a3b"; family_meta qwen ;;
     qwen4-w8|qwen4-35b-w8|qwen4-35b-a3b-w8)
-      M_NAME="qwen4-35b-w8"
-      M_HF_REPO="Dankpaws/Qwen4-35B-A3B-DankAttn-w8"
-      M_PACK_DIRNAME="pack-qwen4-35b-e8m8-dh64"
-      M_BIN="$ROOT/build/dankattn"
-      M_BUILD_SCRIPT="$ROOT/build.sh"
-      M_DEFAULT_PORT="8344"
-      ;;
+      M_NAME="qwen4-35b-w8"; M_HF_REPO="Dankpaws/Qwen4-35B-A3B-DankAttn-w8"
+      M_PACK_DIRNAME="pack-qwen4-35b-e8m8-dh64"; M_MODEL_ID="qwen4-35b-a3b"; family_meta qwen ;;
+    inkling2|inkling|inkling-2-mini|ink)
+      M_NAME="inkling2"; M_HF_REPO="Dankpaws/Inkling-2-Mini-DankAttn-w8"
+      M_PACK_DIRNAME="pack-inkling2-mini-w8"; family_meta inkling2 ;;
+    hy4|hy4-flash|hy4-v4)
+      M_NAME="hy4"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-v4-h128-w6"
+      M_PACK_DIRNAME="pack-v4-h128-w6"; family_meta hy4 ;;
+    hy4-v3)
+      M_NAME="hy4"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3"
+      M_PACK_DIRNAME="pack-g64-gptq-v3"; family_meta hy4 ;;
+    ernie55|ernie|ernie-5.5|ernie-5.5-flash)
+      M_NAME="ernie55"; M_HF_REPO="Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32"
+      M_PACK_DIRNAME="pack-ernie55-w2-g32-w8attn"; family_meta ernie55 ;;
     *)
-      die "Unknown model '$1'. Supported models: inkling2, hy4, ernie55, qwen4-35b, qwen4-35b-w8"
+      # a pack directory (a path, or a folder under models/ such as one `dankattn pull <org/repo>` made)
+      for cand in "$1" "$ROOT/models/$1"; do
+        if [ -f "$cand/manifest.json" ]; then pack_meta "$cand"; return 0; fi
+      done
+      die "Unknown model '$1'. Supported: $(echo $MODELS | sed 's/ /, /g'), or a pack directory. See: dankattn models"
       ;;
   esac
 }
 
+pack_meta() {
+  # $1 = pack directory: the engine family comes from the manifest's format
+  M_PACK_PATH="$(cd "$1" && pwd)"
+  M_NAME="$(basename "$M_PACK_PATH")"
+  M_HF_REPO=""
+  M_PACK_DIRNAME="$M_NAME"
+  fmt="$("$(pick_python)" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("format", ""))' "$M_PACK_PATH/manifest.json" 2>/dev/null || true)"
+  case "$fmt" in
+    opus-pack-v0)          family_meta qwen ;;  # Qwen4 MoE / dense, Qwen3.8-Flash-Next (frozen format id)
+    dankattn-inkling2-v1)  family_meta inkling2 ;;
+    opus-hy4-pack-v0)      family_meta hy4 ;;
+    dankattn-ernie55-v1)   family_meta ernie55 ;;
+    *) die "$M_PACK_PATH: unknown pack format '${fmt:-none}' in manifest.json" ;;
+  esac
+}
+
 find_pack() {
-  # $1 = explicit --pack override (may be empty)
-  # Uses M_NAME, M_PACK_DIRNAME
-  if [ -n "${1:-}" ]; then
-    echo "$1"
-    return 0
-  fi
-  if [ "$M_NAME" = "inkling2" ] && [ -n "${INK_PACK:-}" ]; then
-    echo "$INK_PACK"
-    return 0
-  fi
-  if [ "$M_NAME" = "hy4" ] && [ -n "${HY4_PACK:-}" ]; then
-    echo "$HY4_PACK"
-    return 0
-  fi
-  if [ "$M_NAME" = "ernie55" ] && [ -n "${E5_PACK:-}" ]; then
-    echo "$E5_PACK"
-    return 0
-  fi
-  if [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
-    if [ -n "${OPUS_PACK:-}" ]; then
-      echo "$OPUS_PACK"
-      return 0
-    fi
-  fi
+  # $1 = explicit --pack override (may be empty). Uses M_* from model_meta.
+  if [ -n "${1:-}" ]; then echo "$1"; return 0; fi
+  if [ -n "$M_PACK_PATH" ]; then echo "$M_PACK_PATH"; return 0; fi
+  case "$M_FAMILY" in
+    inkling2) [ -n "${INK_PACK:-}" ] && { echo "$INK_PACK"; return 0; } ;;
+    hy4)      [ -n "${HY4_PACK:-}" ] && { echo "$HY4_PACK"; return 0; } ;;
+    ernie55)  [ -n "${E5_PACK:-}" ] && { echo "$E5_PACK"; return 0; } ;;
+    qwen)     p="${DANKATTN_PACK:-${OPUS_PACK:-}}"; [ -n "$p" ] && { echo "$p"; return 0; } ;;
+  esac
   for cand in \
     "$ROOT/models/$M_PACK_DIRNAME" \
     "$ROOT/$M_PACK_DIRNAME" \
@@ -202,6 +195,7 @@ resolve_ernie55_profile() {
 }
 
 resolve_qwen4_profile() {
+  # Sets: P_CAP, P_LANES, P_LANE_CAP, P_TIER_NOTE. Lanes (concurrent requests beside the main slot) are opt-in.
   ram="$(detect_ram_gb)"
   if [ "$M_NAME" = "qwen4-35b-w8" ]; then
     if [ "$ram" -gt 0 ] && [ "$ram" -lt 64 ]; then
@@ -230,7 +224,22 @@ resolve_qwen4_profile() {
     def_cap=32768
     P_TIER_NOTE="compact profile (32k ctx; 32 GB+ unified memory recommended)"
   fi
-  P_CAP="${OPT_CAP:-${OPUS_CAP:-$def_cap}}"
+  P_CAP="${OPT_CAP:-${DANKATTN_CAP:-${OPUS_CAP:-$def_cap}}}"
+  if [ -n "$M_PACK_PATH" ]; then
+    P_TIER_NOTE="Qwen-engine pack: ${P_CAP}-token context, sized for this Mac as for Qwen4-35B-A3B W4 (--cap changes it)"
+  fi
+  P_LANES="${OPT_LANES:-${DANKATTN_LANES:-${OPUS_LANES:-0}}}"
+  P_LANE_CAP="${OPT_SIDE_CAP:-${DANKATTN_LANE_CAP:-${OPUS_LANE_CAP:-32768}}}"
+}
+
+export_qwen4_env() {
+  # The engine's settings for the resolved profile (explicit DANKATTN_* values in the environment win)
+  export DANKATTN_CAP="$P_CAP" DANKATTN_KV8="${DANKATTN_KV8:-${OPUS_KV8:-1}}"
+  if [ "$P_LANES" -gt 0 ]; then
+    export DANKATTN_LANES="$P_LANES" DANKATTN_LANE_CAP="$P_LANE_CAP" DANKATTN_POOL="${DANKATTN_POOL:-${OPUS_POOL:-1}}"
+  else
+    export DANKATTN_LANES=0
+  fi
 }
 
 check_wired_limit() {
@@ -247,17 +256,29 @@ check_wired_limit() {
 ensure_binary() {
   if [ ! -x "$M_BIN" ]; then
     say "Binary $M_BIN not found; compiling now..."
-    if [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
-      sh "$ROOT/build.sh" flash
-    else
-      sh "$M_BUILD_SCRIPT"
-    fi
+    sh "$ROOT/build.sh" "$M_BUILD"
+  fi
+}
+
+ensure_pack() {
+  # $1 = pack path. Downloads it when --pull was given, else explains how.
+  [ -f "$1/manifest.json" ] && return 0
+  [ -n "$M_HF_REPO" ] || die "No model pack at $1"
+  if [ "$OPT_PULL" -eq 1 ]; then
+    cmd_pull "$M_NAME" --dir "$1"
+  else
+    die "Model pack not found at $1. Download it first with:  dankattn pull $M_NAME  (or add --pull)"
   fi
 }
 
 cmd_pull() {
-  [ $# -ge 1 ] || die "Usage: dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [--dir <path>]"
-  model_meta "$1"
+  [ $# -ge 1 ] || die "Usage: dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55|org/repo> [--dir <path>]"
+  case "$1" in
+    */*)  # any Hugging Face repo holding a DankAttn pack; run it afterwards with `dankattn run <repo name>`
+      M_NAME="${1##*/}"; M_HF_REPO="$1"; M_PACK_DIRNAME="$M_NAME" ;;
+    *) model_meta "$1"
+       [ -n "$M_HF_REPO" ] || die "'$1' is a local pack; nothing to download" ;;
+  esac
   shift
   dest="$ROOT/models/$M_PACK_DIRNAME"
   while [ $# -gt 0 ]; do
@@ -282,6 +303,7 @@ repo, dest = sys.argv[1], sys.argv[2]
 snapshot_download(repo_id=repo, local_dir=dest)
 ' "$M_HF_REPO" "$dest"
   fi
+  [ -f "$dest/manifest.json" ] || warn "$dest has no manifest.json: $M_HF_REPO may not be a DankAttn pack"
   say "Ready: $dest"
 }
 
@@ -318,80 +340,106 @@ parse_serve_opts() {
   if [ -n "$OPT_API_KEY" ]; then export DANKATTN_API_KEY="$OPT_API_KEY"; fi
 }
 
+other_packs() {
+  # Pack directories under models/ that are not one of the supported models' (pulled from another repo, or converted)
+  for d in "$ROOT"/models/*; do
+    [ -f "$d/manifest.json" ] || continue
+    known=0
+    for m in $MODELS; do model_meta "$m"; [ "$(basename "$d")" = "$M_PACK_DIRNAME" ] && known=1; done
+    [ "$known" -eq 1 ] || basename "$d"
+  done
+}
+
+installed_model() {
+  # The installed model or pack, if exactly one is installed
+  found=""
+  for m in $MODELS; do
+    model_meta "$m"
+    [ -f "$(find_pack "")/manifest.json" ] && found="$found $m"
+  done
+  set -- $found $(other_packs)
+  [ $# -eq 1 ] && echo "$1"
+  return 0
+}
+
+pick_model_arg() {
+  # $1 = the model argument, may be empty: then the only installed model, else a usage error
+  if [ -n "${1:-}" ]; then echo "$1"; return 0; fi
+  m="$(installed_model)"
+  [ -n "$m" ] || die "Name a model: $MODEL_ARGS  (installed and supported ones: dankattn models)"
+  echo "$m"
+}
+
 cmd_run() {
-  [ $# -ge 1 ] || die "Usage: dankattn run <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [options]"
-  model_meta "$1"
-  shift
+  case "${1:-}" in -*|"") model="$(pick_model_arg "")" || exit 1 ;; *) model="$1"; shift ;; esac
+  model_meta "$model"
   parse_serve_opts "$@"
 
   pack="$(find_pack "$OPT_PACK")"
-  if [ ! -f "$pack/manifest.json" ]; then
-    if [ "$OPT_PULL" -eq 1 ]; then
-      cmd_pull "$M_NAME" --dir "$pack"
-    else
-      die "Model pack not found at $pack. Download it first with:  dankattn pull $M_NAME"
-    fi
-  fi
-
+  ensure_pack "$pack"
   ensure_binary
   py="$(pick_python)"
   port="${OPT_PORT:-$M_DEFAULT_PORT}"
   ram="$(detect_ram_gb)"
   chip="$(detect_chip)"
+  idle="${OPT_IDLE_UNLOAD:-${DANKATTN_IDLE_UNLOAD:-0}}"
 
-  if [ "$M_NAME" = "inkling2" ]; then
-    resolve_inkling2_profile
-    power="${OPT_POWER:-${INK_POWER:-auto}}"
-    idle="${OPT_IDLE_UNLOAD:-${DANKATTN_IDLE_UNLOAD:-0}}"
-    say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
-    say "Config:   port=$port cap=$P_CAP lanes=$P_LANES side_cap=$P_SIDE_CAP ring_slack=$P_RING_SLACK power=$power idle_unload=${idle}s"
-    say "Override: pass --cap/--lanes/--side-cap/--port/--power/--idle-unload or INK_* env vars"
-    export INK_CAP="$P_CAP" INK_LANES="$P_LANES" INK_RING_SLACK="$P_RING_SLACK" INK_POWER="$power"
-    if [ "$P_SIDE_CAP" -gt 0 ]; then export INK_SIDE_CAP="$P_SIDE_CAP"; else unset INK_SIDE_CAP; fi
-    extra=""
-    if [ "$OPT_NO_ECO_DRAFT" -eq 1 ]; then extra="--no-eco-draft"; fi
-    cd "$ROOT"
-    exec "$py" server/inkling2_server.py \
-      --pack "$pack" --engine "$M_BIN" --port "$port" \
-      --cap "$P_CAP" --lanes "$P_LANES" \
-      --power "$power" --idle-unload "$idle" $extra
-  elif [ "$M_NAME" = "hy4" ]; then
-    resolve_hy4_profile
-    check_wired_limit 90112
-    idle="${OPT_IDLE_UNLOAD:-${DANKATTN_IDLE_UNLOAD:-0}}"
-    say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
-    say "Config:   port=$port cap=$P_CAP mp=$P_MP side_lanes=$P_SIDE_LANES side_cap=$P_SIDE_CAP idle_unload=${idle}s"
-    say "Override: pass --cap/--lanes/--side-cap/--port/--idle-unload or HY4_* env vars"
-    export HY4_CAP="$P_CAP" HY4_MP="$P_MP" HY4_SIDE_LANES="$P_SIDE_LANES" HY4_SIDE_CAP="$P_SIDE_CAP"
-    cd "$ROOT"
-    exec "$py" server/hy4_server.py \
-      --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP" --idle-unload "$idle"
-  elif [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
-    resolve_qwen4_profile
-    say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
-    say "Config:   port=$port cap=$P_CAP model_id=qwen4-35b-a3b"
-    say "Override: pass --cap/--port or OPUS_* env vars"
-    export OPUS_CAP="$P_CAP" OPUS_KV8="${OPUS_KV8:-1}"
-    cd "$ROOT"
-    exec "$py" server/dankattn_server.py \
-      --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP" --model-id qwen4-35b-a3b
-  else
-    resolve_ernie55_profile
-    check_wired_limit 90112
-    say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
-    say "Config:   port=$port cap=$P_CAP"
-    say "Override: pass --cap/--port or E5_* env vars"
-    export E5_CAP="$P_CAP"
-    cd "$ROOT"
-    exec "$py" server/ernie55_server.py \
-      --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP"
-  fi
+  case "$M_FAMILY" in
+    inkling2)
+      resolve_inkling2_profile
+      power="${OPT_POWER:-${INK_POWER:-auto}}"
+      say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
+      say "Config:   port=$port cap=$P_CAP lanes=$P_LANES side_cap=$P_SIDE_CAP ring_slack=$P_RING_SLACK power=$power idle_unload=${idle}s"
+      say "Override: pass --cap/--lanes/--side-cap/--port/--power/--idle-unload or INK_* env vars"
+      export INK_CAP="$P_CAP" INK_LANES="$P_LANES" INK_RING_SLACK="$P_RING_SLACK" INK_POWER="$power"
+      if [ "$P_SIDE_CAP" -gt 0 ]; then export INK_SIDE_CAP="$P_SIDE_CAP"; else unset INK_SIDE_CAP; fi
+      extra=""
+      if [ "$OPT_NO_ECO_DRAFT" -eq 1 ]; then extra="--no-eco-draft"; fi
+      cd "$ROOT"
+      # shellcheck disable=SC2086
+      exec "$py" "$M_SERVER" \
+        --pack "$pack" --engine "$M_BIN" --port "$port" \
+        --cap "$P_CAP" --lanes "$P_LANES" \
+        --power "$power" --idle-unload "$idle" $extra ;;
+    hy4)
+      resolve_hy4_profile
+      check_wired_limit 90112
+      say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
+      say "Config:   port=$port cap=$P_CAP mp=$P_MP side_lanes=$P_SIDE_LANES side_cap=$P_SIDE_CAP idle_unload=${idle}s"
+      say "Override: pass --cap/--lanes/--side-cap/--port/--idle-unload or HY4_* env vars"
+      export HY4_CAP="$P_CAP" HY4_MP="$P_MP" HY4_SIDE_LANES="$P_SIDE_LANES" HY4_SIDE_CAP="$P_SIDE_CAP"
+      cd "$ROOT"
+      exec "$py" "$M_SERVER" \
+        --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP" --idle-unload "$idle" ;;
+    qwen)
+      resolve_qwen4_profile
+      export_qwen4_env
+      say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
+      say "Config:   port=$port cap=$P_CAP lanes=$P_LANES idle_unload=${idle}s model_id=${M_MODEL_ID:-from pack}"
+      say "Override: pass --cap/--lanes/--side-cap/--port/--idle-unload or DANKATTN_* env vars"
+      set -- --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP" --idle-unload "$idle"
+      [ -n "$M_MODEL_ID" ] && set -- "$@" --model-id "$M_MODEL_ID"
+      cd "$ROOT"
+      exec "$py" "$M_SERVER" "$@" ;;
+    ernie55)
+      resolve_ernie55_profile
+      check_wired_limit 90112
+      say "Hardware: $chip (${ram} GB RAM) -> $P_TIER_NOTE"
+      say "Config:   port=$port cap=$P_CAP idle_unload=${idle}s"
+      say "Override: pass --cap/--port/--idle-unload or E5_* env vars"
+      export E5_CAP="$P_CAP"
+      cd "$ROOT"
+      exec "$py" "$M_SERVER" \
+        --pack "$pack" --engine "$M_BIN" --port "$port" --cap "$P_CAP" --idle-unload "$idle" ;;
+  esac
 }
 
 cmd_serve() {
-  [ $# -ge 1 ] || die "Usage: dankattn serve <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [start|stop|status|smoke|logs] [options]"
-  model_meta "$1"
-  shift
+  case "${1:-}" in
+    -*|""|start|stop|status|smoke|logs) model="$(pick_model_arg "")" || exit 1 ;;
+    *) model="$1"; shift ;;
+  esac
+  model_meta "$model"
 
   action="start"
   if [ $# -ge 1 ]; then
@@ -405,78 +453,97 @@ cmd_serve() {
   export PYTHON="$py"
 
   if [ "$action" = "logs" ]; then
-    if [ "$M_NAME" = "inkling2" ]; then
-      logfile="$ROOT/inkling2-server.log"
-    elif [ "$M_NAME" = "hy4" ]; then
-      logfile="$ROOT/hy4-server.log"
-    else
-      logfile="$ROOT/ernie55-server.log"
-    fi
-    [ -f "$logfile" ] || die "No log file yet at $logfile"
-    exec tail -n 80 -f "$logfile"
+    [ -f "$M_LOG" ] || die "No log file yet at $M_LOG"
+    exec tail -n 80 -f "$M_LOG"
   fi
 
-  if [ "$M_NAME" = "inkling2" ]; then
-    port="${OPT_PORT:-${INK_PORT:-$M_DEFAULT_PORT}}"
-    export INK_PORT="$port"
-    if [ "$action" = "start" ]; then
-      pack="$(find_pack "$OPT_PACK")"
-      [ -f "$pack/manifest.json" ] || die "Model pack not found at $pack. Download it first with:  dankattn pull inkling2"
-      ensure_binary
-      resolve_inkling2_profile
-      power="${OPT_POWER:-${INK_POWER:-auto}}"
-      idle="${OPT_IDLE_UNLOAD:-${DANKATTN_IDLE_UNLOAD:-0}}"
-      say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
-      say "Config:   port=$port cap=$P_CAP lanes=$P_LANES side_cap=$P_SIDE_CAP ring_slack=$P_RING_SLACK power=$power idle_unload=${idle}s"
-      export INK_PACK="$pack" INK_CAP="$P_CAP" INK_LANES="$P_LANES" INK_RING_SLACK="$P_RING_SLACK"
-      export INK_POWER="$power" DANKATTN_IDLE_UNLOAD="$idle"
-      if [ "$P_SIDE_CAP" -gt 0 ]; then export INK_SIDE_CAP="$P_SIDE_CAP"; else unset INK_SIDE_CAP; fi
-      if [ "$OPT_NO_ECO_DRAFT" -eq 1 ]; then export INK_ECO_DRAFT=0; fi
-    fi
-    exec sh "$ROOT/server/inkling2_serve.sh" "$action"
-  elif [ "$M_NAME" = "hy4" ]; then
-    port="${OPT_PORT:-${HY4_PORT:-$M_DEFAULT_PORT}}"
-    export HY4_PORT="$port"
-    if [ "$action" = "start" ]; then
-      pack="$(find_pack "$OPT_PACK")"
-      [ -f "$pack/manifest.json" ] || die "Model pack not found at $pack. Download it first with:  dankattn pull hy4"
-      ensure_binary
-      resolve_hy4_profile
-      check_wired_limit 90112
-      idle="${OPT_IDLE_UNLOAD:-${DANKATTN_IDLE_UNLOAD:-0}}"
-      say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
-      say "Config:   port=$port cap=$P_CAP mp=$P_MP side_lanes=$P_SIDE_LANES side_cap=$P_SIDE_CAP idle_unload=${idle}s"
-      export HY4_PACK="$pack" HY4_CAP="$P_CAP" HY4_MP="$P_MP" HY4_SIDE_LANES="$P_SIDE_LANES" HY4_SIDE_CAP="$P_SIDE_CAP" DANKATTN_IDLE_UNLOAD="$idle"
-    fi
-    exec sh "$ROOT/hy4/serve_hy4.sh" "$action"
-  elif [ "$M_NAME" = "qwen4-35b" ] || [ "$M_NAME" = "qwen4-35b-w8" ]; then
-    port="${OPT_PORT:-${OPUS_PORT:-$M_DEFAULT_PORT}}"
-    export OPUS_PORT="$port"
-    if [ "$action" = "start" ]; then
-      pack="$(find_pack "$OPT_PACK")"
-      [ -f "$pack/manifest.json" ] || die "Model pack not found at $pack. Download it first with:  dankattn pull $M_NAME"
-      ensure_binary
-      resolve_qwen4_profile
-      say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
-      say "Config:   port=$port cap=$P_CAP model_id=qwen4-35b-a3b"
-      export OPUS_PACK="$pack" OPUS_CAP="$P_CAP" OPUS_KV8="${OPUS_KV8:-1}" OPUS_MODEL_ID="qwen4-35b-a3b"
-    fi
-    exec sh "$ROOT/server/dankattn_serve.sh" "$action"
-  else
-    port="${OPT_PORT:-${E5_PORT:-$M_DEFAULT_PORT}}"
-    export E5_PORT="$port"
-    if [ "$action" = "start" ]; then
-      pack="$(find_pack "$OPT_PACK")"
-      [ -f "$pack/manifest.json" ] || die "Model pack not found at $pack. Download it first with:  dankattn pull ernie55"
-      ensure_binary
-      resolve_ernie55_profile
-      check_wired_limit 90112
-      say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
-      say "Config:   port=$port cap=$P_CAP"
-      export E5_PACK="$pack" E5_CAP="$P_CAP"
-    fi
-    exec sh "$ROOT/server/ernie55_serve.sh" "$action"
+  if [ "$action" = "start" ]; then
+    pack="$(find_pack "$OPT_PACK")"
+    ensure_pack "$pack"
+    ensure_binary
   fi
+  idle="${OPT_IDLE_UNLOAD:-${DANKATTN_IDLE_UNLOAD:-0}}"
+
+  case "$M_FAMILY" in
+    inkling2)
+      port="${OPT_PORT:-${INK_PORT:-$M_DEFAULT_PORT}}"
+      export INK_PORT="$port"
+      if [ "$action" = "start" ]; then
+        resolve_inkling2_profile
+        power="${OPT_POWER:-${INK_POWER:-auto}}"
+        say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
+        say "Config:   port=$port cap=$P_CAP lanes=$P_LANES side_cap=$P_SIDE_CAP ring_slack=$P_RING_SLACK power=$power idle_unload=${idle}s"
+        export INK_PACK="$pack" INK_CAP="$P_CAP" INK_LANES="$P_LANES" INK_RING_SLACK="$P_RING_SLACK"
+        export INK_POWER="$power" DANKATTN_IDLE_UNLOAD="$idle"
+        if [ "$P_SIDE_CAP" -gt 0 ]; then export INK_SIDE_CAP="$P_SIDE_CAP"; else unset INK_SIDE_CAP; fi
+        if [ "$OPT_NO_ECO_DRAFT" -eq 1 ]; then export INK_ECO_DRAFT=0; fi
+      fi
+      exec sh "$ROOT/server/inkling2_serve.sh" "$action" ;;
+    hy4)
+      port="${OPT_PORT:-${HY4_PORT:-$M_DEFAULT_PORT}}"
+      export HY4_PORT="$port"
+      if [ "$action" = "start" ]; then
+        resolve_hy4_profile
+        check_wired_limit 90112
+        say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
+        say "Config:   port=$port cap=$P_CAP mp=$P_MP side_lanes=$P_SIDE_LANES side_cap=$P_SIDE_CAP idle_unload=${idle}s"
+        export HY4_PACK="$pack" HY4_CAP="$P_CAP" HY4_MP="$P_MP" HY4_SIDE_LANES="$P_SIDE_LANES" HY4_SIDE_CAP="$P_SIDE_CAP" DANKATTN_IDLE_UNLOAD="$idle"
+      fi
+      exec sh "$ROOT/hy4/serve_hy4.sh" "$action" ;;
+    qwen)
+      port="${OPT_PORT:-${DANKATTN_PORT:-${OPUS_PORT:-$M_DEFAULT_PORT}}}"
+      export DANKATTN_PORT="$port" DANKATTN_LOG="$M_LOG" DANKATTN_IDLE_UNLOAD="$idle"
+      [ -n "$M_MODEL_ID" ] && export DANKATTN_MODEL_ID="$M_MODEL_ID"
+      if [ "$action" = "start" ]; then
+        resolve_qwen4_profile
+        export_qwen4_env
+        say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
+        say "Config:   port=$port cap=$P_CAP lanes=$P_LANES idle_unload=${idle}s model_id=${M_MODEL_ID:-from pack}"
+        export DANKATTN_PACK="$pack"
+      fi
+      exec sh "$ROOT/server/dankattn_serve.sh" "$action" ;;
+    ernie55)
+      port="${OPT_PORT:-${E5_PORT:-$M_DEFAULT_PORT}}"
+      export E5_PORT="$port"
+      if [ "$action" = "start" ]; then
+        resolve_ernie55_profile
+        check_wired_limit 90112
+        say "Hardware: $(detect_chip) ($(detect_ram_gb) GB RAM) -> $P_TIER_NOTE"
+        say "Config:   port=$port cap=$P_CAP"
+        export E5_PACK="$pack" E5_CAP="$P_CAP"
+      fi
+      exec sh "$ROOT/server/ernie55_serve.sh" "$action" ;;
+  esac
+}
+
+model_status() {
+  # One line per supported model: installed or not, and the auto-sized profile for this Mac
+  ram="$(detect_ram_gb)"
+  OPT_CAP=""; OPT_LANES=""; OPT_SIDE_CAP=""
+  for m in $MODELS; do
+    model_meta "$m"
+    p="$(find_pack "")"
+    if [ -f "$p/manifest.json" ]; then st="installed ($p)"; else st="not downloaded (run: dankattn pull $M_NAME)"; fi
+    printf '  %-13s: %s\n' "$M_NAME" "$st"
+    case "$M_FAMILY" in
+      qwen)     resolve_qwen4_profile ;;
+      inkling2) resolve_inkling2_profile ;;
+      hy4)      resolve_hy4_profile 2>/dev/null ;;
+      ernie55)  resolve_ernie55_profile 2>/dev/null ;;
+    esac
+    if [ "$M_FAMILY" = hy4 ] || [ "$M_FAMILY" = ernie55 ]; then
+      if [ "$ram" -gt 0 ] && [ "$ram" -lt 96 ]; then P_TIER_NOTE="requires 96 GB+ unified memory (detected ${ram} GB)"; fi
+    fi
+    echo "    -> $P_TIER_NOTE"
+  done
+  for n in $(other_packs); do
+    printf '  %-13s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
+  done
+}
+
+cmd_models() {
+  echo "Models (dankattn run <name>; a pack directory works too):"
+  model_status
 }
 
 cmd_doctor() {
@@ -525,36 +592,7 @@ cmd_doctor() {
 
   echo ""
   echo "Model Packs & Auto-Sized Profiles:"
-  OPT_CAP=""; OPT_LANES=""; OPT_SIDE_CAP=""
-
-  model_meta inkling2
-  ink_pack="$(find_pack "")"
-  resolve_inkling2_profile
-  if [ -f "$ink_pack/manifest.json" ]; then ink_status="installed ($ink_pack)"; else ink_status="not downloaded (run: dankattn pull inkling2)"; fi
-  echo "  inkling2     : $ink_status"
-  echo "    -> $P_TIER_NOTE"
-
-  model_meta hy4
-  hy4_pack="$(find_pack "")"
-  resolve_hy4_profile
-  if [ -f "$hy4_pack/manifest.json" ]; then hy4_status="installed ($hy4_pack)"; else hy4_status="not downloaded (run: dankattn pull hy4)"; fi
-  echo "  hy4          : $hy4_status"
-  if [ "$ram" -gt 0 ] && [ "$ram" -lt 96 ]; then
-    echo "    -> requires 96 GB+ unified memory (detected ${ram} GB)"
-  else
-    echo "    -> $P_TIER_NOTE"
-  fi
-
-  model_meta ernie55
-  e5_pack="$(find_pack "")"
-  resolve_ernie55_profile
-  if [ -f "$e5_pack/manifest.json" ]; then e5_status="installed ($e5_pack)"; else e5_status="not downloaded (run: dankattn pull ernie55)"; fi
-  echo "  ernie55      : $e5_status"
-  if [ "$ram" -gt 0 ] && [ "$ram" -lt 96 ]; then
-    echo "    -> requires 96 GB+ unified memory (detected ${ram} GB)"
-  else
-    echo "    -> $P_TIER_NOTE"
-  fi
+  model_status
 }
 
 cmd_router() {
@@ -586,21 +624,24 @@ cmd_help() {
 DankAttn — Native Metal 4 LLM inference engine for Apple Silicon
 
 Usage:
-  dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [--dir <path>]
-      Download pre-packed weights from Hugging Face.
+  dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55|org/repo> [--dir <path>]
+      Download pre-packed weights from Hugging Face (org/repo: any DankAttn pack repo, saved under models/).
 
-  dankattn run <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [options]
+  dankattn run [<model>|<pack dir>] [options]
       Run the OpenAI-compatible server in the foreground (Ctrl-C to stop).
-      Pass --pull to download the model automatically if missing.
+      With no model, runs the one installed model. Pass --pull to download the model if missing.
 
-  dankattn serve <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55> [start|stop|status|smoke|logs] [options]
-      Manage the OpenAI-compatible server in the background (default: start).
+  dankattn serve [<model>|<pack dir>] [start|stop|status|smoke|logs] [options]
+      Manage the OpenAI-compatible server in the background (default: start; no model: the one installed).
+
+  dankattn models
+      List the supported models, which are installed, and the profile each gets on this Mac.
 
   dankattn router [--port 8340] [--models-dir <dir>] [--idle-unload <sec>] [options]
       Run the single-port multi-model router (auto-switches RAM-exclusive packs on demand).
 
-  dankattn update [inkling2|hy4|ernie55|all]
-      Pull the latest DankAttn release and rebuild installed binaries (~4s).
+  dankattn update [qwen4|inkling2|hy4|ernie55|all]
+      Pull the latest DankAttn release and rebuild installed binaries.
 
   dankattn doctor
       Inspect hardware, wired memory limit, toolchain, packs, and auto-sized profiles.
@@ -610,18 +651,18 @@ Usage:
 
 Options for run / serve:
   --pack <dir>           Path to model pack directory
-  --port <port>          HTTP port (default: 8342 inkling2, 8341 hy4, 8343 ernie55)
+  --port <port>          HTTP port (default: 8344 qwen4, 8342 inkling2, 8341 hy4, 8343 ernie55)
   --cap <tokens>         Main slot context capacity (overrides auto-size)
-  --lanes <n>            Concurrent lanes / side lanes (overrides auto-size)
-  --side-cap <tokens>    Side-lane suffix capacity (overrides auto-size)
+  --lanes <n>            Concurrent lanes / side lanes (qwen4: off unless set)
+  --side-cap <tokens>    Context of each lane / side lane (overrides auto-size)
   --power <mode>         auto | performance | eco (inkling2, default: auto)
-  --idle-unload <sec>    Unload engine after N idle seconds; wakes via pcache (inkling2, hy4)
+  --idle-unload <sec>    Unload the engine after N idle seconds, restart on the next request
   --allow-host <host>    Allow additional Host/Origin header (for reverse proxies; repeatable; env DANKATTN_ALLOW_HOSTS)
   --api-key <key>        Require Authorization: Bearer <key> on API routes (env DANKATTN_API_KEY)
   --no-eco-draft         Keep speed-maximizing DSpark drafts on battery (inkling2)
-  --pull                 Auto-download model if missing (run only)
+  --pull                 Download the model if missing
 
-Explicit flags and INK_* / HY4_* / E5_* environment variables always override auto-sized defaults.
+Explicit flags and DANKATTN_* (qwen4) / INK_* / HY4_* / E5_* environment variables override auto-sized defaults.
 EOF
 }
 
@@ -632,6 +673,7 @@ case "$cmd" in
   pull)              cmd_pull "$@" ;;
   run)               cmd_run "$@" ;;
   serve)             cmd_serve "$@" ;;
+  models|list)       cmd_models ;;
   router)            cmd_router "$@" ;;
   update)            exec sh "$ROOT/update.sh" "$@" ;;
   doctor)            cmd_doctor ;;

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Easier to run
+- **`dankattn run <pack dir>`** runs any DankAttn pack; the engine comes from the pack's `manifest.json`. `dankattn pull <org>/<repo>` downloads any pack repo into `models/<repo>`, after which `dankattn run <repo>` works, so a new pack can be served before the CLI knows its name. With one model installed, `dankattn run` needs no name.
+- **`dankattn models`** lists the supported models, which are installed, and the profile each gets on this Mac; `doctor` shows the same and now includes Qwen4.
+- **`dankattn serve qwen4-35b` fixed:** it served under the model id `qwen38-flash-next`, ignored `--lanes`, and `serve qwen4-35b logs` showed ERNIE's log. It now runs the same profile as `dankattn run`, with its own log.
+- **`--lanes N` for Qwen4** serves N concurrent requests beside the main slot (off by default, as before).
+- **`--idle-unload` for Qwen4 and ERNIE** (Inkling-2-Mini and Hy4 had it): the engine stops after N idle seconds and restarts on the next request.
+- **Multi-model router:** serves Qwen4 W4 and W8, and proxies requests again: since the router landed, every request through it failed (`urlopen` got its timeout as the request body).
+- **Model id from the pack:** the Qwen4 front end names the model after the checkpoint the pack came from (`qwen4-35b-a3b`), not `qwen38-flash-next`. `--model-id` still overrides it.
+- The installer recommends Qwen4-35B-A3B as the first model, matching the README.
+
+### Renamed: `OPUS_*` is now `DANKATTN_*`
+The Qwen engine's settings carried the engine's first name. They are now `DANKATTN_*` (`DANKATTN_KV8`, `DANKATTN_LANES`, `DANKATTN_DF2_GUMBEL`, ...); the old `OPUS_*` names keep working, and the engine prints one line naming the ones it read. Also renamed: the build target `qwen4` (`flash` and `opus` still work), `-DDANKATTN_MP` (`-DOPUS_MP` still works), the engine's log prefix (`dankattn:`), and the converter's settings (`DANKATTN_EXPERT_GS`, ...). Unchanged on purpose: the pack format ids `opus-pack-v0` / `opus-hy4-pack-v0` in published packs, and the `'OPUS'`/`'OPCX'` frame tags between front end and engine.
+
+### Cleanup
+- Removed: 7 ERNIE kernels nothing dispatched, the ERNIE CLI's unused CPU sampler and other unused helpers, `tests/exact.sh` (its mini packs no longer exist; `tests/qwen4.sh` runs the same checks), and the bf16-KV golden hash of the retired Flash-Next pack.
+- `tests/gate.sh` works out of the box on the published W4 pack (`DANKATTN_PACK=<pack> sh tests/gate.sh`): it defaulted to paths from the first engine, and its `ptest` check could not pass since the fast prefill landed, so the gate always failed. `ptest` is now reported as information (`PTEST_STRICT=1` counts it).
+- The `tools/*bench.py` scripts read the API's `usage.dankattn` again (they read `usage.opus`, gone since the rename).
+- The Qwen4 serve scripts are one script (`server/dankattn_serve.sh`) plus profiles (`qwen4_serve.sh`, `dankattn_main_serve.sh`); `stop` only stops the server on its own port.
+- The converter records the checkpoint it read (from a Hugging Face cache path or the directory name) instead of defaulting to Qwen3.8-Flash-Next.
+
 ## v2026.12.05
 
 Everything since [v2026.12.04.1](https://github.com/Dankpaws/DankAttn/releases/tag/v2026.12.04.1), including the untagged Qwen4 front-end, constrained-decoding and long-context work already on `main`.
