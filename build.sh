@@ -38,7 +38,7 @@ target="${1:-all}"
 # Legacy compatibility: `sh build.sh build/dankattn [flags...]`
 case "$target" in
   */*)
-    build_one "$target" "$@" engine/model.mm engine/ngram.mm engine/main.mm $FRAMEWORKS
+    build_one "$target" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
     exit 0
     ;;
 esac
@@ -56,7 +56,7 @@ case "$target" in
     build_one "build/dankattn-hy4"      "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
     build_one "build/dankattn-inkling2" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $FRAMEWORKS -framework IOKit
     build_one "build/dankattn-ernie55"  "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
-    build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/main.mm $FRAMEWORKS
+    build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
     ;;
   hy4)
     build_one "${out:-build/dankattn-hy4}" "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
@@ -68,7 +68,7 @@ case "$target" in
     build_one "${out:-build/dankattn-ernie55}" "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
     ;;
   qwen4|flash|opus)
-    build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/main.mm $FRAMEWORKS
+    build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
     ;;
   bench)
     build_one "build/quant_test"    "$@" bench/quant_test.mm $FRAMEWORKS

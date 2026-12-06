@@ -3,6 +3,7 @@
 //   dankattn <pack> score <ids.bin> <logits_out.f16>   all-position logits (f16) for fidelity checks
 //   dankattn <pack> gen <ids.bin> <n>                    prefill in 16-row steps, then greedy decode
 #include "model.h"
+#include "qvision.h"
 #include "core/cli.h"
 #include <chrono>
 #include <memory>
@@ -25,6 +26,52 @@ int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: dankattn <pack> score|gen|spec|vtest|prof|serve ...\n"); return 2; }
     std::string mode = argv[2];
     if (mode == "serve") return serve::main(argc, argv);
+    if (mode == "vtower") {
+      // dankattn <vision dir> vtower <golden.bin> [reps]: the Metal vision tower alone (no text pack) against
+      // qwen4/ref/vision_golden.py's f32 BF16 reference and its W8 arm (the pack's own weights)
+      mtl::Ctx C;
+      qwen::QVision v;
+      if (!v.load(C, argv[1])) { fprintf(stderr, "no vision sub-pack in %s\n", argv[1]); return 1; }
+      std::string g = mtl::slurp(argv[3]);
+      if (g.size() < 20 || g.compare(0, 4, "QVG1")) { fprintf(stderr, "bad golden\n"); return 1; }
+      uint32_t hd4[4];
+      memcpy(hd4, g.data() + 4, 16);
+      const uint32_t T = hd4[0], h = hd4[1], w = hd4[2], oh = hd4[3];
+      const size_t n = size_t(T) * h * w, mo = n / 4;
+      if (oh != v.out_H || g.size() != 20 + n * v.patch_dim() * 2 + 2 * mo * oh * 4) { fprintf(stderr, "golden size mismatch\n"); return 1; }
+      const uint16_t* pix = (const uint16_t*)(g.data() + 20);
+      const float* ref = (const float*)(g.data() + 20 + n * v.patch_dim() * 2);
+      const float* w8 = ref + mo * oh;
+      const int reps = argc > 4 ? atoi(argv[4]) : 3;
+      std::vector<float> out;
+      double best = 1e30;
+      for (int r = 0; r < reps; r++) {
+        double ms = 0;
+        auto o = v.encode(pix, T, h, w, &ms);
+        if (r && o != out) { fprintf(stderr, "vtower: run %d differs from run 0 (nondeterministic)\n", r); return 1; }
+        out = std::move(o);
+        best = std::min(best, ms);
+      }
+      auto cmp = [&](const char* name, const float* b) {
+        double dd = 0, bb = 0, cmin = 1, csum = 0, mx = 0;
+        for (size_t i = 0; i < mo; i++) {
+          double d2 = 0, a2 = 0, b2 = 0, ab = 0;
+          for (uint32_t c = 0; c < oh; c++) {
+            const double a = out[i * oh + c], x = b[i * oh + c];
+            d2 += (a - x) * (a - x); a2 += a * a; b2 += x * x; ab += a * x;
+            mx = std::max(mx, std::fabs(a - x));
+          }
+          dd += d2; bb += b2;
+          const double cs = ab / std::sqrt(a2 * b2 + 1e-30);
+          cmin = std::min(cmin, cs); csum += cs;
+        }
+        printf("vs %-14s rel_err %.3e  cos mean %.6f min %.6f  max|d| %.3e\n", name, std::sqrt(dd / bb), csum / mo, cmin, mx);
+      };
+      printf("vtower: grid %ux%ux%u -> %zu tokens, %.2f ms GPU (best of %d), deterministic over %d runs\n", T, h, w, mo, best, reps, reps);
+      cmp("f32 BF16 ref", ref);
+      cmp("W8 ref arm", w8);
+      return 0;
+    }
     auto ids = read_ids(argv[3]);
     qwen::Model m(argv[1], getenv("DANKATTN_CLI_CAP") ? atoi(getenv("DANKATTN_CLI_CAP")) : 32768);
     if (mode == "score") {
