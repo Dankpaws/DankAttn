@@ -1729,7 +1729,8 @@ void Model::df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms) {
   if (ms) *ms = t;
 }
 
-void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc) {
+void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc,
+                             uint32_t pos_off) {
   const uint32_t B = df2_block;
   if (!gpu_acc) {
     uint32_t* idp = (uint32_t*)df2_ids.contents;
@@ -1795,7 +1796,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     mm(rc, "df2.qkv", dl.qkv, df2_frag, df2_qkv, B);
-    struct { uint32_t nh, nkv, hd, pos0; float eps, rope_theta; uint32_t use_acc; } qa{df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_eps, df2_rope_theta, use_acc};
+    struct { uint32_t nh, nkv, hd, pos0; float eps, rope_theta; uint32_t use_acc; } qa{df2_nh, df2_nkv, df2_hd, df2_ctx_pos + pos_off, df2_eps, df2_rope_theta, use_acc};
     e = rc.op("df2.qkv_r");
     {
       const id<MTLBuffer> bufs[8] = {df2_qkv, dl.q_norm.b, dl.k_norm.b, df2_Q, df2_K_blk, df2_V_blk, nil, acc_buf};
@@ -1926,7 +1927,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     // target's logits: on 110 SPEED-Bench prompts at T=1 (2026-12-05) 1.25-2.0 all beat 1.0, 1.5 gave 2.59 -> 2.74 tok/round
     static const float sel_scale = getenv("OPUS_DF2_SEL_SCALE") ? float(atof(getenv("OPUS_DF2_SEL_SCALE"))) : 1.5f;
     struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint32_t coupled; float scale; uint32_t use_acc; } sa{
-        gamma, anchor_tok, df2_ctx_pos + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale, use_acc};
+        gamma, anchor_tok, df2_ctx_pos + pos_off + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale, use_acc};
     e = rc.op("df2.sel");
     {
       const id<MTLBuffer> bufs[9] = {df2_tv, df2_ti, df2_hsel, df2_sel_pred_cb.b, df2_sel_succ_cb.b, amax_i, nil, df2_sel_dbg, acc_buf};
@@ -2169,6 +2170,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   } loop_wall{st, loop_t0};
   static const bool LK_ON = !(getenv("OPUS_LK") && atoi(getenv("OPUS_LK")) == 0);
   static const bool DF2_SCHED = !(getenv("OPUS_DF2_SCHED") && atoi(getenv("OPUS_DF2_SCHED")) == 0);
+  static const bool DF2_CHAIN = !(getenv("OPUS_DF2_CHAIN") && atoi(getenv("OPUS_DF2_CHAIN")) == 0);
+  static const double DF2_CHAIN_TH = getenv("OPUS_DF2_CHAIN_TH") ? atof(getenv("OPUS_DF2_CHAIN_TH")) : 0.55;
   float dprob[16] = {};      // this round's DFlash2 selector probability per draft position
   double draft_ms_last = 0;  // this round's draft GPU ms (realised throughput for the scheduler)
   static const double PMIN = getenv("OPUS_PMIN") ? atof(getenv("OPUS_PMIN")) : 0.15;
@@ -2338,7 +2341,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           commit_overlap = false;
         }
         encode_df2_draft(rc, x, K);
-        const double dms = finish(rc, dprof_n ? &dprof : nullptr);
+        double dms = finish(rc, dprof_n ? &dprof : nullptr);
         if (dprof_n && ++dprof_rounds % dprof_n == 0) {
           std::vector<std::pair<double, std::string>> v;
           double tot = 0;
@@ -2349,7 +2352,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           fprintf(stderr, "\n");
         }
         first = false;
-        if (st) st->draft_ms += dms;
         const uint32_t* dd = (const uint32_t*)amax_i.contents;
         d.assign(dd, dd + K);
         Keff = K;
@@ -2363,8 +2365,36 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             dprob[p] = expf(s[uint32_t(s[16])] - mx) / z;
           }
           Keff = df2_sched.choose(dprob, K);
+          if (DF2_CHAIN && Keff == K && EMAX > K) {
+            double P_surv = 1.0;
+            bool stop_seen = false;
+            for (uint32_t p = 0; p < K; p++) {
+              P_surv *= df2_sched.q[std::min<uint32_t>(p, 3)][Df2Sched::bin(dprob[p])];
+              stop_seen |= is_stop(d[p]);
+            }
+            if (!stop_seen && P_surv >= DF2_CHAIN_TH) {
+              const uint32_t K2 = std::min<uint32_t>(df2_block - 1u, EMAX - K);
+              Rec rc2;
+              begin(rc2, nullptr);
+              encode_df2_draft(rc2, d[K - 1], K2, nil, K);
+              dms += finish(rc2, nullptr);
+              const uint32_t* dd2 = (const uint32_t*)amax_i.contents;
+              for (uint32_t p = 0; p < K2; p++) d.push_back(dd2[p]);
+              for (uint32_t p = 0; p < K2; p++) {
+                const float* s = sd + p * 17;
+                float mx = -1e30f, z = 0.0f;
+                for (int k = 0; k < 16; k++) mx = std::max(mx, s[k]);
+                for (int k = 0; k < 16; k++) z += expf(s[k] - mx);
+                dprob[K + p] = 0.85f * (expf(s[uint32_t(s[16])] - mx) / z);
+              }
+              K += K2;
+              Keff = df2_sched.choose(dprob, K);
+              if (st) st->ext_batches++;
+            }
+          }
           draft_ms_last = dms;
         }
+        if (st) st->draft_ms += dms;
         appended = K - 1;
         if (st) st->drafts_made += K;
       }
@@ -2654,6 +2684,36 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         }
         pre_Keff = df2_sched.choose(pre_dprob, K_next);
         draft_ms_last = dms;
+        const uint32_t EMAX_next = std::min<uint32_t>(MAXM - 1, max_new - n - 1);
+        if (DF2_CHAIN && pre_Keff == K_next && EMAX_next > K_next) {
+          double P_surv = 1.0;
+          bool stop_seen = false;
+          for (uint32_t p = 0; p < K_next; p++) {
+            P_surv *= df2_sched.q[std::min<uint32_t>(p, 3)][Df2Sched::bin(pre_dprob[p])];
+            stop_seen |= is_stop(pre_d[p]);
+          }
+          if (!stop_seen && P_surv >= DF2_CHAIN_TH) {
+            const uint32_t K2 = std::min<uint32_t>(df2_block - 1u, EMAX_next - K_next);
+            Rec rc2;
+            begin(rc2, nullptr);
+            encode_df2_draft(rc2, pre_d[K_next - 1], K2, nil, K_next);
+            const double dms2 = finish(rc2, nullptr);
+            if (st) st->draft_ms += dms2;
+            const uint32_t* dd2 = (const uint32_t*)amax_i.contents;
+            for (uint32_t p = 0; p < K2; p++) pre_d.push_back(dd2[p]);
+            for (uint32_t p = 0; p < K2; p++) {
+              const float* s = sd + p * 17;
+              float mx = -1e30f, z = 0.0f;
+              for (int k = 0; k < 16; k++) mx = std::max(mx, s[k]);
+              for (int k = 0; k < 16; k++) z += expf(s[k] - mx);
+              pre_dprob[K_next + p] = 0.85f * (expf(s[uint32_t(s[16])] - mx) / z);
+            }
+            pre_K = K_next + K2;
+            pre_Keff = df2_sched.choose(pre_dprob, pre_K);
+            draft_ms_last = dms + dms2;
+            if (st) st->ext_batches++;
+          }
+        }
       }
       have_draft = true;
       continue;

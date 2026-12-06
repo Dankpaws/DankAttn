@@ -351,7 +351,8 @@ struct Model {
   uint64_t df2_acc_val = 0;
   Df2Sched df2_sched;
   void encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0, id<MTLBuffer> gpu_acc = nil);
-  void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc = nil);
+  void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc = nil,
+                        uint32_t pos_off = 0);
   void df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms = nullptr);
   Layer mtp;
   Lin mtp_mix_dn, mtp_mix_up, mtp_fc_emb, mtp_fc_hid, mtp_head;  // mtp_head: draft-only 4-bit lm_head
