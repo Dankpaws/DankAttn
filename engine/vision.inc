@@ -60,18 +60,11 @@ void Model::vis_prepare(uint32_t p0, uint32_t M) {
     if (a >= b) continue;
     if (!vision) mtl::die("forward: image rows but no vision tower");
     if (!s.emb) {
-      if (!s.pix) mtl::die("forward: image rows to prefill but the request carried no pixels for them");
-      // 768-wide frame patches (c, y, x) -> the tower's (c, t, y, x) with both temporal slices the same
-      // frame, which is what the HF processor does for a still image
-      const uint32_t rows = 4u * s.n, P = 768, Q = vision->patch_dim(), tps = vision->tps;
-      if (Q != P * tps) mtl::die("vision: patch_dim != 768 * temporal_patch_size");
-      std::vector<uint16_t> px(size_t(rows) * Q);
-      for (uint32_t r = 0; r < rows; r++)
-        for (uint32_t c = 0; c < 3; c++)
-          for (uint32_t t = 0; t < tps; t++)
-            memcpy(&px[size_t(r) * Q + (c * tps + t) * 256], s.pix + size_t(r) * P + c * 256, 256 * 2);
+      if (!s.pix) throw std::runtime_error("forward: image rows to prefill but the request carried no pixels for them");
       double ms = 0;
-      auto f = vision->encode(px.data(), 1, 2 * s.hm, 2 * s.wm, &ms);
+      std::string verr;
+      auto f = vision->encode(s.pix, 1, 2 * s.hm, 2 * s.wm, &ms, /*still_frame=*/true, &verr);
+      if (!verr.empty()) throw std::runtime_error(verr);
       vis_ms += ms;
       auto e = std::make_shared<std::vector<uint16_t>>(size_t(s.n) * H);
       for (size_t i = 0; i < e->size(); i++) {  // f32 -> bf16, round to nearest even (torch .to(bfloat16))

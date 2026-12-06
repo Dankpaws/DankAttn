@@ -116,16 +116,53 @@ else:
 VISION = QWEN4 is not None and os.path.exists(os.path.join(args.pack, "vision", "manifest.json")) and \
     os.environ.get("DANKATTN_VISION", "1") != "0"
 if VISION:
-    from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image_qwen
+    from vision_preproc import MAX_IMAGES, extract_image_specs, preprocess_images_qwen
     IMAGE_PAD_ID = tok.token_to_id("<|image_pad|>")
+    VIDEO_PAD_ID = tok.token_to_id("<|video_pad|>")
+
+
+def encode_with_vision(body):
+    """Request body -> (prompt ids, starts inside thinking, vision_imgs or None).
+
+    Expands <|image_pad|> runs using the exact normalized/reordered messages rendered by Qwen4ChatEncoder,
+    so /v1/chat/completions, /tokenize, and /v1/messages/count_tokens all agree on token counts and order."""
+    if QWEN4 is None:
+        prompt = render(body)
+        return tok.encode(prompt, add_special_tokens=False).ids, prompt.rstrip().endswith("<think>"), None
+    ids, thinking, norm_msgs = QWEN4.encode_with_messages(body, keep_vision=VISION)
+    if not VISION:
+        return ids, thinking, None
+    if VIDEO_PAD_ID is not None and VIDEO_PAD_ID in ids:
+        raise BadRequest("video input is not supported yet; pass still images instead")
+    if IMAGE_PAD_ID not in ids:
+        return ids, thinking, None
+    try:
+        specs = extract_image_specs(norm_msgs)
+    except ValueError as e:
+        raise BadRequest(str(e))
+    if len(specs) > MAX_IMAGES:
+        raise BadRequest(f"too many images ({len(specs)} > {MAX_IMAGES})")
+    if ids.count(IMAGE_PAD_ID) != len(specs):
+        raise BadRequest(f"image placeholder mismatch: encoder emitted {ids.count(IMAGE_PAD_ID)}, request had {len(specs)}")
+    try:
+        vision_imgs = preprocess_images_qwen(specs, allow_local_media=args.allow_local_media)
+    except Exception as e:
+        raise BadRequest(f"image preprocessing failed: {e}")
+    out, k = [], 0
+    for t in ids:
+        if t == IMAGE_PAD_ID:
+            vision_imgs[k]["tok_off"] = len(out)
+            out.extend([IMAGE_PAD_ID] * vision_imgs[k]["n_tokens"])
+            k += 1
+        else:
+            out.append(t)
+    return out, thinking, vision_imgs
 
 
 def encode(body):
     """Request body -> (prompt ids, whether generation starts inside a thinking block)."""
-    if QWEN4 is not None:
-        return QWEN4.encode(body, keep_vision=VISION)
-    prompt = render(body)
-    return tok.encode(prompt, add_special_tokens=False).ids, prompt.rstrip().endswith("<think>")
+    ids, thinking, _ = encode_with_vision(body)
+    return ids, thinking
 
 
 def render(body):
@@ -198,36 +235,11 @@ async def chat(request: Request):
     except BadRequest as e:
         return bad_request(str(e))
     try:
-        ids, thinking = await asyncio.to_thread(encode, body)
+        ids, thinking, vision_imgs = await asyncio.to_thread(encode_with_vision, body)
     except BadRequest as e:
         return bad_request(str(e))
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
-    vision_imgs = None
-    if VISION and IMAGE_PAD_ID in ids:
-        # one <|image_pad|> per image from the encoder, in message order; each becomes the image's token run
-        try:
-            urls = extract_image_urls(body["messages"])
-        except ValueError as e:
-            return bad_request(str(e))
-        if len(urls) > MAX_IMAGES:
-            return bad_request(f"too many images ({len(urls)} > {MAX_IMAGES})")
-        if ids.count(IMAGE_PAD_ID) != len(urls):
-            return bad_request(f"image placeholder mismatch: encoder emitted {ids.count(IMAGE_PAD_ID)}, request had {len(urls)}")
-        try:
-            vision_imgs = await asyncio.to_thread(
-                lambda: [preprocess_image_qwen(u, allow_local_media=args.allow_local_media) for u in urls])
-        except Exception as e:
-            return bad_request(f"image preprocessing failed: {e}")
-        out, k = [], 0
-        for t in ids:
-            if t == IMAGE_PAD_ID:
-                vision_imgs[k]["tok_off"] = len(out)
-                out.extend([IMAGE_PAD_ID] * vision_imgs[k]["n_tokens"])
-                k += 1
-            else:
-                out.append(t)
-        ids = out
     eff_tools, use_tools, _, _ = effective_tools(body)
     parse_stream_options(body)  # validates stream_options (raises BadRequest)
     spec = not args.no_spec

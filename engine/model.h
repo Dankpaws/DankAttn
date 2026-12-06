@@ -5,6 +5,7 @@
 #include "mtl.h"
 #include "qvision.h"
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <functional>

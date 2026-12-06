@@ -95,18 +95,27 @@ class Qwen4Prompt:
         self.tok = SegmentTokenizer(tokenizer_json)
         self.enc = Qwen4ChatEncoder(self.tok)
 
+    def encode_with_messages(self, body: dict, keep_vision: bool = False) -> tuple[list[int], bool, list[dict]]:
+        """Request body -> (prompt ids, starts inside thinking, normalized/reordered messages).
+
+        The returned message list is the exact view rendered by Qwen4ChatEncoder (including tool-result
+        reordering), so media extraction stays aligned with emitted <|image_pad|> placeholders."""
+        enable, effort, preserve = thinking_controls(body)
+        msgs = normalize_messages(body, keep_vision=keep_vision)
+        tools, _, _, _ = effective_tools(body)
+        try:
+            norm_msgs = self.enc.normalize_messages(msgs, preserve_thinking=preserve)
+            segs = self.enc.encode(norm_msgs, tools, add_generation_prompt=True, enable_thinking=enable,
+                                   reasoning_effort=effort, preserve_thinking=preserve)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise BadRequest(f"messages: {e}")
+        thinking = Qwen4ChatEncoder.normalize_thinking_controls(enable, effort) != "off"
+        return self.enc.to_tokens(segs), thinking, norm_msgs
+
     def encode(self, body: dict, keep_vision: bool = False) -> tuple[list[int], bool]:
         """Request body -> (prompt ids, whether generation starts inside a thinking block).
 
         keep_vision: image parts render as <|vision_start|><|image_pad|><|vision_end|> (one pad per image,
         expanded by the caller to the image's token count); otherwise they are dropped, as before."""
-        enable, effort, preserve = thinking_controls(body)
-        msgs = normalize_messages(body, keep_vision=keep_vision)
-        tools, _, _, _ = effective_tools(body)
-        try:
-            segs = self.enc.encode(msgs, tools, add_generation_prompt=True, enable_thinking=enable,
-                                   reasoning_effort=effort, preserve_thinking=preserve)
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
-            raise BadRequest(f"messages: {e}")
-        thinking = Qwen4ChatEncoder.normalize_thinking_controls(enable, effort) != "off"
-        return self.enc.to_tokens(segs), thinking
+        ids, thinking, _ = self.encode_with_messages(body, keep_vision=keep_vision)
+        return ids, thinking

@@ -3,8 +3,9 @@
 Pure Pillow + numpy (no PyTorch/transformers dependency on the Mac Studio front end).
 """
 import base64, hashlib, http.client, io, ipaddress, math, os, socket, ssl, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 PATCH_SIZE = 16
 MERGE_SIZE = 2
@@ -223,6 +224,8 @@ def preprocess_image(url_or_path: str, max_pixels: int = MAX_PIXELS, allow_local
 # DANKATTN_QWEN_MAX_PIXELS (2,097,152 px = 8,192 patches = 2,048 image tokens).
 QWEN_MIN_PIXELS = 65536
 QWEN_MAX_PIXELS = int(os.environ.get("DANKATTN_QWEN_MAX_PIXELS", str(2097152)))
+QWEN_LOW_MAX_PIXELS = int(os.environ.get("DANKATTN_QWEN_LOW_MAX_PIXELS", str(262144)))  # 512x512 = 256 tokens
+QWEN_MAX_TOTAL_TOKENS = int(os.environ.get("DANKATTN_QWEN_MAX_TOTAL_TOKENS", "16384"))
 
 
 def _qwen_smart_resize(height: int, width: int, factor: int = FACTOR, min_pixels: int = QWEN_MIN_PIXELS,
@@ -245,9 +248,21 @@ def _qwen_smart_resize(height: int, width: int, factor: int = FACTOR, min_pixels
     return int(h_bar), int(w_bar)
 
 
+def _to_rgb_upright(img: "Image.Image") -> "Image.Image":
+    """Apply EXIF orientation and composite transparent images onto a white background."""
+    img = ImageOps.exif_transpose(img)
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return img.convert("RGB") if img.mode != "RGB" else img
+
+
 def qwen_patches(img: "Image.Image", max_pixels: int = QWEN_MAX_PIXELS) -> dict:
-    """RGB PIL image -> Qwen4 VL engine input: one still frame, bf16 [h*w][768] (c, y, x) patches in
+    """PIL image -> Qwen4 VL engine input: one still frame, bf16 [h*w][768] (c, y, x) patches in
     merge-window order (the engine fills both temporal slices with this frame, as the processor does)."""
+    img = _to_rgb_upright(img)
     orig_w, orig_h = img.size
     new_h, new_w = _qwen_smart_resize(orig_h, orig_w, max_pixels=max_pixels)
     if (new_w, new_h) != (orig_w, orig_h):
@@ -266,7 +281,57 @@ def qwen_patches(img: "Image.Image", max_pixels: int = QWEN_MAX_PIXELS) -> dict:
 
 def preprocess_image_qwen(url_or_path: str, max_pixels: int = QWEN_MAX_PIXELS, allow_local_media: str = "") -> dict:
     raw = load_image_bytes(url_or_path, allow_local_media=allow_local_media)
-    return qwen_patches(Image.open(io.BytesIO(raw)).convert("RGB"), max_pixels=max_pixels)
+    with Image.open(io.BytesIO(raw)) as img:
+        return qwen_patches(img, max_pixels=max_pixels)
+
+
+def extract_image_specs(messages: list[dict]) -> list[tuple[str, str]]:
+    """Extract (url, detail) pairs strictly matching Qwen4ChatEncoder._render_content's image parts."""
+    specs: list[tuple[str, str]] = []
+    for m in messages:
+        c = m.get("content")
+        if not isinstance(c, list):
+            continue
+        for p in c:
+            if not isinstance(p, dict):
+                continue
+            t = p.get("type")
+            if t == "image_url":
+                iu = p.get("image_url")
+                if isinstance(iu, dict):
+                    url = iu.get("url")
+                    detail = str(iu.get("detail") or "auto").lower()
+                else:
+                    url, detail = iu, "auto"
+                if not isinstance(url, str) or not url:
+                    raise ValueError("image_url must contain a non-empty url string")
+                specs.append((url, detail))
+            elif t == "image":
+                url = p.get("image")
+                if not isinstance(url, str) or not url:
+                    raise ValueError("image content part must contain a non-empty string")
+                specs.append((url, "auto"))
+    return specs
+
+
+def preprocess_images_qwen(specs: list[tuple[str, str]], allow_local_media: str = "",
+                           max_pixels: int = QWEN_MAX_PIXELS,
+                           max_total_tokens: int = QWEN_MAX_TOTAL_TOKENS) -> list[dict]:
+    """Preprocess a list of (url, detail) specs (in parallel when >1) and enforce total token budget."""
+    def _one(spec: tuple[str, str]) -> dict:
+        url, detail = spec
+        mp = min(max_pixels, QWEN_LOW_MAX_PIXELS) if detail == "low" else max_pixels
+        return preprocess_image_qwen(url, max_pixels=mp, allow_local_media=allow_local_media)
+
+    if len(specs) <= 1:
+        imgs = [_one(s) for s in specs]
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(specs), 4)) as ex:
+            imgs = list(ex.map(_one, specs))
+    tot = sum(im["n_tokens"] for im in imgs)
+    if max_total_tokens > 0 and tot > max_total_tokens:
+        raise ValueError(f"total image tokens ({tot}) exceed limit ({max_total_tokens}); use fewer images or detail='low'")
+    return imgs
 
 
 def extract_image_urls(messages: list[dict]) -> list[str]:

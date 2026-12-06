@@ -267,10 +267,30 @@ struct Server {
     while (c < h.size() && c < ids.size() && h[c] == ids[c]) c++;
     return c;
   }
+  // common prefix capped at the first image span where m and q disagree (same-size images share token IDs)
+  static size_t common_vis(const qwen::Model& m, const Req& q) {
+    size_t c = common(m.history, q.ids);
+    if (m.vspans.empty() && q.imgs.empty()) return c;
+    std::vector<size_t> ord(q.imgs.size());
+    for (size_t i = 0; i < ord.size(); i++) ord[i] = i;
+    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return q.imgs[a].tok_off < q.imgs[b].tok_off; });
+    const size_t nm = std::min(m.vspans.size(), ord.size());
+    size_t k = 0;
+    while (k < nm) {
+      const auto& s = m.vspans[k];
+      const auto& im = q.imgs[ord[k]];
+      if (s.kv0 != im.tok_off || s.n != im.h * im.w / 4u || s.hm != im.h / 2u || s.wm != im.w / 2u || s.hash != im.hash)
+        break;
+      k++;
+    }
+    if (k < m.vspans.size()) c = std::min<size_t>(c, m.vspans[k].kv0);
+    if (k < ord.size()) c = std::min<size_t>(c, q.imgs[ord[k]].tok_off);
+    return c;
+  }
   // m holds a conversation this request continues (at most LOSE_MAX of its tokens dropped)
   bool extends(const qwen::Model& m, const Req& q) const {
     const auto& h = m.history;
-    return !h.empty() && h.size() - common(h, q.ids) <= LOSE_MAX;
+    return !h.empty() && h.size() - common_vis(m, q) <= LOSE_MAX;
   }
   bool lane_busy(uint32_t k) const {
     for (auto& r : runs) if (r->lane == k) return true;
@@ -514,8 +534,7 @@ struct Server {
       for (uint32_t s = 0; s < NS; s++) {
         if (q.ids.size() + q.max_new + 8 > slots[s]->cap) continue;  // does not fit this slot
         const auto& h = slots[s]->history;
-        size_t c = 0;
-        while (c < h.size() && c < q.ids.size() && h[c] == q.ids[c]) c++;
+        const size_t c = common_vis(*slots[s], q);
         const size_t lost = h.size() - c;
         if (lost <= LOSE_MAX && !h.empty()) {
           if (!have_ext || c > best_ext) { have_ext = true; best_ext = c; si = s; }
@@ -560,6 +579,7 @@ struct Server {
       flush();
     };
     static const bool exact_spec = !(getenv("DANKATTN_EXACT_SPEC") && atoi(getenv("DANKATTN_EXACT_SPEC")) == 0);
+    try {
     if ((q.flags & EXACT_FLAGS) && exact_spec && (q.flags & 1) && m.has_df2) {
       ServeHook hook(inbox_state(), q, m);
       m.exact_hook = &hook;
@@ -614,13 +634,17 @@ struct Server {
       st.wall_ms += st2.wall_ms;
     }
     const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-    fprintf(stderr, "dankattn: slot %u req prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round, %.2f rows/round), lookup %u/%u accepted, streak %u chunks (%u rolled back, %u tokens), prefill %.0f ms, decode %.1f tok/s GPU, %.1f tok/s wall%s\n",
-            si, q.ids.size(), st.reused, n, st.rounds, double(n) / std::max(1u, st.rounds), double(st.rows) / std::max(1u, st.rounds),
-            st.lk_accepted, st.lk_tested, st.streak_chunks, st.streak_fail, st.streak_tokens, st.prefill_ms,
-            n / std::max(1e-9, (st.verify_ms + st.draft_ms) * 1e-3), n / std::max(1e-9, st.wall_ms * 1e-3),
-            q.cancel ? " (cancelled)" : "");
+    fprintf(stderr, "dankattn: slot %u req prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round), prefill %.0f ms, %.1f tok/s wall%s\n",
+            si, q.ids.size(), st.reused, n, st.rounds, double(n) / std::max(1u, st.rounds), st.prefill_ms,
+            n / std::max(1e-9, double(wall) * 1e-3), q.cancel ? " (cancelled)" : "");
     if (st.tol_accepted) fprintf(stderr, "dankattn: tolerant acceptance took %u of %u tokens\n", st.tol_accepted, n);
     end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new);
+    } catch (const std::runtime_error& e) {
+      m.exact_hook = nullptr;
+      m.reset();
+      m.vspans.clear();
+      error(q, e.what());
+    }
   }
 
   void group(std::vector<ReqP> g) {

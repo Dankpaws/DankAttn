@@ -52,6 +52,16 @@ int main(int argc, char** argv) {
         out = std::move(o);
         best = std::min(best, ms);
       }
+      if (T == 1 && v.patch_dim() == 768u * v.tps) {
+        // verify still_frame GPU temporal duplication is bit-identical to full 1536-wide input
+        std::vector<uint16_t> p768(n * 768u);
+        for (size_t r = 0; r < n; r++)
+          for (uint32_t c = 0; c < 3; c++)
+            memcpy(&p768[r * 768u + c * 256u], &pix[r * v.patch_dim() + (c * v.tps) * 256u], 256u * 2u);
+        std::string serr;
+        auto os = v.encode(p768.data(), 1, h, w, nullptr, /*still_frame=*/true, &serr);
+        if (!serr.empty() || os != out) { fprintf(stderr, "vtower: still_frame kernel mismatch (%s)\n", serr.c_str()); return 1; }
+      }
       auto cmp = [&](const char* name, const float* b) {
         double dd = 0, bb = 0, cmin = 1, csum = 0, mx = 0;
         for (size_t i = 0; i < mo; i++) {

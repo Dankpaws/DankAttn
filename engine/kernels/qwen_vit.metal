@@ -12,6 +12,23 @@ static inline uint2 qvit_yx(uint loc, uint w) {
   return uint2((b / wm) * 2u + (sub >> 1), (b % wm) * 2u + (sub & 1u));
 }
 
+// Still-frame 768-wide patches [M][3 * 256] (c, y, x) -> bf16 frag [Mp][768 * tps] (c, t, y, x),
+// duplicating every channel across tps temporal slices on GPU (avoids a 2x CPU copy + upload).
+struct QStillFragArgs { uint M, Mp, tps; };
+kernel void qvit_to_frag_still(device const bfloat* src [[buffer(0)]], device bfloat* dst [[buffer(1)]],
+                               constant QStillFragArgs& a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
+  const uint k = g.x, m = g.y;
+  const uint K = 768u * a.tps;
+  if (k >= K || m >= a.Mp) return;
+  if (m >= a.M) {
+    dst[frag_off(m, k, K)] = bfloat(0.0f);
+    return;
+  }
+  const uint c = (k >> 8) / a.tps;
+  const uint px = k & 255u;
+  dst[frag_off(m, k, K)] = src[size_t(m) * 768u + c * 256u + px];
+}
+
 // x[row, c] += patch bias + bilinear(align_corners) interpolation of the side x side learned grid.
 struct QPatchPosArgs { uint T, h, w, H, side; };
 kernel void qvit_patch_pos(device float* x [[buffer(0)]], device const float* bias [[buffer(1)]],
@@ -167,11 +184,19 @@ kernel void qvit_attn_mma(device const bfloat* pk [[buffer(0)]], device bfloat* 
     }
   }
   const float invL[2] = {1.0f / lsum[0], 1.0f / lsum[1]};
+  const uint Mp = (a.M + 15u) / 16u * 16u;
   for (int i = 0; i < 16; i++) {
     const uint r = (i >> 2) & 1, row = q0 + m0 + 8 * r;
-    if (row >= a.N) continue;
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint grow = base + row;
+    if (row >= a.N) {
+      if (frame == a.T - 1u && grow < Mp) {
+        out_frag[frag_off(grow, head * a.hd + dn, a.H)] = bfloat(0.0f);
+        out_frag[frag_off(grow, head * a.hd + 32 + dn, a.H)] = bfloat(0.0f);
+        if (64 + dn < a.hd) out_frag[frag_off(grow, head * a.hd + 64 + dn, a.H)] = bfloat(0.0f);
+      }
+      continue;
+    }
     out_frag[frag_off(grow, head * a.hd + dn, a.H)] = bfloat(o0[i] * invL[r]);
     out_frag[frag_off(grow, head * a.hd + 32 + dn, a.H)] = bfloat(o1[i] * invL[r]);
     if (64 + dn < a.hd) out_frag[frag_off(grow, head * a.hd + 64 + dn, a.H)] = bfloat(o2[i] * invL[r]);

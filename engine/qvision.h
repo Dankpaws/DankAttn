@@ -26,9 +26,12 @@ struct QVision {
   // Load <dir>/manifest.json; false (and ok stays false) when there is no vision sub-pack.
   bool load(mtl::Ctx& C, const std::string& dir);
   uint32_t patch_dim() const { return 3u * tps * ps * ps; }
-  // pixels: bf16 [T*h*w][patch_dim] in merge-window order (the HF processor's patch order).
+  // pixels: bf16 [T*h*w][still_frame ? 768 : patch_dim] in merge-window order (the HF processor's patch order).
+  // When still_frame is true (T == 1), 768-wide (c, y, x) patches are duplicated across tps temporal slices on GPU.
   // Returns f32 [T*h*w/4][out_H], one row per <|image_pad|>, in the same order.
-  std::vector<float> encode(const uint16_t* pixels, uint32_t T, uint32_t h, uint32_t w, double* gpu_ms = nullptr);
+  // When err != nullptr, allocation/runtime failures set *err and return empty instead of aborting.
+  std::vector<float> encode(const uint16_t* pixels, uint32_t T, uint32_t h, uint32_t w, double* gpu_ms = nullptr,
+                            bool still_frame = false, std::string* err = nullptr);
 
  private:
   mtl::Ctx* C = nullptr;
@@ -37,8 +40,8 @@ struct QVision {
   dankattn::Raw patch_b, pos_embed, merge_ln_w, merge_ln_b, merge_fc1_b, merge_fc2_b;
   std::vector<Block> B;
   id<MTLComputePipelineState> k_mmp[2] = {nil, nil};  // [gs64]
-  id<MTLComputePipelineState> k_to_frag, k_patch_pos, k_ln_frag, k_rope, k_attn, k_attn_mma, k_res, k_gelu_tanh, k_gelu_erf,
-      k_merge_ln, k_bias_out;
+  id<MTLComputePipelineState> k_to_frag, k_to_frag_still, k_patch_pos, k_ln_frag, k_rope, k_attn, k_attn_mma, k_res,
+      k_gelu_tanh, k_gelu_erf, k_merge_ln, k_bias_out;
   id<MTLBuffer> dummy = nil, zero_bias = nil;
 };
 

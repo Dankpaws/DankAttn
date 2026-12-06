@@ -96,6 +96,7 @@ bool QVision::load(mtl::Ctx& ctx, const std::string& dir) {
     k_mmp[gi] = C->pipe(mm, "mmp", {{"XMASK", "1"}, {"WBITS", "8"}, {"GS", gi ? "64" : "128"}, {"EPI", "0"},
                                     {"MMP_CH", "8"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}});
   k_to_frag = C->pipe(vk, "vit_to_frag");
+  k_to_frag_still = C->pipe(vk, "qvit_to_frag_still");
   k_patch_pos = C->pipe(vk, "qvit_patch_pos");
   k_ln_frag = C->pipe(vk, "vit_layernorm_frag");
   k_rope = C->pipe(vk, "qvit_qkv_rope");
@@ -113,21 +114,27 @@ bool QVision::load(mtl::Ctx& ctx, const std::string& dir) {
   return true;
 }
 
-std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t h, uint32_t w, double* gpu_ms) {
-  if (!ok) mtl::die("encode_vision: no vision sub-pack loaded");
-  if (T == 0 || h == 0 || w == 0 || h % merge || w % merge) mtl::die("encode_vision: grid h, w must be positive multiples of 2");
+std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t h, uint32_t w, double* gpu_ms,
+                                   bool still_frame, std::string* err) {
+  auto fail = [&](const std::string& msg) -> std::vector<float> {
+    if (err) { *err = msg; return {}; }
+    mtl::die(msg.c_str());
+  };
+  if (!ok) return fail("encode_vision: no vision sub-pack loaded");
+  if (T == 0 || h == 0 || w == 0 || h % merge || w % merge)
+    return fail("encode_vision: grid h, w must be positive multiples of 2");
   const uint32_t N = h * w, M = T * N, Mp = (M + 15u) / 16u * 16u;
   const uint32_t Mm = M / 4u, Mmp = (Mm + 15u) / 16u * 16u;
   const uint32_t Kp = patch_dim(), K4 = 4u * H;
+  if (still_frame && Kp != 768u * tps) return fail("encode_vision: patch_dim != 768 * temporal_patch_size");
   const size_t slack = 128;  // mmp row blocks of 128: rows past M are never stored, but stay inside the buffer
   mtl::last_use() = mtl::now_s();
   @autoreleasepool {
     auto tmp = [&](size_t bytes) -> id<MTLBuffer> {
-      id<MTLBuffer> b = [C->dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
-      if (!b) mtl::die("encode_vision: transient buffer allocation failed");
-      return b;
+      return [C->dev newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
     };
-    id<MTLBuffer> pix = [C->dev newBufferWithBytes:pixels length:size_t(M) * Kp * 2 options:MTLResourceStorageModeShared];
+    const size_t pix_bytes = size_t(M) * (still_frame ? 768u : Kp) * 2u;
+    id<MTLBuffer> pix = [C->dev newBufferWithBytes:pixels length:pix_bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> x = tmp((size_t(Mp) + slack) * H * 4);
     const size_t fe = std::max({size_t(Mp) * Kp, size_t(Mp) * Ipad, size_t(Mp) * H, size_t(Mmp) * K4}) + slack * K4;
     const size_t ye = std::max({size_t(Mp) * 3u * H, size_t(Mp) * Ipad, size_t(Mmp) * K4}) + slack * K4;
@@ -136,6 +143,8 @@ std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t 
     // keeps hy4's one-query-per-simdgroup kernel (f32 operands)
     static const bool mma = !(getenv("DANKATTN_VIT_ATTN") && std::string(getenv("DANKATTN_VIT_ATTN")) == "scalar");
     id<MTLBuffer> pk = mma ? tmp(size_t(3) * nh * M * 96 * 2) : dummy;
+    if (!pix || !x || !frag || !y || !out || !pk)
+      return fail("encode_vision: GPU memory allocation failed (image too large for remaining wired memory)");
 
     dankattn::Rec rc;
     rc.conc = false;
@@ -180,7 +189,14 @@ std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t 
       [e dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
     };
 
-    {  // patch embed + position
+    if (still_frame) {  // patch embed + position (duplicate temporal slices directly on GPU)
+      struct { uint32_t M, Mp, tps; } a{M, Mp, tps};
+      id<MTLComputeCommandEncoder> e = op("vit.to_frag", k_to_frag_still);
+      [e setBuffer:pix offset:0 atIndex:0];
+      [e setBuffer:frag offset:0 atIndex:1];
+      [e setBytes:&a length:sizeof a atIndex:2];
+      [e dispatchThreads:MTLSizeMake(Kp, Mp, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+    } else {
       struct { uint32_t M, Mp, K; } a{M, Mp, Kp};
       id<MTLComputeCommandEncoder> e = op("vit.to_frag", k_to_frag);
       [e setBuffer:pix offset:0 atIndex:0];
@@ -275,7 +291,10 @@ std::vector<float> QVision::encode(const uint16_t* pixels, uint32_t T, uint32_t 
     if (rc.e) [rc.e endEncoding];
     [rc.cb commit];
     [rc.cb waitUntilCompleted];
-    if (rc.cb.error) mtl::die("encode_vision: command buffer failed", rc.cb.error);
+    if (rc.cb.error) {
+      std::string msg = "encode_vision: command buffer failed: " + std::string(rc.cb.error.localizedDescription.UTF8String);
+      return fail(msg);
+    }
     if (gpu_ms) *gpu_ms = (rc.cb.GPUEndTime - rc.cb.GPUStartTime) * 1e3;
     if (prof) {
       std::map<std::string, double> ops;

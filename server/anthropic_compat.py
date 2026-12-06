@@ -29,6 +29,26 @@ def _extract_system_text(sys_val) -> str:
     return ""
 
 
+def _anthropic_image_to_openai(blk: dict) -> dict | None:
+    """Convert an Anthropic `type: "image"` content block to an OpenAI `image_url` part."""
+    src = blk.get("source")
+    if not isinstance(src, dict):
+        return None
+    stype = src.get("type")
+    if stype == "base64":
+        data = src.get("data")
+        if not isinstance(data, str) or not data:
+            return None
+        mt = src.get("media_type") or "image/png"
+        return {"type": "image_url", "image_url": {"url": f"data:{mt};base64,{data}"}}
+    if stype == "url":
+        url = src.get("url")
+        if not isinstance(url, str) or not url:
+            return None
+        return {"type": "image_url", "image_url": {"url": url}}
+    return None
+
+
 def anthropic_to_openai(body: dict, default_model: str) -> dict:
     """Translate an Anthropic /v1/messages request body into an OpenAI /v1/chat/completions body."""
     msgs = []
@@ -47,6 +67,8 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
             continue
 
         text_parts = []
+        content_parts = []
+        has_media = False
         thinking_parts = []
         tool_calls = []
         tool_results = []
@@ -55,7 +77,14 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
                 continue
             btype = blk.get("type")
             if btype == "text":
-                text_parts.append(blk.get("text", ""))
+                t = blk.get("text", "")
+                text_parts.append(t)
+                content_parts.append({"type": "text", "text": t})
+            elif btype == "image":
+                img_part = _anthropic_image_to_openai(blk)
+                if img_part is not None:
+                    has_media = True
+                    content_parts.append(img_part)
             elif btype == "thinking" and role == "assistant":
                 # sent back so the template can keep earlier reasoning (Qwen4 preserve_thinking)
                 thinking_parts.append(blk.get("thinking", ""))
@@ -71,16 +100,32 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
             elif btype == "tool_result":
                 tr_content = blk.get("content", "")
                 if isinstance(tr_content, list):
-                    tr_content = "\n".join(
-                        p.get("text", "") for p in tr_content if isinstance(p, dict) and p.get("type") == "text"
-                    )
+                    tr_parts = []
+                    tr_has_media = False
+                    for p in tr_content:
+                        if not isinstance(p, dict):
+                            continue
+                        pt = p.get("type")
+                        if pt == "text":
+                            tr_parts.append({"type": "text", "text": p.get("text", "")})
+                        elif pt == "image":
+                            img_part = _anthropic_image_to_openai(p)
+                            if img_part is not None:
+                                tr_has_media = True
+                                tr_parts.append(img_part)
+                    if tr_has_media:
+                        tr_content = tr_parts
+                    else:
+                        tr_content = "\n".join(p["text"] for p in tr_parts)
+                else:
+                    tr_content = str(tr_content)
                 tool_results.append({
                     "role": "tool",
                     "tool_call_id": blk.get("tool_use_id", ""),
-                    "content": str(tr_content),
+                    "content": tr_content,
                 })
         if role == "assistant":
-            am: dict = {"role": "assistant", "content": "".join(text_parts)}
+            am: dict = {"role": "assistant", "content": content_parts if has_media else "".join(text_parts)}
             if thinking_parts:
                 am["reasoning_content"] = "".join(thinking_parts)
             if tool_calls:
@@ -89,8 +134,8 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
         else:
             for tr in tool_results:
                 msgs.append(tr)
-            if text_parts or not tool_results:
-                msgs.append({"role": role, "content": "".join(text_parts)})
+            if content_parts or not tool_results:
+                msgs.append({"role": role, "content": content_parts if has_media else "".join(text_parts)})
 
     oai: dict = {
         "model": body.get("model") or default_model,
