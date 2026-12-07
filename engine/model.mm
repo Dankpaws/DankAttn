@@ -854,7 +854,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_mm_w8g128_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"EPI", "3"}}));
       const size_t n_taps = df2_target_layers.size();
       const size_t B = df2_block;
-      df2_gpu_acc = C.buf(128);
+      df2_gpu_acc = C.buf(std::max<size_t>(128, size_t(4u + MAXM) * 4u));
       df2_acc_ev = [C.dev newSharedEvent];
       df2_taps = C.buf(n_taps * size_t(MP) * H * 4);
       df2_taps_frag = C.buf(size_t((MP + 15) / 16 * 16) * n_taps * H * 2);
