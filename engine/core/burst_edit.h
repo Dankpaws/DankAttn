@@ -199,6 +199,7 @@ struct BurstEdit {
 
   // Configurable parameters
   bool enabled = true;           // DANKATTN_BURST_EDIT (default 1)
+  bool pred_apply = true;        // true = OpenAI `prediction` (single-file apply), false = `speculate_buffers` (working set)
   uint32_t hist_smin = 16;       // min streak before bursting from history (legacy: 48)
   uint32_t pred_smin = 4;        // min streak before bursting from explicit prediction
   uint32_t fwd_win = 512;        // forward-cursor re-lock window in tokens
@@ -212,7 +213,9 @@ struct BurstEdit {
 
   void reset_request() {
     pred_idx.clear();
+    pred_apply = true;
     pred_rate[0] = 0.75; pred_rate[1] = 0.85; pred_rate[2] = 0.92; pred_rate[3] = 0.96;
+    hist_rate[0] = 0.30; hist_rate[1] = 0.50; hist_rate[2] = 0.70; hist_rate[3] = 0.85;
     cursor_src = SRC_NONE;
     cursor_pos = NONE;
     cursor_age = 0;
@@ -228,12 +231,15 @@ struct BurstEdit {
     reset_request();
   }
 
-  void set_prediction(const std::vector<uint32_t>& pred) {
+  void set_prediction(const std::vector<uint32_t>& pred, bool apply_mode = true) {
     reset_request();
+    pred_apply = apply_mode;
     if (!pred.empty()) {
       pred_idx.build(pred);
-      cursor_src = SRC_PRED;
-      cursor_pos = 0;  // bias initial match toward the top of the file
+      if (apply_mode) {
+        cursor_src = SRC_PRED;
+        cursor_pos = 0;  // bias initial match toward the top of the file in apply mode
+      }
       cursor_age = 0;
       burst_bet = 32;
     }
@@ -289,9 +295,15 @@ struct BurstEdit {
     }
 
     if (pm.valid()) {
-      // Explicit prediction buffer wins unless history has a dramatically longer match
-      // and prediction wasn't a forward-cursor hit.
-      if (!hm.valid() || pm.fwd_hit || pm.len + 4 >= hm.len) return pm;
+      if (pred_apply) {
+        // Explicit single-file prediction buffer wins unless history has a dramatically longer match
+        // and prediction wasn't a forward-cursor hit.
+        if (!hm.valid() || pm.fwd_hit || pm.len + 4 >= hm.len) return pm;
+      } else {
+        // Working-set mode (`speculate_buffers`): prefer history on equal/shorter matches so
+        // duplicate in-context buffers don't override a live history cursor lock.
+        if (!hm.valid() || (pm.fwd_hit && !hm.fwd_hit) || pm.len > hm.len) return pm;
+      }
     }
     return hm;
   }
@@ -318,7 +330,7 @@ struct BurstEdit {
     BurstPlan bp;
     if (cooldown > 0) return bp;
 
-    const uint32_t min_rows = has_prediction() ? 16u : 24u;
+    const uint32_t min_rows = (has_prediction() && pred_apply) ? 16u : 24u;
     if (remaining < min_rows) return bp;
 
     const Match m = find(tail);
@@ -326,12 +338,23 @@ struct BurstEdit {
 
     const bool is_pred = (m.src == SRC_PRED);
     bool trigger = false;
-    if (is_pred) {
-      // Explicit prediction buffer: trigger quickly on a solid match or forward re-lock.
-      if (m.len >= 6) trigger = true;
-      else if (m.fwd_hit && m.len >= 4) trigger = true;
-      else if (good >= pred_smin && m.len >= 3) trigger = true;
-    } else if (enabled) {
+    if (is_pred && pred_apply) {
+      // Explicit single-file prediction buffer: trigger quickly unless EMA shows repeated rollbacks.
+      const double rate = pred_rate[bucket(m.len)];
+      if (rate >= 0.45) {
+        if (m.len >= 6) trigger = true;
+        else if (m.fwd_hit && m.len >= 4) trigger = true;
+        else if (good >= pred_smin && m.len >= 3) trigger = true;
+      }
+    } else if (is_pred && enabled) {
+      // Working-set buffers (`speculate_buffers`): conservative entry + EMA gate so high-divergence
+      // tasks (e.g. template filling) don't thrash on rollback/re-feed.
+      const double rate = pred_rate[bucket(m.len)];
+      if (rate >= 0.50) {
+        if (good >= hist_smin && m.len >= 8) trigger = true;
+        else if (bursts_seen > 0 && m.fwd_hit && m.len >= 6 && good >= 4) trigger = true;
+      }
+    } else if (!is_pred && enabled) {
       // Implicit history edit: much faster entry than legacy SMIN=48 once aligned.
       if (good >= hist_smin && m.len >= 8) trigger = true;
       else if (bursts_seen > 0 && m.fwd_hit && m.len >= 6 && good >= 4) trigger = true;
@@ -374,9 +397,12 @@ struct BurstEdit {
 
   // Update cursor + AIMD burst window after a burst verify of `nr` rows (1 anchor + nr-1 drafts)
   // where `accepted` draft tokens matched (0 <= accepted <= nr - 1).
-  void on_burst_result(Source src, uint32_t start_pos, uint32_t nr, uint32_t accepted, uint32_t max_rows) {
+  void on_burst_result(Source src, uint32_t start_pos, uint32_t nr, uint32_t accepted,
+                       uint32_t max_rows, uint32_t match_len = 8) {
     const bool full = (accepted + 1u == nr);
+    const bool fast_pred = (has_prediction() && pred_apply);
     if (full) {
+      update_rate(src, match_len, true);
       cursor_src = src;
       cursor_pos = start_pos + accepted;
       cursor_age = 0;
@@ -395,16 +421,19 @@ struct BurstEdit {
     } else if (accepted >= 8u) {
       // Partial accept: we hit the start of an edit hunk! Keep the cursor locked right at
       // the edit boundary and step back to a nimble burst size instead of throwing away the lock.
+      update_rate(src, match_len, true);
       cursor_src = src;
       cursor_pos = start_pos + accepted;
       cursor_age = 1;  // 1 bonus token emitted at the edit start
       good = 0;
       bursts_seen++;
       clean_bursts = 0;
-      burst_bet = std::clamp<uint32_t>(accepted, has_prediction() ? 24u : 32u, 64u);
+      burst_bet = std::clamp<uint32_t>(accepted, fast_pred ? 24u : 32u, 64u);
       cooldown = 0;
     } else {
       // Bad burst: step back briefly so DFlash2/MTP handles novel tokens without thrashing.
+      update_rate(src, match_len, false);
+      if (accepted == 0) update_rate(src, match_len, false);
       if (accepted > 0) {
         cursor_src = src;
         cursor_pos = start_pos + accepted;
@@ -412,7 +441,7 @@ struct BurstEdit {
       cursor_age += accepted + 1u;
       good = 0;
       clean_bursts = 0;
-      burst_bet = has_prediction() ? 24u : 32u;
+      burst_bet = fast_pred ? 24u : 32u;
       cooldown = (accepted == 0) ? 3u : 1u;
     }
   }

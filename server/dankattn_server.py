@@ -18,7 +18,7 @@ from fastapi import FastAPI, Request
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, ConstrainedDriver, EngineProc, parse_logit_bias, parse_prediction, parse_tool_choice, PayloadTooLarge, Splitter, Unavailable,
+    BadRequest, ConstrainedDriver, EngineProc, is_prediction_workset, parse_logit_bias, parse_prediction, parse_tool_choice, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, num, parse_stream_options, payload_too_large,
     register_common_routes, run_chat_completion, safe_template_kwargs, unavailable,
@@ -292,11 +292,12 @@ async def chat(request: Request):
 
     cb = eng.metered(track)
     pred_ids = parse_prediction(body, tok)
+    pred_ws = is_prediction_workset(body)
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
                                      group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
                                      constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
-                                     vision_imgs=vision_imgs, prediction=pred_ids)
+                                     vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws)
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:

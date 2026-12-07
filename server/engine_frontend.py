@@ -1,5 +1,5 @@
 """Shared engine supervision, binary framing, prefix splicing, and OpenAI HTTP helpers for DankAttn front ends."""
-import asyncio, collections, concurrent.futures, hmac, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
+import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
 import jinja2
 import jinja2.ext
@@ -99,6 +99,30 @@ def parse_tool_choice(body):
 
 _PRED_SENTINEL = 0xFFFFFFFF
 _PRED_MAX_TOKS = 262144
+_PRED_TOK_CACHE_MAX = 128
+_PRED_TOK_CACHE: "collections.OrderedDict[tuple[int, bytes], list[int]]" = collections.OrderedDict()
+_PRED_TOK_LOCK = threading.Lock()
+
+
+def _encode_pred_cached(tok, text: str) -> list[int]:
+    key = (id(tok), hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).digest())
+    with _PRED_TOK_LOCK:
+        hit = _PRED_TOK_CACHE.get(key)
+        if hit is not None:
+            _PRED_TOK_CACHE.move_to_end(key)
+            return hit
+    ids = tok.encode(text, add_special_tokens=False).ids
+    with _PRED_TOK_LOCK:
+        _PRED_TOK_CACHE[key] = ids
+        _PRED_TOK_CACHE.move_to_end(key)
+        while len(_PRED_TOK_CACHE) > _PRED_TOK_CACHE_MAX:
+            _PRED_TOK_CACHE.popitem(last=False)
+    return ids
+
+
+def is_prediction_workset(body) -> bool:
+    """True when the request supplied `speculate_buffers` without an explicit OpenAI `prediction`."""
+    return bool(body.get("speculate_buffers")) and body.get("prediction") is None
 
 
 def parse_prediction(body, tok):
@@ -160,7 +184,7 @@ def parse_prediction(body, tok):
 
     out = []
     for t in texts:
-        ids = tok.encode(t, add_special_tokens=False).ids
+        ids = _encode_pred_cached(tok, t)
         if not ids:
             continue
         if out:
@@ -317,6 +341,7 @@ class EngineProc:
         self._wake_req = False
         self.last_active = time.monotonic()
         self.streams = {}
+        self._burst_stats = {}
         self.reqs = {}        # rid -> resumable request record (guarded by streams_lock)
         self.pending = []     # rids waiting for the restarted engine (guarded by streams_lock)
         self.rids = itertools.count(1)
@@ -405,9 +430,16 @@ class EngineProc:
                         reused=s[0], prompt=s[1], generated=s[2], rounds=s[3], accepted=s[4],
                         length=bool(s[5] & 1), prefill_ms=s[6], wall_ms=s[7],
                     )
+                    bs = self._burst_stats.pop(rid, None)
+                    if bs is not None:
+                        item["burst_tokens"], item["burst_chunks"], item["burst_rollbacks"] = bs
                 elif w == 0xFFFFFFFE:
                     (n,) = struct.unpack("<I", read_exact(out, 4))
+                    self._burst_stats.pop(rid, None)
                     item = {"error": read_exact(out, n).decode("utf-8", "replace")}
+                elif w == 0xFFFFFFF8:
+                    self._burst_stats[rid] = struct.unpack("<3I", read_exact(out, 12))
+                    continue
                 elif w == 0xFFFFFFFC:
                     conf, cflags = struct.unpack("<fI", read_exact(out, 8))
                     item = ("cand_sep", conf, cflags)
@@ -597,7 +629,7 @@ class EngineProc:
     def submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb,
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
-               penalties=None, prediction=None):
+               penalties=None, prediction=None, prediction_workset=False):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -619,6 +651,7 @@ class EngineProc:
             | (128 if top_logprobs is not None else 0)
             | (256 if has_pen else 0)
             | (512 if pred_arg else 0)
+            | (1024 if (pred_arg and prediction_workset) else 0)
         )
         pen_arg = penalties if has_pen else None
         req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
@@ -1983,6 +2016,8 @@ def make_usage(st: dict, n_reasoning: int) -> dict:
             "wall_ms": round(st["wall_ms"], 1),
             "spec_rounds": st["rounds"],
             "accepted_drafts": st["accepted"],
+            **({"burst_tokens": st["burst_tokens"], "burst_chunks": st["burst_chunks"],
+                "burst_rollbacks": st["burst_rollbacks"]} if st.get("burst_chunks") else {}),
             **({"resumed": st["resumed"]} if st.get("resumed") else {}),
         },
     }
