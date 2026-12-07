@@ -13,6 +13,9 @@
 #           prefill (default since 2026-12-03) sums in another order than decode; PTEST_STRICT=1 counts it
 #   spec    speculative vs plain decode at 8k context, greedy and sampled
 #   ctest   resume from a checkpoint vs a fresh run, without and with speculation
+#   ntest   4-lane joint decode & 4-row verify vs solo reference (bit-identical)
+#   jtest   4-lane joint speculation vs solo reference (exact token match)
+#   vtower  (when DANKATTN_VISION_GOLDEN is set and <pack>/vision exists) 3-run determinism + still_frame kernel
 cd "$(dirname "$0")/.." || exit 2
 B=${DANKATTN_ENGINE:-${OPUS_BIN:-./build/dankattn}}
 P=${DANKATTN_PACK:-${OPUS_PACK:?set DANKATTN_PACK=<pack dir>}}
@@ -23,10 +26,10 @@ export DANKATTN_WARM=0
 fail=0
 check() {  # check <name> <pattern that must appear> <command...>
   name=$1; pat=$2; shift 2
-  all=$("$@" 2>&1)
-  out=$(echo "$all" | grep -E "^(vtest|ptest|ctest|spec ==)" | tail -1)
-  if echo "$out" | grep -q "$pat" && ! echo "$out" | grep -Eq "DIFFER|MISMATCH"; then echo "ok    $name: $out"
-  else echo "FAIL  $name: ${out:-$(echo "$all" | tail -1 | cut -c1-160)}"; fail=1; fi
+  all=$("$@" 2>&1); rc=$?
+  out=$(echo "$all" | grep -E "^(vtest|ptest|ctest|spec ==|ntest verify|jtest spec=|vtower:)" | tail -1)
+  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "$pat" && ! echo "$out" | grep -Eq "DIFFER|MISMATCH"; then echo "ok    $name: $out"
+  else echo "FAIL  $name (rc=$rc): ${out:-$(echo "$all" | tail -1 | cut -c1-160)}"; fail=1; fi
 }
 DANKATTN_CLI_CAP=8192 check "vtest 4 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 4
 DANKATTN_CLI_CAP=8192 check "vtest 16 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 16
@@ -45,5 +48,12 @@ DANKATTN_CLI_CAP=32768 check "spec greedy" "(identical)" $B $P spec $D/ids8k.bin
 DANKATTN_CLI_CAP=32768 check "spec sampled" "(identical)" $B $P spec $D/ids8k.bin 120 1.0
 DANKATTN_CLI_CAP=32768 check "ctest plain" "continuation identical" $B $P ctest $D/ids8k.bin 0
 DANKATTN_CLI_CAP=32768 check "ctest spec" "continuation identical" $B $P ctest $D/ids8k.bin 1
+if [ "${GATE_SKIP_BATCH:-0}" != 1 ]; then
+  DANKATTN_CLI_CAP=8192 check "ntest 4 lanes x 4" "bit-identical" $B $P ntest $D/ids300.bin $D/ids300.bin 4 32 4
+  DANKATTN_CLI_CAP=8192 check "jtest 4 lanes spec" "match" $B $P jtest $D/ids300.bin 48 4 1
+fi
+if [ -n "${DANKATTN_VISION_GOLDEN:-}" ] && [ -f "$DANKATTN_VISION_GOLDEN" ] && [ -d "$P/vision" ]; then
+  check "vtower determinism" "deterministic over 3 runs" $B "$P/vision" vtower "$DANKATTN_VISION_GOLDEN" 3
+fi
 [ $fail = 0 ] && echo "GATE PASSED" || echo "GATE FAILED"
 exit $fail

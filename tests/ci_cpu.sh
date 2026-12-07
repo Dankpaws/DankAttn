@@ -1,0 +1,96 @@
+#!/bin/sh
+# Deterministic zero-GPU test suite for DankAttn (runs on Linux CI and macOS).
+# Checks shell syntax, Python syntax, FastAPI selfcheck, all Python unit tests, and C++ unit tests.
+# Usage:
+#   PYTHON=.venv/bin/python sh tests/ci_cpu.sh
+# Optional:
+#   QWEN4_DIR=<dir with tokenizer-compat/tokenizer.json>  runs the full tokenizer/grammar/tools suite
+#   QWEN4_SKIP_REF=1                                      skips HF transformers reference comparison
+set -eu
+cd "$(dirname "$0")/.."
+
+PY="${PYTHON:-}"
+if [ -z "$PY" ]; then
+  if [ -x .venv/bin/python ]; then PY=".venv/bin/python"
+  else PY="python3"
+  fi
+fi
+
+CXX="${CXX:-}"
+if [ -z "$CXX" ]; then
+  if command -v clang++ >/dev/null 2>&1; then CXX="clang++"
+  elif command -v g++ >/dev/null 2>&1; then CXX="g++"
+  else CXX="c++"
+  fi
+fi
+
+fail=0
+run_step() {
+  label="$1"; shift
+  printf "== %-36s " "$label"
+  out=$("$@" 2>&1) && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    summary=$(printf '%s\n' "$out" | grep -E '^(selfcheck:|OK|Ran [0-9]+|ALL .* PASSED|ERR_CHECK PASSED)' | tail -1 || true)
+    printf "PASS%s\n" "${summary:+  ($summary)}"
+  else
+    printf "FAIL (exit %d)\n" "$rc"
+    printf '%s\n' "$out" | tail -n 30
+    fail=1
+  fi
+}
+
+# 1. Shell script syntax checks
+check_sh() {
+  for s in build.sh install.sh update.sh \
+           server/dankattn_serve.sh server/qwen4_serve.sh \
+           tests/gate.sh tests/ci_cpu.sh tests/gate_studio.sh tests/qwen4.sh \
+           tests/fake/err_check.sh tools/setup_venv.sh tools/lock_deps.sh tools/deploy_studio.sh; do
+    [ -f "$s" ] && sh -n "$s"
+  done
+}
+run_step "shell syntax (sh -n)" check_sh
+
+# 2. Python syntax compile check
+check_py_compile() {
+  "$PY" -m py_compile server/*.py tests/*.py tests/fake/*.py
+}
+run_step "python syntax (py_compile)" check_py_compile
+
+# 3. Live FastAPI/uvicorn dependency selfcheck (loopback, no GPU)
+run_step "server/selfcheck.py" "$PY" server/selfcheck.py
+
+# 4. Python unit tests (chat, grammar, tools, vision, parallel_2d, API parity)
+export QWEN4_SKIP_REF="${QWEN4_SKIP_REF:-1}"
+for t in tests/test_qwen4_chat.py \
+         tests/test_qwen4_grammar.py \
+         tests/test_qwen4_tools.py \
+         tests/test_qwen4_vision.py \
+         tests/test_parallel_2d.py \
+         tests/test_api_parity.py; do
+  [ -f "$t" ] && run_step "$t" "$PY" "$t"
+done
+
+# 5. C++ unit tests (no Metal required)
+check_burst_cpp() {
+  tmpbin="${TMPDIR:-/tmp}/dankattn_test_burst_edit.$$"
+  trap 'rm -f "$tmpbin"' EXIT
+  "$CXX" -std=c++20 -O2 -Iengine tests/test_burst_edit.cpp -o "$tmpbin"
+  "$tmpbin"
+  rm -f "$tmpbin"
+  trap - EXIT
+}
+if [ -f tests/test_burst_edit.cpp ]; then
+  run_step "tests/test_burst_edit.cpp" check_burst_cpp
+fi
+
+# 6. Fake-engine HTTP/SSE error & crash-recovery suite (runs when a pack dir is provided)
+if [ -n "${DANKATTN_PACK:-}" ] && [ -f "$DANKATTN_PACK/tokenizer.json" ] && [ -f tests/fake/err_check.sh ]; then
+  run_step "tests/fake/err_check.sh" env PYTHON="$PY" sh tests/fake/err_check.sh server/dankattn_server.py "$DANKATTN_PACK"
+fi
+
+if [ "$fail" -eq 0 ]; then
+  echo "CPU CI PASSED"
+else
+  echo "CPU CI FAILED"
+fi
+exit "$fail"

@@ -1,0 +1,45 @@
+# On-demand hardware exactness gate on the Apple Silicon self-hosted runner (Mac Studio).
+# Never runs automatically on push — trigger manually via "Run workflow" (or `gh workflow run studio-gate.yml`)
+# when a branch or commit is ready to go through the gate.
+name: studio-gate
+on:
+  workflow_dispatch:
+    inputs:
+      build_target:
+        description: "Engine build target (all or qwen4)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - qwen4
+      strict_ptest:
+        description: "Fail if fast prefill (ptest) differs from decode"
+        required: false
+        default: false
+        type: boolean
+      live_smoke:
+        description: "Run live loopback /v1/chat/completions + vision smoke test"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-gpu
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: [self-hosted, macOS, ARM64, studio]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Studio Gate
+        env:
+          BUILD_TARGET: ${{ inputs.build_target || 'all' }}
+          PTEST_STRICT: ${{ inputs.strict_ptest && '1' || '0' }}
+          LIVE_SMOKE: ${{ inputs.live_smoke && '1' || '0' }}
+        run: sh tests/gate_studio.sh
