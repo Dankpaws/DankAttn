@@ -31,6 +31,8 @@ fi
 PROD_DIR="${PROD_DIR:-$HOME/dankattn}"
 BUILD_TARGET="${BUILD_TARGET:-all}"
 RESTORE_PROD="${RESTORE_PROD:-1}"
+LIVE_SMOKE="${LIVE_SMOKE:-1}"
+SMOKE_PORT="${SMOKE_PORT:-8398}"
 
 if [ ! -d "$DANKATTN_PACK" ]; then
   echo "FATAL: DANKATTN_PACK not found: $DANKATTN_PACK" >&2
@@ -81,25 +83,60 @@ echo "  Pack   : $DANKATTN_PACK"
 echo "  Target : $BUILD_TARGET"
 echo "================================================================"
 
-echo "== [1/3] Build ($BUILD_TARGET) =="
+echo "== [1/4] Build ($BUILD_TARGET) =="
 sh build.sh "$BUILD_TARGET"
 
-echo "== [2/3] CPU / Frontend / Unit Suite =="
+echo "== [2/4] CPU / Frontend / Unit Suite =="
 sh tests/ci_cpu.sh
 
-echo "== [3/3] GPU Exactness Gate =="
+echo "== [3/4] GPU Exactness Gate =="
 GATE_LOG="${TMPDIR:-/tmp}/dankattn_studio_gate.$$.log"
 set +e
 sh tests/gate.sh 2>&1 | tee "$GATE_LOG"
-GATE_RC=${PIPESTATUS:-$?}
 # POSIX sh fallback when PIPESTATUS is unavailable
 if grep -q "^GATE PASSED$" "$GATE_LOG"; then GATE_RC=0; else GATE_RC=1; fi
 set -e
 
+SMOKE_RC=0
+if [ "$GATE_RC" -eq 0 ] && [ "$LIVE_SMOKE" -eq 1 ] && [ -f tests/smoke_live.py ]; then
+  echo "== [4/4] Live Loopback Chat + Vision Smoke (port $SMOKE_PORT) =="
+  SMOKE_LOG="${TMPDIR:-/tmp}/dankattn_studio_smoke.$$.log"
+  DANKATTN_KV8=1 DANKATTN_SLOTS=1 DANKATTN_LANES=0 DANKATTN_POOL=0 \
+    "$PY" server/dankattn_server.py --pack "$DANKATTN_PACK" --engine "$REPO_ROOT/build/dankattn" \
+    --port "$SMOKE_PORT" --cap 16384 --model-id qwen4-gate-smoke > "$SMOKE_LOG" 2>&1 < /dev/null &
+  SMOKE_PID=$!
+  READY=0
+  for i in $(seq 1 60); do
+    if curl -sf -m 1 "http://127.0.0.1:$SMOKE_PORT/health" >/dev/null 2>&1; then READY=1; break; fi
+    sleep 1
+  done
+  if [ "$READY" -eq 1 ]; then
+    SMOKE_OUT="${TMPDIR:-/tmp}/dankattn_studio_smoke_out.$$.log"
+    set +e
+    "$PY" tests/smoke_live.py --base-url "http://127.0.0.1:$SMOKE_PORT" 2>&1 | tee "$SMOKE_OUT" | tee -a "$GATE_LOG" >/dev/null
+    cat "$SMOKE_OUT"
+    if grep -q "^LIVE SMOKE PASSED$" "$SMOKE_OUT"; then SMOKE_RC=0; else SMOKE_RC=1; fi
+    set -e
+    rm -f "$SMOKE_OUT"
+  else
+    echo "FAIL  smoke server did not become ready" | tee -a "$GATE_LOG"
+    tail -n 20 "$SMOKE_LOG"
+    SMOKE_RC=1
+  fi
+  kill "$SMOKE_PID" 2>/dev/null || true
+  wait "$SMOKE_PID" 2>/dev/null || true
+  rm -f "$SMOKE_LOG"
+else
+  echo "== [4/4] Live Loopback Smoke skipped =="
+fi
+
+FINAL_RC=0
+[ "$GATE_RC" -ne 0 ] || [ "$SMOKE_RC" -ne 0 ] && FINAL_RC=1
+
 ELAPSED=$(( $(date +%s) - T0 ))
 SCORE_LINE=$(grep "^ok    score hash:" "$GATE_LOG" || grep "^FAIL  score hash:" "$GATE_LOG" || echo "n/a")
 STATUS="PASSED"
-[ "$GATE_RC" -ne 0 ] && STATUS="FAILED"
+[ "$FINAL_RC" -ne 0 ] && STATUS="FAILED"
 
 echo "================================================================"
 echo "STUDIO GATE $STATUS in ${ELAPSED}s — commit $COMMIT"
@@ -122,4 +159,4 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 rm -f "$GATE_LOG"
-exit "$GATE_RC"
+exit "$FINAL_RC"

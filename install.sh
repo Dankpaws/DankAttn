@@ -11,20 +11,23 @@
 #   DANKATTN_HOME   Install directory (default: current dir if inside a clone, else ~/.dankattn)
 #   DANKATTN_BIN    Symlink directory for the `dankattn` CLI (default: ~/.local/bin)
 #   DANKATTN_REPO   Git repo URL (default: https://github.com/Dankpaws/DankAttn.git)
-#   DANKATTN_BRANCH Git branch (default: main)
+#   DANKATTN_REF    Git tag or branch to install (default: latest release tag v*, fallback main)
+#   DANKATTN_BRANCH Legacy alias for DANKATTN_REF
 set -eu
 
 REPO="${DANKATTN_REPO:-https://github.com/Dankpaws/DankAttn.git}"
-BRANCH="${DANKATTN_BRANCH:-main}"
+REF="${DANKATTN_REF:-${DANKATTN_BRANCH:-}}"
 BIN_DIR="${DANKATTN_BIN:-$HOME/.local/bin}"
 SKIP_BUILD=0
 
 for arg in "$@"; do
   case "$arg" in
     --skip-build) SKIP_BUILD=1 ;;
+    --main) REF="main" ;;
     -h|--help)
-      echo "Usage: sh install.sh [--skip-build]"
-      echo "Env: DANKATTN_HOME, DANKATTN_BIN, DANKATTN_REPO, DANKATTN_BRANCH"
+      echo "Usage: sh install.sh [--skip-build] [--main]"
+      echo "  Default installs the latest release tag (v*). Pass --main for development HEAD."
+      echo "Env: DANKATTN_HOME, DANKATTN_BIN, DANKATTN_REPO, DANKATTN_REF"
       exit 0
       ;;
     *)
@@ -108,8 +111,12 @@ else
   if [ -e "$HOME_DIR" ] && [ ! -d "$HOME_DIR/.git" ]; then
     die "$HOME_DIR already exists and is not a DankAttn git checkout. Set DANKATTN_HOME to another path."
   fi
-  say "Cloning DankAttn into $HOME_DIR..."
-  git clone --branch "$BRANCH" --single-branch "$REPO" "$HOME_DIR"
+  if [ -z "$REF" ]; then
+    REF="$(git ls-remote --tags --refs --sort=-v:refname "$REPO" 'v*' 2>/dev/null | head -n 1 | sed 's|.*refs/tags/||' || true)"
+    [ -n "$REF" ] || REF="main"
+  fi
+  say "Cloning DankAttn ($REF) into $HOME_DIR..."
+  git clone --branch "$REF" --single-branch "$REPO" "$HOME_DIR"
 fi
 
 # Python environment: the tested versions in requirements.lock, verified by server/selfcheck.py

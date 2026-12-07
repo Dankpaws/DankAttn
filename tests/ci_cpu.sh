@@ -30,7 +30,7 @@ run_step() {
   printf "== %-36s " "$label"
   out=$("$@" 2>&1) && rc=0 || rc=$?
   if [ "$rc" -eq 0 ]; then
-    summary=$(printf '%s\n' "$out" | grep -E '^(selfcheck:|OK|Ran [0-9]+|ALL .* PASSED)' | tail -1 || true)
+    summary=$(printf '%s\n' "$out" | grep -E '^(selfcheck:|OK|Ran [0-9]+|ALL .* PASSED|ERR_CHECK PASSED)' | tail -1 || true)
     printf "PASS%s\n" "${summary:+  ($summary)}"
   else
     printf "FAIL (exit %d)\n" "$rc"
@@ -44,7 +44,7 @@ check_sh() {
   for s in build.sh install.sh update.sh \
            server/dankattn_serve.sh server/qwen4_serve.sh \
            tests/gate.sh tests/ci_cpu.sh tests/gate_studio.sh tests/qwen4.sh \
-           tests/fake/err_check.sh tools/setup_venv.sh tools/lock_deps.sh; do
+           tests/fake/err_check.sh tools/setup_venv.sh tools/lock_deps.sh tools/deploy_studio.sh; do
     [ -f "$s" ] && sh -n "$s"
   done
 }
@@ -59,12 +59,13 @@ run_step "python syntax (py_compile)" check_py_compile
 # 3. Live FastAPI/uvicorn dependency selfcheck (loopback, no GPU)
 run_step "server/selfcheck.py" "$PY" server/selfcheck.py
 
-# 4. Python unit tests (chat, grammar, tools, vision, API parity)
+# 4. Python unit tests (chat, grammar, tools, vision, parallel_2d, API parity)
 export QWEN4_SKIP_REF="${QWEN4_SKIP_REF:-1}"
 for t in tests/test_qwen4_chat.py \
          tests/test_qwen4_grammar.py \
          tests/test_qwen4_tools.py \
          tests/test_qwen4_vision.py \
+         tests/test_parallel_2d.py \
          tests/test_api_parity.py; do
   [ -f "$t" ] && run_step "$t" "$PY" "$t"
 done
@@ -80,6 +81,11 @@ check_burst_cpp() {
 }
 if [ -f tests/test_burst_edit.cpp ]; then
   run_step "tests/test_burst_edit.cpp" check_burst_cpp
+fi
+
+# 6. Fake-engine HTTP/SSE error & crash-recovery suite (runs when a pack dir is provided)
+if [ -n "${DANKATTN_PACK:-}" ] && [ -f "$DANKATTN_PACK/tokenizer.json" ] && [ -f tests/fake/err_check.sh ]; then
+  run_step "tests/fake/err_check.sh" env PYTHON="$PY" sh tests/fake/err_check.sh server/dankattn_server.py "$DANKATTN_PACK"
 fi
 
 if [ "$fail" -eq 0 ]; then

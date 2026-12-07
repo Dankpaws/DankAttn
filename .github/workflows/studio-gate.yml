@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      live_smoke:
+        description: "Run live loopback /v1/chat/completions + vision smoke test"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -36,4 +41,5 @@ jobs:
         env:
           BUILD_TARGET: ${{ inputs.build_target || 'all' }}
           PTEST_STRICT: ${{ inputs.strict_ptest && '1' || '0' }}
+          LIVE_SMOKE: ${{ inputs.live_smoke && '1' || '0' }}
         run: sh tests/gate_studio.sh
