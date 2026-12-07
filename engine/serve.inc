@@ -84,7 +84,7 @@ void set_sampling(qwen::Model& m, const Req& q) {
   m.sample_seed = q.seed;
   m.stop_ids = q.stops;
   m.tol_off = q.flags & 8;
-  m.lk.set_prediction(q.prediction);
+  m.lk.set_prediction(q.prediction, (q.flags & 1024u) == 0);
 }
 
 // Bring m to a start of `prefix` without feeding: keep what it holds when that is a prefix, else resume
@@ -634,12 +634,19 @@ struct Server {
       st.verify_ms += st2.verify_ms;
       st.draft_ms += st2.draft_ms;
       st.wall_ms += st2.wall_ms;
+      st.streak_chunks += st2.streak_chunks;
+      st.streak_fail += st2.streak_fail;
+      st.streak_tokens += st2.streak_tokens;
     }
     const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
     fprintf(stderr, "dankattn: slot %u req prompt %zu (reused %u) gen %u in %u rounds (%.2f tok/round), prefill %.0f ms, %.1f tok/s wall%s\n",
             si, q.ids.size(), st.reused, n, st.rounds, double(n) / std::max(1u, st.rounds), st.prefill_ms,
             n / std::max(1e-9, double(wall) * 1e-3), q.cancel ? " (cancelled)" : "");
     if (st.tol_accepted) fprintf(stderr, "dankattn: tolerant acceptance took %u of %u tokens\n", st.tol_accepted, n);
+    if (st.streak_chunks > 0) {
+      std::lock_guard<std::mutex> g(out_mu);
+      dankattn::proto::send_burst_stats(q.rid, st.streak_tokens, st.streak_chunks, st.streak_fail);
+    }
     end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new);
     } catch (const std::runtime_error& e) {
       m.exact_hook = nullptr;

@@ -2307,7 +2307,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
               nt = last;
             }
           }
-          lk.on_burst_result(bp.src, bp.pos, nr, a, SROWS);
+          lk.on_burst_result(bp.src, bp.pos, nr, a, SROWS, bp.len);
           ckpt_pool.push_back(s0.blob);
           if (st) {
             st->verify_ms += ms + ms2;

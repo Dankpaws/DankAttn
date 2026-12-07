@@ -25,6 +25,7 @@ constexpr uint32_t CAND_SEP = 0xFFFFFFFCu;
 constexpr uint32_t LOGPROB = 0xFFFFFFFBu;
 constexpr uint32_t SPEC_PROBE = 0xFFFFFFFAu;
 constexpr uint32_t SPEC_ACCEPT = 0xFFFFFFF9u;
+constexpr uint32_t BURST_STATS = 0xFFFFFFF8u;
 
 inline bool rd(void* p, size_t n, FILE* f = stdin) { return n == 0 || fread(p, 1, n, f) == n; }
 inline bool wr(const void* p, size_t n, FILE* f = stdout) { return n == 0 || fwrite(p, 1, n, f) == n; }
@@ -73,6 +74,11 @@ inline void send_spec_probe(uint32_t rid, const std::vector<uint32_t>& drafts) {
 inline void send_spec_accept(uint32_t rid, uint32_t count) {
   uint32_t hdr[3] = {rid, SPEC_ACCEPT, count};
   fwrite(hdr, 4, 3, stdout);
+}
+
+inline void send_burst_stats(uint32_t rid, uint32_t burst_tokens, uint32_t burst_chunks, uint32_t burst_rollbacks) {
+  uint32_t hdr[5] = {rid, BURST_STATS, burst_tokens, burst_chunks, burst_rollbacks};
+  fwrite(hdr, 4, 5, stdout);
 }
 
 struct VisImg {
