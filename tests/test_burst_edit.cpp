@@ -269,11 +269,61 @@ static void test_proto_prediction_roundtrip() {
   printf("PASS: test_proto_prediction_roundtrip\n");
 }
 
+// Test 5: reset_request() resets hist_rate so acceptance state does not leak across requests.
+static void test_hist_rate_reset() {
+  dankattn::BurstEdit be;
+  for (int i = 0; i < 20; i++) be.update_rate(dankattn::BurstEdit::SRC_HIST, 12, false);
+  assert(be.rate_of(dankattn::BurstEdit::SRC_HIST, 12) < 0.25);
+
+  be.reset_request();
+  assert(be.rate_of(dankattn::BurstEdit::SRC_HIST, 4) > 0.29 && be.rate_of(dankattn::BurstEdit::SRC_HIST, 4) < 0.31);
+  assert(be.rate_of(dankattn::BurstEdit::SRC_HIST, 8) > 0.49 && be.rate_of(dankattn::BurstEdit::SRC_HIST, 8) < 0.51);
+  assert(be.rate_of(dankattn::BurstEdit::SRC_HIST, 12) > 0.69 && be.rate_of(dankattn::BurstEdit::SRC_HIST, 12) < 0.71);
+  assert(be.rate_of(dankattn::BurstEdit::SRC_HIST, 24) > 0.84 && be.rate_of(dankattn::BurstEdit::SRC_HIST, 24) < 0.86);
+  printf("PASS: test_hist_rate_reset\n");
+}
+
+// Test 6: Working-set mode (apply_mode=false) prefers history on equal matches and backs off on EMA drops.
+static void test_workset_ema_backoff() {
+  dankattn::BurstEdit be;
+  std::vector<uint32_t> doc(80);
+  for (uint32_t i = 0; i < 80; i++) doc[i] = 5000u + i;
+
+  be.sync_history(doc);
+  be.set_prediction(doc, /*apply_mode=*/false);
+  assert(!be.pred_apply);
+  assert(be.cursor_src == dankattn::BurstEdit::SRC_NONE);
+
+  // Equal match in history and working-set buffer -> history wins (no aggressive pred override)
+  std::vector<uint32_t> tail(doc.begin() + 10, doc.begin() + 20);
+  auto m = be.find(tail);
+  assert(m.valid() && m.src == dankattn::BurstEdit::SRC_HIST);
+
+  // Out-of-history working-set buffer: fires once good >= hist_smin, then backs off after bad bursts
+  be.clear_all();
+  be.set_prediction(doc, /*apply_mode=*/false);
+  be.good = 16;
+  auto bp1 = be.plan_burst(tail, 128, 128);
+  assert(bp1.fire && bp1.src == dankattn::BurstEdit::SRC_PRED);
+
+  // Repeated 0-accepted rollbacks drive pred_rate below 0.50 -> plan_burst stops firing
+  for (int i = 0; i < 6; i++) {
+    be.on_burst_result(dankattn::BurstEdit::SRC_PRED, bp1.pos, 32, 0, 128, bp1.len);
+  }
+  be.cooldown = 0;
+  be.good = 32;
+  auto bp2 = be.plan_burst(tail, 128, 128);
+  assert(!bp2.fire);
+  printf("PASS: test_workset_ema_backoff\n");
+}
+
 int main() {
   test_forward_cursor_relock();
   test_multi_hunk_edit_simulation();
   test_sentinel_isolation();
   test_proto_prediction_roundtrip();
+  test_hist_rate_reset();
+  test_workset_ema_backoff();
   printf("ALL BURST-EDIT TESTS PASSED\n");
   return 0;
 }
