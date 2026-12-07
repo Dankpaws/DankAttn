@@ -1,5 +1,14 @@
 # Changelog
 
+## v2026.12.06.1
+
+### Burst Speculative Editing & 2D Parallel Fixes
+- **Idle-server `/v1/infill` and `/v1/parallel` refusal fixed (`engine/core/scheduler.h`, PR #3):** set `Request::arrived` after `proto::read_packet()` completes instead of before blocking on `stdin`, preventing group requests from being immediately refused as stale after >60 s of server idle (`DANKATTN_GROUP_WAIT_S`).
+- **Deterministic per-request `hist_rate` reset (`engine/core/burst_edit.h`, PR #4):** `BurstEdit::reset_request()` now resets `hist_rate` alongside `pred_rate`, eliminating cross-request acceptance-rate leakage that caused run-to-run variance on identical greedy requests.
+- **Working-set EMA gate for `speculate_buffers` (`engine/core/burst_edit.h`, `engine/step.inc`, `engine/serve.inc`, PR #4):** distinguishes multi-buffer `speculate_buffers` (`flags & 1024`) from single-file OpenAI `prediction` and feeds `on_burst_result()` into per-bucket acceptance EMA gating, eliminating regressions on high-divergence tasks while keeping `DANKATTN_SLOT_PROTECT_S` intact.
+- **Frontend LRU token cache & burst telemetry (`engine/core/proto.h`, `server/engine_frontend.py`, `server/dankattn_server.py`, PR #4):** caches tokenized prediction buffers (`blake2b` 128-entry LRU) and exposes `burst_tokens`, `burst_chunks`, and `burst_rollbacks` in `usage["dankattn"]` via backward-compatible `BURST_STATS` (`0xFFFFFFF8`).
+- **Automated CI & Studio Gate (`tests/ci_cpu.sh`, `.github/workflows/{ci-cpu,studio-gate}.yml`, `tests/test_burst_edit.cpp`):** adds CPU test suite, on-demand Mac Studio hardware gate, and regression tests for `hist_rate` reset and working-set EMA backoff.
+
 ## v2026.12.06
 
 ### Burst Speculative Editing & 2D Parallel Codegen (Qwen4)
