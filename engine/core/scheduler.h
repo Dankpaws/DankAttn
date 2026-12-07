@@ -69,6 +69,7 @@ struct Inbox {
           cv.notify_all();
           continue;
         }
+        q->arrived = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> g(mu);
         live[q->rid] = q;
         queue.push_back(std::move(q));
