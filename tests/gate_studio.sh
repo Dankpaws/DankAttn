@@ -1,0 +1,125 @@
+#!/bin/sh
+# On-demand Apple Silicon gate runner for a dedicated Mac (works both from GitHub Actions
+# self-hosted runner and manually over SSH).
+#
+# What it does, deterministically:
+#   1. If a production qwen4 server is running in PROD_DIR, pauses it cleanly and
+#      guarantees restart on exit (pass, fail, or signal) via a trap.
+#   2. Builds the engine(s) cleanly (BUILD_TARGET=all by default).
+#   3. Runs the zero-GPU suite (tests/ci_cpu.sh) using PROD_DIR's venv if present.
+#   4. Runs the GPU exactness gate (tests/gate.sh: vtest, score hash, spec, ctest, ntest, jtest, vtower).
+#   5. Emits a concise receipt (and appends it to $GITHUB_STEP_SUMMARY if set).
+#
+# Environment defaults (override as needed):
+#   DANKATTN_PACK           default: $HOME/qwen4-35b/pack-w4g64-cal-dh
+#   DANKATTN_VISION_GOLDEN  default: $HOME/qwen4-35b/vision-golden-448x640.bin (if present)
+#   QWEN4_DIR               default: /Volumes/StudioSSD/models/Qwen4-35B-A3B (if present)
+#   PROD_DIR                default: $HOME/dankattn
+#   BUILD_TARGET            default: all  (or qwen4)
+#   RESTORE_PROD            default: 1    (set 0 to skip pausing/restoring prod server)
+set -eu
+cd "$(dirname "$0")/.."
+REPO_ROOT="$(pwd)"
+
+export DANKATTN_PACK="${DANKATTN_PACK:-$HOME/qwen4-35b/pack-w4g64-cal-dh}"
+if [ -z "${DANKATTN_VISION_GOLDEN:-}" ] && [ -f "$HOME/qwen4-35b/vision-golden-448x640.bin" ]; then
+  export DANKATTN_VISION_GOLDEN="$HOME/qwen4-35b/vision-golden-448x640.bin"
+fi
+if [ -z "${QWEN4_DIR:-}" ] && [ -f "/Volumes/StudioSSD/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json" ]; then
+  export QWEN4_DIR="/Volumes/StudioSSD/models/Qwen4-35B-A3B"
+fi
+PROD_DIR="${PROD_DIR:-$HOME/dankattn}"
+BUILD_TARGET="${BUILD_TARGET:-all}"
+RESTORE_PROD="${RESTORE_PROD:-1}"
+
+if [ ! -d "$DANKATTN_PACK" ]; then
+  echo "FATAL: DANKATTN_PACK not found: $DANKATTN_PACK" >&2
+  exit 2
+fi
+
+PY="${PYTHON:-}"
+if [ -z "$PY" ]; then
+  if [ -x "$REPO_ROOT/.venv/bin/python" ]; then PY="$REPO_ROOT/.venv/bin/python"
+  elif [ -x "$PROD_DIR/.venv/bin/python" ]; then PY="$PROD_DIR/.venv/bin/python"
+  else PY="python3"
+  fi
+fi
+export PYTHON="$PY"
+
+T0=$(date +%s)
+COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "detached")
+CHIP=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)
+RAM_GB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))
+MACOS=$(sw_vers -productVersion 2>/dev/null || uname -r)
+
+WAS_RUNNING=0
+restore_prod() {
+  rc=$?
+  if [ "$WAS_RUNNING" -eq 1 ] && [ "$RESTORE_PROD" -eq 1 ]; then
+    echo "== Restoring production server ($PROD_DIR/server/qwen4_serve.sh start) =="
+    QWEN4_PACK="$DANKATTN_PACK" sh "$PROD_DIR/server/qwen4_serve.sh" start || echo "WARN: failed to restart prod server" >&2
+  fi
+  exit "$rc"
+}
+trap restore_prod EXIT INT TERM
+
+if [ "$RESTORE_PROD" -eq 1 ] && [ -x "$PROD_DIR/server/qwen4_serve.sh" ]; then
+  if pgrep -f "dankattn_server.py.*--port 8344" >/dev/null 2>&1 || pgrep -f "build/dankattn .* serve" >/dev/null 2>&1; then
+    WAS_RUNNING=1
+    echo "== Pausing production server on :8344 for gate run (will auto-restore) =="
+    sh "$PROD_DIR/server/qwen4_serve.sh" stop || true
+    sleep 3
+  fi
+fi
+
+echo "================================================================"
+echo "DankAttn Studio Gate"
+echo "  Commit : $COMMIT ($BRANCH)"
+echo "  Host   : $CHIP (${RAM_GB} GB) / macOS $MACOS"
+echo "  Pack   : $DANKATTN_PACK"
+echo "  Target : $BUILD_TARGET"
+echo "================================================================"
+
+echo "== [1/3] Build ($BUILD_TARGET) =="
+sh build.sh "$BUILD_TARGET"
+
+echo "== [2/3] CPU / Frontend / Unit Suite =="
+sh tests/ci_cpu.sh
+
+echo "== [3/3] GPU Exactness Gate =="
+GATE_LOG="${TMPDIR:-/tmp}/dankattn_studio_gate.$$.log"
+set +e
+sh tests/gate.sh 2>&1 | tee "$GATE_LOG"
+GATE_RC=${PIPESTATUS:-$?}
+# POSIX sh fallback when PIPESTATUS is unavailable
+if grep -q "^GATE PASSED$" "$GATE_LOG"; then GATE_RC=0; else GATE_RC=1; fi
+set -e
+
+ELAPSED=$(( $(date +%s) - T0 ))
+SCORE_LINE=$(grep "^ok    score hash:" "$GATE_LOG" || grep "^FAIL  score hash:" "$GATE_LOG" || echo "n/a")
+STATUS="PASSED"
+[ "$GATE_RC" -ne 0 ] && STATUS="FAILED"
+
+echo "================================================================"
+echo "STUDIO GATE $STATUS in ${ELAPSED}s — commit $COMMIT"
+echo "  $SCORE_LINE"
+echo "================================================================"
+
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo "## DankAttn Studio Gate — **$STATUS**"
+    echo ""
+    echo "- **Commit:** \`$COMMIT\` (\`$BRANCH\`)"
+    echo "- **Hardware:** $CHIP (${RAM_GB} GB), macOS $MACOS"
+    echo "- **Duration:** ${ELAPSED}s"
+    echo "- **Build target:** \`$BUILD_TARGET\`"
+    echo ""
+    echo '```'
+    cat "$GATE_LOG"
+    echo '```'
+  } >> "$GITHUB_STEP_SUMMARY"
+fi
+
+rm -f "$GATE_LOG"
+exit "$GATE_RC"
