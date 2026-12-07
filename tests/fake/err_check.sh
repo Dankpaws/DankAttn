@@ -61,7 +61,7 @@ req "oversize (stream)"              400 'context_length_exceeded|exceeds' "$(ec
 req "group refused (stream)"         409 'group'                         "{$M,\"max_tokens\":20,\"stream\":true,\"start_group\":{\"id\":\"g\",\"count\":2,\"index\":0}}"
 req "group refused (non-stream)"     409 'group'                         "{$M,\"max_tokens\":20,\"start_group\":{\"id\":\"g2\",\"count\":2,\"index\":0}}"
 req "mid-stream failure (stream)"    200 'error|engine exited'           "{$M,\"max_tokens\":7,\"stream\":true}"
-req "mid-stream failure (non-stream)" 500 'error|engine exited'          "{$M,\"max_tokens\":7}"
+req "mid-stream failure (non-stream)" 503 'engine_unavailable|engine exited' "{$M,\"max_tokens\":7}"
 req "capacity cut -> finish length"  200 '"finish_reason":[[:space:]]*"length"' "{$M,\"max_tokens\":3}"
 req "bad max_tokens -> 400"          400 'error|max_tokens'              "{$M,\"max_tokens\":-5}"
 req "bad top_p -> 400"               400 'error|top_p'                   "{$M,\"top_p\":1.5}"
@@ -70,7 +70,7 @@ req "no messages -> 400"             400 'error|messages'                "{\"max
 # engine crashes mid-request: held, resumed on the restarted engine
 req "crash -> resumed (non-stream)"  200 '"choices"'                     "{$M,\"max_tokens\":9}"
 req "crash -> resumed (stream)"      200 'data: \[DONE\]'                "{$M,\"max_tokens\":9,\"stream\":true}"
-req "crashes twice -> error"         500 'error'                         "{$M,\"max_tokens\":11}"
+req "crashes twice -> error"         503 'engine_unavailable|error'      "{$M,\"max_tokens\":11}"
 req "arrives during restart -> waits" 200 '"choices"'                    "{$M,\"max_tokens\":20}"
 
 # client leaves while held, then verify server recovers cleanly
