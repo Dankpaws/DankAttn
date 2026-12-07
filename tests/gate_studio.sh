@@ -60,7 +60,7 @@ restore_prod() {
   rc=$?
   if [ "$WAS_RUNNING" -eq 1 ] && [ "$RESTORE_PROD" -eq 1 ]; then
     echo "== Restoring production server ($PROD_DIR/server/qwen4_serve.sh start) =="
-    QWEN4_PACK="$DANKATTN_PACK" sh "$PROD_DIR/server/qwen4_serve.sh" start || echo "WARN: failed to restart prod server" >&2
+    env -u RUNNER_TRACKING_ID QWEN4_PACK="$DANKATTN_PACK" sh "$PROD_DIR/server/qwen4_serve.sh" start || echo "WARN: failed to restart prod server" >&2
   fi
   exit "$rc"
 }
