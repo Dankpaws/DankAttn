@@ -19,20 +19,77 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
-def _resolve_ref(schema: dict, root: dict) -> dict:
-    if "$ref" not in schema:
+def _resolve_ref(schema: dict, root: dict, _depth: int = 0, flatten_all_of: bool = True) -> dict:
+    if not isinstance(schema, dict) or _depth > 16:
+        return schema if isinstance(schema, dict) else {}
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if isinstance(ref, str) and ref.startswith("#/"):
+            cur: Any = root
+            for part in ref[2:].split("/"):
+                part = part.replace("~1", "/").replace("~0", "~")
+                if isinstance(cur, dict) and part in cur:
+                    cur = cur[part]
+                else:
+                    cur = None
+                    break
+            if isinstance(cur, dict):
+                schema = _resolve_ref(cur, root, _depth + 1, flatten_all_of=flatten_all_of)
+    if flatten_all_of and isinstance(schema.get("allOf"), list) and schema["allOf"]:
+        return _merge_all_of(schema, root, _depth + 1)
+    return schema
+
+
+def _merge_all_of(schema: dict, root: dict, _depth: int = 0) -> dict:
+    """Flatten `allOf` subschemas into a single effective schema dict for incremental DFA matching."""
+    parts = [s for s in schema.get("allOf", []) if isinstance(s, dict)]
+    if not parts:
         return schema
-    ref = schema["$ref"]
-    if not isinstance(ref, str) or not ref.startswith("#/"):
-        return schema
-    cur: Any = root
-    for part in ref[2:].split("/"):
-        part = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
+    merged: dict[str, Any] = {k: v for k, v in schema.items() if k != "allOf"}
+    allowed_types: set[str] | None = None
+    if "type" in merged:
+        t0 = merged["type"]
+        allowed_types = {t0} if isinstance(t0, str) else (set(t0) if isinstance(t0, list) else None)
+    props: dict[str, Any] = dict(merged.get("properties") or {})
+    req: list[str] = list(merged.get("required") or [])
+    req_seen = set(req)
+    addl = merged.get("additionalProperties", True)
+    for raw_sub in parts:
+        sub = _resolve_ref(raw_sub, root, _depth)
+        if "type" in sub:
+            st = sub["type"]
+            st_set = {st} if isinstance(st, str) else (set(st) if isinstance(st, list) else set())
+            allowed_types = st_set if allowed_types is None else (allowed_types & st_set)
+        if "properties" in sub and isinstance(sub["properties"], dict):
+            for k, v in sub["properties"].items():
+                if k in props and isinstance(props[k], dict) and isinstance(v, dict):
+                    props[k] = _merge_all_of({"allOf": [props[k], v]}, root, _depth + 1)
+                else:
+                    props[k] = v
+        for r in sub.get("required") or []:
+            if r not in req_seen:
+                req.append(r)
+                req_seen.add(r)
+        if "additionalProperties" in sub:
+            if sub["additionalProperties"] is False:
+                addl = False
+            elif addl is not False and isinstance(sub["additionalProperties"], dict):
+                addl = sub["additionalProperties"]
+        for k in ("const", "enum", "items", "minLength", "maxLength", "minItems", "maxItems", "anyOf", "oneOf"):
+            if k in sub and k not in merged:
+                merged[k] = sub[k]
+    if allowed_types is not None:
+        if len(allowed_types) == 1:
+            merged["type"] = next(iter(allowed_types))
         else:
-            return schema
-    return cur if isinstance(cur, dict) else schema
+            merged["type"] = sorted(allowed_types)
+    if props:
+        merged["properties"] = props
+    if req:
+        merged["required"] = req
+    if addl is not True:
+        merged["additionalProperties"] = addl
+    return merged
 
 
 def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None) -> tuple[bool, str]:
@@ -41,7 +98,13 @@ def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None
         return True, ""
     if root is None:
         root = schema
-    schema = _resolve_ref(schema, root)
+    schema = _resolve_ref(schema, root, flatten_all_of=False)
+
+    if isinstance(schema.get("allOf"), list):
+        for sub in schema["allOf"]:
+            ok, err = validate_json_schema(val, sub, root)
+            if not ok:
+                return False, f"allOf: {err}"
 
     if "const" in schema:
         if val != schema["const"] or type(val) is not type(schema["const"]):
@@ -216,6 +279,15 @@ class JsonSchemaDFA:
 
     def _allowed_types(self, sch: dict) -> set[str]:
         sch = _resolve_ref(sch, self.root)
+        if "const" in sch:
+            v = sch["const"]
+            if v is None: return {"null"}
+            if isinstance(v, bool): return {"boolean"}
+            if isinstance(v, int): return {"integer"}
+            if isinstance(v, float): return {"number"}
+            if isinstance(v, str): return {"string"}
+            if isinstance(v, list): return {"array"}
+            if isinstance(v, dict): return {"object"}
         if "enum" in sch:
             out: set[str] = set()
             for v in sch["enum"]:
@@ -287,7 +359,7 @@ class JsonSchemaDFA:
             if ch == "\\":
                 self.mode = "str_esc"
                 return True
-            if ord(ch) < 0x20:
+            if ord(ch) < 0x20 or (0xD800 <= ord(ch) <= 0xDFFF):
                 self.dead = True
                 return False
             self.str_buf += ch
@@ -481,7 +553,11 @@ class JsonSchemaDFA:
         return True
 
     def is_complete(self) -> bool:
-        return not self.dead and self.mode == "done"
+        if self.dead:
+            return False
+        if self.mode == "done":
+            return True
+        return not self.stack and self.mode in ("num_zero", "num_int", "num_frac", "num_exp")
 
     def accepts_token(self, tok_str: str) -> bool:
         c = self.clone()
