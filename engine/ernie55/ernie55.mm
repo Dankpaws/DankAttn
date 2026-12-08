@@ -1865,29 +1865,49 @@ bool Model::read_prefix_header(const std::string& path, std::vector<uint32_t>& t
   return ok;
 }
 
-bool Model::save_prefix(const std::string& path, size_t* out_bytes) const {
+Model::PrefixSnap Model::snapshot_prefix() const {
   if (mtl4.enabled) const_cast<Model*>(this)->mtl4.wait_pending();
-  if (pos == 0 || !can_truncate(pos) || history.size() < pos) return false;
+  PrefixSnap s;
+  s.fingerprint = pack_fingerprint(*this);
+  s.pos = (pos > 0 && can_truncate(pos) && history.size() >= pos) ? pos : 0u;
+  s.cap = cap;
+  s.nL = nL;
+  s.H = H;
+  s.vocab = vocab;
+  if (s.pos > 0) {
+    s.history.assign(history.begin(), history.begin() + long(s.pos));
+    s.ck.resize(ckpt_bytes(s.pos));
+    write_ckpt(s.pos, s.ck.data());
+  }
+  s.layers.resize(nL);
+  for (uint32_t i = 0; i < nL; i++) {
+    s.layers[i] = {L[i].is_dsa, L[i].hca_comp_cache, L[i].dsa_lat_q8, L[i].dsa_idx_k8};
+  }
+  return s;
+}
+
+bool Model::save_prefix_snap(const PrefixSnap& s, const std::string& path, double* out_ms, size_t* out_bytes) const {
+  if (s.pos == 0 || s.history.size() < s.pos) return false;
+  const auto t0 = std::chrono::steady_clock::now();
   PrefixHdr h;
-  h.fingerprint = pack_fingerprint(*this);
-  h.pos = pos; h.nL = nL; h.H = H; h.vocab = vocab;
-  h.ckpt_bytes = ckpt_bytes(pos);
-  std::vector<uint8_t> ck(h.ckpt_bytes);
-  write_ckpt(pos, ck.data());
+  h.fingerprint = s.fingerprint;
+  h.pos = s.pos; h.nL = s.nL; h.H = s.H; h.vocab = s.vocab;
+  h.ckpt_bytes = uint32_t(s.ck.size());
   const std::string tmp = path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "wb");
   if (!f) return false;
-  bool ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(history.data(), 4, pos, f) == pos &&
-            (ck.empty() || fwrite(ck.data(), 1, ck.size(), f) == ck.size());
+  bool ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(s.history.data(), 4, s.pos, f) == s.pos &&
+            (s.ck.empty() || fwrite(s.ck.data(), 1, s.ck.size(), f) == s.ck.size());
   size_t body = 0;
-  for (uint32_t i = 0; i < nL && ok; i++) {
-    if (!L[i].is_dsa) {
-      const size_t n = size_t(pos / 128) * 1024;
-      ok = n == 0 || fwrite([L[i].hca_comp_cache contents], 1, n, f) == n;
+  for (uint32_t i = 0; i < s.nL && ok; i++) {
+    if (!s.layers[i].is_dsa) {
+      const size_t n = size_t(s.pos / 128) * 1024;
+      ok = n == 0 || fwrite([s.layers[i].hca_comp_cache contents], 1, n, f) == n;
       body += n;
     } else {
-      const size_t a = size_t(pos) * 672, b = size_t(pos) * 136;
-      ok = fwrite([L[i].dsa_lat_q8 contents], 1, a, f) == a && fwrite([L[i].dsa_idx_k8 contents], 1, b, f) == b;
+      const size_t a = size_t(s.pos) * 672, b = size_t(s.pos) * 136;
+      ok = fwrite([s.layers[i].dsa_lat_q8 contents], 1, a, f) == a &&
+           fwrite([s.layers[i].dsa_idx_k8 contents], 1, b, f) == b;
       body += a + b;
     }
   }
@@ -1896,8 +1916,59 @@ bool Model::save_prefix(const std::string& path, size_t* out_bytes) const {
     unlink(tmp.c_str());
     return false;
   }
-  if (out_bytes) *out_bytes = sizeof h + size_t(pos) * 4 + h.ckpt_bytes + body;
+  if (out_ms) *out_ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
+  if (out_bytes) *out_bytes = sizeof h + size_t(s.pos) * 4 + h.ckpt_bytes + body;
   return true;
+}
+
+void Model::load_prefix_into(const PrefixSnap& target, const std::string& path,
+                             const std::vector<uint32_t>& prompt, PrefixLoad& out) const {
+  out = PrefixLoad{};
+  const auto t0 = std::chrono::steady_clock::now();
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return;
+  PrefixHdr h;
+  bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == PrefixHdr{}.magic && h.version == PrefixHdr{}.version &&
+            h.fingerprint == target.fingerprint && h.nL == target.nL && h.H == target.H && h.vocab == target.vocab &&
+            h.pos > 0 && h.pos < target.cap && h.ckpt_bytes == ckpt_bytes(h.pos);
+  if (ok) {
+    out.toks.resize(h.pos);
+    ok = fread(out.toks.data(), 4, h.pos, f) == h.pos && h.pos < prompt.size() &&
+         std::equal(out.toks.begin(), out.toks.end(), prompt.begin());
+  }
+  if (ok) {
+    out.ck.resize(h.ckpt_bytes);
+    ok = out.ck.empty() || fread(out.ck.data(), 1, out.ck.size(), f) == out.ck.size();
+  }
+  for (uint32_t i = 0; i < target.nL && ok; i++) {
+    if (!target.layers[i].is_dsa) {
+      const size_t n = size_t(h.pos / 128) * 1024;
+      ok = n == 0 || fread([target.layers[i].hca_comp_cache contents], 1, n, f) == n;
+    } else {
+      const size_t a = size_t(h.pos) * 672, b = size_t(h.pos) * 136;
+      ok = fread([target.layers[i].dsa_lat_q8 contents], 1, a, f) == a &&
+           fread([target.layers[i].dsa_idx_k8 contents], 1, b, f) == b;
+    }
+  }
+  fclose(f);
+  out.ok = ok;
+  out.pos = ok ? h.pos : 0u;
+  out.ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
+}
+
+uint32_t Model::apply_prefix_load(PrefixLoad&& in) {
+  reset();
+  if (!in.ok || in.pos == 0) return 0;
+  read_ckpt(in.pos, in.ck.data());
+  pos = in.pos;
+  history = std::move(in.toks);
+  save_ckpt();
+  return pos;
+}
+
+bool Model::save_prefix(const std::string& path, size_t* out_bytes) const {
+  const PrefixSnap s = snapshot_prefix();
+  return save_prefix_snap(s, path, nullptr, out_bytes);
 }
 
 uint32_t Model::load_prefix(const std::string& path, const std::vector<uint32_t>& prompt) {

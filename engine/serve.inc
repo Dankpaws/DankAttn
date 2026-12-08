@@ -49,9 +49,17 @@ static dankattn::sched::Inbox& inbox_state() { static dankattn::sched::Inbox in;
 static dankattn::GpuSampler& gpu_sampler() { static dankattn::GpuSampler gs; return gs; }
 
 // Opt-in SSD prefix cache for slot 0 (enabled when DANKATTN_PCACHE=<dir> is set and != "0").
+// Supports non-blocking async save/load while pool lanes decode concurrently.
 struct PrefixCache : dankattn::pcache::AsyncCache {
   static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
   uint64_t fp = 0;
+  double last_load_ms = 0.0;
+  uint32_t last_load_pos = 0;
+
+  static void notify_inbox() {
+    { std::lock_guard<std::mutex> g(inbox_state().mu); }
+    inbox_state().notify_all();
+  }
 
   void init(const qwen::Model& m) {
     const auto cfg = dankattn::CommonConfig::load(nullptr, dankattn::CommonDefaults{
@@ -71,22 +79,38 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
                      });
   }
 
-  void save(qwen::Model& m, const std::string& protect = "") {
-    if (!on || m.pos < PC_MIN || !m.vspans.empty()) return;
-    AsyncCache::start_save(
-        m.pos, m.history, m.prefix_bytes(m.pos), protect, /*async=*/false, [] {},
+  bool save(qwen::Model& m, const std::string& protect = "", bool async = false) {
+    if (!on || m.pos < PC_MIN || !m.vspans.empty()) return false;
+    m.sync_copies();
+    return AsyncCache::start_save(
+        m.pos, m.history, m.prefix_bytes(m.pos), protect, async, notify_inbox,
         [&m](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
           if (floor) *floor = m.pos;
           return m.save_prefix(p, ms, bytes);
         });
   }
 
-  bool load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0) {
+  bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async = false) {
     if (!on || path.empty()) return false;
-    double ms = 0.0;
-    if (!m.load_prefix(path, &ms)) return false;
-    fprintf(stderr, "dankattn: rid %u pcache restored %u tokens (was %u) in %.0f ms\n", rid, m.pos, c0, ms);
-    return true;
+    m.sync_copies();
+    last_load_ms = 0.0;
+    last_load_pos = 0;
+    return AsyncCache::start_load(
+        path, rid, c0, async, notify_inbox,
+        [this, &m](const std::string& p) {
+          if (m.load_prefix(p, &last_load_ms)) last_load_pos = m.pos;
+        },
+        [this](double* ms) -> uint32_t {
+          if (ms) *ms = last_load_ms;
+          return last_load_pos;
+        });
+  }
+
+  uint32_t finish_load() {
+    return AsyncCache::finish_load([this](double* ms) -> uint32_t {
+      if (ms) *ms = last_load_ms;
+      return last_load_pos;
+    });
   }
 };
 static PrefixCache& pcache() { static PrefixCache p; return p; }
@@ -697,7 +721,7 @@ struct Server {
       if (restore) {
         std::string load_path;
         uint32_t keep2 = 0;
-        if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().load(m, load_path, q.rid, c0);
+        if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().start_load(m, load_path, q.rid, c0, /*async=*/false);
       }
     }
     m.set_vision(std::move(vsp));
@@ -1009,9 +1033,33 @@ struct Server {
         it = lane_q.erase(it);
         admit(q, uint32_t(k));
       }
+      // poll background slot-0 SSD prefix cache I/O so lanes never stall
+      pcache().poll_save();
+      if (pcache().poll_load()) pcache().finish_load();
       // a slot request runs on slot 0 while cooperatively yielding between rounds to admit/step pool lanes
-      if (!slot_q.empty()) {
+      if (!slot_q.empty() && !pcache().saving() && !pcache().loading()) {
         auto q = slot_q.front();
+        // If pool lanes are running and slot 0 needs an SSD pcache save/load, run it asynchronously
+        // while lanes keep decoding instead of blocking the pool loop.
+        if (!runs.empty() && !slots.empty() && pcache().on && q->imgs.empty() && !q->cancel) {
+          qwen::Model& m0 = *slots[0];
+          const uint32_t c0 = uint32_t(common_vis(m0, *q));
+          uint32_t keep = 0;
+          std::string best_path;
+          const int e = pcache().best(q->ids, &keep, &best_path);
+          const bool restore = e >= 0 && keep > c0 + PrefixCache::PC_GAIN;
+          if ((restore || m0.pos > c0 + PrefixCache::PC_MIN) && pcache().save(m0, restore ? best_path : "", /*async=*/true)) {
+            continue;
+          }
+          if (restore) {
+            std::string load_path;
+            uint32_t keep2 = 0;
+            if (pcache().best(q->ids, &keep2, &load_path) >= 0 &&
+                pcache().start_load(m0, load_path, q->rid, c0, /*async=*/true)) {
+              continue;
+            }
+          }
+        }
         slot_q.pop_front();
         if (q->cancel) drop(q);
         else {
@@ -1109,7 +1157,13 @@ struct Server {
     auto& in = inbox_state();
     if (!slots.empty()) pcache().init(*slots[0]);
     in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr});
-    if (pool) { run_pool(); in.join(); return; }
+    if (pool) {
+      run_pool();
+      pcache().wait_save();
+      pcache().wait_load();
+      in.join();
+      return;
+    }
     std::deque<ReqP> lone_q;
     std::map<uint32_t, std::vector<ReqP>> pending;  // group id -> members so far
     for (;;) {

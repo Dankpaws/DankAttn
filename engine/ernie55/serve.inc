@@ -56,9 +56,16 @@ static const Cfg& cfg() {
 static Inbox& inbox_state() { static Inbox in; return in; }
 static dankattn::GpuSampler& gpu_sampler() { static dankattn::GpuSampler g; return g; }
 
-// SSD prefix cache of slot 0 (synchronous: a save happens only when slot 0 is about to be overwritten).
+// SSD prefix cache of slot 0 (non-blocking background save/load when side lanes are active).
 struct PrefixCache : dankattn::pcache::AsyncCache {
   static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
+  ernie55::Model::PrefixLoad load_res;
+
+  static void notify_inbox() {
+    { std::lock_guard<std::mutex> g(inbox_state().mu); }
+    inbox_state().notify_all();
+  }
+
   void init(const ernie55::Model& m) {
     AsyncCache::init("ernie55", ".e5p", cfg().pcache_dir, size_t(cfg().pcache_gb * 1e9),
                      size_t(cfg().pcache_free_gb * 1e9), PC_MIN, PC_GAIN,
@@ -71,30 +78,40 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
                        return true;
                      });
   }
-  // save the current slot (must be slot 0)
-  void save(ernie55::Model& m, const std::string& protect = "") {
-    if (!on || m.pos < PC_MIN) return;
-    const size_t need = size_t(m.pos) * 5200 + m.ckpt_bytes(m.pos) + (size_t(1) << 20);
-    AsyncCache::start_save(m.pos, m.history, need, protect, /*async=*/false, [] {},
-                           [&m](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
-                             const auto t0 = std::chrono::steady_clock::now();
-                             const bool ok = m.save_prefix(p, bytes);
-                             *ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
-                             *floor = m.pos;
-                             return ok;
-                           });
+  // save the current slot (must be slot 0); returns true when an async background save started
+  bool save(ernie55::Model& m, const std::string& protect = "", bool async = false) {
+    if (!on || m.pos < PC_MIN) return false;
+    auto snap = std::make_shared<ernie55::Model::PrefixSnap>(m.snapshot_prefix());
+    if (snap->pos < PC_MIN) return false;
+    const size_t need = size_t(snap->pos) * 5200 + snap->ck.size() + (size_t(1) << 20);
+    return AsyncCache::start_save(
+        snap->pos, snap->history, need, protect, async, notify_inbox,
+        [&m, snap](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
+          if (floor) *floor = snap->pos;
+          return m.save_prefix_snap(*snap, p, ms, bytes);
+        });
   }
-  uint32_t load(ernie55::Model& m, int e, const std::vector<uint32_t>& prompt, uint32_t rid, uint32_t c0) {
-    uint32_t got = 0;
-    AsyncCache::start_load(ents[size_t(e)].path, rid, c0, /*async=*/false, [] {},
-                           [](const std::string&) {},
-                           [&](double* ms) -> uint32_t {
-                             const auto t0 = std::chrono::steady_clock::now();
-                             got = m.load_prefix(ents[size_t(e)].path, prompt);
-                             *ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
-                             return got;
-                           });
-    return got;
+  // load into slot 0; returns true when an async background load started
+  bool start_load(ernie55::Model& m, const std::string& path, const std::vector<uint32_t>& prompt,
+                  uint32_t rid, uint32_t c0, bool async) {
+    auto target = std::make_shared<ernie55::Model::PrefixSnap>(m.snapshot_prefix());
+    auto pcopy = std::make_shared<std::vector<uint32_t>>(prompt);
+    load_res = ernie55::Model::PrefixLoad{};
+    return AsyncCache::start_load(
+        path, rid, c0, async, notify_inbox,
+        [this, &m, target, pcopy](const std::string& p) { m.load_prefix_into(*target, p, *pcopy, load_res); },
+        [this, &m](double* ms) -> uint32_t {
+          if (ms) *ms = load_res.ms;
+          m.use_slot(0);
+          return m.apply_prefix_load(std::move(load_res));
+        });
+  }
+  uint32_t finish_load(ernie55::Model& m) {
+    return AsyncCache::finish_load([this, &m](double* ms) -> uint32_t {
+      if (ms) *ms = load_res.ms;
+      m.use_slot(0);
+      return m.apply_prefix_load(std::move(load_res));
+    });
   }
 };
 static PrefixCache& pcache() { static PrefixCache p; return p; }
@@ -270,11 +287,26 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
       std::string best_path;
       const int e = pc.best(q->ids, &keep, &best_path);
       const bool restore = e >= 0 && keep > c0 + PrefixCache::PC_GAIN;
-      if (restore || m.pos > c0 + PrefixCache::PC_MIN) pc.save(m, restore ? best_path : "");
+      if (restore || m.pos > c0 + PrefixCache::PC_MIN) {
+        const bool use_async = !active.empty();
+        if (pc.save(m, restore ? best_path : "", use_async)) {
+          busy[0] = true;
+          in.push_front(q);
+          return;
+        }
+      }
       if (restore) {
+        std::string load_path;
         uint32_t keep2 = 0;
-        const int e2 = pc.best(q->ids, &keep2);
-        if (e2 >= 0 && pc.load(m, e2, q->ids, q->rid, c0) == 0) m.reset();
+        const int e2 = pc.best(q->ids, &keep2, &load_path);
+        if (e2 >= 0) {
+          const bool use_async = !active.empty();
+          if (pc.start_load(m, load_path, q->ids, q->rid, c0, use_async)) {
+            busy[0] = true;
+            in.push_front(q);
+            return;
+          }
+        }
       }
     }
     a.reused = m.resume(q->ids);
@@ -454,9 +486,14 @@ static int run(ernie55::Model& m) {
   std::vector<bool> busy(m.slots_.size(), false);
 
   for (;;) {
+    if (pcache().poll_save()) busy[0] = false;
+    if (pcache().poll_load()) {
+      pcache().finish_load(m);
+      busy[0] = false;
+    }
     admit_requests(m, active, busy);
     if (active.empty()) {
-      if (!in.wait_for_work()) break;
+      if (!in.wait_for_work([&] { return !pcache().saving() && !pcache().loading(); })) break;
       continue;
     }
     @autoreleasepool {
@@ -552,6 +589,8 @@ static int run(ernie55::Model& m) {
     }
   }
   in.join();
+  pcache().wait_save();
+  pcache().wait_load();
   m.use_slot(0);
   pcache().save(m);  // a clean stop keeps the main conversation for the next start
   return 0;
