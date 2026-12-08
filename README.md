@@ -79,11 +79,11 @@ curl http://127.0.0.1:8344/v1/chat/completions \
   }'
 ```
 
-- **Qwen4** pairs this with a 32–256-row prefill-path burst verifier and automatic conversation-history indexing, so copy-heavy edits (and verbatim `<think>`-to-output blocks) run **~1.9–3.1× faster** than DFlash2 alone while remaining lossless.
-- **Inkling-2, Hy4, and ERNIE-5.5** feed matched prediction spans directly into their speculative verifiers, skipping neural/n-gram draft overhead on unchanged text.
+- **Qwen4** pairs this with a 32–256-row prefill-path burst verifier and automatic conversation-history indexing, reaching **719–1,055 tok/s** (**1.9–2.6×** over DFlash2 alone, **5.8–8.5×** over plain decode) on copy-heavy edits while staying bit-exact.
+- **Inkling-2, Hy4, and ERNIE-5.5** feed matched prediction spans directly into their speculative verifiers, reaching **518–537 tok/s** on Inkling-2-Mini (1.5–1.6× over DFlash2), **294–342 tok/s** on Hy4-flash (1.7–1.9× over DFly2-B6), and **201–212 tok/s** on ERNIE-5.5 (1.0–1.2× over 3-gram lookup).
 - **Plain chat, reasoning, and novel prose** run at normal speculative speed (~1.0×, no penalty).
 
-See [docs/api.md](docs/api.md) for `speculate_buffers`, multi-hole `/v1/infill`, and `/v1/parallel` examples.
+Full edit-workload runs, prompts, and raw logs: https://bench.dankpaws.com/edits.html. See [docs/api.md](docs/api.md) for `speculate_buffers`, multi-hole `/v1/infill`, and `/v1/parallel` examples.
 
 ## How fast
 
