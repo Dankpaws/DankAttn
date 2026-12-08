@@ -214,12 +214,7 @@ struct MmArgs {
   uint rm;   // GROUPED decode: store / post-process only the routed rows (rmask from moe_route)
 };
 
-static inline uint frag_off(uint m, uint k, uint K) {
-  const uint kk = k & 31, mm = m & 15;
-  const uint l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
-  const uint i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-  return ((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i;
-}
+#include "common.metal"
 #include "mm2_epilogues.metal"
 
 // TILES (1, 2 or 4): 16-row tiles per threadgroup that share every unpacked weight operand, so a

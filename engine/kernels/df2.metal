@@ -1,13 +1,7 @@
 // DFlash2 overlay drafter kernels for Qwen4-35B-A3B (5-layer Qwen3 SWA-2048 + 2-tap dynamic conv).
 #include <metal_stdlib>
 using namespace metal;
-
-static inline uint frag_off(uint m, uint k, uint K) {
-  const uint kk = k & 31, mm = m & 15;
-  const uint l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
-  const uint i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-  return ((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i;
-}
+#include "common.metal"
 
 // 0. GPU-side exact acceptance + next-draft anchor setup (1 TG, 32 threads).
 // gpu_acc layout: [0]=a, [1]=j=a+1, [2]=nt=amax_i[a], [3]=new_df2_ctx_pos, [4..19]=g[0..MV-1].

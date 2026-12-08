@@ -4,6 +4,7 @@
 // 200k-element CPU scan.
 #pragma once
 #include "../mtl.h"
+#include "mtl4.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -38,18 +39,28 @@ struct GpuSampler {
   id<MTLBuffer> mask_buf = nil;
   id<MTLBuffer> out_buf = nil;
   uint32_t cap_words = 0;
+  Mtl4Runtime* reg_mtl4 = nullptr;
 
-  void ensure_init(mtl::Ctx& C, uint32_t vocab) {
+  void ensure_init(mtl::Ctx& C, uint32_t vocab, Mtl4Runtime* mtl4 = nullptr) {
     if (!pso) {
       const std::string src = mtl::slurp(mtl::tree_root() + "/engine/kernels/sampling.metal");
       pso = C.pipe(src, "dank_sample_masked_lp", {{"DANK_SAMPLING_STANDALONE", "1"}});
     }
     const uint32_t words = (vocab + 31u) / 32u;
+    bool alloc = false;
     if (!mask_buf || words > cap_words) {
       cap_words = std::max(words, 64u);
       mask_buf = C.buf(size_t(cap_words) * 4u);
+      alloc = true;
     }
-    if (!out_buf) out_buf = C.buf(sizeof(Out));
+    if (!out_buf) {
+      out_buf = C.buf(sizeof(Out));
+      alloc = true;
+    }
+    if (mtl4 && mtl4->enabled && (alloc || reg_mtl4 != mtl4)) {
+      mtl4->add_buffers({mask_buf, out_buf});
+      reg_mtl4 = mtl4;
+    }
   }
 
   uint32_t sample(
@@ -58,11 +69,12 @@ struct GpuSampler {
       float temp, float top_p, uint32_t top_k, float min_p,
       uint64_t seed, uint32_t pos,
       bool want_lp, uint32_t n_top,
-      float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) {
+      float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops,
+      Mtl4Runtime* mtl4 = nullptr) {
     out_lp = 0.0f;
     out_tops.clear();
     if (vocab == 0 || !logits_buf) return 0;
-    ensure_init(C, vocab);
+    ensure_init(C, vocab, mtl4);
 
     const bool use_mask = (allowed != nullptr && !allowed->empty());
     if (use_mask) {
@@ -88,18 +100,29 @@ struct GpuSampler {
         pos,
     };
 
-    id<MTLCommandBuffer> cb = [C.q commandBuffer];
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setComputePipelineState:pso];
-    [e setBuffer:logits_buf offset:logits_byte_off atIndex:0];
-    [e setBuffer:mask_buf offset:0 atIndex:1];
-    [e setBuffer:out_buf offset:0 atIndex:2];
-    [e setBytes:&a length:sizeof(a) atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-    [e endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    if (cb.error) mtl::die("GpuSampler error", cb.error);
+    if (mtl4 && mtl4->enabled) {
+      id<MTLComputeCommandEncoder> e = mtl4->begin(false);
+      [e setComputePipelineState:pso];
+      [e setBuffer:logits_buf offset:logits_byte_off atIndex:0];
+      [e setBuffer:mask_buf offset:0 atIndex:1];
+      [e setBuffer:out_buf offset:0 atIndex:2];
+      [e setBytes:&a length:sizeof(a) atIndex:3];
+      [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      mtl4->commit_and_wait();
+    } else {
+      id<MTLCommandBuffer> cb = [C.q commandBuffer];
+      id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+      [e setComputePipelineState:pso];
+      [e setBuffer:logits_buf offset:logits_byte_off atIndex:0];
+      [e setBuffer:mask_buf offset:0 atIndex:1];
+      [e setBuffer:out_buf offset:0 atIndex:2];
+      [e setBytes:&a length:sizeof(a) atIndex:3];
+      [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      [e endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if (cb.error) mtl::die("GpuSampler error", cb.error);
+    }
 
     const Out* res = (const Out*)out_buf.contents;
     out_lp = res->chosen_lp;
