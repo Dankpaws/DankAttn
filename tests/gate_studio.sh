@@ -127,11 +127,43 @@ if [ "$GATE_RC" -eq 0 ] && [ "$LIVE_SMOKE" -eq 1 ] && [ -f tests/smoke_live.py ]
   wait "$SMOKE_PID" 2>/dev/null || true
   rm -f "$SMOKE_LOG"
 else
-  echo "== [4/4] Live Loopback Smoke skipped =="
+  echo "== [4/5] Live Loopback Smoke skipped =="
+fi
+
+MULTI_RC=0
+MULTI_ENGINE_GATE="${MULTI_ENGINE_GATE:-1}"
+if [ "$GATE_RC" -eq 0 ] && [ "$SMOKE_RC" -eq 0 ] && [ "$MULTI_ENGINE_GATE" -eq 1 ]; then
+  echo "== [5/5] Multi-Engine GPU Exactness Smoke (Hy4 / Inkling2 / ERNIE-5.5) =="
+  PACK_ROOT="${DANKATTN_PACK_ROOT:-/Volumes/StudioSSD/models/dankattn-packs}"
+  HY4_PACK="${HY4_PACK:-$PACK_ROOT/pack-dfly2b6}"
+  INK_PACK="${INK_PACK:-$PACK_ROOT/pack-inkling2-mini-w8}"
+  E5_PACK="${E5_PACK:-$PACK_ROOT/pack-ernie55-w2-g32-w8attn}"
+  SYN_IDS="${TMPDIR:-/tmp}/dankattn_syn64.$$.bin"
+  "$PY" -c "import struct,sys; open(sys.argv[1],'wb').write(struct.pack('<64I', *range(100,164)))" "$SYN_IDS"
+
+  check_engine_det() {
+    name="$1"; bin="$2"; pack="$3"
+    if [ ! -x "$bin" ] || [ ! -d "$pack" ]; then
+      echo "skip  $name (pack or binary not present)" | tee -a "$GATE_LOG"
+      return 0
+    fi
+    h1=$("$bin" "$pack" score "$SYN_IDS" /dev/null 2>&1 | sed -n 's/.*hash \([0-9a-fA-F]*\).*/\1/p' | tail -n 1)
+    h2=$("$bin" "$pack" score "$SYN_IDS" /dev/null 2>&1 | sed -n 's/.*hash \([0-9a-fA-F]*\).*/\1/p' | tail -n 1)
+    if [ -n "$h1" ] && [ "$h1" = "$h2" ]; then
+      echo "ok    $name score deterministic: $h1" | tee -a "$GATE_LOG"
+    else
+      echo "FAIL  $name score deterministic check failed (h1='$h1' h2='$h2')" | tee -a "$GATE_LOG"
+      MULTI_RC=1
+    fi
+  }
+  check_engine_det "hy4"      "$REPO_ROOT/build/dankattn-hy4"      "$HY4_PACK"
+  check_engine_det "inkling2" "$REPO_ROOT/build/dankattn-inkling2" "$INK_PACK"
+  check_engine_det "ernie55"  "$REPO_ROOT/build/dankattn-ernie55"  "$E5_PACK"
+  rm -f "$SYN_IDS"
 fi
 
 FINAL_RC=0
-[ "$GATE_RC" -ne 0 ] || [ "$SMOKE_RC" -ne 0 ] && FINAL_RC=1
+[ "$GATE_RC" -ne 0 ] || [ "$SMOKE_RC" -ne 0 ] || [ "$MULTI_RC" -ne 0 ] && FINAL_RC=1
 
 ELAPSED=$(( $(date +%s) - T0 ))
 SCORE_LINE=$(grep "^ok    score hash:" "$GATE_LOG" || grep "^FAIL  score hash:" "$GATE_LOG" || echo "n/a")

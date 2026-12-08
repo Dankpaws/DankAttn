@@ -15,6 +15,7 @@ using namespace metal;
 constant float EPS = 1e-6f;
 
 #include "common.metal"
+#include "sampling.metal"
 static inline float softplus(float x) { return x > 20.0f ? x : log(1.0f + exp(x)); }
 
 static inline float tg_max(float v, threadgroup float* tmp, ushort sg, ushort lane, ushort nsg) {
@@ -1036,11 +1037,7 @@ static inline ulong mix64(ulong v) {
   v = (v ^ (v >> 27)) * 0x94D049BB133111EBul;
   return v ^ (v >> 31);
 }
-static inline uint fkey(float f) {  // monotonic float -> uint; NaN ranks below -inf
-  if (isnan(f)) return 0u;
-  const uint u = as_type<uint>(f);
-  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
+// fkey(float) lives in sampling.metal included above.
 
 kernel void sample_rows(device const float* lg [[buffer(0)]], device uint* out [[buffer(1)]],
                         constant SampleArgs& a [[buffer(2)]], device const uint* idmap [[buffer(3)]],

@@ -7,6 +7,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 #include "common.metal"
+#include "sampling.metal"
 
 // LANES: one decode / verify step over rows of several conversation slots. Each row m reads its slot's state
 // through the per-layer lane table (buffer addresses) and its own position; without LANES a step is one slot
@@ -568,11 +569,7 @@ kernel void e5_dsa_idx_score(device const float* iq_h [[buffer(0)]],
   scores[size_t(m) * a.cap + j] = tot;
 }
 
-static inline uint e5_fkey(float x) {
-  if (isnan(x)) return 0u;
-  uint b = as_type<uint>(x);
-  return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
-}
+// fkey(float) lives in sampling.metal included above.
 
 // Fast 4-pass 256-bin radix top-2048 selection with TG candidate compaction (2 DRAM passes instead of 32).
 // For n_idx <= topk (<= 2048), emits 0..pos directly.
@@ -619,7 +616,7 @@ kernel void e5_dsa_idx_topk(device const float* scores [[buffer(0)]],
       }
     } else if (shift == 16 && uc) {
       for (uint j = tid; j < n_idx; j += ntg) {
-        const uint k = e5_fkey(sc[j]);
+        const uint k = fkey(sc[j]);
         if ((k & mask) == p) {
           atomic_fetch_add_explicit(&hist[(k >> 16) & 255u], 1u, memory_order_relaxed);
           const uint ci = atomic_fetch_add_explicit(&cand_n, 1u, memory_order_relaxed);
@@ -628,7 +625,7 @@ kernel void e5_dsa_idx_topk(device const float* scores [[buffer(0)]],
       }
     } else {
       for (uint j = tid; j < n_idx; j += ntg) {
-        const uint k = e5_fkey(sc[j]);
+        const uint k = fkey(sc[j]);
         if ((k & mask) == p) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
       }
     }
@@ -655,7 +652,7 @@ kernel void e5_dsa_idx_topk(device const float* scores [[buffer(0)]],
   // Collect keys > thresh first, then keys == thresh up to topk
   for (uint pass = 0; pass < 2; pass++) {
     for (uint j = tid; j < n_idx; j += ntg) {
-      const uint key = e5_fkey(sc[j]);
+      const uint key = fkey(sc[j]);
       const bool take = (pass == 0) ? (key > thresh) : (key == thresh);
       if (take) {
         uint slot = atomic_fetch_add_explicit(&count_hi, 1u, memory_order_relaxed);

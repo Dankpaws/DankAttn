@@ -10,8 +10,15 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import convert.pack as P
+from convert.manifest import write_overlay_manifest
 
-src, base, out, calib, bits, gs, pat = sys.argv[1:8]
+args = sys.argv[1:]
+sidecar_name = None
+if "--sidecar" in args:
+    si = args.index("--sidecar")
+    sidecar_name = args[si + 1]
+    del args[si:si + 2]
+src, base, out, calib, bits, gs, pat = args[:7]
 bits, gs = int(bits), int(gs)
 rx = re.compile(pat)
 man = json.load(open(os.path.join(base, "manifest.json")))
@@ -71,4 +78,6 @@ man["files"] = paths + W.files  # relative to the pack directory
 man["rel_mse"].update(rel)
 man["precision"] += f"; overlay: /{pat}/ at W{bits} g{gs}"
 json.dump(man, open(os.path.join(out, "manifest.json"), "w"), indent=1)
+if sidecar_name:
+    write_overlay_manifest(base, sidecar_name, {"files": W.files, "tensors": W.tensors, "precision": f"W{bits} g{gs}", "pattern": pat})
 print("overlay", W.files)

@@ -41,6 +41,18 @@ inline NSDictionary* jload(const std::string& p) {
   return j;
 }
 
+// Resolve a pack overlay manifest: prefers canonical `<pack>/overlays/<name>.manifest.json`
+// (`dankattn-overlay-v1`), falling back to legacy `<pack>/<name>/manifest.json`.
+// Returns empty string if neither exists.
+inline std::string resolve_overlay_manifest(const std::string& pack_dir, const std::string& name) {
+  struct stat st{};
+  const std::string canon = pack_dir + "/overlays/" + name + ".manifest.json";
+  if (stat(canon.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return canon;
+  const std::string legacy = pack_dir + "/" + name + "/manifest.json";
+  if (stat(legacy.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return legacy;
+  return "";
+}
+
 // Parse an in-memory JSON string into an NSDictionary.
 inline NSDictionary* parse_json(const std::string& s) {
   NSData* d = [NSData dataWithBytes:s.data() length:s.size()];
