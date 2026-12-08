@@ -959,7 +959,7 @@ int main(ink2::Model& m) {
           a.accepted++;
           if (!dankattn::sched::sample_or_jump_forward_gpu(
                   in, *a.q, gpu_sampler(), m.C, m.b_logits, 0u, m.vocab_valid, 0.0f, m.pos, a.b,
-                  emit_ff, feed_ff)) {
+                  emit_ff, feed_ff, &m.mtl4)) {
             done[idx] = true;
           }
           continue;
@@ -989,7 +989,7 @@ int main(ink2::Model& m) {
               a.accepted += uint32_t(batch.size());
               return !dankattn::sched::sample_or_jump_forward_gpu(
                   in, *a.q, gpu_sampler(), m.C, m.b_logits, r * size_t(m.vocab_pad) * 4u,
-                  m.vocab_valid, 0.0f, m.pos, a.b, emit_ff, feed_ff);
+                  m.vocab_valid, 0.0f, m.pos, a.b, emit_ff, feed_ff, &m.mtl4);
             },
             [&](const std::vector<uint32_t>& v, double*) { m.step(v); },
             [&](uint32_t, uint32_t mrows) { m.rollback(1u, mrows); },
@@ -997,7 +997,7 @@ int main(ink2::Model& m) {
                 float& lp_val, std::vector<std::pair<uint32_t, float>>& tops) {
               const size_t lg_off = size_t(r) * size_t(m.vocab_pad) * 4u;
               return dankattn::sched::sample_row_exact(
-                  *a.q, gpu_sampler(), m.C, m.b_logits, lg_off, m.vocab_valid, allow, 0.0f, pos, lp_val, tops);
+                  *a.q, gpu_sampler(), m.C, m.b_logits, lg_off, m.vocab_valid, allow, 0.0f, pos, lp_val, tops, &m.mtl4);
             },
             [&](uint32_t, uint32_t mrows, uint32_t emitted, const std::vector<uint32_t>& v, double) {
               ink2::lookup_update(*a.lk, lprop, emitted);

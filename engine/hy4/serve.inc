@@ -353,7 +353,7 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
     a.b = m.step({tok_in}).back();
     bool stop = !dankattn::sched::sample_or_jump_forward_gpu(
         in, *a.q, gpu_sampler(), m.C, m.logits, 0u, m.vocab, m.default_min_p, m.pos, a.b,
-        emit_ff, feed_ff);
+        emit_ff, feed_ff, &m.mtl4);
     if (!stop) m.save_dfly_src(a.slot, 0);
     return stop;
   }
@@ -375,7 +375,7 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
         const size_t r = (batch.size() > hy4::MAXM) ? 0u : (batch.size() - 1u);
         if (!dankattn::sched::sample_or_jump_forward_gpu(
                 in, *a.q, gpu_sampler(), m.C, m.logits, r * size_t(m.lm_head.N) * 4u,
-                m.vocab, m.default_min_p, m.pos, a.b, emit_ff, feed_ff)) {
+                m.vocab, m.default_min_p, m.pos, a.b, emit_ff, feed_ff, &m.mtl4)) {
           return true;
         }
         m.save_dfly_src(a.slot, sx);
@@ -388,7 +388,7 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
           float& lp_val, std::vector<std::pair<uint32_t, float>>& tops) {
         const size_t lg_off = size_t(r) * size_t(m.lm_head.N) * 4u;
         return dankattn::sched::sample_row_exact(
-            *a.q, gpu_sampler(), m.C, m.logits, lg_off, m.vocab, allow, m.default_min_p, pos, lp_val, tops);
+            *a.q, gpu_sampler(), m.C, m.logits, lg_off, m.vocab, allow, m.default_min_p, pos, lp_val, tops, &m.mtl4);
       },
       [&](uint32_t p0, uint32_t mrows, uint32_t emitted, const std::vector<uint32_t>&, double g2) {
         if (pr.L && !drafts.empty()) {

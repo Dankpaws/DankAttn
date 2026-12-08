@@ -168,7 +168,7 @@ static uint32_t sample_row(ernie55::Model& m, Active& a, uint32_t row, uint32_t 
   float lpv = 0.0f;
   std::vector<std::pair<uint32_t, float>> tv;
   const uint32_t t = dankattn::sched::sample_row_exact(*a.q, gpu_sampler(), m.C, m.logits_buf,
-                                                      size_t(row) * m.vocab * 4u, m.vocab, allow, 0.0f, pos, lpv, tv);
+                                                      size_t(row) * m.vocab * 4u, m.vocab, allow, 0.0f, pos, lpv, tv, &m.mtl4);
   if (lp) *lp = lpv;
   if (tops) *tops = std::move(tv);
   return t;
@@ -351,7 +351,7 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
         index_new(m, a, fr);
         think_floor(m, a, 0, 0);
         return !dankattn::sched::sample_or_jump_forward_gpu(
-            in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, a.b, emit_ff, feed_ff);
+            in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, a.b, emit_ff, feed_ff, &m.mtl4);
       },
       [&](const std::vector<uint32_t>& v, double* gms) { m.step(v, gms, true, false); },
       [&](uint32_t p0, uint32_t) { m.truncate(p0 + 1u); },

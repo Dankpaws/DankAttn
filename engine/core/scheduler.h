@@ -188,7 +188,8 @@ inline uint32_t sample_row_exact(
     const Req& req, GpuSampler& gs, mtl::Ctx& C,
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     const std::vector<uint32_t>* allowed, float default_min_p, uint32_t pos,
-    float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) {
+    float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops,
+    Mtl4Runtime* mtl4 = nullptr) {
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
   static const bool use_gpu = getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) != 0;
@@ -201,7 +202,7 @@ inline uint32_t sample_row_exact(
     return gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
-        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops);
+        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, mtl4);
   }
   const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
   static thread_local std::vector<float> adj;
@@ -225,7 +226,7 @@ inline bool sample_or_jump_forward_gpu(
     Inbox& inbox, const Req& req, GpuSampler& gs, mtl::Ctx& C,
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     float default_min_p, uint32_t& pos_ref, uint32_t& out_tok,
-    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn) {
+    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, Mtl4Runtime* mtl4 = nullptr) {
   const bool constrained = (req.flags & 64u) != 0u;
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
@@ -255,7 +256,7 @@ inline bool sample_or_jump_forward_gpu(
     std::vector<std::pair<uint32_t, float>> tops;
     out_tok = sample_row_exact(
         req, gs, C, logits_buf, logits_byte_off, vocab,
-        constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops);
+        constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops, mtl4);
     if (has_pen) req.seen_counts[out_tok]++;
     if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
     return true;
