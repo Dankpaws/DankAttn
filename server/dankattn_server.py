@@ -18,9 +18,9 @@ from fastapi import FastAPI, Request
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, ConstrainedDriver, EngineProc, is_prediction_workset, parse_logit_bias, parse_prediction, parse_tool_choice, PayloadTooLarge, Splitter, Unavailable,
+    BadRequest, ConstrainedDriver, EngineProc, is_prediction_workset, parse_chat_params, parse_prediction, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
-    json_body, make_jinja_env, normalize_messages, num, parse_stream_options, payload_too_large,
+    json_body, make_jinja_env, normalize_messages, payload_too_large,
     register_common_routes, run_chat_completion, safe_template_kwargs, unavailable,
 )
 from parallel_2d import register_2d_routes
@@ -225,18 +225,14 @@ async def chat(request: Request):
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return bad_request("messages must be a non-empty list")
     try:
-        max_new = num(body, "max_tokens", int, 0, 0, 0xFFFFFFFF) or num(body, "max_completion_tokens", int, 0, 0, 0xFFFFFFFF) or 4096
-        temp = num(body, "temperature", float, 1.0, 0.0, 100.0)
-        top_p = num(body, "top_p", float, 0.95, 0.0, 1.0)
-        top_k = num(body, "top_k", int, 20, -1, 0xFFFFFFFF)
-        top_k = top_k if top_k > 0 else 64
-        seed = body.get("seed")
-        seed = (num(body, "seed", int, 0) if seed is not None else uuid.uuid4().int) & ((1 << 64) - 1)
-        tb = num(body, "thinking_budget", int, None, 0, 0xFFFFFFFF)
-        # logprobs and sampling penalties run on the engine's exact path (flags 128 / 256)
-        top_lp = num(body, "top_logprobs", int, 0, 0, 20) if body.get("logprobs") else None
-        penalties = (num(body, "frequency_penalty", float, 0.0, -2.0, 2.0), num(body, "presence_penalty", float, 0.0, -2.0, 2.0),
-                     num(body, "repetition_penalty", float, 1.0, 0.01, 10.0), parse_logit_bias(body))
+        p = parse_chat_params(body, default_temp=1.0, default_top_p=0.95, default_top_k=20)
+        max_new = p["max_new"]
+        temp, top_p = p["temp"], p["top_p"]
+        top_k = p["top_k"] if p["top_k"] > 0 else 64
+        min_p, seed, tb = p["min_p"], p["seed"], p["thinking_budget"]
+        top_lp, penalties = p["top_logprobs"], p["penalties"]
+        stop_strs, stream_usage_mode = p["stop_strs"], p["stream_usage_mode"]
+        tc_mode, tc_name, rf = p["tool_choice_mode"], p["tool_choice_name"], p["response_format"]
     except BadRequest as e:
         return bad_request(str(e))
     try:
@@ -246,7 +242,6 @@ async def chat(request: Request):
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
     eff_tools, use_tools, _, _ = effective_tools(body)
-    parse_stream_options(body)  # validates stream_options (raises BadRequest)
     spec = not args.no_spec
     budget = 0
     if thinking:
@@ -266,11 +261,10 @@ async def chat(request: Request):
     cdrv = None
     if QWEN4 is not None:
         try:
-            tc_mode, tc_name = parse_tool_choice(body)
             dfa = None
             if use_tools and qwen4_grammar.wants_tool_grammar(body, eff_tools, tc_mode):
                 dfa = qwen4_grammar.tool_grammar(body, eff_tools, tc_mode, tc_name)
-            elif (rf := parse_response_format(body)) is not None:
+            elif rf is not None:
                 dfa = JsonSchemaDFA(rf.get("schema"))
         except (BadRequest, ValueError) as e:
             return bad_request(str(e))
@@ -296,7 +290,7 @@ async def chat(request: Request):
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
                                      group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
-                                     constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
+                                     min_p=min_p, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
                                      vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws)
         if cdrv is not None:
             cdrv.start(eid)
@@ -311,18 +305,19 @@ async def chat(request: Request):
                       think_close_id=THINK_END, markers=TOOL_MARKERS if use_tools else None)
         return await run_chat_completion(
             request, body, eng, eid, q, sp,
-            rid=rid, created=created, model_id=args.model_id, max_new=max_new, stop_strs=(),
+            rid=rid, created=created, model_id=args.model_id, max_new=max_new, stop_strs=stop_strs,
             parse_tools_fn=lambda truncated=False: qwen4_tools.parse_content(
                 sp.content, eff_tools, enabled=use_tools, truncated=truncated),
             use_tools=use_tools, tool_start=qwen4_tools.CALL_OPEN, tool_strip_re=qwen4_tools.STRIP_RE,
-            tool_lookback=0, tools_take_truncated=True,
+            tool_lookback=0, stream_usage_mode=stream_usage_mode, tools_take_truncated=True,
         )
     sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"))
     return await run_chat_completion(
         request, body, eng, eid, q, sp,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,
-        stop_strs=(), parse_tools_fn=lambda: parse_tools(sp.content, use_tools),
+        stop_strs=stop_strs, parse_tools_fn=lambda: parse_tools(sp.content, use_tools),
         use_tools=use_tools, tool_start="<tool_call>", tool_strip_re=TOOL_RE, tool_lookback=12,
+        stream_usage_mode=stream_usage_mode,
     )
 
 

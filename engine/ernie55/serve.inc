@@ -268,9 +268,10 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
     if (sl == 0 && pc.on) {
       const uint32_t c0 = m.resumable(q->ids);
       uint32_t keep = 0;
-      const int e = pc.best(q->ids, &keep);
+      std::string best_path;
+      const int e = pc.best(q->ids, &keep, &best_path);
       const bool restore = e >= 0 && keep > c0 + PrefixCache::PC_GAIN;
-      if (restore || m.pos > c0 + PrefixCache::PC_MIN) pc.save(m, restore ? pc.ents[size_t(e)].path : "");
+      if (restore || m.pos > c0 + PrefixCache::PC_MIN) pc.save(m, restore ? best_path : "");
       if (restore) {
         uint32_t keep2 = 0;
         const int e2 = pc.best(q->ids, &keep2);

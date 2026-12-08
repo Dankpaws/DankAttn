@@ -265,23 +265,25 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
       m.use_slot(0);
       const uint32_t c0 = m.resumable(q->ids);
       uint32_t keep = 0;
-      const int e = pc.best(q->ids, &keep);
+      std::string best_path;
+      const int e = pc.best(q->ids, &keep, &best_path);
       const bool restore = e >= 0 && keep > c0 + PrefixCache::PC_GAIN;
       if (restore || m.pos > c0 + PrefixCache::PC_MIN) {
         // When other lanes are active, save slot 0 asynchronously so side lanes never stall;
         // slot_busy[0] stays true until the writer finishes, and q waits at the front of inbox.
         const bool use_async = !active.empty();
-        if (pc.save(m, restore ? pc.ents[e].path : "", use_async)) {
+        if (pc.save(m, restore ? best_path : "", use_async)) {
           slot_busy[0] = true;
           in.push_front(q);
           return;
         }
       }
       if (restore) {
-        const int ei = pc.best(q->ids, &keep);
+        std::string load_path;
+        const int ei = pc.best(q->ids, &keep, &load_path);
         if (ei >= 0) {
           const bool use_async = !active.empty();
-          if (pc.start_load(m, pc.ents[ei].path, q->rid, c0, use_async)) {
+          if (pc.start_load(m, load_path, q->rid, c0, use_async)) {
             slot_busy[0] = true;
             in.push_front(q);
             return;
@@ -470,7 +472,7 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
       stop = emit_tok(m, a, verified[j].tok);
     }
   }
-  if (!stop && want_lp) {
+  if (!stop && want_lp && !dankattn::sched::is_stop_token(m.eos, *a.q, verified[emitted].tok)) {
     dankattn::proto::send_logprob(a.q->rid, verified[emitted].tok, verified[emitted].lp, verified[emitted].tops);
   }
   a.b = verified[emitted].tok;

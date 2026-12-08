@@ -288,10 +288,11 @@ static void run_fpr(ink2::Model& m, const ReqP& q, uint32_t n_lanes, uint32_t dr
   }
   if (pcache().on) {
     uint32_t dkeep = 0;
-    const int di = pcache().best(q->ids, &dkeep);
+    std::string dpath;
+    const int di = pcache().best(q->ids, &dkeep, &dpath);
     const bool want_disk = (di >= 0 && dkeep > reuse + PrefixCache::PC_GAIN);
     if (reuse == 0 || want_disk) {
-      pcache().save(m, h0, want_disk ? pcache().ents[di].path : "");
+      pcache().save(m, h0, want_disk ? dpath : "");
     }
     if (want_disk) {
       const uint32_t got = pcache().restore(m, di, h0, q->rid, reuse);
@@ -718,20 +719,22 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
       m.use_lane(ln);
       if (ln == 0 && pcache().on && active_fork_floor(m, busy) == 0u) {
         uint32_t dkeep = 0;
-        const int di = pcache().best(q->ids, &dkeep);
+        std::string dpath;
+        const int di = pcache().best(q->ids, &dkeep, &dpath);
         const bool want_disk = (di >= 0 && dkeep > reuse + PrefixCache::PC_GAIN);
         const bool use_async = !active.empty();
         if (reuse == 0 || want_disk) {
-          if (pcache().save(m, h, want_disk ? pcache().ents[di].path : "", use_async)) {
+          if (pcache().save(m, h, want_disk ? dpath : "", use_async)) {
             busy[0] = true;
             in.push_front(q);
             return;
           }
         }
         if (want_disk) {
-          const int di2 = pcache().best(q->ids, &dkeep);
+          std::string dpath2;
+          const int di2 = pcache().best(q->ids, &dkeep, &dpath2);
           if (di2 >= 0) {
-            if (pcache().start_load(m, pcache().ents[di2].path, h, q->rid, reuse, use_async)) {
+            if (pcache().start_load(m, dpath2, h, q->rid, reuse, use_async)) {
               busy[0] = true;
               in.push_front(q);
               return;
@@ -1051,16 +1054,18 @@ int main(ink2::Model& m) {
 
         const uint32_t emitted = uint32_t(verified.size()) - 1u;
         ink2::lookup_update(*a.lk, lprop, emitted);
+        bool stop = false;
         if (emitted > 0u) {
           if (constrained) dankattn::proto::send_spec_accept(a.q->rid, emitted);
-          for (uint32_t j = 0; j < emitted; j++) {
+          for (uint32_t j = 0; j < emitted && !stop; j++) {
             if (want_lp) dankattn::proto::send_logprob(a.q->rid, verified[j].tok, verified[j].lp, verified[j].tops);
-            emit_tok(m, a, verified[j].tok);
+            stop = emit_tok(m, a, verified[j].tok);
           }
         }
-        if (want_lp) {
+        if (!stop && want_lp && !dankattn::sched::is_stop_token(m.eos, *a.q, verified[emitted].tok)) {
           dankattn::proto::send_logprob(a.q->rid, verified[emitted].tok, verified[emitted].lp, verified[emitted].tops);
         }
+        if (stop) done[idx] = true;
         a.b = verified[emitted].tok;
         fflush(stdout);
 

@@ -59,14 +59,18 @@ struct Inbox {
         }
         if (kind == proto::PacketKind::Mask || kind == proto::PacketKind::FastForward) {
           std::lock_guard<std::mutex> g(mu);
-          mask_q[ctrl_rid].push_back(CtrlMsg{kind == proto::PacketKind::FastForward, std::move(mask_ids)});
-          cv.notify_all();
+          if (live.count(ctrl_rid)) {
+            mask_q[ctrl_rid].push_back(CtrlMsg{kind == proto::PacketKind::FastForward, std::move(mask_ids)});
+            cv.notify_all();
+          }
           continue;
         }
         if (kind == proto::PacketKind::SpecMasks) {
           std::lock_guard<std::mutex> g(mu);
-          spec_mask_q[ctrl_rid].push_back(std::move(spec_masks));
-          cv.notify_all();
+          if (live.count(ctrl_rid)) {
+            spec_mask_q[ctrl_rid].push_back(std::move(spec_masks));
+            cv.notify_all();
+          }
           continue;
         }
         q->arrived = std::chrono::steady_clock::now();
