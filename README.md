@@ -44,7 +44,7 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 
 ## Get started
 
-You need an Apple Silicon Mac with Metal 4 and the Xcode Command Line Tools.
+You need an Apple Silicon Mac with Metal 4, the Xcode Command Line Tools, and **Python 3.11+** (stock macOS Python is older; install via `brew install python@3.12` or python.org).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
@@ -52,7 +52,7 @@ dankattn pull qwen4-35b
 dankattn run qwen4-35b
 ```
 
-That starts an OpenAI-compatible server. DankAttn sizes itself to your Mac's memory
+That starts an OpenAI-compatible server on `http://127.0.0.1:8344/v1` (pass `--port <port>` to change it; default ports for every model and all endpoints are in [API reference](docs/api.md)). DankAttn sizes itself to your Mac's memory
 and prints what it picked. `dankattn models` shows what fits your Mac, and any pack directory runs as
 `dankattn run <dir>`. If something looks wrong, run `dankattn doctor`. The big
 models may need macOS to allow more GPU memory. DankAttn prints the exact
@@ -60,22 +60,47 @@ command when that happens.
 
 To update later, run `dankattn update`.
 
+## Fast edits (Predicted Outputs & Burst Editing)
+
+All four engines (`qwen4`, `inkling2`, `hy4`, `ernie55`) share DankAttn's prediction-buffer index (`engine/core/burst_edit.h`). Pass the file you are editing via the standard OpenAI `prediction` field (or multi-file `speculate_buffers`) and the engine verifies unchanged spans in parallel instead of decoding them one token at a time:
+
+```sh
+curl http://127.0.0.1:8344/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b",
+    "messages": [
+      {"role": "user", "content": "Update port 8080 to 9090 in this config:\n\nserver:\n  host: 0.0.0.0\n  port: 8080\n  workers: 4\n"}
+    ],
+    "prediction": {
+      "type": "content",
+      "content": "server:\n  host: 0.0.0.0\n  port: 8080\n  workers: 4\n"
+    }
+  }'
+```
+
+- **Qwen4** pairs this with a 32–256-row prefill-path burst verifier and automatic conversation-history indexing, so copy-heavy edits (and verbatim `<think>`-to-output blocks) run **~1.9–3.1× faster** than DFlash2 alone while remaining lossless.
+- **Inkling-2, Hy4, and ERNIE-5.5** feed matched prediction spans directly into their speculative verifiers, skipping neural/n-gram draft overhead on unchanged text.
+- **Plain chat, reasoning, and novel prose** run at normal speculative speed (~1.0×, no penalty).
+
+See [docs/api.md](docs/api.md) for `speculate_buffers`, multi-hole `/v1/infill`, and `/v1/parallel` examples.
+
 ## How fast
 
 Full runs and method are publicly available and most current at: https://bench.dankpaws.com/
 
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
-| Qwen4-35B-A3B (W4)  | M5 Ultra, 96 GB       | 124 tok/s | 238 tok/s        |
+| Qwen4-35B-A3B (W4)  | M5 Ultra, 96 GB       | 126 tok/s | 245 tok/s        |
 | Qwen4-35B-A3B (W8)  | M5 Ultra, 96 GB       | 119 tok/s | 209 tok/s        |
 | Qwen4-35B-A3B (W4)* | M5 MacBook Pro, 32 GB | 30 tok/s  | 43–91 tok/s      |
-| Inkling-2-Mini | M5 Ultra, 96 GB       | 93 tok/s  | 168 tok/s        |
-| Hy4-flash      | M5 Ultra, 96 GB       | 55 tok/s  | 99 tok/s         |
+| Inkling-2-Mini | M5 Ultra, 96 GB       | 96 tok/s  | 171 tok/s        |
+| Hy4-flash      | M5 Ultra, 96 GB       | 56 tok/s  | 97 tok/s         |
 | ERNIE-5.5      | M5 Ultra, 96 GB       | 63 tok/s  | 65 tok/s         |
 | Inkling-2-Mini* | M5 MacBook Pro, 32 GB | 25 tok/s  | 63 tok/s         |
 
 The M5 Ultra rows are protocol v0.3 runs from bench.dankpaws.com: medians over 110 SPEED-Bench
-prompts at temperature 1.0, one request at a time (Qwen4-35B-A3B on v2026.12.05). \*The MacBook rows
+prompts at temperature 1.0, one request at a time (`v2026.12.08` for Qwen4 W4, Inkling-2-Mini, and Hy4-flash; `v2026.12.05` for Qwen4 W8; `v2026.12.03` for ERNIE-5.5). \*The MacBook rows
 are CLI runs on short test prompts, not yet protocol runs.
 
 On Qwen4-35B-A3B, Inkling-2-Mini and Hy4-flash, the speculation column produces the same output as
@@ -87,5 +112,6 @@ the plain one. That's the point. ERNIE-5.5 doesn't meet that yet: see its notes 
 - [Inkling-2-Mini](inkling2/ARCHITECTURE_AND_PERF.md): architecture, full benchmarks, flags
 - [Hy4-flash](hy4/ARCHITECTURE_AND_PERF.md): per-op profiles, rejected experiments
 - [ERNIE-5.5](ernie55/ARCHITECTURE_AND_PERF.md): roofline analysis, flags
+- [API reference](docs/api.md): base URLs, default ports, predicted outputs, `/v1/infill`, `/v1/parallel`
 - [Install and tuning](docs/install.md): memory profiles, power modes, wired-memory limits
 - [Development](docs/development.md): repo layout, converting checkpoints, running the test gate
