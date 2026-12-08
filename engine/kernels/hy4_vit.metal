@@ -3,24 +3,7 @@
 // existing W8g128 mmp kernel (engine/kernels/mm2.metal) with zero extra matmul shaders.
 #include <metal_stdlib>
 using namespace metal;
-
-static inline uint frag_off(uint m, uint k, uint K) {
-  const uint kk = k & 31, mm = m & 15;
-  const uint l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
-  const uint i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-  return ((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i;
-}
-
-static inline float tg_sum(float v, threadgroup float* sh, ushort tid, ushort ntg) {
-  v = simd_sum(v);
-  const ushort sg = tid / 32, ns = (ntg + 31) / 32;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if ((tid & 31) == 0) sh[sg] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float s = 0.0f;
-  for (ushort i = 0; i < ns; i++) s += sh[i];
-  return s;
-}
+#include "common.metal"
 
 // Accurate erf(x) (Abramowitz & Stegun 7.1.26, max error < 1.5e-7) for exact PyTorch GELU.
 static inline float vit_erf(float x) {

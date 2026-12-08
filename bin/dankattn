@@ -640,8 +640,8 @@ Usage:
   dankattn router [--port 8340] [--models-dir <dir>] [--idle-unload <sec>] [options]
       Run the single-port multi-model router (auto-switches RAM-exclusive packs on demand).
 
-  dankattn update [qwen4|inkling2|hy4|ernie55|all]
-      Pull the latest DankAttn release and rebuild installed binaries.
+  dankattn update [--main | --ref <tag|branch>] [qwen4|inkling2|hy4|ernie55|all]
+      Pull the latest DankAttn release (or --main) and rebuild installed binaries.
 
   dankattn doctor
       Inspect hardware, wired memory limit, toolchain, packs, and auto-sized profiles.

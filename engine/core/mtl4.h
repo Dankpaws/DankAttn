@@ -85,7 +85,8 @@
   [_enc setComputePipelineState:state];
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
-  _baked_at = nil;
+  if (__builtin_expect(_baked_at != nil, 0))
+    mtl::die("MTL4: setBuffer called after bind_baked() before dispatch");
   const uint64_t addr = buffer ? (buffer.gpuAddress + offset) : 0ull;
   if (index < 32u) {
     _rng_end[index] = buffer ? (buffer.gpuAddress + buffer.length) : 0ull;
@@ -99,7 +100,8 @@
   _at_dirty = true;
 }
 - (void)setBytes:(const void*)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-  _baked_at = nil;
+  if (__builtin_expect(_baked_at != nil, 0))
+    mtl::die("MTL4: setBytes called after bind_baked() before dispatch");
   const size_t aligned = (length + 15u) & ~size_t(15u);
   if (_cbuf_off + aligned > _cbuf_cap) mtl::die("MTL4 constant bump buffer overflow");
   memcpy(_cbuf_ptr + _cbuf_off, bytes, length);
@@ -545,6 +547,12 @@ struct Mtl4Runtime {
     if (audit::on()) [proxy auditBaked:bufs offsets:offs count:count bytesIndex:bytes_idx];
   }
 
+  // Drop cached baked argument tables (call if any buffer previously passed to bind_baked() is
+  // freed/reallocated, since cache keys hash Obj-C buffer pointer identity for 0-ObjC-call hits).
+  void clear_baked_tables() {
+    for (uint32_t s = 0; s < SLOTS; s++) slots[s].baked_tables.clear();
+  }
+
   void add_residency_set(id<MTLResidencySet> rs) {
     if (enabled && q4 && rs) [q4 addResidencySet:rs];
   }
@@ -871,7 +879,8 @@ struct Mtl4Runtime {
   // stalling the GPU!), and open the next command buffer ordered behind it on q4. Optionally
   // writes a mid-step GPU timestamp at index 2 so verify vs commit+draft time can be split.
   id<MTLComputeCommandEncoder> flush_and_signal(id<MTLSharedEvent> sev, uint64_t val, bool record_mid_ts = false) {
-    if (!enabled || cb_idx + 1u >= MAX_CBS) return (id<MTLComputeCommandEncoder>)proxy;
+    if (!enabled) return (id<MTLComputeCommandEncoder>)proxy;
+    if (cb_idx + 1u >= MAX_CBS) mtl::die("MTL4: flush_and_signal exceeded MAX_CBS");
     StepSlot& sl = slots[cur_slot];
     const bool ab = proxy->_auto_barrier;
     prof_end_op();

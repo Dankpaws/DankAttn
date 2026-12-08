@@ -12,16 +12,10 @@ using namespace mpp::tensor_ops;
 
 constant float EPS = 1e-6f;
 
-static inline uint frag_off(uint m, uint k, uint K) {
-  const uint kk = k & 31, mm = m & 15;
-  const uint l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
-  const uint i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-  return ((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i;
-}
+#include "common.metal"
 // V cache stores each 32-dim chunk of a head as [d % 8][d / 8], so a lane's right-operand
 // elements for O += P V (dims d0, d0+8, d0+16, d0+24) are one 8-byte load.
 static inline uint vperm(uint d) { return (d & ~31u) + (d & 7u) * 4 + ((d >> 3) & 3u); }
-static inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float psum(device const float* y, uint split, uint M, uint N, uint m, uint n) {
   float s = 0.0f;
   for (uint p = 0; p < split; p++) s += y[(size_t(p) * M + m) * N + n];

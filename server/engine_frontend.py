@@ -19,6 +19,18 @@ for _k, _v in list(os.environ.items()):
         os.environ.setdefault("DANKATTN_" + _k[5:], _v)
 
 
+def env_alias(canonical: str, legacy: str | None = None, default: str = "") -> str:
+    """Read DANKATTN_<NAME> with automatic fallback to a legacy engine prefix (HY4_*, INK_*, E5_*)."""
+    v = os.environ.get(canonical)
+    if v is not None:
+        return v
+    if legacy:
+        v = os.environ.get(legacy)
+        if v is not None:
+            return v
+    return default
+
+
 class Unavailable(Exception):
     pass
 
@@ -2289,6 +2301,7 @@ async def run_chat_completion_n(
     tool_lookback: int = 24,
     tool_stream_parser_factory=None,
     stream_usage_mode: str | None = None,
+    tools_take_truncated: bool = False,
 ):
     """Multi-choice (n > 1) streaming and non-streaming OpenAI chat completion driver."""
     n_choices = len(lanes)
@@ -2297,11 +2310,13 @@ async def run_chat_completion_n(
         return await run_chat_completion(
             request, body, eng, eid, q, sp,
             rid=rid, created=created, model_id=model_id, max_new=max_new,
-            stop_strs=stop_strs, parse_tools_fn=lambda: parse_tools_for_sp(sp),
+            stop_strs=stop_strs,
+            parse_tools_fn=(lambda truncated=False: parse_tools_for_sp(sp, truncated)) if tools_take_truncated else (lambda: parse_tools_for_sp(sp)),
             use_tools=use_tools, tool_start=tool_start, tool_strip_re=tool_strip_re,
             tool_lookback=tool_lookback,
             tool_stream_parser=tool_stream_parser_factory() if tool_stream_parser_factory else None,
             stream_usage_mode=stream_usage_mode,
+            tools_take_truncated=tools_take_truncated,
         )
 
     if stream_usage_mode is None:

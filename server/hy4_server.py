@@ -6,7 +6,7 @@ split, <tool_call:opensource> tool parsing, and user stop sequences.
 
   python3 server/hy4_server.py --pack ./pack-g64-gptq-v3 --port 8341
 """
-import argparse, asyncio, json, os, re, struct, sys, time, uuid
+import argparse, asyncio, itertools, json, os, re, struct, sys, time, uuid
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
@@ -18,11 +18,13 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, Hy4StreamToolParser, PayloadTooLarge, PrefixSplicer, Splitter, Unavailable,
-    add_security_args, bad_request, effective_tools, get_vocab_masker_async, install_security_middleware,
-    json_body, make_jinja_env, normalize_messages, parse_chat_params, payload_too_large,
+    add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
+    is_prediction_workset, json_body, make_jinja_env, normalize_messages, parse_chat_params, parse_prediction, payload_too_large,
     register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image
+from parallel_2d import register_2d_routes
+from tool_grammar import hy4_tool_grammar, wants_tool_grammar
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -110,13 +112,24 @@ def parse_tools(text, enabled=True):
 
 
 def _hy4_lanes():
-    n_side = int(os.environ.get("HY4_SIDE_LANES", "3")) if int(os.environ.get("HY4_SIDE_CAP", "32768")) > 0 else 0
-    return 1 + n_side
+    side_cap = int(env_alias("DANKATTN_SIDE_CAP", "HY4_SIDE_CAP", "32768") or "0")
+    n_side = int(env_alias("DANKATTN_SIDE_LANES", "HY4_SIDE_LANES", "3") or "0") if side_cap > 0 else 0
+    return 1 + max(0, n_side)
 
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
-register_common_routes(app, eng, args.model_id, args.cap, _hy4_lanes, render, tok)
+_gids = itertools.count(1)
+_HAS_VISION = os.path.exists(os.path.join(args.pack, "vision", "manifest.json")) or os.path.exists(os.path.join(args.pack, "vit.bin"))
+register_common_routes(
+    app, eng, args.model_id, args.cap, _hy4_lanes, render, tok,
+    extra_model_fields={"capabilities": {"synchronized_start": _hy4_lanes() > 1, "max_group": _hy4_lanes(), "vision": _HAS_VISION, "parallel_2d": True}},
+)
+register_2d_routes(
+    app, eng, tok, lambda body: (splicer.splice(render(body)), render(body).endswith(THINK_OPEN)),
+    lambda: next(_gids), _hy4_lanes, args.model_id,
+    think_end=THINK_END, no_spec=args.no_spec, think_close=THINK_CLOSE, stop_markers=(HY_END, THINK_OPEN),
+)
 
 
 @app.post("/v1/chat/completions")
@@ -179,24 +192,41 @@ async def chat(request: Request):
         if len(sids) == 1:
             extra_stops.append(sids[0])
     thinking = prompt.endswith(THINK_OPEN)
-    _, use_tools, _, _ = effective_tools(body)
+    eff_tools, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec
     budget = (tb if tb is not None else args.thinking_budget) if thinking else 0
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
 
     rf = p["response_format"]
+    tc_mode, tc_name = p["tool_choice_mode"], p["tool_choice_name"]
     top_lp = p["top_logprobs"]
     penalties = p["penalties"]
     n_choices = p["n"]
-    masker = await get_vocab_masker_async(tok) if rf else None
+    tool_dfa = None
+    if use_tools and wants_tool_grammar(eff_tools, tc_mode):
+        try:
+            tool_dfa = hy4_tool_grammar(eff_tools, tc_mode, tc_name)
+        except ValueError as e:
+            return bad_request(str(e))
+        budget = 0
+    need_constrained = (tool_dfa is not None) or (rf is not None)
+    masker = await get_vocab_masker_async(tok) if need_constrained else None
     lanes = []
     cdrvs = []
     try:
         for i in range(n_choices):
             q: asyncio.Queue = asyncio.Queue()
             held_ids = list(ids)
-            cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
+            cdrv = (
+                ConstrainedDriver(
+                    eng, tok, {} if tool_dfa is not None else rf,
+                    tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE,
+                    allow_ff=(top_lp is None), masker=masker,
+                    dfa=tool_dfa.clone() if tool_dfa is not None else None,
+                )
+                if need_constrained else None
+            )
 
             def _make_track(q_ref, h_ref, c_ref):
                 def track(item):
@@ -224,9 +254,12 @@ async def chat(request: Request):
 
             cb = eng.metered(_make_track(q, held_ids, cdrv))
             c_seed = (seed + i) & ((1 << 64) - 1)
+            pred_ids = parse_prediction(body, tok)
+            pred_ws = is_prediction_workset(body)
             eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
                                          think_budget=budget, min_p=min_p, extra_stops=extra_stops, vision_imgs=vision_imgs,
-                                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties)
+                                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties,
+                                         prediction=pred_ids, prediction_workset=pred_ws)
             if cdrv is not None:
                 cdrvs.append(cdrv)
                 cdrv.start(eid)

@@ -3,15 +3,9 @@
 // attention (4 keys/TG in parallel, 0 inner barriers), and SIMD top-8 MoE routing.
 #include <metal_stdlib>
 using namespace metal;
+#include "common.metal"
 
-static inline uint frag_off(uint m, uint k, uint K) {
-  const uint kk = k & 31, mm = m & 15;
-  const uint l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
-  const uint i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-  return ((m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i;
-}
-
-static inline float isigm(float x) { return 1.0f / (1.0f + exp(-x)); }
+static inline float isigm(float x) { return sigm(x); }
 
 // 1. Embedding lookup (bf16 [V, H]) + embed_norm (f32 [H]) -> h_out (f32 [M, H], rounded via bf16).
 // Grid: (M, 1, 1), TG: 256 threads.

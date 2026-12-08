@@ -6,18 +6,7 @@
 #include <metal_stdlib>
 using namespace metal;
 #endif
-
-// Threadgroup sum of one float (any power-of-two size <= 1024); every thread gets the total.
-static inline float tg_sum(float v, threadgroup float* sh, ushort tid, ushort ntg) {
-  v = simd_sum(v);
-  const ushort sg = tid / 32, ns = (ntg + 31) / 32;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if ((tid & 31) == 0) sh[sg] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float s = 0.0f;
-  for (ushort i = 0; i < ns; i++) s += sh[i];
-  return s;
-}
+#include "common.metal"
 
 static inline uint fkey(float f) {
   if (isnan(f)) return 0u;

@@ -113,6 +113,20 @@ struct ReadOpts {
   bool parse_fpr_suffixes = false;  // true for inkling2 (reads per-lane suffixes when (grp2 & 0xF) == 2)
 };
 
+inline constexpr uint32_t PROTO_VERSION = 1u;
+
+// Defensive wire-length caps against malformed/truncated packets before std::vector::resize().
+inline constexpr uint32_t MAX_IDS = 4u << 20;        // 4M tokens
+inline constexpr uint32_t MAX_STOPS = 4096u;
+inline constexpr uint32_t MAX_FORCE = 4096u;
+inline constexpr uint32_t MAX_FPR_LANES = 64u;
+inline constexpr uint32_t MAX_IMGS = 256u;
+inline constexpr size_t   MAX_NPIX = size_t(64u) << 20;  // 128 MB bf16 per image
+inline constexpr uint32_t MAX_BIAS = 65536u;
+inline constexpr uint32_t MAX_PRED = 262144u;
+inline constexpr uint32_t MAX_MASK_IDS = 1u << 20;   // 1M vocab IDs
+inline constexpr uint32_t MAX_SPEC_MASKS = 64u;
+
 // Read the next OPUS, OPCX, OPMK, OPFF, or OPSM packet from `in`.
 inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
                               const ReadOpts& opts = {}, FILE* in = stdin,
@@ -129,6 +143,7 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     if (!rd(mh, 8, in)) return PacketKind::Eof;
     out_ctrl_rid = mh[0];
     const uint32_t n = mh[1];
+    if (n > MAX_MASK_IDS) return PacketKind::Eof;
     if (out_mask_ids) {
       out_mask_ids->resize(n);
       if (!rd(out_mask_ids->data(), size_t(n) * 4u, in)) return PacketKind::Eof;
@@ -143,10 +158,11 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     if (!rd(mh, 8, in)) return PacketKind::Eof;
     out_ctrl_rid = mh[0];
     const uint32_t n_masks = mh[1];
+    if (n_masks > MAX_SPEC_MASKS) return PacketKind::Eof;
     if (out_spec_masks) out_spec_masks->resize(n_masks);
     for (uint32_t i = 0; i < n_masks; i++) {
       uint32_t len = 0;
-      if (!rd(&len, 4, in)) return PacketKind::Eof;
+      if (!rd(&len, 4, in) || len > MAX_MASK_IDS) return PacketKind::Eof;
       if (out_spec_masks) {
         (*out_spec_masks)[i].resize(len);
         if (len && !rd((*out_spec_masks)[i].data(), size_t(len) * 4u, in)) return PacketKind::Eof;
@@ -162,10 +178,12 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
   uint32_t hdr[2], tail[3];
   if (!rd(hdr, 8, in)) return PacketKind::Eof;
   out_req.rid = hdr[0];
+  if (hdr[1] > MAX_IDS) return PacketKind::Eof;
   out_req.ids.resize(hdr[1]);
   if (!rd(out_req.ids.data(), out_req.ids.size() * 4, in) || !rd(tail, 12, in)) return PacketKind::Eof;
   out_req.max_new = tail[0];
   out_req.flags = tail[1];
+  if (tail[2] > MAX_STOPS) return PacketKind::Eof;
   out_req.stops.resize(tail[2]);
   if (!rd(out_req.stops.data(), out_req.stops.size() * 4, in)) return PacketKind::Eof;
 
@@ -183,10 +201,11 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     out_req.grp1 = g3[1];
     out_req.grp2 = g3[2];
     if (opts.parse_fpr_suffixes && (out_req.grp2 & 0xFu) == 2u) {
+      if (out_req.grp0 > MAX_FPR_LANES) return PacketKind::Eof;
       out_req.fpr_suffixes.resize(out_req.grp0);
       for (uint32_t k = 0; k < out_req.grp0; k++) {
         uint32_t slen = 0;
-        if (!rd(&slen, 4, in)) return PacketKind::Eof;
+        if (!rd(&slen, 4, in) || slen > MAX_IDS) return PacketKind::Eof;
         out_req.fpr_suffixes[k].resize(slen);
         if (!rd(out_req.fpr_suffixes[k].data(), size_t(slen) * 4u, in)) return PacketKind::Eof;
       }
@@ -197,6 +216,7 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     if (!rd(t3, 12, in)) return PacketKind::Eof;
     out_req.budget = t3[0];
     out_req.think_end = t3[1];
+    if (t3[2] > MAX_FORCE) return PacketKind::Eof;
     out_req.force.resize(t3[2]);
     if (!rd(out_req.force.data(), out_req.force.size() * 4, in)) return PacketKind::Eof;
   }
@@ -205,14 +225,16 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
   }
   if (out_req.flags & 32u) {
     uint32_t n_imgs = 0;
-    if (!rd(&n_imgs, 4, in)) return PacketKind::Eof;
+    if (!rd(&n_imgs, 4, in) || n_imgs > MAX_IMGS) return PacketKind::Eof;
     if (opts.keep_images) out_req.imgs.resize(n_imgs);
     std::vector<uint16_t> scratch;
     for (uint32_t k = 0; k < n_imgs; k++) {
       uint32_t hdr4[4];
       uint64_t ih = 0;
       if (!rd(hdr4, 16, in) || !rd(&ih, 8, in)) return PacketKind::Eof;
-      const size_t npix = size_t(hdr4[0]) * hdr4[1] * hdr4[2] * 768u;
+      const uint64_t npix64 = uint64_t(hdr4[0]) * hdr4[1] * hdr4[2] * 768ull;
+      if (npix64 > MAX_NPIX) return PacketKind::Eof;
+      const size_t npix = size_t(npix64);
       if (opts.keep_images) {
         auto& im = out_req.imgs[k];
         im.T = hdr4[0]; im.h = hdr4[1]; im.w = hdr4[2]; im.tok_off = hdr4[3]; im.hash = ih;
@@ -233,6 +255,7 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     out_req.freq_pen = ph.fp;
     out_req.pres_pen = ph.pp;
     out_req.rep_pen = ph.rp;
+    if (ph.n_bias > MAX_BIAS) return PacketKind::Eof;
     out_req.logit_bias.resize(ph.n_bias);
     for (uint32_t k = 0; k < ph.n_bias; k++) {
       struct { uint32_t id; float bias; } __attribute__((packed)) eb;
@@ -243,7 +266,7 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
   if (out_req.flags & 512u) {
     uint32_t n_pred = 0;
     if (!rd(&n_pred, 4, in)) return PacketKind::Eof;
-    if (n_pred > 262144u) return PacketKind::Eof;  // defensive cap against malformed packets
+    if (n_pred > MAX_PRED) return PacketKind::Eof;  // defensive cap against malformed packets
     out_req.prediction.resize(n_pred);
     if (n_pred && !rd(out_req.prediction.data(), size_t(n_pred) * 4u, in)) return PacketKind::Eof;
   }

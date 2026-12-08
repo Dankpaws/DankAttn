@@ -18,10 +18,10 @@ from fastapi import FastAPI, Request
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, ConstrainedDriver, EngineProc, is_prediction_workset, parse_logit_bias, parse_prediction, parse_tool_choice, PayloadTooLarge, Splitter, Unavailable,
+    BadRequest, ConstrainedDriver, EngineProc, is_prediction_workset, parse_chat_params, parse_prediction, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
-    json_body, make_jinja_env, normalize_messages, num, parse_stream_options, payload_too_large,
-    register_common_routes, run_chat_completion, safe_template_kwargs, unavailable,
+    json_body, make_jinja_env, normalize_messages, payload_too_large,
+    register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from parallel_2d import register_2d_routes
 
@@ -225,18 +225,14 @@ async def chat(request: Request):
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return bad_request("messages must be a non-empty list")
     try:
-        max_new = num(body, "max_tokens", int, 0, 0, 0xFFFFFFFF) or num(body, "max_completion_tokens", int, 0, 0, 0xFFFFFFFF) or 4096
-        temp = num(body, "temperature", float, 1.0, 0.0, 100.0)
-        top_p = num(body, "top_p", float, 0.95, 0.0, 1.0)
-        top_k = num(body, "top_k", int, 20, -1, 0xFFFFFFFF)
-        top_k = top_k if top_k > 0 else 64
-        seed = body.get("seed")
-        seed = (num(body, "seed", int, 0) if seed is not None else uuid.uuid4().int) & ((1 << 64) - 1)
-        tb = num(body, "thinking_budget", int, None, 0, 0xFFFFFFFF)
-        # logprobs and sampling penalties run on the engine's exact path (flags 128 / 256)
-        top_lp = num(body, "top_logprobs", int, 0, 0, 20) if body.get("logprobs") else None
-        penalties = (num(body, "frequency_penalty", float, 0.0, -2.0, 2.0), num(body, "presence_penalty", float, 0.0, -2.0, 2.0),
-                     num(body, "repetition_penalty", float, 1.0, 0.01, 10.0), parse_logit_bias(body))
+        p = parse_chat_params(body, default_temp=1.0, default_top_p=0.95, default_top_k=20)
+        max_new = p["max_new"]
+        temp, top_p = p["temp"], p["top_p"]
+        top_k = p["top_k"] if p["top_k"] > 0 else 64
+        min_p, seed, tb = p["min_p"], p["seed"], p["thinking_budget"]
+        top_lp, penalties = p["top_logprobs"], p["penalties"]
+        stop_strs, stream_usage_mode = p["stop_strs"], p["stream_usage_mode"]
+        tc_mode, tc_name, rf = p["tool_choice_mode"], p["tool_choice_name"], p["response_format"]
     except BadRequest as e:
         return bad_request(str(e))
     try:
@@ -246,7 +242,6 @@ async def chat(request: Request):
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
     eff_tools, use_tools, _, _ = effective_tools(body)
-    parse_stream_options(body)  # validates stream_options (raises BadRequest)
     spec = not args.no_spec
     budget = 0
     if thinking:
@@ -258,71 +253,93 @@ async def chat(request: Request):
             budget = args.thinking_budget
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
     try:
         grp = group_of(body)
     except (TypeError, ValueError, KeyError, AttributeError):
         return bad_request("start_group must be {id, count, index} with integer count and index")
-    cdrv = None
+    n_choices = 1 if grp is not None else p["n"]
+    extra_stops = []
+    for s in stop_strs:
+        sids = tok.encode(s, add_special_tokens=False).ids
+        if len(sids) == 1:
+            extra_stops.append(sids[0])
+    dfa = None
     if QWEN4 is not None:
         try:
-            tc_mode, tc_name = parse_tool_choice(body)
-            dfa = None
             if use_tools and qwen4_grammar.wants_tool_grammar(body, eff_tools, tc_mode):
                 dfa = qwen4_grammar.tool_grammar(body, eff_tools, tc_mode, tc_name)
-            elif (rf := parse_response_format(body)) is not None:
+            elif rf is not None:
                 dfa = JsonSchemaDFA(rf.get("schema"))
         except (BadRequest, ValueError) as e:
             return bad_request(str(e))
         if dfa is not None:
-            cdrv = ConstrainedDriver(eng, Q4VIEW, {}, tuple(eng.default_stops), thinking, qwen4_grammar.THINK_END,
-                                     allow_ff=(top_lp is None), masker=Q4MASKER, dfa=dfa)
             budget = 0  # forced closing tokens would bypass the grammar
 
-    def track(item):
-        if cdrv is not None:
-            if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
-                (cdrv.on_spec_probe if item[0] == "spec_probe" else cdrv.on_spec_accept)(item[1])
-                return
-            if isinstance(item, int):
-                cdrv.on_token(item)
-            elif isinstance(item, dict):
-                cdrv.close()
-        loop.call_soon_threadsafe(q.put_nowait, item)
-
-    cb = eng.metered(track)
     pred_ids = parse_prediction(body, tok)
     pred_ws = is_prediction_workset(body)
+    lanes = []
+    cdrvs = []
     try:
-        eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                                     group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
-                                     constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
-                                     vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws)
-        if cdrv is not None:
-            cdrv.start(eid)
+        for i in range(n_choices):
+            q: asyncio.Queue = asyncio.Queue()
+            cdrv = ConstrainedDriver(eng, Q4VIEW, {}, tuple(eng.default_stops) + tuple(extra_stops), thinking, qwen4_grammar.THINK_END,
+                                     allow_ff=(top_lp is None), masker=Q4MASKER, dfa=dfa) if dfa is not None else None
+
+            def _make_track(q_ref, c_ref):
+                def track(item):
+                    if c_ref is not None:
+                        if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
+                            (c_ref.on_spec_probe if item[0] == "spec_probe" else c_ref.on_spec_accept)(item[1])
+                            return
+                        if isinstance(item, int):
+                            c_ref.on_token(item)
+                        elif isinstance(item, dict):
+                            c_ref.close()
+                    loop.call_soon_threadsafe(q_ref.put_nowait, item)
+                return track
+
+            cb = eng.metered(_make_track(q, cdrv))
+            c_seed = (seed + i) & ((1 << 64) - 1)
+            eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
+                                         group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
+                                         min_p=min_p, extra_stops=extra_stops, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
+                                         vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws)
+            if cdrv is not None:
+                cdrvs.append(cdrv)
+                cdrv.start(eid)
+            if QWEN4 is not None:
+                sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"),
+                              think_close_id=THINK_END, markers=TOOL_MARKERS if use_tools else None)
+            else:
+                sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"))
+            lanes.append((eid, q, sp))
     except Unavailable as e:
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return unavailable(str(e))
     except struct.error as e:
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return bad_request(f"request does not fit the engine protocol: {e}")
     if QWEN4 is not None:
-        sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"),
-                      think_close_id=THINK_END, markers=TOOL_MARKERS if use_tools else None)
-        return await run_chat_completion(
-            request, body, eng, eid, q, sp,
-            rid=rid, created=created, model_id=args.model_id, max_new=max_new, stop_strs=(),
-            parse_tools_fn=lambda truncated=False: qwen4_tools.parse_content(
-                sp.content, eff_tools, enabled=use_tools, truncated=truncated),
+        return await run_chat_completion_n(
+            request, body, eng, lanes,
+            rid=rid, created=created, model_id=args.model_id, max_new=max_new, stop_strs=stop_strs,
+            parse_tools_for_sp=lambda sp_i, truncated=False: qwen4_tools.parse_content(
+                sp_i.content, eff_tools, enabled=use_tools, truncated=truncated),
             use_tools=use_tools, tool_start=qwen4_tools.CALL_OPEN, tool_strip_re=qwen4_tools.STRIP_RE,
-            tool_lookback=0, tools_take_truncated=True,
+            tool_lookback=0, stream_usage_mode=stream_usage_mode, tools_take_truncated=True,
         )
-    sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"))
-    return await run_chat_completion(
-        request, body, eng, eid, q, sp,
+    return await run_chat_completion_n(
+        request, body, eng, lanes,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,
-        stop_strs=(), parse_tools_fn=lambda: parse_tools(sp.content, use_tools),
+        stop_strs=stop_strs, parse_tools_for_sp=lambda sp_i: parse_tools(sp_i.content, use_tools),
         use_tools=use_tools, tool_start="<tool_call>", tool_strip_re=TOOL_RE, tool_lookback=12,
+        stream_usage_mode=stream_usage_mode,
     )
 
 

@@ -50,8 +50,20 @@ out.write(struct.pack("<II", 0, 0xFFFFFFFD))
 out.flush()
 while True:
     (magic,) = rd("<I")
-    if magic == 0x5843504F:  # cancel
+    if magic == 0x5843504F:  # OPCX cancel
         rd("<I")
+        continue
+    if magic in (0x4B4D504F, 0x4646504F):  # OPMK mask / OPFF fast-forward
+        _, mn = rd("<II")
+        if mn:
+            rd(f"<{mn}I")
+        continue
+    if magic == 0x4D53504F:  # OPSM speculative masks
+        _, nm = rd("<II")
+        for _ in range(nm):
+            (ml,) = rd("<I")
+            if ml:
+                rd(f"<{ml}I")
         continue
     rid, n = rd("<II")
     ids = rd(f"<{n}I") if n else ()
@@ -60,11 +72,38 @@ while True:
         rd(f"<{ns}I")
     rd("<ffIQ")
     if flags & 2:
-        rd("<III")
+        g0, g1, g2 = rd("<III")
+        if os.environ.get("FAKE_PARSE_FPR") and (g2 & 0xF) == 2:
+            for _ in range(g0):
+                (sl,) = rd("<I")
+                if sl:
+                    rd(f"<{sl}I")
     if flags & 4:
         _, _, nf = rd("<III")
         if nf:
             rd(f"<{nf}I")
+    if flags & 16:
+        rd("<f")
+    if flags & 32:
+        (n_imgs,) = rd("<I")
+        for _ in range(n_imgs):
+            t_im, h_im, w_im, _ = rd("<IIII")
+            rd("<Q")
+            npix = t_im * h_im * w_im * 768
+            if npix:
+                b = inp.read(npix * 2)
+                if len(b) < npix * 2:
+                    sys.exit(0)
+    if flags & 128:
+        rd("<I")
+    if flags & 256:
+        _, _, _, n_bias = rd("<fffI")
+        for _ in range(n_bias):
+            rd("<If")
+    if flags & 512:
+        (n_pred,) = rd("<I")
+        if n_pred:
+            rd(f"<{n_pred}I")
     if n + 8 > cap:
         err(rid, f"prompt of {n} tokens exceeds the context capacity of {cap}")
     elif flags & 2:

@@ -60,7 +60,7 @@ Useful commands:
 - `dankattn doctor` — verify chip, RAM, `iogpu.wired_limit_mb`, toolchain, downloaded packs, and auto-sized profiles.
 - `dankattn models` — which models are installed and the profile each gets on this Mac.
 - `dankattn run ~/path/to/pack` — run any DankAttn pack directory; the engine comes from its `manifest.json`. `dankattn pull <org>/<repo>` downloads any pack repo into `models/<repo>`, after which `dankattn run <repo>` works.
-- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model; Qwen4 has no SSD prefix cache yet, so its first request after a wake prefills its prompt again.
+- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model; Qwen4 supports opt-in SSD prefix caching via `DANKATTN_PCACHE=<dir>`.
 - `dankattn update` — pull the latest release and rebuild installed binaries (~4 seconds).
 
 ## Requirements
@@ -98,7 +98,7 @@ dankattn update
 sh update.sh
 ```
 
-`dankattn update` (wrapping `update.sh`) runs `git pull --ff-only`, brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `qwen4`, `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
+`dankattn update` (wrapping `update.sh`) advances release-tag installs (detached HEAD from `install.sh`) to the latest `v*` release tag — or fast-forwards your current branch if you installed with `--main` (pass `--main` to switch to development HEAD) — brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `qwen4`, `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
 
 ### If the server answers HTTP 500 or fails to start
 

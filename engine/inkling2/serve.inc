@@ -15,12 +15,29 @@
 // its last prefill (sconv states are checkpointed there; the local KV rings must still hold the window before
 // it, so at most MP + INK_RING_SLACK tokens may have followed). Clients that drop reasoning from earlier turns
 // land on the checkpoint. Anything else re-prefills from zero.
-#include "../core/env.h"
+#include "../core/burst_edit.h"
+#include "../core/config.h"
 #include "../core/pcache.h"
+#include "../core/sam_lookup.h"
 #include "../core/scheduler.h"
+#include "../core/serve_loop.h"
 #include <unistd.h>
 
 namespace iserve {
+
+static const dankattn::CommonConfig& serve_cfg() {
+  static const dankattn::CommonConfig c = dankattn::CommonConfig::load("INK_", dankattn::CommonDefaults{
+      .side_lanes = 3,
+      .side_cap = 0,
+      .pf_dec_chunk = 256,
+      .kv8 = true,
+      .spec_constrained = true,
+      .pcache_dir = mtl::tree_root() + "/pcache_ink",
+      .pcache_gb = 20.0,
+      .pcache_free_gb = 15.0,
+  });
+  return c;
+}
 
 static dankattn::sched::Inbox& inbox_state();
 
@@ -37,9 +54,11 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
   }
 
   void init(const ink2::Model& m, const std::string& def) {
-    AsyncCache::init("inkling2", ".inkp", dankattn::env_s("INK_PCACHE", def),
-                     size_t(std::max(0.0, dankattn::env_f("INK_PCACHE_GB", 20.0)) * 1e9),
-                     size_t(std::max(0.0, dankattn::env_f("INK_PCACHE_FREE_GB", 15.0)) * 1e9),
+    const auto& c = serve_cfg();
+    const std::string dir = c.pcache_set ? c.pcache_dir : def;
+    AsyncCache::init("inkling2", ".inkp", dir,
+                     size_t(c.pcache_gb * 1e9),
+                     size_t(c.pcache_free_gb * 1e9),
                      PC_MIN, PC_GAIN,
                      [&](const std::string& p, Entry& en) {
                        if (!ink2::Model::prefix_tokens(p, m.fingerprint, en.toks, &en.bytes)) return false;
@@ -106,6 +125,23 @@ void error(uint32_t rid, const std::string& msg) {
   fprintf(stderr, "inkling2: rid %u refused: %s\n", rid, msg.c_str());
 }
 
+// Unified lookup wrapper dispatching to 3-gram Lookup (default) or Suffix Automaton (DANKATTN_SAM / INK_SAM=1).
+struct InkLookup {
+  static constexpr uint32_t NONE = dankattn::lookup::Lookup::NONE;
+  static constexpr uint32_t MAXLEN = dankattn::lookup::Lookup::MAXLEN;
+  static constexpr uint32_t NB = dankattn::lookup::Lookup::NB;
+  dankattn::lookup::Lookup lk3;
+  dankattn::SamLookup sam;
+  double rate[NB] = {0.30, 0.50, 0.70, 0.85};
+  void sync(const std::vector<uint32_t>& hist, bool check) {
+    if (serve_cfg().sam_lookup) sam.sync(hist, check);
+    else lk3.sync(hist, check);
+  }
+  uint32_t find(const std::vector<uint32_t>& hist, const std::vector<uint32_t>& tail, uint32_t* len) const {
+    return serve_cfg().sam_lookup ? sam.find(hist, tail, len) : lk3.find(hist, tail, len);
+  }
+};
+
 struct Active {
   ReqP q;
   int lane = -1;
@@ -115,9 +151,13 @@ struct Active {
   uint32_t reused = 0;
   double pms = 0.0;
   uint32_t b = 0;  // next token to emit (sampled, not yet fed)
-  bool prefilling = true, spec = false, thinking = false, length = false;
+  bool prefilling = true, spec = false, thinking = false, length = false, looped = false;
   uint32_t nthink = 0, n = 0, rounds = 0, accepted = 0;
-  std::unique_ptr<dankattn::lookup::Lookup> lk;
+  std::unique_ptr<InkLookup> lk;
+  dankattn::sched::LoopGuard guard;
+  dankattn::BurstEdit burst;
+  dankattn::BurstEdit::Match burst_m;
+  uint32_t burst_prop = 0;
   bool is_stop(const ink2::Model& m, uint32_t t) const {
     return dankattn::sched::is_stop_token(m.eos, *q, t);
   }
@@ -143,6 +183,7 @@ static bool emit_tok(ink2::Model& m, Active& a, uint32_t t) {
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
   if (a.is_stop(m, t)) return true;
+  if (a.guard.push(t, serve_cfg().loop_guard)) { a.looped = true; a.length = true; return true; }
   const uint32_t lpos = m.lane_pos(a.lane);
   const uint32_t fpos = m.lane_fork_pos(a.lane);
   const uint32_t used = (lpos >= fpos) ? (lpos - fpos) : lpos;
@@ -154,9 +195,14 @@ static bool emit_tok(ink2::Model& m, Active& a, uint32_t t) {
 }
 
 static void finish_active(Active& a, std::vector<bool>& busy) {
-  char sb[160] = "";
+  if (a.burst.burst_chunks > 0)
+    dankattn::proto::send_burst_stats(a.q->rid, a.burst.burst_tokens, a.burst.burst_chunks, a.burst.burst_rollbacks);
+  char sb[192] = "";
   if (a.spec && a.rounds)
-    snprintf(sb, sizeof sb, " spec %u rounds, %.2f tok/round", a.rounds, double(a.accepted) / a.rounds);
+    snprintf(sb, sizeof sb, " spec %u rounds, %.2f tok/round%s", a.rounds, double(a.accepted) / a.rounds,
+             a.looped ? " [loop-guard]" : "");
+  else if (a.looped)
+    snprintf(sb, sizeof sb, " [loop-guard]");
   dankattn::sched::finish_request(inbox_state(), *a.q, a.reused, a.n, a.rounds, a.accepted, a.length, a.pms, a.t0,
                                   "inkling2", "lane", a.lane, sb);
   if (a.lane >= 0) busy[a.lane] = false;
@@ -288,10 +334,11 @@ static void run_fpr(ink2::Model& m, const ReqP& q, uint32_t n_lanes, uint32_t dr
   }
   if (pcache().on) {
     uint32_t dkeep = 0;
-    const int di = pcache().best(q->ids, &dkeep);
+    std::string dpath;
+    const int di = pcache().best(q->ids, &dkeep, &dpath);
     const bool want_disk = (di >= 0 && dkeep > reuse + PrefixCache::PC_GAIN);
     if (reuse == 0 || want_disk) {
-      pcache().save(m, h0, want_disk ? pcache().ents[di].path : "");
+      pcache().save(m, h0, want_disk ? dpath : "");
     }
     if (want_disk) {
       const uint32_t got = pcache().restore(m, di, h0, q->rid, reuse);
@@ -351,14 +398,14 @@ static void run_fpr(ink2::Model& m, const ReqP& q, uint32_t n_lanes, uint32_t dr
     std::vector<float> confs;
     bool done = false, pruned = false, length = false;
     uint32_t rounds = 0, accepted = 0;
-    std::unique_ptr<dankattn::lookup::Lookup> lk;
+    std::unique_ptr<InkLookup> lk;
   };
   std::vector<FprLane> fls(K);
   for (uint32_t k = 0; k < K; k++) {
     fls[k].lane = int(k);
     fls[k].b = b0;
     fls[k].b_conf = conf0;
-    fls[k].lk = std::make_unique<dankattn::lookup::Lookup>();
+    fls[k].lk = std::make_unique<InkLookup>();
   }
 
   // Mode 2 (Parallel Section Fill): batch all K lanes' short section prompts via step_lanes() + mtp_commit_lanes()!
@@ -718,20 +765,22 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
       m.use_lane(ln);
       if (ln == 0 && pcache().on && active_fork_floor(m, busy) == 0u) {
         uint32_t dkeep = 0;
-        const int di = pcache().best(q->ids, &dkeep);
+        std::string dpath;
+        const int di = pcache().best(q->ids, &dkeep, &dpath);
         const bool want_disk = (di >= 0 && dkeep > reuse + PrefixCache::PC_GAIN);
         const bool use_async = !active.empty();
         if (reuse == 0 || want_disk) {
-          if (pcache().save(m, h, want_disk ? pcache().ents[di].path : "", use_async)) {
+          if (pcache().save(m, h, want_disk ? dpath : "", use_async)) {
             busy[0] = true;
             in.push_front(q);
             return;
           }
         }
         if (want_disk) {
-          const int di2 = pcache().best(q->ids, &dkeep);
+          std::string dpath2;
+          const int di2 = pcache().best(q->ids, &dkeep, &dpath2);
           if (di2 >= 0) {
-            if (pcache().start_load(m, pcache().ents[di2].path, h, q->rid, reuse, use_async)) {
+            if (pcache().start_load(m, dpath2, h, q->rid, reuse, use_async)) {
               busy[0] = true;
               in.push_front(q);
               return;
@@ -767,10 +816,11 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
     a.t0 = std::chrono::steady_clock::now();
     a.reused = reuse;
     a.rest.assign(q->ids.begin() + reuse, q->ids.end());
-    static const bool spec_constrained = !getenv("DANKATTN_SPEC_CONSTRAINED") || atoi(getenv("DANKATTN_SPEC_CONSTRAINED")) != 0;
+    const bool spec_constrained = serve_cfg().spec_constrained;
     a.spec = (q->flags & 1) && m.has_mtp && (spec_constrained || !(q->flags & (64u | 128u | 256u)));
     a.thinking = (q->flags & 4) != 0;
-    a.lk = std::make_unique<dankattn::lookup::Lookup>();
+    a.lk = std::make_unique<InkLookup>();
+    if (!q->prediction.empty()) a.burst.set_prediction(q->prediction, (q->flags & 1024u) == 0u);
     busy[ln] = true;
     active.push_back(std::move(a));
   }
@@ -794,9 +844,10 @@ static uint32_t feed(ink2::Model& m, Active& a, const std::vector<uint32_t>& tok
 }
 
 int main(ink2::Model& m) {
+  const auto& c = serve_cfg();
   const uint32_t n_lanes = std::max<uint32_t>(1u, std::min<uint32_t>(ink2::MAXM,
-      getenv("INK_LANES") ? uint32_t(atoi(getenv("INK_LANES"))) : 4u));
-  const uint32_t side_cap = getenv("INK_SIDE_CAP") ? uint32_t(atoi(getenv("INK_SIDE_CAP"))) : 0u;
+      dankattn::env_u_alias("DANKATTN_LANES", "INK_LANES", 4u)));
+  const uint32_t side_cap = c.side_cap;
   while (m.lanes_.size() < n_lanes) m.add_lane(side_cap);
   lane_hist().assign(n_lanes, {});
   lane_ckpt().assign(n_lanes, {});
@@ -804,10 +855,10 @@ int main(ink2::Model& m) {
   if (m.loopcd)
     fprintf(stderr, "inkling2: LoopCD on (strength %.2f, skip thinking %d, out %d)\n", m.lcd_strength,
             int(m.lcd_skip_think), m.lcd_out);
-  const uint32_t draft_k = getenv("INK_DRAFT_K") ? uint32_t(atoi(getenv("INK_DRAFT_K"))) : 7u;
-  const float draft_cut = getenv("INK_DRAFT_CUT") ? float(atof(getenv("INK_DRAFT_CUT"))) : 0.50f;
-  const bool use_lookup = getenv("INK_LOOKUP") ? (atoi(getenv("INK_LOOKUP")) != 0) : true;
-  const uint32_t pf_dec_chunk = getenv("INK_PF_DEC_CHUNK") ? uint32_t(atoi(getenv("INK_PF_DEC_CHUNK"))) : 256u;
+  const uint32_t draft_k = dankattn::env_u("INK_DRAFT_K", 7u);
+  const float draft_cut = float(dankattn::env_f("INK_DRAFT_CUT", 0.50));
+  const bool use_lookup = dankattn::env_b("INK_LOOKUP", true);
+  const uint32_t pf_dec_chunk = c.pf_dec_chunk;
   pcache().init(m, mtl::tree_root() + "/pcache_ink");
   fprintf(stderr, "inkling2: serving %u lanes (L0=%u, side=%u, rewind slack %u), GPU state %.2f GB, DSpark %s, power %s\n", n_lanes,
           m.cap, side_cap ? side_cap : m.cap, m.rewind_slack(), m.C.allocated / 1e9, m.has_mtp ? "on" : "off",
@@ -921,9 +972,6 @@ int main(ink2::Model& m) {
         Active& a = active[idx];
         m.use_lane(a.lane);
         const uint32_t tok_in = a.b;
-        const bool constrained = (a.q->flags & 64u) != 0u;
-        const bool want_lp = (a.q->flags & 128u) != 0u;
-        const bool has_pen = (a.q->flags & 256u) != 0u;
         const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
         const uint32_t cmax = std::min<uint32_t>(ink2::MAXM - 1u, room);
         auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
@@ -941,7 +989,7 @@ int main(ink2::Model& m) {
           a.accepted++;
           if (!dankattn::sched::sample_or_jump_forward_gpu(
                   in, *a.q, gpu_sampler(), m.C, m.b_logits, 0u, m.vocab_valid, 0.0f, m.pos, a.b,
-                  emit_ff, feed_ff)) {
+                  emit_ff, feed_ff, &m.mtl4)) {
             done[idx] = true;
           }
           continue;
@@ -949,127 +997,59 @@ int main(ink2::Model& m) {
 
         // 1) Draft from anchor (overlaps with frontend computing OPFF/OPMK_0 for tok_in)
         auto& h = lane_hist()[a.lane];
-        ink2::LookupProp lprop = ink2::lookup_prepare(*a.lk, h, tok_in, cmax, use_lookup);
+        ink2::LookupProp lprop{};
         std::vector<uint32_t> drafts;
-        if (lprop.lk_only) {
-          drafts = ink2::lookup_merge(*a.lk, h, lprop, {}, {}, cmax, draft_cut, m.big_gpu, 1u);
+        a.burst_prop = 0;
+        if (a.burst.propose_prediction(h, tok_in, cmax, drafts, &a.burst_m)) {
+          a.burst_prop = uint32_t(drafts.size());
         } else {
-          std::vector<std::vector<uint32_t>> d_out;
-          std::vector<std::vector<float>> d_probs;
-          m.draft_lanes({{a.lane, tok_in}}, std::min(draft_k, cmax), d_out, &d_probs);
-          drafts = ink2::lookup_merge(*a.lk, h, lprop, d_out[0], d_probs[0], cmax, draft_cut, m.big_gpu, 1u);
-        }
-
-        // 2) Consume anchor's control message (OPFF jump-forward or OPMK_0 mask)
-        std::vector<uint32_t> mask0;
-        if (constrained) {
-          bool is_ff = false;
-          if (!in.pop_ctrl(a.q->rid, a.q->cancel, is_ff, mask0)) {
-            done[idx] = true;
-            continue;
-          }
-          if (is_ff) {
-            // Fuse anchor + OPFF forced span into one batched feed() pass (bit-exact)
-            std::vector<uint32_t> batch;
-            batch.reserve(1u + mask0.size());
-            batch.push_back(tok_in);
-            bool stopped = false;
-            for (uint32_t t : mask0) {
-              batch.push_back(t);
-              if (has_pen) a.q->seen_counts[t]++;
-              if (emit_tok(m, a, t)) { stopped = true; break; }
-            }
-            fflush(stdout);
-            if (stopped) { done[idx] = true; continue; }
-            a.b = feed(m, a, batch, nullptr);
-            const size_t r = (batch.size() > ink2::MAXM) ? 0u : (batch.size() - 1u);
-            a.rounds++;
-            a.accepted += uint32_t(batch.size());
-            if (!dankattn::sched::sample_or_jump_forward_gpu(
-                    in, *a.q, gpu_sampler(), m.C, m.b_logits, r * size_t(m.vocab_pad) * 4u,
-                    m.vocab_valid, 0.0f, m.pos, a.b, emit_ff, feed_ff)) {
-              done[idx] = true;
-            }
-            continue;
-          }
-          // Early reject: if drafts[0] is disallowed by mask0, skip speculative rows
-          if (!drafts.empty() && !mask0.empty() &&
-              std::find(mask0.begin(), mask0.end(), drafts[0]) == mask0.end()) {
-            drafts.clear();
+          lprop = ink2::lookup_prepare(*a.lk, h, tok_in, cmax, use_lookup);
+          if (lprop.lk_only) {
+            drafts = ink2::lookup_merge(*a.lk, h, lprop, {}, {}, cmax, draft_cut, m.big_gpu, 1u);
+          } else {
+            std::vector<std::vector<uint32_t>> d_out;
+            std::vector<std::vector<float>> d_probs;
+            m.draft_lanes({{a.lane, tok_in}}, std::min(draft_k, cmax), d_out, &d_probs);
+            drafts = ink2::lookup_merge(*a.lk, h, lprop, d_out[0], d_probs[0], cmax, draft_cut, m.big_gpu, 1u);
           }
         }
 
-        // 3) Send SPEC_PROBE so frontend computes masks[1..k] while GPU executes m.step(v)
-        std::vector<uint32_t> v;
-        v.reserve(1u + drafts.size());
-        v.push_back(tok_in);
-        v.insert(v.end(), drafts.begin(), drafts.end());
-        const uint32_t mrows = uint32_t(v.size());
-        const uint32_t base_pos = m.pos;
-        if (constrained && !drafts.empty()) dankattn::proto::send_spec_probe(a.q->rid, drafts);
-        m.step(v);
-
-        // 4) Collect speculative masks (already computed during GPU step)
-        std::vector<std::vector<uint32_t>> spec_masks;
-        if (constrained && !drafts.empty()) {
-          if (!in.pop_spec_masks(a.q->rid, a.q->cancel, spec_masks)) {
-            m.rollback(1u, mrows);
-            done[idx] = true;
-            continue;
-          }
-        }
-
-        // 5) Bit-exact row-by-row verify over b_logits[0..mrows-1]
-        struct VerifiedTok {
-          uint32_t tok;
-          float lp;
-          std::vector<std::pair<uint32_t, float>> tops;
-        };
-        std::vector<VerifiedTok> verified;
-        verified.reserve(mrows);
-        for (uint32_t r = 0; r < mrows; r++) {
-          const std::vector<uint32_t>* allow = nullptr;
-          if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
-          const size_t lg_off = size_t(r) * size_t(m.vocab_pad) * 4u;
-          float lp_val = 0.0f;
-          std::vector<std::pair<uint32_t, float>> tops;
-          const uint32_t tok_r = dankattn::sched::sample_row_exact(
-              *a.q, gpu_sampler(), m.C, m.b_logits, lg_off, m.vocab_valid,
-              allow, 0.0f, base_pos + 1u + r, lp_val, tops);
-          if (has_pen) a.q->seen_counts[tok_r]++;
-          verified.push_back({tok_r, lp_val, std::move(tops)});
-          const bool can_cont =
-              (r + 1u < mrows) &&
-              (tok_r == v[r + 1u]) &&
-              (!constrained || r < spec_masks.size()) &&
-              !dankattn::sched::is_stop_token(m.eos, *a.q, tok_r) &&
-              (a.n + r + 1u < a.q->max_new) &&
-              !(a.thinking && a.nthink + r + 1u >= a.q->budget) &&
-              (base_pos + r + 2u < m.cap);
-          if (!can_cont) break;
-        }
-
-        const uint32_t emitted = uint32_t(verified.size()) - 1u;
-        ink2::lookup_update(*a.lk, lprop, emitted);
-        if (emitted > 0u) {
-          if (constrained) dankattn::proto::send_spec_accept(a.q->rid, emitted);
-          for (uint32_t j = 0; j < emitted; j++) {
-            if (want_lp) dankattn::proto::send_logprob(a.q->rid, verified[j].tok, verified[j].lp, verified[j].tops);
-            emit_tok(m, a, verified[j].tok);
-          }
-        }
-        if (want_lp) {
-          dankattn::proto::send_logprob(a.q->rid, verified[emitted].tok, verified[emitted].lp, verified[emitted].tops);
-        }
-        a.b = verified[emitted].tok;
-        fflush(stdout);
-
-        const uint32_t keep = 1u + emitted;
-        m.rollback(keep, mrows);
-        if (m.has_mtp) m.mtp_commit(keep);
-        h.insert(h.end(), v.begin(), v.begin() + keep);
-        a.rounds++;
-        a.accepted += keep;
+        const auto res = dankattn::serve_loop::run_exact_spec_round(
+            in, *a.q, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
+            emit_ff,
+            [&](uint32_t t) { return dankattn::sched::is_stop_token(m.eos, *a.q, t); },
+            [&](const std::vector<uint32_t>& batch) -> bool {
+              a.b = feed(m, a, batch, nullptr);
+              const size_t r = (batch.size() > ink2::MAXM) ? 0u : (batch.size() - 1u);
+              a.rounds++;
+              a.accepted += uint32_t(batch.size());
+              return !dankattn::sched::sample_or_jump_forward_gpu(
+                  in, *a.q, gpu_sampler(), m.C, m.b_logits, r * size_t(m.vocab_pad) * 4u,
+                  m.vocab_valid, 0.0f, m.pos, a.b, emit_ff, feed_ff, &m.mtl4);
+            },
+            [&](const std::vector<uint32_t>& v, double*) { m.step(v); },
+            [&](uint32_t, uint32_t mrows) { m.rollback(1u, mrows); },
+            [&](uint32_t r, uint32_t pos, const std::vector<uint32_t>* allow,
+                float& lp_val, std::vector<std::pair<uint32_t, float>>& tops) {
+              const size_t lg_off = size_t(r) * size_t(m.vocab_pad) * 4u;
+              return dankattn::sched::sample_row_exact(
+                  *a.q, gpu_sampler(), m.C, m.b_logits, lg_off, m.vocab_valid, allow, 0.0f, pos, lp_val, tops, &m.mtl4);
+            },
+            [&](uint32_t, uint32_t mrows, uint32_t emitted, const std::vector<uint32_t>& v, double) {
+              if (a.burst_prop > 0) {
+                a.burst.record_prediction_verify(a.burst_m, a.burst_prop, emitted);
+                a.burst_prop = 0;
+              } else {
+                ink2::lookup_update(*a.lk, lprop, emitted);
+              }
+              const uint32_t keep = 1u + emitted;
+              m.rollback(keep, mrows);
+              if (m.has_mtp) m.mtp_commit(keep);
+              h.insert(h.end(), v.begin(), v.begin() + keep);
+              a.rounds++;
+              a.accepted += keep;
+            });
+        if (res.stopped) done[idx] = true;
       }
 
       if (!step_idx.empty()) {
@@ -1083,13 +1063,18 @@ int main(ink2::Model& m) {
         for (size_t j = 0; j < step_idx.size(); j++) {
           Active& a = active[step_idx[j]];
           auto& h = lane_hist()[a.lane];
+          a.burst_prop = 0;
           if (a.spec && cmax > 0u) {
-            lprops[j] = ink2::lookup_prepare(*a.lk, h, a.b, cmax, use_lookup);
-            if (lprops[j].lk_only) {
-              lane_drafts[j] = ink2::lookup_merge(*a.lk, h, lprops[j], {}, {}, cmax, draft_cut, m.big_gpu, uint32_t(step_idx.size()));
+            if (a.burst.propose_prediction(h, a.b, cmax, lane_drafts[j], &a.burst_m)) {
+              a.burst_prop = uint32_t(lane_drafts[j].size());
             } else {
-              dreqs.push_back({a.lane, a.b});
-              dreq_map.push_back(j);
+              lprops[j] = ink2::lookup_prepare(*a.lk, h, a.b, cmax, use_lookup);
+              if (lprops[j].lk_only) {
+                lane_drafts[j] = ink2::lookup_merge(*a.lk, h, lprops[j], {}, {}, cmax, draft_cut, m.big_gpu, uint32_t(step_idx.size()));
+              } else {
+                dreqs.push_back({a.lane, a.b});
+                dreq_map.push_back(j);
+              }
             }
           }
         }
@@ -1122,7 +1107,12 @@ int main(ink2::Model& m) {
           const uint32_t mrows = uint32_t(v.size());
           uint32_t acc = 0;
           while (acc + 1u < mrows && out[r0 + acc] == v[acc + 1u]) acc++;
-          if (a.spec) ink2::lookup_update(*a.lk, lprops[j], acc);
+          if (a.burst_prop > 0) {
+            a.burst.record_prediction_verify(a.burst_m, a.burst_prop, acc);
+            a.burst_prop = 0;
+          } else if (a.spec) {
+            ink2::lookup_update(*a.lk, lprops[j], acc);
+          }
           bool stop = false;
           uint32_t emitted = 0;  // accepted drafts emitted (the anchor v[0] went out in step 3)
           while (emitted < acc && !stop) stop = emit_tok(m, a, v[1u + emitted++]);

@@ -423,7 +423,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     k_frag_q8[gi] = C.pipe(mm, "frag_q8", with(b16, {{"GS", gi ? "64" : "128"}}));
   for (int gi = 0; gi < 2; gi++)
     for (int ep = 0; ep < 3; ep++)
-      k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}}));
+      k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}}), {{0u, ep}});
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++)
       for (int ep = 0; ep < 3; ep++) {

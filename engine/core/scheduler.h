@@ -59,14 +59,18 @@ struct Inbox {
         }
         if (kind == proto::PacketKind::Mask || kind == proto::PacketKind::FastForward) {
           std::lock_guard<std::mutex> g(mu);
-          mask_q[ctrl_rid].push_back(CtrlMsg{kind == proto::PacketKind::FastForward, std::move(mask_ids)});
-          cv.notify_all();
+          if (live.count(ctrl_rid)) {
+            mask_q[ctrl_rid].push_back(CtrlMsg{kind == proto::PacketKind::FastForward, std::move(mask_ids)});
+            cv.notify_all();
+          }
           continue;
         }
         if (kind == proto::PacketKind::SpecMasks) {
           std::lock_guard<std::mutex> g(mu);
-          spec_mask_q[ctrl_rid].push_back(std::move(spec_masks));
-          cv.notify_all();
+          if (live.count(ctrl_rid)) {
+            spec_mask_q[ctrl_rid].push_back(std::move(spec_masks));
+            cv.notify_all();
+          }
           continue;
         }
         q->arrived = std::chrono::steady_clock::now();
@@ -150,6 +154,25 @@ inline bool is_stop_token(uint32_t eos, const Req& q, uint32_t tok) {
   return tok == eos || std::find(q.stops.begin(), q.stops.end(), tok) != q.stops.end();
 }
 
+// Stops a reply stuck in an exact repetition: the last `limit` tokens all equal the token `p` before them
+// for some period p <= 64 (0 = disabled). Shared across all DankAttn engines via DANKATTN_LOOP_GUARD.
+struct LoopGuard {
+  static constexpr uint32_t P = 64;
+  uint32_t hist[P] = {}, run[P + 1] = {};
+  uint64_t n = 0;
+  bool push(uint32_t t, uint32_t limit) {
+    if (!limit) return false;
+    bool hit = false;
+    for (uint32_t p = 1; p <= P; p++) {
+      run[p] = (n >= p && hist[(n - p) % P] == t) ? run[p] + 1 : 0u;
+      if (run[p] >= limit) hit = true;
+    }
+    hist[n % P] = t;
+    n++;
+    return hit;
+  }
+};
+
 // Adaptive prefill chunk size: full `max_pf` when no lanes are decoding; shrinks to `dec_chunk`
 // (or half `dec_chunk` when 2+ lanes decode) to bound inter-token latency on active streams.
 inline uint32_t adaptive_pf_chunk(uint32_t max_pf, uint32_t dec_chunk, uint32_t min_chunk,
@@ -184,20 +207,25 @@ inline uint32_t sample_row_exact(
     const Req& req, GpuSampler& gs, mtl::Ctx& C,
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     const std::vector<uint32_t>* allowed, float default_min_p, uint32_t pos,
-    float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) {
+    float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops,
+    Mtl4Runtime* mtl4 = nullptr) {
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
-  static const bool use_gpu = getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) != 0;
+  // Default on across all Metal 4 engines (bit-identical to CPU sampler, 1.5x faster on wide masks).
+  // Set DANKATTN_GPU_SAMPLE=0 to fall back to the CPU sampler.
+  static const bool use_gpu = !(getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) == 0);
   out_lp = 0.0f;
   out_tops.clear();
   const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
   const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
   const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
-  if (use_gpu && !has_pen) {
+  // Only dispatch GPU sampler when an OPMK mask or logprobs are requested: plain unconstrained
+  // decode (e.g. ERNIE-5.5) already has CPU-synced logits and avoids an extra GPU roundtrip/sync.
+  if (use_gpu && !has_pen && (allowed != nullptr || want_lp)) {
     return gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
-        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops);
+        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, mtl4);
   }
   const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
   static thread_local std::vector<float> adj;
@@ -221,7 +249,7 @@ inline bool sample_or_jump_forward_gpu(
     Inbox& inbox, const Req& req, GpuSampler& gs, mtl::Ctx& C,
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     float default_min_p, uint32_t& pos_ref, uint32_t& out_tok,
-    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn) {
+    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, Mtl4Runtime* mtl4 = nullptr) {
   const bool constrained = (req.flags & 64u) != 0u;
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
@@ -251,7 +279,7 @@ inline bool sample_or_jump_forward_gpu(
     std::vector<std::pair<uint32_t, float>> tops;
     out_tok = sample_row_exact(
         req, gs, C, logits_buf, logits_byte_off, vocab,
-        constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops);
+        constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops, mtl4);
     if (has_pen) req.seen_counts[out_tok]++;
     if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
     return true;

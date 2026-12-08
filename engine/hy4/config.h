@@ -1,6 +1,7 @@
 // Single source of truth for all DankAttn (Hy4) runtime HY4_* environment knobs and defaults.
+// Shared knobs inherit from dankattn::CommonConfig (accepting both DANKATTN_* and HY4_*).
 #pragma once
-#include "../core/env.h"
+#include "../core/config.h"
 
 namespace hy4 {
 
@@ -12,11 +13,24 @@ using dankattn::env_s;
 using dankattn::env_set;
 using dankattn::env_u;
 
-struct Config {
+struct Config : dankattn::CommonConfig {
+  Config()
+      : dankattn::CommonConfig(dankattn::CommonConfig::load("HY4_", dankattn::CommonDefaults{
+            .side_lanes = 3,
+            .side_cap = 32768,
+            .pf_dec_chunk = 256,
+            .kv8 = true,
+            .spec_constrained = true,
+            .min_p = 0.02f,
+            .tol = 0.0f,
+            .residency_ms = 1000,
+            .pcache_dir = "",
+            .pcache_gb = 40.0,
+            .pcache_free_gb = 15.0,
+        })) {}
+
   // Prefill & KV layout
   uint32_t mp = env_u("HY4_MP", 1024);
-  uint32_t pf_dec_chunk = env_u("HY4_PF_DEC_CHUNK", 256);  // prefill chunk cap when decode lanes are active
-  bool kv8 = env_b("HY4_KV8", true);
   bool kv4 = env_b("HY4_KV4", false);  // TurboQuant 4-bit (Hadamard H_32 + Lloyd-Max Gaussian, 336 B/row)
   uint32_t kv_mode() const { return kv4 ? 2u : (kv8 ? 1u : 0u); }
   bool paged_kv = env_b("HY4_PAGED_KV", false);  // shared 128-token paged KV pool + radix prefix tree across slots
@@ -55,24 +69,18 @@ struct Config {
   double draft_pscale = env_f("HY4_DRAFT_PSCALE", 1.0);
   bool dhead_w8 = env_i("HY4_DHEAD", 4) == 8;
   bool lookup = env_b("HY4_LOOKUP", true);
-  bool sam_lookup = env_b("HY4_SAM", false);  // use Suffix Automaton (engine/core/sam_lookup.h) instead of 3-gram lookup
+  // sam_lookup inherited from CommonConfig (DANKATTN_SAM / HY4_SAM)
   double lk_pmin = env_f("HY4_LK_PMIN", 0.1);
   uint32_t lk_skip = env_u("HY4_LK_SKIP", 8);
   double lk_skip_rate = env_f("HY4_LK_SKIP_RATE", 0.8);
   uint32_t lk_emax = env_u("HY4_LK_EMAX", 15);
 
-  // Multi-lane serving & joint speculation
-  uint32_t side_lanes = env_u("HY4_SIDE_LANES", 3);
-  uint32_t side_cap = env_u("HY4_SIDE_CAP", 32768);
+  // Multi-lane serving & joint speculation (side_lanes, side_cap from CommonConfig)
   bool js = env_b("HY4_JS", true);
   uint32_t js_rows = env_u("HY4_JS_ROWS", 16);
   uint32_t js_lanes = env_u("HY4_JS_LANES", 16);
 
-  // Sampling
-  float min_p = float(env_f("HY4_MIN_P", 0.02));
-  float tol = float(env_f("HY4_TOL", 0.0));  // EXPERIMENT: near-tie draft acceptance on verify rows (not exact)
-
-  // Engram I/O & residency
+  // Engram I/O & residency (min_p, tol, residency_ms, pcache_* from CommonConfig)
   bool eng_warm = env_b("HY4_ENG_WARM", true);
   bool eng_sync = env_set("HY4_ENG_SYNC");
   bool eng_rdahead = env_set("HY4_ENG_RDAHEAD");
@@ -82,13 +90,6 @@ struct Config {
   uint32_t io_threads = env_u("HY4_IO_THREADS", 96);
   uint32_t io_pool = env_u("HY4_IO_POOL", 128);
   bool time_rows = env_set("HY4_TIME_ROWS");
-  int64_t residency_ms = env_i64("HY4_RESIDENCY_MS", 1000);
-
-  // SSD prefix cache
-  std::string pcache_dir = env_s("HY4_PCACHE");
-  bool pcache_set = env_set("HY4_PCACHE");
-  double pcache_gb = env_f("HY4_PCACHE_GB", 40.0);
-  double pcache_free_gb = env_f("HY4_PCACHE_FREE_GB", 15.0);
 };
 
 inline const Config& cfg() {

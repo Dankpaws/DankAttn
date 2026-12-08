@@ -42,7 +42,8 @@ run_step() {
 # 1. Shell script syntax checks
 check_sh() {
   for s in build.sh install.sh update.sh \
-           server/dankattn_serve.sh server/qwen4_serve.sh \
+           server/dankattn_serve.sh server/dankattn_main_serve.sh server/qwen4_serve.sh \
+           server/inkling2_serve.sh server/ernie55_serve.sh hy4/serve_hy4.sh \
            tests/gate.sh tests/ci_cpu.sh tests/gate_studio.sh tests/qwen4.sh \
            tests/fake/err_check.sh tools/setup_venv.sh tools/lock_deps.sh tools/deploy_studio.sh; do
     [ -f "$s" ] && sh -n "$s"
@@ -52,7 +53,7 @@ run_step "shell syntax (sh -n)" check_sh
 
 # 2. Python syntax compile check
 check_py_compile() {
-  "$PY" -m py_compile server/*.py tests/*.py tests/fake/*.py
+  "$PY" -m py_compile server/*.py server/ernie_chat/*.py convert/*.py tests/*.py tests/fake/*.py
 }
 run_step "python syntax (py_compile)" check_py_compile
 
@@ -66,7 +67,8 @@ for t in tests/test_qwen4_chat.py \
          tests/test_qwen4_tools.py \
          tests/test_qwen4_vision.py \
          tests/test_parallel_2d.py \
-         tests/test_api_parity.py; do
+         tests/test_api_parity.py \
+         tests/test_tool_grammar.py; do
   [ -f "$t" ] && run_step "$t" "$PY" "$t"
 done
 

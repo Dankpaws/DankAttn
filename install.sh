@@ -103,9 +103,40 @@ fi
 
 if [ -f "$HOME_DIR/engine/inkling2/inkling2.mm" ]; then
   say "Using existing DankAttn directory: $HOME_DIR"
-  if [ -d "$HOME_DIR/.git" ] && [ "$HOME_DIR" = "$HOME/.dankattn" ]; then
-    say "Updating repository..."
-    git -C "$HOME_DIR" pull --ff-only || warn "git pull skipped (local changes or detached HEAD)"
+  if [ -d "$HOME_DIR/.git" ] && { [ "$HOME_DIR" = "$HOME/.dankattn" ] || [ -n "${DANKATTN_HOME:-}" ]; }; then
+    if [ -n "$(git -C "$HOME_DIR" status --porcelain 2>/dev/null || true)" ]; then
+      warn "git update skipped (local uncommitted changes in $HOME_DIR)"
+    else
+      CUR_BRANCH="$(git -C "$HOME_DIR" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+      if [ -n "$REF" ]; then
+        say "Updating repository to $REF..."
+        if git -C "$HOME_DIR" ls-remote --exit-code --tags origin "refs/tags/$REF" >/dev/null 2>&1; then
+          git -C "$HOME_DIR" fetch --force origin "refs/tags/$REF:refs/tags/$REF"
+          git -C "$HOME_DIR" checkout --detach "$REF"
+        else
+          git -C "$HOME_DIR" fetch origin "refs/heads/$REF:refs/remotes/origin/$REF"
+          if [ "$CUR_BRANCH" = "$REF" ]; then
+            git -C "$HOME_DIR" merge --ff-only "origin/$REF"
+          else
+            git -C "$HOME_DIR" checkout -B "$REF" "origin/$REF"
+          fi
+        fi
+      elif [ -n "$CUR_BRANCH" ]; then
+        say "Updating repository ($CUR_BRANCH)..."
+        git -C "$HOME_DIR" pull --ff-only || warn "git pull skipped (branch diverged from upstream)"
+      else
+        LATEST_TAG="$(git -C "$HOME_DIR" ls-remote --tags --refs --sort=-v:refname origin 'v*' 2>/dev/null | head -n 1 | sed 's|.*refs/tags/||' || true)"
+        if [ -n "$LATEST_TAG" ]; then
+          say "Updating repository to $LATEST_TAG..."
+          git -C "$HOME_DIR" fetch --force origin "refs/tags/$LATEST_TAG:refs/tags/$LATEST_TAG"
+          git -C "$HOME_DIR" checkout --detach "$LATEST_TAG"
+        else
+          say "Updating repository to main..."
+          git -C "$HOME_DIR" fetch origin "refs/heads/main:refs/remotes/origin/main"
+          git -C "$HOME_DIR" checkout --detach "origin/main"
+        fi
+      fi
+    fi
   fi
 else
   if [ -e "$HOME_DIR" ] && [ ! -d "$HOME_DIR/.git" ]; then

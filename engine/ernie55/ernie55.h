@@ -197,6 +197,32 @@ struct Model {
 
   // Prefix cache file (serve's SSD cache) of the current slot at pos: header, history, checkpoint blob, then
   // each layer's persistent rows. load_prefix restores it (returns the tokens restored, 0 on mismatch).
+  struct PrefixSnap {
+    uint64_t fingerprint = 0;
+    uint32_t pos = 0, cap = 0, nL = 0, H = 0, vocab = 0;
+    std::vector<uint32_t> history;
+    std::vector<uint8_t> ck;
+    struct LayerBuf {
+      bool is_dsa = false;
+      id<MTLBuffer> hca_comp_cache = nil;
+      id<MTLBuffer> dsa_lat_q8 = nil;
+      id<MTLBuffer> dsa_idx_k8 = nil;
+    };
+    std::vector<LayerBuf> layers;
+  };
+  struct PrefixLoad {
+    bool ok = false;
+    uint32_t pos = 0;
+    double ms = 0.0;
+    std::vector<uint32_t> toks;
+    std::vector<uint8_t> ck;
+  };
+  PrefixSnap snapshot_prefix() const;
+  bool save_prefix_snap(const PrefixSnap& snap, const std::string& path, double* out_ms = nullptr,
+                        size_t* out_bytes = nullptr) const;
+  void load_prefix_into(const PrefixSnap& target, const std::string& path, const std::vector<uint32_t>& prompt,
+                        PrefixLoad& out) const;
+  uint32_t apply_prefix_load(PrefixLoad&& in);
   bool save_prefix(const std::string& path, size_t* out_bytes = nullptr) const;
   uint32_t load_prefix(const std::string& path, const std::vector<uint32_t>& prompt);
   bool read_prefix_header(const std::string& path, std::vector<uint32_t>& toks) const;

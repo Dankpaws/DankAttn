@@ -116,7 +116,7 @@ struct AsyncCache {
   bool on = false;
   uint64_t clock = 0;
   std::vector<Entry> ents;
-  std::mutex pc_mu;
+  mutable std::mutex pc_mu;
   std::atomic<bool> saving{false};
   std::thread save_th;
   std::atomic<bool> loading{false};
@@ -159,11 +159,14 @@ struct AsyncCache {
             tag.c_str(), dir.c_str(), ents.size(), tot / 1e9, budget / 1e9);
   }
 
-  // Return index of best matching entry (common prefix >= entry.floor) and set `*keep`, or -1.
-  int best(const std::vector<uint32_t>& ids, uint32_t* keep) const {
+  // Return index of best matching entry (common prefix >= entry.floor) and set `*keep` (and
+  // optionally `*out_path` under `pc_mu`), or -1.
+  int best(const std::vector<uint32_t>& ids, uint32_t* keep, std::string* out_path = nullptr) const {
     int bi = -1;
     *keep = 0;
+    if (out_path) out_path->clear();
     if (!on || ids.size() <= 1) return -1;
+    std::lock_guard<std::mutex> lg(pc_mu);
     for (int i = 0; i < int(ents.size()); i++) {
       const uint32_t c = proto::common_prefix(ents[i].toks, ids, ids.size() - 1);
       if (c >= ents[i].floor && c > *keep) {
@@ -171,6 +174,7 @@ struct AsyncCache {
         bi = i;
       }
     }
+    if (out_path && bi >= 0) *out_path = ents[size_t(bi)].path;
     return bi;
   }
 

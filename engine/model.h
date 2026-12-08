@@ -384,6 +384,12 @@ struct Model {
   size_t ckpt_bytes() const;
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
+  uint64_t prefix_fingerprint() const;
+  size_t prefix_bytes(uint32_t p) const;
+  static bool read_prefix_header(const std::string& path, uint64_t expected_fp,
+                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr);
+  bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
+  bool load_prefix(const std::string& path, double* out_ms = nullptr);
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
   uint32_t cap = 0;        // KV capacity (tokens)
@@ -476,6 +482,10 @@ struct Model {
                                     double* gpu_ms = nullptr);
   uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr);
   ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
+  // Optional cooperative yield hooks called between generate() rounds when the GPU is idle,
+  // allowing Server::run_pool() to admit and step concurrent pool lanes without waiting for slot 0.
+  std::function<bool()> has_yield_work = nullptr;
+  std::function<void()> on_round_yield = nullptr;
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                     const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);

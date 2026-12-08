@@ -13,7 +13,11 @@
 // E5_LOOP_GUARD (stop a reply whose last N tokens repeat with a period <= 64; default 1024, 0 = off),
 // E5_MIN_THINK (no </think> before this many thinking tokens, default 4; 0 = off),
 // E5_SPEC_CONSTRAINED (speculate on constrained / logprobs / penalty requests, default 1).
+#include "../core/burst_edit.h"
+#include "../core/config.h"
 #include "../core/pcache.h"
+#include "../core/sam_lookup.h"
+#include "../core/serve_loop.h"
 
 namespace serve {
 
@@ -22,26 +26,29 @@ using dankattn::sched::Inbox;
 using dankattn::sched::ReqP;
 using dankattn::sched::Req;
 
-struct Cfg {
-  uint32_t side_lanes, side_cap, ckpts, draft_k, loop_guard, min_think;
-  bool joint, spec_constrained;
-  std::string pcache_dir;
-  double pcache_gb, pcache_free_gb;
+struct Cfg : dankattn::CommonConfig {
+  uint32_t ckpts, draft_k, min_think;
+  bool joint;
 };
 static const Cfg& cfg() {
   static Cfg c = [] {
     Cfg x;
-    x.side_lanes = uint32_t(std::max(0, dankattn::env_i("E5_SIDE_LANES", 2)));
-    x.side_cap = uint32_t(std::max(0, dankattn::env_i("E5_SIDE_CAP", 16384))) / 128u * 128u;
+    static_cast<dankattn::CommonConfig&>(x) = dankattn::CommonConfig::load("E5_", dankattn::CommonDefaults{
+        .side_lanes = 2,
+        .side_cap = 16384,
+        .pf_dec_chunk = 256,
+        .kv8 = true,
+        .spec_constrained = true,
+        .pcache_dir = mtl::tree_root() + "/pcache_e5",
+        .pcache_gb = 40.0,
+        .pcache_free_gb = 15.0,
+        .loop_guard = 1024,
+    });
+    x.side_cap = x.side_cap / 128u * 128u;
     x.ckpts = uint32_t(std::max(0, dankattn::env_i("E5_CKPTS", 8)));
     x.draft_k = uint32_t(std::max(0, dankattn::env_i("E5_DRAFT_K", 7)));
-    x.loop_guard = uint32_t(std::max(0, dankattn::env_i("E5_LOOP_GUARD", 1024)));
     x.min_think = uint32_t(std::max(0, dankattn::env_i("E5_MIN_THINK", 4)));
     x.joint = dankattn::env_b("E5_JOINT", true);
-    x.spec_constrained = dankattn::env_b("E5_SPEC_CONSTRAINED", true);
-    x.pcache_dir = dankattn::env_s("E5_PCACHE", mtl::tree_root() + "/pcache_e5");
-    x.pcache_gb = dankattn::env_f("E5_PCACHE_GB", 40.0);
-    x.pcache_free_gb = dankattn::env_f("E5_PCACHE_FREE_GB", 15.0);
     return x;
   }();
   return c;
@@ -50,9 +57,16 @@ static const Cfg& cfg() {
 static Inbox& inbox_state() { static Inbox in; return in; }
 static dankattn::GpuSampler& gpu_sampler() { static dankattn::GpuSampler g; return g; }
 
-// SSD prefix cache of slot 0 (synchronous: a save happens only when slot 0 is about to be overwritten).
+// SSD prefix cache of slot 0 (non-blocking background save/load when side lanes are active).
 struct PrefixCache : dankattn::pcache::AsyncCache {
   static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
+  ernie55::Model::PrefixLoad load_res;
+
+  static void notify_inbox() {
+    { std::lock_guard<std::mutex> g(inbox_state().mu); }
+    inbox_state().notify_all();
+  }
+
   void init(const ernie55::Model& m) {
     AsyncCache::init("ernie55", ".e5p", cfg().pcache_dir, size_t(cfg().pcache_gb * 1e9),
                      size_t(cfg().pcache_free_gb * 1e9), PC_MIN, PC_GAIN,
@@ -65,51 +79,45 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
                        return true;
                      });
   }
-  // save the current slot (must be slot 0)
-  void save(ernie55::Model& m, const std::string& protect = "") {
-    if (!on || m.pos < PC_MIN) return;
-    const size_t need = size_t(m.pos) * 5200 + m.ckpt_bytes(m.pos) + (size_t(1) << 20);
-    AsyncCache::start_save(m.pos, m.history, need, protect, /*async=*/false, [] {},
-                           [&m](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
-                             const auto t0 = std::chrono::steady_clock::now();
-                             const bool ok = m.save_prefix(p, bytes);
-                             *ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
-                             *floor = m.pos;
-                             return ok;
-                           });
+  // save the current slot (must be slot 0); returns true when an async background save started
+  bool save(ernie55::Model& m, const std::string& protect = "", bool async = false) {
+    if (!on || m.pos < PC_MIN) return false;
+    auto snap = std::make_shared<ernie55::Model::PrefixSnap>(m.snapshot_prefix());
+    if (snap->pos < PC_MIN) return false;
+    const size_t need = size_t(snap->pos) * 5200 + snap->ck.size() + (size_t(1) << 20);
+    return AsyncCache::start_save(
+        snap->pos, snap->history, need, protect, async, notify_inbox,
+        [&m, snap](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
+          if (floor) *floor = snap->pos;
+          return m.save_prefix_snap(*snap, p, ms, bytes);
+        });
   }
-  uint32_t load(ernie55::Model& m, int e, const std::vector<uint32_t>& prompt, uint32_t rid, uint32_t c0) {
-    uint32_t got = 0;
-    AsyncCache::start_load(ents[size_t(e)].path, rid, c0, /*async=*/false, [] {},
-                           [](const std::string&) {},
-                           [&](double* ms) -> uint32_t {
-                             const auto t0 = std::chrono::steady_clock::now();
-                             got = m.load_prefix(ents[size_t(e)].path, prompt);
-                             *ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
-                             return got;
-                           });
-    return got;
+  // load into slot 0; returns true when an async background load started
+  bool start_load(ernie55::Model& m, const std::string& path, const std::vector<uint32_t>& prompt,
+                  uint32_t rid, uint32_t c0, bool async) {
+    auto target = std::make_shared<ernie55::Model::PrefixSnap>(m.snapshot_prefix());
+    auto pcopy = std::make_shared<std::vector<uint32_t>>(prompt);
+    load_res = ernie55::Model::PrefixLoad{};
+    return AsyncCache::start_load(
+        path, rid, c0, async, notify_inbox,
+        [this, &m, target, pcopy](const std::string& p) { m.load_prefix_into(*target, p, *pcopy, load_res); },
+        [this, &m](double* ms) -> uint32_t {
+          if (ms) *ms = load_res.ms;
+          m.use_slot(0);
+          return m.apply_prefix_load(std::move(load_res));
+        });
+  }
+  uint32_t finish_load(ernie55::Model& m) {
+    return AsyncCache::finish_load([this, &m](double* ms) -> uint32_t {
+      if (ms) *ms = load_res.ms;
+      m.use_slot(0);
+      return m.apply_prefix_load(std::move(load_res));
+    });
   }
 };
 static PrefixCache& pcache() { static PrefixCache p; return p; }
 
-// Stops a reply stuck in an exact repetition: the last `n` tokens all equal the token `p` before them for some
-// period p <= 64 (2026-11-24: a Kannada prompt looped "<|ERNIE_PAD|>" spelled in ordinary tokens for 12k tokens).
-struct LoopGuard {
-  static constexpr uint32_t P = 64;
-  uint32_t hist[P] = {}, run[P + 1] = {};
-  uint64_t n = 0;
-  bool push(uint32_t t, uint32_t limit) {
-    bool hit = false;
-    for (uint32_t p = 1; p <= P; p++) {
-      run[p] = (n >= p && hist[(n - p) % P] == t) ? run[p] + 1 : 0u;
-      if (limit && run[p] >= limit) hit = true;
-    }
-    hist[n % P] = t;
-    n++;
-    return hit;
-  }
-};
+using dankattn::sched::LoopGuard;
 
 struct Active {
   ReqP q;
@@ -125,8 +133,12 @@ struct Active {
   uint32_t rounds = 0, accepted = 0, rows = 0, joint_rounds = 0;
   double verify_ms = 0.0;
   NgramTable ng;
+  dankattn::SamLookup sam;
   bool ng_ready = false;
   LoopGuard guard;
+  dankattn::BurstEdit burst;
+  dankattn::BurstEdit::Match burst_m;
+  uint32_t burst_prop = 0;
   bool constrained() const { return (q->flags & 64u) != 0u; }
   bool needs_exact() const { return (q->flags & (64u | 128u | 256u)) != 0u; }
 };
@@ -163,13 +175,15 @@ static uint32_t sample_row(ernie55::Model& m, Active& a, uint32_t row, uint32_t 
   float lpv = 0.0f;
   std::vector<std::pair<uint32_t, float>> tv;
   const uint32_t t = dankattn::sched::sample_row_exact(*a.q, gpu_sampler(), m.C, m.logits_buf,
-                                                      size_t(row) * m.vocab * 4u, m.vocab, allow, 0.0f, pos, lpv, tv);
+                                                      size_t(row) * m.vocab * 4u, m.vocab, allow, 0.0f, pos, lpv, tv, &m.mtl4);
   if (lp) *lp = lpv;
   if (tops) *tops = std::move(tv);
   return t;
 }
 
 static void finish_active(ernie55::Model& m, Active& a, std::vector<bool>& busy) {
+  if (a.burst.burst_chunks > 0)
+    dankattn::proto::send_burst_stats(a.q->rid, a.burst.burst_tokens, a.burst.burst_chunks, a.burst.burst_rollbacks);
   char sb[256] = "";
   int k = 0;
   if (a.rounds)
@@ -237,7 +251,11 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
       for (auto it = in.queue.begin(); it != in.queue.end();) {
         ReqP c = *it;
         if (c->cancel.load()) { in.live.erase(c->rid); in.mask_q.erase(c->rid); it = in.queue.erase(it); continue; }
-        if (c->flags & 2u) { drop_req(in, it, "ernie55: fanout groups (flags & 2) are not supported"); continue; }
+        if ((c->flags & 2u) != 0u && c->grp1 > m.slots_.size()) {
+          drop_req(in, it, "ernie55: group size " + std::to_string(c->grp1) + " exceeds " +
+                           std::to_string(m.slots_.size()) + " lanes");
+          continue;
+        }
         if (c->flags & 32u) { drop_req(in, it, "ERNIE-5.5 text engine does not support vision inputs"); continue; }
         if (c->ids.empty()) { drop_req(in, it, "empty prompt"); continue; }
         if (const std::string why = dankattn::proto::bad_token_ids(*c, m.vocab); !why.empty()) { drop_req(in, it, why); continue; }
@@ -268,19 +286,36 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
     if (sl == 0 && pc.on) {
       const uint32_t c0 = m.resumable(q->ids);
       uint32_t keep = 0;
-      const int e = pc.best(q->ids, &keep);
+      std::string best_path;
+      const int e = pc.best(q->ids, &keep, &best_path);
       const bool restore = e >= 0 && keep > c0 + PrefixCache::PC_GAIN;
-      if (restore || m.pos > c0 + PrefixCache::PC_MIN) pc.save(m, restore ? pc.ents[size_t(e)].path : "");
+      if (restore || m.pos > c0 + PrefixCache::PC_MIN) {
+        const bool use_async = !active.empty();
+        if (pc.save(m, restore ? best_path : "", use_async)) {
+          busy[0] = true;
+          in.push_front(q);
+          return;
+        }
+      }
       if (restore) {
+        std::string load_path;
         uint32_t keep2 = 0;
-        const int e2 = pc.best(q->ids, &keep2);
-        if (e2 >= 0 && pc.load(m, e2, q->ids, q->rid, c0) == 0) m.reset();
+        const int e2 = pc.best(q->ids, &keep2, &load_path);
+        if (e2 >= 0) {
+          const bool use_async = !active.empty();
+          if (pc.start_load(m, load_path, q->ids, q->rid, c0, use_async)) {
+            busy[0] = true;
+            in.push_front(q);
+            return;
+          }
+        }
       }
     }
     a.reused = m.resume(q->ids);
     a.rest.assign(q->ids.begin() + a.reused, q->ids.end());
     a.spec = (q->flags & 1u) && cfg().draft_k > 0 && (cfg().spec_constrained || !a.needs_exact());
     a.thinking = (q->flags & 4u) != 0u;
+    if (!q->prediction.empty()) a.burst.set_prediction(q->prediction, (q->flags & 1024u) == 0u);
     busy[size_t(sl)] = true;
     active.push_back(std::move(a));
   }
@@ -289,8 +324,29 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
 // drafts for `a` (its slot is current or not; the n-gram index follows the slot history)
 static void draft_for(ernie55::Model& m, Active& a, uint32_t max_k, std::vector<uint32_t>& out) {
   out.clear();
+  a.burst_prop = 0;
   if (!a.spec || max_k == 0) return;
   std::vector<uint32_t>& h = slot_hist(m, a.slot);
+  if (a.burst.propose_prediction(h, a.b, max_k, out, &a.burst_m)) {
+    a.burst_prop = uint32_t(out.size());
+    return;
+  }
+  if (cfg().sam_lookup) {
+    a.sam.sync(h, !a.ng_ready);
+    a.ng_ready = true;
+    const size_t tlen = std::min<size_t>(h.size(), 63u);
+    std::vector<uint32_t> tail;
+    tail.reserve(tlen + 1u);
+    if (tlen > 0) tail.insert(tail.end(), h.end() - long(tlen), h.end());
+    tail.push_back(a.b);
+    uint32_t cl = 0;
+    const uint32_t pos = a.sam.find(h, tail, &cl);
+    if (pos != dankattn::SamLookup::NONE && pos < h.size()) {
+      const uint32_t take = std::min<uint32_t>(max_k, uint32_t(h.size() - pos));
+      out.assign(h.begin() + long(pos), h.begin() + long(pos + take));
+    }
+    return;
+  }
   if (!a.ng_ready) {
     a.ng.clear();
     if (h.size() >= 3) a.ng.index_range(h, 2, h.size());
@@ -304,7 +360,7 @@ static void draft_for(ernie55::Model& m, Active& a, uint32_t max_k, std::vector<
 
 // keep the n-gram index in step with tokens appended to the slot history since `from`
 static void index_new(ernie55::Model& m, Active& a, size_t from) {
-  if (!a.ng_ready) return;
+  if (!a.ng_ready || cfg().sam_lookup) return;
   std::vector<uint32_t>& h = slot_hist(m, a.slot);
   if (h.size() >= 3) a.ng.index_range(h, std::max<size_t>(2, from > 0 ? from : 0), h.size());
 }
@@ -315,104 +371,59 @@ static void index_new(ernie55::Model& m, Active& a, size_t from) {
 // The anchor has been emitted. Returns true when the request is finished.
 static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
   m.use_slot(a.slot);
-  const bool constrained = a.constrained();
-  const bool want_lp = (a.q->flags & 128u) != 0u;
-  const bool has_pen = (a.q->flags & 256u) != 0u;
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
   std::vector<uint32_t> drafts;
   draft_for(m, a, std::min<uint32_t>({cfg().draft_k, ernie55::MAXM - 1u, room, a.q->max_new > a.n ? a.q->max_new - a.n : 0u}), drafts);
-
-  std::vector<uint32_t> mask0;
-  if (constrained) {
-    bool is_ff = false;
-    if (!in.pop_ctrl(a.q->rid, a.q->cancel, is_ff, mask0)) return true;
-    if (is_ff) {
-      // jump-forward: feed anchor + forced span in one step, then sample the next branching token
-      std::vector<uint32_t> batch{a.b};
-      bool stopped = false;
-      for (uint32_t t : mask0) {
-        batch.push_back(t);
-        if (has_pen) a.q->seen_counts[t]++;
-        if ((stopped = emit_tok(m, a, t))) break;
-      }
-      fflush(stdout);
-      if (stopped) return true;
-      const size_t from = m.history.size();
-      double g = 0.0;
-      double* gp = &g;
-      size_t off = 0;
-      while (off < batch.size()) {
-        const size_t e = std::min(batch.size(), off + size_t(ernie55::PREFILL_M));
-        std::vector<uint32_t> c(batch.begin() + long(off), batch.begin() + long(e));
-        m.step(c, gp, true, true);
-        off = e;
-      }
-      a.pms += g;
-      index_new(m, a, from);
-      auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
-      auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t {
-        const size_t fr = m.history.size();
-        m.step(ft, nullptr, true, true);
-        index_new(m, a, fr);
-        return 0u;
-      };
-      think_floor(m, a, 0, 0);
-      return !dankattn::sched::sample_or_jump_forward_gpu(in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab,
-                                                          0.0f, m.pos, a.b, emit_ff, feed_ff);
-    }
-    if (!drafts.empty() && !mask0.empty() && std::find(mask0.begin(), mask0.end(), drafts[0]) == mask0.end()) drafts.clear();
-  }
-
-  std::vector<uint32_t> v{a.b};
-  v.insert(v.end(), drafts.begin(), drafts.end());
-  const uint32_t rows = uint32_t(v.size());
-  const uint32_t p0 = m.pos;
-  if (constrained && !drafts.empty()) dankattn::proto::send_spec_probe(a.q->rid, drafts);
   const size_t from = m.history.size();
-  double g = 0.0;
-  m.step(v, &g, true, false);
-  std::vector<std::vector<uint32_t>> spec_masks;
-  if (constrained && !drafts.empty() && !in.pop_spec_masks(a.q->rid, a.q->cancel, spec_masks)) {
-    m.truncate(p0 + 1u);
-    return true;
-  }
-  struct V { uint32_t tok; float lp; std::vector<std::pair<uint32_t, float>> tops; };
-  std::vector<V> ver;
-  ver.reserve(rows);
-  for (uint32_t r = 0; r < rows; r++) {
-    const std::vector<uint32_t>* allow = nullptr;
-    if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
-    V x;
-    x.tok = sample_row(m, a, r, p0 + 1u + r, r, allow, &x.lp, &x.tops);
-    if (has_pen) a.q->seen_counts[x.tok]++;
-    const bool cont = (r + 1u < rows) && x.tok == v[r + 1u] && (!constrained || r < spec_masks.size()) &&
-                      !dankattn::sched::is_stop_token(m.eos, *a.q, x.tok) && (a.n + r + 1u < a.q->max_new) &&
-                      !(a.thinking && a.q->budget && a.nthink + r + 1u >= a.q->budget) && (p0 + r + 2u < m.cap);
-    ver.push_back(std::move(x));
-    if (!cont) break;
-  }
-  const uint32_t acc = uint32_t(ver.size()) - 1u;
-  m.truncate(p0 + 1u + acc);
-  index_new(m, a, from);
-  if (!drafts.empty()) {
-    a.rounds++;
-    a.accepted += acc;
-    a.rows += rows;
-    a.verify_ms += g;
-  }
-  bool stop = false;
-  if (acc > 0 && constrained) dankattn::proto::send_spec_accept(a.q->rid, acc);
-  for (uint32_t j = 0; j < acc && !stop; j++) {
-    if (want_lp) dankattn::proto::send_logprob(a.q->rid, ver[j].tok, ver[j].lp, ver[j].tops);
-    stop = emit_tok(m, a, ver[j].tok);
-  }
-  // the next anchor's logprob goes out now (it is emitted at the start of the next round), unless it is a stop
-  // token, which is never emitted as content
-  if (!stop && want_lp && !dankattn::sched::is_stop_token(m.eos, *a.q, ver[acc].tok))
-    dankattn::proto::send_logprob(a.q->rid, ver[acc].tok, ver[acc].lp, ver[acc].tops);
-  a.b = ver[acc].tok;
-  fflush(stdout);
-  return stop;
+  auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
+  auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t {
+    const size_t fr = m.history.size();
+    m.step(ft, nullptr, true, true);
+    index_new(m, a, fr);
+    return 0u;
+  };
+
+  const auto res = dankattn::serve_loop::run_exact_spec_round(
+      in, *a.q, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
+      emit_ff,
+      [&](uint32_t t) { return dankattn::sched::is_stop_token(m.eos, *a.q, t); },
+      [&](const std::vector<uint32_t>& batch) -> bool {
+        const size_t fr = m.history.size();
+        double g = 0.0;
+        size_t off = 0;
+        while (off < batch.size()) {
+          const size_t e = std::min(batch.size(), off + size_t(ernie55::PREFILL_M));
+          std::vector<uint32_t> c(batch.begin() + long(off), batch.begin() + long(e));
+          m.step(c, &g, true, true);
+          off = e;
+        }
+        a.pms += g;
+        index_new(m, a, fr);
+        think_floor(m, a, 0, 0);
+        return !dankattn::sched::sample_or_jump_forward_gpu(
+            in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, a.b, emit_ff, feed_ff, &m.mtl4);
+      },
+      [&](const std::vector<uint32_t>& v, double* gms) { m.step(v, gms, true, false); },
+      [&](uint32_t p0, uint32_t) { m.truncate(p0 + 1u); },
+      [&](uint32_t r, uint32_t pos, const std::vector<uint32_t>* allow,
+          float& lp_val, std::vector<std::pair<uint32_t, float>>& tops) {
+        return sample_row(m, a, r, pos, r, allow, &lp_val, &tops);
+      },
+      [&](uint32_t p0, uint32_t rows, uint32_t acc, const std::vector<uint32_t>&, double g) {
+        m.truncate(p0 + 1u + acc);
+        index_new(m, a, from);
+        if (a.burst_prop > 0) {
+          a.burst.record_prediction_verify(a.burst_m, a.burst_prop, acc);
+          a.burst_prop = 0;
+        }
+        if (!drafts.empty()) {
+          a.rounds++;
+          a.accepted += acc;
+          a.rows += rows;
+          a.verify_ms += g;
+        }
+      });
+  return res.stopped;
 }
 
 // One joint round over 2+ plain (unconstrained) lanes: each lane's anchor (emitted) plus drafts within an even
@@ -459,6 +470,10 @@ static void round_joint(ernie55::Model& m, std::vector<Active*>& lanes, std::vec
       m.truncate(p0[i] + 1u + acc);
     }
     index_new(m, a, hist_from[i]);
+    if (a.burst_prop > 0) {
+      a.burst.record_prediction_verify(a.burst_m, a.burst_prop, acc);
+      a.burst_prop = 0;
+    }
     if (rows > 1) { a.rounds++; a.accepted += acc; a.rows += rows; a.verify_ms += g; }
     a.joint_rounds++;
     bool stop = false;
@@ -489,9 +504,18 @@ static int run(ernie55::Model& m) {
   std::vector<bool> busy(m.slots_.size(), false);
 
   for (;;) {
+    if (busy[0] && !pcache().saving.load() && !pcache().loading.load()) {
+      bool slot0_active = false;
+      for (const auto& a : active) if (a.slot == 0) { slot0_active = true; break; }
+      if (!slot0_active) {
+        if (pcache().save_th.joinable()) pcache().wait_save();
+        if (pcache().load_th.joinable()) pcache().finish_load(m);
+        busy[0] = false;
+      }
+    }
     admit_requests(m, active, busy);
     if (active.empty()) {
-      if (!in.wait_for_work()) break;
+      if (!in.wait_for_work([&] { return !pcache().saving.load() && !pcache().loading.load(); })) break;
       continue;
     }
     @autoreleasepool {
@@ -506,7 +530,7 @@ static int run(ernie55::Model& m) {
       // 1) one prefill chunk for the first prefilling request (smaller while other lanes decode)
       uint32_t n_dec = 0;
       for (const auto& a : active) if (!a.prefilling) n_dec++;
-      const uint32_t pf_chunk = dankattn::sched::adaptive_pf_chunk(ernie55::PREFILL_M, 256u, ernie55::MAXM + 1u, n_dec, 128u);
+      const uint32_t pf_chunk = dankattn::sched::adaptive_pf_chunk(ernie55::PREFILL_M, cfg().pf_dec_chunk, ernie55::MAXM + 1u, n_dec, 128u);
       for (auto& a : active) {
         if (!a.prefilling) continue;
         m.use_slot(a.slot);
@@ -587,6 +611,8 @@ static int run(ernie55::Model& m) {
     }
   }
   in.join();
+  pcache().wait_save();
+  pcache().wait_load();
   m.use_slot(0);
   pcache().save(m);  // a clean stop keeps the main conversation for the next start
   return 0;

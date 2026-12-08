@@ -7,7 +7,7 @@ uses vendored server/ernie_chat/ (from Baidu's official encoding_ernie.py and de
 
   python3 server/ernie55_server.py --pack ~/pack-ernie55-w2-gptq --port 8343
 """
-import argparse, asyncio, json, os, re, struct, sys, threading, time, uuid
+import argparse, asyncio, itertools, json, os, re, struct, sys, threading, time, uuid
 from types import SimpleNamespace
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -20,10 +20,12 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable,
-    add_security_args, bad_request, effective_tools, get_vocab_masker_async, install_security_middleware,
-    json_body, normalize_messages, parse_chat_params, payload_too_large,
-    register_common_routes, run_chat_completion, unavailable,
+    add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
+    is_prediction_workset, json_body, normalize_messages, parse_chat_params, parse_prediction, payload_too_large,
+    register_common_routes, run_chat_completion_n, unavailable,
 )
+from parallel_2d import register_2d_routes
+from tool_grammar import ernie_tool_grammar, wants_tool_grammar
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -33,7 +35,7 @@ ap.add_argument("--port", type=int, default=8343)
 ap.add_argument("--model-id", default="ernie-5.5-flash")
 ap.add_argument("--no-spec", action="store_true")
 ap.add_argument("--thinking-budget", type=int,
-                default=int(os.environ.get("E5_THINK_BUDGET", "0")),
+                default=int(env_alias("DANKATTN_THINK_BUDGET", "E5_THINK_BUDGET", "0") or "0"),
                 help="default cap on thinking tokens (0: none); a request's thinking_budget overrides it")
 ap.add_argument("--idle-unload", type=float, default=float(os.environ.get("DANKATTN_IDLE_UNLOAD", "0")),
                 help="stop the engine after N idle seconds to release its memory (0: stay loaded)")
@@ -277,7 +279,7 @@ STOPS = list(dict.fromkeys(STOPS))
 THINK_FORCE = ernie_tok.encode_segments([E_ENC._text("\n\n"), E_ENC._control(THINK_CLOSE)])
 THINK_UNCAPPED = 1 << 30  # thinking budget the engine never reaches
 EFFORTS = ("low", "medium", "high")
-SIDE_LANES = max(0, int(os.environ.get("E5_SIDE_LANES", "2") or 0))
+SIDE_LANES = max(0, int(env_alias("DANKATTN_SIDE_LANES", "E5_SIDE_LANES", "2") or "0"))
 
 eng = EngineProc(
     [args.engine, args.pack, "serve"],
@@ -389,7 +391,20 @@ class _CommonTokShim:
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
-register_common_routes(app, eng, args.model_id, args.cap, lambda: 1 + SIDE_LANES, render, _CommonTokShim())
+_gids = itertools.count(1)
+register_common_routes(
+    app, eng, args.model_id, args.cap, lambda: 1 + SIDE_LANES, render, _CommonTokShim(),
+    extra_model_fields={"capabilities": {"synchronized_start": SIDE_LANES > 0, "max_group": 1 + SIDE_LANES, "vision": False, "parallel_2d": True}},
+)
+def _ernie_encode_2d(body):
+    rendered = render(body)
+    ids = splicer.splice(rendered)
+    thinking = bool(rendered.generation_prefix) and rendered.generation_prefix[-1].text.endswith(THINK_OPEN)
+    return ids, thinking
+register_2d_routes(
+    app, eng, tok, _ernie_encode_2d, lambda: next(_gids), lambda: 1 + SIDE_LANES, args.model_id,
+    think_end=THINK_END, no_spec=args.no_spec, think_close=THINK_CLOSE, stop_markers=(IM_END, THINK_OPEN),
+)
 
 
 @app.post("/v1/chat/completions")
@@ -429,54 +444,83 @@ async def chat(request: Request):
         budget = THINK_UNCAPPED
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
-    held_ids = list(ids)
-
     rf = p["response_format"]
+    tc_mode, tc_name = p["tool_choice_mode"], p["tool_choice_name"]
     top_lp = p["top_logprobs"]
-    masker = await get_vocab_masker_async(tok) if rf else None
-    cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
-
-    def track(item):
-        # speculative masks for constrained requests (the engine speculates on them since parity work)
-        if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
-            if cdrv is not None:
-                (cdrv.on_spec_probe if item[0] == "spec_probe" else cdrv.on_spec_accept)(item[1])
-            return
-        if isinstance(item, int):
-            held_ids.append(item)
-            if cdrv is not None:
-                cdrv.on_token(item)
-        elif isinstance(item, dict):
-            if cdrv is not None:
-                cdrv.close()
-            if "error" not in item:
-                splicer.hold(held_ids)
-        loop.call_soon_threadsafe(q.put_nowait, item)
-
-    cb = eng.metered(track)
+    n_choices = p["n"]
+    tool_dfa = None
+    if use_tools and wants_tool_grammar(tools, tc_mode):
+        try:
+            tool_dfa = ernie_tool_grammar(tools, tc_mode, tc_name)
+        except ValueError as e:
+            return bad_request(str(e))
+        budget = 0
+    need_constrained = (tool_dfa is not None) or (rf is not None)
+    masker = await get_vocab_masker_async(tok) if need_constrained else None
+    pred_ids = parse_prediction(body, tok)
+    pred_ws = is_prediction_workset(body)
+    lanes = []
+    cdrvs = []
     try:
-        eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                                     think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                                     constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"])
-        if cdrv is not None:
-            cdrv.start(eid)
+        for i in range(n_choices):
+            q: asyncio.Queue = asyncio.Queue()
+            held_ids = list(ids)
+            cdrv = (
+                ConstrainedDriver(
+                    eng, tok, {} if tool_dfa is not None else rf,
+                    tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE,
+                    allow_ff=(top_lp is None), masker=masker,
+                    dfa=tool_dfa.clone() if tool_dfa is not None else None,
+                )
+                if need_constrained else None
+            )
+
+            def _make_track(q_ref, h_ref, c_ref):
+                def track(item):
+                    if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
+                        if c_ref is not None:
+                            (c_ref.on_spec_probe if item[0] == "spec_probe" else c_ref.on_spec_accept)(item[1])
+                        return
+                    if isinstance(item, int):
+                        h_ref.append(item)
+                        if c_ref is not None:
+                            c_ref.on_token(item)
+                    elif isinstance(item, dict):
+                        if c_ref is not None:
+                            c_ref.close()
+                        if "error" not in item:
+                            splicer.hold(h_ref)
+                    loop.call_soon_threadsafe(q_ref.put_nowait, item)
+                return track
+
+            cb = eng.metered(_make_track(q, held_ids, cdrv))
+            c_seed = (seed + i) & ((1 << 64) - 1)
+            eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
+                                         think_budget=budget, min_p=min_p, extra_stops=extra_stops,
+                                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"],
+                                         prediction=pred_ids, prediction_workset=pred_ws)
+            if cdrv is not None:
+                cdrvs.append(cdrv)
+                cdrv.start(eid)
+            sp = ErnieTokenSplitter(tok, thinking, use_tools)
+            lanes.append((eid, q, sp))
     except Unavailable as e:
-        if cdrv is not None:
-            cdrv.close()
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return unavailable(str(e))
     except struct.error as e:
-        if cdrv is not None:
-            cdrv.close()
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return bad_request(f"request does not fit the engine protocol: {e}")
 
-    sp = ErnieTokenSplitter(tok, thinking, use_tools)
-    return await run_chat_completion(
-        request, body, eng, eid, q, sp,
+    return await run_chat_completion_n(
+        request, body, eng, lanes,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,
-        stop_strs=stop_strs, parse_tools_fn=lambda: parse_tools_from_ids(sp, rendered, tools, use_tools),
+        stop_strs=stop_strs, parse_tools_for_sp=lambda sp_i: parse_tools_from_ids(sp_i, rendered, tools, use_tools),
         use_tools=use_tools, stream_usage_mode=p["stream_usage_mode"],
     )
 

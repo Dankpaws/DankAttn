@@ -110,30 +110,22 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (mode == "score") {
-      FILE* f = fopen(argv[4], "wb");
-      double gms = 0;
-      unsigned long long xh = 1469598103934665603ull;
       // HY4_SCORE_PREFILL=N: positions < N go through the prefill path (MR-row chunks); their logits are
       // written as zeros, so the file keeps one row per position
       const size_t np = getenv("HY4_SCORE_PREFILL") ? std::min<size_t>(atoi(getenv("HY4_SCORE_PREFILL")), ids.size()) / 16 * 16 : 0;
-      if (np) {
-        prefill(m, std::vector<uint32_t>(ids.begin(), ids.begin() + np), nullptr);
-        std::vector<__fp16> z(size_t(m.vocab), __fp16(0.0f));
-        for (size_t i = 0; i < np; i++) fwrite(z.data(), 2, z.size(), f);
-      }
-      for (size_t i = np; i < ids.size(); i += hy4::MAXM) {
-        std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(ids.size(), i + hy4::MAXM));
-        std::vector<float> lg;
-        double ms;
-        m.step(c, &ms, &lg);
-        gms += ms;
-        for (size_t j = 0; j < lg.size() * 4; j++) { xh ^= ((const unsigned char*)lg.data())[j]; xh *= 1099511628211ull; }
-        std::vector<__fp16> hh(lg.size());
-        for (size_t j = 0; j < lg.size(); j++) hh[j] = __fp16(lg[j]);
-        fwrite(hh.data(), 2, hh.size(), f);
-      }
-      fclose(f);
-      fprintf(stderr, "scored %zu tokens, GPU %.1f ms, logits hash %016llx\n", ids.size(), gms, xh);
+      std::vector<float> lg;
+      const auto res = dankattn::cli::run_score(
+          argv[4], ids, size_t(m.vocab), np, hy4::MAXM,
+          [&](size_t npre, double*) {
+            prefill(m, std::vector<uint32_t>(ids.begin(), ids.begin() + npre), nullptr);
+          },
+          [&](const std::vector<uint32_t>& c, double* ms, const float** out_p, size_t* out_n) {
+            m.step(c, ms, &lg);
+            *out_p = lg.data();
+            *out_n = lg.size();
+          });
+      fprintf(stderr, "scored %zu tokens, GPU %.1f ms, logits hash %016llx\n",
+              ids.size(), res.gpu_ms, (unsigned long long)res.hash);
     } else if (mode == "gen") {
       const uint32_t n = argc > 4 ? atoi(argv[4]) : 64;
       double pms;
