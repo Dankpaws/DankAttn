@@ -24,6 +24,7 @@ from engine_frontend import (
 )
 from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image
 from parallel_2d import register_2d_routes
+from tool_grammar import hy4_tool_grammar, wants_tool_grammar
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -191,24 +192,41 @@ async def chat(request: Request):
         if len(sids) == 1:
             extra_stops.append(sids[0])
     thinking = prompt.endswith(THINK_OPEN)
-    _, use_tools, _, _ = effective_tools(body)
+    eff_tools, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec
     budget = (tb if tb is not None else args.thinking_budget) if thinking else 0
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
 
     rf = p["response_format"]
+    tc_mode, tc_name = p["tool_choice_mode"], p["tool_choice_name"]
     top_lp = p["top_logprobs"]
     penalties = p["penalties"]
     n_choices = p["n"]
-    masker = await get_vocab_masker_async(tok) if rf else None
+    tool_dfa = None
+    if use_tools and wants_tool_grammar(eff_tools, tc_mode):
+        try:
+            tool_dfa = hy4_tool_grammar(eff_tools, tc_mode, tc_name)
+        except ValueError as e:
+            return bad_request(str(e))
+        budget = 0
+    need_constrained = (tool_dfa is not None) or (rf is not None)
+    masker = await get_vocab_masker_async(tok) if need_constrained else None
     lanes = []
     cdrvs = []
     try:
         for i in range(n_choices):
             q: asyncio.Queue = asyncio.Queue()
             held_ids = list(ids)
-            cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
+            cdrv = (
+                ConstrainedDriver(
+                    eng, tok, {} if tool_dfa is not None else rf,
+                    tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE,
+                    allow_ff=(top_lp is None), masker=masker,
+                    dfa=tool_dfa.clone() if tool_dfa is not None else None,
+                )
+                if need_constrained else None
+            )
 
             def _make_track(q_ref, h_ref, c_ref):
                 def track(item):

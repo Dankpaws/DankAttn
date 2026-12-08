@@ -25,6 +25,7 @@ from engine_frontend import (
     register_common_routes, run_chat_completion_n, unavailable,
 )
 from parallel_2d import register_2d_routes
+from tool_grammar import ernie_tool_grammar, wants_tool_grammar
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -444,9 +445,18 @@ async def chat(request: Request):
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
     rf = p["response_format"]
+    tc_mode, tc_name = p["tool_choice_mode"], p["tool_choice_name"]
     top_lp = p["top_logprobs"]
     n_choices = p["n"]
-    masker = await get_vocab_masker_async(tok) if rf else None
+    tool_dfa = None
+    if use_tools and wants_tool_grammar(tools, tc_mode):
+        try:
+            tool_dfa = ernie_tool_grammar(tools, tc_mode, tc_name)
+        except ValueError as e:
+            return bad_request(str(e))
+        budget = 0
+    need_constrained = (tool_dfa is not None) or (rf is not None)
+    masker = await get_vocab_masker_async(tok) if need_constrained else None
     pred_ids = parse_prediction(body, tok)
     pred_ws = is_prediction_workset(body)
     lanes = []
@@ -455,7 +465,15 @@ async def chat(request: Request):
         for i in range(n_choices):
             q: asyncio.Queue = asyncio.Queue()
             held_ids = list(ids)
-            cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
+            cdrv = (
+                ConstrainedDriver(
+                    eng, tok, {} if tool_dfa is not None else rf,
+                    tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE,
+                    allow_ff=(top_lp is None), masker=masker,
+                    dfa=tool_dfa.clone() if tool_dfa is not None else None,
+                )
+                if need_constrained else None
+            )
 
             def _make_track(q_ref, h_ref, c_ref):
                 def track(item):
