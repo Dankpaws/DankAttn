@@ -258,6 +258,11 @@ async def chat(request: Request):
         grp = group_of(body)
     except (TypeError, ValueError, KeyError, AttributeError):
         return bad_request("start_group must be {id, count, index} with integer count and index")
+    extra_stops = []
+    for s in stop_strs:
+        sids = tok.encode(s, add_special_tokens=False).ids
+        if len(sids) == 1:
+            extra_stops.append(sids[0])
     cdrv = None
     if QWEN4 is not None:
         try:
@@ -269,7 +274,7 @@ async def chat(request: Request):
         except (BadRequest, ValueError) as e:
             return bad_request(str(e))
         if dfa is not None:
-            cdrv = ConstrainedDriver(eng, Q4VIEW, {}, tuple(eng.default_stops), thinking, qwen4_grammar.THINK_END,
+            cdrv = ConstrainedDriver(eng, Q4VIEW, {}, tuple(eng.default_stops) + tuple(extra_stops), thinking, qwen4_grammar.THINK_END,
                                      allow_ff=(top_lp is None), masker=Q4MASKER, dfa=dfa)
             budget = 0  # forced closing tokens would bypass the grammar
 
@@ -290,7 +295,7 @@ async def chat(request: Request):
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
                                      group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
-                                     min_p=min_p, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
+                                     min_p=min_p, extra_stops=extra_stops, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
                                      vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws)
         if cdrv is not None:
             cdrv.start(eid)

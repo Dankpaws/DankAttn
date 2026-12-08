@@ -132,9 +132,10 @@ struct Active {
   uint32_t reused = 0;
   double pms = 0.0;
   uint32_t b = 0;  // next token to emit (sampled, not yet fed)
-  bool prefilling = true, spec = false, thinking = false, length = false;
+  bool prefilling = true, spec = false, thinking = false, length = false, looped = false;
   uint32_t nthink = 0, n = 0, rounds = 0, accepted = 0;
   std::unique_ptr<dankattn::lookup::Lookup> lk;
+  dankattn::sched::LoopGuard guard;
   bool is_stop(const ink2::Model& m, uint32_t t) const {
     return dankattn::sched::is_stop_token(m.eos, *q, t);
   }
@@ -160,6 +161,7 @@ static bool emit_tok(ink2::Model& m, Active& a, uint32_t t) {
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
   if (a.is_stop(m, t)) return true;
+  if (a.guard.push(t, serve_cfg().loop_guard)) { a.looped = true; a.length = true; return true; }
   const uint32_t lpos = m.lane_pos(a.lane);
   const uint32_t fpos = m.lane_fork_pos(a.lane);
   const uint32_t used = (lpos >= fpos) ? (lpos - fpos) : lpos;
@@ -171,9 +173,12 @@ static bool emit_tok(ink2::Model& m, Active& a, uint32_t t) {
 }
 
 static void finish_active(Active& a, std::vector<bool>& busy) {
-  char sb[160] = "";
+  char sb[192] = "";
   if (a.spec && a.rounds)
-    snprintf(sb, sizeof sb, " spec %u rounds, %.2f tok/round", a.rounds, double(a.accepted) / a.rounds);
+    snprintf(sb, sizeof sb, " spec %u rounds, %.2f tok/round%s", a.rounds, double(a.accepted) / a.rounds,
+             a.looped ? " [loop-guard]" : "");
+  else if (a.looped)
+    snprintf(sb, sizeof sb, " [loop-guard]");
   dankattn::sched::finish_request(inbox_state(), *a.q, a.reused, a.n, a.rounds, a.accepted, a.length, a.pms, a.t0,
                                   "inkling2", "lane", a.lane, sb);
   if (a.lane >= 0) busy[a.lane] = false;

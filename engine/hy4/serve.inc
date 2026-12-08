@@ -123,10 +123,11 @@ struct Active {
   uint32_t reused = 0;
   double pms = 0.0;
   uint32_t b = 0, sx = 0, ss = 0;
-  bool prefilling = true, spec = false, thinking = false, length = false;
+  bool prefilling = true, spec = false, thinking = false, length = false, looped = false;
   bool lk_synced = false;
   uint32_t nthink = 0, n = 0;
   hy4spec::Stats st;
+  dankattn::sched::LoopGuard guard;
   bool is_stop(const hy4::Model& m, uint32_t t) const {
     return dankattn::sched::is_stop_token(m.eos, *q, t);
   }
@@ -144,6 +145,7 @@ static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
   if (a.is_stop(m, t)) return true;
+  if (a.guard.push(t, hy4::cfg().loop_guard)) { a.looped = true; a.length = true; return true; }
   const uint32_t spos = (a.slot == m.cur_slot) ? m.pos : m.slots_[a.slot].pos;
   const uint32_t scap = (a.slot == m.cur_slot) ? m.cap : m.slots_[a.slot].cap;
   if (a.n >= a.q->max_new || spos + 1 >= scap) { a.length = true; return true; }
@@ -152,11 +154,13 @@ static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
 
 static void finish_active(Active& a, std::vector<bool>& slot_busy) {
   const auto& st = a.st;
-  char sb[256] = "";
+  char sb[288] = "";
   if (a.spec && st.rounds)
-    snprintf(sb, sizeof sb, " spec %u rounds, %u accepted, %.1f rows/round, draft %.1f / verify %.1f ms/round, %u lookup-only, lookup %u/%u",
+    snprintf(sb, sizeof sb, " spec %u rounds, %u accepted, %.1f rows/round, draft %.1f / verify %.1f ms/round, %u lookup-only, lookup %u/%u%s",
              st.rounds, st.accepted, double(st.rows) / st.rounds, st.draft_ms / st.rounds, st.verify_ms / st.rounds, st.lk_only,
-             st.lk_accepted, st.lk_tested);
+             st.lk_accepted, st.lk_tested, a.looped ? " [loop-guard]" : "");
+  else if (a.looped)
+    snprintf(sb, sizeof sb, " [loop-guard]");
   dankattn::sched::finish_request(inbox_state(), *a.q, a.reused, a.n, st.rounds, st.accepted, a.length, a.pms, a.t0,
                                   "hy4", "slot", a.slot, sb);
   if (a.slot >= 0) slot_busy[a.slot] = false;

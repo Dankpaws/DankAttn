@@ -21,7 +21,7 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ClientGone, ConstrainedDriver, EngineProc, PayloadTooLarge, PrefixSplicer, Unavailable, Watch,
-    add_security_args, api_error, bad_request, effective_tools, error_response, format_logprob_entry,
+    add_security_args, api_error, bad_request, effective_tools, env_alias, error_response, format_logprob_entry,
     get_vocab_masker_async, install_security_middleware, json_body, make_jinja_env, make_sse_usage_chunk,
     normalize_messages, num, parse_chat_params, payload_too_large, register_common_routes, safe_template_kwargs,
     unavailable,
@@ -30,16 +30,16 @@ from engine_frontend import (
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
 ap.add_argument("--engine", default=os.path.abspath(os.path.join(_HERE, "..", "build", "dankattn-inkling2")))
-ap.add_argument("--cap", type=int, default=int(os.environ.get("INK_CAP", "32768")))
-ap.add_argument("--lanes", type=int, default=int(os.environ.get("INK_LANES", "4")))
+ap.add_argument("--cap", type=int, default=int(env_alias("DANKATTN_CAP", "INK_CAP", "32768") or "32768"))
+ap.add_argument("--lanes", type=int, default=int(env_alias("DANKATTN_LANES", "INK_LANES", "4") or "4"))
 ap.add_argument("--port", type=int, default=8342)
 ap.add_argument("--model-id", default="inkling-2-mini")
 ap.add_argument("--no-spec", action="store_true")
-ap.add_argument("--min-p", type=float, default=float(os.environ.get("DANKATTN_MIN_P", "0.02")),
+ap.add_argument("--min-p", type=float, default=float(env_alias("DANKATTN_MIN_P", "INK_MIN_P", "0.02") or "0.02"),
                 help="min_p when a request sets none (0: off); at temperature 1.0 over a 200k vocabulary it keeps junk tail tokens out")
-ap.add_argument("--thinking-budget", type=int, default=int(os.environ.get("DANKATTN_THINK_BUDGET", "0")),
+ap.add_argument("--thinking-budget", type=int, default=int(env_alias("DANKATTN_THINK_BUDGET", "INK_THINK_BUDGET", "0") or "0"),
                 help="default cap on thinking tokens (0: none); a request's thinking_budget overrides it")
-ap.add_argument("--power", choices=("auto", "performance", "eco"), default=os.environ.get("INK_POWER", "auto"),
+ap.add_argument("--power", choices=("auto", "performance", "eco"), default=env_alias("DANKATTN_POWER", "INK_POWER", "auto") or "auto",
                 help="power profile: auto (eco on battery/Low Power Mode, performance on AC), performance, or eco")
 ap.add_argument("--no-eco-draft", action="store_true",
                 help="keep speed-maximizing DSpark draft lengths even in eco/battery mode (INK_ECO_DRAFT=0)")

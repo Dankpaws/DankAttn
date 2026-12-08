@@ -19,6 +19,18 @@ for _k, _v in list(os.environ.items()):
         os.environ.setdefault("DANKATTN_" + _k[5:], _v)
 
 
+def env_alias(canonical: str, legacy: str | None = None, default: str = "") -> str:
+    """Read DANKATTN_<NAME> with automatic fallback to a legacy engine prefix (HY4_*, INK_*, E5_*)."""
+    v = os.environ.get(canonical)
+    if v is not None:
+        return v
+    if legacy:
+        v = os.environ.get(legacy)
+        if v is not None:
+            return v
+    return default
+
+
 class Unavailable(Exception):
     pass
 

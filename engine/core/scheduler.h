@@ -154,6 +154,25 @@ inline bool is_stop_token(uint32_t eos, const Req& q, uint32_t tok) {
   return tok == eos || std::find(q.stops.begin(), q.stops.end(), tok) != q.stops.end();
 }
 
+// Stops a reply stuck in an exact repetition: the last `limit` tokens all equal the token `p` before them
+// for some period p <= 64 (0 = disabled). Shared across all DankAttn engines via DANKATTN_LOOP_GUARD.
+struct LoopGuard {
+  static constexpr uint32_t P = 64;
+  uint32_t hist[P] = {}, run[P + 1] = {};
+  uint64_t n = 0;
+  bool push(uint32_t t, uint32_t limit) {
+    if (!limit) return false;
+    bool hit = false;
+    for (uint32_t p = 1; p <= P; p++) {
+      run[p] = (n >= p && hist[(n - p) % P] == t) ? run[p] + 1 : 0u;
+      if (run[p] >= limit) hit = true;
+    }
+    hist[n % P] = t;
+    n++;
+    return hit;
+  }
+};
+
 // Adaptive prefill chunk size: full `max_pf` when no lanes are decoding; shrinks to `dec_chunk`
 // (or half `dec_chunk` when 2+ lanes decode) to bound inter-token latency on active streams.
 inline uint32_t adaptive_pf_chunk(uint32_t max_pf, uint32_t dec_chunk, uint32_t min_chunk,
@@ -192,7 +211,9 @@ inline uint32_t sample_row_exact(
     Mtl4Runtime* mtl4 = nullptr) {
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
-  static const bool use_gpu = getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) != 0;
+  // Default on across all Metal 4 engines (bit-identical to CPU sampler, 1.5x faster on wide masks).
+  // Set DANKATTN_GPU_SAMPLE=0 to fall back to the CPU sampler.
+  static const bool use_gpu = !(getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) == 0);
   out_lp = 0.0f;
   out_tops.clear();
   const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;

@@ -20,7 +20,7 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable,
-    add_security_args, bad_request, effective_tools, get_vocab_masker_async, install_security_middleware,
+    add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
     json_body, normalize_messages, parse_chat_params, payload_too_large,
     register_common_routes, run_chat_completion, unavailable,
 )
@@ -33,7 +33,7 @@ ap.add_argument("--port", type=int, default=8343)
 ap.add_argument("--model-id", default="ernie-5.5-flash")
 ap.add_argument("--no-spec", action="store_true")
 ap.add_argument("--thinking-budget", type=int,
-                default=int(os.environ.get("E5_THINK_BUDGET", "0")),
+                default=int(env_alias("DANKATTN_THINK_BUDGET", "E5_THINK_BUDGET", "0") or "0"),
                 help="default cap on thinking tokens (0: none); a request's thinking_budget overrides it")
 ap.add_argument("--idle-unload", type=float, default=float(os.environ.get("DANKATTN_IDLE_UNLOAD", "0")),
                 help="stop the engine after N idle seconds to release its memory (0: stay loaded)")
@@ -277,7 +277,7 @@ STOPS = list(dict.fromkeys(STOPS))
 THINK_FORCE = ernie_tok.encode_segments([E_ENC._text("\n\n"), E_ENC._control(THINK_CLOSE)])
 THINK_UNCAPPED = 1 << 30  # thinking budget the engine never reaches
 EFFORTS = ("low", "medium", "high")
-SIDE_LANES = max(0, int(os.environ.get("E5_SIDE_LANES", "2") or 0))
+SIDE_LANES = max(0, int(env_alias("DANKATTN_SIDE_LANES", "E5_SIDE_LANES", "2") or "0"))
 
 eng = EngineProc(
     [args.engine, args.pack, "serve"],

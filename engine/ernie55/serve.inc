@@ -25,7 +25,7 @@ using dankattn::sched::ReqP;
 using dankattn::sched::Req;
 
 struct Cfg : dankattn::CommonConfig {
-  uint32_t ckpts, draft_k, loop_guard, min_think;
+  uint32_t ckpts, draft_k, min_think;
   bool joint;
 };
 static const Cfg& cfg() {
@@ -40,11 +40,11 @@ static const Cfg& cfg() {
         .pcache_dir = mtl::tree_root() + "/pcache_e5",
         .pcache_gb = 40.0,
         .pcache_free_gb = 15.0,
+        .loop_guard = 1024,
     });
     x.side_cap = x.side_cap / 128u * 128u;
     x.ckpts = uint32_t(std::max(0, dankattn::env_i("E5_CKPTS", 8)));
     x.draft_k = uint32_t(std::max(0, dankattn::env_i("E5_DRAFT_K", 7)));
-    x.loop_guard = uint32_t(std::max(0, dankattn::env_i("E5_LOOP_GUARD", 1024)));
     x.min_think = uint32_t(std::max(0, dankattn::env_i("E5_MIN_THINK", 4)));
     x.joint = dankattn::env_b("E5_JOINT", true);
     return x;
@@ -98,23 +98,7 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
 };
 static PrefixCache& pcache() { static PrefixCache p; return p; }
 
-// Stops a reply stuck in an exact repetition: the last `n` tokens all equal the token `p` before them for some
-// period p <= 64 (2026-11-24: a Kannada prompt looped "<|ERNIE_PAD|>" spelled in ordinary tokens for 12k tokens).
-struct LoopGuard {
-  static constexpr uint32_t P = 64;
-  uint32_t hist[P] = {}, run[P + 1] = {};
-  uint64_t n = 0;
-  bool push(uint32_t t, uint32_t limit) {
-    bool hit = false;
-    for (uint32_t p = 1; p <= P; p++) {
-      run[p] = (n >= p && hist[(n - p) % P] == t) ? run[p] + 1 : 0u;
-      if (limit && run[p] >= limit) hit = true;
-    }
-    hist[n % P] = t;
-    n++;
-    return hit;
-  }
-};
+using dankattn::sched::LoopGuard;
 
 struct Active {
   ReqP q;
@@ -463,7 +447,7 @@ static int run(ernie55::Model& m) {
       // 1) one prefill chunk for the first prefilling request (smaller while other lanes decode)
       uint32_t n_dec = 0;
       for (const auto& a : active) if (!a.prefilling) n_dec++;
-      const uint32_t pf_chunk = dankattn::sched::adaptive_pf_chunk(ernie55::PREFILL_M, 256u, ernie55::MAXM + 1u, n_dec, 128u);
+      const uint32_t pf_chunk = dankattn::sched::adaptive_pf_chunk(ernie55::PREFILL_M, cfg().pf_dec_chunk, ernie55::MAXM + 1u, n_dec, 128u);
       for (auto& a : active) {
         if (!a.prefilling) continue;
         m.use_slot(a.slot);

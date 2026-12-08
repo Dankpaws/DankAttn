@@ -18,7 +18,7 @@ import uvicorn
 
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, Hy4StreamToolParser, PayloadTooLarge, PrefixSplicer, Splitter, Unavailable,
-    add_security_args, bad_request, effective_tools, get_vocab_masker_async, install_security_middleware,
+    add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, parse_chat_params, payload_too_large,
     register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
@@ -110,8 +110,9 @@ def parse_tools(text, enabled=True):
 
 
 def _hy4_lanes():
-    n_side = int(os.environ.get("HY4_SIDE_LANES", "3")) if int(os.environ.get("HY4_SIDE_CAP", "32768")) > 0 else 0
-    return 1 + n_side
+    side_cap = int(env_alias("DANKATTN_SIDE_CAP", "HY4_SIDE_CAP", "32768") or "0")
+    n_side = int(env_alias("DANKATTN_SIDE_LANES", "HY4_SIDE_LANES", "3") or "0") if side_cap > 0 else 0
+    return 1 + max(0, n_side)
 
 
 app = FastAPI()
