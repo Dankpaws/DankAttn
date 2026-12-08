@@ -69,7 +69,7 @@ struct Config : dankattn::CommonConfig {
   double draft_pscale = env_f("HY4_DRAFT_PSCALE", 1.0);
   bool dhead_w8 = env_i("HY4_DHEAD", 4) == 8;
   bool lookup = env_b("HY4_LOOKUP", true);
-  bool sam_lookup = env_b("HY4_SAM", false);  // use Suffix Automaton (engine/core/sam_lookup.h) instead of 3-gram lookup
+  // sam_lookup inherited from CommonConfig (DANKATTN_SAM / HY4_SAM)
   double lk_pmin = env_f("HY4_LK_PMIN", 0.1);
   uint32_t lk_skip = env_u("HY4_LK_SKIP", 8);
   double lk_skip_rate = env_f("HY4_LK_SKIP_RATE", 0.8);

@@ -67,6 +67,7 @@ struct CommonDefaults {
   double pcache_gb = 40.0;
   double pcache_free_gb = 15.0;
   uint32_t loop_guard = 1024;
+  bool sam_lookup = false;
 };
 
 // Canonical shared runtime config inherited/embedded by every engine.
@@ -84,6 +85,7 @@ struct CommonConfig {
   double pcache_gb = 40.0;
   double pcache_free_gb = 15.0;
   uint32_t loop_guard = 1024;
+  bool sam_lookup = false;
 
   // Load shared knobs, checking DANKATTN_<SUFFIX> first, then <legacy_prefix><SUFFIX>.
   // `legacy_prefix` may be e.g. "HY4_", "INK_", "E5_", or nullptr (canonical only).
@@ -106,6 +108,7 @@ struct CommonConfig {
     const std::string l_pcg = leg("PCACHE_GB");
     const std::string l_pcf = leg("PCACHE_FREE_GB");
     const std::string l_lg = leg("LOOP_GUARD");
+    const std::string l_sam = leg("SAM");
 
     c.side_lanes = env_u_alias("DANKATTN_SIDE_LANES", leg_c(l_sl), d.side_lanes);
     c.side_cap = env_u_alias("DANKATTN_SIDE_CAP", leg_c(l_sc), d.side_cap);
@@ -123,6 +126,7 @@ struct CommonConfig {
     c.pcache_gb = std::max(0.0, env_f_alias("DANKATTN_PCACHE_GB", leg_c(l_pcg), d.pcache_gb));
     c.pcache_free_gb = std::max(0.0, env_f_alias("DANKATTN_PCACHE_FREE_GB", leg_c(l_pcf), d.pcache_free_gb));
     c.loop_guard = env_u_alias("DANKATTN_LOOP_GUARD", leg_c(l_lg), d.loop_guard);
+    c.sam_lookup = env_b_alias("DANKATTN_SAM", leg_c(l_sam), d.sam_lookup);
     return c;
   }
 };

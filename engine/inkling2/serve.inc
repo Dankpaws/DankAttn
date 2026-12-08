@@ -18,6 +18,7 @@
 #include "../core/burst_edit.h"
 #include "../core/config.h"
 #include "../core/pcache.h"
+#include "../core/sam_lookup.h"
 #include "../core/scheduler.h"
 #include "../core/serve_loop.h"
 #include <unistd.h>
@@ -124,6 +125,23 @@ void error(uint32_t rid, const std::string& msg) {
   fprintf(stderr, "inkling2: rid %u refused: %s\n", rid, msg.c_str());
 }
 
+// Unified lookup wrapper dispatching to 3-gram Lookup (default) or Suffix Automaton (DANKATTN_SAM / INK_SAM=1).
+struct InkLookup {
+  static constexpr uint32_t NONE = dankattn::lookup::Lookup::NONE;
+  static constexpr uint32_t MAXLEN = dankattn::lookup::Lookup::MAXLEN;
+  static constexpr uint32_t NB = dankattn::lookup::Lookup::NB;
+  dankattn::lookup::Lookup lk3;
+  dankattn::SamLookup sam;
+  double rate[NB] = {0.30, 0.50, 0.70, 0.85};
+  void sync(const std::vector<uint32_t>& hist, bool check) {
+    if (serve_cfg().sam_lookup) sam.sync(hist, check);
+    else lk3.sync(hist, check);
+  }
+  uint32_t find(const std::vector<uint32_t>& hist, const std::vector<uint32_t>& tail, uint32_t* len) const {
+    return serve_cfg().sam_lookup ? sam.find(hist, tail, len) : lk3.find(hist, tail, len);
+  }
+};
+
 struct Active {
   ReqP q;
   int lane = -1;
@@ -135,7 +153,7 @@ struct Active {
   uint32_t b = 0;  // next token to emit (sampled, not yet fed)
   bool prefilling = true, spec = false, thinking = false, length = false, looped = false;
   uint32_t nthink = 0, n = 0, rounds = 0, accepted = 0;
-  std::unique_ptr<dankattn::lookup::Lookup> lk;
+  std::unique_ptr<InkLookup> lk;
   dankattn::sched::LoopGuard guard;
   dankattn::BurstEdit burst;
   dankattn::BurstEdit::Match burst_m;
@@ -380,14 +398,14 @@ static void run_fpr(ink2::Model& m, const ReqP& q, uint32_t n_lanes, uint32_t dr
     std::vector<float> confs;
     bool done = false, pruned = false, length = false;
     uint32_t rounds = 0, accepted = 0;
-    std::unique_ptr<dankattn::lookup::Lookup> lk;
+    std::unique_ptr<InkLookup> lk;
   };
   std::vector<FprLane> fls(K);
   for (uint32_t k = 0; k < K; k++) {
     fls[k].lane = int(k);
     fls[k].b = b0;
     fls[k].b_conf = conf0;
-    fls[k].lk = std::make_unique<dankattn::lookup::Lookup>();
+    fls[k].lk = std::make_unique<InkLookup>();
   }
 
   // Mode 2 (Parallel Section Fill): batch all K lanes' short section prompts via step_lanes() + mtp_commit_lanes()!
@@ -801,7 +819,7 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
     const bool spec_constrained = serve_cfg().spec_constrained;
     a.spec = (q->flags & 1) && m.has_mtp && (spec_constrained || !(q->flags & (64u | 128u | 256u)));
     a.thinking = (q->flags & 4) != 0;
-    a.lk = std::make_unique<dankattn::lookup::Lookup>();
+    a.lk = std::make_unique<InkLookup>();
     if (!q->prediction.empty()) a.burst.set_prediction(q->prediction, (q->flags & 1024u) == 0u);
     busy[ln] = true;
     active.push_back(std::move(a));

@@ -16,6 +16,7 @@
 #include "../core/burst_edit.h"
 #include "../core/config.h"
 #include "../core/pcache.h"
+#include "../core/sam_lookup.h"
 #include "../core/serve_loop.h"
 
 namespace serve {
@@ -132,6 +133,7 @@ struct Active {
   uint32_t rounds = 0, accepted = 0, rows = 0, joint_rounds = 0;
   double verify_ms = 0.0;
   NgramTable ng;
+  dankattn::SamLookup sam;
   bool ng_ready = false;
   LoopGuard guard;
   dankattn::BurstEdit burst;
@@ -329,6 +331,22 @@ static void draft_for(ernie55::Model& m, Active& a, uint32_t max_k, std::vector<
     a.burst_prop = uint32_t(out.size());
     return;
   }
+  if (cfg().sam_lookup) {
+    a.sam.sync(h, !a.ng_ready);
+    a.ng_ready = true;
+    const size_t tlen = std::min<size_t>(h.size(), 63u);
+    std::vector<uint32_t> tail;
+    tail.reserve(tlen + 1u);
+    if (tlen > 0) tail.insert(tail.end(), h.end() - long(tlen), h.end());
+    tail.push_back(a.b);
+    uint32_t cl = 0;
+    const uint32_t pos = a.sam.find(h, tail, &cl);
+    if (pos != dankattn::SamLookup::NONE && pos < h.size()) {
+      const uint32_t take = std::min<uint32_t>(max_k, uint32_t(h.size() - pos));
+      out.assign(h.begin() + long(pos), h.begin() + long(pos + take));
+    }
+    return;
+  }
   if (!a.ng_ready) {
     a.ng.clear();
     if (h.size() >= 3) a.ng.index_range(h, 2, h.size());
@@ -342,7 +360,7 @@ static void draft_for(ernie55::Model& m, Active& a, uint32_t max_k, std::vector<
 
 // keep the n-gram index in step with tokens appended to the slot history since `from`
 static void index_new(ernie55::Model& m, Active& a, size_t from) {
-  if (!a.ng_ready) return;
+  if (!a.ng_ready || cfg().sam_lookup) return;
   std::vector<uint32_t>& h = slot_hist(m, a.slot);
   if (h.size() >= 3) a.ng.index_range(h, std::max<size_t>(2, from > 0 ? from : 0), h.size());
 }

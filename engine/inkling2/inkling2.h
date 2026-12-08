@@ -71,7 +71,8 @@ inline bool lookup_merge_enabled() {
   return en != 0;
 }
 
-inline LookupProp lookup_prepare(dankattn::lookup::Lookup& lk, const std::vector<uint32_t>& hist, uint32_t anchor,
+template <typename Lk>
+inline LookupProp lookup_prepare(Lk& lk, const std::vector<uint32_t>& hist, uint32_t anchor,
                                  uint32_t cmax, bool use_lookup) {
   LookupProp lp;
   if (!use_lookup || cmax == 0 || hist.size() < 4) return lp;
@@ -96,7 +97,8 @@ inline LookupProp lookup_prepare(dankattn::lookup::Lookup& lk, const std::vector
   return lp;
 }
 
-inline std::vector<uint32_t> lookup_merge(const dankattn::lookup::Lookup& lk, const std::vector<uint32_t>& hist,
+template <typename Lk>
+inline std::vector<uint32_t> lookup_merge(const Lk& lk, const std::vector<uint32_t>& hist,
                                           LookupProp& lp, const std::vector<uint32_t>& d_toks,
                                           const std::vector<float>& d_probs, uint32_t cmax, float draft_cut,
                                           bool big_gpu, uint32_t active_lanes = 1) {
@@ -161,7 +163,8 @@ inline std::vector<uint32_t> lookup_merge(const dankattn::lookup::Lookup& lk, co
   return out;
 }
 
-inline void lookup_update(dankattn::lookup::Lookup& lk, const LookupProp& lp, uint32_t accepted) {
+template <typename Lk>
+inline void lookup_update(Lk& lk, const LookupProp& lp, uint32_t accepted) {
   if (!lookup_merge_enabled() || lp.src.empty()) return;
   dankattn::spec::update_lookup_ema(lk.rate, lp.src, lp.clen, accepted, dankattn::lookup::Lookup::bucket, [](bool) {});
 }
