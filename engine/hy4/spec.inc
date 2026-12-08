@@ -5,6 +5,7 @@
 // proposals change only speed. Ported from the Flash-Next engine's hybrid chain (engine/step.inc).
 // joint(): the same per lane for 2+ concurrent requests, all lanes' rows verified in one step_lanes().
 #include <functional>
+#include "../core/burst_edit.h"
 #include "../core/sam_lookup.h"
 #include "../lookup.h"
 
@@ -41,6 +42,9 @@ struct Prop {
   std::vector<uint32_t> c, clen;
   std::vector<uint8_t> src;
   Lookup* L = nullptr;
+  dankattn::BurstEdit* burst = nullptr;
+  dankattn::BurstEdit::Match burst_m;
+  uint32_t burst_prop = 0;
   double draft_ms = 0;
 };
 
@@ -52,6 +56,7 @@ struct Lane {
   bool spec = true;                // propose candidates (else one row a round)
   hy4::Model::LaneBatch samp;      // sampling parameters (toks unused)
   std::function<bool(uint32_t)> is_stop;
+  dankattn::BurstEdit* burst = nullptr;
   Stats st;
   std::vector<uint32_t> out;       // the round's tokens: b, then the accepted candidates
 };
@@ -120,11 +125,19 @@ struct Spec {
   // rows are valid (src) merged with lookup proposals, at most lim of them. prefetch: start the anchor's Engram
   // fetch behind the draft (single-lane only: step() consumes it, step_lanes() does not).
   Prop propose(hy4::Model& m, uint32_t b, uint32_t sx, uint32_t ss, bool src, uint32_t lim, bool prefetch,
-               const std::function<bool(uint32_t)>& is_stop) {
+               const std::function<bool(uint32_t)>& is_stop, dankattn::BurstEdit* burst = nullptr) {
     Prop pr;
     pr.p0 = m.pos;
     const uint32_t cmax = std::min(emax, lim);
     if (cmax == 0) return pr;
+    if (burst && burst->propose_prediction(m.history, b, cmax, pr.c, &pr.burst_m)) {
+      pr.burst = burst;
+      pr.burst_prop = uint32_t(pr.c.size());
+      pr.src.assign(pr.c.size(), 1);
+      pr.clen.assign(pr.c.size(), pr.burst_m.len);
+      st.lk_only++;
+      return pr;
+    }
     std::vector<uint32_t> tail;
     uint32_t cp = Lookup::NONE, cl = 0;
     if (on) {
@@ -155,7 +168,9 @@ struct Spec {
     uint32_t a = 0;
     while (a < c.size() && c[a] == g[a]) a++;
     const uint32_t nb = g[a];
-    if (pr.L) {
+    if (pr.burst && pr.burst_prop > 0) {
+      pr.burst->record_prediction_verify(pr.burst_m, pr.burst_prop, a);
+    } else if (pr.L) {
       dankattn::spec::update_lookup_ema(pr.L->rate, pr.src, pr.clen, a, Lookup::bucket, [&](bool hit) {
         st.lk_tested++;
         st.lk_accepted += hit;
@@ -180,8 +195,8 @@ struct Spec {
   // One round from anchor b (the token at m.pos, not yet fed): drafts, the verify step, acceptance. Appends
   // b and the accepted drafts to out; b, sx, ss become the next round's anchor and drafter source rows.
   void round(hy4::Model& m, uint32_t& b, uint32_t& sx, uint32_t& ss, std::vector<uint32_t>& out,
-             const std::function<bool(uint32_t)>& is_stop) {
-    const Prop pr = propose(m, b, sx, ss, true, emax, true, is_stop);
+             const std::function<bool(uint32_t)>& is_stop, dankattn::BurstEdit* burst = nullptr) {
+    const Prop pr = propose(m, b, sx, ss, true, emax, true, is_stop, burst);
     std::vector<uint32_t> rows{b};
     rows.insert(rows.end(), pr.c.begin(), pr.c.end());
     double g2 = 0;
@@ -242,6 +257,15 @@ struct Spec {
       const uint32_t cmax = std::min(emax, share - 1);
       cmaxs[j] = cmax;
       if (cmax == 0) continue;
+      if (l.burst && l.burst->propose_prediction(m.history, l.b, cmax, pr[j].c, &pr[j].burst_m)) {
+        pr[j].burst = l.burst;
+        pr[j].burst_prop = uint32_t(pr[j].c.size());
+        pr[j].src.assign(pr[j].c.size(), 1);
+        pr[j].clen.assign(pr[j].c.size(), pr[j].burst_m.len);
+        is_lk_only[j] = true;
+        l.st.lk_only++;
+        continue;
+      }
       if (on) {
         pr[j].L = &cur(m);
         pr[j].L->sync(m.history, false);
@@ -309,7 +333,8 @@ struct Spec {
     for (uint32_t j = 0; j < n; j++) {
       Lane& l = *lanes[j];
       m.use_slot(l.slot);
-      if (cmaxs[j] > 0) merge_candidates(m, pr[j], d_toks[j], d_probs[j], tails[j], cps[j], cls[j], cmaxs[j], l.is_stop);
+      if (cmaxs[j] > 0 && pr[j].burst_prop == 0)
+        merge_candidates(m, pr[j], d_toks[j], d_probs[j], tails[j], cps[j], cls[j], cmaxs[j], l.is_stop);
       bs[j] = l.samp;
       bs[j].slot = l.slot;
       bs[j].toks.assign(1, l.b);

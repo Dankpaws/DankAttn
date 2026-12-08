@@ -196,6 +196,9 @@ struct BurstEdit {
   uint32_t good = 0;             // consecutive accepted lookup/prediction tokens
   uint32_t bursts_seen = 0;      // successful bursts in this request (warms re-lock)
   uint32_t clean_bursts = 0;     // consecutive 100%-accepted bursts (gates >64 row bets)
+  uint32_t burst_tokens = 0;     // accepted prediction-burst tokens (for OPUS telemetry)
+  uint32_t burst_chunks = 0;     // prediction-burst verify rounds
+  uint32_t burst_rollbacks = 0;  // prediction-burst rounds with < 100% acceptance
 
   // Configurable parameters
   bool enabled = true;           // DANKATTN_BURST_EDIT (default 1)
@@ -224,6 +227,9 @@ struct BurstEdit {
     good = 0;
     bursts_seen = 0;
     clean_bursts = 0;
+    burst_tokens = 0;
+    burst_chunks = 0;
+    burst_rollbacks = 0;
   }
 
   void clear_all() {
@@ -316,6 +322,55 @@ struct BurstEdit {
   }
 
   uint32_t token_at(const Match& m) const { return buf_of(m.src)[m.pos]; }
+
+  // Propose up to `max_k` verbatim continuation tokens from the explicit prediction buffer
+  // (OpenAI `prediction` / `speculate_buffers`) after `hist + anchor`. Zero-cost no-op when no
+  // prediction buffer is set. Returns true when at least one token was proposed.
+  bool propose_prediction(const std::vector<uint32_t>& hist, uint32_t anchor, uint32_t max_k,
+                          std::vector<uint32_t>& out, Match* out_match = nullptr) const {
+    out.clear();
+    if (!enabled || !has_prediction() || max_k == 0) return false;
+    const size_t htail = std::min<size_t>(hist.size(), MAXLEN - 1u);
+    std::vector<uint32_t> tail;
+    tail.reserve(htail + 1u);
+    if (htail > 0) tail.insert(tail.end(), hist.end() - long(htail), hist.end());
+    tail.push_back(anchor);
+    const bool cursor_warm = (cursor_pos != NONE && cursor_age <= max_cursor_age);
+    const uint32_t c = (cursor_warm && cursor_src == SRC_PRED) ? cursor_pos : NONE;
+    Match m;
+    m.pos = pred_idx.find(tail, &m.len, c, fwd_win, &m.fwd_hit);
+    if (m.pos == NONE) return false;
+    m.src = SRC_PRED;
+    const auto& buf = pred_idx.tok;
+    for (uint32_t i = 0; i < max_k && m.pos + i < buf.size(); i++) {
+      const uint32_t t = buf[m.pos + i];
+      if (t == FlatNgramIndex::SENTINEL) break;
+      out.push_back(t);
+    }
+    if (out.empty()) return false;
+    if (out_match) *out_match = m;
+    return true;
+  }
+
+  // Record verification outcome for a prediction proposal from `propose_prediction()`.
+  void record_prediction_verify(const Match& m, uint32_t proposed, uint32_t accepted) {
+    if (!m.valid() || proposed == 0) return;
+    const uint32_t tested = std::min(proposed, accepted + 1u);
+    for (uint32_t i = 0; i < tested; i++) update_rate(SRC_PRED, m.len + i, i < accepted);
+    if (accepted > 0) {
+      cursor_src = SRC_PRED;
+      cursor_pos = m.pos + accepted;
+      cursor_age = 0;
+      good += accepted;
+      bursts_seen++;
+    } else {
+      cursor_age++;
+      good = 0;
+    }
+    burst_tokens += accepted;
+    burst_chunks++;
+    if (accepted < proposed) burst_rollbacks++;
+  }
 
   // Decide whether to enter the prefill-path burst verifier (16..max_rows tokens in one GPU pass).
   struct BurstPlan {

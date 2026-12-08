@@ -21,7 +21,7 @@ import uvicorn
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable,
     add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
-    json_body, normalize_messages, parse_chat_params, payload_too_large,
+    is_prediction_workset, json_body, normalize_messages, parse_chat_params, parse_prediction, payload_too_large,
     register_common_routes, run_chat_completion, unavailable,
 )
 
@@ -455,10 +455,13 @@ async def chat(request: Request):
         loop.call_soon_threadsafe(q.put_nowait, item)
 
     cb = eng.metered(track)
+    pred_ids = parse_prediction(body, tok)
+    pred_ws = is_prediction_workset(body)
     try:
         eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
                                      think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                                     constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"])
+                                     constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"],
+                                     prediction=pred_ids, prediction_workset=pred_ws)
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:

@@ -22,8 +22,8 @@ import uvicorn
 from engine_frontend import (
     BadRequest, ClientGone, ConstrainedDriver, EngineProc, PayloadTooLarge, PrefixSplicer, Unavailable, Watch,
     add_security_args, api_error, bad_request, effective_tools, env_alias, error_response, format_logprob_entry,
-    get_vocab_masker_async, install_security_middleware, json_body, make_jinja_env, make_sse_usage_chunk,
-    normalize_messages, num, parse_chat_params, payload_too_large, register_common_routes, safe_template_kwargs,
+    get_vocab_masker_async, install_security_middleware, is_prediction_workset, json_body, make_jinja_env, make_sse_usage_chunk,
+    normalize_messages, num, parse_chat_params, parse_prediction, payload_too_large, register_common_routes, safe_template_kwargs,
     unavailable,
 )
 
@@ -756,11 +756,15 @@ async def chat(request: Request):
         loop.call_soon_threadsafe(q.put_nowait, item)
 
     cb = eng.metered(track)
+    pred_ids = parse_prediction(body, tok)
+    pred_ws = is_prediction_workset(body)
     try:
         eid = await eng.submit_async(ids, max_new, not args.no_spec, temp, top_p, top_k, seed, cb,
                                      group=group_arg, think_budget=budget, min_p=min_p, extra_stops=extra_stops,
                                      constrained=(cdrv is not None), top_logprobs=(top_lp if group_arg is None else None),
-                                     penalties=(p["penalties"] if group_arg is None else None))
+                                     penalties=(p["penalties"] if group_arg is None else None),
+                                     prediction=(pred_ids if group_arg is None else None),
+                                     prediction_workset=(pred_ws if group_arg is None else False))
         if cdrv is not None:
             cdrv.start(eid)
     except Unavailable as e:

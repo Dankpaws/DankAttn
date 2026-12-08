@@ -19,7 +19,7 @@ import uvicorn
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, Hy4StreamToolParser, PayloadTooLarge, PrefixSplicer, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
-    json_body, make_jinja_env, normalize_messages, parse_chat_params, payload_too_large,
+    is_prediction_workset, json_body, make_jinja_env, normalize_messages, parse_chat_params, parse_prediction, payload_too_large,
     register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image
@@ -225,9 +225,12 @@ async def chat(request: Request):
 
             cb = eng.metered(_make_track(q, held_ids, cdrv))
             c_seed = (seed + i) & ((1 << 64) - 1)
+            pred_ids = parse_prediction(body, tok)
+            pred_ws = is_prediction_workset(body)
             eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
                                          think_budget=budget, min_p=min_p, extra_stops=extra_stops, vision_imgs=vision_imgs,
-                                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties)
+                                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties,
+                                         prediction=pred_ids, prediction_workset=pred_ws)
             if cdrv is not None:
                 cdrvs.append(cdrv)
                 cdrv.start(eid)

@@ -13,6 +13,7 @@
 // E5_LOOP_GUARD (stop a reply whose last N tokens repeat with a period <= 64; default 1024, 0 = off),
 // E5_MIN_THINK (no </think> before this many thinking tokens, default 4; 0 = off),
 // E5_SPEC_CONSTRAINED (speculate on constrained / logprobs / penalty requests, default 1).
+#include "../core/burst_edit.h"
 #include "../core/config.h"
 #include "../core/pcache.h"
 #include "../core/serve_loop.h"
@@ -116,6 +117,9 @@ struct Active {
   NgramTable ng;
   bool ng_ready = false;
   LoopGuard guard;
+  dankattn::BurstEdit burst;
+  dankattn::BurstEdit::Match burst_m;
+  uint32_t burst_prop = 0;
   bool constrained() const { return (q->flags & 64u) != 0u; }
   bool needs_exact() const { return (q->flags & (64u | 128u | 256u)) != 0u; }
 };
@@ -159,6 +163,8 @@ static uint32_t sample_row(ernie55::Model& m, Active& a, uint32_t row, uint32_t 
 }
 
 static void finish_active(ernie55::Model& m, Active& a, std::vector<bool>& busy) {
+  if (a.burst.burst_chunks > 0)
+    dankattn::proto::send_burst_stats(a.q->rid, a.burst.burst_tokens, a.burst.burst_chunks, a.burst.burst_rollbacks);
   char sb[256] = "";
   int k = 0;
   if (a.rounds)
@@ -271,6 +277,7 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
     a.rest.assign(q->ids.begin() + a.reused, q->ids.end());
     a.spec = (q->flags & 1u) && cfg().draft_k > 0 && (cfg().spec_constrained || !a.needs_exact());
     a.thinking = (q->flags & 4u) != 0u;
+    if (!q->prediction.empty()) a.burst.set_prediction(q->prediction, (q->flags & 1024u) == 0u);
     busy[size_t(sl)] = true;
     active.push_back(std::move(a));
   }
@@ -279,8 +286,13 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
 // drafts for `a` (its slot is current or not; the n-gram index follows the slot history)
 static void draft_for(ernie55::Model& m, Active& a, uint32_t max_k, std::vector<uint32_t>& out) {
   out.clear();
+  a.burst_prop = 0;
   if (!a.spec || max_k == 0) return;
   std::vector<uint32_t>& h = slot_hist(m, a.slot);
+  if (a.burst.propose_prediction(h, a.b, max_k, out, &a.burst_m)) {
+    a.burst_prop = uint32_t(out.size());
+    return;
+  }
   if (!a.ng_ready) {
     a.ng.clear();
     if (h.size() >= 3) a.ng.index_range(h, 2, h.size());
@@ -346,6 +358,10 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
       [&](uint32_t p0, uint32_t rows, uint32_t acc, const std::vector<uint32_t>&, double g) {
         m.truncate(p0 + 1u + acc);
         index_new(m, a, from);
+        if (a.burst_prop > 0) {
+          a.burst.record_prediction_verify(a.burst_m, a.burst_prop, emitted);
+          a.burst_prop = 0;
+        }
         if (!drafts.empty()) {
           a.rounds++;
           a.accepted += acc;
@@ -400,6 +416,10 @@ static void round_joint(ernie55::Model& m, std::vector<Active*>& lanes, std::vec
       m.truncate(p0[i] + 1u + acc);
     }
     index_new(m, a, hist_from[i]);
+    if (a.burst_prop > 0) {
+      a.burst.record_prediction_verify(a.burst_m, a.burst_prop, acc);
+      a.burst_prop = 0;
+    }
     if (rows > 1) { a.rounds++; a.accepted += acc; a.rows += rows; a.verify_ms += g; }
     a.joint_rounds++;
     bool stop = false;

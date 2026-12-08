@@ -128,6 +128,7 @@ struct Active {
   uint32_t nthink = 0, n = 0;
   hy4spec::Stats st;
   dankattn::sched::LoopGuard guard;
+  dankattn::BurstEdit burst;
   bool is_stop(const hy4::Model& m, uint32_t t) const {
     return dankattn::sched::is_stop_token(m.eos, *q, t);
   }
@@ -153,6 +154,8 @@ static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
 }
 
 static void finish_active(Active& a, std::vector<bool>& slot_busy) {
+  if (a.burst.burst_chunks > 0)
+    dankattn::proto::send_burst_stats(a.q->rid, a.burst.burst_tokens, a.burst.burst_chunks, a.burst.burst_rollbacks);
   const auto& st = a.st;
   char sb[288] = "";
   if (a.spec && st.rounds)
@@ -303,6 +306,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
     a.q = q;
     a.slot = sl;
     a.t0 = std::chrono::steady_clock::now();
+    if (!q->prediction.empty()) a.burst.set_prediction(q->prediction, (q->flags & 1024u) == 0u);
     // Clamp prefix reuse at the first image span that differs from what is cached in this slot.
     uint32_t img_reuse_cap = uint32_t(q->ids.size());
     {
@@ -548,7 +552,7 @@ int main(hy4::Model& m) {
           };
           if (!dankattn::sched::sample_or_jump_forward_gpu(
                   in, *a.q, gpu_sampler(), m.C, m.logits, lg_off, m.vocab, m.default_min_p, m.pos, a.b,
-                  emit_ff, feed_ff)) {
+                  emit_ff, feed_ff, &m.mtl4)) {
             a.q->cancel = true;
           }
         }
@@ -623,7 +627,8 @@ int main(hy4::Model& m) {
             sp.st = a.st;
             out.clear();
             uint32_t sx = ~0u, ss = ~0u;
-            sp.round(m, a.b, sx, ss, out, [&](uint32_t t) { return a.is_stop(m, t); });
+            sp.round(m, a.b, sx, ss, out, [&](uint32_t t) { return a.is_stop(m, t); },
+                     a.burst.has_prediction() ? &a.burst : nullptr);
             m.save_dfly_src(a.slot, sx);
             a.st = sp.st;
             // out[0] is the anchor already emitted above
@@ -678,6 +683,7 @@ int main(hy4::Model& m) {
           l.samp.top_k = a.q->top_k;
           l.samp.seed = a.q->seed;
           l.is_stop = [&m, &a](uint32_t t) { return a.is_stop(m, t); };
+          l.burst = a.burst.has_prediction() ? &a.burst : nullptr;
           l.st = a.st;
           if (l.spec && !a.lk_synced) { m.use_slot(a.slot); sp.begin(m); a.lk_synced = true; }
           lp.push_back(&l);
