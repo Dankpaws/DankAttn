@@ -2343,6 +2343,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       x = forward({x}, 0, &ms)[0];
       if (st) { st->verify_ms += ms; st->rounds++; }
       if (!cb(x) || ++n >= max_new) break;
+      if (on_round_yield && (!has_yield_work || has_yield_work())) on_round_yield();
     }
     mtp_synced = false;
     return n;
@@ -2931,6 +2932,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         }
       }
       have_draft = true;
+      if (on_round_yield && (!has_yield_work || has_yield_work())) on_round_yield();
       continue;
     }
     Rec rv;
@@ -3104,11 +3106,19 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         for (uint32_t k = 0; k < a && go; k++) { xh->lp(k, c[k]); go = cb(c[k]) && ++n < max_new; }
       if (go && !nt_forced) { xh->lp(a, nt); go = cb(nt) && ++n < max_new; }
       if (!go) break;
+      if (on_round_yield && (!has_yield_work || has_yield_work())) {
+        if (pending) settle();
+        on_round_yield();
+      }
       continue;
     }
     for (uint32_t k = 0; k < a && go; k++) go = cb(c[k]) && ++n < max_new;
     if (go) go = cb(nt) && ++n < max_new;
     if (!go) break;
+    if (on_round_yield && (!has_yield_work || has_yield_work())) {
+      if (pending) settle();
+      on_round_yield();
+    }
   }
   // settle: commit the last verify and feed the accept pairs so the state is consistent
   (void)stopped;

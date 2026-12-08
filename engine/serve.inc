@@ -277,6 +277,7 @@ struct Server {
   size_t lane_min_out = 2048;  // a lane takes a request only with this much room left for its reply
   bool share_prefix = true;    // DANKATTN_SHARE_PREFIX: a new lane request may fork from another model's checkpoint
   bool lane_spec = true;       // DANKATTN_LANE_SPEC: joint MTP speculation on the lanes (at most MAXM/2 running)
+  bool in_slot = false;        // true while lone() is active on a slot (enables cooperative yield to pool lanes)
   uint32_t pf_dec_chunk = dankattn::CommonConfig::load(nullptr).pf_dec_chunk;  // prefill chunk cap when lanes decode (0 = off)
   uint64_t spec_rounds = 0;
   std::vector<std::chrono::steady_clock::time_point> slot_at;  // last use of each slot
@@ -363,7 +364,7 @@ struct Server {
     if (!pool || lanes.empty() || !fits_lane(q)) return false;
     if (q.flags & EXACT_FLAGS) return false;  // exact_run is a slot path
     if (!q.imgs.empty()) return false;        // image rows prefill on a slot (forward), not in joint steps
-    for (auto& s : slots) if (extends(*s, q)) return false;
+    if (!in_slot) for (auto& s : slots) if (extends(*s, q)) return false;
     if (lane_of(q) >= 0 || !runs.empty() || crowded) return true;
     const auto now = std::chrono::steady_clock::now();
     for (size_t s = 0; s < slots.size(); s++) {
@@ -520,7 +521,7 @@ struct Server {
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
     r->spec = lane_spec && m.has_mtp && (q->flags & 1);
-    const bool any_decoding = std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
+    const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
     r->reused = resume_to(m, head);
     const size_t rem = q->ids.size() - m.pos;
     if (pf_dec_chunk > 0 && any_decoding && rem > pf_dec_chunk) {
@@ -563,7 +564,7 @@ struct Server {
       runs.erase(it);
       return;
     }
-    uint32_t n_dec = 0;
+    uint32_t n_dec = in_slot ? 1u : 0u;
     for (const auto& rp : runs) if (!rp->prefilling()) n_dec++;
     const uint32_t lim = dankattn::sched::adaptive_pf_chunk(qwen::MP, pf_dec_chunk, 64u, n_dec);
     const size_t take = std::min<size_t>(lim, r.pf_rest.size());
@@ -985,12 +986,69 @@ struct Server {
         it = lane_q.erase(it);
         admit(q, uint32_t(k));
       }
-      // a slot request runs whole; the lanes keep their state and wait
+      // a slot request runs on slot 0 while cooperatively yielding between rounds to admit/step pool lanes
       if (!slot_q.empty()) {
         auto q = slot_q.front();
         slot_q.pop_front();
         if (q->cancel) drop(q);
-        else { lone(*q); forget(q->rid); }
+        else {
+          auto has_work = [&]() -> bool {
+            if (!runs.empty() || !lane_q.empty()) return true;
+            std::lock_guard<std::mutex> lk(in.mu);
+            return !in.queue.empty();
+          };
+          auto yield_step = [&]() {
+            std::vector<ReqP> yf;
+            Refused yr;
+            {
+              std::lock_guard<std::mutex> lk(in.mu);
+              for (auto& rq : in.queue) {
+                if (refuse_bad_ids(rq, yr)) continue;
+                if (rq->flags & 2) pending[rq->grp0].push_back(rq);
+                else yf.push_back(rq);
+              }
+              in.queue.clear();
+            }
+            send_refused(yr);
+            for (auto& rq : yf) {
+              if (rq->cancel) { drop(rq); continue; }
+              (to_lane(*rq, /*concurrent=*/true) ? lane_q : slot_q).push_back(rq);
+            }
+            for (auto it = lane_q.begin(); it != lane_q.end();) {
+              if ((*it)->cancel) { drop(*it); it = lane_q.erase(it); continue; }
+              const int k = idle_lane(**it);
+              if (k < 0) break;
+              auto rq = *it;
+              it = lane_q.erase(it);
+              admit(rq, uint32_t(k));
+            }
+            if (!runs.empty()) {
+              prefill_one_chunk();
+              size_t n_dec = 0;
+              bool all_spec = true;
+              for (auto& r : runs) {
+                if (r->prefilling()) continue;
+                n_dec++;
+                if (!r->spec || !r->force.empty()) all_spec = false;
+              }
+              if (n_dec > 0) {
+                if (lane_spec && all_spec && n_dec * 2 <= qwen::MAXM) spec_step();
+                else pool_step();
+              }
+            }
+          };
+          struct YieldGuard {
+            Server& s;
+            ~YieldGuard() {
+              s.in_slot = false;
+              for (auto& sl : s.slots) { sl->has_yield_work = nullptr; sl->on_round_yield = nullptr; }
+            }
+          } yg{*this};
+          in_slot = true;
+          for (auto& sl : slots) { sl->has_yield_work = has_work; sl->on_round_yield = yield_step; }
+          lone(*q);
+          forget(q->rid);
+        }
         continue;
       }
       if (!runs.empty()) {

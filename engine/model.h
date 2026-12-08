@@ -482,6 +482,10 @@ struct Model {
                                     double* gpu_ms = nullptr);
   uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr);
   ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
+  // Optional cooperative yield hooks called between generate() rounds when the GPU is idle,
+  // allowing Server::run_pool() to admit and step concurrent pool lanes without waiting for slot 0.
+  std::function<bool()> has_yield_work = nullptr;
+  std::function<void()> on_round_yield = nullptr;
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                     const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
