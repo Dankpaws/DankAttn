@@ -1614,6 +1614,170 @@ void Model::fork_from(const Model& src) {
   mtp_pos = copy_mtp ? src.mtp_pos : 0;
 }
 
+struct Q4PrefixHdr {
+  uint32_t magic;
+  uint32_t version;
+  uint64_t fp;
+  uint32_t pos;
+  uint32_t conv_par;
+  uint32_t ple_par;
+  uint32_t reserved;
+};
+static constexpr uint32_t Q4_PCACHE_MAGIC = 0x51345043u;  // "Q4PC"
+
+uint64_t Model::prefix_fingerprint() const {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+  mix(L.size()); mix(H); mix(HC); mix(nkv); mix(hd); mix(ihd); mix(ratio); mix(kv8 ? 1u : 0u); mix(vocab);
+  for (const auto& l : L) {
+    mix(l.attn ? 1u : 0u);
+    mix(l.S ? l.S.length : 0u);
+    mix(l.convh ? l.convh.length : 0u);
+    mix(l.plehist ? l.plehist.length : 0u);
+  }
+  return h;
+}
+
+size_t Model::prefix_bytes(uint32_t p) const {
+  size_t tot = sizeof(Q4PrefixHdr) + size_t(p) * 4u + size_t(H) * HC * 4u;
+  for (const auto& l : L) {
+    if (l.attn && l.Kc) {
+      if (!kv8) tot += size_t(p) * nkv * hd * 4u;
+      else tot += size_t(p) * nkv * (hd * 2u + (hd / 32u) * 4u);
+      if (l.rawk) tot += size_t(p) * ihd * 2u;
+      if (l.bk) tot += size_t(p / ratio) * ihd * 4u;
+    }
+    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist}) if (b) tot += b.length;
+  }
+  return tot;
+}
+
+bool Model::read_prefix_header(const std::string& path, uint64_t expected_fp,
+                               std::vector<uint32_t>& out_toks, size_t* out_bytes) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  Q4PrefixHdr hdr{};
+  if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
+      hdr.version != 1u || hdr.fp != expected_fp || hdr.pos == 0) {
+    fclose(f);
+    return false;
+  }
+  out_toks.resize(hdr.pos);
+  const bool ok = fread(out_toks.data(), 4, hdr.pos, f) == hdr.pos;
+  if (ok && out_bytes) {
+    fseek(f, 0, SEEK_END);
+    *out_bytes = size_t(ftell(f));
+  }
+  fclose(f);
+  return ok;
+}
+
+bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_bytes) {
+  sync_copies();
+  if (pos == 0 || history.size() < pos || !vspans.empty()) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  size_t written = 0;
+  auto wr = [&](const void* p, size_t n) -> bool {
+    if (n == 0) return true;
+    if (fwrite(p, 1, n, f) != n) return false;
+    written += n;
+    return true;
+  };
+  const Q4PrefixHdr hdr{Q4_PCACHE_MAGIC, 1u, prefix_fingerprint(), pos, conv_par, ple_par, 0u};
+  bool ok = wr(&hdr, sizeof(hdr)) && wr(history.data(), size_t(pos) * 4u);
+  const size_t P = pos;
+  for (const auto& l : L) {
+    if (!ok) break;
+    if (l.attn && l.Kc) {
+      for (id<MTLBuffer> kv : {l.Kc, l.Vc}) {
+        const uint8_t* base = (const uint8_t*)kv.contents;
+        if (!kv8) {
+          ok = ok && wr(base, P * nkv * hd * 2u);
+        } else {
+          ok = ok && wr(base, P * nkv * hd);
+          ok = ok && wr(base + size_t(cap) * nkv * hd, P * nkv * (hd / 32u) * 2u);
+        }
+      }
+      if (l.rawk) ok = ok && wr(l.rawk.contents, P * ihd * 2u);
+      if (l.bk) ok = ok && wr(l.bk.contents, (P / ratio) * ihd * 4u);
+    }
+    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist})
+      if (b) ok = ok && wr(b.contents, b.length);
+  }
+  ok = ok && wr(h_last_row.contents, size_t(H) * HC * 4u);
+  if (fclose(f) != 0) ok = false;
+  if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (out_bytes) *out_bytes = written;
+  return true;
+}
+
+bool Model::load_prefix(const std::string& path, double* out_ms) {
+  sync_copies();
+  const auto t0 = std::chrono::steady_clock::now();
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  Q4PrefixHdr hdr{};
+  if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
+      hdr.version != 1u || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap) {
+    fclose(f);
+    return false;
+  }
+  std::vector<uint32_t> toks(hdr.pos);
+  if (fread(toks.data(), 4, hdr.pos, f) != hdr.pos) {
+    fclose(f);
+    return false;
+  }
+  auto rdb = [&](void* p, size_t n) -> bool {
+    return n == 0 || fread(p, 1, n, f) == n;
+  };
+  const size_t P = hdr.pos;
+  bool ok = true;
+  for (auto& l : L) {
+    if (!ok) break;
+    if (l.attn && l.Kc) {
+      for (id<MTLBuffer> kv : {l.Kc, l.Vc}) {
+        uint8_t* base = (uint8_t*)kv.contents;
+        if (!kv8) {
+          ok = ok && rdb(base, P * nkv * hd * 2u);
+        } else {
+          ok = ok && rdb(base, P * nkv * hd);
+          ok = ok && rdb(base + size_t(cap) * nkv * hd, P * nkv * (hd / 32u) * 2u);
+        }
+      }
+      if (l.rawk) ok = ok && rdb(l.rawk.contents, P * ihd * 2u);
+      if (l.bk) ok = ok && rdb(l.bk.contents, (P / ratio) * ihd * 4u);
+    }
+    for (id<MTLBuffer> b : {l.S, l.convh, l.plehist})
+      if (b) ok = ok && rdb(b.contents, b.length);
+  }
+  ok = ok && rdb(h_last_row.contents, size_t(H) * HC * 4u);
+  fclose(f);
+  if (!ok) {
+    reset();
+    return false;
+  }
+  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  ckpts.clear();
+  branch_pts.clear();
+  vspans.clear();
+  pos = hdr.pos;
+  conv_par = hdr.conv_par;
+  ple_par = hdr.ple_par;
+  history = std::move(toks);
+  lk.clear_all();
+  mtp_synced = df2_synced = false;
+  mtp_pos = 0;
+  if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return true;
+}
+
 size_t Model::ckpt_below(size_t common) const {
   size_t p = 0;
   for (auto& c : ckpts) if (c.pos <= common && c.pos <= pos) p = std::max<size_t>(p, c.pos);

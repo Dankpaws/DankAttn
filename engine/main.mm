@@ -971,6 +971,31 @@ int main(int argc, char** argv) {
         for (uint32_t t : toks) h = (h ^ t) * 1099511628211ull;
       }
       printf("qsatest ctx %u qmt_nb %u blocks %u hash %016llx\n", N, m.qmt_nb, N / m.ratio, (unsigned long long)h);
+    } else if (mode == "pcachetest") {
+      // Round-trip SSD prefix cache exactness: dankattn <pack> pcachetest <ids.bin> [n_prefill] [n_gen]
+      const uint32_t N = argc > 4 ? uint32_t(atoi(argv[4])) : std::min<uint32_t>(4096u, uint32_t(ids.size() - 1));
+      const uint32_t G = argc > 5 ? uint32_t(atoi(argv[5])) : 32u;
+      if (ids.size() <= N) { fprintf(stderr, "pcachetest: ids too short\n"); return 2; }
+      std::vector<uint32_t> pre(ids.begin(), ids.begin() + N);
+      for (size_t i = 0; i < pre.size(); i += qwen::MP)
+        m.step(std::vector<uint32_t>(pre.begin() + i, pre.begin() + std::min(pre.size(), i + qwen::MP)));
+      const std::string tmp = "/tmp/dankattn_pcachetest.q4p";
+      double sms = 0.0, lms = 0.0;
+      size_t bytes = 0;
+      if (!m.save_prefix(tmp, &sms, &bytes)) { fprintf(stderr, "pcachetest: save_prefix failed\n"); return 1; }
+      std::vector<uint32_t> ref;
+      uint32_t t = ids[N];
+      for (uint32_t i = 0; i < G; i++) { t = m.step({t}).back(); ref.push_back(t); }
+      m.reset();
+      if (!m.load_prefix(tmp, &lms)) { unlink(tmp.c_str()); fprintf(stderr, "pcachetest: load_prefix failed\n"); return 1; }
+      unlink(tmp.c_str());
+      std::vector<uint32_t> got;
+      t = ids[N];
+      for (uint32_t i = 0; i < G; i++) { t = m.step({t}).back(); got.push_back(t); }
+      const bool eq = (ref == got);
+      printf("pcachetest N=%u G=%u: %.1f MB, save %.1f ms, load %.1f ms — %s\n",
+             N, G, bytes / 1e6, sms, lms, eq ? "BIT-IDENTICAL" : "MISMATCH");
+      return eq ? 0 : 1;
     } else if (mode == "ctxprof") {
       // decode step time vs context, one prefill: dankattn <pack> ctxprof <ids.bin> <ctx,ctx,...> [steps]
       // At each checkpoint: unprofiled M=1 / M=4 step time, greedy and sampled (T=1, top_p .95, top_k 20),

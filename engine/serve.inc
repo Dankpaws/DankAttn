@@ -34,6 +34,7 @@
 // end-of-thinking token, the `force` tokens (the front end's closing text) are fed and emitted in place of
 // the model's next tokens, and the answer follows.
 #include "core/config.h"
+#include "core/pcache.h"
 #include "core/scheduler.h"
 
 namespace serve {
@@ -46,6 +47,49 @@ using dankattn::sched::ReqP;
 
 static dankattn::sched::Inbox& inbox_state() { static dankattn::sched::Inbox in; return in; }
 static dankattn::GpuSampler& gpu_sampler() { static dankattn::GpuSampler gs; return gs; }
+
+// Opt-in SSD prefix cache for slot 0 (enabled when DANKATTN_PCACHE=<dir> is set and != "0").
+struct PrefixCache : dankattn::pcache::AsyncCache {
+  static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
+  uint64_t fp = 0;
+
+  void init(const qwen::Model& m) {
+    const auto cfg = dankattn::CommonConfig::load(nullptr, dankattn::CommonDefaults{
+        .pcache_dir = "",
+        .pcache_gb = 40.0,
+        .pcache_free_gb = 15.0,
+    });
+    if (!cfg.pcache_set || cfg.pcache_dir.empty() || cfg.pcache_dir == "0") return;
+    fp = m.prefix_fingerprint();
+    AsyncCache::init("dankattn", ".q4p", cfg.pcache_dir,
+                     size_t(cfg.pcache_gb * 1e9), size_t(cfg.pcache_free_gb * 1e9),
+                     PC_MIN, PC_GAIN,
+                     [this](const std::string& p, Entry& en) {
+                       if (!qwen::Model::read_prefix_header(p, fp, en.toks, &en.bytes)) return false;
+                       en.floor = uint32_t(en.toks.size());
+                       return true;
+                     });
+  }
+
+  void save(qwen::Model& m, const std::string& protect = "") {
+    if (!on || m.pos < PC_MIN || !m.vspans.empty()) return;
+    AsyncCache::start_save(
+        m.pos, m.history, m.prefix_bytes(m.pos), protect, /*async=*/false, [] {},
+        [&m](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
+          if (floor) *floor = m.pos;
+          return m.save_prefix(p, ms, bytes);
+        });
+  }
+
+  bool load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0) {
+    if (!on || path.empty()) return false;
+    double ms = 0.0;
+    if (!m.load_prefix(path, &ms)) return false;
+    fprintf(stderr, "dankattn: rid %u pcache restored %u tokens (was %u) in %.0f ms\n", rid, m.pos, c0, ms);
+    return true;
+  }
+};
+static PrefixCache& pcache() { static PrefixCache p; return p; }
 constexpr uint32_t EXACT_FLAGS = 64u | 128u | 256u;  // constrained / logprobs / penalties
 
 std::mutex out_mu;
@@ -633,6 +677,19 @@ struct Server {
     used[si] = ++tick;
     if (si < slot_at.size()) slot_at[si] = std::chrono::steady_clock::now();
     qwen::Model& m = *slots[si];
+    if (si == 0 && pcache().on && q.imgs.empty()) {
+      const uint32_t c0 = uint32_t(common_vis(m, q));
+      uint32_t keep = 0;
+      std::string best_path;
+      const int e = pcache().best(q.ids, &keep, &best_path);
+      const bool restore = e >= 0 && keep > c0 + PrefixCache::PC_GAIN;
+      if (restore || m.pos > c0 + PrefixCache::PC_MIN) pcache().save(m, restore ? best_path : "");
+      if (restore) {
+        std::string load_path;
+        uint32_t keep2 = 0;
+        if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().load(m, load_path, q.rid, c0);
+      }
+    }
     m.set_vision(std::move(vsp));
     // pixels and embeddings live for this request only (positions stay with the conversation)
     struct VisDone { qwen::Model& m; ~VisDone() { if (m.vis_ms > 0) fprintf(stderr, "dankattn: vision tower %.1f ms\n", m.vis_ms); m.vis_release(); } } vis_done{m};
@@ -972,6 +1029,7 @@ struct Server {
     // exact rows (constrained / logprobs / penalties) sample on the GPU: identical tokens to the CPU sampler
     // (7/7 seeded replies, 2026-12-04), 1.5x faster replies with wide masks. DANKATTN_GPU_SAMPLE=0: CPU.
     setenv("DANKATTN_GPU_SAMPLE", "1", 0);
+    if (!slots.empty()) pcache().init(*slots[0]);
     in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr});
     if (pool) { run_pool(); in.join(); return; }
     std::deque<ReqP> lone_q;

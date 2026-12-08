@@ -384,6 +384,12 @@ struct Model {
   size_t ckpt_bytes() const;
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
+  uint64_t prefix_fingerprint() const;
+  size_t prefix_bytes(uint32_t p) const;
+  static bool read_prefix_header(const std::string& path, uint64_t expected_fp,
+                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr);
+  bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
+  bool load_prefix(const std::string& path, double* out_ms = nullptr);
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
   uint32_t cap = 0;        // KV capacity (tokens)
