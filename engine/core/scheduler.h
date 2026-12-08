@@ -219,7 +219,9 @@ inline uint32_t sample_row_exact(
   const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
   const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
   const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
-  if (use_gpu && !has_pen) {
+  // Only dispatch GPU sampler when an OPMK mask or logprobs are requested: plain unconstrained
+  // decode (e.g. ERNIE-5.5) already has CPU-synced logits and avoids an extra GPU roundtrip/sync.
+  if (use_gpu && !has_pen && (allowed != nullptr || want_lp)) {
     return gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
