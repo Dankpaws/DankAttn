@@ -175,15 +175,12 @@ kernel void hc_pre_pf(device float* h [[buffer(0)]], device const float* o [[buf
   if (a.inject) {
     float sgt = 0.0f;
     if (a.inject >= 2) {
-      if (tid == 0) {
-        uint id[16];
-        for (uint k = 0; k < a.topk; k++) { id[k] = topi[row * a.topk + k]; sl[k] = slot_of[row * a.topk + k]; wt[k] = topw[row * a.topk + k]; }
-        for (uint i = 1; i < a.topk; i++)
-          for (uint j = i; j > 0 && id[j] < id[j - 1]; j--) {
-            uint t = id[j]; id[j] = id[j - 1]; id[j - 1] = t;
-            t = sl[j]; sl[j] = sl[j - 1]; sl[j - 1] = t;
-            float f = wt[j]; wt[j] = wt[j - 1]; wt[j - 1] = f;
-          }
+      if (tid < a.topk) {
+        const uint id = topi[row * a.topk + tid];
+        uint rank = 0;
+        for (uint q = 0; q < a.topk; q++) rank += topi[row * a.topk + q] < id ? 1u : 0u;
+        sl[rank] = slot_of[row * a.topk + tid];
+        wt[rank] = topw[row * a.topk + tid];
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       sgt = sgate[row];
@@ -323,35 +320,51 @@ static inline void gdn_head(device const float* y, device float* convh, device c
     for (int j = 0; j < 4; j++) st[cc][j] = v[j];
   }
   const float Aexp = exp(A_log[hv]);
+  // Hoist conv weights and 3-element causal conv history into registers across all M rows
+  uint conv_which = 0u, conv_cc = 0u, conv_ch = 0u;
+  float4 cw = float4(0.0f);
+  float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f;
+  if (t < 384) {
+    conv_which = t / 128;
+    conv_cc = t & 127;
+    conv_ch = conv_which == 0 ? chq + conv_cc : conv_which == 1 ? chk + conv_cc : chv + conv_cc;
+    cw = *(device const float4*)(convw + conv_ch * 4);
+    w0 = hin[0 * C + conv_ch];
+    w1 = hin[1 * C + conv_ch];
+    w2 = hin[2 * C + conv_ch];
+  }
 
   for (uint r = 0; r < M; r++) {
-    // causal conv (kernel 4) over [hist0, hist1, hist2, rows 0..r]
+    // causal conv (kernel 4) via register sliding window + fused l2norm simd_sum for q (sg 0..3) and k (sg 4..7)
     if (t < 384) {
-      const uint which = t / 128, cc = t & 127;
-      const uint ch = which == 0 ? chq + cc : which == 1 ? chk + cc : chv + cc;
-      float acc = 0.0f;
-      for (int j = 0; j < 4; j++) {
-        const int src = int(r) - 3 + j;  // < 0: from history
-        float xv = src < 0 ? hin[(3 + src) * C + ch] : psum(y, a.split, M, a.N, uint(src), ch);
-        acc = fma(convw[ch * 4 + j], xv, acc);
-      }
+      const float w3 = (a.split == 1u) ? y[size_t(r) * a.N + conv_ch] : psum(y, a.split, M, a.N, r, conv_ch);
+      float acc = fma(cw.x, w0, 0.0f);
+      acc = fma(cw.y, w1, acc);
+      acc = fma(cw.z, w2, acc);
+      acc = fma(cw.w, w3, acc);
+      w0 = w1; w1 = w2; w2 = w3;
       acc = silu(acc);
-      if (which == 0) qs[cc] = acc; else if (which == 1) ks[cc] = acc; else vs[cc] = acc;
+      if (conv_which == 0) {
+        qs[conv_cc] = acc;
+        const float qq = simd_sum(acc * acc);
+        if (lane == 0) tmp[sg] = qq;          // tmp[0..3] = q^2 sums
+      } else if (conv_which == 1) {
+        ks[conv_cc] = acc;
+        const float kk2 = simd_sum(acc * acc);
+        if (lane == 0) tmp[sg] = kk2;         // tmp[4..7] = k^2 sums
+      } else {
+        vs[conv_cc] = acc;
+      }
     } else if (t < 512) {
-      zs[t - 384] = psum(y, a.split, M, a.N, r, C + hv * a.dv + (t - 384));
+      const uint zc = t - 384;
+      zs[zc] = (a.split == 1u) ? y[size_t(r) * a.N + C + hv * a.dv + zc] : psum(y, a.split, M, a.N, r, C + hv * a.dv + zc);
     }
     if (t == 512) {
-      const float bb = psum(y, a.split, M, a.N, r, C + a.nv * a.dv + hv);
-      const float aa = psum(y, a.split, M, a.N, r, C + a.nv * a.dv + a.nv + hv);
+      const float bb = (a.split == 1u) ? y[size_t(r) * a.N + C + a.nv * a.dv + hv] : psum(y, a.split, M, a.N, r, C + a.nv * a.dv + hv);
+      const float aa = (a.split == 1u) ? y[size_t(r) * a.N + C + a.nv * a.dv + a.nv + hv] : psum(y, a.split, M, a.N, r, C + a.nv * a.dv + a.nv + hv);
       sc[0] = sigm(bb);                                  // beta
       sc[1] = exp(-Aexp * softplus(aa + dt_bias[hv]));   // decay
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // l2norm q, k (only t < 128, i.e. simdgroups 0..3, are non-zero; fuse both into one barrier)
-    float qq = t < 128 ? qs[t] * qs[t] : 0.0f, kk2 = t < 128 ? ks[t] * ks[t] : 0.0f;
-    qq = simd_sum(qq);
-    kk2 = simd_sum(kk2);
-    if (lane == 0 && sg < 4) { tmp[sg] = qq; tmp[4 + sg] = kk2; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float nq = ((tmp[0] + tmp[1]) + tmp[2]) + tmp[3];
     float nk2 = ((tmp[4] + tmp[5]) + tmp[6]) + tmp[7];
@@ -379,16 +392,11 @@ static inline void gdn_head(device const float* y, device float* convh, device c
   if (a.mode == 1) return;
   for (int cc = 0; cc < 4; cc++)
     *(device float4*)(Sh + (sg * 4 + cc) * a.dk + 4 * lane) = float4(st[cc][0], st[cc][1], st[cc][2], st[cc][3]);
-  // new conv history: last 3 of [hist, rows] for this head's channels
-  if (t < 384) {
-    const uint which = t / 128, cc = t & 127;
-    const uint ch = which == 0 ? chq + cc : which == 1 ? chk + cc : chv + cc;
-    if (which == 2 || hv % (a.nv / a.nk) == 0) {
-      for (int j = 0; j < 3; j++) {
-        const int src = int(M) - 3 + j;
-        hout[j * C + ch] = src < 0 ? hin[(3 + src) * C + ch] : psum(y, a.split, M, a.N, uint(src), ch);
-      }
-    }
+  // new conv history directly from register sliding window (zero extra hin/y reads)
+  if (t < 384 && (conv_which == 2 || hv % (a.nv / a.nk) == 0)) {
+    hout[0 * C + conv_ch] = w0;
+    hout[1 * C + conv_ch] = w1;
+    hout[2 * C + conv_ch] = w2;
   }
 }
 
@@ -536,8 +544,8 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
   }
   for (uint row = sgi; row < a.M; row += ntid / 32) {  // one simdgroup per row (rows past 32: again)
   device const float* yr = y + size_t(row) * a.N;
-  float cw[16];
-  uint ci[16];
+  float my_w = 0.0f;
+  uint my_i = 0u;
   float tot = 0.0f;
   if (a.E <= 256) {
     float p[8];
@@ -568,7 +576,7 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
       const float m = simd_max(bv);
       bi = simd_min(bv == m ? bi : 0xFFFFFFFFu);
       bv = m;
-      if (lane == 0) { cw[k] = bv; ci[k] = bi; }
+      if (lane == k) { my_w = bv; my_i = bi; }
       tot += bv;
 #pragma clang loop unroll(full)
       for (uint j = 0; j < 8; j++)
@@ -603,21 +611,19 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
       const float m = simd_max(bv);
       bi = simd_min(bv == m ? bi : 0xFFFFFFFFu);
       bv = m;
-      if (lane == 0) { cw[k] = bv; ci[k] = bi; }
+      if (lane == k) { my_w = bv; my_i = bi; }
       tot += bv;
 #pragma clang loop unroll(full)
       for (uint j = 0; j < 16; j++)
         if (lane + 32 * j == bi) p[j] = -2.0f;
     }
   }
-  if (lane == 0) {
-    for (uint k = 0; k < a.topk; k++) {
-      topi[row * a.topk + k] = ci[k];
-      topw[row * a.topk + k] = cw[k] / tot;
-      chosen[row * a.topk + k] = ci[k];
-    }
-    sgate[row] = sigm(yr[a.E + 2 * a.I]);
+  if (lane < a.topk) {
+    topi[row * a.topk + lane] = my_i;
+    topw[row * a.topk + lane] = my_w / tot;
+    chosen[row * a.topk + lane] = my_i;
   }
+  if (lane == 0) sgate[row] = sigm(yr[a.E + 2 * a.I]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = tid; i < a.M * a.topk; i += ntid) {

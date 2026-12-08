@@ -63,11 +63,11 @@ static const uint32_t split_tab[][6] = {
     {8192, 256, 64, 2, 1, 0},      // hc up: 6.7/6.7/6.8 us
     {12352, 2048, 128, 2, 1, 0},   // GDN in: 28.3/28.2/28.5 us
     {9856, 2048, 128, 2, 1, 0},    // attention in: 24.6/24.6/24.8 us
-    {2048, 4096, 128, 1, 16, 0},   // attention / GDN out: 12.9/15.1/18.9 us
-    {1312, 2048, 128, 1, 16, 0},   // moe.in: 7.7/10.0/13.5 us
+    {2048, 4096, 128, 8, 1, 0},    // attention / GDN out: zero-atomic ksplit=1 (-16% M8, -32% M16)
+    {1312, 2048, 128, 8, 1, 0},    // moe.in: zero-atomic ksplit=1 (-46% M8, -54% M16 vs mm_sm)
     {2048, 512, 128, 4, 1, 0},     // moe.sdown: 7.6/7.5/7.6 us
     {256, 8192, 128, 4, 16, 0},    // mixer down: 10.2/12.6/15.5 us
-    {2048, 2048, 128, 1, 8, 0},    // MTP fc: 9.6/11.0/13.4 us
+    {2048, 2048, 128, 8, 1, 0},    // MTP fc: zero-atomic ksplit=1
     {248320, 2048, 128, 4, 1, 0},  // lm_head: 457/462/468 us
     {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
 };
@@ -991,7 +991,6 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   static const bool sm_tab_on = !(getenv("DANKATTN_SM_TAB") && atoi(getenv("DANKATTN_SM_TAB")) == 0);
   static const uint32_t sm_tab[][5] = {  // {N, K, epi, ksplit, sgs}
       {288, 8192, 1, 4, 8},
-      {1312, 2048, 0, 1, 16},
   };
   const uint32_t* sm_row = nullptr;
   if (sm_tab_on && big_gpu)
