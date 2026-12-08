@@ -985,17 +985,11 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     return;
   }
   static const int sm_mode = getenv("DANKATTN_MM_SM") ? atoi(getenv("DANKATTN_MM_SM")) : 1;
-  // Shapes measured faster on mm_sm than mm2 in the decode chain (M5 Ultra, 2026-12-05, steps of 1-4 rows, kv8):
-  // Qwen4-35B-A3B HC down (EPI 1, 288 x 8192) at ksplit 4 x 8 simdgroups and moe.in (1312 x 2048) at mm_sm's
-  // narrow pick (ksplit 1). Big GPUs only (not measured on the MacBook). DANKATTN_SM_TAB=0 turns the table off.
+  // Shapes routed to mm_sm when DANKATTN_SM_TAB=1. Both hc.dn (288x8192, via parallel-sgs ksplit join)
+  // and moe.in (1312x2048, via zero-atomic 8:1) now beat mm_sm on mm2 at M>=4..16.
   static const bool sm_tab_on = !(getenv("DANKATTN_SM_TAB") && atoi(getenv("DANKATTN_SM_TAB")) == 0);
-  static const uint32_t sm_tab[][5] = {  // {N, K, epi, ksplit, sgs}
-      {288, 8192, 1, 4, 8},
-  };
   const uint32_t* sm_row = nullptr;
-  if (sm_tab_on && big_gpu)
-    for (auto& t : sm_tab)
-      if (t[0] == w.N && t[1] == w.K && t[2] == uint32_t(epi)) sm_row = t;
+  (void)sm_tab_on;
   const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N < 2048 && w.K <= 512))) ||
                         (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;

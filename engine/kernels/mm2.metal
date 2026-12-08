@@ -492,6 +492,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   }
 #endif
   // level 1: simdgroups of this threadgroup, in order (each tile on its own)
+  const bool par_join = (a.sgs > 1 && a.ksplit > 1 && a.red == 0 && nft == 1);
   if (a.sgs > 1) {
 #if TILES == 1
     if (Mloc[0] <= 8u) {
@@ -501,27 +502,29 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           red[(sg * 8 + h * 4 + e) * 32 + l] = acc[0][i];
         }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sl != 0) return;
-      for (int h = 0; h < 2; h++)
-        for (int e = 0; e < 4; e++) {
-          const int i = h * 8 + e;
-          float s = 0.0f;
-          for (ushort k = 0; k < a.sgs; k++) s += red[((sg + k) * 8 + h * 4 + e) * 32 + l];
-          acc[0][i] = s;
-        }
+      if (sl == 0) {
+        for (int h = 0; h < 2; h++)
+          for (int e = 0; e < 4; e++) {
+            const int i = h * 8 + e;
+            float s = 0.0f;
+            for (ushort k = 0; k < a.sgs; k++) s += red[((sg + k) * 8 + h * 4 + e) * 32 + l];
+            acc[0][i] = s;
+          }
+      } else if (!par_join) return;
     } else
 #endif
     {
       for (int t = 0; t < TILES; t++)
         for (int i = 0; i < 16; i++) red[((t * nsg + sg) * 16 + i) * 32 + l] = acc[t][i];  // [.][i][lane]: lanes on distinct banks
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sl != 0) return;
-      for (int t = 0; t < TILES; t++)
-        for (int i = 0; i < 16; i++) {
-          float s = 0.0f;
-          for (ushort k = 0; k < a.sgs; k++) s += red[((t * nsg + sg + k) * 16 + i) * 32 + l];
-          acc[t][i] = s;
-        }
+      if (sl == 0) {
+        for (int t = 0; t < TILES; t++)
+          for (int i = 0; i < 16; i++) {
+            float s = 0.0f;
+            for (ushort k = 0; k < a.sgs; k++) s += red[((t * nsg + sg + k) * 16 + i) * 32 + l];
+            acc[t][i] = s;
+          }
+      } else if (!par_join) return;
     }
   }
   // level 2: threadgroups across ksplit, in split order, by the last arrival
@@ -579,31 +582,39 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     return;
   }
   device atomic_float* Pa = (device atomic_float*)P;
-  for (uint t = 0; t < TILES; t++) {
-    const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
-    for (int i = 0; i < 16; i++) {
-      const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
-      if (m < Mloc[t] && ((live >> m) & 1u))
-        atomic_store_explicit(&Pa[size_t(split) * a.psplit + (16 * t + m) * a.N + n], acc[t][i], memory_order_relaxed);
-    }
-  }
-  // Order all 32 lanes' partial stores within the simdgroup, then release with a single lane-0 atomic
-  // (16 arrivals per fragment instead of 512 — 32x less cache-line contention on cnt[nf]).
-  simdgroup_barrier(mem_flags::mem_device);
   bool last = false;
-  if (l == 0) {
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    last = (atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == a.ksplit - 1u);
-    if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  if (sl == 0) {
+    for (uint t = 0; t < TILES; t++) {
+      const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
+      for (int i = 0; i < 16; i++) {
+        const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
+        if (m < Mloc[t] && ((live >> m) & 1u))
+          atomic_store_explicit(&Pa[size_t(split) * a.psplit + (16 * t + m) * a.N + n], acc[t][i], memory_order_relaxed);
+      }
+    }
+    // Order all 32 lanes' partial stores within the simdgroup, then release with a single lane-0 atomic
+    // (16 arrivals per fragment instead of 512 — 32x less cache-line contention on cnt[nf]).
+    simdgroup_barrier(mem_flags::mem_device);
+    if (l == 0) {
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      last = (atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == a.ksplit - 1u);
+      if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    last = simd_any(last);
+    if (par_join && l == 0) red[fl] = last ? 1.0f : 0.0f;
   }
-  if (!simd_any(last)) return;
+  if (par_join) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    last = (red[fl] != 0.0f);
+  }
+  if (!last) return;
   simdgroup_barrier(mem_flags::mem_device);
+  const uint n = nb + l;
   for (uint t = 0; t < TILES; t++) {
     if (!Mloc[t]) continue;
     const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
     device float* Yt = Y + size_t(t) * 16 * a.N;
-    for (uint idx = l; idx < Mloc[t] * 32; idx += 32) {
-      const uint m = idx >> 5, n = nb + (idx & 31);
+    for (uint m = sl; m < Mloc[t]; m += a.sgs) {
       if (!((live >> m) & 1u)) continue;
       float s = 0.0f;
       for (uint c = 0; c < a.ksplit; c += 16) {  // 16 partials at a time: issue every load first, then sum in split order
@@ -622,19 +633,22 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
     }
   }
-  if (l == 0) atomic_store_explicit(&cnt[nf], 0u, memory_order_relaxed);
+  if (sl == 0 && l == 0) atomic_store_explicit(&cnt[nf], 0u, memory_order_relaxed);
 #if EPI != 0 && EPI != 1
-  for (uint t = 0; t < TILES; t++)
-    if (Mloc[t]) {
-      const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
+  if (par_join) threadgroup_barrier(mem_flags::mem_device);
+  if (sl == 0) {
+    for (uint t = 0; t < TILES; t++)
+      if (Mloc[t]) {
+        const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
 #if EPI == 4
-      epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, e3_buf, e4_buf, e5_buf);
+        epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, e3_buf, e4_buf, e5_buf);
 #elif EPI == 5
-      epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, tg.z);
+        epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, tg.z);
 #else
-      epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live);
+        epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live);
 #endif
-    }
+      }
+  }
 #endif
 }
 
