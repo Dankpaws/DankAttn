@@ -1,5 +1,35 @@
 # Changelog
 
+## v2026.12.08
+
+### Cross-Engine Feature Parity & Engine Unification Pass 1 (PR #6)
+The main goal of Pass 1 is **feature parity across all four Metal 4 engines without maintaining four diverging stacks**: features built once in `engine/core/` and `server/` now ship across `qwen4`, `hy4`, `inkling2`, and `ernie55` with zero runtime overhead.
+- **Cross-engine feature parity (Hy4, Inkling-2-Mini, ERNIE-5.5):**
+  - **Burst Speculative Editing (`prediction`):** wired to Hy4, Inkling-2-Mini, and ERNIE-5.5 via `engine/core/burst_edit.h` (previously Qwen4-only).
+  - **2D Multi-Hole Infill & Parallel Codegen (`/v1/infill`, `/v1/parallel`):** wired to Hy4, Inkling-2-Mini, and ERNIE-5.5, and proxied through `server/router.py`.
+  - **Generalized constrained tool-call grammar (`server/tool_grammar.py`):** added for Hy4 and ERNIE-5.5, with unit tests in `tests/test_tool_grammar.py`.
+  - **Unified `n > 1` completions, `SamLookup` (`DANKATTN_SAM`), `LoopGuard` (`DANKATTN_LOOP_GUARD`), and `DANKATTN_*` config:** consolidated across engines with automatic fallback to legacy `HY4_*`/`INK_*`/`E5_*` env vars.
+- **Unified core engine shell (`engine/core/`):** consolidated duplicated runtime, config, CLI, speculation, and serving-loop plumbing into zero-overhead header-only C++20 templates (`CommonConfig`, `cli::run_score`, `MoECostModel`, `run_exact_spec_round`, `scheduler.h`, `pack.h` overlays); see `assets/dankattn-arch-v2026-12-08.png`.
+- **Qwen4 wins built on the unified core:**
+  - **Non-blocking concurrent pool & cooperative round-yield:** adaptive chunked prefill (`DANKATTN_PF_DEC_CHUNK`, default 256) on Qwen4 pool lanes + slot-0 round yield cuts concurrent arrival TTFT from `804 ms` to `30 ms` (**26.8× faster**) with bounded ITL; pool lanes now also support constrained decoding, logprobs, and penalties (`EXACT_FLAGS`).
+  - **Opt-in async SSD prefix cache (`DANKATTN_PCACHE=<dir>`):** bit-exact KV8 prefix caching for Qwen4 (`pcachetest`: 4K save `15.2 ms` / load `7.9 ms`, 7.6K save `21.2 ms` / load `10.6 ms`) and non-blocking async save/load across Qwen4 and ERNIE-5.5.
+  - **Metal `[[function_constant]]` support (`engine/mtl.h`, `mm2.metal`):** cuts Qwen4 `k_mm_sm` `MTLLibrary` compiles from 6 to 2.
+- **Bit-exact shader, protocol & hardening fixes:**
+  - Shared `engine/kernels/common.metal` and unified `sampling.metal` deduplicating 10+ `.metal` shaders (`+137 / -271`).
+  - `engine/core/proto.h`: defensive wire-length bounds before `std::vector::resize()`; `convert/manifest.py` unified manifest normalizer + non-mutating sidecar overlays; `engine/core/pack.h` overlay helper.
+  - Hardening: locked `pc_mu` in `AsyncCache::best()` (fixing data race with `save_th`), `mtl4.h` fail-fast baked-table / `MAX_CBS` guards, dropped late `OPMK`/`OPFF`/`OPSM` frames for unknown `rid`s, restored `stop`/`min_p`/`stream_usage_mode` in Qwen4 `parse_chat_params()`, and gated `GpuSampler` to masked/logprob rows (`b5ee649`) to fix an extra GPU sync regression on plain ERNIE-5.5 decode.
+
+### Bugfixes & Updating
+- **Fixed `df2_gpu_acc` buffer sizing for `MAXM > 28` (`engine/model.mm`, PR #5):** sized to `max(128, (4 + MAXM) * 4)` (no change for default `MAXM=16`).
+- **Fixed user updates on release-tag installs (`update.sh`, `install.sh`, `bin/dankattn`):** `install.sh` clones the latest `v*` release tag in detached HEAD (`--single-branch`), which caused `git pull --ff-only` in both `dankattn update` and re-running `install.sh` to fail or skip updating. Both now detect detached-HEAD tag installs and advance cleanly to the latest `v*` release tag, support `--main` and `--ref <tag|branch>`, and refuse to overwrite dirty working trees.
+
+### Post-Refactor Verification (Protocol v0.3, Apple M5 Ultra 96 GB, `b056739`)
+Full protocol v0.3 runs across all four engines to verify zero-overhead unification and bit-exactness after the refactor:
+- **Qwen4-35B-A3B W4 (`pack-w4g64-cal-dh`, DFlash2):** spec-off `126.28` / spec-on **`245.44 tok/s`** (was `123.75 / 237.79` on `v2026.12.05`), exact `110/110` at `T=0` and `T=1.0`.
+- **Inkling-2-Mini W8 (`pack-inkling2-mini-w8`, DFlash2):** spec-off `95.66` / spec-on **`170.89 tok/s`** (was `93.22 / 167.51` on `v2026.12.01`), exact `110/110` at `T=0` and `T=1.0`.
+- **Hy4-flash (`pack-dfly2b6`, DFly2-B6):** spec-off `55.73` / spec-on **`96.63 tok/s`** (vs `55.44 / 99.2` on `d4e4657`), exact `110/110` at `T=0` and `T=0.9`.
+- **ERNIE-5.5-Flash-Preview:** the `b056739` verification run caught a plain-decode regression (`44.37 / 50.76 tok/s`) from unconditional `GpuSampler` sync; fixed in `b5ee649` (included in this release). Full post-fix ERNIE benchmarks will be re-run and updated on `bench.dankpaws.com` as compute becomes available.
+
 ## v2026.12.06.1
 
 ### Burst Speculative Editing & 2D Parallel Fixes
