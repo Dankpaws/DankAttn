@@ -996,7 +996,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   if (sm_tab_on && big_gpu)
     for (auto& t : sm_tab)
       if (t[0] == w.N && t[1] == w.K && t[2] == uint32_t(epi)) sm_row = t;
-  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N <= 2048 && w.K <= 512))) ||
+  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N < 2048 && w.K <= 512))) ||
                         (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
   if (sm_mode > 0 && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
@@ -1103,7 +1103,8 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   };
   uint32_t nft = 1;
   while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
-  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * 16 * 4 : 16) atIndex:0];
+  const size_t red_rows = (T == 1 && M <= 8) ? 8u : 16u;
+  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * red_rows * 4 : 16) atIndex:0];
   uint32_t pz = 0;
   const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
   if (do_pf) {
