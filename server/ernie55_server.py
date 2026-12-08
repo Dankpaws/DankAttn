@@ -22,7 +22,7 @@ from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable,
     add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
     is_prediction_workset, json_body, normalize_messages, parse_chat_params, parse_prediction, payload_too_large,
-    register_common_routes, run_chat_completion, unavailable,
+    register_common_routes, run_chat_completion_n, unavailable,
 )
 from parallel_2d import register_2d_routes
 
@@ -443,57 +443,66 @@ async def chat(request: Request):
         budget = THINK_UNCAPPED
     rid, created = "chatcmpl-" + uuid.uuid4().hex[:16], int(time.time())
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
-    held_ids = list(ids)
-
     rf = p["response_format"]
     top_lp = p["top_logprobs"]
+    n_choices = p["n"]
     masker = await get_vocab_masker_async(tok) if rf else None
-    cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
-
-    def track(item):
-        # speculative masks for constrained requests (the engine speculates on them since parity work)
-        if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
-            if cdrv is not None:
-                (cdrv.on_spec_probe if item[0] == "spec_probe" else cdrv.on_spec_accept)(item[1])
-            return
-        if isinstance(item, int):
-            held_ids.append(item)
-            if cdrv is not None:
-                cdrv.on_token(item)
-        elif isinstance(item, dict):
-            if cdrv is not None:
-                cdrv.close()
-            if "error" not in item:
-                splicer.hold(held_ids)
-        loop.call_soon_threadsafe(q.put_nowait, item)
-
-    cb = eng.metered(track)
     pred_ids = parse_prediction(body, tok)
     pred_ws = is_prediction_workset(body)
+    lanes = []
+    cdrvs = []
     try:
-        eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, seed, cb,
-                                     think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                                     constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"],
-                                     prediction=pred_ids, prediction_workset=pred_ws)
-        if cdrv is not None:
-            cdrv.start(eid)
+        for i in range(n_choices):
+            q: asyncio.Queue = asyncio.Queue()
+            held_ids = list(ids)
+            cdrv = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE, allow_ff=(top_lp is None), masker=masker) if rf else None
+
+            def _make_track(q_ref, h_ref, c_ref):
+                def track(item):
+                    if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
+                        if c_ref is not None:
+                            (c_ref.on_spec_probe if item[0] == "spec_probe" else c_ref.on_spec_accept)(item[1])
+                        return
+                    if isinstance(item, int):
+                        h_ref.append(item)
+                        if c_ref is not None:
+                            c_ref.on_token(item)
+                    elif isinstance(item, dict):
+                        if c_ref is not None:
+                            c_ref.close()
+                        if "error" not in item:
+                            splicer.hold(h_ref)
+                    loop.call_soon_threadsafe(q_ref.put_nowait, item)
+                return track
+
+            cb = eng.metered(_make_track(q, held_ids, cdrv))
+            c_seed = (seed + i) & ((1 << 64) - 1)
+            eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
+                                         think_budget=budget, min_p=min_p, extra_stops=extra_stops,
+                                         constrained=(cdrv is not None), top_logprobs=top_lp, penalties=p["penalties"],
+                                         prediction=pred_ids, prediction_workset=pred_ws)
+            if cdrv is not None:
+                cdrvs.append(cdrv)
+                cdrv.start(eid)
+            sp = ErnieTokenSplitter(tok, thinking, use_tools)
+            lanes.append((eid, q, sp))
     except Unavailable as e:
-        if cdrv is not None:
-            cdrv.close()
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return unavailable(str(e))
     except struct.error as e:
-        if cdrv is not None:
-            cdrv.close()
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return bad_request(f"request does not fit the engine protocol: {e}")
 
-    sp = ErnieTokenSplitter(tok, thinking, use_tools)
-    return await run_chat_completion(
-        request, body, eng, eid, q, sp,
+    return await run_chat_completion_n(
+        request, body, eng, lanes,
         rid=rid, created=created, model_id=args.model_id, max_new=max_new,
-        stop_strs=stop_strs, parse_tools_fn=lambda: parse_tools_from_ids(sp, rendered, tools, use_tools),
+        stop_strs=stop_strs, parse_tools_for_sp=lambda sp_i: parse_tools_from_ids(sp_i, rendered, tools, use_tools),
         use_tools=use_tools, stream_usage_mode=p["stream_usage_mode"],
     )
 

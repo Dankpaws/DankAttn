@@ -23,8 +23,8 @@ from engine_frontend import (
     BadRequest, ClientGone, ConstrainedDriver, EngineProc, PayloadTooLarge, PrefixSplicer, Unavailable, Watch,
     add_security_args, api_error, bad_request, effective_tools, env_alias, error_response, format_logprob_entry,
     get_vocab_masker_async, install_security_middleware, is_prediction_workset, json_body, make_jinja_env, make_sse_usage_chunk,
-    normalize_messages, num, parse_chat_params, parse_prediction, payload_too_large, register_common_routes, safe_template_kwargs,
-    unavailable,
+    normalize_messages, num, parse_chat_params, parse_prediction, payload_too_large, register_common_routes,
+    run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from parallel_2d import register_2d_routes
 
@@ -112,11 +112,15 @@ class InkParser:
     CTX = 6
 
     def __init__(self):
+        self.tok = tok
         self.state, self.chan = "idle", None
         self.header, self.body = [], []
         self.prefix = self.read = 0
         self.reasoning, self.content = "", ""
         self.calls, self.n_reasoning = [], 0
+
+    def flush(self):
+        return []
 
     def _start(self, chan):
         self.chan, self.state, self.body = chan, "body", []
@@ -184,6 +188,50 @@ class InkParser:
             return [("reasoning", d)]
         self.content += d
         return [("content", d)]
+
+
+class InkSplitter:
+    """Adapter exposing InkParser with the Splitter interface expected by run_chat_completion_n."""
+
+    def __init__(self):
+        self.tok = tok
+        self.ps = InkParser()
+
+    @property
+    def content(self):
+        return self.ps.content
+
+    @content.setter
+    def content(self, v):
+        self.ps.content = v
+
+    @property
+    def reasoning(self):
+        return self.ps.reasoning
+
+    @property
+    def n_reasoning(self):
+        return self.ps.n_reasoning
+
+    @property
+    def calls(self):
+        return self.ps.calls
+
+    def push(self, t):
+        r_parts, c_parts = [], []
+        for kind, val in self.ps.push(t):
+            if kind == "reasoning":
+                r_parts.append(val)
+            elif kind == "content":
+                c_parts.append(val)
+        if r_parts:
+            return "reasoning", "".join(r_parts)
+        if c_parts:
+            return "content", "".join(c_parts)
+        return None, ""
+
+    def flush(self):
+        return []
 
 
 app = FastAPI()
@@ -728,208 +776,84 @@ async def chat(request: Request):
         fpr = None  # fall through to normal streaming decode on Lane 0 (reusing 100% of original prompt!)
 
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
-    held_ids = list(ids)
-
     rf = p["response_format"]
     top_lp = p["top_logprobs"]
     group_arg = (fpr["lanes"], fpr["quorum"], 0 | (fpr["prune"] << 4)) if (fpr and fpr["mode"] == "select") else None
+    n_choices = 1 if group_arg is not None else p["n"]
     masker = await get_vocab_masker_async(tok) if (rf and group_arg is None) else None
-    cdrv = (
-        ConstrainedDriver(
-            eng, tok, rf, tuple(STOPS) + tuple(extra_stops),
-            prompt.endswith("<|content_thinking|>"), "<|content_text|>",
-            allow_ff=(top_lp is None), masker=masker,
-        )
-        if (rf and group_arg is None) else None
-    )
-
-    def track(item):
-        if isinstance(item, tuple) and item:
-            tag = item[0]
-            if tag == "spec_probe":
-                if cdrv is not None:
-                    cdrv.on_spec_probe(item[1])
-                return
-            if tag == "spec_accept":
-                if cdrv is not None:
-                    cdrv.on_spec_accept(item[1])
-                return
-        if isinstance(item, int):
-            held_ids.append(item)
-            if cdrv is not None:
-                cdrv.on_token(item)
-        elif isinstance(item, dict):
-            if cdrv is not None:
-                cdrv.close()
-            if "error" not in item:
-                splicer.hold(held_ids)
-        loop.call_soon_threadsafe(q.put_nowait, item)
-
-    cb = eng.metered(track)
     pred_ids = parse_prediction(body, tok)
     pred_ws = is_prediction_workset(body)
+    lanes = []
+    cdrvs = []
     try:
-        eid = await eng.submit_async(ids, max_new, not args.no_spec, temp, top_p, top_k, seed, cb,
-                                     group=group_arg, think_budget=budget, min_p=min_p, extra_stops=extra_stops,
-                                     constrained=(cdrv is not None), top_logprobs=(top_lp if group_arg is None else None),
-                                     penalties=(p["penalties"] if group_arg is None else None),
-                                     prediction=(pred_ids if group_arg is None else None),
-                                     prediction_workset=(pred_ws if group_arg is None else False))
-        if cdrv is not None:
-            cdrv.start(eid)
+        for i in range(n_choices):
+            q: asyncio.Queue = asyncio.Queue()
+            held_ids = list(ids)
+            cdrv = (
+                ConstrainedDriver(
+                    eng, tok, rf, tuple(STOPS) + tuple(extra_stops),
+                    prompt.endswith("<|content_thinking|>"), "<|content_text|>",
+                    allow_ff=(top_lp is None), masker=masker,
+                )
+                if (rf and group_arg is None) else None
+            )
+
+            def _make_track(q_ref, h_ref, c_ref):
+                def track(item):
+                    if isinstance(item, tuple) and item:
+                        tag = item[0]
+                        if tag == "spec_probe":
+                            if c_ref is not None:
+                                c_ref.on_spec_probe(item[1])
+                            return
+                        if tag == "spec_accept":
+                            if c_ref is not None:
+                                c_ref.on_spec_accept(item[1])
+                            return
+                    if isinstance(item, int):
+                        h_ref.append(item)
+                        if c_ref is not None:
+                            c_ref.on_token(item)
+                    elif isinstance(item, dict):
+                        if c_ref is not None:
+                            c_ref.close()
+                        if "error" not in item:
+                            splicer.hold(h_ref)
+                    loop.call_soon_threadsafe(q_ref.put_nowait, item)
+                return track
+
+            cb = eng.metered(_make_track(q, held_ids, cdrv))
+            c_seed = (seed + i) & ((1 << 64) - 1)
+            eid = await eng.submit_async(ids, max_new, not args.no_spec, temp, top_p, top_k, c_seed, cb,
+                                         group=group_arg, think_budget=budget, min_p=min_p, extra_stops=extra_stops,
+                                         constrained=(cdrv is not None), top_logprobs=(top_lp if group_arg is None else None),
+                                         penalties=(p["penalties"] if group_arg is None else None),
+                                         prediction=(pred_ids if group_arg is None else None),
+                                         prediction_workset=(pred_ws if group_arg is None else False))
+            if cdrv is not None:
+                cdrvs.append(cdrv)
+                cdrv.start(eid)
+            lanes.append((eid, q, InkSplitter()))
     except Unavailable as e:
-        if cdrv is not None:
-            cdrv.close()
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return unavailable(str(e))
     except struct.error as e:
-        if cdrv is not None:
-            cdrv.close()
-        cb({"error": str(e)})
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
         return bad_request(f"request does not fit the engine protocol: {e}")
-    ps = InkParser()
-    watch = Watch(q, request)
 
-    def finish_of(item):
-        return "tool_calls" if ps.calls else ("length" if item.get("length") or item["generated"] >= max_new else "stop")
-
-    def usage_of(st):
-        return {"prompt_tokens": st["prompt"], "completion_tokens": st["generated"],
-                "total_tokens": st["prompt"] + st["generated"],
-                "prompt_tokens_details": {"cached_tokens": st["reused"]},
-                "completion_tokens_details": {"reasoning_tokens": ps.n_reasoning},
-                "dankattn": {"reused_prompt_tokens": st["reused"], "prefill_ms": round(st["prefill_ms"], 1),
-                             "wall_ms": round(st["wall_ms"], 1), "spec_rounds": st["rounds"], "accepted": st["accepted"]}}
-
-    def first_stop(text):
-        cut = None
-        for s in stop_strs:
-            p = text.find(s)
-            if p >= 0 and (cut is None or p < cut):
-                cut = p
-        return cut
-
-    if body.get("stream"):
-        try:
-            first = await watch.get()
-        except ClientGone:
-            eng.cancel(eid)
-            return Response(status_code=499)
-        except asyncio.CancelledError:
-            eng.cancel(eid)
-            raise
-        if isinstance(first, dict) and "error" in first:
-            return error_response(first["error"])
-
-        def chunk(delta, finish=None, usage=None, logprobs=None):
-            choice = {"index": 0, "delta": delta, "finish_reason": finish}
-            if logprobs is not None:
-                choice["logprobs"] = logprobs
-            d = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": resp_model,
-                 "choices": [choice]}
-            if usage:
-                d["usage"] = usage
-            return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
-
-        async def gen():
-            done = False
-            try:
-                yield chunk({"role": "assistant", "content": ""})
-                held, stopped, n_calls = "", False, 0
-                pending_lp = None
-                pending = [first]
-                while True:
-                    item = pending.pop() if pending else await q.get()
-                    if isinstance(item, dict):
-                        if "error" in item:
-                            yield "data: " + json.dumps({"error": api_error(item["error"])[1]}, ensure_ascii=False) + "\n\n"
-                            done = True
-                            break
-                        if held and not stopped:
-                            yield chunk({"content": held})
-                        u = usage_of(item)
-                        sumode = p["stream_usage_mode"]
-                        yield chunk({}, "stop" if stopped else finish_of(item), u if sumode == "inline" else None)
-                        if sumode == "separate":
-                            yield make_sse_usage_chunk(rid, created, resp_model, u)
-                        yield "data: [DONE]\n\n"
-                        break
-                    if isinstance(item, tuple) and item[0] == "logprob":
-                        pending_lp = format_logprob_entry(tok, item[1], item[2], item[3])
-                        continue
-                    if stopped:
-                        continue
-                    lp_obj = {"content": [pending_lp]} if pending_lp is not None else None
-                    pending_lp = None
-                    for kind, v in ps.push(item):
-                        if kind == "reasoning":
-                            yield chunk({"reasoning_content": v}, logprobs=lp_obj)
-                            lp_obj = None
-                        elif kind == "tool":
-                            yield chunk({"tool_calls": [dict(v, index=n_calls)]}, logprobs=lp_obj)
-                            lp_obj = None
-                            n_calls += 1
-                        else:
-                            held += v
-                            cut = first_stop(held) if stop_strs else None
-                            if cut is not None:
-                                if cut > 0:
-                                    yield chunk({"content": held[:cut]}, logprobs=lp_obj)
-                                    lp_obj = None
-                                held, stopped = "", True
-                                eng.cancel(eid)
-                                break
-                            keep = max_stop_len - 1 if max_stop_len > 1 else 0
-                            if len(held) > keep:
-                                yield chunk({"content": held[:len(held) - keep] if keep else held}, logprobs=lp_obj)
-                                lp_obj = None
-                                held = held[len(held) - keep:] if keep else ""
-                done = True
-            finally:
-                if not done:
-                    eng.cancel(eid)
-
-        return StreamingResponse(gen(), media_type="text/event-stream")
-
-    stopped = False
-    lp_entries = []
-    try:
-        while True:
-            item = await watch.get()
-            if isinstance(item, dict):
-                if "error" in item:
-                    return error_response(item["error"])
-                break
-            if isinstance(item, tuple) and item[0] == "logprob":
-                lp_entries.append(format_logprob_entry(tok, item[1], item[2], item[3]))
-                continue
-            if stopped:
-                continue
-            ps.push(item)
-            if stop_strs:
-                cut = first_stop(ps.content)
-                if cut is not None:
-                    ps.content = ps.content[:cut]
-                    stopped = True
-                    eng.cancel(eid)
-    except ClientGone:
-        eng.cancel(eid)
-        return Response(status_code=499)
-    except asyncio.CancelledError:
-        eng.cancel(eid)
-        raise
-    msg = {"role": "assistant", "content": ps.content.strip() or None}
-    if ps.reasoning:
-        msg["reasoning_content"] = ps.reasoning
-    if ps.calls:
-        msg["tool_calls"] = ps.calls
-    choice_out = {"index": 0, "message": msg, "finish_reason": "stop" if stopped else finish_of(item)}
-    if lp_entries:
-        choice_out["logprobs"] = {"content": lp_entries}
-    return {"id": rid, "object": "chat.completion", "created": created, "model": resp_model,
-            "choices": [choice_out],
-            "usage": usage_of(item)}
+    _, use_tools, _, _ = effective_tools(body)
+    return await run_chat_completion_n(
+        request, body, eng, lanes,
+        rid=rid, created=created, model_id=resp_model, max_new=max_new,
+        stop_strs=stop_strs, parse_tools_for_sp=lambda sp_i: (sp_i.content.strip(), sp_i.calls if use_tools else []),
+        use_tools=use_tools, stream_usage_mode=p["stream_usage_mode"],
+    )
 
 
 if __name__ == "__main__":
