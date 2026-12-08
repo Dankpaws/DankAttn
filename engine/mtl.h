@@ -138,12 +138,16 @@ struct Ctx {
     return h;
   }
 
-  // Compile `src` with the given preprocessor defines and return pipeline `fn`.
+  // Compile `src` with the given preprocessor defines and optional Metal [[function_constant]]
+  // integer overrides, returning pipeline `fn`.
   id<MTLComputePipelineState> pipe(const std::string& src, const std::string& fn,
-                                   const std::map<std::string, std::string>& defs = {}) {
+                                   const std::map<std::string, std::string>& defs = {},
+                                   const std::map<uint32_t, int32_t>& fconsts = {}) {
     std::string lib_key = std::to_string(std::hash<std::string>{}(src));
     for (auto& [k, v] : defs) lib_key += "|" + k + "=" + v;
-    std::string key = fn + "|" + lib_key;
+    std::string fc_key;
+    for (auto& [idx, val] : fconsts) fc_key += "@" + std::to_string(idx) + "=" + std::to_string(val);
+    std::string key = fn + fc_key + "|" + lib_key;
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     NSError* e = nil;
@@ -163,11 +167,22 @@ struct Ctx {
       if (!lib) die(("compile " + fn).c_str(), e);
       lib_cache[lib_key] = lib;
     }
-    id<MTLFunction> f = [lib newFunctionWithName:@(fn.c_str())];
+    id<MTLFunction> f = nil;
+    if (fconsts.empty()) {
+      f = [lib newFunctionWithName:@(fn.c_str())];
+    } else {
+      MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+      for (auto& [idx, val] : fconsts) {
+        int32_t v = val;
+        [fcv setConstantValue:&v type:MTLDataTypeInt atIndex:idx];
+      }
+      f = [lib newFunctionWithName:@(fn.c_str()) constantValues:fcv error:&e];
+      if (!f) die(("specialize " + fn).c_str(), e);
+    }
     if (!f) die(("no function " + fn).c_str());
     id<MTLComputePipelineState> p = nil;
     std::string apath;
-    id<MTLBinaryArchive> ba = get_archive(lib_key, apath);
+    id<MTLBinaryArchive> ba = get_archive(lib_key + fc_key, apath);
     if (ba) {
       MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
       pd.computeFunction = f;

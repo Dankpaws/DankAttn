@@ -2042,9 +2042,15 @@ kernel void frag_q8(device const uint4* X [[buffer(0)]], device uint4* X8 [[buff
 // mm_sm: Dedicated small-M (M <= MAXM) SIMD matvec for W8 dense / HC / narrow-N shapes.
 // One row per tg.z (zero register spill, 100% bit-identical across M=1..16), zero 16-row
 // matmul2d padding, register-direct EPI 0/1/2, supports sgs up to 16 (no ksplit atomics
-// needed when ksplit == 1).
+// ==================================================================
+// mm_sm: Dedicated small-M (M <= MAXM) SIMD matvec for W8 & W4 dense / HC / narrow-N shapes.
+// Supports Metal [[function_constant(0)]] FC_EPI (0=plain, 1=HC down SiLU, 2=HC up 4-stream mix)
+// so all 3 epilogues specialize from a single compiled MTLLibrary with zero DCE overhead.
 // Grid: (N / 32 / nft, ksplit, M), TG: (32 * sgs * nft, 1, 1).
 // ==================================================================
+constant int FC_EPI [[function_constant(0)]];
+constant bool HAS_FC_EPI = is_function_constant_defined(FC_EPI);
+
 kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[buffer(1)]],
                   device const uint4* X [[buffer(2)]], device float* part [[buffer(3)]],
                   device float* Y [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
@@ -2117,6 +2123,47 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
       acc3 = fma(c3, s3, acc3);
     }
   }
+#elif WBITS == 4
+  if (gper > 0u) {
+    uint4 v0 = Wp[size_t(ks0) * 32u];
+    const uint ks_end = ks0 + gper * KPG;
+    auto dec4_lo = [](uint w) -> float4 {
+      return float4(int(w & 15u) - 8, int((w >> 8) & 15u) - 8, int((w >> 16) & 15u) - 8, int((w >> 24) & 15u) - 8);
+    };
+    auto dec4_hi = [](uint w) -> float4 {
+      return float4(int((w >> 4) & 15u) - 8, int((w >> 12) & 15u) - 8, int((w >> 20) & 15u) - 8, int((w >> 28) & 15u) - 8);
+    };
+    for (uint g = 0; g < gper; g++) {
+      float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+      const uint ks_g = ks0 + g * KPG;
+      device const half* sp = Sp + (g0 + g) * 32u;
+      float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma clang loop unroll(full)
+      for (uint u = 0; u < KPG; u++) {
+        const uint ks = ks_g + u;
+        uint4 nv0;
+        if (ks + 1u < ks_end) nv0 = Wp[size_t(ks + 1u) * 32u];
+        if (u == KPG - 1u) {
+          s0 = float(sp[n_base + 0u]);
+          s1 = float(sp[n_base + 8u]);
+          s2 = float(sp[n_base + 16u]);
+          s3 = float(sp[n_base + 24u]);
+        }
+        device const bfloat* xp = Xbf + size_t(ks) * 512u;
+        const float4 x0 = float4(*(device const bfloat4*)(xp));
+        const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+        c0 += dot(dec4_lo(v0.x), x0) + dot(dec4_lo(v0.z), x1);
+        c1 += dot(dec4_hi(v0.x), x0) + dot(dec4_hi(v0.z), x1);
+        c2 += dot(dec4_lo(v0.y), x0) + dot(dec4_lo(v0.w), x1);
+        c3 += dot(dec4_hi(v0.y), x0) + dot(dec4_hi(v0.w), x1);
+        if (ks + 1u < ks_end) v0 = nv0;
+      }
+      acc0 = fma(c0, s0, acc0);
+      acc1 = fma(c1, s1, acc1);
+      acc2 = fma(c2, s2, acc2);
+      acc3 = fma(c3, s3, acc3);
+    }
+  }
 #endif
 
   acc0 += simd_shuffle_xor(acc0, 1); acc0 += simd_shuffle_xor(acc0, 8);
@@ -2162,21 +2209,22 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
     val = s;
   }
 
-#if EPI == 0
-  Y[size_t(r) * a.N + col] = val;
-#elif EPI == 1
-  if (col < a.R) e0[frag_off(r, col, a.R)] = bfloat(xsilu(val / a.xdiv));
-  else Y[size_t(r) * a.N + col] = val;
-#elif EPI == 2
-  const uint s_idx = l >> 3, j_idx = l & 7u, c_out = nf * 8u + j_idx, W_hc = a.H * a.HC;
-  float term = esigm(val) * e1[size_t(r) * W_hc + size_t(s_idx) * a.H + c_out];
-  term += simd_shuffle_xor(term, 8);
-  term += simd_shuffle_xor(term, 16);
-  if (s_idx == 0u) {
-    const float out = term * 0.25f;
-    e2[size_t(r) * a.H + c_out] = out;
-    e0[frag_off(r, c_out, a.H)] = bfloat(out);
+  const int eff_epi = HAS_FC_EPI ? FC_EPI : EPI;
+  if (eff_epi == 0) {
+    Y[size_t(r) * a.N + col] = val;
+  } else if (eff_epi == 1) {
+    if (col < a.R) e0[frag_off(r, col, a.R)] = bfloat(xsilu(val / a.xdiv));
+    else Y[size_t(r) * a.N + col] = val;
+  } else if (eff_epi == 2) {
+    const uint s_idx = l >> 3, j_idx = l & 7u, c_out = nf * 8u + j_idx, W_hc = a.H * a.HC;
+    float term = esigm(val) * e1[size_t(r) * W_hc + size_t(s_idx) * a.H + c_out];
+    term += simd_shuffle_xor(term, 8);
+    term += simd_shuffle_xor(term, 16);
+    if (s_idx == 0u) {
+      const float out = term * 0.25f;
+      e2[size_t(r) * a.H + c_out] = out;
+      e0[frag_off(r, c_out, a.H)] = bfloat(out);
+    }
   }
-#endif
 }
 #endif
