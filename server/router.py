@@ -305,6 +305,14 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
     async def count_tokens(request: Request):
         return await _proxy(request, "/v1/messages/count_tokens")
 
+    @app.post("/v1/infill")
+    async def infill(request: Request):
+        return await _proxy(request, "/v1/infill")
+
+    @app.post("/v1/parallel")
+    async def parallel(request: Request):
+        return await _proxy(request, "/v1/parallel")
+
     return app
 
 
