@@ -135,8 +135,14 @@ static inline void epi2_regs(thread const float* r2, uint nb, uint Mloc, uint ro
       float p = 0.0f;
       if (m < Mloc) {
         const size_t base = size_t(row0 + m) * W + c;
+#if defined(HN_BF16) && HN_BF16 == 1
+        const device bfloat* hn16 = (const device bfloat*)e1;
+        p = esigm(r2[r * 4 + e]) * float(hn16[base + s_bit * a.H]) +
+            esigm(r2[8 + r * 4 + e]) * float(hn16[base + (2 + s_bit) * a.H]);
+#else
         p = esigm(r2[r * 4 + e]) * e1[base + s_bit * a.H] +
             esigm(r2[8 + r * 4 + e]) * e1[base + (2 + s_bit) * a.H];
+#endif
       }
       const float p_other = simd_shuffle_xor(p, 8);
       if (m < Mloc && s_bit == 0) {

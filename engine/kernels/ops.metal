@@ -194,6 +194,11 @@ kernel void hc_pre_pf(device float* h [[buffer(0)]], device const float* o [[buf
         float acc = 0.0f;
         for (uint q = 0; q < a.topk; q++) acc += yd[(size_t(sl[q]) * a.M + row) * a.H + c] * wt[q];
         oc[j] = acc + sgt * ysh[size_t(row) * a.H + c];
+      } else if (a.inject == 4) {
+        float acc = 0.0f;
+        device const bfloat* yd16 = (device const bfloat*)yd;
+        for (uint q = 0; q < a.topk; q++) acc += float(yd16[size_t(sl[q]) * a.H + c]) * wt[q];
+        oc[j] = acc + sgt * ysh[size_t(row) * a.H + c];
       } else {
         float acc = 0.0f;
         for (uint q = 0; q < a.topk; q++) acc += yd[size_t(sl[q]) * a.H + c] * wt[q];
@@ -274,6 +279,12 @@ kernel void hc_pre_pf_q8(device float* h [[buffer(0)]], device const float* o [[
           for (uint q = 0; q < a.topk; q++)
             acc += *(device const float4*)(yd + (size_t(sl[q]) * a.M + row) * a.H + c) * wt[q];
           oc4[j] = acc + sgt * *(device const float4*)(ysh + size_t(row) * a.H + c);
+        } else if (a.inject == 4) {
+          float4 acc = float4(0.0f);
+          device const bfloat* yd16 = (device const bfloat*)yd;
+          for (uint q = 0; q < a.topk; q++)
+            acc += float4(*(device const bfloat4*)(yd16 + size_t(sl[q]) * a.H + c)) * wt[q];
+          oc4[j] = acc + sgt * *(device const float4*)(ysh + size_t(row) * a.H + c);
         } else {
           float4 acc = float4(0.0f);
           for (uint q = 0; q < a.topk; q++)
@@ -311,7 +322,11 @@ kernel void hc_pre_pf_q8(device float* h [[buffer(0)]], device const float* o [[
         const uint c = c4 << 2, e = s * a.H + c;
         const float4 w4 = *(device const float4*)(w + e);
         const float4 y4 = v4[j] * inv * (float4(1.0f) + w4);
+#if defined(HN_BF16) && HN_BF16 == 1
+        *(device bfloat4*)((device bfloat*)hn + size_t(row) * W + e) = bfloat4(y4);
+#else
         *(device float4*)(hn + size_t(row) * W + e) = y4;
+#endif
         // Exact GS=128 per-simdgroup int8 quantization straight to x_i8 + x_sc
         const float4 yb = float4(bfloat4(bfloat(y4.x), bfloat(y4.y), bfloat(y4.z), bfloat(y4.w)));
         const float lm = max(max(fabs(yb.x), fabs(yb.y)), max(fabs(yb.z), fabs(yb.w)));
