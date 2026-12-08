@@ -289,24 +289,15 @@ int main(int argc, char** argv) {
 
     if (mode == "score") {
       if (argc < 5) mtl::die("score needs <out_logits.f16>");
-      FILE* out = fopen(argv[4], "wb");
-      if (!out) mtl::die("fopen out");
-      double tot_ms = 0;
-      std::vector<__fp16> row16(m.vocab);
-      for (size_t i = 0; i < ids.size(); i += ernie55::MAXM) {
-        std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + size_t(ernie55::MAXM)));
-        double gms = 0;
-        const float* lg = m.step(chunk, &gms, true, false);
-        tot_ms += gms;
-        for (size_t r = 0; r < chunk.size(); r++) {
-          const float* src = lg + r * m.vocab;
-          for (uint32_t v = 0; v < m.vocab; v++) row16[v] = __fp16(src[v]);
-          fwrite(row16.data(), 2, m.vocab, out);
-        }
-      }
-      fclose(out);
-      fprintf(stderr, "score: %zu tokens in %.1f ms GPU (%.1f tok/s)\n",
-              ids.size(), tot_ms, ids.size() / (tot_ms / 1e3));
+      const auto res = dankattn::cli::run_score(
+          argv[4], ids, size_t(m.vocab), 0, ernie55::MAXM,
+          [](size_t, double*) {},
+          [&](const std::vector<uint32_t>& chunk, double* gms, const float** out_p, size_t* out_n) {
+            *out_p = m.step(chunk, gms, true, false);
+            *out_n = chunk.size() * size_t(m.vocab);
+          });
+      fprintf(stderr, "score: %zu tokens in %.1f ms GPU (%.1f tok/s), logits hash %016llx\n",
+              ids.size(), res.gpu_ms, ids.size() / (res.gpu_ms / 1e3), (unsigned long long)res.hash);
       return 0;
     }
 

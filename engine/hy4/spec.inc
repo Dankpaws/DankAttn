@@ -155,14 +155,12 @@ struct Spec {
     uint32_t a = 0;
     while (a < c.size() && c[a] == g[a]) a++;
     const uint32_t nb = g[a];
-    if (pr.L)
-      for (uint32_t i = 0; i < c.size() && i <= a; i++) {
-        if (pr.src[i] != 1) continue;
-        double& r = pr.L->rate[Lookup::bucket(pr.clen[i])];
-        r = 0.9 * r + 0.1 * (i < a ? 1.0 : 0.0);
+    if (pr.L) {
+      dankattn::spec::update_lookup_ema(pr.L->rate, pr.src, pr.clen, a, Lookup::bucket, [&](bool hit) {
         st.lk_tested++;
-        st.lk_accepted += i < a;
-      }
+        st.lk_accepted += hit;
+      });
+    }
     for (auto s : pr.src) st.lk_proposed += s == 1;
     out.push_back(b);
     out.insert(out.end(), c.begin(), c.begin() + a);

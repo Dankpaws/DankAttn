@@ -13,7 +13,9 @@
 // E5_LOOP_GUARD (stop a reply whose last N tokens repeat with a period <= 64; default 1024, 0 = off),
 // E5_MIN_THINK (no </think> before this many thinking tokens, default 4; 0 = off),
 // E5_SPEC_CONSTRAINED (speculate on constrained / logprobs / penalty requests, default 1).
+#include "../core/config.h"
 #include "../core/pcache.h"
+#include "../core/serve_loop.h"
 
 namespace serve {
 
@@ -22,26 +24,29 @@ using dankattn::sched::Inbox;
 using dankattn::sched::ReqP;
 using dankattn::sched::Req;
 
-struct Cfg {
-  uint32_t side_lanes, side_cap, ckpts, draft_k, loop_guard, min_think;
-  bool joint, spec_constrained;
-  std::string pcache_dir;
-  double pcache_gb, pcache_free_gb;
+struct Cfg : dankattn::CommonConfig {
+  uint32_t ckpts, draft_k, loop_guard, min_think;
+  bool joint;
 };
 static const Cfg& cfg() {
   static Cfg c = [] {
     Cfg x;
-    x.side_lanes = uint32_t(std::max(0, dankattn::env_i("E5_SIDE_LANES", 2)));
-    x.side_cap = uint32_t(std::max(0, dankattn::env_i("E5_SIDE_CAP", 16384))) / 128u * 128u;
+    static_cast<dankattn::CommonConfig&>(x) = dankattn::CommonConfig::load("E5_", dankattn::CommonDefaults{
+        .side_lanes = 2,
+        .side_cap = 16384,
+        .pf_dec_chunk = 256,
+        .kv8 = true,
+        .spec_constrained = true,
+        .pcache_dir = mtl::tree_root() + "/pcache_e5",
+        .pcache_gb = 40.0,
+        .pcache_free_gb = 15.0,
+    });
+    x.side_cap = x.side_cap / 128u * 128u;
     x.ckpts = uint32_t(std::max(0, dankattn::env_i("E5_CKPTS", 8)));
     x.draft_k = uint32_t(std::max(0, dankattn::env_i("E5_DRAFT_K", 7)));
     x.loop_guard = uint32_t(std::max(0, dankattn::env_i("E5_LOOP_GUARD", 1024)));
     x.min_think = uint32_t(std::max(0, dankattn::env_i("E5_MIN_THINK", 4)));
     x.joint = dankattn::env_b("E5_JOINT", true);
-    x.spec_constrained = dankattn::env_b("E5_SPEC_CONSTRAINED", true);
-    x.pcache_dir = dankattn::env_s("E5_PCACHE", mtl::tree_root() + "/pcache_e5");
-    x.pcache_gb = dankattn::env_f("E5_PCACHE_GB", 40.0);
-    x.pcache_free_gb = dankattn::env_f("E5_PCACHE_FREE_GB", 15.0);
     return x;
   }();
   return c;
@@ -316,104 +321,55 @@ static void index_new(ernie55::Model& m, Active& a, size_t from) {
 // The anchor has been emitted. Returns true when the request is finished.
 static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
   m.use_slot(a.slot);
-  const bool constrained = a.constrained();
-  const bool want_lp = (a.q->flags & 128u) != 0u;
-  const bool has_pen = (a.q->flags & 256u) != 0u;
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
   std::vector<uint32_t> drafts;
   draft_for(m, a, std::min<uint32_t>({cfg().draft_k, ernie55::MAXM - 1u, room, a.q->max_new > a.n ? a.q->max_new - a.n : 0u}), drafts);
-
-  std::vector<uint32_t> mask0;
-  if (constrained) {
-    bool is_ff = false;
-    if (!in.pop_ctrl(a.q->rid, a.q->cancel, is_ff, mask0)) return true;
-    if (is_ff) {
-      // jump-forward: feed anchor + forced span in one step, then sample the next branching token
-      std::vector<uint32_t> batch{a.b};
-      bool stopped = false;
-      for (uint32_t t : mask0) {
-        batch.push_back(t);
-        if (has_pen) a.q->seen_counts[t]++;
-        if ((stopped = emit_tok(m, a, t))) break;
-      }
-      fflush(stdout);
-      if (stopped) return true;
-      const size_t from = m.history.size();
-      double g = 0.0;
-      double* gp = &g;
-      size_t off = 0;
-      while (off < batch.size()) {
-        const size_t e = std::min(batch.size(), off + size_t(ernie55::PREFILL_M));
-        std::vector<uint32_t> c(batch.begin() + long(off), batch.begin() + long(e));
-        m.step(c, gp, true, true);
-        off = e;
-      }
-      a.pms += g;
-      index_new(m, a, from);
-      auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
-      auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t {
-        const size_t fr = m.history.size();
-        m.step(ft, nullptr, true, true);
-        index_new(m, a, fr);
-        return 0u;
-      };
-      think_floor(m, a, 0, 0);
-      return !dankattn::sched::sample_or_jump_forward_gpu(in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab,
-                                                          0.0f, m.pos, a.b, emit_ff, feed_ff);
-    }
-    if (!drafts.empty() && !mask0.empty() && std::find(mask0.begin(), mask0.end(), drafts[0]) == mask0.end()) drafts.clear();
-  }
-
-  std::vector<uint32_t> v{a.b};
-  v.insert(v.end(), drafts.begin(), drafts.end());
-  const uint32_t rows = uint32_t(v.size());
-  const uint32_t p0 = m.pos;
-  if (constrained && !drafts.empty()) dankattn::proto::send_spec_probe(a.q->rid, drafts);
   const size_t from = m.history.size();
-  double g = 0.0;
-  m.step(v, &g, true, false);
-  std::vector<std::vector<uint32_t>> spec_masks;
-  if (constrained && !drafts.empty() && !in.pop_spec_masks(a.q->rid, a.q->cancel, spec_masks)) {
-    m.truncate(p0 + 1u);
-    return true;
-  }
-  struct V { uint32_t tok; float lp; std::vector<std::pair<uint32_t, float>> tops; };
-  std::vector<V> ver;
-  ver.reserve(rows);
-  for (uint32_t r = 0; r < rows; r++) {
-    const std::vector<uint32_t>* allow = nullptr;
-    if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
-    V x;
-    x.tok = sample_row(m, a, r, p0 + 1u + r, r, allow, &x.lp, &x.tops);
-    if (has_pen) a.q->seen_counts[x.tok]++;
-    const bool cont = (r + 1u < rows) && x.tok == v[r + 1u] && (!constrained || r < spec_masks.size()) &&
-                      !dankattn::sched::is_stop_token(m.eos, *a.q, x.tok) && (a.n + r + 1u < a.q->max_new) &&
-                      !(a.thinking && a.q->budget && a.nthink + r + 1u >= a.q->budget) && (p0 + r + 2u < m.cap);
-    ver.push_back(std::move(x));
-    if (!cont) break;
-  }
-  const uint32_t acc = uint32_t(ver.size()) - 1u;
-  m.truncate(p0 + 1u + acc);
-  index_new(m, a, from);
-  if (!drafts.empty()) {
-    a.rounds++;
-    a.accepted += acc;
-    a.rows += rows;
-    a.verify_ms += g;
-  }
-  bool stop = false;
-  if (acc > 0 && constrained) dankattn::proto::send_spec_accept(a.q->rid, acc);
-  for (uint32_t j = 0; j < acc && !stop; j++) {
-    if (want_lp) dankattn::proto::send_logprob(a.q->rid, ver[j].tok, ver[j].lp, ver[j].tops);
-    stop = emit_tok(m, a, ver[j].tok);
-  }
-  // the next anchor's logprob goes out now (it is emitted at the start of the next round), unless it is a stop
-  // token, which is never emitted as content
-  if (!stop && want_lp && !dankattn::sched::is_stop_token(m.eos, *a.q, ver[acc].tok))
-    dankattn::proto::send_logprob(a.q->rid, ver[acc].tok, ver[acc].lp, ver[acc].tops);
-  a.b = ver[acc].tok;
-  fflush(stdout);
-  return stop;
+  auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
+  auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t {
+    const size_t fr = m.history.size();
+    m.step(ft, nullptr, true, true);
+    index_new(m, a, fr);
+    return 0u;
+  };
+
+  const auto res = dankattn::serve_loop::run_exact_spec_round(
+      in, *a.q, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
+      emit_ff,
+      [&](uint32_t t) { return dankattn::sched::is_stop_token(m.eos, *a.q, t); },
+      [&](const std::vector<uint32_t>& batch) -> bool {
+        const size_t fr = m.history.size();
+        double g = 0.0;
+        size_t off = 0;
+        while (off < batch.size()) {
+          const size_t e = std::min(batch.size(), off + size_t(ernie55::PREFILL_M));
+          std::vector<uint32_t> c(batch.begin() + long(off), batch.begin() + long(e));
+          m.step(c, &g, true, true);
+          off = e;
+        }
+        a.pms += g;
+        index_new(m, a, fr);
+        think_floor(m, a, 0, 0);
+        return !dankattn::sched::sample_or_jump_forward_gpu(
+            in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, a.b, emit_ff, feed_ff);
+      },
+      [&](const std::vector<uint32_t>& v, double* gms) { m.step(v, gms, true, false); },
+      [&](uint32_t p0, uint32_t) { m.truncate(p0 + 1u); },
+      [&](uint32_t r, uint32_t pos, const std::vector<uint32_t>* allow,
+          float& lp_val, std::vector<std::pair<uint32_t, float>>& tops) {
+        return sample_row(m, a, r, pos, r, allow, &lp_val, &tops);
+      },
+      [&](uint32_t p0, uint32_t rows, uint32_t acc, const std::vector<uint32_t>&, double g) {
+        m.truncate(p0 + 1u + acc);
+        index_new(m, a, from);
+        if (!drafts.empty()) {
+          a.rounds++;
+          a.accepted += acc;
+          a.rows += rows;
+          a.verify_ms += g;
+        }
+      });
+  return res.stopped;
 }
 
 // One joint round over 2+ plain (unconstrained) lanes: each lane's anchor (emitted) plus drafts within an even

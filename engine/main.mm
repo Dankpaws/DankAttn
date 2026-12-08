@@ -105,33 +105,23 @@ int main(int argc, char** argv) {
       // dankattn <pack> score <ids.bin> <out.f16> [npre]: with npre, the first npre tokens go through the
       // prefill path (MP-row chunks, as served); rows 0 .. npre-1 are written as zeros (protocol quality
       // tier "pf256" layout), npre .. T-1 come from the decode/verify path on that cache
-      FILE* f = fopen(argv[4], "wb");
-      double gms = 0;
-      unsigned long long xh = 1469598103934665603ull;  // FNV-1a over the raw f32 logits
-      size_t i0 = 0;
-      if (argc > 5 && atoi(argv[5]) > 0) {
-        i0 = size_t(atoi(argv[5]));
-        std::vector<float> lg;
-        for (size_t i = 0; i < i0; i += qwen::MP) {
-          std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(i0, i + qwen::MP));
-          m.forward(chunk, 0, nullptr, &lg);
-        }
-        std::vector<__fp16> z(size_t(m.vocab), __fp16(0.0f));
-        for (size_t r = 0; r < i0; r++) fwrite(z.data(), 2, z.size(), f);
-      }
-      for (size_t i = i0; i < ids.size(); i += qwen::MAXM) {
-        std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(ids.size(), i + qwen::MAXM));
-        std::vector<float> lg;
-        double ms;
-        m.step(chunk, &ms, &lg);
-        gms += ms;
-        for (size_t j = 0; j < lg.size() * 4; j++) { xh ^= ((const unsigned char*)lg.data())[j]; xh *= 1099511628211ull; }
-        std::vector<__fp16> h(lg.size());
-        for (size_t j = 0; j < lg.size(); j++) h[j] = __fp16(lg[j]);
-        fwrite(h.data(), 2, h.size(), f);
-      }
-      fclose(f);
-      fprintf(stderr, "scored %zu tokens, GPU %.1f ms, logits hash %016llx\n", ids.size(), gms, xh);
+      const size_t i0 = (argc > 5 && atoi(argv[5]) > 0) ? size_t(atoi(argv[5])) : 0;
+      std::vector<float> lg;
+      const auto res = dankattn::cli::run_score(
+          argv[4], ids, size_t(m.vocab), i0, qwen::MAXM,
+          [&](size_t npre, double*) {
+            for (size_t i = 0; i < npre; i += qwen::MP) {
+              std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(npre, i + qwen::MP));
+              m.forward(chunk, 0, nullptr, &lg);
+            }
+          },
+          [&](const std::vector<uint32_t>& chunk, double* ms, const float** out_p, size_t* out_n) {
+            m.step(chunk, ms, &lg);
+            *out_p = lg.data();
+            *out_n = lg.size();
+          });
+      fprintf(stderr, "scored %zu tokens, GPU %.1f ms, logits hash %016llx\n",
+              ids.size(), res.gpu_ms, (unsigned long long)res.hash);
     } else if (mode == "nll") {
       // teacher-forced mean NLL of a token sequence: dankattn <pack> nll <ids.bin>
       // The quality number for any lossy path (tolerant accept, kv8, gdn8, low-bit weights):

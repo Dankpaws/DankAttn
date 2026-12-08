@@ -4,6 +4,7 @@
 #pragma once
 #include "../core/kv_pager.h"
 #include "../core/kv_radix.h"
+#include "../core/spec_coord.h"
 #include "../core/mtl4.h"
 #include "../core/pack.h"
 #include "../mtl.h"
@@ -30,26 +31,13 @@ constexpr uint32_t MAXM = 16;     // rows of a decode / verify step (mm2); more 
 inline size_t select_draft_k(const std::vector<float>& probs, size_t max_k, uint32_t active_lanes = 1) {
   const size_t lim = std::min(max_k, probs.size());
   if (!cfg().draft_adapt || lim == 0) return lim;
-  constexpr double kMiss = 496.0 / 512.0;  // 31/32
-  const double t0 = 16.6;
-  const double c_moe = 64.5 / (active_lanes > 1 ? (1.0 + 0.35 * double(active_lanes - 1)) : 1.0);
-  const double t_draft = 3.22 / double(active_lanes > 0 ? active_lanes : 1);
-  const double p_scale = cfg().draft_pscale;
-  double best_rate = 1.0 / (t_draft + t0 + c_moe * (1.0 - kMiss));
-  size_t best_k = 0;
-  double cum_p = 1.0, exp_tok = 1.0, miss = kMiss;
-  for (size_t k = 0; k < lim; k++) {
-    const double pk = std::min(1.0, std::max(0.0, double(probs[k]) * p_scale));
-    cum_p *= pk;
-    exp_tok += cum_p;
-    miss *= kMiss;
-    const double rate = exp_tok / (t_draft + t0 + c_moe * (1.0 - miss));
-    if (rate > best_rate) {
-      best_rate = rate;
-      best_k = k + 1;
-    }
-  }
-  return best_k;
+  const dankattn::spec::MoECostModel cm{
+      .k_miss = 496.0 / 512.0,  // 31/32
+      .c0 = 16.6,
+      .c_moe = 64.5 / (active_lanes > 1 ? (1.0 + 0.35 * double(active_lanes - 1)) : 1.0),
+      .c_draft = 3.22 / double(active_lanes > 0 ? active_lanes : 1),
+  };
+  return dankattn::spec::select_draft_k(probs, lim, cm, cfg().draft_pscale);
 }
 constexpr uint32_t RING = 4096;   // sliding-window latent ring (window 512 + a prefill chunk + rollback slack)
 constexpr uint32_t SELMAX = 2048; // tokens a sparse layer attends past the dense range

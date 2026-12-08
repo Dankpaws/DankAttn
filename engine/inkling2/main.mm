@@ -497,41 +497,31 @@ int main(int argc, char** argv) {
       if (argc < 5) mtl::die("score <ids.bin> <out.f16> [n_prefill]");
       const auto ids = read_ids_bin(argv[3]);
       const size_t np = argc > 5 ? std::min<size_t>(size_t(atoi(argv[5])), ids.size()) : 0;
-      FILE* f = fopen(argv[4], "wb");
-      if (!f) mtl::die("score: cannot open output");
       M.reset();
       const size_t V = M.vocab_valid;
-      double pf_ms = 0;
-      for (size_t i = 0; i < np; i += ink2::MP) {
-        const std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(np, i + ink2::MP));
-        double ms = 0;
-        M.step(c, &ms);
-        pf_ms += ms;
-      }
       // INK_SCORE_F32=1: f32 rows instead of f16 (exact checks, e.g. the LoopCD guide against its reference).
       const bool score_f32 = getenv("INK_SCORE_F32") && atoi(getenv("INK_SCORE_F32")) != 0;
-      const std::vector<float> zero(V, 0.0f);
-      for (size_t i = 0; i < np; i++) fwrite(zero.data(), score_f32 ? 4 : 2, V, f);
-      unsigned long long xh = 1469598103934665603ull;  // FNV-1a over the f32 logits, for bit-identity checks
       std::vector<float> lg;
-      std::vector<__fp16> h;
-      for (size_t i = np; i < ids.size(); i += ink2::MAXM) {
-        const std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(ids.size(), i + ink2::MAXM));
-        lg.clear();
-        M.step_all(c, &lg);
-        if (lg.size() != c.size() * V) mtl::die("score: unexpected logits size");
-        for (size_t j = 0; j < lg.size() * 4; j++) { xh ^= ((const unsigned char*)lg.data())[j]; xh *= 1099511628211ull; }
-        if (score_f32) {
-          fwrite(lg.data(), 4, lg.size(), f);
-        } else {
-          h.resize(lg.size());
-          for (size_t j = 0; j < lg.size(); j++) h[j] = __fp16(lg[j]);
-          fwrite(h.data(), 2, h.size(), f);
-        }
-      }
-      fclose(f);
+      const auto res = dankattn::cli::run_score(
+          argv[4], ids, V, np, ink2::MAXM,
+          [&](size_t npre, double* pf_ms) {
+            for (size_t i = 0; i < npre; i += ink2::MP) {
+              const std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(npre, i + ink2::MP));
+              double ms = 0;
+              M.step(c, &ms);
+              *pf_ms += ms;
+            }
+          },
+          [&](const std::vector<uint32_t>& c, double*, const float** out_p, size_t* out_n) {
+            lg.clear();
+            M.step_all(c, &lg);
+            if (lg.size() != c.size() * V) mtl::die("score: unexpected logits size");
+            *out_p = lg.data();
+            *out_n = lg.size();
+          },
+          score_f32);
       fprintf(stderr, "scored %zu tokens (%zu by chunked prefill, %.1f ms GPU), vocab %zu, logits hash %016llx\n",
-              ids.size(), np, pf_ms, V, xh);
+              ids.size(), np, res.pf_ms, V, (unsigned long long)res.hash);
       return 0;
     }
 

@@ -6,6 +6,7 @@
 #include "../lookup.h"
 #include "../mtl.h"
 #include "../core/mtl4.h"
+#include "../core/spec_coord.h"
 #include "../mm_args.h"
 #include <algorithm>
 #include <cstdint>
@@ -41,29 +42,17 @@ inline size_t select_draft_k(const std::vector<float>& dp, float draft_cut, bool
 
   // Cost model: performance -> time (ms); eco -> DRAM traffic (GB: ~1.55 dense + 29.44*(1-(120/128)^M) MoE + 0.38 draft).
   const double lane_div = active_lanes > 1 ? (1.0 + 0.35 * double(active_lanes - 1)) : 1.0;
-  const double c0 = use_eco ? 1.55 : (big_gpu ? 0.838 : 0.726);
-  const double c_moe = (use_eco ? 29.44 : (big_gpu ? 2.59 : 4.39)) / lane_div;
   const double c_draft = has_draft_cost
       ? ((use_eco ? 0.38 : (big_gpu ? 0.17 : 0.22)) / double(active_lanes > 0 ? active_lanes : 1))
       : 0.0;
-
-  double best_rate = 1.0 / ((use_eco ? 0.0 : c_draft) + c0 + c_moe * (1.0 - 120.0 / 128.0));
-  size_t best_k = 0;
-  double cum_p = 1.0;
-  double exp_tok = 1.0;
-  double miss = 120.0 / 128.0;
-  for (size_t k = 0; k < dp.size(); k++) {
-    const double pk = std::min(1.0, std::max(0.0, double(dp[k]) * scale));
-    cum_p *= pk;
-    exp_tok += cum_p;
-    miss *= (120.0 / 128.0);
-    const double rate = exp_tok / (c_draft + c0 + c_moe * (1.0 - miss));
-    if (rate > best_rate) {
-      best_rate = rate;
-      best_k = k + 1;
-    }
-  }
-  return best_k;
+  const dankattn::spec::MoECostModel cm{
+      .k_miss = 120.0 / 128.0,
+      .c0 = use_eco ? 1.55 : (big_gpu ? 0.838 : 0.726),
+      .c_moe = (use_eco ? 29.44 : (big_gpu ? 2.59 : 4.39)) / lane_div,
+      .c_draft = c_draft,
+      .c_draft_k0 = use_eco ? 0.0 : c_draft,
+  };
+  return dankattn::spec::select_draft_k(dp, dp.size(), cm, scale);
 }
 
 // EMA-gated 3-gram context-lookup merge (ported from hy4/spec.inc) unified with fan-out-aware draft selection.
@@ -174,12 +163,7 @@ inline std::vector<uint32_t> lookup_merge(const dankattn::lookup::Lookup& lk, co
 
 inline void lookup_update(dankattn::lookup::Lookup& lk, const LookupProp& lp, uint32_t accepted) {
   if (!lookup_merge_enabled() || lp.src.empty()) return;
-  const uint32_t n = uint32_t(lp.src.size());
-  for (uint32_t i = 0; i < n && i <= accepted; i++) {
-    if (lp.src[i] != 1u) continue;
-    double& r = lk.rate[dankattn::lookup::Lookup::bucket(lp.clen[i])];
-    r = 0.9 * r + 0.1 * (i < accepted ? 1.0 : 0.0);
-  }
+  dankattn::spec::update_lookup_ema(lk.rate, lp.src, lp.clen, accepted, dankattn::lookup::Lookup::bucket, [](bool) {});
 }
 
 constexpr uint32_t MAXM = 16;   // rows per decode / verify step (mm2)

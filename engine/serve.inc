@@ -33,6 +33,7 @@
 // Thinking budget: the reply starts inside a thinking block; after `budget` thinking tokens without the
 // end-of-thinking token, the `force` tokens (the front end's closing text) are fed and emitted in place of
 // the model's next tokens, and the answer follows.
+#include "core/config.h"
 #include "core/scheduler.h"
 
 namespace serve {
@@ -580,7 +581,7 @@ struct Server {
       put(q.rid, t);
       flush();
     };
-    static const bool exact_spec = !(getenv("DANKATTN_EXACT_SPEC") && atoi(getenv("DANKATTN_EXACT_SPEC")) == 0);
+    static const bool exact_spec = dankattn::CommonConfig::load(nullptr).spec_constrained;
     try {
     if ((q.flags & EXACT_FLAGS) && exact_spec && (q.flags & 1) && m.has_df2) {
       ServeHook hook(inbox_state(), q, m);
