@@ -6,7 +6,7 @@ split, <tool_call:opensource> tool parsing, and user stop sequences.
 
   python3 server/hy4_server.py --pack ./pack-g64-gptq-v3 --port 8341
 """
-import argparse, asyncio, json, os, re, struct, sys, time, uuid
+import argparse, asyncio, itertools, json, os, re, struct, sys, time, uuid
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
@@ -23,6 +23,7 @@ from engine_frontend import (
     register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image
+from parallel_2d import register_2d_routes
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -117,7 +118,17 @@ def _hy4_lanes():
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
-register_common_routes(app, eng, args.model_id, args.cap, _hy4_lanes, render, tok)
+_gids = itertools.count(1)
+_HAS_VISION = os.path.exists(os.path.join(args.pack, "vision", "manifest.json")) or os.path.exists(os.path.join(args.pack, "vit.bin"))
+register_common_routes(
+    app, eng, args.model_id, args.cap, _hy4_lanes, render, tok,
+    extra_model_fields={"capabilities": {"synchronized_start": _hy4_lanes() > 1, "max_group": _hy4_lanes(), "vision": _HAS_VISION, "parallel_2d": True}},
+)
+register_2d_routes(
+    app, eng, tok, lambda body: (splicer.splice(render(body)), render(body).endswith(THINK_OPEN)),
+    lambda: next(_gids), _hy4_lanes, args.model_id,
+    think_end=THINK_END, no_spec=args.no_spec, think_close=THINK_CLOSE, stop_markers=(HY_END, THINK_OPEN),
+)
 
 
 @app.post("/v1/chat/completions")

@@ -232,7 +232,11 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
       for (auto it = in.queue.begin(); it != in.queue.end();) {
         ReqP c = *it;
         if (c->cancel.load()) { in.live.erase(c->rid); in.mask_q.erase(c->rid); it = in.queue.erase(it); continue; }
-        if (c->flags & 2u) { drop_req(in, it, "ernie55: fanout groups (flags & 2) are not supported"); continue; }
+        if ((c->flags & 2u) != 0u && c->grp1 > m.slots_.size()) {
+          drop_req(in, it, "ernie55: group size " + std::to_string(c->grp1) + " exceeds " +
+                           std::to_string(m.slots_.size()) + " lanes");
+          continue;
+        }
         if (c->flags & 32u) { drop_req(in, it, "ERNIE-5.5 text engine does not support vision inputs"); continue; }
         if (c->ids.empty()) { drop_req(in, it, "empty prompt"); continue; }
         if (const std::string why = dankattn::proto::bad_token_ids(*c, m.vocab); !why.empty()) { drop_req(in, it, why); continue; }

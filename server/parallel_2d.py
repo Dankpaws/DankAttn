@@ -119,7 +119,8 @@ def _stitch_code(code: str, holes: list[dict], filled: dict[str, str]) -> str:
 
 
 def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, model_id,
-                       think_end=None, no_spec=False):
+                       think_end=None, no_spec=False, think_close="</think>",
+                       stop_markers=("<|im_end|>", "<|endoftext|>"), use_group=True):
     """Attach /v1/infill and /v1/parallel routes to the FastAPI app."""
 
     async def _run_group_stream(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
@@ -129,7 +130,7 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
         loop = asyncio.get_running_loop()
         merged_q: asyncio.Queue = asyncio.Queue()
         splitters = [
-            Splitter(tok, thinkings[i], "</think>", ("<|im_end|>", "<|endoftext|>"), think_close_id=think_end)
+            Splitter(tok, thinkings[i], think_close, stop_markers, think_close_id=think_end)
             for i in range(K)
         ]
         gid = next_gid_fn()
@@ -144,7 +145,7 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
         def _submit_all():
             out_ids = []
             for idx in range(K):
-                grp = (gid, K, idx) if K > 1 else None
+                grp = (gid, K, idx) if (use_group and K > 1) else None
                 eid = eng.submit(
                     prompts_ids[idx], max_new, not no_spec, temp, top_p, top_k,
                     (seed + idx) & ((1 << 64) - 1), make_cb(idx), group=grp,

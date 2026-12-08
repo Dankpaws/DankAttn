@@ -217,8 +217,9 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
           it = in.queue.erase(it);
           continue;
         }
-        if (cand->flags & 2) {
-          error(cand->rid, "hy4: fanout groups (flags & 2) are not supported");
+        if ((cand->flags & 2u) != 0u && cand->grp1 > m.slots_.size()) {
+          error(cand->rid, "hy4: group size " + std::to_string(cand->grp1) + " exceeds " +
+                           std::to_string(m.slots_.size()) + " lanes");
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
           it = in.queue.erase(it);

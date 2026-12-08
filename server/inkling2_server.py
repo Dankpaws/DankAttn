@@ -8,7 +8,7 @@ tokens: <|message_model|>[name]<|content_thinking|> -> reasoning_content, <|cont
 
   python3 server/inkling2_server.py --pack ./pack-inkling2-mini-w8 --port 8342
 """
-import argparse, asyncio, json, os, re, struct, sys, time, uuid
+import argparse, asyncio, itertools, json, os, re, struct, sys, time, uuid
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
@@ -26,6 +26,7 @@ from engine_frontend import (
     normalize_messages, num, parse_chat_params, parse_prediction, payload_too_large, register_common_routes, safe_template_kwargs,
     unavailable,
 )
+from parallel_2d import register_2d_routes
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -187,7 +188,17 @@ class InkParser:
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
-register_common_routes(app, eng, args.model_id, args.cap, lambda: args.lanes, render, tok)
+_gids = itertools.count(1)
+register_common_routes(
+    app, eng, args.model_id, args.cap, lambda: args.lanes, render, tok,
+    extra_model_fields={"capabilities": {"synchronized_start": args.lanes > 1, "max_group": args.lanes, "vision": False, "parallel_2d": True}},
+)
+register_2d_routes(
+    app, eng, tok, lambda body: (splicer.splice(render(body)), False),
+    lambda: next(_gids), lambda: args.lanes, args.model_id,
+    think_end=None, no_spec=args.no_spec, think_close=None,
+    stop_markers=("<|content_model_end_sampling|>", "<|end_message|>"), use_group=False,
+)
 
 _FPR_ALIAS_RE = re.compile(r":(\d+)x-(select|genselect|synth|fast)$")
 _BOXED_RE = re.compile(r"\\boxed\{([^}]*)\}")

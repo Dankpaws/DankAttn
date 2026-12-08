@@ -7,7 +7,7 @@ uses vendored server/ernie_chat/ (from Baidu's official encoding_ernie.py and de
 
   python3 server/ernie55_server.py --pack ~/pack-ernie55-w2-gptq --port 8343
 """
-import argparse, asyncio, json, os, re, struct, sys, threading, time, uuid
+import argparse, asyncio, itertools, json, os, re, struct, sys, threading, time, uuid
 from types import SimpleNamespace
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +24,7 @@ from engine_frontend import (
     is_prediction_workset, json_body, normalize_messages, parse_chat_params, parse_prediction, payload_too_large,
     register_common_routes, run_chat_completion, unavailable,
 )
+from parallel_2d import register_2d_routes
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True)
@@ -389,7 +390,20 @@ class _CommonTokShim:
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
-register_common_routes(app, eng, args.model_id, args.cap, lambda: 1 + SIDE_LANES, render, _CommonTokShim())
+_gids = itertools.count(1)
+register_common_routes(
+    app, eng, args.model_id, args.cap, lambda: 1 + SIDE_LANES, render, _CommonTokShim(),
+    extra_model_fields={"capabilities": {"synchronized_start": SIDE_LANES > 0, "max_group": 1 + SIDE_LANES, "vision": False, "parallel_2d": True}},
+)
+def _ernie_encode_2d(body):
+    rendered = render(body)
+    ids = splicer.splice(rendered)
+    thinking = bool(rendered.generation_prefix) and rendered.generation_prefix[-1].text.endswith(THINK_OPEN)
+    return ids, thinking
+register_2d_routes(
+    app, eng, tok, _ernie_encode_2d, lambda: next(_gids), lambda: 1 + SIDE_LANES, args.model_id,
+    think_end=THINK_END, no_spec=args.no_spec, think_close=THINK_CLOSE, stop_markers=(IM_END, THINK_OPEN),
+)
 
 
 @app.post("/v1/chat/completions")
