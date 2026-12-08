@@ -81,7 +81,7 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
 
   bool save(qwen::Model& m, const std::string& protect = "", bool async = false) {
     if (!on || m.pos < PC_MIN || !m.vspans.empty()) return false;
-    m.sync_copies();
+    if (m.mtl4 && m.mtl4->enabled) m.mtl4->wait_copies();
     return AsyncCache::start_save(
         m.pos, m.history, m.prefix_bytes(m.pos), protect, async, notify_inbox,
         [&m](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
@@ -92,7 +92,7 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
 
   bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async = false) {
     if (!on || path.empty()) return false;
-    m.sync_copies();
+    if (m.mtl4 && m.mtl4->enabled) m.mtl4->wait_copies();
     last_load_ms = 0.0;
     last_load_pos = 0;
     return AsyncCache::start_load(
@@ -1128,10 +1128,10 @@ struct Server {
         admit(q, uint32_t(k));
       }
       // poll background slot-0 SSD prefix cache I/O so lanes never stall
-      pcache().poll_save();
-      if (pcache().poll_load()) pcache().finish_load();
+      if (!pcache().saving.load() && pcache().save_th.joinable()) pcache().wait_save();
+      if (!pcache().loading.load() && pcache().load_th.joinable()) pcache().finish_load();
       // a slot request runs on slot 0 while cooperatively yielding between rounds to admit/step pool lanes
-      if (!slot_q.empty() && !pcache().saving() && !pcache().loading()) {
+      if (!slot_q.empty() && !pcache().saving.load() && !pcache().loading.load()) {
         auto q = slot_q.front();
         // If pool lanes are running and slot 0 needs an SSD pcache save/load, run it asynchronously
         // while lanes keep decoding instead of blocking the pool loop.

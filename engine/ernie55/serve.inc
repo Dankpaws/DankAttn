@@ -413,7 +413,7 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
         m.truncate(p0 + 1u + acc);
         index_new(m, a, from);
         if (a.burst_prop > 0) {
-          a.burst.record_prediction_verify(a.burst_m, a.burst_prop, emitted);
+          a.burst.record_prediction_verify(a.burst_m, a.burst_prop, acc);
           a.burst_prop = 0;
         }
         if (!drafts.empty()) {
@@ -504,14 +504,18 @@ static int run(ernie55::Model& m) {
   std::vector<bool> busy(m.slots_.size(), false);
 
   for (;;) {
-    if (pcache().poll_save()) busy[0] = false;
-    if (pcache().poll_load()) {
-      pcache().finish_load(m);
-      busy[0] = false;
+    if (busy[0] && !pcache().saving.load() && !pcache().loading.load()) {
+      bool slot0_active = false;
+      for (const auto& a : active) if (a.slot == 0) { slot0_active = true; break; }
+      if (!slot0_active) {
+        if (pcache().save_th.joinable()) pcache().wait_save();
+        if (pcache().load_th.joinable()) pcache().finish_load(m);
+        busy[0] = false;
+      }
     }
     admit_requests(m, active, busy);
     if (active.empty()) {
-      if (!in.wait_for_work([&] { return !pcache().saving() && !pcache().loading(); })) break;
+      if (!in.wait_for_work([&] { return !pcache().saving.load() && !pcache().loading.load(); })) break;
       continue;
     }
     @autoreleasepool {
