@@ -228,6 +228,107 @@ kernel void hc_pre_pf(device float* h [[buffer(0)]], device const float* o [[buf
   }
 }
 
+// Fused prefill hc_pre_pf + GS=128 int8 frag quantization (writes hn + x_i8 + x_sc directly,
+// skipping the 67 MB hnf DRAM write and the standalone frag_q8 dispatch for mm.dn).
+// Requires (a.H % 128 == 0) && a.H <= HC_HMAX && HCT == 256 (8 simdgroups x 32 lanes x float4 = 1024 floats/iter).
+kernel void hc_pre_pf_q8(device float* h [[buffer(0)]], device const float* o [[buffer(1)]],
+                         device const float* ydn [[buffer(2)]], device const float* w [[buffer(3)]],
+                         device float* hn [[buffer(4)]], device uint* x_i8 [[buffer(5)]],
+                         constant HcArgs& a [[buffer(6)]],
+                         device const float* yd [[buffer(7)]], device const float* ysh [[buffer(8)]],
+                         device const uint* topi [[buffer(9)]], device const float* topw [[buffer(10)]],
+                         device const uint* slot_of [[buffer(11)]], device const float* sgate [[buffer(12)]],
+                         device float* x_sc [[buffer(13)]],
+                         uint3 g3 [[threadgroup_position_in_grid]],
+                         ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float tmp[32];
+  threadgroup uint sl[16];
+  threadgroup float wt[16];
+  const uint row = g3.x, W = a.H * a.HC, G = W >> 7;
+  constexpr uint JMAX4 = (HC_HMAX / 4u + 255u) / 256u;
+  const uint H4 = a.H >> 2;
+  float4 oc4[JMAX4];
+  if (a.inject) {
+    float sgt = 0.0f;
+    if (a.inject >= 2) {
+      if (tid < a.topk) {
+        const uint id = topi[row * a.topk + tid];
+        uint rank = 0;
+        for (uint q = 0; q < a.topk; q++) rank += topi[row * a.topk + q] < id ? 1u : 0u;
+        sl[rank] = slot_of[row * a.topk + tid];
+        wt[rank] = topw[row * a.topk + tid];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      sgt = sgate[row];
+    }
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < JMAX4; j++) {
+      const uint c4 = (j * 8u + sg) * 32u + lane;
+      if (c4 < H4) {
+        const uint c = c4 << 2;
+        if (a.inject == 1) {
+          oc4[j] = *(device const float4*)(o + size_t(row) * a.H + c);
+        } else if (a.inject == 2) {
+          float4 acc = float4(0.0f);
+          for (uint q = 0; q < a.topk; q++)
+            acc += *(device const float4*)(yd + (size_t(sl[q]) * a.M + row) * a.H + c) * wt[q];
+          oc4[j] = acc + sgt * *(device const float4*)(ysh + size_t(row) * a.H + c);
+        } else {
+          float4 acc = float4(0.0f);
+          for (uint q = 0; q < a.topk; q++)
+            acc += *(device const float4*)(yd + size_t(sl[q]) * a.H + c) * wt[q];
+          oc4[j] = acc + sgt * *(device const float4*)(ysh + size_t(row) * a.H + c);
+        }
+      }
+    }
+  }
+  const uint G_stream = a.H >> 7;
+  for (uint s = 0; s < a.HC; s++) {
+    device float* hr = h + size_t(row) * W + s * a.H;
+    const float iv = a.inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
+    float4 v4[JMAX4];
+    float ss = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < JMAX4; j++) {
+      const uint c4 = (j * 8u + sg) * 32u + lane;
+      if (c4 < H4) {
+        const uint c = c4 << 2;
+        float4 x = *(device const float4*)(hr + c);
+        if (a.inject) {
+          x = fma(oc4[j], iv, x);
+          *(device float4*)(hr + c) = x;
+        }
+        v4[j] = x;
+        ss = fma(x.x, x.x, fma(x.y, x.y, fma(x.z, x.z, fma(x.w, x.w, ss))));
+      }
+    }
+    const float inv = rsqrt(tg_sum(ss, tmp, sg, lane, 8u) / float(a.H) + EPS);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < JMAX4; j++) {
+      const uint c4 = (j * 8u + sg) * 32u + lane;
+      if (c4 < H4) {
+        const uint c = c4 << 2, e = s * a.H + c;
+        const float4 w4 = *(device const float4*)(w + e);
+        const float4 y4 = v4[j] * inv * (float4(1.0f) + w4);
+        *(device float4*)(hn + size_t(row) * W + e) = y4;
+        // Exact GS=128 per-simdgroup int8 quantization straight to x_i8 + x_sc
+        const float4 yb = float4(bfloat4(bfloat(y4.x), bfloat(y4.y), bfloat(y4.z), bfloat(y4.w)));
+        const float lm = max(max(fabs(yb.x), fabs(yb.y)), max(fabs(yb.z), fabs(yb.w)));
+        const float amax = simd_max(lm);
+        const float qinv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        if (lane == 0u) x_sc[size_t(row) * G + s * G_stream + j * 8u + sg] = amax * (1.0f / 127.0f);
+        const char4 c4q = char4(
+            int8_t(clamp(rint(yb.x * qinv), -127.0f, 127.0f)),
+            int8_t(clamp(rint(yb.y * qinv), -127.0f, 127.0f)),
+            int8_t(clamp(rint(yb.z * qinv), -127.0f, 127.0f)),
+            int8_t(clamp(rint(yb.w * qinv), -127.0f, 127.0f)));
+        x_i8[frag_off(row, e, W) >> 2] = as_type<uint>(c4q);
+      }
+    }
+  }
+}
+
 struct MidArgs {
   uint M, split, N;  // y partials [split][M][N]
   uint R, HC;        // low rank, streams; y[0:R] down, y[R:R+HC] inject

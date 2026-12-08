@@ -185,7 +185,7 @@ struct Model {
   Raw mix_norm, embed;
   NgramTable* ngram = nullptr;
   // kernels
-  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_mid, k_hc_mix, k_gdn, k_gdn_acc = nil,
+  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_pre_pf_q8 = nil, k_hc_mid, k_hc_mix, k_gdn, k_gdn_acc = nil,
       k_embed, k_argmax, k_route, k_plan, k_act, k_comb, k_attn_prep, k_attn_blocks, k_qsa, k_attn_rows,
       k_ple_gate, k_ple_conv, k_ple_conv_acc = nil;
   // scratch
@@ -236,6 +236,7 @@ struct Model {
   id<MTLBuffer> x_i8, x_sc;
   uint32_t mmp_min = 512;
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
+  bool hnf_q8_ready = false;  // true when hc_pre_pf_q8 already populated x_i8/x_sc for the next mm.dn
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read
   // pf (the weights of an upcoming bandwidth-bound op), pf_mb bytes each (0 disables)
   struct Pf { id<MTLBuffer> b = nil; size_t off = 0, bytes = 0; } pf;

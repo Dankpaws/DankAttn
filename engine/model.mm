@@ -459,6 +459,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
     if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
     k_hc_pre_pf = C.pipe(ops, "hc_pre_pf", hd_pf);
+    if (attn_mma && (H % 128u) == 0u) k_hc_pre_pf_q8 = C.pipe(ops, "hc_pre_pf_q8", hd_pf);
   }
   k_hc_mid = C.pipe(ops, "hc_mid");
   k_hc_mix = C.pipe(ops, "hc_mix");
@@ -955,7 +956,9 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
     const bool use_i8 = pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
-    if (use_i8) {
+    const bool skip_q8 = use_i8 && hnf_q8_ready && (X == hnf) && (w.gs == 128);
+    hnf_q8_ready = false;
+    if (use_i8 && !skip_q8) {
       struct { uint32_t M, K; } qa{M, w.K};
       id<MTLComputeCommandEncoder> qe = rc.op("frag_q8", barrier);
       [qe setComputePipelineState:k_frag_q8[w.gs == 64]];
@@ -965,7 +968,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
       [qe setBytes:&qa length:sizeof qa atIndex:3];
       [qe dispatchThreadgroups:MTLSizeMake(w.K / w.gs, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
-    id<MTLComputeCommandEncoder> e = rc.op(tag, use_i8 ? true : barrier);
+    id<MTLComputeCommandEncoder> e = rc.op(tag, (use_i8 && !skip_q8) ? true : barrier);
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
     id<MTLComputePipelineState> mp = (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
     [e setComputePipelineState:mp];
@@ -1149,17 +1152,23 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
 }
 
 void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes) {
+  static const bool hc_q8_on = !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
+  static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
+  static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
   const bool pf_hct = (M > MAXM);
+  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && M >= mmp_min && pf_fast && pf_i8 &&
+                       fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
+                       mix_dn.gs == 128;
   const uint32_t nt = pf_hct ? 256u : hct;
   HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
   id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
-  [e setComputePipelineState:(pf_hct ? k_hc_pre_pf : k_hc_pre)];
+  [e setComputePipelineState:(fuse_q8 ? k_hc_pre_pf_q8 : pf_hct ? k_hc_pre_pf : k_hc_pre)];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:(o ? o : h) offset:0 atIndex:1];
   [e setBuffer:ydn offset:0 atIndex:2];
   [e setBuffer:norm.b offset:norm.off atIndex:3];
   [e setBuffer:hn offset:0 atIndex:4];
-  [e setBuffer:hnf offset:0 atIndex:5];
+  [e setBuffer:(fuse_q8 ? x_i8 : hnf) offset:0 atIndex:5];
   [e setBytes:&ha length:sizeof ha atIndex:6];
   [e setBuffer:yd offset:0 atIndex:7];
   [e setBuffer:ysh offset:0 atIndex:8];
@@ -1167,6 +1176,8 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
   [e setBuffer:topw offset:0 atIndex:10];
   [e setBuffer:(inject == 3 ? assign_pos : slot_of) offset:0 atIndex:11];
   [e setBuffer:sgate offset:0 atIndex:12];
+  if (fuse_q8) [e setBuffer:x_sc offset:0 atIndex:13];
+  hnf_q8_ready = fuse_q8;
   if (pf_hct) {
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
   } else {
