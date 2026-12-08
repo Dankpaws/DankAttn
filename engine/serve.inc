@@ -315,6 +315,7 @@ struct Server {
     uint32_t lane = 0, x = 0, n = 0, max_new = 0, reused = 0, steps = 0, forked = 0;
     float pre_ms = 0, fork_ms = 0;
     bool spec = false;  // admitted with the MTP pass: may run joint speculation rounds
+    bool exact = false; // constrained / logprobs / penalties (EXACT_FLAGS)
     bool looped = false;
     std::vector<uint32_t> pf_rest;  // remaining prompt tokens for interleaved chunked prefill
     bool prefilling() const { return !pf_rest.empty(); }
@@ -392,7 +393,6 @@ struct Server {
   // crowded: other lone requests are already waiting, so this one would queue behind them on a slot
   bool to_lane(const Req& q, bool crowded) const {
     if (!pool || lanes.empty() || !fits_lane(q)) return false;
-    if (q.flags & EXACT_FLAGS) return false;  // exact_run is a slot path
     if (!q.imgs.empty()) return false;        // image rows prefill on a slot (forward), not in joint steps
     if (!in_slot) for (auto& s : slots) if (extends(*s, q)) return false;
     if (lane_of(q) >= 0 || !runs.empty() || crowded) return true;
@@ -474,7 +474,7 @@ struct Server {
     std::vector<uint32_t> x(NL, 0);
     std::vector<std::vector<uint32_t>> acc(NL), out(NL);
     for (auto& r : runs) {
-      if (r->prefilling()) continue;
+      if (r->prefilling() || r->exact) continue;
       by[r->lane] = r.get(); live[r->lane] = true; x[r->lane] = r->x; acc[r->lane] = r->acc;
     }
     // keep the round's tokens up to and including the first that ends the run or spends the budget
@@ -493,7 +493,7 @@ struct Server {
       std::lock_guard<std::mutex> g(out_mu);
       for (auto& rp : runs) {
         Run& r = *rp;
-        if (r.prefilling()) continue;
+        if (r.prefilling() || r.exact) continue;
         const auto& o = out[r.lane];
         r.rounds++;
         r.steps++;
@@ -553,7 +553,8 @@ struct Server {
       r->fork_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tf).count();
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
-    r->spec = lane_spec && m.has_mtp && (q->flags & 1);
+    r->exact = (q->flags & EXACT_FLAGS) != 0u;
+    r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
     r->reused = resume_to(m, head);
     const size_t rem = q->ids.size() - m.pos;
@@ -563,6 +564,17 @@ struct Server {
       r->pf_rest.assign(q->ids.begin() + m.pos, q->ids.end());
       lane_used[k] = ++tick;
       runs.push_back(std::move(r));
+      return;
+    }
+    if (r->exact) {
+      if (m.pos < head.size()) m.feed(std::vector<uint32_t>(head.begin() + m.pos, head.end()), false, &st);
+      m.mtp_synced = m.df2_synced = false;
+      double gms = 0;
+      m.step({q->ids.back()}, &gms);
+      r->pre_ms = float(st.prefill_ms + gms);
+      lane_used[k] = ++tick;
+      if (exact_sample_and_emit(*r, 0u)) runs.push_back(std::move(r));
+      else finish_run(*r);
       return;
     }
     if (r->spec) {
@@ -587,6 +599,76 @@ struct Server {
     if (on) runs.push_back(std::move(r));
     else finish_run(*r);
   }
+  // Sample the current logits row on an exact (constrained/logprobs/penalties) pool lane and emit it.
+  // Returns true while the run remains active, false when finished/cancelled.
+  bool exact_sample_and_emit(Run& r, size_t logits_off) {
+    qwen::Model& m = *lanes[r.lane];
+    auto emit_e = [&](uint32_t t) -> bool {
+      {
+        std::lock_guard<std::mutex> g(out_mu);
+        put(r.q->rid, t);
+      }
+      if (r.q->cancel || is_stop(r, t)) return true;
+      r.n++;
+      if (r.guard.push(t, loop_guard_lim)) { r.looped = true; return true; }
+      return r.n >= r.max_new || m.pos + 2 >= m.cap;
+    };
+    auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {
+      for (size_t i = 0; i < f.size(); i += qwen::MP) {
+        std::vector<uint32_t> c(f.begin() + long(i), f.begin() + long(std::min(f.size(), i + qwen::MP)));
+        m.step(c);
+        if (i + qwen::MP >= f.size()) return (c.size() > qwen::MAXM ? 0u : c.size() - 1u) * size_t(m.vocab) * 4u;
+      }
+      return 0u;
+    };
+    uint32_t tok = 0;
+    if (!dankattn::sched::sample_or_jump_forward_gpu(inbox_state(), *r.q, gpu_sampler(), m.C, m.logits, logits_off,
+                                                     m.vocab, 0.0f, m.pos, tok, emit_e, feed_ff, m.mtl4)) {
+      std::lock_guard<std::mutex> g(out_mu);
+      flush();
+      return false;
+    }
+    r.x = tok;
+    const bool stop = emit_e(tok);
+    {
+      std::lock_guard<std::mutex> g(out_mu);
+      flush();
+    }
+    return !stop;
+  }
+  bool exact_lane_step(Run& r) {
+    qwen::Model& m = *lanes[r.lane];
+    m.step({r.x});
+    r.steps++;
+    return exact_sample_and_emit(r, 0u);
+  }
+  void step_pool_lanes() {
+    if (runs.empty()) return;
+    prefill_one_chunk();
+    // 1) Step any exact (constrained/logprobs/penalties) decoding lanes individually
+    for (size_t i = 0; i < runs.size();) {
+      if (!runs[i]->prefilling() && runs[i]->exact) {
+        if (!exact_lane_step(*runs[i])) {
+          finish_run(*runs[i]);
+          runs.erase(runs.begin() + long(i));
+          continue;
+        }
+      }
+      i++;
+    }
+    // 2) Step remaining normal decoding lanes jointly
+    size_t n_dec = 0;
+    bool all_spec = true;
+    for (auto& r : runs) {
+      if (r->prefilling() || r->exact) continue;
+      n_dec++;
+      if (!r->spec || !r->force.empty()) all_spec = false;
+    }
+    if (n_dec > 0) {
+      if (lane_spec && all_spec && n_dec * 2 <= qwen::MAXM) spec_step();
+      else pool_step();
+    }
+  }
   // Advance one prefilling lane by one adaptive chunk; emits its first token once its prompt finishes.
   void prefill_one_chunk() {
     auto it = std::find_if(runs.begin(), runs.end(), [](const auto& rp) { return rp->prefilling(); });
@@ -606,6 +688,18 @@ struct Server {
     qwen::Model& m = *lanes[r.lane];
     set_sampling(m, *r.q);
     qwen::SpecStats st;
+    if (r.exact && r.pf_rest.empty()) {
+      if (chunk.size() > 1) m.feed(std::vector<uint32_t>(chunk.begin(), chunk.end() - 1), false, &st);
+      m.mtp_synced = m.df2_synced = false;
+      double gms = 0;
+      m.step({chunk.back()}, &gms);
+      r.pre_ms += float(st.prefill_ms + gms);
+      if (!exact_sample_and_emit(r, 0u)) {
+        finish_run(r);
+        runs.erase(it);
+      }
+      return;
+    }
     const uint32_t last = m.feed(chunk, r.spec, &st);
     r.pre_ms += float(st.prefill_ms);
     if (r.pf_rest.empty()) {
@@ -632,7 +726,7 @@ struct Server {
     std::vector<std::vector<uint32_t>> tk;
     std::vector<size_t> dec_i;
     for (size_t j = 0; j < runs.size(); j++) {
-      if (runs[j]->prefilling()) continue;
+      if (runs[j]->prefilling() || runs[j]->exact) continue;
       dec_i.push_back(j);
       act.push_back(lanes[runs[j]->lane].get());
       tk.push_back({runs[j]->x});
@@ -1093,20 +1187,7 @@ struct Server {
               it = lane_q.erase(it);
               admit(rq, uint32_t(k));
             }
-            if (!runs.empty()) {
-              prefill_one_chunk();
-              size_t n_dec = 0;
-              bool all_spec = true;
-              for (auto& r : runs) {
-                if (r->prefilling()) continue;
-                n_dec++;
-                if (!r->spec || !r->force.empty()) all_spec = false;
-              }
-              if (n_dec > 0) {
-                if (lane_spec && all_spec && n_dec * 2 <= qwen::MAXM) spec_step();
-                else pool_step();
-              }
-            }
+            step_pool_lanes();
           };
           struct YieldGuard {
             Server& s;
@@ -1122,20 +1203,7 @@ struct Server {
         }
         continue;
       }
-      if (!runs.empty()) {
-        prefill_one_chunk();
-        size_t n_dec = 0;
-        bool all_spec = true;
-        for (auto& r : runs) {
-          if (r->prefilling()) continue;
-          n_dec++;
-          if (!r->spec || !r->force.empty()) all_spec = false;
-        }
-        if (n_dec > 0) {
-          if (lane_spec && all_spec && n_dec * 2 <= qwen::MAXM) spec_step();
-          else pool_step();
-        }
-      }
+      step_pool_lanes();
       const auto now = std::chrono::steady_clock::now();
       for (auto it = pending.begin(); it != pending.end();) {
         auto& m = it->second;
