@@ -42,6 +42,16 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 
 **Qwen4-35B-A3B** is the recommended starting point: `qwen4-35b` (W4) runs on 32 GB+ Macs, `qwen4-35b-w8` on 64 GB+. Both ship with the 11.9 GiB SSD-resident 4-bit PLE n-gram table, native MTP, the `RadixArk/Qwen4-35B-A3B-Dflash2` overlay drafter and a restricted draft vocabulary head (32K tokens on W4, 64K on W8); native **1M context** fits on 96 GB Macs. Dense `qwen4` remains synthetic-only until dense checkpoints ship.
 
+## Hardware
+
+Only what has actually been checked is listed. Every merge to `main` passes the exactness gate on the M5 Ultra; other rows come from contributors' runs and name the commit and date they were checked on.
+
+| Mac                 | Status                                                                                       | Evidence                     |
+| :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------- |
+| M5 Ultra            | Gated on every merge                                                                         | `studio-gate` runs           |
+| M4 Max              | **Qwen4 gives wrong output today.** A startup check and an opt-in M4 path are in review (#12, #13) | M4 Max, 2026-12-09 (#11)     |
+| Anything else       | Untested. Reports are welcome through the bug template                                       |                              |
+
 ## Get started
 
 You need an Apple Silicon Mac with Metal 4 and the Xcode Command Line Tools.

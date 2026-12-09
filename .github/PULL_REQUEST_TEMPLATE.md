@@ -9,6 +9,9 @@
 - [ ] New model architecture (isolated under `engine/<arch>/` and `<arch>/`)
 - [ ] Server / tooling / docs
 
+## Cost
+<!-- What does this add to every future change? New paths through shared code, new env flags (and how each one goes away: promoted to default, or deleted), new files outside your module. "None" is a fine answer. -->
+
 ## Test Environment (Required)
 - **Hardware:** <!-- e.g., Mac Studio M5 Ultra 96 GB / MacBook Pro M4 Max 36 GB -->
 - **macOS / Xcode CLT:** <!-- e.g., macOS 26.x -->
