@@ -26,6 +26,7 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
   dim = [j[@"dim"] unsignedIntValue];
   group = [j[@"group"] unsignedIntValue];
   eos = [j[@"eos"] unsignedIntValue];
+  bits = j[@"bits"] ? [j[@"bits"] unsignedIntValue] : 4u;
   for (NSNumber* n in j[@"head_sizes"]) head_size.push_back([n longLongValue]);
   for (NSNumber* n in j[@"head_offsets"]) head_off.push_back([n longLongValue]);
   for (NSNumber* n in j[@"mult"]) mult.push_back([n longLongValue]);
@@ -46,8 +47,10 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
       maps[f] = (const uint8_t*)m;
     }
     const uint8_t* base = maps[f];
-    Shard sh{base + [s[@"w"] unsignedLongLongValue], base + [s[@"s"] unsignedLongLongValue],
-             base + [s[@"b"] unsignedLongLongValue], [s[@"rows"] unsignedLongLongValue]};
+    Shard sh{base + [s[@"w"] unsignedLongLongValue],
+             bits == 16 ? nullptr : base + [s[@"s"] unsignedLongLongValue],
+             bits == 16 ? nullptr : base + [s[@"b"] unsignedLongLongValue],
+             [s[@"rows"] unsignedLongLongValue]};
     shards.push_back(sh);
   }
   rows_per_shard = shards[0].rows;
@@ -151,6 +154,7 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
   // costs syscalls (warm 8K prefill: first-chunk fetch 30-40 ms with it, 4 ms without, measured 2026-12-04).
   static const int willneed_mode = getenv("DANKATTN_NG_WILLNEED") ? atoi(getenv("DANKATTN_NG_WILLNEED")) : 1;
   bool willneed = willneed_mode != 0;
+  const size_t row_bytes = (bits == 16) ? (size_t(dim) * 2u) : (size_t(words) * 4u);
   if (willneed_mode == 1) {
     const uintptr_t pg = uintptr_t(getpagesize());
     const size_t step = std::max<size_t>(1, misses.size() / 64);
@@ -159,32 +163,31 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
       const uint64_t row = rowid[misses[k]];
       const Shard& S = shards[row / rows_per_shard];
       char v = 0;
-      if (mincore((void*)(uintptr_t(S.w + (row % rows_per_shard) * words * 4) & ~(pg - 1)), pg, &v) == 0 && (v & MINCORE_INCORE))
+      if (mincore((void*)(uintptr_t(S.w + (row % rows_per_shard) * row_bytes) & ~(pg - 1)), pg, &v) == 0 && (v & MINCORE_INCORE))
         resident++;
     }
     willneed = resident * 10 < probed * 9;
   }
   if (willneed) {
-    // One madvise per distinct page, issued from parallel workers: a 2,048-row prefill chunk misses ~32K rows,
-    // and ~98K serial syscalls cost 25-30 ms even with every page resident (measured 2026-12-04, M5 Ultra), on
-    // the first chunk's critical path. Pages are deduplicated within a block (sorted), which removes most of the
-    // scale/bias pages (a 16 KB page holds ~1,600 rows' scales).
     const uintptr_t pg = uintptr_t(getpagesize());
     const size_t NM = misses.size();
     constexpr size_t MB = 1024;
     const Shard* sh = shards.data();
     const uint64_t rps = rows_per_shard;
     const size_t* mq = misses.data();
+    const uint32_t nb_bits = bits;
     auto advise = ^(size_t b) {
       std::vector<uintptr_t> pages;
-      pages.reserve(MB * 3);
+      pages.reserve(MB * (nb_bits == 16 ? 1 : 3));
       for (size_t k = b * MB, e = std::min(NM, k + MB); k < e; k++) {
         const uint64_t row = rid[mq[k]];
         const Shard& S = sh[row / rps];
         const uint64_t o = row % rps;
-        pages.push_back(uintptr_t(S.w + o * words * 4) & ~(pg - 1));
-        pages.push_back(uintptr_t(S.s + o * groups * 2) & ~(pg - 1));
-        pages.push_back(uintptr_t(S.b + o * groups * 2) & ~(pg - 1));
+        pages.push_back(uintptr_t(S.w + o * row_bytes) & ~(pg - 1));
+        if (nb_bits != 16) {
+          pages.push_back(uintptr_t(S.s + o * groups * 2) & ~(pg - 1));
+          pages.push_back(uintptr_t(S.b + o * groups * 2) & ~(pg - 1));
+        }
       }
       std::sort(pages.begin(), pages.end());
       uintptr_t last = 0;
@@ -203,13 +206,17 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
     const uint64_t row = rid[i];
     const Shard& S = shards[row / rows_per_shard];
     const uint64_t o = row % rows_per_shard;
-    const uint32_t* w = (const uint32_t*)(S.w + o * words * 4);
-    const uint16_t* sc = (const uint16_t*)(S.s + o * groups * 2);
-    const uint16_t* bi = (const uint16_t*)(S.b + o * groups * 2);
     uint16_t* dst = out + i * dim;
-    for (uint32_t k = 0; k < dim; k++) {
-      const uint32_t qv = (w[k / 8] >> (4 * (k % 8))) & 15u;
-      dst[k] = f2bf(bf2f(sc[k / group]) * float(qv) + bf2f(bi[k / group]));
+    if (bits == 16) {
+      memcpy(dst, S.w + o * row_bytes, row_bytes);
+    } else {
+      const uint32_t* w = (const uint32_t*)(S.w + o * words * 4);
+      const uint16_t* sc = (const uint16_t*)(S.s + o * groups * 2);
+      const uint16_t* bi = (const uint16_t*)(S.b + o * groups * 2);
+      for (uint32_t k = 0; k < dim; k++) {
+        const uint32_t qv = (w[k / 8] >> (4 * (k % 8))) & 15u;
+        dst[k] = f2bf(bf2f(sc[k / group]) * float(qv) + bf2f(bi[k / group]));
+      }
     }
     if (cache_mask) cache_put(row, dst);
   };
@@ -226,8 +233,15 @@ void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* 
   for (size_t i = 0; i < n; i++) out[i] = bf2f(rows[i]);
 }
 
+static inline uint16_t bf2fp16(uint16_t v) {
+  __fp16 h = (__fp16)bf2f(v);
+  uint16_t out;
+  memcpy(&out, &h, 2);
+  return out;
+}
+
 // rows [M][K] bf16 -> the matmul left-operand fragment layout at rows row0.. (16-row tiles, in parallel)
-static void scatter_frag(const uint16_t* rows, uint32_t M, uint32_t K, uint32_t row0, uint16_t* frag) {
+static void scatter_frag(const uint16_t* rows, uint32_t M, uint32_t K, uint32_t row0, uint16_t* frag, bool fp16) {
   const uint32_t t0 = row0 >> 4, t1 = (row0 + M + 15) >> 4;
   dispatch_apply(t1 - t0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t ti) {
     const uint32_t mt = t0 + uint32_t(ti);
@@ -239,7 +253,7 @@ static void scatter_frag(const uint16_t* rows, uint32_t M, uint32_t K, uint32_t 
         const uint32_t kk = k & 31;
         const uint32_t l = ((kk >> 2) & 1) | ((mm & 3) << 1) | (((kk >> 3) & 1) << 3) | (((mm >> 2) & 1) << 4);
         const uint32_t i = (kk & 3) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-        frag[(size_t(m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i] = src[k];
+        frag[(size_t(m >> 4) * (K >> 5) + (k >> 5)) * 512 + l * 16 + i] = fp16 ? bf2fp16(src[k]) : src[k];
       }
     }
   });
@@ -251,14 +265,14 @@ void NgramTable::rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16
   rows_bf16(hist, M, rows.data());
   // the padding rows of the last 16-row tile stay zero
   if (M % 16) memset(frag + size_t(M / 16) * 16 * K, 0, size_t(16) * K * 2);
-  scatter_frag(rows.data(), M, K, 0, frag);
+  scatter_frag(rows.data(), M, K, 0, frag, fp16);
 }
 
 void NgramTable::rows_frag_at(const std::vector<uint32_t>& hist, uint32_t M, uint32_t row0, uint16_t* frag) const {
   const uint32_t K = (ngram_size - 1) * heads_per * dim;
   std::vector<uint16_t> rows(size_t(M) * K);
   rows_bf16(hist, M, rows.data());
-  scatter_frag(rows.data(), M, K, row0, frag);
+  scatter_frag(rows.data(), M, K, row0, frag, fp16);
 }
 
 }  // namespace qwen

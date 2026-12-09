@@ -213,6 +213,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
 
   NSDictionary* T = man[@"tensors"];
   fused_layout = man[@"layout"] != nil;
+  act_fp16 = [man[@"act_dtype"] isEqual:@"fp16"] || (getenv("DANKATTN_ACT_FP16") && atoi(getenv("DANKATTN_ACT_FP16")) != 0);
+  if (act_fp16) fprintf(stderr, "dankattn: ACT_FP16=1 (fp16 matmul2d activations)\n");
   if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
   NSString* dname = C.dev.name;
   big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
@@ -222,13 +224,20 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     Lin l;
     l.woff = [t[@"off"] unsignedLongLongValue];
     l.w = mtl::checked_file(files, [t[@"file"] unsignedIntValue], l.woff, 0, name);
-    l.soff = [t[@"soff"] unsignedLongLongValue];
-    l.s = mtl::checked_file(files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
     l.N = [t[@"N"] unsignedIntValue];
     l.K = [t[@"K"] unsignedIntValue];
     l.bits = [t[@"bits"] unsignedIntValue];
     l.gs = [t[@"gs"] unsignedIntValue];
     l.experts = [t[@"experts"] unsignedIntValue];
+    if (l.bits == 16) {
+      l.s = l.w;
+      l.soff = 0;
+      if (l.gs == 0) l.gs = 32;
+      has_w16 = true;
+    } else {
+      l.soff = [t[@"soff"] unsignedLongLongValue];
+      l.s = mtl::checked_file(files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
+    }
     NSDictionary* rows = t[@"rows"];
     for (NSString* k in rows) l.rows[[k UTF8String]] = {[rows[k][0] unsignedIntValue], [rows[k][1] unsignedIntValue]};
     pick_split(l.N, l.K, l.gs, slots, big_gpu, l.sgs, l.ksplit);
@@ -366,6 +375,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   std::string mm = mtl::slurp(kdir + "mm2.metal");
   std::string ops = mtl::slurp(kdir + "ops.metal");
   std::string at = mtl::slurp(kdir + "attn.metal");
+  if (act_fp16) {
+    mm = "#define ACT_FP16 1\n" + mm;
+    ops = "#define ACT_FP16 1\n" + ops;
+    at = "#define ACT_FP16 1\n" + at;
+  }
   std::map<std::string, std::string> b16 = {{"XMASK", "1"}};
   if (getenv("DANKATTN_PF")) b16["PF"] = getenv("DANKATTN_PF");
   if (getenv("DANKATTN_XMASK") && atoi(getenv("DANKATTN_XMASK")) == 0) b16.erase("XMASK");
@@ -424,11 +438,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   for (int gi = 0; gi < 2; gi++)
     for (int ep = 0; ep < 3; ep++)
       k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}}), {{0u, ep}});
-  const bool hc_q8_on = !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
-  const bool hn_bf16 = hc_q8_on && !(getenv("DANKATTN_HN_BF16") && atoi(getenv("DANKATTN_HN_BF16")) == 0) &&
+  const bool hc_q8_on = !act_fp16 && !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
+  const bool hn_bf16 = !act_fp16 && hc_q8_on && !(getenv("DANKATTN_HN_BF16") && atoi(getenv("DANKATTN_HN_BF16")) == 0) &&
                        attn_mma && (H % 128u) == 0u && fused_layout && !L.empty() && L[0].ahc_dn.gs == 128 &&
                        mix_dn.gs == 128;
-  const bool yd_bf16 = !(getenv("DANKATTN_YD_BF16") && atoi(getenv("DANKATTN_YD_BF16")) == 0);
+  const bool yd_bf16 = !act_fp16 && !(getenv("DANKATTN_YD_BF16") && atoi(getenv("DANKATTN_YD_BF16")) == 0);
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++)
       for (int ep = 0; ep < 3; ep++) {
@@ -442,6 +456,17 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
           k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", d_i8);
         }
       }
+  if (has_w16) {
+    const auto d16 = with(b16, {{"WBITS", "16"}, {"GS", "32"}});
+    k_mm_w16 = mm2pipe(d16);
+    k_epi1_w16 = mm2pipe(with(d16, {{"EPI", "1"}}));
+    k_epi2_w16 = mm2pipe(with(d16, {{"EPI", "2"}}));
+    for (int ep = 0; ep < 3; ep++) {
+      k_mmp_w16[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
+      k_mmp_w16_nf2[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      k_mmp_w16_nf1f[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
+    }
+  }
 
   for (int b8 = 0; b8 < (has_e8 ? 2 : 1); b8++) {
     const char* wb = b8 ? "8" : "4";
@@ -730,6 +755,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ple_gvn = share ? share->ple_gvn : C.buf(size_t(M) * W * 4);
   // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
+  if (ngram) ngram->fp16 = act_fp16;
   // Optional DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-*.bin)
   {
     const char* dp_env = getenv("DANKATTN_DRAFTER");
@@ -848,7 +874,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         dl.k_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
         dl.v_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
       }
-      const std::string df2s = mtl::slurp(kdir + "df2.metal");
+      std::string df2s = mtl::slurp(kdir + "df2.metal");
+      if (act_fp16) df2s = "#define ACT_FP16 1\n" + df2s;
       k_df2_gpu_accept = C.pipe(df2s, "df2_gpu_accept");
       k_df2_tap_mean = C.pipe(df2s, "df2_tap_mean");
       k_df2_cat_taps = C.pipe(df2s, "df2_cat_taps");
@@ -963,7 +990,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
                uint32_t ldx, float xdiv, bool barrier, int epi, id<MTLBuffer> e0, id<MTLBuffer> e1, id<MTLBuffer> e2,
                uint32_t epiR) {
   if (count_bytes && !slots_max) {
-    const double b = double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2;
+    const double b = w.bits == 16 ? double(w.N) * w.K * 2 : (double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2);
     dense_bytes += b;
     bytes_by_tag[tag] += b;
   }
@@ -973,7 +1000,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
-    const bool use_i8 = pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
+    const bool use_i8 = !act_fp16 && pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
     const bool skip_q8 = use_i8 && hnf_q8_ready && (X == hnf) && (w.gs == 128);
     hnf_q8_ready = false;
     xf_q8_gs = (use_i8 && X == xf) ? w.gs : 0u;
@@ -989,7 +1016,9 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     }
     id<MTLComputeCommandEncoder> e = rc.op(tag, (use_i8 && !skip_q8) ? true : barrier);
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
-    id<MTLComputePipelineState> mp = (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
+    id<MTLComputePipelineState> mp = (w.bits == 16)
+        ? (nf2 ? k_mmp_w16_nf2[epi] : fast_ok ? k_mmp_w16_nf1f[epi] : k_mmp_w16[epi])
+        : (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
     [e setComputePipelineState:mp];
     [e setBuffer:w.w offset:w.woff atIndex:0];
     [e setBuffer:w.s offset:w.soff atIndex:1];
@@ -1071,13 +1100,15 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (epi) {
     const int gi = w.gs == 64 ? 1 : 0;
-    pipe = epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[w.bits == 8][gi] : k_epi3[w.bits == 8][gi];
+    pipe = (w.bits == 16) ? (epi == 1 ? k_epi1_w16 : k_epi2_w16)
+         : epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[w.bits == 8][gi] : k_epi3[w.bits == 8][gi];
   } else if (gather_mode && slots_max && !pipe) {
     pipe = k_grp_ga[w.bits == 8][w.gs == 64];
   }
   id<MTLComputePipelineState> p =
       pipe ? pipe
       : slots_max ? (w.bits == 8 ? (w.gs == 64 ? k_mm_w8g64_grp : k_mm_w8g128_grp) : (w.gs == 64 ? k_mm_w4g64_grp : k_mm_w4g128_grp))
+      : w.bits == 16 ? k_mm_w16
       : w.bits == 4 ? (w.gs == 64 ? k_mm_w4g64 : k_mm_w4g128)
                     : (w.gs == 64 ? k_mm_w8g64 : k_mm_w8g128);
   const uint32_t RB = slots_max ? 1 : (M + 15) / 16;

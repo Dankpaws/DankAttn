@@ -10,7 +10,7 @@ static inline float esigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 // Epilogue over one finished 32-column fragment (rows m < Mloc of this block, global row0).
 static inline void epilogue(device const float* Y, uint N, uint nb, uint Mloc, uint row0, ushort l,
-                            device bfloat* e0, device const float* e1, device float* e2, constant MmArgs& a,
+                            device act_t* e0, device const float* e1, device float* e2, constant MmArgs& a,
                             uint live = 0xFFFFu
 #if EPI == 4
                             , device float* e3 = nullptr, device float* e4 = nullptr, device float* e5 = nullptr
@@ -23,7 +23,7 @@ static inline void epilogue(device const float* Y, uint N, uint nb, uint Mloc, u
 #if EPI == 1
   for (uint idx = l; idx < Mloc * 32; idx += 32) {
     const uint m = idx >> 5, n = nb + (idx & 31);
-    if (n < a.R) e0[frag_off(row0 + m, n, a.R)] = bfloat(xsilu(Y[m * N + n] / a.xdiv));
+    if (n < a.R) e0[frag_off(row0 + m, n, a.R)] = act_t(xsilu(Y[m * N + n] / a.xdiv));
   }
 #elif EPI == 2
   // fragment holds channels c0..c0+7 for each stream s at local column s*8 + j
@@ -34,7 +34,7 @@ static inline void epilogue(device const float* Y, uint N, uint nb, uint Mloc, u
     for (uint t = 0; t < a.HC; t++) s += esigm(Y[m * N + nb + t * 8 + j]) * e1[size_t(row0 + m) * W + t * a.H + c];
     s = s / float(a.HC);
     e2[size_t(row0 + m) * a.H + c] = s;
-    e0[frag_off(row0 + m, c, a.H)] = bfloat(s);
+    e0[frag_off(row0 + m, c, a.H)] = act_t(s);
   }
 #elif EPI == 3
   // fragment f: gate of channels 16f.. at local 0..15, up at 16..31; e0 is this slot's frag
@@ -43,20 +43,20 @@ static inline void epilogue(device const float* Y, uint N, uint nb, uint Mloc, u
     const uint m = idx >> 4, j = idx & 15;
     if (!((live >> m) & 1u)) continue;
 #ifdef SWIGLU_LIMIT  // Hy4: gate clamped above, up both ways, before silu(gate) * up
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(xsilu(min(Y[m * N + nb + j], float(SWIGLU_LIMIT))) *
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(xsilu(min(Y[m * N + nb + j], float(SWIGLU_LIMIT))) *
                                                  clamp(Y[m * N + nb + 16 + j], -float(SWIGLU_LIMIT), float(SWIGLU_LIMIT)));
 #elif defined(SWIGLU_SOFTCAP_G)  // Inkling2: softcap(g, G) * sigmoid(g) * softcap(u, U)
     const float gv = Y[m * N + nb + j], uv = Y[m * N + nb + 16 + j];
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(
         (tanh(gv / float(SWIGLU_SOFTCAP_G)) * float(SWIGLU_SOFTCAP_G)) * esigm(gv) *
         (tanh(uv / float(SWIGLU_SOFTCAP_U)) * float(SWIGLU_SOFTCAP_U)));
 #elif defined(SITU_BETA)  // ERNIE-5.5: beta * tanh(g / beta) * sigmoid(g) * (lbeta > 0 ? lbeta * tanh(u / lbeta) : u)
     const float gv = Y[m * N + nb + j], uv = Y[m * N + nb + 16 + j];
     const float ga = float(SITU_BETA) * tanh(gv / float(SITU_BETA)) * esigm(gv);
     const float ua = (float(SITU_LBETA) > 0.0f) ? (float(SITU_LBETA) * tanh(uv / float(SITU_LBETA))) : uv;
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(ga * ua);
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(ga * ua);
 #else
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(xsilu(Y[m * N + nb + j]) * Y[m * N + nb + 16 + j]);
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(xsilu(Y[m * N + nb + j]) * Y[m * N + nb + 16 + j]);
 #endif
   }
 #elif EPI == 4
@@ -101,7 +101,7 @@ static inline void epilogue(device const float* Y, uint N, uint nb, uint Mloc, u
     const uint m = idx >> 5, n = nb + (idx & 31);
     const uint col = z * N + n;
     const float gv = e1[size_t(row0 + m) * a.H + a.HC + col];
-    e0[frag_off(row0 + m, col, a.R)] = bfloat(Y[m * N + n] * esigm(gv));
+    e0[frag_off(row0 + m, col, a.R)] = act_t(Y[m * N + n] * esigm(gv));
   }
 #endif
 #endif
@@ -111,12 +111,12 @@ static inline void epilogue(device const float* Y, uint N, uint nb, uint Mloc, u
 // of row m0 + 8 ((i >> 2) & 1), element i + 8 its up column (+16): the same values the memory epilogue
 // reloads, so the same bits, without the f32 [rows][N] round trip (or its buffer).
 static inline void epi1_regs(thread const float* r2, device float* Y, uint N, uint nb, uint Mloc, uint row0,
-                             ushort n0, ushort m0, device bfloat* e0, constant MmArgs& a) {
+                             ushort n0, ushort m0, device act_t* e0, constant MmArgs& a) {
 #if EPI == 1
   for (int i = 0; i < 16; i++) {
     const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
     if (m >= Mloc) continue;
-    if (n < a.R) e0[frag_off(row0 + m, n, a.R)] = bfloat(xsilu(r2[i] / a.xdiv));
+    if (n < a.R) e0[frag_off(row0 + m, n, a.R)] = act_t(xsilu(r2[i] / a.xdiv));
     else Y[m * N + n] = r2[i];
   }
 #endif
@@ -124,7 +124,7 @@ static inline void epi1_regs(thread const float* r2, device float* Y, uint N, ui
 
 // EPI 2 straight from a lane's 16 outputs (HC == 4): eliminates 10.7 GB Y DRAM round-trip on mm.up.
 static inline void epi2_regs(thread const float* r2, uint nb, uint Mloc, uint row0, ushort l, ushort m0,
-                             device bfloat* e0, device const float* e1, device float* e2, constant MmArgs& a) {
+                             device act_t* e0, device const float* e1, device float* e2, constant MmArgs& a) {
 #if EPI == 2
   const uint c0 = (nb / 32) * 8, W = a.H * a.HC;
   const uint j_base = 4 * (l & 1), s_bit = (l >> 3) & 1;
@@ -148,7 +148,7 @@ static inline void epi2_regs(thread const float* r2, uint nb, uint Mloc, uint ro
       if (m < Mloc && s_bit == 0) {
         const float s = (p + p_other) * 0.25f;
         e2[size_t(row0 + m) * a.H + c] = s;
-        e0[frag_off(row0 + m, c, a.H)] = bfloat(s);
+        e0[frag_off(row0 + m, c, a.H)] = act_t(s);
       }
     }
   }
@@ -156,7 +156,7 @@ static inline void epi2_regs(thread const float* r2, uint nb, uint Mloc, uint ro
 }
 
 static inline void epi3_regs(thread const float* r2, uint nb, uint Mloc, uint row0, ushort n0, ushort m0,
-                             device bfloat* e0, constant MmArgs& a, uint live = 0xFFFFu) {
+                             device act_t* e0, constant MmArgs& a, uint live = 0xFFFFu) {
 #if EPI == 3
   const uint c0 = (nb / 32) * 16;
   for (int i = 0; i < 8; i++) {
@@ -164,17 +164,17 @@ static inline void epi3_regs(thread const float* r2, uint nb, uint Mloc, uint ro
     if (m >= Mloc || !((live >> m) & 1u)) continue;
     const float g = r2[i], u = r2[i + 8];
 #ifdef SWIGLU_LIMIT
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(xsilu(min(g, float(SWIGLU_LIMIT))) * clamp(u, -float(SWIGLU_LIMIT), float(SWIGLU_LIMIT)));
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(xsilu(min(g, float(SWIGLU_LIMIT))) * clamp(u, -float(SWIGLU_LIMIT), float(SWIGLU_LIMIT)));
 #elif defined(SWIGLU_SOFTCAP_G)
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(
         (tanh(g / float(SWIGLU_SOFTCAP_G)) * float(SWIGLU_SOFTCAP_G)) * esigm(g) *
         (tanh(u / float(SWIGLU_SOFTCAP_U)) * float(SWIGLU_SOFTCAP_U)));
 #elif defined(SITU_BETA)
     const float ga = float(SITU_BETA) * tanh(g / float(SITU_BETA)) * esigm(g);
     const float ua = (float(SITU_LBETA) > 0.0f) ? (float(SITU_LBETA) * tanh(u / float(SITU_LBETA))) : u;
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(ga * ua);
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(ga * ua);
 #else
-    e0[frag_off(row0 + m, c0 + j, a.R)] = bfloat(xsilu(g) * u);
+    e0[frag_off(row0 + m, c0 + j, a.R)] = act_t(xsilu(g) * u);
 #endif
   }
 #endif
