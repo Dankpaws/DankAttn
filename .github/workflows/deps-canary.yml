@@ -1,29 +1,45 @@
-# Daily dependency canary. Fresh installs use requirements.lock, so an upstream release cannot break them; this
-# catches such a release early anyway: once a day (and on any change to the dependency files) it installs
-#   - the lock, on every supported Python: must pass (what users get), and
+# Dependency canary. Fresh installs use requirements.lock, so an upstream release cannot break them; this catches
+# such a release early anyway. It installs
+#   - the lock (what users get): must pass, and
 #   - the newest versions requirements.txt allows: a failure is the early warning that the next lock refresh
 #     needs a ceiling (2026-12-04: opentelemetry-api 1.46.0 broke every FastAPI request).
 # Each job runs server/selfcheck.py, which serves real requests through the front end. No GPU or model needed.
+#
+# Runner layout (2026-12-09): the Python-version sweep runs on Linux, where GitHub has capacity; macOS keeps one
+# lock and one latest job, because that's the platform users install on. Before this, all 8 jobs ran on macOS
+# arm64 and the 3 failures on 2026-12-08 were jobs GitHub never found a macOS machine for ("not acquired by
+# Runner of type hosted"), not dependency failures. deps-canary-retry.yml reruns a run that failed only that way.
 name: deps-canary
 on:
   schedule:
     - cron: "17 6 * * *"
   workflow_dispatch:
   pull_request:
-    paths: ["requirements.txt", "requirements.lock", "server/**", "tools/setup_venv.sh", "install.sh", "update.sh"]
+    paths: ["requirements.txt", "requirements.lock", "server/**", "tools/setup_venv.sh", "install.sh", "update.sh",
+            ".github/workflows/deps-canary.yml"]
   push:
     branches: [main]
-    paths: ["requirements.txt", "requirements.lock", "server/**", "tools/setup_venv.sh", "install.sh", "update.sh"]
+    paths: ["requirements.txt", "requirements.lock", "server/**", "tools/setup_venv.sh", "install.sh", "update.sh",
+            ".github/workflows/deps-canary.yml"]
 permissions:
   contents: read
+concurrency:
+  group: deps-canary-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   selfcheck:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
         deps: ["lock", "latest"]
-    runs-on: macos-15
+        include:
+          - { os: macos-15, python: "3.12", deps: lock }
+          - { os: macos-15, python: "3.12", deps: latest }
+    name: selfcheck (${{ matrix.os == 'macos-15' && 'macOS' || 'Linux' }}, ${{ matrix.python }}, ${{ matrix.deps }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -43,5 +59,5 @@ jobs:
             sh tools/setup_venv.sh
           fi
       - name: shell syntax
-        if: matrix.deps == 'lock' && matrix.python == '3.11'
+        if: matrix.deps == 'lock' && matrix.python == '3.12'
         run: sh -n install.sh && sh -n update.sh && sh -n tools/setup_venv.sh && sh -n tools/lock_deps.sh

@@ -1,0 +1,39 @@
+name: New model or feature proposal
+description: Propose a new model architecture, quantization format, or major change before writing code
+title: "[Proposal] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What are you proposing?
+      description: The model architecture, quantization format, or feature
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is it useful?
+      description: For example, a smaller model for lower-memory Macs, or a faster kernel
+    validations:
+      required: true
+  - type: textarea
+    id: layout
+    attributes:
+      label: How does it stay self-contained?
+      description: New files and directories, and any shared files it touches (see CONTRIBUTING.md, "Architecture & Modularity")
+      value: |
+        - New files / directories:
+        - Shared files touched (if any):
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: How will you verify it?
+      description: The Mac you'll build and test on, and the reference implementation you'll check outputs against
+      value: |
+        - Mac:
+        - Reference implementation:
+    validations:
+      required: true
