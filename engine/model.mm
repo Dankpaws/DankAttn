@@ -63,11 +63,11 @@ static const uint32_t split_tab[][6] = {
     {8192, 256, 64, 2, 1, 0},      // hc up: 6.7/6.7/6.8 us
     {12352, 2048, 128, 2, 1, 0},   // GDN in: 28.3/28.2/28.5 us
     {9856, 2048, 128, 2, 1, 0},    // attention in: 24.6/24.6/24.8 us
-    {2048, 4096, 128, 1, 16, 0},   // attention / GDN out: 12.9/15.1/18.9 us
-    {1312, 2048, 128, 1, 16, 0},   // moe.in: 7.7/10.0/13.5 us
+    {2048, 4096, 128, 8, 1, 0},    // attention / GDN out: zero-atomic ksplit=1 (-16% M8, -32% M16)
+    {1312, 2048, 128, 8, 1, 0},    // moe.in: zero-atomic ksplit=1 (-46% M8, -54% M16 vs mm_sm)
     {2048, 512, 128, 4, 1, 0},     // moe.sdown: 7.6/7.5/7.6 us
     {256, 8192, 128, 4, 16, 0},    // mixer down: 10.2/12.6/15.5 us
-    {2048, 2048, 128, 1, 8, 0},    // MTP fc: 9.6/11.0/13.4 us
+    {2048, 2048, 128, 8, 1, 0},    // MTP fc: zero-atomic ksplit=1
     {248320, 2048, 128, 4, 1, 0},  // lm_head: 457/462/468 us
     {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
 };
@@ -424,14 +424,23 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   for (int gi = 0; gi < 2; gi++)
     for (int ep = 0; ep < 3; ep++)
       k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}}), {{0u, ep}});
+  const bool hc_q8_on = !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
+  const bool hn_bf16 = hc_q8_on && !(getenv("DANKATTN_HN_BF16") && atoi(getenv("DANKATTN_HN_BF16")) == 0) &&
+                       attn_mma && (H % 128u) == 0u && fused_layout && !L.empty() && L[0].ahc_dn.gs == 128 &&
+                       mix_dn.gs == 128;
+  const bool yd_bf16 = !(getenv("DANKATTN_YD_BF16") && atoi(getenv("DANKATTN_YD_BF16")) == 0);
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++)
       for (int ep = 0; ep < 3; ep++) {
         k_mmp[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
         k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
         k_mmp_nf1f[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
-        if (attn_mma)
-          k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+        if (attn_mma) {
+          static const int mmp_kc = getenv("DANKATTN_MMP_KC") ? atoi(getenv("DANKATTN_MMP_KC")) : 16;
+          auto d_i8 = with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMP_KC", std::to_string(mmp_kc)}});
+          if (ep == 2 && hn_bf16) d_i8["HN_BF16"] = "1";
+          k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", d_i8);
+        }
       }
 
   for (int b8 = 0; b8 < (has_e8 ? 2 : 1); b8++) {
@@ -459,6 +468,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
     if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
     k_hc_pre_pf = C.pipe(ops, "hc_pre_pf", hd_pf);
+    if (attn_mma && (H % 128u) == 0u) {
+      auto hd_q8 = hd_pf;
+      if (hn_bf16) hd_q8["HN_BF16"] = "1";
+      k_hc_pre_pf_q8 = C.pipe(ops, "hc_pre_pf_q8", hd_q8);
+    }
   }
   k_hc_mid = C.pipe(ops, "hc_mid");
   k_hc_mix = C.pipe(ops, "hc_mix");
@@ -484,8 +498,12 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_mmpg_dn[b8][gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
       k_mmpg_dn[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
       if (attn_mma) {
-        k_mmpg_gu_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
-        k_mmpg_dn_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+        static const int mmpg_kc = getenv("DANKATTN_MMPG_KC") ? atoi(getenv("DANKATTN_MMPG_KC")) : 8;
+        const std::string mkc = std::to_string(mmpg_kc);
+        k_mmpg_gu_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMPG_KC", mkc}}));
+        auto d_dn = with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMPG_KC", mkc}});
+        if (yd_bf16) d_dn["YD_BF16"] = "1";
+        k_mmpg_dn_i8[b8][gi] = C.pipe(mm, "mmpg", d_dn);
       }
     }
   }
@@ -505,6 +523,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     k_attn_prefill = C.pipe(at, "attn_prefill_mma");
     k_attn_rows_pf = C.pipe(at, "attn_rows_pf_mma");
     k_attn_rows_pf2 = C.pipe(at, "attn_rows_pf2_mma");
+    k_attn_rows_pf4_tg = C.pipe(at, "attn_rows_pf4_tg_mma");
   }
   lane_batch = !(getenv("DANKATTN_LANE_BATCH") && atoi(getenv("DANKATTN_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {
@@ -955,7 +974,10 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
     const bool use_i8 = pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
-    if (use_i8) {
+    const bool skip_q8 = use_i8 && hnf_q8_ready && (X == hnf) && (w.gs == 128);
+    hnf_q8_ready = false;
+    xf_q8_gs = (use_i8 && X == xf) ? w.gs : 0u;
+    if (use_i8 && !skip_q8) {
       struct { uint32_t M, K; } qa{M, w.K};
       id<MTLComputeCommandEncoder> qe = rc.op("frag_q8", barrier);
       [qe setComputePipelineState:k_frag_q8[w.gs == 64]];
@@ -965,7 +987,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
       [qe setBytes:&qa length:sizeof qa atIndex:3];
       [qe dispatchThreadgroups:MTLSizeMake(w.K / w.gs, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
-    id<MTLComputeCommandEncoder> e = rc.op(tag, use_i8 ? true : barrier);
+    id<MTLComputeCommandEncoder> e = rc.op(tag, (use_i8 && !skip_q8) ? true : barrier);
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
     id<MTLComputePipelineState> mp = (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
     [e setComputePipelineState:mp];
@@ -985,19 +1007,12 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     return;
   }
   static const int sm_mode = getenv("DANKATTN_MM_SM") ? atoi(getenv("DANKATTN_MM_SM")) : 1;
-  // Shapes measured faster on mm_sm than mm2 in the decode chain (M5 Ultra, 2026-12-05, steps of 1-4 rows, kv8):
-  // Qwen4-35B-A3B HC down (EPI 1, 288 x 8192) at ksplit 4 x 8 simdgroups and moe.in (1312 x 2048) at mm_sm's
-  // narrow pick (ksplit 1). Big GPUs only (not measured on the MacBook). DANKATTN_SM_TAB=0 turns the table off.
+  // Shapes routed to mm_sm when DANKATTN_SM_TAB=1. Both hc.dn (288x8192, via parallel-sgs ksplit join)
+  // and moe.in (1312x2048, via zero-atomic 8:1) now beat mm_sm on mm2 at M>=4..16.
   static const bool sm_tab_on = !(getenv("DANKATTN_SM_TAB") && atoi(getenv("DANKATTN_SM_TAB")) == 0);
-  static const uint32_t sm_tab[][5] = {  // {N, K, epi, ksplit, sgs}
-      {288, 8192, 1, 4, 8},
-      {1312, 2048, 0, 1, 16},
-  };
   const uint32_t* sm_row = nullptr;
-  if (sm_tab_on && big_gpu)
-    for (auto& t : sm_tab)
-      if (t[0] == w.N && t[1] == w.K && t[2] == uint32_t(epi)) sm_row = t;
-  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N <= 2048 && w.K <= 512))) ||
+  (void)sm_tab_on;
+  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N < 2048 && w.K <= 512))) ||
                         (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
   if (sm_mode > 0 && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
@@ -1104,7 +1119,8 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   };
   uint32_t nft = 1;
   while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
-  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * 16 * 4 : 16) atIndex:0];
+  const size_t red_rows = (T == 1 && M <= 8) ? 8u : 16u;
+  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * red_rows * 4 : 16) atIndex:0];
   uint32_t pz = 0;
   const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
   if (do_pf) {
@@ -1155,24 +1171,33 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
 }
 
 void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes) {
+  static const bool hc_q8_on = !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
+  static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
+  static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
   const bool pf_hct = (M > MAXM);
+  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && M >= mmp_min && pf_fast && pf_i8 &&
+                       fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
+                       mix_dn.gs == 128;
   const uint32_t nt = pf_hct ? 256u : hct;
   HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
   id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
-  [e setComputePipelineState:(pf_hct ? k_hc_pre_pf : k_hc_pre)];
+  [e setComputePipelineState:(fuse_q8 ? k_hc_pre_pf_q8 : pf_hct ? k_hc_pre_pf : k_hc_pre)];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:(o ? o : h) offset:0 atIndex:1];
   [e setBuffer:ydn offset:0 atIndex:2];
   [e setBuffer:norm.b offset:norm.off atIndex:3];
   [e setBuffer:hn offset:0 atIndex:4];
-  [e setBuffer:hnf offset:0 atIndex:5];
+  [e setBuffer:(fuse_q8 ? x_i8 : hnf) offset:0 atIndex:5];
   [e setBytes:&ha length:sizeof ha atIndex:6];
   [e setBuffer:yd offset:0 atIndex:7];
   [e setBuffer:ysh offset:0 atIndex:8];
   [e setBuffer:topi offset:0 atIndex:9];
   [e setBuffer:topw offset:0 atIndex:10];
-  [e setBuffer:(inject == 3 ? assign_pos : slot_of) offset:0 atIndex:11];
+  [e setBuffer:(inject >= 3 ? assign_pos : slot_of) offset:0 atIndex:11];
   [e setBuffer:sgate offset:0 atIndex:12];
+  if (fuse_q8) [e setBuffer:x_sc offset:0 atIndex:13];
+  hnf_q8_ready = fuse_q8;
+  if (fuse_q8) xf_q8_gs = 0u;
   if (pf_hct) {
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
   } else {
