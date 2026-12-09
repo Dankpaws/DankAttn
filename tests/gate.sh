@@ -33,11 +33,31 @@ check() {  # check <name> <pattern that must appear> <command...>
 }
 DANKATTN_CLI_CAP=8192 check "vtest 4 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 4
 DANKATTN_CLI_CAP=8192 check "vtest 16 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 16
-E=${TMPDIR:-/tmp}/dankattn_gate_score.$$.err
-h=$(DANKATTN_CLI_CAP=32768 $B $P score $D/ids8k.bin /dev/stdout 2>"$E" | shasum -a 256 | cut -d' ' -f1)
-grep -q "^scored 8192 tokens" "$E" || { echo "FAIL  score run: $(tail -1 "$E" | cut -c1-160)"; fail=1; }
-if [ "$1" = "--bless" ]; then echo "$h" > $G; echo "blessed score hash $h"; fi
-if [ -f $G ] && [ "$h" = "$(cat $G)" ]; then echo "ok    score hash: $h"; else echo "FAIL  score hash: $h (golden $(cat $G 2>/dev/null || echo none))"; fail=1; fi
+score_tmp=$(mktemp -d "${TMPDIR:-/tmp}/dankattn-gate-score.XXXXXX") || exit 2
+trap 'rm -rf "$score_tmp"' EXIT
+# Stream the logits without storing the multi-GB output. POSIX sh has no
+# pipefail, so explicitly record the producer's exit status.
+digest=$(
+  {
+    score_rc=0
+    DANKATTN_CLI_CAP=32768 "$B" "$P" score "$D/ids8k.bin" /dev/stdout 2>"$score_tmp/stderr" || score_rc=$?
+    printf '%s\n' "$score_rc" > "$score_tmp/status"
+  } | shasum -a 256
+)
+digest_rc=$?
+h=${digest%% *}
+if [ "$digest_rc" -ne 0 ] || [ "$(cat "$score_tmp/status" 2>/dev/null)" != 0 ] ||
+   [ "${#h}" -ne 64 ] || ! grep -q '^scored 8192 tokens,' "$score_tmp/stderr"; then
+  echo "FAIL  score run: $(tail -1 "$score_tmp/stderr" | cut -c1-160)"
+  fail=1
+else
+  if [ "$1" = "--bless" ]; then
+    if printf '%s\n' "$h" > "$G"; then echo "blessed score hash $h"
+    else echo "FAIL  cannot write score golden: $G"; fail=1; fi
+  fi
+  if [ -f "$G" ] && [ "$h" = "$(cat "$G")" ]; then echo "ok    score hash: $h"
+  else echo "FAIL  score hash: $h (golden $(cat "$G" 2>/dev/null || echo none))"; fail=1; fi
+fi
 # the fast prefill (default since 2026-12-03) sums in another order than decode, so ptest reports its difference
 # and does not count; PTEST_STRICT=1 makes it count again
 if [ "${PTEST_STRICT:-0}" = 1 ]; then
@@ -56,6 +76,5 @@ fi
 if [ -n "${DANKATTN_VISION_GOLDEN:-}" ] && [ -f "$DANKATTN_VISION_GOLDEN" ] && [ -d "$P/vision" ]; then
   check "vtower determinism" "deterministic over 3 runs" $B "$P/vision" vtower "$DANKATTN_VISION_GOLDEN" 3
 fi
-rm -f "$E"
 [ $fail = 0 ] && echo "GATE PASSED" || echo "GATE FAILED"
 exit $fail
