@@ -45,6 +45,8 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 ## Get started
 
 You need an Apple Silicon Mac with Metal 4 and the Xcode Command Line Tools.
+For Qwen4, Metal 4 alone is not sufficient: the engine also checks that the GPU exposes its expected cooperative-matrix layout. It stops rather than returning invalid output if that layout is unavailable.
+
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
