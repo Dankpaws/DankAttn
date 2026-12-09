@@ -1,0 +1,16 @@
+# Adds area labels to pull requests from the files they touch (.github/labeler.yml).
+# pull_request_target runs this workflow and its config from main, never from the PR, and nothing here checks out
+# or runs the PR's code: the labeler only reads the list of changed files. That's why it can label fork PRs
+# without waiting for "Approve and run".
+name: labeler
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
