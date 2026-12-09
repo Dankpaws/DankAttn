@@ -33,8 +33,9 @@ check() {  # check <name> <pattern that must appear> <command...>
 }
 DANKATTN_CLI_CAP=8192 check "vtest 4 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 4
 DANKATTN_CLI_CAP=8192 check "vtest 16 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 16
-h=$(DANKATTN_CLI_CAP=32768 $B $P score $D/ids8k.bin /dev/stdout 2>/tmp/dankattn_gate_score.err | shasum -a 256 | cut -d' ' -f1)
-grep -q "^scored 8192 tokens" /tmp/dankattn_gate_score.err || { echo "FAIL  score run: $(tail -1 /tmp/dankattn_gate_score.err | cut -c1-160)"; fail=1; }
+E=${TMPDIR:-/tmp}/dankattn_gate_score.$$.err
+h=$(DANKATTN_CLI_CAP=32768 $B $P score $D/ids8k.bin /dev/stdout 2>"$E" | shasum -a 256 | cut -d' ' -f1)
+grep -q "^scored 8192 tokens" "$E" || { echo "FAIL  score run: $(tail -1 "$E" | cut -c1-160)"; fail=1; }
 if [ "$1" = "--bless" ]; then echo "$h" > $G; echo "blessed score hash $h"; fi
 if [ -f $G ] && [ "$h" = "$(cat $G)" ]; then echo "ok    score hash: $h"; else echo "FAIL  score hash: $h (golden $(cat $G 2>/dev/null || echo none))"; fail=1; fi
 # the fast prefill (default since 2026-12-03) sums in another order than decode, so ptest reports its difference
@@ -55,5 +56,6 @@ fi
 if [ -n "${DANKATTN_VISION_GOLDEN:-}" ] && [ -f "$DANKATTN_VISION_GOLDEN" ] && [ -d "$P/vision" ]; then
   check "vtower determinism" "deterministic over 3 runs" $B "$P/vision" vtower "$DANKATTN_VISION_GOLDEN" 3
 fi
+rm -f "$E"
 [ $fail = 0 ] && echo "GATE PASSED" || echo "GATE FAILED"
 exit $fail
