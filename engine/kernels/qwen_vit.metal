@@ -5,6 +5,7 @@
 #include "hy4_vit.metal"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
+#include "fragment_matmul.metal"
 
 // Merge-window row -> patch coordinates. Rows run (frame, hm, wm, 2, 2).
 static inline uint2 qvit_yx(uint loc, uint w) {
@@ -145,7 +146,7 @@ kernel void qvit_attn_mma(device const bfloat* pk [[buffer(0)]], device bfloat* 
           for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
         }
       }
-      if (c == 0) op.run(qa0, wb, cs); else if (c == 1) op.run(qa1, wb, cs); else op.run(qa2, wb, cs);
+      if (c == 0) DANKATTN_FRAGMENT_RUN(op, qa0, wb, cs, l); else if (c == 1) DANKATTN_FRAGMENT_RUN(op, qa1, wb, cs, l); else DANKATTN_FRAGMENT_RUN(op, qa2, wb, cs, l);
     }
     float s[16];
     for (int i = 0; i < 16; i++) {
@@ -180,7 +181,7 @@ kernel void qvit_attn_mma(device const bfloat* pk [[buffer(0)]], device bfloat* 
           device const bfloat* vr = Vh + size_t(base + min(jj, a.N - 1)) * QVIT_HDP + nc * 32 + m0;
           for (int qq = 0; qq < 4; qq++) wb[hh * 16 + qq * 4 + e] = jj < a.N ? vr[8 * qq] : bfloat(0.0f);
         }
-      if (nc == 0) op.run(xa, wb, o0); else if (nc == 1) op.run(xa, wb, o1); else op.run(xa, wb, o2);
+      if (nc == 0) DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); else if (nc == 1) DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l); else DANKATTN_FRAGMENT_RUN(op, xa, wb, o2, l);
     }
   }
   const float invL[2] = {1.0f / lsum[0], 1.0f / lsum[1]};

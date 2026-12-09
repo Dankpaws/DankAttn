@@ -125,7 +125,7 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool
 }
 
 // Packs and the register-direct kernels use the same fixed cooperative tensor layout.
-static bool use_m4_fragment_layout(mtl::Ctx& C) {
+bool use_m4_fragment_layout(mtl::Ctx& C) {
   const auto source = mtl::slurp(mtl::tree_root() + "/engine/kernels/fragment_layout.metal");
   const auto pipeline = C.pipe(source, "check_fragment_layout");
   auto result = C.buf(32 * sizeof(uint32_t));
@@ -145,7 +145,7 @@ static bool use_m4_fragment_layout(mtl::Ctx& C) {
   if (mask != 2) mtl::die("Qwen4: incompatible Metal cooperative tensor layout");
   if (!dankattn::env_b("DANKATTN_EXPERIMENTAL_M4", false))
     mtl::die("Qwen4: incompatible Metal cooperative tensor layout; M4 needs DANKATTN_EXPERIMENTAL_M4=1");
-  fprintf(stderr, "dankattn: experimental M4 cooperative fragment layout (text only)\n");
+  fprintf(stderr, "dankattn: experimental M4 cooperative fragment layout\n");
   return true;
 }
 
@@ -376,9 +376,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   embed = raw("embed");
   if (share) {
     vision = share->vision;
-  } else if (!m4_fragments && !(getenv("DANKATTN_VISION") && atoi(getenv("DANKATTN_VISION")) == 0)) {
+  } else if (!(getenv("DANKATTN_VISION") && atoi(getenv("DANKATTN_VISION")) == 0)) {
     auto v = std::make_shared<QVision>();
-    if (v->load(C, dir + "/vision")) {
+    if (v->load(C, dir + "/vision", m4_fragments)) {
       if (v->out_H != H) mtl::die("vision sub-pack: out_hidden_size != hidden_size");
       if (!v->mrope_interleaved || v->mrope_section[0] + v->mrope_section[1] + v->mrope_section[2] != rot / 2)
         mtl::die("vision sub-pack: only interleaved MRoPE with sections summing to rot / 2 is supported");

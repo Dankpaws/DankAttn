@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
       // qwen4/ref/vision_golden.py's f32 BF16 reference and its W8 arm (the pack's own weights)
       mtl::Ctx C;
       qwen::QVision v;
-      if (!v.load(C, argv[1])) { fprintf(stderr, "no vision sub-pack in %s\n", argv[1]); return 1; }
+      if (!v.load(C, argv[1], qwen::use_m4_fragment_layout(C))) { fprintf(stderr, "no vision sub-pack in %s\n", argv[1]); return 1; }
       std::string g = mtl::slurp(argv[3]);
       if (g.size() < 20 || g.compare(0, 4, "QVG1")) { fprintf(stderr, "bad golden\n"); return 1; }
       uint32_t hd4[4];
@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
     // merge-window patches, whose <|image_pad|> run starts at ids[tok_off]
     std::vector<uint16_t> vis_pix;
     if (const char* vs = getenv("DANKATTN_VIS_SPAN")) {
+      if (!m.vision) { fprintf(stderr, "DANKATTN_VIS_SPAN: no vision sub-pack loaded\n"); return 2; }
       char path[1024];
       unsigned off = 0, gh = 0, gw = 0;
       if (sscanf(vs, "%1023[^:]:%u:%u:%u", path, &off, &gh, &gw) != 4) { fprintf(stderr, "bad DANKATTN_VIS_SPAN\n"); return 2; }

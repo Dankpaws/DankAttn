@@ -10,6 +10,9 @@
 
 namespace qwen {
 
+// Shared layout check for full text+vision and standalone vtower.
+bool use_m4_fragment_layout(mtl::Ctx& C);
+
 struct QVision {
   struct Block {
     dankattn::Raw ln1_w, ln1_b, ln2_w, ln2_b, qkv_b, o_b, fc1_b, fc2_b;
@@ -24,7 +27,7 @@ struct QVision {
   size_t mapped_bytes = 0;
 
   // Load <dir>/manifest.json; false (and ok stays false) when there is no vision sub-pack.
-  bool load(mtl::Ctx& C, const std::string& dir);
+  bool load(mtl::Ctx& C, const std::string& dir, bool m4_fragments);
   uint32_t patch_dim() const { return 3u * tps * ps * ps; }
   // pixels: bf16 [T*h*w][still_frame ? 768 : patch_dim] in merge-window order (the HF processor's patch order).
   // When still_frame is true (T == 1), 768-wide (c, y, x) patches are duplicated across tps temporal slices on GPU.

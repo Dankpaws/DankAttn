@@ -10,7 +10,7 @@ namespace qwen {
 using dankattn::Lin;
 using dankattn::Raw;
 
-bool QVision::load(mtl::Ctx& ctx, const std::string& dir) {
+bool QVision::load(mtl::Ctx& ctx, const std::string& dir, bool m4_fragments) {
   struct stat st;
   if (stat((dir + "/manifest.json").c_str(), &st) != 0) return false;
   C = &ctx;
@@ -90,8 +90,9 @@ bool QVision::load(mtl::Ctx& ctx, const std::string& dir) {
   merge_fc2 = lin("V.merge.fc2"); merge_fc2_b = raw("V.merge.fc2.b");
 
   const std::string kdir = mtl::tree_root() + "/engine/kernels/";
-  const std::string mm = mtl::slurp(kdir + "mm2.metal");
-  const std::string vk = mtl::slurp(kdir + "qwen_vit.metal");
+  const std::string frag_define = m4_fragments ? "#define DANKATTN_M4_FRAGMENTS 1\n" : "";
+  const std::string mm = frag_define + mtl::slurp(kdir + "mm2.metal");
+  const std::string vk = frag_define + mtl::slurp(kdir + "qwen_vit.metal");
   for (int gi = 0; gi < 2; gi++)
     k_mmp[gi] = C->pipe(mm, "mmp", {{"XMASK", "1"}, {"WBITS", "8"}, {"GS", gi ? "64" : "128"}, {"EPI", "0"},
                                     {"MMP_CH", "8"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}});
