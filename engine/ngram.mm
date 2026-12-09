@@ -27,6 +27,15 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
   group = [j[@"group"] unsignedIntValue];
   eos = [j[@"eos"] unsignedIntValue];
   bits = j[@"bits"] ? [j[@"bits"] unsignedIntValue] : 4u;
+  // A table this engine can't read must stop the load, not serve garbage (2026-12-08: an engine without
+  // BF16 support read a bits=16 table as 4-bit and every reply was "!").
+  if (bits != 4u && bits != 16u) { fprintf(stderr, "fatal: ngram table %s: bits=%u unsupported\n", p.c_str(), bits); exit(1); }
+  for (NSString* r in j[@"requires"]) {
+    if (![r isEqualToString:@"ngram_bf16"]) {
+      fprintf(stderr, "fatal: ngram table %s requires '%s', which this engine lacks (update DankAttn)\n", p.c_str(), [r UTF8String]);
+      exit(1);
+    }
+  }
   for (NSNumber* n in j[@"head_sizes"]) head_size.push_back([n longLongValue]);
   for (NSNumber* n in j[@"head_offsets"]) head_off.push_back([n longLongValue]);
   for (NSNumber* n in j[@"mult"]) mult.push_back([n longLongValue]);

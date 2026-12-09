@@ -343,6 +343,11 @@ def main(src, out):
                config=tc, files=W.files, tensors=W.tensors, rel_mse=rel, layout=layout)
     if act_dtype != "bf16":
         man["act_dtype"] = act_dtype
+    # features an engine must implement to run this pack (engine/model.mm refuses unknown ones)
+    has_w16 = any(isinstance(t, dict) and t.get("bits") == 16 for t in W.tensors.values())
+    req = (["act_fp16"] if act_dtype == "fp16" else []) + (["w16"] if has_w16 else [])
+    if req:
+        man["requires"] = req
     json.dump(man, open(os.path.join(out, "manifest.json"), "w"), indent=1)
     print("done", time.time() - t0, "s")
 

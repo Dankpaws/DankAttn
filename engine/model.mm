@@ -213,6 +213,13 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
 
   NSDictionary* T = man[@"tensors"];
   fused_layout = man[@"layout"] != nil;
+  // Pack features this engine implements; a pack that declares anything else is refused at load.
+  for (NSString* r in man[@"requires"]) {
+    static NSSet* known = [NSSet setWithArray:@[@"w16", @"act_fp16"]];
+    if (![known containsObject:r]) mtl::die(("pack requires '" + std::string([r UTF8String]) + "', which this engine lacks (update DankAttn)").c_str());
+  }
+  if (man[@"act_dtype"] && ![man[@"act_dtype"] isEqual:@"fp16"] && ![man[@"act_dtype"] isEqual:@"bf16"])
+    mtl::die(("pack act_dtype '" + std::string([man[@"act_dtype"] UTF8String]) + "' unsupported").c_str());
   act_fp16 = [man[@"act_dtype"] isEqual:@"fp16"] || (getenv("DANKATTN_ACT_FP16") && atoi(getenv("DANKATTN_ACT_FP16")) != 0);
   if (act_fp16) fprintf(stderr, "dankattn: ACT_FP16=1 (fp16 matmul2d activations)\n");
   if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
