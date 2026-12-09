@@ -1,0 +1,39 @@
+# Area labels for pull requests, applied by .github/workflows/labeler.yml from the files a PR touches.
+# The labels themselves are created by the maintainer's repo settings; a label missing here is just not applied.
+qwen4:
+  - changed-files:
+      - any-glob-to-any-file: ["engine/*.mm", "engine/*.inc", "engine/model.h", "engine/qvision.h", "qwen4/**",
+                               "server/qwen4_*", "tests/*qwen4*"]
+hy4:
+  - changed-files:
+      - any-glob-to-any-file: ["engine/hy4/**", "hy4/**", "engine/kernels/hy4*.metal"]
+inkling2:
+  - changed-files:
+      - any-glob-to-any-file: ["engine/inkling2/**", "inkling2/**", "engine/kernels/inkling2*.metal"]
+ernie55:
+  - changed-files:
+      - any-glob-to-any-file: ["engine/ernie55/**", "ernie55/**", "engine/kernels/ernie55.metal", "server/ernie_chat/**"]
+core:
+  - changed-files:
+      - any-glob-to-any-file: ["engine/core/**", "engine/mtl.h", "engine/mm_args.h", "engine/lookup.h", "engine/ngram.*"]
+kernels:
+  - changed-files:
+      - any-glob-to-any-file: ["engine/kernels/**"]
+server:
+  - changed-files:
+      - any-glob-to-any-file: ["server/**", "requirements.txt", "requirements.lock"]
+convert:
+  - changed-files:
+      - any-glob-to-any-file: ["convert/**", "*/convert/**"]
+tests:
+  - changed-files:
+      - any-glob-to-any-file: ["tests/**"]
+ci:
+  - changed-files:
+      - any-glob-to-any-file: [".github/**"]
+install:
+  - changed-files:
+      - any-glob-to-any-file: ["install.sh", "update.sh", "sync.sh", "bin/**", "tools/setup_venv.sh"]
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: ["*.md", "docs/**", "*/*.md", "assets/**"]
