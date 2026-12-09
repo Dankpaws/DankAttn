@@ -1,0 +1,26 @@
+# Reruns a failed deps-canary run once when the only problem was GitHub not providing a runner: every unsuccessful
+# job was cancelled before running a single step. A job that actually ran and failed is left alone, so a real
+# dependency break still shows red.
+name: deps-canary-retry
+on:
+  workflow_run:
+    workflows: [deps-canary]
+    types: [completed]
+permissions:
+  actions: write
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 2
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          real=$(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq \
+            '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")
+                      | select(.conclusion != "cancelled" or ((.steps // []) | length) > 0)] | length')
+          if [ "$real" -gt 0 ]; then echo "$real job(s) ran and failed: a real failure, not retrying"; exit 0; fi
+          echo "Every failed job was a runner that never started; rerunning them once"
+          gh run rerun "$RUN" -R "$REPO" --failed
