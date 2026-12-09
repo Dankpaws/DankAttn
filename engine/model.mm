@@ -70,6 +70,17 @@ static const uint32_t split_tab[][6] = {
     {2048, 2048, 128, 8, 1, 0},    // MTP fc: zero-atomic ksplit=1
     {248320, 2048, 128, 4, 1, 0},  // lm_head: 457/462/468 us
     {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
+    // Qwen4-35B-A3B FP16 dense (WBITS=16; packs record gs=32, so the gs=128/64 rows above never matched and
+    // every dense shape took the generic pick). Swept in-chain on pack-fp16d-w8g64, M5 Ultra, 2026-12-09:
+    // step deltas vs the generic pick at 1/4 rows. The W8 optima don't carry over (GDN in, moe.in).
+    // Attention in (9856x2048) and lm_head were flat across splits and keep the generic pick (4:1, 1:1).
+    {288, 8192, 32, 4, 16, 0},     // hc down: -0.10/-0.07 ms (generic 8:16)
+    {256, 8192, 32, 4, 16, 0},     // mixer down: same shape class as hc down
+    {8192, 256, 32, 2, 1, 0},      // hc up: -0.04/-0.02 (generic 4:1)
+    {12352, 2048, 32, 1, 1, 0},    // GDN in: -0.05/-0.05 (generic 4:1; the W8 2:1 is +0.08 here)
+    {2048, 4096, 32, 8, 1, 0},     // attention / GDN out, zero-atomic: -0.06/-0.09 (generic 8:2)
+    {1312, 2048, 32, 4, 4, 0},     // moe.in: -0.05/-0.04 (generic 8:4)
+    {2048, 512, 32, 8, 1, 0},      // moe.sdown, zero-atomic: -0.05/-0.07 (generic 8:2)
 };
 
 // Base / Pro Apple Silicon (!big_gpu, 10-20 GPU cores): prefer sgs=1/ksplit=1 (zero threadgroup
