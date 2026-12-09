@@ -33,7 +33,6 @@ check() {  # check <name> <pattern that must appear> <command...>
 }
 DANKATTN_CLI_CAP=8192 check "vtest 4 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 4
 DANKATTN_CLI_CAP=8192 check "vtest 16 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 16
-E=${TMPDIR:-/tmp}/dankattn_gate_score.$$.err
 score_tmp=$(mktemp -d "${TMPDIR:-/tmp}/dankattn-gate-score.XXXXXX") || exit 2
 trap 'rm -rf "$score_tmp"' EXIT
 # Stream the logits without storing the multi-GB output. POSIX sh has no
@@ -77,6 +76,5 @@ fi
 if [ -n "${DANKATTN_VISION_GOLDEN:-}" ] && [ -f "$DANKATTN_VISION_GOLDEN" ] && [ -d "$P/vision" ]; then
   check "vtower determinism" "deterministic over 3 runs" $B "$P/vision" vtower "$DANKATTN_VISION_GOLDEN" 3
 fi
-rm -f "$E"
 [ $fail = 0 ] && echo "GATE PASSED" || echo "GATE FAILED"
 exit $fail
