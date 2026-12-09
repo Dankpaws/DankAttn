@@ -8,6 +8,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+#include "fragment_matmul.metal"
 
 struct GdnArgs {
   uint M, split, N;
@@ -164,7 +165,7 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
         xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
         xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
       }
-    op.run(xa, wb, c_kk);
+    DANKATTN_FRAGMENT_RUN(op, xa, wb, c_kk, l);
     // xa = Q_s[sg_row0..+16][dk0..+32] -> c_qk += Q @ K^T
     for (int h = 0; h < 2; h++)
       for (int r = 0; r < 2; r++) {
@@ -173,7 +174,7 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
         xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
         xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
       }
-    op.run(xa, wb, c_qk);
+    DANKATTN_FRAGMENT_RUN(op, xa, wb, c_qk, l);
   }
 
   // Write M_s (strictly lower triangular) and g_p (lower triangular including diagonal)
@@ -256,7 +257,7 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
         const uint dk = dk0 + m0 + 8u * qq, tok = n0 + 16u * hh;
         for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = K_s[tok + e][dk];
       }
-    op.run(xa_w, wb, c_kk);
+    DANKATTN_FRAGMENT_RUN(op, xa_w, wb, c_kk, l);
     for (int i = 0; i < 16; i++) {
       const uint rr = sg_row0 + m0 + 8u * ((i >> 2) & 1);
       const uint dk = dk0 + n0 + (i & 3) + 16u * (i >> 3);
@@ -269,7 +270,7 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
         const uint dk = dk0 + m0 + 8u * qq, tok = n0 + 16u * hh;
         for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = Q_s[tok + e][dk];
       }
-    op.run(xa_u, wb, c_qk);
+    DANKATTN_FRAGMENT_RUN(op, xa_u, wb, c_qk, l);
     for (int i = 0; i < 16; i++) {
       const uint rr = sg_row0 + m0 + 8u * ((i >> 2) & 1);
       const uint dk = dk0 + n0 + (i & 3) + 16u * (i >> 3);
@@ -352,7 +353,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
           wb0[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb0[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
           wb0[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb0[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
         }
-      op.run(xa, wb0, acc);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb0, acc, l);
     }
     {
       const uint dk0 = 1u * 32u;
@@ -370,7 +371,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
           wb1[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb1[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
           wb1[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb1[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
         }
-      op.run(xa, wb1, acc);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb1, acc, l);
     }
     {
       const uint dk0 = 2u * 32u;
@@ -388,7 +389,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
           wb2[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb2[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
           wb2[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb2[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
         }
-      op.run(xa, wb2, acc);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb2, acc, l);
     }
     {
       const uint dk0 = 3u * 32u;
@@ -406,7 +407,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
           wb3[hh * 16 + qq * 4 + 0] = bfloat(sv.x); wb3[hh * 16 + qq * 4 + 1] = bfloat(sv.y);
           wb3[hh * 16 + qq * 4 + 2] = bfloat(sv.z); wb3[hh * 16 + qq * 4 + 3] = bfloat(sv.w);
         }
-      op.run(xa, wb3, acc);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb3, acc, l);
     }
 
     for (int h = 0; h < 2; h++)
@@ -432,7 +433,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
               xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
               xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
             }
-          op.run(xa, wb0, acc);
+          DANKATTN_FRAGMENT_RUN(op, xa, wb0, acc, l);
         }
         {
           const uint dk0 = 1u * 32u;
@@ -443,7 +444,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
               xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
               xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
             }
-          op.run(xa, wb1, acc);
+          DANKATTN_FRAGMENT_RUN(op, xa, wb1, acc, l);
         }
         {
           const uint dk0 = 2u * 32u;
@@ -454,7 +455,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
               xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
               xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
             }
-          op.run(xa, wb2, acc);
+          DANKATTN_FRAGMENT_RUN(op, xa, wb2, acc, l);
         }
         {
           const uint dk0 = 3u * 32u;
@@ -465,7 +466,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
               xa[h * 8 + r * 4 + 0] = v4.x; xa[h * 8 + r * 4 + 1] = v4.y;
               xa[h * 8 + r * 4 + 2] = v4.z; xa[h * 8 + r * 4 + 3] = v4.w;
             }
-          op.run(xa, wb3, acc);
+          DANKATTN_FRAGMENT_RUN(op, xa, wb3, acc, l);
         }
 
       for (int h = 0; h < 2; h++)
@@ -482,7 +483,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
           wb[hh * 16 + qq * 4 + 0] = uv.x; wb[hh * 16 + qq * 4 + 1] = uv.y;
           wb[hh * 16 + qq * 4 + 2] = uv.z; wb[hh * 16 + qq * 4 + 3] = uv.w;
         }
-      op.run(xa, wb, acc);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, acc, l);
       for (int h = 0; h < 2; h++)
         for (int r = 0; r < 2; r++) {
           const uint rr = sg_row0 + m0 + 8u * r, col0 = n0 + 16u * h;
@@ -512,7 +513,7 @@ kernel void gdn_chunk_recur(device const float* y [[buffer(0)]],
           wb[hh * 16 + qq * 4 + 0] = kv4.x; wb[hh * 16 + qq * 4 + 1] = kv4.y;
           wb[hh * 16 + qq * 4 + 2] = kv4.z; wb[hh * 16 + qq * 4 + 3] = kv4.w;
         }
-      op.run(xa, wb, acc);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, acc, l);
       for (int h = 0; h < 2; h++)
         for (int r = 0; r < 2; r++) {
           const uint col = sg_row0 + m0 + 8u * r, dk = dk0 + n0 + 16u * h;

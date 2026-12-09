@@ -165,6 +165,7 @@ inline bool kv8_default() {
 
 struct Model {
   mtl::Ctx C;
+  bool m4_fragments = false;
   std::string dir;
   // config
   uint32_t H, HC, R, nL, vocab, E, topk, I, eos;

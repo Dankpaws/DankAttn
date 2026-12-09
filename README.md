@@ -45,7 +45,7 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 ## Get started
 
 You need an Apple Silicon Mac with Metal 4 and the Xcode Command Line Tools.
-For Qwen4, Metal 4 alone is not sufficient: the engine also checks that the GPU exposes its expected cooperative-matrix layout. It stops rather than returning invalid output if that layout is unavailable.
+For Qwen4, Metal 4 alone is not sufficient: startup checks the GPU's cooperative-matrix layout. The original M5 layout uses the unchanged direct path. For local text-only testing, `DANKATTN_EXPERIMENTAL_M4=1` enables the hard-coded M4 layout only if all cooperative coordinates match the GPU probe. It reads the same packs without repacking; the vision tower is not loaded in this mode. Unknown layouts are still rejected. This compatibility path is not a speed optimisation.
 
 
 ```sh

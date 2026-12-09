@@ -125,7 +125,7 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool
 }
 
 // Packs and the register-direct kernels use the same fixed cooperative tensor layout.
-static void require_fragment_layout(mtl::Ctx& C) {
+static bool use_m4_fragment_layout(mtl::Ctx& C) {
   const auto source = mtl::slurp(mtl::tree_root() + "/engine/kernels/fragment_layout.metal");
   const auto pipeline = C.pipe(source, "check_fragment_layout");
   auto result = C.buf(32 * sizeof(uint32_t));
@@ -139,14 +139,19 @@ static void require_fragment_layout(mtl::Ctx& C) {
   [cb waitUntilCompleted];
   if (cb.error) mtl::die("Qwen4 fragment layout probe", cb.error);
   const auto* valid = static_cast<const uint32_t*>(result.contents);
-  for (uint32_t lane = 0; lane < 32; ++lane)
-    if (!valid[lane])
-      mtl::die("Qwen4: incompatible Metal cooperative tensor layout; this GPU needs a layout-aware kernel");
+  uint32_t mask = 3;
+  for (uint32_t lane = 0; lane < 32; ++lane) mask &= valid[lane];
+  if (mask == 1) return false;
+  if (mask != 2) mtl::die("Qwen4: incompatible Metal cooperative tensor layout");
+  if (!dankattn::env_b("DANKATTN_EXPERIMENTAL_M4", false))
+    mtl::die("Qwen4: incompatible Metal cooperative tensor layout; M4 needs DANKATTN_EXPERIMENTAL_M4=1");
+  fprintf(stderr, "dankattn: experimental M4 cooperative fragment layout (text only)\n");
+  return true;
 }
 
 Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share) : dir(pack_dir), cap(capacity) {
   if (share) C = share->C;
-  else require_fragment_layout(C);
+  m4_fragments = share ? share->m4_fragments : use_m4_fragment_layout(C);
   C.made.clear();
   const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
   if (!share && want_mtl4) {
@@ -371,7 +376,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   embed = raw("embed");
   if (share) {
     vision = share->vision;
-  } else if (!(getenv("DANKATTN_VISION") && atoi(getenv("DANKATTN_VISION")) == 0)) {
+  } else if (!m4_fragments && !(getenv("DANKATTN_VISION") && atoi(getenv("DANKATTN_VISION")) == 0)) {
     auto v = std::make_shared<QVision>();
     if (v->load(C, dir + "/vision")) {
       if (v->out_H != H) mtl::die("vision sub-pack: out_hidden_size != hidden_size");
@@ -384,9 +389,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
 
   // kernels
   const std::string kdir = mtl::tree_root() + "/engine/kernels/";
-  std::string mm = mtl::slurp(kdir + "mm2.metal");
+  const std::string frag_define = m4_fragments ? "#define DANKATTN_M4_FRAGMENTS 1\n" : "";
+  std::string mm = frag_define + mtl::slurp(kdir + "mm2.metal");
   std::string ops = mtl::slurp(kdir + "ops.metal");
-  std::string at = mtl::slurp(kdir + "attn.metal");
+  std::string at = frag_define + mtl::slurp(kdir + "attn.metal");
   std::map<std::string, std::string> b16 = {{"XMASK", "1"}};
   if (getenv("DANKATTN_PF")) b16["PF"] = getenv("DANKATTN_PF");
   if (getenv("DANKATTN_XMASK") && atoi(getenv("DANKATTN_XMASK")) == 0) b16.erase("XMASK");
@@ -548,7 +554,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_gdn_scan = C.pipe(ops, "gdn_scan", gdn_defs);
   k_gdn_post = C.pipe(ops, "gdn_post", gdn_defs);
   if (attn_mma && dk == 128 && dv == 128 && MP >= 1024) {
-    std::string gc = mtl::slurp(kdir + "gdn_chunk.metal");
+    std::string gc = frag_define + mtl::slurp(kdir + "gdn_chunk.metal");
     k_gdn_chunk_wy = C.pipe(gc, "gdn_chunk_wy");
     k_gdn_chunk_recur = C.pipe(gc, "gdn_chunk_recur");
   }
