@@ -206,6 +206,13 @@ int main(int argc, char** argv) {
              m.conf_rate[3], m.conf_rate[4], m.conf_rate[5]);
       for (int i = 0; i < std::min(n, 24); i++) printf("%u ", sp[i]);
       printf("\n");
+      {
+        uint64_t hs = 1469598103934665603ull, hp = hs;
+        for (auto t : sp) hs = (hs ^ t) * 1099511628211ull;
+        for (auto t : pl) hp = (hp ^ t) * 1099511628211ull;
+        printf("stream hash: spec %016llx plain %016llx (%zu / %zu tokens)\n", (unsigned long long)hs, (unsigned long long)hp,
+               sp.size(), pl.size());
+      }
       return same == pl.size() ? 0 : 1;
     } else if (mode == "ptest") {
       // prefill (one big chunk) vs decode-path chunks (16 rows): the next-token logits and the
@@ -957,8 +964,12 @@ int main(int argc, char** argv) {
       // per-op GPU time of decode steps at M rows: dankattn <pack> prof <ids.bin> <M> <steps>
       uint32_t M = argc > 4 ? atoi(argv[4]) : 1, steps = argc > 5 ? atoi(argv[5]) : 20;
       const uint32_t warm = getenv("DANKATTN_PROF_CTX") ? atoi(getenv("DANKATTN_PROF_CTX")) : 256;
-      for (size_t i = 0; i < warm && i < ids.size(); i += qwen::MP)
-        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, warm)));
+      // warm context: min(warm, ids) tokens (a file shorter than warm used to be read past its end)
+      const size_t wn = std::min<size_t>(warm, ids.size());
+      if (ids.size() < M) { fprintf(stderr, "prof: ids file has %zu tokens < M\n", ids.size()); return 2; }
+      for (size_t i = 0; i < wn; i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, wn)));
+      if (wn < warm) fprintf(stderr, "prof: context %zu tokens (ids file shorter than %u)\n", wn, warm);
       std::map<std::string, double> prof;
       double plain = 0;
       for (uint32_t s = 0; s < steps; s++) {
