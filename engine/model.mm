@@ -657,6 +657,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (vision) k_embed_vis = C.pipe(ops, "embed_vis");
   k_argmax = C.pipe(ops, "argmax_rows");
   k_route = C.pipe(ops, "moe_route");
+  k_route1 = C.pipe(ops, "moe_route1");
   k_plan = C.pipe(ops, "moe_plan");
   if (!dense) {
     k_plan_lists = C.pipe(ops, "moe_plan_lists");

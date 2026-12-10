@@ -391,6 +391,7 @@ struct Model {
   double dense_bytes = 0;
   std::map<std::string, double> bytes_by_tag;  // btest: dense weight bytes per op tag
   id<MTLBuffer> dump_nslots = nil;
+  id<MTLComputePipelineState> k_route1 = nil;  // moe_route at M = 1 (plain decode)
   id<MTLComputePipelineState> k_copy_u32;  // dtest: every layer's streams and pending MoE output    // joint speculation: driver h_tgt row of this lane's first pending accept pair
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;

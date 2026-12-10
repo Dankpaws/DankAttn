@@ -270,8 +270,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   mm(rc, "mm.moe.in", l.moe_in, xf, yin, M);
   RouteArgs ra{M, 1, l.moe_in.N, E, I, topk};
   if (dec(M)) {
+    // one row (plain decode): the same routing without the many-row plan's tables and barriers (bit-identical);
+    // DANKATTN_ROUTE1=0 keeps moe_route
+    static const bool route1 = !(getenv("DANKATTN_ROUTE1") && atoi(getenv("DANKATTN_ROUTE1")) == 0);
     e = rc.op("route");
-    [e setComputePipelineState:k_route];
+    [e setComputePipelineState:(route1 && M == 1 && E <= 256 && topk <= 32) ? k_route1 : k_route];
     [e setBuffer:yin offset:0 atIndex:0];
     [e setBuffer:topi offset:0 atIndex:1];
     [e setBuffer:topw offset:0 atIndex:2];
