@@ -305,7 +305,11 @@ struct Server {
   bool share_prefix = true;    // DANKATTN_SHARE_PREFIX: a new lane request may fork from another model's checkpoint
   bool lane_spec = true;       // DANKATTN_LANE_SPEC: joint MTP speculation on the lanes (at most MAXM/2 running)
   bool in_slot = false;        // true while lone() is active on a slot (enables cooperative yield to pool lanes)
-  uint32_t pf_dec_chunk = dankattn::CommonConfig::load(nullptr).pf_dec_chunk;  // prefill chunk cap when lanes decode (0 = off)
+  // Prefill chunk cap when lanes decode (0 = off); halved by adaptive_pf_chunk at 2+ decoding streams. 2048, not the
+  // shared 256: with top-8 of 256 experts a 128-row chunk already streams ~98% of the experts, so small chunks cost
+  // nearly as much as large ones and multiply the stalls. M5 Ultra, fp16d pack, ~20K prompt beside 3 decoding
+  // streams (2026-12-09): TTFT 16-18 s -> 4.1-4.7 s, streams lose 2.5-3.3x fewer tokens, longest pause 0.11 -> 0.22 s.
+  uint32_t pf_dec_chunk = dankattn::CommonConfig::load(nullptr, {.pf_dec_chunk = 2048}).pf_dec_chunk;
   uint32_t loop_guard_lim = dankattn::CommonConfig::load(nullptr).loop_guard;  // exact-period repetition guard (0 = off)
   uint64_t spec_rounds = 0;
   std::vector<std::chrono::steady_clock::time_point> slot_at;  // last use of each slot
