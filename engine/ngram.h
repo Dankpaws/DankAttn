@@ -11,7 +11,8 @@ struct NgramTable {
   struct Shard { const uint8_t *w, *s, *b; uint64_t rows; };
   std::vector<Shard> shards;
   std::vector<int64_t> head_size, head_off, mult;
-  uint32_t ngram_size = 3, heads_per = 8, dim = 160, group = 32, eos = 0, H = 0;
+  uint32_t ngram_size = 3, heads_per = 8, dim = 160, group = 32, eos = 0, H = 0, bits = 4;
+  bool fp16 = false;
   uint64_t rows_per_shard = 0;
   mutable std::unique_ptr<uint8_t[]> cache_buf;
   size_t cache_mask = 0;

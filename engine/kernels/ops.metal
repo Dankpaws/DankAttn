@@ -69,7 +69,7 @@ struct HcArgs {
 // arithmetic the standalone hc_mid / moe_combine kernels used.
 kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer(1)]],
                    device const float* ydn [[buffer(2)]], device const float* w [[buffer(3)]],
-                   device float* hn [[buffer(4)]], device bfloat* hnf [[buffer(5)]],
+                   device float* hn [[buffer(4)]], device act_t* hnf [[buffer(5)]],
                    constant HcArgs& a [[buffer(6)]],
                    device const float* yd [[buffer(7)]], device const float* ysh [[buffer(8)]],
                    device const uint* topi [[buffer(9)]], device const float* topw [[buffer(10)]],
@@ -147,7 +147,7 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
     if (c >= a.H) break;
     const float y = v[j] * inv * (1.0f + w[e]);
     hn[size_t(row) * W + e] = y;
-    hnf[frag_off(row, e, W)] = bfloat(y);
+    hnf[frag_off(row, e, W)] = act_t(y);
   }
 }
 
@@ -156,7 +156,7 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
 // eliminating moe_combine_tiles and the 4x redundant yd/ysh reads across streams.
 kernel void hc_pre_pf(device float* h [[buffer(0)]], device const float* o [[buffer(1)]],
                       device const float* ydn [[buffer(2)]], device const float* w [[buffer(3)]],
-                      device float* hn [[buffer(4)]], device bfloat* hnf [[buffer(5)]],
+                      device float* hn [[buffer(4)]], device act_t* hnf [[buffer(5)]],
                       constant HcArgs& a [[buffer(6)]],
                       device const float* yd [[buffer(7)]], device const float* ysh [[buffer(8)]],
                       device const uint* topi [[buffer(9)]], device const float* topw [[buffer(10)]],
@@ -228,7 +228,7 @@ kernel void hc_pre_pf(device float* h [[buffer(0)]], device const float* o [[buf
       if (c >= a.H) break;
       const float y = v[j] * inv * (1.0f + w[e]);
       hn[size_t(row) * W + e] = y;
-      hnf[frag_off(row, e, W)] = bfloat(y);
+      hnf[frag_off(row, e, W)] = act_t(y);
     }
   }
 }
@@ -351,11 +351,11 @@ struct MidArgs {
 };
 
 // d = silu(down / HC) -> frag (K = R); inj = 2 sigmoid(inject / HC). One thread per output.
-kernel void hc_mid(device const float* y [[buffer(0)]], device bfloat* df [[buffer(1)]],
+kernel void hc_mid(device const float* y [[buffer(0)]], device act_t* df [[buffer(1)]],
                    device float* inj [[buffer(2)]], constant MidArgs& a [[buffer(3)]],
                    uint2 g [[thread_position_in_grid]]) {
   const uint row = g.y, j = g.x;
-  if (j < a.R) df[frag_off(row, j, a.R)] = bfloat(silu(y[size_t(row) * a.N + j] / float(a.HC)));
+  if (j < a.R) df[frag_off(row, j, a.R)] = act_t(silu(y[size_t(row) * a.N + j] / float(a.HC)));
   else if (a.combine && j < a.R + a.HC) inj[row * a.HC + (j - a.R)] = 2.0f * sigm(y[size_t(row) * a.N + j] / float(a.HC));
 }
 
@@ -365,7 +365,7 @@ struct MixArgs {
 
 // x = mean_s(sigmoid(mw_s) * hn_s) -> f32 and frag (K = H). One thread per output.
 kernel void hc_mix(device const float* mw [[buffer(0)]], device const float* hn [[buffer(1)]],
-                   device float* x [[buffer(2)]], device bfloat* xf [[buffer(3)]],
+                   device float* x [[buffer(2)]], device act_t* xf [[buffer(3)]],
                    constant MixArgs& a [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
   const uint row = g.y, c = g.x, W = a.H * a.HC;
   if (c >= a.H) return;
@@ -373,7 +373,7 @@ kernel void hc_mix(device const float* mw [[buffer(0)]], device const float* hn 
   for (uint t = 0; t < a.HC; t++) s += sigm(mw[size_t(row) * W + t * a.H + c]) * hn[size_t(row) * W + t * a.H + c];
   s = s / float(a.HC);
   x[size_t(row) * a.H + c] = s;
-  xf[frag_off(row, c, a.H)] = bfloat(s);
+  xf[frag_off(row, c, a.H)] = act_t(s);
 }
 
 // ------------------------------------------------------------------ GatedDeltaNet
@@ -419,7 +419,7 @@ static inline float gdn_col(thread float* st, float4 k4, float4 q4, float v, flo
 // [4 sg, 4 sg + 4) (gdn_col layout). Rows are processed strictly in order.
 static inline void gdn_head(device const float* y, device float* convh, device const float* convw, device float* S,
                             device const float* A_log, device const float* dt_bias, device const float* nw,
-                            device bfloat* of, constant GdnArgs& a, uint M, uint conv_par, uint row0, uint hv,
+                            device act_t* of, constant GdnArgs& a, uint M, uint conv_par, uint row0, uint hv,
                             threadgroup float* qs, threadgroup float* ks, threadgroup float* vs, threadgroup float* zs,
                             threadgroup float* os, threadgroup float* tmp, threadgroup float* sc,
                             ushort t, ushort sg, ushort lane) {
@@ -501,7 +501,7 @@ static inline void gdn_head(device const float* y, device float* convh, device c
     if (t < 128 && a.mode != 2) {
       const float tot = ((tmp[0] + tmp[1]) + tmp[2]) + tmp[3];
       float v = o * rsqrt(tot / float(a.dv) + EPS) * nw[t] * gdn_gate(zs[t]);
-      of[frag_off(row0 + r, hv * a.dv + t, a.nv * a.dv)] = bfloat(v);
+      of[frag_off(row0 + r, hv * a.dv + t, a.nv * a.dv)] = act_t(v);
     }
     if (r + 1 < M) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -522,7 +522,7 @@ kernel void gdn_step(device const float* y [[buffer(0)]],
                      device float* S [[buffer(3)]],          // [nv][dv][dk] (column-major per head)
                      device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
                      device const float* nw [[buffer(6)]],   // [dv]
-                     device bfloat* of [[buffer(7)]],        // frag, K = nv * dv
+                     device act_t* of [[buffer(7)]],        // frag, K = nv * dv
                      constant GdnArgs& a [[buffer(8)]],
                      uint3 g3 [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], PF_PARAMS) {
@@ -540,7 +540,7 @@ kernel void gdn_step_acc(device const float* y [[buffer(0)]],
                          device float* S [[buffer(3)]],
                          device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
                          device const float* nw [[buffer(6)]],
-                         device bfloat* of [[buffer(7)]],
+                         device act_t* of [[buffer(7)]],
                          constant GdnArgs& a [[buffer(8)]],
                          device const uint* gpu_acc [[buffer(9)]],
                          uint3 g3 [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
@@ -557,7 +557,7 @@ struct LaneGdn { device float* S; device float* convh; uint M, row0, conv_par, p
 kernel void gdn_lanes(device const float* y [[buffer(0)]], device const LaneGdn* lt [[buffer(1)]],
                       device const float* convw [[buffer(2)]],
                       device const float* A_log [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
-                      device const float* nw [[buffer(6)]], device bfloat* of [[buffer(7)]],
+                      device const float* nw [[buffer(6)]], device act_t* of [[buffer(7)]],
                       constant GdnArgs& a [[buffer(8)]],
                       uint3 g3 [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -633,7 +633,7 @@ struct RouteArgs {
 // renormalised; shared gate. One simdgroup per row (E <= 512: 16 logits per lane).
 // Then the same threadgroup builds the expert plan (moe_plan's job), after a barrier.
 kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[buffer(1)]],
-                      device float* topw [[buffer(2)]], device bfloat* shf [[buffer(3)]],
+                      device float* topw [[buffer(2)]], device act_t* shf [[buffer(3)]],
                       device float* sgate [[buffer(4)]], constant RouteArgs& a [[buffer(5)]],
                       device uint* slots [[buffer(6)]], device uint* nslots [[buffer(7)]],
                       device uint* slot_of [[buffer(8)]], device uint* rmask [[buffer(9)]],
@@ -656,7 +656,7 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
   for (uint idx = tid; idx < a.M * a.I; idx += ntid) {
     const uint rr = idx / a.I, j = idx % a.I;
     device const float* yq = y + size_t(rr) * a.N;
-    shf[frag_off(rr, j, a.I)] = bfloat(silu(yq[a.E + j]) * yq[a.E + a.I + j]);
+    shf[frag_off(rr, j, a.I)] = act_t(silu(yq[a.E + j]) * yq[a.E + a.I + j]);
   }
   for (uint row = sgi; row < a.M; row += ntid / 32) {  // one simdgroup per row (rows past 32: again)
   device const float* yr = y + size_t(row) * a.N;
@@ -795,30 +795,30 @@ struct ListArgs { uint M, topk, E, tile_rows, gx_gu, gx_dn; };
 DANKATTN_DEFINE_PLAN_LISTS(moe_plan_lists, ListArgs)
 
 struct ActArgs { uint M, split, N, I; };  // gate_up partials [slot][split][M][N = 2I]
-kernel void moe_act(device const float* y [[buffer(0)]], device bfloat* af [[buffer(1)]],
+kernel void moe_act(device const float* y [[buffer(0)]], device act_t* af [[buffer(1)]],
                     device const uint* nslots [[buffer(2)]], constant ActArgs& a [[buffer(3)]],
                     uint2 g [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                     uint2 ntg [[threads_per_threadgroup]]) {
   const uint slot = g.y, row = g.x, ntid = ntg.x;
   if (slot >= nslots[0]) return;
   device const float* ys = y + size_t(slot) * a.split * a.M * a.N;
-  device bfloat* as = af + size_t(slot) * 16 * a.I;
+  device act_t* as = af + size_t(slot) * 16 * a.I;
   for (uint j = tid; j < a.I; j += ntid) {
     float gg = psum(ys, a.split, a.M, a.N, row, j), u = psum(ys, a.split, a.M, a.N, row, a.I + j);
-    as[frag_off(row, j, a.I)] = bfloat(silu(gg) * u);
+    as[frag_off(row, j, a.I)] = act_t(silu(gg) * u);
   }
 }
 
 // Dense Qwen4 SwiGLU activation: gate|up rows [split][M][N = 2I] (gate in columns [0, I), up in
 // [I, 2I), the order convert/pack.py writes for ffn.gu) -> silu(gate) * up as the bf16 left-operand
 // fragment of ffn.dn. Same arithmetic as moe_act for one slot, without the router's slot count.
-kernel void ffn_act(device const float* y [[buffer(0)]], device bfloat* af [[buffer(1)]],
+kernel void ffn_act(device const float* y [[buffer(0)]], device act_t* af [[buffer(1)]],
                     constant ActArgs& a [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]],
                     ushort tid [[thread_index_in_threadgroup]], uint2 ntg [[threads_per_threadgroup]]) {
   const uint row = g.x, ntid = ntg.x;
   for (uint j = tid; j < a.I; j += ntid) {
     float gg = psum(y, a.split, a.M, a.N, row, j), u = psum(y, a.split, a.M, a.N, row, a.I + j);
-    af[frag_off(row, j, a.I)] = bfloat(silu(gg) * u);
+    af[frag_off(row, j, a.I)] = act_t(silu(gg) * u);
   }
 }
 
@@ -959,14 +959,14 @@ struct RmsArgs { uint D, K, src_stride, src_row0; };
 // Per row: x * rsqrt(mean(x^2) + eps) * (1 + w) over D, written to a K-wide frag with
 // element e at frag row r * (D / K) + e / K (D = K: plain; D = HC*K: one row per stream).
 kernel void rms_frag(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
-                     device bfloat* f [[buffer(2)]], constant RmsArgs& a [[buffer(3)]], TGARGS) {
+                     device act_t* f [[buffer(2)]], constant RmsArgs& a [[buffer(3)]], TGARGS) {
   threadgroup float tmp[32];
   device const float* xr = x + size_t(a.src_row0 + row) * a.src_stride;
   float ss = 0.0f;
   for (uint e = tid; e < a.D; e += ntid) ss = fma(xr[e], xr[e], ss);
   const float inv = rsqrt(tg_sum(ss, tmp, sg, lane, ntid / 32) / float(a.D) + EPS);
   const uint per = a.D / a.K;
-  for (uint e = tid; e < a.D; e += ntid) f[frag_off(row * per + e / a.K, e % a.K, a.K)] = bfloat(xr[e] * inv * (1.0f + w[e]));
+  for (uint e = tid; e < a.D; e += ntid) f[frag_off(row * per + e / a.K, e % a.K, a.K)] = act_t(xr[e] * inv * (1.0f + w[e]));
 }
 
 struct FuseArgs { uint H, HC; };
@@ -990,7 +990,7 @@ kernel void copy_rows(device const float* src [[buffer(0)]], device float* dst [
 // ------------------------------------------------------------------ prefill MoE (tiles)
 // Routing for many rows: one simdgroup per row, same arithmetic as moe_route.
 kernel void moe_route_rows(device const float* y [[buffer(0)]], device uint* topi [[buffer(1)]],
-                           device float* topw [[buffer(2)]], device bfloat* shf [[buffer(3)]],
+                           device float* topw [[buffer(2)]], device act_t* shf [[buffer(3)]],
                            device float* sgate [[buffer(4)]], constant RouteArgs& a [[buffer(5)]],
                            uint tgi [[threadgroup_position_in_grid]], ushort sgi [[simdgroup_index_in_threadgroup]],
                            ushort nsg [[simdgroups_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -1044,7 +1044,7 @@ kernel void moe_route_rows(device const float* y [[buffer(0)]], device uint* top
     }
     sgate[row] = sigm(yr[a.E + 2 * a.I]);
   }
-  for (uint j = lane; j < a.I; j += 32) shf[frag_off(row, j, a.I)] = bfloat(silu(yr[a.E + j]) * yr[a.E + a.I + j]);
+  for (uint j = lane; j < a.I; j += 32) shf[frag_off(row, j, a.I)] = act_t(silu(yr[a.E + j]) * yr[a.E + a.I + j]);
 }
 
 struct TileArgs { uint M, topk, E, maxtiles; };
@@ -1098,7 +1098,7 @@ kernel void moe_plan_tiles(device const uint* topi [[buffer(0)]], device uint* t
 struct GatherArgs { uint K; };
 // tile frags (16 rows each) <- rows of the layer input frag. In the frag layout k, k+1, k+2,
 // k+3 (k % 4 == 0) of a row are adjacent, so each thread moves 8 bytes.
-kernel void moe_gather(device const bfloat* xf [[buffer(0)]], device bfloat* xg [[buffer(1)]],
+kernel void moe_gather(device const act_t* xf [[buffer(0)]], device act_t* xg [[buffer(1)]],
                        device const uint* tile_rows [[buffer(2)]], device const uint* ntiles [[buffer(3)]],
                        constant GatherArgs& a [[buffer(4)]], uint3 g [[thread_position_in_grid]]) {
   const uint k = g.x * 4, i = g.y, t = g.z;
@@ -1524,7 +1524,7 @@ kernel void gdn_scan(device const float* y [[buffer(0)]], device float* convh [[
 }
 
 kernel void gdn_post(device const float* y [[buffer(0)]], device const float* oraw [[buffer(1)]],
-                     device const float* nw [[buffer(2)]], device bfloat* of [[buffer(3)]],
+                     device const float* nw [[buffer(2)]], device act_t* of [[buffer(3)]],
                      constant GdnArgs& a [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                      ushort t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]]) {
@@ -1539,7 +1539,7 @@ kernel void gdn_post(device const float* y [[buffer(0)]], device const float* or
   for (ushort i = 0; i < 4; i++) o2 += tmp[i];
   const float z = psum(y, a.split, a.M, a.N, r, C + hv * a.dv + t);
   const float v = o * rsqrt(o2 / float(a.dv) + EPS) * nw[t] * gdn_gate(z);
-  of[frag_off(r, hv * a.dv + t, a.nv * a.dv)] = bfloat(v);
+  of[frag_off(r, hv * a.dv + t, a.nv * a.dv)] = act_t(v);
 }
 
 // argmax / sample index -> token id for the restricted draft head
