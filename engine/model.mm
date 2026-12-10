@@ -529,7 +529,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   // an mm2 pipeline, plus its TILES 2 / 4 twins when steps can exceed 16 rows (not for gathered tiles)
   auto mm2pipe = [&](std::map<std::string, std::string> d) {
     id<MTLComputePipelineState> p = C.pipe(mm, "mm2", d);
-    if (MAXM > 16 && !d.count("GATHER"))
+    if (false && !d.count("GATHER"))  // TILES 2 / 4 twins: unused (wide steps run TILES 1 blocks)
       mm2_tiled[(__bridge void*)p] = {C.pipe(mm, "mm2", with(d, {{"TILES", "2"}})), C.pipe(mm, "mm2", with(d, {{"TILES", "4"}}))};
     return p;
   };
@@ -757,7 +757,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_map_ids = C.pipe(ops, "map_ids");
 
   // scratch
-  const uint32_t W = H * HC, M = MP, SL = MAXM * topk;
+  const uint32_t W = H * HC, M = MP, SL = VMAX * topk;  // grouped decode steps: <= VMAX rows (wide steps gather tiles)
   maxtiles = MP * topk / 16 + E;
   auto maxsplitN = [&](std::initializer_list<const Lin*> ls) {
     size_t m = 0;
@@ -779,8 +779,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     part_n = std::max(part_n, maxsplitN({&l.in, &l.moe_in, &l.ahc_dn, &l.mhc_dn, &l.ahc_up, &l.mhc_up, &l.out, &l.moe_sdown}));
     if (dense) part_n = std::max(part_n, maxsplitN({&l.ffn_gu, &l.ffn_dn}));
     // grouped partials hold one decode step: at most min(SL, E) expert slots of MAXM rows each
-    gpart = std::max({gpart, std::min<size_t>(SL, E) * MAXM * l.moe_gu.ksplit * l.moe_gu.N,
-                      std::min<size_t>(SL, E) * MAXM * l.moe_dn.ksplit * l.moe_dn.N});
+    gpart = std::max({gpart, std::min<size_t>(SL, E) * VMAX * l.moe_gu.ksplit * l.moe_gu.N,
+                      std::min<size_t>(SL, E) * VMAX * l.moe_dn.ksplit * l.moe_dn.N});
     if (l.ple) part_n = std::max(part_n, maxsplitN({&l.ple_kv}));
   }
   ydn_n = std::max(ydn_n, maxN({&mix_dn}));
@@ -820,7 +820,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   wtile = C.buf(std::max<size_t>(maxtiles, 1) * 4);
   mmpg_ind = C.buf(64);
   // a step's expert slots are distinct experts: at most min(MAXM * topk, E), each MAXM rows
-  const size_t ex_rows = std::max<size_t>(std::min<size_t>(SL, E) * MAXM, size_t(maxtiles) * 16);
+  const size_t ex_rows = std::max<size_t>(std::min<size_t>(SL, E) * VMAX, size_t(maxtiles) * 16);
   // dense: one gate|up output row per step row (prefill MP rows), af its silu(gate) * up fragment
   ygu = share ? share->ygu : C.buf(dense ? size_t(M) * L[0].ffn_gu.N * 4 : ex_rows * L[0].moe_gu.N * 4);
   af = share ? share->af : C.buf(dense ? size_t(M) * If * 2 : ex_rows * I * 2);
@@ -881,7 +881,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     lp_mode = lpe ? atoi(lpe) : 1;
     // TOL acceptance and the DLOG_TGT dump read whole verify rows: no pruning in such a process
     const bool full_env = (getenv("DANKATTN_TOL") && atof(getenv("DANKATTN_TOL")) > 0) || getenv("DANKATTN_DLOG_TGT");
-    if (lp_mode && (lm_head.bits != 16 || lm_head.N % 32 || lm_head.K % 128 || MAXM > 16 || !k_sample_merge || full_env))
+    if (lp_mode && (lm_head.bits != 16 || lm_head.N % 32 || lm_head.K % 128 || VMAX > 16 || !k_sample_merge || full_env))
       lp_mode = 0;
     if (lp_mode) {
       k_lp_chunk = C.pipe(ops, "lp_chunk");
@@ -1149,7 +1149,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     dense_bytes += b;
     bytes_by_tag[tag] += b;
   }
-  if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
+  if (use_mmp && !slots_max && !dec(M) && M >= mmp_min && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
     static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
@@ -1199,7 +1199,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N < 2048 && w.K <= 512))) ||
                         (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
-  if (sm_mode > 0 && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
+  if (sm_mode > 0 && sm_shape && !slots_max && dec(M) && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
       !pipe && epi <= 2 && (epi != 2 || HC == 4) && !do_pf_chk) {
     uint32_t s_sgs = w.sgs, s_ks = w.ksplit;
     const uint32_t G = w.K / w.gs;
@@ -1268,7 +1268,10 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
                     : (w.gs == 64 ? k_mm_w8g64 : k_mm_w8g128);
   const uint32_t RB = slots_max ? 1 : (M + 15) / 16;
   // a decode/verify step past 16 rows: tiles of 16 rows share each weight read (TILES variants)
-  const uint32_t T = (M > 16 && M <= MAXM && !(red2 && w.ksplit > 1 && !slots_max)) ? tiles_for(M) : 1;
+  // wide steps (17..MAXM rows) run as parallel 16-row blocks of the <= 16-row kernel (TILES 1): the same per-row
+  // arithmetic, and measured faster than the TILES 2 / 4 variants (M5 Ultra, 2026-12-10: 64 rows of GDN in 70.6 vs
+  // 153.7 us). Grouped wide steps gather each expert's rows into 16-row tiles (encode_layer).
+  const uint32_t T = 1;
   if (T > 1) {
     auto it = mm2_tiled.find((__bridge void*)p);
     if (it == mm2_tiled.end()) mtl::die("mm: no TILES variant of this mm2 pipeline");
@@ -1366,7 +1369,7 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
   static const bool hc_q8_on = !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
   static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
   static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
-  const bool pf_hct = (M > MAXM);
+  const bool pf_hct = !dec(M);
   const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && M >= mmp_min && pf_fast && pf_i8 &&
                        fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
                        mix_dn.gs == 128;

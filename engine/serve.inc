@@ -258,7 +258,7 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
     if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
     return false;
   };
-  auto row_off = [&](size_t M) { return (M > qwen::MAXM ? 0 : M - 1) * size_t(m.vocab) * 4; };
+  auto row_off = [&](size_t M) { return (M > qwen::VMAX ? 0 : M - 1) * size_t(m.vocab) * 4; };
   auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {  // forced span: one forward pass
     double ms = 0;
     for (size_t i = 0; i < f.size(); i += qwen::MP) {
@@ -303,7 +303,7 @@ struct Server {
   double slot_protect_s = 600;
   size_t lane_min_out = 2048;  // a lane takes a request only with this much room left for its reply
   bool share_prefix = true;    // DANKATTN_SHARE_PREFIX: a new lane request may fork from another model's checkpoint
-  bool lane_spec = true;       // DANKATTN_LANE_SPEC: joint MTP speculation on the lanes (at most MAXM/2 running)
+  bool lane_spec = true;       // DANKATTN_LANE_SPEC: joint MTP speculation on the lanes (at most VMAX/2 running)
   bool in_slot = false;        // true while lone() is active on a slot (enables cooperative yield to pool lanes)
   // Prefill chunk cap when lanes decode (0 = off); halved by adaptive_pf_chunk at 2+ decoding streams. 2048, not the
   // shared 256: with top-8 of 256 experts a 128-row chunk already streams ~98% of the experts, so small chunks cost
@@ -623,7 +623,7 @@ struct Server {
       for (size_t i = 0; i < f.size(); i += qwen::MP) {
         std::vector<uint32_t> c(f.begin() + long(i), f.begin() + long(std::min(f.size(), i + qwen::MP)));
         m.step(c);
-        if (i + qwen::MP >= f.size()) return (c.size() > qwen::MAXM ? 0u : c.size() - 1u) * size_t(m.vocab) * 4u;
+        if (i + qwen::MP >= f.size()) return (c.size() > qwen::VMAX ? 0u : c.size() - 1u) * size_t(m.vocab) * 4u;
       }
       return 0u;
     };
@@ -671,7 +671,7 @@ struct Server {
       if (!r->spec || !r->force.empty()) all_spec = false;
     }
     if (n_dec > 0) {
-      if (lane_spec && all_spec && n_dec * 2 <= qwen::MAXM) spec_step();
+      if (lane_spec && all_spec && n_dec * 2 <= qwen::VMAX) spec_step();
       else pool_step();
     }
   }
@@ -957,7 +957,7 @@ struct Server {
     drv.set_vision({});
     set_sampling(drv, *g[0]);  // one setting for every row of a joint step
     static const bool group_spec_env = !(getenv("DANKATTN_GROUP_SPEC") && atoi(getenv("DANKATTN_GROUP_SPEC")) == 0);
-    const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::MAXM) &&
+    const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::VMAX) &&
                           std::all_of(g.begin(), g.end(), [](const ReqP& q) { return (q->flags & 1) != 0; });
     qwen::SpecStats pst;
     const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst, use_spec);
