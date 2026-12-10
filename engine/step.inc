@@ -2655,7 +2655,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             want_all = m > MAXM;
             wide = m <= MAXM;
             const std::vector<uint32_t> g = forward(std::vector<uint32_t>(v.begin() + off, v.begin() + off + m), 0, &msc);
-            wide = false;
             want_all = false;
             ms += msc;
             fed += m;
@@ -2685,6 +2684,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             rollback(s0);
             ckpt_pool.push_back(s0.blob);
             SpecStats tmp;
+            // the re-fed rows (up to BCH - 1) stay on the decode kernels: wide is still set from the chunk
             const uint32_t last = feed(std::vector<uint32_t>(v.begin() + off, v.begin() + a + 1), true, &tmp);
             ms2 += tmp.prefill_ms;
             if (last != nt) {  // exactness broken: continue from the re-fed (committed) state instead of exiting
@@ -2693,6 +2693,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             }
             break;
           }
+          wide = false;
           lk.on_burst_result(bp.src, bp.pos, nr, a, SROWS, bp.len);
           if (st) {
             st->verify_ms += ms + ms2;
