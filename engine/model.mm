@@ -100,6 +100,126 @@ static const uint32_t split_tab_small[][6] = {
     {2048, 512, 64, 1, 1, 1},      // routed expert down
 };
 
+static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit);
+
+// Exact lm_head pruning: from the 16-bit head (register-direct fragments, element i of lane l of k-step ks of
+// fragment f is row 32 f + RN(l, i), column 32 ks + RK(l, i); convert/layout.py), build in the same element order
+// a symmetric W8 g128 shadow (code = rint(w / s), s = absmax / 127 in fp16, scales [N/32][G][32]) and per row
+// c_n = ||w_n - wq_n||_2 + 2^-10 ||w_n||_2 (rounding margin of both fp32-accumulated dot products, far above
+// 2 K 2^-24), rounded up. Lanes share the driver's.
+void Model::lp_build(const Model* share, bool big_gpu) {
+  const uint32_t N = lm_head.N, K = lm_head.K, KS = K / 32, G = K / 128, NF = N / 32;
+  if (share) {
+    lmq = share->lmq;
+    lp_c = share->lp_c;
+  } else {
+    const auto t0 = std::chrono::steady_clock::now();
+    lmq = lm_head;
+    lmq.bits = 8;
+    lmq.gs = 128;
+    lmq.w = C.buf(size_t(N) * K);
+    lmq.s = C.buf(size_t(N) * G * 2);
+    lmq.woff = lmq.soff = 0;
+    pick_split(N, K, 128, 1, big_gpu, lmq.sgs, lmq.ksplit);
+    lp_c = C.buf(size_t(N) * 4);
+    const __fp16* src = (const __fp16*)((const uint8_t*)lm_head.w.contents + lm_head.woff);
+    int8_t* q = (int8_t*)lmq.w.contents;
+    __fp16* sc = (__fp16*)lmq.s.contents;
+    float* cs = (float*)lp_c.contents;
+    auto rn = [](uint32_t l, uint32_t i) { return ((l >> 1) & 3u) + 4u * (l >> 4) + 8u * ((i >> 2) & 3u); };
+    dispatch_apply(NF, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t f) {
+      const __fp16* fs = src + f * size_t(KS) * 1024;
+      int8_t* fq = q + f * size_t(KS) * 1024;
+      float amax[32][16] = {};
+      for (uint32_t ks = 0; ks < KS; ks++)
+        for (uint32_t l = 0; l < 32; l++)
+          for (uint32_t i = 0; i < 32; i++) {
+            const float v = std::fabs(float(fs[(ks * 32 + l) * 32 + i]));
+            float& a = amax[rn(l, i)][ks / 4];
+            if (v > a) a = v;
+          }
+      float s[32][16];
+      for (uint32_t c = 0; c < 32; c++)
+        for (uint32_t g = 0; g < G; g++) {
+          __fp16 h = __fp16(amax[c][g] / 127.0f);
+          if (float(h) <= 0.0f) h = __fp16(1.0f);
+          sc[(f * G + g) * 32 + c] = h;
+          s[c][g] = float(h);
+        }
+      double d2[32] = {}, w2[32] = {};
+      for (uint32_t ks = 0; ks < KS; ks++)
+        for (uint32_t l = 0; l < 32; l++)
+          for (uint32_t i = 0; i < 32; i++) {
+            const size_t o = (ks * 32 + l) * 32 + i;
+            const uint32_t c = rn(l, i);
+            const float w = float(fs[o]), sg = s[c][ks / 4];
+            const float code = std::fmin(127.0f, std::fmax(-127.0f, std::rint(w / sg)));
+            fq[o] = int8_t(code);
+            const double d = double(w) - double(code) * double(sg);
+            d2[c] += d * d;
+            w2[c] += double(w) * double(w);
+          }
+      for (uint32_t c = 0; c < 32; c++)
+        cs[f * 32 + c] = std::nextafter(float(std::sqrt(d2[c]) + std::sqrt(w2[c]) / 1024.0), INFINITY);
+    });
+    static const Model* rep = nullptr;  // the driver model reports at exit (CLI modes)
+    if (!rep) {
+      rep = this;
+      atexit([] { rep->lp_report(); });
+    }
+    fprintf(stderr, "dankattn: lm_head pruning: W8 shadow %.0f MB built in %.0f ms (sgs %u, ksplit %u)\n",
+            (lmq.w.length + lmq.s.length + lp_c.length) / 1048576.0,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), lmq.sgs, lmq.ksplit);
+  }
+  lpw = lm_head;
+  lpw.N = LP_CAP * 32;
+  lpw.woff = lpw.soff = 0;
+  const uint32_t nch = (N + 8191) / 8192;
+  if (share && share->lp_yh) {  // lanes share the driver's scratch, as they share logits (steps never overlap)
+    lpw.w = lpw.s = share->lpw.w;
+    lp_yh = share->lp_yh;
+    lp_tk = share->lp_tk;
+    lp_bits = share->lp_bits;
+    lp_slot = share->lp_slot;
+    lp_ctl = share->lp_ctl;
+    lp_y = share->lp_y;
+    lp_xn = share->lp_xn;
+    lp_ref = share->lp_ref;
+    lp_refi = share->lp_refi;
+    lp_st = share->lp_st;
+    return;
+  }
+  lpw.w = lpw.s = C.buf(size_t(lpw.N) * K * 2);
+  lp_yh = C.buf(size_t(MAXM) * N * 4);
+  lp_tk = C.buf(size_t(MAXM) * nch * 64 * 4);  // per row: 32 segments per chunk x {lo, hi} keys
+  lp_bits = C.buf(size_t((N + 31) / 32) * 4);
+  memset(lp_bits.contents, 0, lp_bits.length);
+  lp_slot = C.buf(size_t(LP_CAP) * 32 * 4);
+  lp_ctl = C.buf(64 * 4);
+  memset(lp_ctl.contents, 0, lp_ctl.length);
+  lp_y = C.buf(size_t(MAXM) * lpw.N * 4);
+  lp_xn = C.buf(size_t(MAXM) * 4);
+  if (lp_mode == 2) {
+    lp_ref = C.buf(size_t(MAXM) * N * 4);
+    lp_refi = C.buf(size_t(MAXM) * 3 * 4);
+    lp_st = C.buf(16 * 4);
+    memset(lp_st.contents, 0, lp_st.length);
+  }
+}
+
+void Model::lp_report() const {
+  if (!lp_mode || !lp_ctl) return;
+  const uint32_t* c = (const uint32_t*)lp_ctl.contents;
+  fprintf(stderr, "lm_prune: %u pruned heads, candidates mean %.1f max %u, largest bucket %u, overflow %u\n", c[8],
+          c[8] ? double(c[9]) / c[8] : 0.0, c[10], c[12], c[11]);
+  if (lp_mode == 2 && lp_st) {
+    const uint32_t* s = (const uint32_t*)lp_st.contents;
+    fprintf(stderr, "lm_prune check: rows %u, bound violations %u (max |y-yh|/bound %.4f), candidate logits differ %u, "
+            "token differs %u, amax_m differs %u, amax_v differs %u -> %s\n", s[4], s[0], s[6] / 1e6, s[1], s[2], s[3], s[5],
+            (s[0] | s[1] | s[2] | s[3] | s[5]) ? "FAIL" : "exact");
+  }
+}
+
 static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit) {
   const uint32_t G = K / gs, nf = N / 32 * slots;
   static const bool tab = !(getenv("DANKATTN_SPLIT_TAB") && atoi(getenv("DANKATTN_SPLIT_TAB")) == 0);
@@ -756,6 +876,23 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     samp_rows = std::max<uint32_t>(MAXM, 32);
     samp_cand = share ? share->samp_cand : C.buf(size_t(samp_rows) * ((std::max<uint32_t>(vocab, lm_head.N) + 8191) / 8192) * 64 * 4);
   }
+  {
+    const char* lpe = getenv("DANKATTN_LM_PRUNE");  // default on (16-bit heads); 0 = off, 2 = also check every head
+    lp_mode = lpe ? atoi(lpe) : 1;
+    // TOL acceptance and the DLOG_TGT dump read whole verify rows: no pruning in such a process
+    const bool full_env = (getenv("DANKATTN_TOL") && atof(getenv("DANKATTN_TOL")) > 0) || getenv("DANKATTN_DLOG_TGT");
+    if (lp_mode && (lm_head.bits != 16 || lm_head.N % 32 || lm_head.K % 128 || MAXM > 16 || !k_sample_merge || full_env))
+      lp_mode = 0;
+    if (lp_mode) {
+      k_lp_chunk = C.pipe(ops, "lp_chunk");
+      k_lp_mark = C.pipe(ops, "lp_mark");
+      k_lp_bucket = C.pipe(ops, "lp_bucket");
+      k_lp_gather = C.pipe(ops, "lp_gather");
+      k_lp_scatter = C.pipe(ops, "lp_scatter");
+      k_lp_check = C.pipe(ops, "lp_check");
+      lp_build(share, big_gpu);
+    }
+  }
   nsel_trunk = C.buf(M * 4);
   nsel_mtp = C.buf(M * 4);
   nsel = nsel_trunk;
@@ -1206,6 +1343,12 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     } else {
       [e setBuffer:pf_sink offset:0 atIndex:13];
     }
+  }
+  if (mm_ind) {  // grid (w.N / 32 / nft, w.ksplit, NZ) or empty, written on the GPU (lm_head pruning fallback)
+    if (two || pz) mtl::die("mm: indirect dispatch needs a one-dispatch, prefetch-free matmul");
+    [e dispatchThreadgroupsWithIndirectBuffer:mm_ind indirectBufferOffset:mm_ind_off
+                        threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
+    return;
   }
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz)
      threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];

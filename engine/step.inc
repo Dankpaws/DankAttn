@@ -650,26 +650,67 @@ void Model::encode_sample(Rec& rc, const char* name, id<MTLBuffer> lg, id<MTLBuf
 void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                         const Lin* head) {
   hc_block(rc, dn, up, norm, M, pending, moe_o);
-  mm(rc, "mm.lm.head", head ? *head : lm_head, xf, logits, M);
-  ArgArgs ga{M, 1, head ? head->N : lm_head.N};
-  id<MTLComputeCommandEncoder> e = rc.op("argmax");
-  [e setComputePipelineState:k_argmax];
-  [e setBuffer:logits offset:0 atIndex:0];
-  [e setBuffer:amax_i offset:0 atIndex:1];
-  [e setBuffer:amax_v offset:0 atIndex:2];
-  [e setBuffer:amax_m offset:0 atIndex:4];
-  [e setBytes:&ga length:sizeof ga atIndex:3];
-  [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   const bool mapped = head && head == &mtp_head && has_sub_head;
   const bool per_row = !row_samp.empty();
-  if (per_row || (!lane_rows && temp > 0.0f)) {  // sampled tokens overwrite the argmax (row r predicts position p0 + r + 1)
-    struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
-        M, head ? head->N : lm_head.N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), p0 + 1,
-        mapped ? 1u : 0u, per_row ? 1u : 0u};
-    if (per_row && row_samp.size() < M) mtl::die("encode_head: row_samp has fewer rows than the step");
-    encode_sample(rc, "sample", logits, amax_i, &sa, sizeof sa, mapped ? sub_ids.b : logits, mapped ? sub_ids.off : 0,
-                  per_row ? (const void*)row_samp.data() : (const void*)&sa,
-                  per_row ? row_samp.size() * sizeof(RowSamp) : sizeof sa, M, sa.N);
+  const bool sampled = per_row || (!lane_rows && temp > 0.0f);  // sampled tokens overwrite the argmax
+  if (per_row && row_samp.size() < M) mtl::die("encode_head: row_samp has fewer rows than the step");
+  // row r predicts position p0 + r + 1
+  struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
+      M, head ? head->N : lm_head.N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), p0 + 1,
+      mapped ? 1u : 0u, per_row ? 1u : 0u};
+  const void* rs = per_row ? (const void*)row_samp.data() : (const void*)&sa;
+  const size_t rs_len = per_row ? row_samp.size() * sizeof(RowSamp) : sizeof sa;
+  id<MTLComputeCommandEncoder> e;
+  auto argmax_sample = [&]() {
+    ArgArgs ga{M, 1, head ? head->N : lm_head.N};
+    e = rc.op("argmax");
+    [e setComputePipelineState:k_argmax];
+    [e setBuffer:logits offset:0 atIndex:0];
+    [e setBuffer:amax_i offset:0 atIndex:1];
+    [e setBuffer:amax_v offset:0 atIndex:2];
+    [e setBuffer:amax_m offset:0 atIndex:4];
+    [e setBytes:&ga length:sizeof ga atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    if (sampled)
+      encode_sample(rc, "sample", logits, amax_i, &sa, sizeof sa, mapped ? sub_ids.b : logits, mapped ? sub_ids.off : 0, rs,
+                    rs_len, M, sa.N);
+  };
+  auto cp32 = [&](id<MTLBuffer> s, id<MTLBuffer> d, uint32_t d0, uint32_t n) {
+    e = rc.op("copy_u32");
+    [e setComputePipelineState:k_copy_u32];
+    [e setBuffer:s offset:0 atIndex:0];
+    [e setBuffer:d offset:0 atIndex:1];
+    [e setBytes:&d0 length:4 atIndex:2];
+    [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  };
+  const bool lp_go = lp_mode && !lp_full && (!head || head == &lm_head) && M <= MAXM;
+  if (lp_go && lp_mode == 2) {  // reference: the full head, argmax and sampler, kept for lp_check
+    mm(rc, "mm.lm.head", lm_head, xf, logits, M);
+    argmax_sample();
+    cp32(amax_i, lp_refi, 0, M);
+    cp32(amax_m, lp_refi, M, M);
+    cp32(amax_v, lp_refi, 2 * M, M);
+    cp32(logits, lp_ref, 0, M * lm_head.N);
+  }
+  if (lp_go) encode_lm_pruned(rc, M, rs, rs_len, per_row, sampled ? temp : 0.0f, top_k);
+  else mm(rc, "mm.lm.head", head ? *head : lm_head, xf, logits, M);
+  argmax_sample();
+  if (lp_go && lp_mode == 2) {
+    struct { uint32_t M, N, KS, cap, gx, gy, gz, per_row; float temp; uint32_t top_k; } la{M, lm_head.N, 0, 0, 0, 0, 0, 0, 0, 0};
+    e = rc.op("lm.check");
+    [e setComputePipelineState:k_lp_check];
+    [e setBuffer:logits offset:0 atIndex:0];
+    [e setBuffer:lp_ref offset:0 atIndex:1];
+    [e setBuffer:lp_yh offset:0 atIndex:2];
+    [e setBuffer:lp_c offset:0 atIndex:3];
+    [e setBuffer:lp_xn offset:0 atIndex:4];
+    [e setBuffer:lp_st offset:0 atIndex:5];
+    [e setBytes:&la length:sizeof la atIndex:6];
+    [e setBuffer:lp_refi offset:0 atIndex:7];
+    [e setBuffer:amax_i offset:0 atIndex:8];
+    [e setBuffer:amax_m offset:0 atIndex:9];
+    [e setBuffer:amax_v offset:0 atIndex:10];
+    [e dispatchThreads:MTLSizeMake(lm_head.N, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
   if (mapped) {
     e = rc.op("map");
@@ -679,6 +720,71 @@ void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, 
     [e setBytes:&M length:4 atIndex:2];
     [e dispatchThreads:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
   }
+}
+
+// Exact lm_head pruning (ops.metal lp_*): shadow head, candidates, exact recompute of the candidates with the
+// head's own mm2 on gathered fragments, scatter into a -inf row; more than LP_CAP fragments of candidates in
+// one column runs the full head instead (indirect grid written by lp_bucket). Returns true when encoded.
+bool Model::encode_lm_pruned(Rec& rc, uint32_t M, const void* rs, size_t rs_len, bool per_row, float t, uint32_t tk) {
+  const uint32_t N = lm_head.N, KS = lm_head.K / 32, nch = (N + 8191) / 8192;
+  uint32_t nft = 1;  // mm()'s fragments per threadgroup for this head
+  while (lm_head.sgs * nft < 4 && (N / 32) % (nft * 2) == 0) nft *= 2;
+  struct { uint32_t M, N, KS, cap, gx, gy, gz, per_row; float temp; uint32_t top_k; } la{
+      M, N, KS, LP_CAP, N / 32 / nft, lm_head.ksplit, 1u, per_row ? 1u : 0u, t, tk};
+  mm(rc, "mm.lm.shadow", lmq, xf, lp_yh, M);
+  id<MTLComputeCommandEncoder> e = rc.op("lm.select");
+  [e setComputePipelineState:k_lp_chunk];
+  [e setBuffer:lp_yh offset:0 atIndex:0];
+  [e setBuffer:xf offset:0 atIndex:1];
+  [e setBuffer:lp_c offset:0 atIndex:2];
+  [e setBuffer:logits offset:0 atIndex:3];
+  [e setBuffer:lp_tk offset:0 atIndex:4];
+  [e setBytes:&la length:sizeof la atIndex:5];
+  [e setBytes:rs length:rs_len atIndex:6];
+  [e setBuffer:lp_xn offset:0 atIndex:7];
+  [e dispatchThreadgroups:MTLSizeMake(nch, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  e = rc.op("lm.select");
+  [e setComputePipelineState:k_lp_mark];
+  [e setBuffer:lp_yh offset:0 atIndex:0];
+  [e setBuffer:lp_xn offset:0 atIndex:1];
+  [e setBuffer:lp_c offset:0 atIndex:2];
+  [e setBuffer:lp_bits offset:0 atIndex:3];
+  [e setBuffer:lp_tk offset:0 atIndex:4];
+  [e setBytes:&la length:sizeof la atIndex:5];
+  [e setBytes:rs length:rs_len atIndex:6];
+  [e dispatchThreadgroups:MTLSizeMake(nch, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  e = rc.op("lm.select");
+  [e setComputePipelineState:k_lp_bucket];
+  [e setBuffer:lp_bits offset:0 atIndex:0];
+  [e setBuffer:lp_slot offset:0 atIndex:1];
+  [e setBuffer:lp_ctl offset:0 atIndex:2];
+  [e setBytes:&la length:sizeof la atIndex:3];
+  [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  e = rc.op("lm.gather");
+  [e setComputePipelineState:k_lp_gather];
+  [e setBuffer:lm_head.w offset:lm_head.woff atIndex:0];
+  [e setBuffer:lpw.w offset:0 atIndex:1];
+  [e setBuffer:lp_slot offset:0 atIndex:2];
+  [e setBuffer:lp_ctl offset:0 atIndex:3];
+  [e setBytes:&la length:sizeof la atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(LP_CAP, KS, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  mm(rc, "mm.lm.exact", lpw, xf, lp_y, M);
+  e = rc.op("lm.scatter");
+  [e setComputePipelineState:k_lp_scatter];
+  [e setBuffer:lp_y offset:0 atIndex:0];
+  [e setBuffer:logits offset:0 atIndex:1];
+  [e setBuffer:lp_slot offset:0 atIndex:2];
+  [e setBuffer:lp_ctl offset:0 atIndex:3];
+  [e setBytes:&la length:sizeof la atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(LP_CAP, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  const size_t pfb = pf.bytes;
+  pf.bytes = 0;
+  mm_ind = lp_ctl;
+  mm_ind_off = 16;
+  mm(rc, "mm.lm.head", lm_head, xf, logits, M);  // empty grid unless the candidates overflowed
+  mm_ind = nil;
+  pf.bytes = pfb;
+  return true;
 }
 
 void Model::begin(Rec& rc, std::map<std::string, double>* profile) {
@@ -706,6 +812,10 @@ double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
     if (profile) mtl4->resolve_prof(*profile);
     rc.mtl4_e = nil;
     rc.mtl4 = nullptr;
+    if (lp_mode == 2) {  // test mode: the check totals, also for a server stopped by a signal
+      static uint32_t lp_n = 0;
+      if (++lp_n % 200 == 0) lp_report();
+    }
     return gpu_ms;
   }
   if (rc.e) [rc.e endEncoding];
@@ -782,7 +892,10 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
 
   Rec rc;
   begin(rc, profile);
+  const bool lp_full0 = lp_full;
+  if (logits_out) lp_full = true;  // the caller reads every logit
   const uint32_t MH = encode_trunk(rc, M, mode, p0);
+  lp_full = lp_full0;
   vis_rows = 0;
   const double ms = finish(rc, profile);
   if (gpu_ms) *gpu_ms = ms;
@@ -1270,7 +1383,10 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
   Rec rc;
   begin(rc, profile);
   lane_rows = true;
+  const bool lp_full0 = lp_full;
+  if (logits_out) lp_full = true;  // the caller reads every logit
   encode_trunk(rc, M, mode, jl[0].p0);
+  lp_full = lp_full0;
   lane_rows = false;
   row_samp.clear();
   const double ms = finish(rc, profile);
@@ -2289,6 +2405,12 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   spec = spec && (has_mtp || has_df2);
   ExactHook* const xh = exact_hook;
   if (xh && !(spec && has_df2)) mtl::die("generate: exact speculation needs DFlash2");
+  struct LpGuard {  // grammar / exact hooks sample from whole rows on the host
+    bool& f;
+    bool old;
+    ~LpGuard() { f = old; }
+  } lp_guard{lp_full, lp_full};
+  if (xh) lp_full = true;
   const auto tg0 = std::chrono::steady_clock::now();
   size_t reuse = 0;
   const size_t vcap = vis_reuse_cap;  // set_vision: an image differs from what this conversation holds

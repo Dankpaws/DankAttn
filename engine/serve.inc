@@ -422,6 +422,7 @@ struct Server {
     return !(stop || ++r.n >= r.max_new || r.q->cancel);
   }
   void finish_run(Run& r) {
+    lanes[r.lane]->lp_full = false;
     const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - r.t0).count() * 1e3f;
     lane_used[r.lane] = ++tick;
     fprintf(stderr, "dankattn: lane %u req prompt %zu (reused %u%s) gen %u in %u joint steps, prefill %.0f ms, %.1f tok/s wall%s%s\n",
@@ -554,6 +555,7 @@ struct Server {
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
     r->exact = (q->flags & EXACT_FLAGS) != 0u;
+    m.lp_full = r->exact;  // exact lanes sample from whole logits rows (lm_head pruning stays off for them)
     r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
     r->reused = resume_to(m, head);
@@ -855,7 +857,9 @@ struct Server {
     }
     if (q.flags & EXACT_FLAGS) {
       bool length = false;
+      m.lp_full = true;  // exact_run samples from whole logits rows
       const uint32_t n = exact_run(m, q, max_new, st, length);
+      m.lp_full = false;
       const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
       fprintf(stderr, "dankattn: slot %u exact req (flags %u) prompt %zu (reused %u) gen %u, prefill %.0f ms, %.1f tok/s wall%s\n",
               si, q.flags & EXACT_FLAGS, q.ids.size(), st.reused, n, st.prefill_ms, n / std::max(1e-9, double(wall) * 1e-3),
@@ -910,6 +914,7 @@ struct Server {
     end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new || looped);
     } catch (const std::runtime_error& e) {
       m.exact_hook = nullptr;
+      m.lp_full = false;
       m.reset();
       m.vspans.clear();
       error(q, e.what());
