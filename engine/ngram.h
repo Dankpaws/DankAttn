@@ -12,6 +12,7 @@ struct NgramTable {
   std::vector<Shard> shards;
   std::vector<int64_t> head_size, head_off, mult;
   uint32_t ngram_size = 3, heads_per = 8, dim = 160, group = 32, eos = 0, H = 0, bits = 4;
+  bool inl = false;  // 8-bit inline layout: per row bf16 scale[G], bf16 bias[G], uint8 code[dim]
   bool fp16 = false;
   uint64_t rows_per_shard = 0;
   uint32_t files = 0;  // distinct files the shards live in (bounds concurrent page faults, see rows_bf16)

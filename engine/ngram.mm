@@ -30,9 +30,12 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
   bits = j[@"bits"] ? [j[@"bits"] unsignedIntValue] : 4u;
   // A table this engine can't read must stop the load, not serve garbage (2026-12-08: an engine without
   // BF16 support read a bits=16 table as 4-bit and every reply was "!").
-  if (bits != 4u && bits != 16u) { fprintf(stderr, "fatal: ngram table %s: bits=%u unsupported\n", p.c_str(), bits); exit(1); }
+  if (bits != 4u && bits != 8u && bits != 16u) { fprintf(stderr, "fatal: ngram table %s: bits=%u unsupported\n", p.c_str(), bits); exit(1); }
+  inl = [j[@"layout"] isEqual:@"inline"];
+  if (bits == 8u && (group == 0 || dim % group || dim / group > 16)) { fprintf(stderr, "fatal: ngram table %s: 8-bit needs dim/group <= 16\n", p.c_str()); exit(1); }
+  if (inl && bits != 8u) { fprintf(stderr, "fatal: ngram table %s: inline layout needs bits=8\n", p.c_str()); exit(1); }
   for (NSString* r in j[@"requires"]) {
-    if (![r isEqualToString:@"ngram_bf16"]) {
+    if (![r isEqualToString:@"ngram_bf16"] && ![r isEqualToString:@"ngram_q8"] && ![r isEqualToString:@"ngram_inline"]) {
       fprintf(stderr, "fatal: ngram table %s requires '%s', which this engine lacks (update DankAttn)\n", p.c_str(), [r UTF8String]);
       exit(1);
     }
@@ -60,9 +63,10 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
       if (madv) madvise(m, st.st_size, MADV_RANDOM);
     }
     const uint8_t* base = maps[f];
+    const bool sep = bits != 16 && !inl;  // scales and biases in their own regions
     Shard sh{base + [s[@"w"] unsignedLongLongValue],
-             bits == 16 ? nullptr : base + [s[@"s"] unsignedLongLongValue],
-             bits == 16 ? nullptr : base + [s[@"b"] unsignedLongLongValue],
+             sep ? base + [s[@"s"] unsignedLongLongValue] : nullptr,
+             sep ? base + [s[@"b"] unsignedLongLongValue] : nullptr,
              [s[@"rows"] unsignedLongLongValue]};
     shards.push_back(sh);
   }
@@ -162,7 +166,11 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
   for (size_t i = 0; i < NR; i++)
     if (missp[i]) misses.push_back(i);
   if (misses.empty()) return;
-  const size_t row_bytes = (bits == 16) ? (size_t(dim) * 2u) : (size_t(words) * 4u);
+  // bytes per row in S.w: bf16 rows; 8-bit inline records (scales, biases, codes); 8-bit codes; 4-bit packed words
+  const size_t row_bytes = (bits == 16) ? (size_t(dim) * 2u)
+                         : (bits == 8) ? (inl ? size_t(groups) * 4u + dim : size_t(dim))
+                                       : (size_t(words) * 4u);
+  const bool sep = bits != 16 && !inl;
   // Are the missed rows already in the page cache? A mincore probe of up to 64 of them (>= 90% resident = warm).
   int warm_memo = -1;
   auto warm = [&]() -> bool {
@@ -197,16 +205,18 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
     const Shard* sh = shards.data();
     const uint64_t rps = rows_per_shard;
     const size_t* mq = misses.data();
-    const uint32_t nb_bits = bits;
+    const bool nb_sep = sep;
     auto advise = ^(size_t b) {
       std::vector<uintptr_t> pages;
-      pages.reserve(MB * (nb_bits == 16 ? 1 : 3));
+      pages.reserve(MB * (nb_sep ? 3 : 2));
       for (size_t k = b * MB, e = std::min(NM, k + MB); k < e; k++) {
         const uint64_t row = rid[mq[k]];
         const Shard& S = sh[row / rps];
         const uint64_t o = row % rps;
         pages.push_back(uintptr_t(S.w + o * row_bytes) & ~(pg - 1));
-        if (nb_bits != 16) {
+        const uintptr_t last = (uintptr_t(S.w + (o + 1) * row_bytes) - 1) & ~(pg - 1);  // a row can straddle a page
+        if (last != pages.back()) pages.push_back(last);
+        if (nb_sep) {
           pages.push_back(uintptr_t(S.s + o * groups * 2) & ~(pg - 1));
           pages.push_back(uintptr_t(S.b + o * groups * 2) & ~(pg - 1));
         }
@@ -231,6 +241,18 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
     uint16_t* dst = out + i * dim;
     if (bits == 16) {
       memcpy(dst, S.w + o * row_bytes, row_bytes);
+    } else if (bits == 8) {
+      const uint8_t* rec = S.w + o * row_bytes;
+      const uint8_t* code = inl ? rec + groups * 4u : rec;
+      uint16_t sc[16], bi[16];  // groups <= 16 (dim <= 512)
+      memcpy(sc, inl ? rec : S.s + o * groups * 2, groups * 2u);
+      memcpy(bi, inl ? rec + groups * 2u : S.b + o * groups * 2, groups * 2u);
+      for (uint32_t k = 0; k < dim; k++) {
+        // two statements: no fused multiply-add, so the rounding is torch's bf16(scale * q + bias) exactly
+        const float p = bf2f(sc[k / group]) * float(code[k]);
+        const float v = p + bf2f(bi[k / group]);
+        dst[k] = f2bf(v);
+      }
     } else {
       const uint32_t* w = (const uint32_t*)(S.w + o * words * 4);
       const uint16_t* sc = (const uint16_t*)(S.s + o * groups * 2);

@@ -4,7 +4,12 @@ per group (w = scale * q + bias), 8 codes per uint32 little-nibble-first. Writes
 ngram-000.bin ... (codes, scales, biases, each page-aligned), and ngram.json (shard offsets + hash
 constants) into the pack directory.
 
-  python -P tools/ngram_pack.py CKPT PACK_DIR [PLE_LAYER] [--bf16] [--one-file]
+  python -P tools/ngram_pack.py CKPT PACK_DIR [PLE_LAYER] [--bf16] [--one-file] [--bits=8 [--inline]]
+
+--bits=8: 8-bit affine codes (same groups, bf16 scale and bias; 1 byte per code), about half the BF16 table. Its quality
+cost on Qwen4-35B-A3B was not measurable (wikitext 6x512 paired, 2026-12-09), against +0.013 KL for 4-bit. --inline
+stores each row's scales and biases beside its codes (one page per cold row). Both declare requires ["ngram_q8"]
+(plus "ngram_inline").
 
 One file per shard because macOS serializes page faults per file: a cold prefill faults ~16 random rows per
 token across the table, and on a single 12.8 GB file those faults queue in the kernel (cold 8K-token prefill,
@@ -21,6 +26,7 @@ ngram_heads_vocab_sizes), so a rule change upstream fails here instead of silent
 Reports the table's relative MSE from quantization.
 """
 import json, os, sys, time
+import numpy as np
 import torch
 from safetensors import safe_open
 
@@ -31,7 +37,15 @@ GROUP = 32
 PAGE = 16384
 BF16 = "--bf16" in sys.argv
 ONE_FILE = "--one-file" in sys.argv
-sys.argv = [a for a in sys.argv if a not in ("--bf16", "--one-file")]
+INLINE = "--inline" in sys.argv
+BITS = 4
+for a in sys.argv:
+    if a.startswith("--bits="):
+        BITS = int(a.split("=", 1)[1])
+assert BITS in (4, 8), "--bits=4 or --bits=8"
+assert not INLINE or BITS == 8, "--inline is an 8-bit layout"
+sys.argv = [a for a in sys.argv if a not in ("--bf16", "--one-file", "--inline") and not a.startswith("--bits=")]
+QMAX = (1 << BITS) - 1
 src, out = os.path.abspath(sys.argv[1]), sys.argv[2]
 cfg = json.load(open(os.path.join(src, "config.json")))
 tc = cfg["text_config"]
@@ -120,19 +134,32 @@ try:
         g = w.view(R, dim // GROUP, GROUP)
         lo, hi = g.amin(-1), g.amax(-1)
         # scale and bias are stored in bf16, so quantize against the rounded values
-        s = ((hi - lo) / 15).clamp_min(1e-12).bfloat16().float()
+        s = ((hi - lo) / QMAX).clamp_min(1e-12).bfloat16().float()
         b = lo.bfloat16().float()
-        q = ((g - b[..., None]) / s[..., None]).round().clamp(0, 15)
+        q = ((g - b[..., None]) / s[..., None]).round().clamp(0, QMAX)
         deq = (s[..., None] * q + b[..., None]).bfloat16().float()  # the engine's bf16(scale*q + bias)
         num += float((deq - g).pow(2).sum()); den += float(g.pow(2).sum())
-        qi = q.to(torch.int64).view(R, dim // 8, 8)
-        word = torch.zeros(R, dim // 8, dtype=torch.int64)
-        for k in range(8):
-            word |= qi[..., k] << (4 * k)
         rec = dict(file=fname, rows=R)  # relative: engine resolves it against ngram.json's directory
-        rec["w"] = put(word.to(torch.int32).numpy().astype("<u4").tobytes())
-        rec["s"] = put(s.bfloat16().view(torch.int16).numpy().tobytes())
-        rec["b"] = put(b.bfloat16().view(torch.int16).numpy().tobytes())
+        if BITS == 8 and INLINE:
+            # one record per row: bf16 scale[G], bf16 bias[G], uint8 code[dim] (4 + 4 groups + 128 codes = 144 B for
+            # Qwen4), so a cold row is one page fault instead of three (codes, scales, biases in separate regions)
+            G = dim // GROUP
+            rows = np.concatenate([s.bfloat16().view(torch.int16).numpy().view(np.uint8).reshape(R, 2 * G),
+                                   b.bfloat16().view(torch.int16).numpy().view(np.uint8).reshape(R, 2 * G),
+                                   q.to(torch.uint8).numpy().reshape(R, dim)], axis=1)
+            rec["w"] = put(np.ascontiguousarray(rows).tobytes())
+        else:
+            if BITS == 8:
+                codes = q.to(torch.uint8).numpy().reshape(R, dim)  # one byte per code, in dim order
+            else:
+                qi = q.to(torch.int64).view(R, dim // 8, 8)
+                word = torch.zeros(R, dim // 8, dtype=torch.int64)
+                for k in range(8):
+                    word |= qi[..., k] << (4 * k)
+                codes = word.to(torch.int32).numpy().astype("<u4")
+            rec["w"] = put(codes.tobytes())
+            rec["s"] = put(s.bfloat16().view(torch.int16).numpy().tobytes())
+            rec["b"] = put(b.bfloat16().view(torch.int16).numpy().tobytes())
         shards.append(rec)
         if i % 16 == 15 or i == len(names) - 1:
             print(f"shard {i + 1}/{len(names)} rows {R} {time.time() - t0:.0f}s rel.mse {num / den:.3e}", flush=True)
@@ -144,7 +171,9 @@ assert shards[0]["rows"] * len(shards) >= offs[-1] + sizes[-1], "table smaller t
 eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
 json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=dim, group=GROUP, eos=eos,
                head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards,
-               source=dict(layer=L, bits=4, rel_mse=num / den)), open(os.path.join(out, "ngram.json"), "w"))
+               **(dict(bits=8, requires=["ngram_q8"] + (["ngram_inline"] if INLINE else []),
+                       layout="inline" if INLINE else "regions") if BITS == 8 else {}),
+               source=dict(layer=L, bits=BITS, rel_mse=num / den)), open(os.path.join(out, "ngram.json"), "w"))
 print(f"done: {len(shards)} shards x {shards[0]['rows']} rows in {len(files)} file(s), dim {dim}, "
       f"{sum(os.path.getsize(f) for f in files) / 2**30:.2f} GiB, "
       f"rel.mse {num / den:.3e}, {time.time() - t0:.0f}s")
