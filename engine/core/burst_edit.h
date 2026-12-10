@@ -102,9 +102,10 @@ struct FlatNgramIndex {
   // unchanged line rather than jumping to duplicate boilerplate elsewhere in the file.
   uint32_t find(const std::vector<uint32_t>& tail, uint32_t* out_len,
                 uint32_t cursor = NONE, uint32_t fwd_win = 512,
-                bool* out_fwd_hit = nullptr) const {
+                bool* out_fwd_hit = nullptr, uint32_t* out_hits = nullptr) const {
     *out_len = 0;
     if (out_fwd_hit) *out_fwd_hit = false;
+    if (out_hits) *out_hits = 0;
     if (tail.size() < N || head.empty() || tok.empty()) return NONE;
     if (has_sentinel(&tail[tail.size() - N])) return NONE;
 
@@ -119,6 +120,7 @@ struct FlatNgramIndex {
       if (m >= N) {
         *out_len = m;
         if (out_fwd_hit) *out_fwd_hit = true;
+        if (out_hits) *out_hits = 1;
         return cursor;
       }
     }
@@ -129,6 +131,7 @@ struct FlatNgramIndex {
     uint32_t best_score = 0;
     uint32_t best_dist = NONE;
     bool best_fwd = false;
+    uint32_t hits = 0;
 
     uint32_t seen = 0;
     for (uint32_t p = head[b]; p != NONE && seen < CAND; p = prev[p], seen++) {
@@ -140,6 +143,7 @@ struct FlatNgramIndex {
         m++;
       }
       if (m < N) continue;
+      hits++;
 
       const bool in_fwd = (cursor != NONE && p >= cursor && p <= cursor + fwd_win);
       const uint32_t dist = in_fwd ? (p - cursor) : NONE;
@@ -169,6 +173,7 @@ struct FlatNgramIndex {
     if (best == NONE) return NONE;
     *out_len = best_len;
     if (out_fwd_hit) *out_fwd_hit = best_fwd;
+    if (out_hits) *out_hits = hits;
     return best;
   }
 };
@@ -187,10 +192,15 @@ struct BurstEdit {
   double hist_rate[NB] = {0.30, 0.50, 0.70, 0.85};
   double pred_rate[NB] = {0.75, 0.85, 0.92, 0.96};
 
-  // Forward-cursor state (per request)
+  // Forward-cursor state (per request). Keep independent pred/hist cursors so switching
+  // between tool-framing / prediction buffers and file history preserves both locks.
   Source cursor_src = SRC_NONE;
   uint32_t cursor_pos = NONE;
   uint32_t cursor_age = 0;       // tokens emitted since last confirmed cursor match
+  uint32_t pred_cursor_pos = NONE;
+  uint32_t pred_cursor_age = 0;
+  uint32_t hist_cursor_pos = NONE;
+  uint32_t hist_cursor_age = 0;
   uint32_t burst_bet = 32;       // AIMD burst window (16..256)
   uint32_t cooldown = 0;         // verify rounds to wait after a bad burst
   uint32_t good = 0;             // consecutive accepted lookup/prediction tokens
@@ -199,6 +209,13 @@ struct BurstEdit {
   uint32_t burst_tokens = 0;     // accepted prediction-burst tokens (for OPUS telemetry)
   uint32_t burst_chunks = 0;     // prediction-burst verify rounds
   uint32_t burst_rollbacks = 0;  // prediction-burst rounds with < 100% acceptance
+
+  // Short-burst mode (8..MAXM rows inside mode==1 verify, zero rollback)
+  bool short_enabled = true;     // DANKATTN_SHORT_BURST (default 1 when enabled)
+  double short_rate = 0.70;      // EMA of acceptance on short-burst extension rows (i >= Keff)
+  uint32_t short_cap = 11;       // target draft count E in [7..31] (rows = E + 1 in [8..32])
+  uint32_t short_hits = 0;       // consecutive short-burst rounds with accepted extension tokens
+  uint32_t eff_smin = 16;        // adaptive mode==0 entry streak (16 -> 24 -> 32 on short-hunk rollbacks)
 
   // Configurable parameters
   bool enabled = true;           // DANKATTN_BURST_EDIT (default 1)
@@ -222,6 +239,10 @@ struct BurstEdit {
     cursor_src = SRC_NONE;
     cursor_pos = NONE;
     cursor_age = 0;
+    pred_cursor_pos = NONE;
+    pred_cursor_age = 0;
+    hist_cursor_pos = NONE;
+    hist_cursor_age = 0;
     burst_bet = 32;
     cooldown = 0;
     good = 0;
@@ -230,6 +251,10 @@ struct BurstEdit {
     burst_tokens = 0;
     burst_chunks = 0;
     burst_rollbacks = 0;
+    short_rate = 0.70;
+    short_cap = 11;
+    short_hits = 0;
+    eff_smin = hist_smin;
   }
 
   void clear_all() {
@@ -245,6 +270,8 @@ struct BurstEdit {
       if (apply_mode) {
         cursor_src = SRC_PRED;
         cursor_pos = 0;  // bias initial match toward the top of the file in apply mode
+        pred_cursor_pos = 0;
+        short_cap = 15;  // explicit single-file prediction starts at full MAXM=16 short bursts
       }
       cursor_age = 0;
       burst_bet = 32;
@@ -258,6 +285,9 @@ struct BurstEdit {
       cursor_src = SRC_NONE;
       cursor_pos = NONE;
     }
+    if (hist_cursor_pos != NONE && hist_cursor_pos >= newsize) {
+      hist_cursor_pos = NONE;
+    }
   }
 
   struct Match {
@@ -265,8 +295,10 @@ struct BurstEdit {
     uint32_t pos = NONE;
     uint32_t len = 0;
     bool fwd_hit = false;
+    uint32_t hits = 0;  // number of >=N-gram matches in the source index (1 = unique anchor)
 
     bool valid() const { return src != SRC_NONE && pos != NONE; }
+    bool unique() const { return hits == 1u; }
   };
 
   const std::vector<uint32_t>& buf_of(Source s) const {
@@ -286,17 +318,21 @@ struct BurstEdit {
   // Query prediction buffer first (if present), then conversation history.
   Match find(const std::vector<uint32_t>& tail) const {
     Match pm, hm;
-    const bool cursor_warm = (cursor_pos != NONE && cursor_age <= max_cursor_age);
 
+    const bool use_split = (enabled && short_enabled);
     if (has_prediction()) {
-      const uint32_t c = (cursor_warm && cursor_src == SRC_PRED) ? cursor_pos : NONE;
-      pm.pos = pred_idx.find(tail, &pm.len, c, fwd_win, &pm.fwd_hit);
+      const bool pc_warm = use_split ? (pred_cursor_pos != NONE && pred_cursor_age <= max_cursor_age)
+                                     : (cursor_src == SRC_PRED && cursor_pos != NONE && cursor_age <= max_cursor_age);
+      const uint32_t c = pc_warm ? (use_split ? pred_cursor_pos : cursor_pos) : NONE;
+      pm.pos = pred_idx.find(tail, &pm.len, c, fwd_win, &pm.fwd_hit, &pm.hits);
       if (pm.pos != NONE) pm.src = SRC_PRED;
     }
 
     if (!hist_idx.tok.empty()) {
-      const uint32_t c = (cursor_warm && cursor_src == SRC_HIST) ? cursor_pos : NONE;
-      hm.pos = hist_idx.find(tail, &hm.len, c, fwd_win, &hm.fwd_hit);
+      const bool hc_warm = use_split ? (hist_cursor_pos != NONE && hist_cursor_age <= max_cursor_age)
+                                     : (cursor_src == SRC_HIST && cursor_pos != NONE && cursor_age <= max_cursor_age);
+      const uint32_t c = hc_warm ? (use_split ? hist_cursor_pos : cursor_pos) : NONE;
+      hm.pos = hist_idx.find(tail, &hm.len, c, fwd_win, &hm.fwd_hit, &hm.hits);
       if (hm.pos != NONE) hm.src = SRC_HIST;
     }
 
@@ -307,7 +343,7 @@ struct BurstEdit {
         if (!hm.valid() || pm.fwd_hit || pm.len + 4 >= hm.len) return pm;
       } else {
         // Working-set mode (`speculate_buffers`): prefer history on equal/shorter matches so
-        // duplicate in-context buffers don't override a live history cursor lock.
+        // in-session files and conversation history aren't overridden by unrelated workspace buffers.
         if (!hm.valid() || (pm.fwd_hit && !hm.fwd_hit) || pm.len > hm.len) return pm;
       }
     }
@@ -335,10 +371,12 @@ struct BurstEdit {
     tail.reserve(htail + 1u);
     if (htail > 0) tail.insert(tail.end(), hist.end() - long(htail), hist.end());
     tail.push_back(anchor);
-    const bool cursor_warm = (cursor_pos != NONE && cursor_age <= max_cursor_age);
-    const uint32_t c = (cursor_warm && cursor_src == SRC_PRED) ? cursor_pos : NONE;
+    const bool use_split = (enabled && short_enabled);
+    const bool cursor_warm = use_split ? (pred_cursor_pos != NONE && pred_cursor_age <= max_cursor_age)
+                                       : (cursor_src == SRC_PRED && cursor_pos != NONE && cursor_age <= max_cursor_age);
+    const uint32_t c = cursor_warm ? (use_split ? pred_cursor_pos : cursor_pos) : NONE;
     Match m;
-    m.pos = pred_idx.find(tail, &m.len, c, fwd_win, &m.fwd_hit);
+    m.pos = pred_idx.find(tail, &m.len, c, fwd_win, &m.fwd_hit, &m.hits);
     if (m.pos == NONE) return false;
     m.src = SRC_PRED;
     const auto& buf = pred_idx.tok;
@@ -361,10 +399,13 @@ struct BurstEdit {
       cursor_src = SRC_PRED;
       cursor_pos = m.pos + accepted;
       cursor_age = 0;
+      pred_cursor_pos = m.pos + accepted;
+      pred_cursor_age = 0;
       good += accepted;
       bursts_seen++;
     } else {
       cursor_age++;
+      if (pred_cursor_pos != NONE) pred_cursor_age++;
       good = 0;
     }
     burst_tokens += accepted;
@@ -393,6 +434,8 @@ struct BurstEdit {
 
     const bool is_pred = (m.src == SRC_PRED);
     bool trigger = false;
+    const uint32_t smin = short_enabled ? std::max(hist_smin, eff_smin) : hist_smin;
+    const uint32_t relock_good = 4u;
     if (is_pred && pred_apply) {
       // Explicit single-file prediction buffer: trigger quickly unless EMA shows repeated rollbacks.
       const double rate = pred_rate[bucket(m.len)];
@@ -406,13 +449,13 @@ struct BurstEdit {
       // tasks (e.g. template filling) don't thrash on rollback/re-feed.
       const double rate = pred_rate[bucket(m.len)];
       if (rate >= 0.50) {
-        if (good >= hist_smin && m.len >= 8) trigger = true;
-        else if (bursts_seen > 0 && m.fwd_hit && m.len >= 6 && good >= 4) trigger = true;
+        if (good >= smin && m.len >= 8) trigger = true;
+        else if (bursts_seen > 0 && m.fwd_hit && m.len >= 6 && good >= relock_good) trigger = true;
       }
     } else if (!is_pred && enabled) {
       // Implicit history edit: much faster entry than legacy SMIN=48 once aligned.
-      if (good >= hist_smin && m.len >= 8) trigger = true;
-      else if (bursts_seen > 0 && m.fwd_hit && m.len >= 6 && good >= 4) trigger = true;
+      if (good >= smin && m.len >= 8) trigger = true;
+      else if (bursts_seen > 0 && m.fwd_hit && m.len >= 6 && good >= relock_good) trigger = true;
     } else {
       // Legacy behavior (DANKATTN_BURST_EDIT=0)
       const uint32_t legacy_bet = good >= 512 ? 256 : good >= 256 ? 128 : good >= 128 ? 64 : 32;
@@ -461,6 +504,8 @@ struct BurstEdit {
       cursor_src = src;
       cursor_pos = start_pos + accepted;
       cursor_age = 0;
+      if (src == SRC_PRED) { pred_cursor_pos = start_pos + accepted; pred_cursor_age = 0; }
+      else if (src == SRC_HIST) { hist_cursor_pos = start_pos + accepted; hist_cursor_age = 0; }
       good += accepted;
       bursts_seen++;
       clean_bursts++;
@@ -473,6 +518,7 @@ struct BurstEdit {
       else if (clean_bursts >= 5u) next_bet = max_rows;
       burst_bet = std::min<uint32_t>(max_rows, next_bet);
       cooldown = 0;
+      if (short_enabled) eff_smin = hist_smin;
     } else if (accepted >= 8u) {
       // Partial accept: we hit the start of an edit hunk! Keep the cursor locked right at
       // the edit boundary and step back to a nimble burst size instead of throwing away the lock.
@@ -480,6 +526,8 @@ struct BurstEdit {
       cursor_src = src;
       cursor_pos = start_pos + accepted;
       cursor_age = 1;  // 1 bonus token emitted at the edit start
+      if (src == SRC_PRED) { pred_cursor_pos = start_pos + accepted; pred_cursor_age = 1; }
+      else if (src == SRC_HIST) { hist_cursor_pos = start_pos + accepted; hist_cursor_age = 1; }
       good = 0;
       bursts_seen++;
       clean_bursts = 0;
@@ -492,13 +540,115 @@ struct BurstEdit {
       if (accepted > 0) {
         cursor_src = src;
         cursor_pos = start_pos + accepted;
+        if (src == SRC_PRED) pred_cursor_pos = start_pos + accepted;
+        else if (src == SRC_HIST) hist_cursor_pos = start_pos + accepted;
       }
       cursor_age += accepted + 1u;
+      if (pred_cursor_pos != NONE) pred_cursor_age += accepted + 1u;
+      if (hist_cursor_pos != NONE) hist_cursor_age += accepted + 1u;
       good = 0;
       clean_bursts = 0;
       burst_bet = fast_pred ? 24u : 32u;
       cooldown = (accepted == 0) ? 3u : 1u;
+      if (short_enabled) {
+        eff_smin = std::min<uint32_t>(32u, std::max(hist_smin, eff_smin) + 8u);
+      }
     }
+  }
+
+  // Decide whether the mode==1 verify chain builder should short-burst past `keff` up to
+  // `min(emax, 31)` drafts (up to MAXM rows = 16 or 32) without multiplicative `p *= pl` decay.
+  // Returns 0 to use normal PMIN gating, or the target draft count E_cap in [keff+1 .. min(emax, 31)].
+  uint32_t short_burst_cap(const Match& mlk, uint32_t keff, uint32_t agree,
+                           bool tail_lk, uint32_t emax) const {
+    if (!enabled || !short_enabled || !mlk.valid() || !can_advance(mlk)) return 0;
+    const uint32_t max_e = std::min<uint32_t>(emax, 31u);
+    if (keff >= max_e) return 0;
+
+    const bool fast_pred = (mlk.src == SRC_PRED && pred_apply);
+    const bool uniq = mlk.unique();
+    // Unique anchors lock faster than repeated boilerplate, but SRC_HIST still requires >= 5
+    // tokens and >= 2 DFlash2 agreements (or >= 8-token match) so short coincidences in novel
+    // codegen don't pad dead verify rows.
+    const uint32_t min_len = fast_pred ? 4u : (uniq ? 5u : 6u);
+    if (mlk.len < min_len) return 0;
+
+    const bool uniq_locked = fast_pred ? (uniq && tail_lk && (agree >= 1u || mlk.len >= 6u))
+                                       : (uniq && tail_lk && (agree >= 2u || mlk.len >= 8u));
+    const bool df2_locked = (agree >= 3u && tail_lk) || uniq_locked;
+    const bool ctx_locked = fast_pred ? (mlk.len >= 6u || (mlk.fwd_hit && mlk.len >= 4u))
+                                      : (agree >= 1u && ((good >= 8u && mlk.len >= 8u && tail_lk) ||
+                                                         (good >= 6u && mlk.fwd_hit && mlk.len >= 6u)));
+
+    if (df2_locked) {
+      if (short_rate < 0.25) return 0;
+    } else if (ctx_locked) {
+      if (short_rate < 0.35 || short_cap <= 7u) return 0;
+    } else {
+      return 0;
+    }
+
+    // `short_cap` is authoritative for both history and apply mode so backoff works uniformly on
+    // stale predictions (apply mode starts at 15 and ramps 15 -> 23 -> 31 only on real hits).
+    uint32_t cap = short_cap;
+    if (cap <= keff && df2_locked && short_rate >= 0.35) cap = 11u;
+    if (mlk.len >= 12u || short_hits >= 1u) {
+      cap = std::max<uint32_t>(cap, 15u);
+    }
+    cap = std::min<uint32_t>(cap, max_e);
+    return cap > keff ? cap : 0u;
+  }
+
+  // Update short-burst cap & EMA after a mode==1 verify round that extended past `keff` (`E > keff`).
+  void on_short_burst_result(uint32_t keff, uint32_t E, uint32_t accepted,
+                             bool miss_was_lk = false, uint32_t emax = 15u) {
+    if (E <= keff) return;
+    const uint32_t max_e = std::min<uint32_t>(emax, 31u);
+    if (accepted < keff) {
+      if (miss_was_lk) {
+        short_rate = 0.70 * short_rate;
+        short_hits = 0;
+        short_cap = (short_cap > 15u) ? 15u : (short_cap > 11u) ? 11u : 7u;
+      } else {
+        // DFlash2 missed before reaching the extension rows, so those extra verify rows were
+        // still wasted GPU work. Decay gently so novel codegen throttles off without punishing
+        // a single unlucky edit boundary.
+        short_rate = 0.85 * short_rate;
+        short_hits = 0;
+        if (short_cap > 15u) short_cap = 15u;
+        else if (short_cap > 11u) short_cap = 11u;
+        else if (short_rate < 0.40) short_cap = 7u;
+      }
+      return;
+    }
+    const uint32_t ext = E - keff;
+    const uint32_t ext_acc = accepted - keff;
+    if (accepted == E) {
+      short_rate = 0.85 * short_rate + 0.15 * 1.0;
+      short_hits++;
+      if (short_cap < 15u) short_cap = 15u;
+      else if (max_e > 15u) short_cap = std::min<uint32_t>(max_e, short_cap < 23u ? 23u : max_e);
+      short_cap = std::min<uint32_t>(short_cap, max_e);
+      if (eff_smin > hist_smin) eff_smin = std::max(hist_smin, eff_smin - 8u);
+    } else if (ext_acc >= 2u) {
+      // Hunk boundary hit after accepting >= 2 extension tokens: stay nimble for next re-lock.
+      const double frac = double(ext_acc) / double(ext);
+      short_rate = 0.85 * short_rate + 0.15 * std::max(0.65, frac);
+      short_hits++;
+      short_cap = (max_e > 15u && ext_acc >= 8u) ? 15u : 11u;
+    } else {
+      // 0..1 extension tokens accepted: fast backoff so novel code throttles off in 2-3 misses.
+      short_rate = 0.70 * short_rate;
+      short_hits = 0;
+      short_cap = (short_cap > 15u) ? 15u : (short_cap > 11u) ? 11u : 7u;
+    }
+  }
+
+  // Skip the 2nd DFlash2 GPU draft pass (DF2_CHAIN) when short-burst is actively landing hits
+  // and lookup already has a warm cursor lock to fill rows 7..15 on CPU for free.
+  bool should_skip_df2_chain() const {
+    return enabled && short_enabled && short_hits >= 1u && short_rate >= 0.45 && short_cap >= 11u &&
+           cursor_src != SRC_NONE && cursor_pos != NONE && cursor_age == 0 && good >= 6u;
   }
 
   // Update cursor + good streak after a normal (non-burst) verify round.
@@ -508,6 +658,8 @@ struct BurstEdit {
     if (cooldown > 0) cooldown--;
 
     bool saw_cursor = false;
+    bool saw_pred = false;
+    bool saw_hist = false;
     for (uint32_t i = 0; i < accepted; i++) {
       if (match_src[i] != SRC_NONE) {
         good++;
@@ -516,6 +668,15 @@ struct BurstEdit {
           cursor_pos = match_pos[i] + 1u;
           cursor_age = 0;
           saw_cursor = true;
+          if (match_src[i] == SRC_PRED) {
+            pred_cursor_pos = match_pos[i] + 1u;
+            pred_cursor_age = 0;
+            saw_pred = true;
+          } else if (match_src[i] == SRC_HIST) {
+            hist_cursor_pos = match_pos[i] + 1u;
+            hist_cursor_age = 0;
+            saw_hist = true;
+          }
         }
       } else {
         good = 0;
@@ -523,6 +684,12 @@ struct BurstEdit {
     }
     if (!saw_cursor) {
       cursor_age += accepted + 1u;
+    }
+    if (!saw_pred && pred_cursor_pos != NONE) {
+      pred_cursor_age += accepted + 1u;
+    }
+    if (!saw_hist && hist_cursor_pos != NONE) {
+      hist_cursor_age += accepted + 1u;
     }
     if (accepted < E) {
       good = 0;

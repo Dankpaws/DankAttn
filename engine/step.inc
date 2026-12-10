@@ -2507,18 +2507,28 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // to decode) using forward-cursor tracking and AIMD burst sizing over explicit prediction buffers
   // or conversation history.
   static const bool BURST_EDIT = !(getenv("DANKATTN_BURST_EDIT") && atoi(getenv("DANKATTN_BURST_EDIT")) == 0);
+  static const bool SHORT_BURST = BURST_EDIT && !(getenv("DANKATTN_SHORT_BURST") && atoi(getenv("DANKATTN_SHORT_BURST")) == 0);
   static const bool SMIN_SET = getenv("DANKATTN_STREAK_MIN") != nullptr;
   static const uint32_t SMIN = SMIN_SET ? uint32_t(atoi(getenv("DANKATTN_STREAK_MIN"))) : (BURST_EDIT ? 16u : 48u);
   lk.enabled = BURST_EDIT;
+  lk.short_enabled = SHORT_BURST;
   lk.hist_smin = SMIN;
   lk.good = 0;
   lk.cooldown = 0;
   lk.bursts_seen = 0;
   lk.burst_bet = 32;
+  lk.short_rate = 0.70;
+  lk.short_hits = 0;
+  lk.short_cap = (lk.has_prediction() && lk.pred_apply) ? 15u : 11u;
+  lk.eff_smin = SMIN;
   if (!lk.has_prediction()) {
     lk.cursor_src = Lookup::SRC_NONE;
     lk.cursor_pos = Lookup::NONE;
     lk.cursor_age = 0;
+    lk.pred_cursor_pos = Lookup::NONE;
+    lk.pred_cursor_age = 0;
+    lk.hist_cursor_pos = Lookup::NONE;
+    lk.hist_cursor_age = 0;
   }
   bool pending = false;  // a verify is waiting for its commit
   auto is_stop = [&](uint32_t t) { return t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
@@ -2702,7 +2712,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             dprob[p] = expf(s[uint32_t(s[16])] - mx) / z;
           }
           Keff = df2_sched.choose(dprob, K);
-          if (DF2_CHAIN && Keff == K && EMAX > K) {
+          if (DF2_CHAIN && Keff == K && EMAX > K && !(LK_ON && lk.should_skip_df2_chain())) {
             double P_surv = 1.0;
             bool stop_seen = false;
             for (uint32_t p = 0; p < K; p++) {
@@ -2816,6 +2826,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     std::vector<uint8_t> src;
     std::vector<Lookup::Source> msrc;
     uint32_t jd = 0;  // leading chain tokens equal to the MTP drafts
+    uint32_t sb_cap = 0;
+    bool sb_used = false;
     if (forced_round) {
       while (!forced_q.empty() && c.size() < EMAX) {
         c.push_back(forced_q.front());
@@ -2832,11 +2844,19 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       auto mlk = lk.find(tail);
       bool mtp_ok = true;
       double p = 1.0;
+      uint32_t sb_agree = 0;
+      bool sb_checked = false;
       while (c.size() < EMAX) {
         const uint32_t i = uint32_t(c.size());
+        if (i == Keff && !sb_checked) {
+          sb_checked = true;
+          const bool tail_lk = !src.empty() && (src.back() == 1 || src.back() == 2);
+          sb_cap = lk.short_burst_cap(mlk, Keff, sb_agree, tail_lk, EMAX);
+        }
         const bool hm = mtp_ok && i < Keff;
         const bool hl = lk.can_advance(mlk) && lk.token_at(mlk) < vocab;
         if (!hm && !hl) break;
+        if (i >= Keff && sb_cap > 0 && (i >= sb_cap || !hl)) break;
         const uint32_t ltok = hl ? lk.token_at(mlk) : 0u;
         const double pl = hl ? lk.rate_of(mlk.src, mlk.len) : 0.0;
         uint32_t t;
@@ -2844,14 +2864,17 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         Lookup::Source used_src = Lookup::SRC_NONE;
         uint32_t used_pos = Lookup::NONE;
         const double pm = hm ? pc(i) : 0.0;
-        if (hm && hl && d[i] == ltok) { t = d[i]; s = 2; used_src = mlk.src; used_pos = mlk.pos; p *= std::max(pm, pl); }
+        if (hm && hl && d[i] == ltok) { t = d[i]; s = 2; used_src = mlk.src; used_pos = mlk.pos; p *= std::max(pm, pl); sb_agree++; }
         else if (hm && (!hl || pl <= pm)) { t = d[i]; s = 0; p *= pm; }
         else {
           t = ltok; s = 1; used_src = mlk.src; used_pos = mlk.pos; p *= pl;
           if (hm && st) st->lk_override++;
           mtp_ok = false;
         }
-        if (i >= Keff && p < PMIN) break;  // rows past the MTP drafts must be worth their ~1.1 ms
+        if (i >= Keff) {
+          if (sb_cap > 0) sb_used = true;
+          else if (i >= 15u || p < PMIN) break;  // plain PMIN stays <= 16 rows (avoids TILES=2 step)
+        }
         if (jd == i && i < K && t == d[i]) jd++;
         c.push_back(t);
         src.push_back(s);
@@ -2975,7 +2998,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       if (trace) {
         std::string pat;
         for (uint32_t i = 0; i < E; i++) pat += src[i] == 0 ? 'm' : src[i] == 1 ? 'L' : 'b';
-        fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u\n", K, MV, a, pat.c_str(), lk.good);
+        fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u sb %u\n", K, MV, a, pat.c_str(), lk.good, uint32_t(sb_used));
       }
       {
         uint32_t tested = 0, ok = 0;
@@ -2992,6 +3015,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         lk.update_rate(msrc[i], clen[i], i < a);
         if (st) { st->lk_tested++; st->lk_accepted += i < a; }
       }
+      if (sb_used) lk.on_short_burst_result(Keff, E, a, a < E && src[a] == 1, EMAX);
       if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
       lk.on_verify_round(E, a, msrc.data(), mpos.data());
       pending = false;
@@ -3030,7 +3054,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         pre_Keff = df2_sched.choose(pre_dprob, K_next);
         draft_ms_last = dms;
         const uint32_t EMAX_next = std::min<uint32_t>(MAXM - 1, max_new - n - 1);
-        if (DF2_CHAIN && pre_Keff == K_next && EMAX_next > K_next) {
+        if (DF2_CHAIN && pre_Keff == K_next && EMAX_next > K_next && !(LK_ON && lk.should_skip_df2_chain())) {
           double P_surv = 1.0;
           bool stop_seen = false;
           for (uint32_t p = 0; p < K_next; p++) {
@@ -3192,7 +3216,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (trace) {
       std::string pat;
       for (uint32_t i = 0; i < E; i++) pat += src[i] == 0 ? 'm' : src[i] == 1 ? 'L' : 'b';
-      fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u\n", K, MV, a, pat.c_str(), lk.good);
+      fprintf(stderr, "TRACE round K %u rows %u accepted %u chain %s good %u sb %u\n", K, MV, a, pat.c_str(), lk.good, uint32_t(sb_used));
     }
     // per-draft MTP acceptance over the drafts whose outcome is known: d[i] is conditioned on
     // d[0..i-1], so it counts only while the chain followed the drafts (i <= jd); the true
@@ -3216,6 +3240,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       lk.update_rate(msrc[i], clen[i], i < a);
       if (st) { st->lk_tested++; st->lk_accepted += i < a; }
     }
+    if (sb_used) lk.on_short_burst_result(Keff, E, a, a < E && src[a] == 1, EMAX);
     if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
     lk.on_verify_round(E, a, msrc.data(), mpos.data());
     pending = true;

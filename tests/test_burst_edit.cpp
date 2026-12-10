@@ -317,6 +317,323 @@ static void test_workset_ema_backoff() {
   printf("PASS: test_workset_ema_backoff\n");
 }
 
+// Test 7: Short-burst lock/cap state machine (8..16 rows inside mode==1 verify).
+static void test_short_burst_lock_and_cap() {
+  BurstEdit be;
+  std::vector<uint32_t> doc(120);
+  for (uint32_t i = 0; i < 120; i++) doc[i] = 8000u + i;
+  be.sync_history(doc);
+
+  BurstEdit::Match m;
+  m.src = BurstEdit::SRC_HIST;
+  m.pos = 20;
+  m.len = 3;
+  m.fwd_hit = false;
+  m.hits = 3;  // repeated boilerplate
+
+  // Cold 3-gram or non-unique 5-token idiom with agree=2 -> must NOT lock (protects novel codegen)
+  assert(be.short_burst_cap(m, 7, /*agree=*/0, /*tail_lk=*/false, 15) == 0);
+  m.len = 5;
+  assert(be.short_burst_cap(m, 7, /*agree=*/2, /*tail_lk=*/true, 15) == 0);
+
+  // ctx_locked (good >= 8, len >= 8) must still require agree >= 1 so pure-L blind shots don't fire
+  be.good = 15;
+  m.len = 10;
+  assert(be.short_burst_cap(m, 7, /*agree=*/0, /*tail_lk=*/true, 15) == 0);
+  assert(be.short_burst_cap(m, 7, /*agree=*/1, /*tail_lk=*/true, 15) == 11);
+  be.good = 0;
+
+  // Unique SRC_HIST anchor: 4-token / agree=1 must NOT trigger (protects novel codegen);
+  // 5-token unique anchor with agree=2 probes conservatively at 11 drafts (not straight to 15)
+  m.hits = 1;
+  m.len = 4;
+  assert(be.short_burst_cap(m, 7, /*agree=*/1, /*tail_lk=*/true, 15) == 0);
+  m.len = 5;
+  assert(be.short_burst_cap(m, 7, /*agree=*/1, /*tail_lk=*/true, 15) == 0);
+  assert(be.short_burst_cap(m, 7, /*agree=*/2, /*tail_lk=*/true, 15) == 11);
+  m.hits = 3;
+
+  // Tier 1 (non-unique): DFlash2 agrees on >= 3 tokens and len >= 6 -> cold probe at 11 drafts (12 rows)
+  m.len = 6;
+  assert(be.short_burst_cap(m, 7, /*agree=*/3, /*tail_lk=*/true, 15) == 11);
+
+  // Full hit on extension (all 11 drafts accepted) -> steps up to 15 drafts (16 rows = MAXM)
+  be.on_short_burst_result(/*keff=*/7, /*E=*/11, /*accepted=*/11);
+  assert(be.short_cap == 15);
+  assert(be.short_hits == 1);
+  assert(be.short_burst_cap(m, 7, /*agree=*/3, /*tail_lk=*/true, 15) == 15);
+
+  // Hunk boundary partial hit (4 of 8 extension tokens accepted) -> stays healthy, nimble 11-draft cap
+  be.on_short_burst_result(/*keff=*/7, /*E=*/15, /*accepted=*/11);
+  assert(be.short_cap == 11);
+  assert(be.short_rate > 0.65);
+
+  // Mismatch inside DFlash2 prefix (accepted < keff) -> gentle EMA decay (keeps cap=11 on a single
+  // unlucky round, but throttles off if novel codegen repeatedly wastes unreached extension rows)
+  const double rate_saved = be.short_rate;
+  be.on_short_burst_result(/*keff=*/7, /*E=*/11, /*accepted=*/3);
+  assert(be.short_rate < rate_saved && be.short_rate > rate_saved * 0.80);
+  assert(be.short_cap == 11);
+
+  // 4 consecutive extension misses (0 accepted past keff) -> fast backoff throttles off completely
+  for (int i = 0; i < 4; i++) {
+    be.on_short_burst_result(/*keff=*/7, /*E=*/11, /*accepted=*/7);
+  }
+  assert(be.short_cap == 7);
+  assert(be.short_rate < 0.25);
+  m.len = 12;
+  assert(be.short_burst_cap(m, 7, /*agree=*/3, /*tail_lk=*/true, 15) == 0);
+
+  // reset_request() restores defaults cleanly
+  be.reset_request();
+  assert(be.short_cap == 11);
+  assert(be.short_hits == 0);
+  assert(be.short_rate > 0.69 && be.short_rate < 0.71);
+  assert(be.eff_smin == 16);
+
+  // Adaptive eff_smin ramps 16 -> 24 -> 32 on bad mode==0 rollbacks (<8 accepted),
+  // leaves profitable partial accepts (8..19) untouched, and resets on a clean full burst
+  be.on_burst_result(BurstEdit::SRC_HIST, 20, 32, 12, 256, 8);
+  assert(be.eff_smin == 16);
+  be.on_burst_result(BurstEdit::SRC_HIST, 20, 32, 5, 256, 8);
+  assert(be.eff_smin == 24);
+  be.on_burst_result(BurstEdit::SRC_HIST, 20, 32, 3, 256, 8);
+  assert(be.eff_smin == 32);
+  // Full short-burst hit decays eff_smin by 8 (32 -> 24 -> 16)
+  be.on_short_burst_result(/*keff=*/7, /*E=*/11, /*accepted=*/11, false, 31);
+  assert(be.eff_smin == 24);
+  be.on_short_burst_result(/*keff=*/7, /*E=*/15, /*accepted=*/15, false, 31);
+  assert(be.eff_smin == 16);
+  be.on_burst_result(BurstEdit::SRC_HIST, 20, 32, 3, 256, 8);
+  assert(be.eff_smin == 24);
+  be.on_burst_result(BurstEdit::SRC_HIST, 20, 32, 31, 256, 8);
+  assert(be.eff_smin == 16);
+
+  // Apply mode (`SRC_PRED`, pred_apply=true) starts at 15, ramps to 23/31 only on hits,
+  // and obeys backoff on misses instead of forcing 31
+  be.set_prediction(doc, /*apply_mode=*/true);
+  BurstEdit::Match pm;
+  pm.src = BurstEdit::SRC_PRED;
+  pm.pos = 20;
+  pm.len = 6;
+  pm.fwd_hit = true;
+  pm.hits = 1;
+  assert(be.short_burst_cap(pm, 7, /*agree=*/2, /*tail_lk=*/true, 31) == 15);
+  be.on_short_burst_result(/*keff=*/7, /*E=*/15, /*accepted=*/15, false, 31);
+  assert(be.short_burst_cap(pm, 7, /*agree=*/2, /*tail_lk=*/true, 31) == 23);
+  be.on_short_burst_result(/*keff=*/7, /*E=*/23, /*accepted=*/7, true, 31);
+  assert(be.short_burst_cap(pm, 7, /*agree=*/2, /*tail_lk=*/true, 31) == 15);
+  be.on_short_burst_result(/*keff=*/7, /*E=*/15, /*accepted=*/7, true, 31);
+  assert(be.short_burst_cap(pm, 7, /*agree=*/2, /*tail_lk=*/true, 31) == 11);
+  printf("PASS: test_short_burst_lock_and_cap\n");
+}
+
+// Test 8: Surgical edit_file hunks (5 hunks, 25-35 tok each, no prediction buffer, pure history).
+// Models the real M5 Ultra Df2Sched mode==1 verify cost (8.29 + 0.67 * (rows - 1) ms) and PMIN=0.15.
+static SimStats simulate_surgical_edits(const std::vector<uint32_t>& prompt,
+                                        const std::vector<uint32_t>& target_out,
+                                        bool short_burst_on) {
+  BurstEdit be;
+  be.enabled = true;
+  be.short_enabled = short_burst_on;
+  be.hist_smin = 16u;
+
+  std::vector<uint32_t> hist = prompt;
+  be.sync_history(hist);
+
+  SimStats s;
+  size_t pos = 0;
+  const uint32_t SROWS = 256;
+  const uint32_t EMAX = 15;  // MAXM - 1
+  const uint32_t KEFF = 7;   // df2_block - 1
+  const double PMIN = 0.15;
+
+  while (pos + 1 < target_out.size()) {
+    uint32_t x = target_out[pos];
+    std::vector<uint32_t> tail(hist.end() - std::min<size_t>(hist.size(), BurstEdit::MAXLEN), hist.end());
+    tail.push_back(x);
+
+    auto bp = be.plan_burst(tail, uint32_t(target_out.size() - pos), SROWS);
+    if (bp.fire) {
+      const auto& buf = be.buf_of(bp.src);
+      std::vector<uint32_t> v{x};
+      for (uint32_t i = 0; i + 1 < bp.rows && bp.pos + i < buf.size(); i++) {
+        if (buf[bp.pos + i] == FlatNgramIndex::SENTINEL) break;
+        v.push_back(buf[bp.pos + i]);
+      }
+      uint32_t nr = uint32_t(v.size());
+      uint32_t a = 0;
+      while (a + 1 < nr && pos + 1 + a < target_out.size() && target_out[pos + 1 + a] == v[a + 1]) a++;
+      be.on_burst_result(bp.src, bp.pos, nr, a, SROWS, bp.len);
+      s.burst_rounds++;
+      if (a + 1 != nr) {
+        s.burst_rollbacks++;
+        s.est_ms += 0.45 * nr + 0.45 * (a + 1);
+      } else {
+        s.est_ms += 0.45 * nr;
+      }
+      s.burst_tokens += a + 1;
+      for (uint32_t k = 0; k < a + 1; k++) hist.push_back(target_out[pos + k]);
+      pos += a + 1;
+      be.sync_history(hist);
+      continue;
+    }
+
+    // Mode == 1 verify round (simulating DFlash2 + BurstEdit chain builder in engine/step.inc)
+    auto mlk = be.find(tail);
+    std::vector<uint32_t> c, clen, mpos;
+    std::vector<uint8_t> src;
+    std::vector<BurstEdit::Source> msrc;
+    bool mtp_ok = true;
+    double p = 1.0;
+    uint32_t sb_agree = 0, sb_cap = 0;
+    bool sb_checked = false, sb_used = false;
+    const uint32_t rem = uint32_t(target_out.size() - pos - 1);
+    const uint32_t emax_r = std::min(EMAX, rem);
+
+    while (c.size() < emax_r) {
+      const uint32_t i = uint32_t(c.size());
+      if (i == KEFF && !sb_checked) {
+        sb_checked = true;
+        const bool tail_lk = !src.empty() && (src.back() == 1 || src.back() == 2);
+        sb_cap = be.short_burst_cap(mlk, KEFF, sb_agree, tail_lk, emax_r);
+      }
+      const bool hm = mtp_ok && i < KEFF;
+      const bool hl = be.can_advance(mlk);
+      if (!hm && !hl) break;
+      if (i >= KEFF && sb_cap > 0 && (i >= sb_cap || !hl)) break;
+
+      // DFlash2 predicts verbatim tokens well (~4-5 tokens) and novel tokens ~2 tokens
+      const uint32_t d_tok = (i < 4 || (hl && be.token_at(mlk) == target_out[pos + 1 + i]))
+                                 ? target_out[pos + 1 + i]
+                                 : 999999u;
+      const double pm = 0.85;
+      const uint32_t ltok = hl ? be.token_at(mlk) : 0u;
+      const double pl = hl ? be.rate_of(mlk.src, mlk.len) : 0.0;
+
+      uint32_t t;
+      uint8_t stype;
+      BurstEdit::Source usrc = BurstEdit::SRC_NONE;
+      uint32_t upos = BurstEdit::NONE;
+      if (hm && hl && d_tok == ltok) { t = d_tok; stype = 2; usrc = mlk.src; upos = mlk.pos; p *= std::max(pm, pl); sb_agree++; }
+      else if (hm && (!hl || pl <= pm)) { t = d_tok; stype = 0; p *= pm; }
+      else { t = ltok; stype = 1; usrc = mlk.src; upos = mlk.pos; p *= pl; mtp_ok = false; }
+
+      if (i >= KEFF) {
+        if (sb_cap > 0) sb_used = true;
+        else if (p < PMIN) break;
+      }
+      c.push_back(t);
+      src.push_back(stype);
+      clen.push_back(mlk.len);
+      msrc.push_back(usrc);
+      mpos.push_back(upos);
+      tail.push_back(t);
+      if (hl && ltok == t) { mlk.pos++; mlk.len++; }
+      else mlk = be.find(tail);
+    }
+
+    const uint32_t E = uint32_t(c.size());
+    uint32_t a = 0;
+    while (a < E && target_out[pos + 1 + a] == c[a]) a++;
+    for (uint32_t i = 0; i < E && i <= a; i++) {
+      if (src[i] == 1) be.update_rate(msrc[i], clen[i], i < a);
+      else if (src[i] == 2 && i < a && short_burst_on) be.update_rate(msrc[i], clen[i], true);
+    }
+    if (sb_used) be.on_short_burst_result(KEFF, E, a);
+    be.on_verify_round(E, a, msrc.data(), mpos.data());
+    s.decode_rounds++;
+    // M5 Ultra Df2Sched mode==1 cost: 8.29 ms + 0.67 ms * (rows - 1)
+    s.est_ms += 8.29 + 0.67 * double(E);
+    for (uint32_t k = 0; k < a + 1; k++) hist.push_back(target_out[pos + k]);
+    pos += a + 1;
+    be.sync_history(hist);
+  }
+  return s;
+}
+
+static void test_surgical_edit_file_hunks() {
+  // Original file in prompt (800 tokens)
+  std::vector<uint32_t> file(800);
+  for (uint32_t i = 0; i < 800; i++) file[i] = 3000u + i;
+  std::vector<uint32_t> prompt = {1, 2, 3, 4, 5};
+  prompt.insert(prompt.end(), file.begin(), file.end());
+
+  // 5 surgical edit_file calls: each emits tool framing (6 novel tok), oldString (28 verbatim tok),
+  // framing (4 novel tok), newString (14 verbatim + 5 edited + 14 verbatim tok), closing (3 novel tok).
+  std::vector<uint32_t> out;
+  auto push_novel = [&](uint32_t base, uint32_t cnt) {
+    for (uint32_t i = 0; i < cnt; i++) out.push_back(base + i);
+  };
+  for (uint32_t h = 0; h < 5; h++) {
+    const uint32_t off = 50u + h * 140u;
+    push_novel(70000u + h * 100u, 6);  // <tool_call><function=edit_file><parameter=oldString>
+    out.insert(out.end(), file.begin() + long(off), file.begin() + long(off + 28));
+    push_novel(71000u + h * 100u, 4);  // </parameter><parameter=newString>
+    out.insert(out.end(), file.begin() + long(off), file.begin() + long(off + 14));
+    push_novel(72000u + h * 100u, 5);  // surgical 5-token edit
+    out.insert(out.end(), file.begin() + long(off + 14), file.begin() + long(off + 28));
+    push_novel(73000u + h * 100u, 3);  // </parameter></function></tool_call>
+  }
+
+  auto base = simulate_surgical_edits(prompt, out, /*short_burst_on=*/false);
+  auto sb = simulate_surgical_edits(prompt, out, /*short_burst_on=*/true);
+  const double base_tps = out.size() / (base.est_ms * 1e-3);
+  const double sb_tps = out.size() / (sb.est_ms * 1e-3);
+
+  printf("SIM 5 surgical edit_file hunks (%zu tok, history-only):\n", out.size());
+  printf("  baseline (PMIN=0.15): %u decode rounds, %u bursts (%u rb) -> ~%.0f tok/s\n",
+         base.decode_rounds, base.burst_rounds, base.burst_rollbacks, base_tps);
+  printf("  short-burst (8..16) : %u decode rounds, %u bursts (%u rb) -> ~%.0f tok/s (%.1f%% faster)\n",
+         sb.decode_rounds, sb.burst_rounds, sb.burst_rollbacks, sb_tps,
+         100.0 * (sb_tps / base_tps - 1.0));
+
+  assert(sb.decode_rounds < base.decode_rounds);
+  assert(sb_tps > base_tps * 1.15);
+  printf("PASS: test_surgical_edit_file_hunks\n");
+}
+
+static void test_bad_burst_ages_split_cursors_and_propose_prediction() {
+  BurstEdit be;
+  std::vector<uint32_t> pred;
+  // Two identical 4-token prefixes [500, 501, 502, 503] separated by > fwd_win
+  pred.insert(pred.end(), {500, 501, 502, 503, 1111, 1112, 1113, 1114});
+  for (uint32_t i = 0; i < 600; i++) pred.push_back(40000u + i);
+  pred.insert(pred.end(), {500, 501, 502, 503, 2221, 2222, 2223, 2224});
+  be.set_prediction(pred, /*apply_mode=*/true);
+
+  // Lock pred_cursor near the second occurrence via record_prediction_verify (Hy4/Inkling/ERNIE path)
+  BurstEdit::Match m;
+  m.src = BurstEdit::SRC_PRED;
+  m.pos = 608;
+  m.len = 4;
+  be.record_prediction_verify(m, 4, 2);
+  assert(be.pred_cursor_pos == 610);
+  assert(be.pred_cursor_age == 0);
+
+  // Intervening history match shifts cursor_src to SRC_HIST, but pred_cursor stays warm for propose_prediction
+  std::vector<uint32_t> hist = {9001, 9002, 9003, 9004, 9005, 9006};
+  be.sync_history(hist);
+  BurstEdit::Source hsrc[2] = {BurstEdit::SRC_HIST, BurstEdit::SRC_HIST};
+  uint32_t hpos[2] = {3, 4};
+  be.on_verify_round(2, 2, hsrc, hpos);
+  assert(be.cursor_src == BurstEdit::SRC_HIST);
+  assert(be.pred_cursor_pos == 610);
+
+  std::vector<uint32_t> out;
+  BurstEdit::Match pm;
+  assert(be.propose_prediction({500, 501, 502}, 503, 4, out, &pm));
+  assert(pm.hits == 2);
+  assert(out.size() == 4 && out[0] == 2221);  // stayed locked on second occurrence via pred_cursor_pos
+
+  // Bad burst must age both split cursors rather than leaving pred_cursor_age == 0
+  const uint32_t age_before = be.pred_cursor_age;
+  be.on_burst_result(BurstEdit::SRC_PRED, 608, 32, 0, 256, 4);
+  assert(be.pred_cursor_age > age_before);
+  assert(be.hist_cursor_age > 0);
+  printf("PASS: test_bad_burst_ages_split_cursors_and_propose_prediction\n");
+}
+
 int main() {
   test_forward_cursor_relock();
   test_multi_hunk_edit_simulation();
@@ -324,6 +641,9 @@ int main() {
   test_proto_prediction_roundtrip();
   test_hist_rate_reset();
   test_workset_ema_backoff();
+  test_short_burst_lock_and_cap();
+  test_surgical_edit_file_hunks();
+  test_bad_burst_ages_split_cursors_and_propose_prediction();
   printf("ALL BURST-EDIT TESTS PASSED\n");
   return 0;
 }
