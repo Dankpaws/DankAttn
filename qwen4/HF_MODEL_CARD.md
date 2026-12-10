@@ -35,6 +35,7 @@ Mixed-precision quantization calibrated with importance-weighted clip search (`c
 - **Token embeddings (`embed_tokens`) & norms/vectors**: BF16 / f32
 - **PLE n-gram embedding table (~20.5B params, layer 2)**: **4-bit g32 affine** (`11.9 GiB` on SSD, mmapped with a 128 MB lock-free RAM row cache — **0 GiB wired GPU RAM**)
 - **KV caches**: runtime `kv8` on the 10 QSA layers (`10.75 KB/tok`)
+- **Burst Speculative Editing**: enabled by default (`DANKATTN_BURST_EDIT=1`, `DANKATTN_LK=1`). Spots verbatim spans from conversation history, `<think>` blocks, or explicit OpenAI `prediction` / `speculate_buffers` inputs and verifies 32–256 rows at once through the prefill path while preserving exact output. Set `DANKATTN_BURST_EDIT=0` to restore legacy streak thresholds or `DANKATTN_LK=0` to disable lookup/burst completely.
 - **Vision tower**: **included** as a standalone W8-g64 sub-pack (`vision/`, 471 MB, 27 blocks, out 2048). DankAttn `v2026.12.06+` loads it automatically when present (`DANKATTN_VISION=0` skips it); older builds ignore `vision/` and run text-only.
 
 ### Quality & Determinism (vs BF16 Reference)
