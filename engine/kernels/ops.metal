@@ -1594,3 +1594,235 @@ kernel void zero_u32(device uint* v [[buffer(0)]], uint i [[thread_position_in_g
 // whole words, unlike copy_rows' floats (small integers are denormal floats and may flush)
 kernel void copy_u32(device const uint* src [[buffer(0)]], device uint* dst [[buffer(1)]],
                      constant uint& dst0 [[buffer(2)]], uint i [[thread_position_in_grid]]) { dst[dst0 + i] = src[i]; }
+
+// ------------------------------------------------------------------ exact lm_head pruning (DANKATTN_LM_PRUNE)
+// The sampler reads only each row's top K <= 64 logits (greedy: the argmax and the runner-up for amax_m). A W8
+// shadow head gives yh with a certified bound |y_n - yh_n| <= c_n * ||x||_2 (c_n = ||W16_n - Wq_n||_2 plus a
+// rounding margin, built at load). tau = K-th largest (yh - e); every token with yh + e < tau has an exact logit
+// below the K-th largest exact candidate, so only candidates (yh + e >= tau) are recomputed, with the head's own
+// mm2 kernel on gathered fragments (each row keeps its column position), and every other logit is -inf. The top-K
+// set, its values, top-p, the Gumbel pick, the argmax and amax_m are then bit-identical to the full head.
+constant uint LPCH = 8192;
+struct LpArgs {
+  uint M, N, KS;       // rows, vocab, k-steps (K / 32)
+  uint cap;            // gathered fragments (32 rows each)
+  uint gx, gy, gz;     // full-head grid, dispatched indirectly when the candidates overflow cap
+  uint per_row;        // K from RowSamp[row]
+  float temp;
+  uint top_k;
+};
+static inline uint lp_k(constant LpArgs& a, constant RowSamp* rs, uint row) {
+  float t = a.temp;
+  uint k = a.top_k;
+  if (a.per_row) { t = rs[row].temp; k = rs[row].top_k; }
+  if (t <= 0.0f) return 2u;
+  return max(2u, min(k ? k : 64u, 64u));
+}
+// ||x_row||_2 of the head's left operand (16-row block 0 fragments, element i of lane l of k-step ks at
+// X[(ks * 32 + l) * 16 + i], row ((l >> 1) & 3) + 4 (l >> 4) + 8 ((i >> 2) & 1)), rounded up
+static inline float lp_xnorm(device const act_t* X, uint KS, uint m, ushort tid, ushort ntid, ushort sg, ushort lane,
+                             threadgroup float* tmp) {
+  float s = 0.0f;
+  for (uint j = tid; j < KS * 32; j += ntid) {
+    const uint ks = j >> 5, r = j & 31, ii = r >> 2;
+    const uint l = (r & 1) | ((m & 3) << 1) | (((r >> 1) & 1) << 3) | (((m >> 2) & 1) << 4);
+    const uint i = (ii & 3) | (((m >> 3) & 1) << 2) | ((ii >> 2) << 3);
+    const float v = float(X[(ks * 32 + l) * 16 + i]);
+    s = fma(v, v, s);
+  }
+  s = simd_sum(s);
+  if (lane == 0) tmp[sg] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float t = 0.0f;
+  for (uint i = 0; i < uint(ntid) / 32; i++) t += tmp[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return sqrt(t) * (1.0f + 1.0f / 2048.0f);
+}
+#define LP_TG_ARGS                                                                                         \
+  uint2 g [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],                   \
+      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],             \
+      uint2 tptg [[threads_per_threadgroup]]
+// radix select of the K-th largest of KEY(n) over n in [n0, n1) (whole threadgroup); returns the key, need = ties
+#define LP_SELECT(n0, n1, KEY, K, out_thr, out_need)                                                       \
+  {                                                                                                        \
+    uint prefix = 0, mask = 0, need = (K);                                                                 \
+    for (int shift = 24; shift >= 0; shift -= 8) {                                                         \
+      if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);                          \
+      threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+      for (uint n = (n0) + tid; n < (n1); n += ntid) {                                                     \
+        const uint kk = KEY;                                                                               \
+        if ((kk & mask) == prefix) atomic_fetch_add_explicit(&hist[(kk >> shift) & 255u], 1u, memory_order_relaxed); \
+      }                                                                                                    \
+      threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+      if (tid == 0) {                                                                                      \
+        uint cum = 0, d = 0;                                                                               \
+        for (int i = 255; i >= 0; i--) {                                                                   \
+          const uint hc = atomic_load_explicit(&hist[i], memory_order_relaxed);                            \
+          if (cum + hc >= need) { d = uint(i); break; }                                                    \
+          cum += hc;                                                                                       \
+        }                                                                                                  \
+        bcast[0] = d;                                                                                      \
+        bcast[1] = need - cum;                                                                             \
+      }                                                                                                    \
+      threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+      prefix |= bcast[0] << shift;                                                                         \
+      mask |= 255u << shift;                                                                               \
+      need = bcast[1];                                                                                     \
+      threadgroup_barrier(mem_flags::mem_threadgroup);                                                     \
+    }                                                                                                      \
+    out_thr = prefix;                                                                                      \
+    out_need = need;                                                                                       \
+  }
+
+// grid (chunks of LPCH, rows): per 256-token segment (one simdgroup, 8 consecutive tokens per lane) the largest
+// lower- and upper-bound keys -> seg[row][2 * (chunk * 32 + sg) + {0, 1}]; logits -> -inf. tau' = K-th largest
+// segment maximum <= tau (the K largest segment maxima are K distinct tokens), so candidates {yh + e >= tau'}
+// still hold the exact top K, and tau' = tau whenever the top K sit in distinct segments (64 of 992: nearly always).
+kernel void lp_chunk(device const float* yh [[buffer(0)]], device const act_t* X [[buffer(1)]],
+                     device const float* cs [[buffer(2)]], device float* lg [[buffer(3)]], device uint* seg [[buffer(4)]],
+                     constant LpArgs& a [[buffer(5)]], constant RowSamp* rs [[buffer(6)]], device float* xno [[buffer(7)]],
+                     LP_TG_ARGS) {
+  const ushort ntid = ushort(tptg.x);
+  threadgroup float tmp[32];
+  const uint chunk = g.x, row = g.y, nch = (a.N + LPCH - 1) / LPCH;
+  const float xn = lp_xnorm(X, a.KS, row, tid, ntid, sg, lane, tmp);
+  if (chunk == 0 && tid == 0) xno[row] = xn;
+  device const float* yr = yh + size_t(row) * a.N;
+  device float* lr = lg + size_t(row) * a.N;
+  const uint n0 = chunk * LPCH + uint(tid) * 8, n1 = min(a.N, n0 + 8);
+  uint klo = 0, khi = 0;
+  for (uint n = n0; n < n1; n++) {
+    lr[n] = -INFINITY;
+    klo = max(klo, fkey(fma(-cs[n], xn, yr[n])));
+    khi = max(khi, fkey(fma(cs[n], xn, yr[n])));
+  }
+  klo = simd_max(klo);
+  khi = simd_max(khi);
+  if (lane == 0) {
+    device uint* o = seg + (size_t(row) * nch * 32 + chunk * 32 + sg) * 2;
+    o[0] = klo;
+    o[1] = khi;
+  }
+}
+
+// grid (chunks, rows): tau' = K-th largest segment maximum of the row; mark tokens with an upper bound >= tau'
+// (a segment whose largest upper bound is below tau' is skipped)
+kernel void lp_mark(device const float* yh [[buffer(0)]], device const float* xno [[buffer(1)]],
+                    device const float* cs [[buffer(2)]], device atomic_uint* bits [[buffer(3)]],
+                    device const uint* seg [[buffer(4)]], constant LpArgs& a [[buffer(5)]], constant RowSamp* rs [[buffer(6)]],
+                    LP_TG_ARGS) {
+  const ushort ntid = ushort(tptg.x);
+  threadgroup atomic_uint hist[256];
+  threadgroup uint bcast[2];
+  const uint chunk = g.x, row = g.y, nch = (a.N + LPCH - 1) / LPCH, NS = nch * 32;
+  const float xn = xno[row];
+  device const uint* sr = seg + size_t(row) * NS * 2;
+  uint thr, need;
+  LP_SELECT(0u, NS, sr[2 * n], lp_k(a, rs, row), thr, need)
+  (void)need;
+  if (sr[2 * (chunk * 32 + sg) + 1] < thr) return;  // this simdgroup's segment cannot reach tau' (no barriers follow)
+  const float tau = fkey_inv(thr);
+  device const float* yr = yh + size_t(row) * a.N;
+  const uint n0 = chunk * LPCH + uint(tid) * 8, n1 = min(a.N, n0 + 8);
+  for (uint n = n0; n < n1; n++)
+    if (fma(cs[n], xn, yr[n]) >= tau) atomic_fetch_or_explicit(&bits[n >> 5], 1u << (n & 31u), memory_order_relaxed);
+}
+
+// one threadgroup: candidate union -> slots, bucketed by column (n & 31) so each row keeps its fragment column;
+// ctl: [0] fragments used, [1] overflow, [2] candidates, [3] largest bucket, [4..6] fallback grid, [8..] totals
+kernel void lp_bucket(device atomic_uint* bits [[buffer(0)]], device uint* slot [[buffer(1)]], device uint* ctl [[buffer(2)]],
+                      constant LpArgs& a [[buffer(3)]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort ntid [[threads_per_threadgroup]]) {
+  threadgroup atomic_uint bc[32];
+  if (tid < 32) atomic_store_explicit(&bc[tid], 0u, memory_order_relaxed);
+  for (uint i = tid; i < a.cap * 32; i += ntid) slot[i] = 0xFFFFFFFFu;
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  const uint NW = (a.N + 31) / 32;
+  for (uint w = tid; w < NW; w += ntid) {
+    uint v = atomic_load_explicit(&bits[w], memory_order_relaxed);
+    if (!v) continue;
+    atomic_store_explicit(&bits[w], 0u, memory_order_relaxed);
+    while (v) {
+      const uint b = ctz(v);
+      v &= v - 1u;
+      const uint s = atomic_fetch_add_explicit(&bc[b], 1u, memory_order_relaxed);
+      if (s < a.cap) slot[s * 32 + b] = w * 32 + b;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint mx = 0, tot = 0;
+    for (uint b = 0; b < 32; b++) {
+      const uint c = atomic_load_explicit(&bc[b], memory_order_relaxed);
+      mx = max(mx, c);
+      tot += c;
+    }
+    const uint over = mx > a.cap ? 1u : 0u;
+    ctl[0] = min(mx, a.cap);
+    ctl[1] = over;
+    ctl[2] = tot;
+    ctl[3] = mx;
+    ctl[4] = over ? a.gx : 0u;
+    ctl[5] = a.gy;
+    ctl[6] = a.gz;
+    ctl[8] += 1u;
+    ctl[9] += tot;
+    ctl[10] = max(ctl[10], tot);
+    ctl[11] += over;
+    ctl[12] = max(ctl[12], mx);
+  }
+}
+
+// grid (cap fragments, k-steps) x 32 lanes: copy each slot's row (same column) into the scratch fragments
+kernel void lp_gather(device const uint2* W [[buffer(0)]], device uint2* Wd [[buffer(1)]], device const uint* slot [[buffer(2)]],
+                      device const uint* ctl [[buffer(3)]], constant LpArgs& a [[buffer(4)]],
+                      uint2 g [[threadgroup_position_in_grid]], ushort l [[thread_index_in_threadgroup]]) {
+  const uint f = g.x, ks = g.y;
+  if (ctl[1] != 0u || f >= ctl[0]) return;
+  const size_t db = (size_t(f * a.KS + ks) * 32 + l) * 8;
+  for (uint q = 0; q < 4; q++) {  // lane l holds columns ((l >> 1) & 3) + 4 (l >> 4) + 8 q: elements 4q.. and 16 + 4q..
+    const uint c = ((l >> 1) & 3u) + 4u * (l >> 4) + 8u * q;
+    const uint r = slot[f * 32 + c];
+    uint2 v0 = uint2(0), v1 = uint2(0);
+    if (r != 0xFFFFFFFFu) {
+      const size_t sb = (size_t((r >> 5) * a.KS + ks) * 32 + l) * 8;
+      v0 = W[sb + q];
+      v1 = W[sb + 4 + q];
+    }
+    Wd[db + q] = v0;
+    Wd[db + 4 + q] = v1;
+  }
+}
+
+// grid (cap fragments) x 32 columns: exact candidate logits into the -inf row
+kernel void lp_scatter(device const float* yc [[buffer(0)]], device float* lg [[buffer(1)]], device const uint* slot [[buffer(2)]],
+                       device const uint* ctl [[buffer(3)]], constant LpArgs& a [[buffer(4)]],
+                       uint f [[threadgroup_position_in_grid]], ushort c [[thread_index_in_threadgroup]]) {
+  if (ctl[1] != 0u || f >= ctl[0]) return;
+  const uint r = slot[f * 32 + c];
+  if (r == 0xFFFFFFFFu) return;
+  const uint NC = a.cap * 32;
+  for (uint m = 0; m < a.M; m++) lg[size_t(m) * a.N + r] = yc[size_t(m) * NC + f * 32 + c];
+}
+
+// test mode (DANKATTN_LM_PRUNE=2): ref = the full head's logits, refi = its [amax_i | amax_m | amax_v] (after sampling).
+// st: [0] bound violations, [1] candidate bits differ, [2] token differs, [3] amax_m differs, [4] rows, [5] amax_v
+// differs, [6] max |y - yh| / bound in 1e-6
+kernel void lp_check(device const float* lg [[buffer(0)]], device const float* ref [[buffer(1)]], device const float* yh [[buffer(2)]],
+                     device const float* cs [[buffer(3)]], device const float* xno [[buffer(4)]], device atomic_uint* st [[buffer(5)]],
+                     constant LpArgs& a [[buffer(6)]], device const uint* refi [[buffer(7)]], device const uint* ai [[buffer(8)]],
+                     device const uint* am [[buffer(9)]], device const uint* av [[buffer(10)]], uint2 p [[thread_position_in_grid]]) {
+  const uint n = p.x, row = p.y;
+  if (n >= a.N) return;
+  const size_t o = size_t(row) * a.N + n;
+  const float y = ref[o], e = cs[n] * xno[row];
+  if (fabs(y - yh[o]) > e) atomic_fetch_add_explicit(&st[0], 1u, memory_order_relaxed);
+  if (e > 0.0f) atomic_fetch_max_explicit(&st[6], uint(min(fabs(y - yh[o]) / e, 4000.0f) * 1e6f), memory_order_relaxed);
+  if (isfinite(lg[o]) && as_type<uint>(lg[o]) != as_type<uint>(y)) atomic_fetch_add_explicit(&st[1], 1u, memory_order_relaxed);
+  if (n == 0) {
+    atomic_fetch_add_explicit(&st[4], 1u, memory_order_relaxed);
+    if (ai[row] != refi[row]) atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed);
+    if (am[row] != refi[a.M + row]) atomic_fetch_add_explicit(&st[3], 1u, memory_order_relaxed);
+    if (av[row] != refi[2 * a.M + row]) atomic_fetch_add_explicit(&st[5], 1u, memory_order_relaxed);
+  }
+}

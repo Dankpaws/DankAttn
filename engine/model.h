@@ -215,6 +215,21 @@ struct Model {
   id<MTLComputePipelineState> k_sample_chunk = nil, k_sample_merge = nil;
   id<MTLBuffer> samp_cand = nil;
   uint32_t samp_rows = 0;
+  // exact lm_head pruning (DANKATTN_LM_PRUNE=1, 2 = also run the full head and check; ops.metal lp_*): a W8
+  // shadow head and per-row bounds built at load from a 16-bit head; candidates recomputed with the head's mm2
+  static constexpr uint32_t LP_CAP = 64;  // gathered fragments (2,048 rows); more falls back to the full head
+  int lp_mode = 0;
+  bool lp_full = false;  // a caller reads the whole logits row (logprobs, exact lanes, grammar, TOL, debug)
+  Lin lmq, lpw;
+  id<MTLBuffer> lp_c = nil, lp_yh = nil, lp_tk = nil, lp_bits = nil, lp_slot = nil, lp_ctl = nil, lp_y = nil, lp_xn = nil;
+  id<MTLBuffer> lp_ref = nil, lp_refi = nil, lp_st = nil;
+  id<MTLComputePipelineState> k_lp_chunk = nil, k_lp_mark = nil, k_lp_bucket = nil, k_lp_gather = nil, k_lp_scatter = nil,
+                              k_lp_check = nil;
+  id<MTLBuffer> mm_ind = nil;  // mm(): dispatch the main grid indirectly from mm_ind at mm_ind_off
+  size_t mm_ind_off = 0;
+  void lp_build(const Model* share, bool big_gpu);
+  bool encode_lm_pruned(Rec& rc, uint32_t M, const void* rs, size_t rs_len, bool per_row, float temp, uint32_t top_k);
+  void lp_report() const;
   void encode_sample(Rec& rc, const char* name, id<MTLBuffer> lg, id<MTLBuffer> out, const void* sa, size_t sa_len,
                      id<MTLBuffer> idmap, size_t idmap_off, const void* rs, size_t rs_len, uint32_t M, uint32_t N);
   id<MTLBuffer> qmt_h = nil, qmt_c = nil;
