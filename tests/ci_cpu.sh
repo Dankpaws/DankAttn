@@ -69,7 +69,9 @@ for t in tests/test_qwen4_chat.py \
          tests/test_qwen4_vision.py \
          tests/test_parallel_2d.py \
          tests/test_api_parity.py \
-         tests/test_tool_grammar.py; do
+         tests/test_tool_grammar.py \
+         tests/test_streaming_tools_and_schema_qa.py \
+         tests/test_metrics.py; do
   [ -f "$t" ] && run_step "$t" "$PY" "$t"
 done
 

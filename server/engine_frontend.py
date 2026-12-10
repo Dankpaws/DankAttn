@@ -367,6 +367,7 @@ class EngineProc:
             "prefill_ms_total": 0.0, "wall_ms_total": 0.0,
             "last_decode_tps": 0.0, "last_prefill_tps": 0.0,
             "requests_resumed_total": 0,
+            "burst_tokens_total": 0, "burst_chunks_total": 0, "burst_rollbacks_total": 0,
         }
         threading.Thread(target=self._supervise, daemon=True).start()
         if self.idle_unload_s > 0:
@@ -413,6 +414,10 @@ class EngineProc:
                             self.metrics["last_decode_tps"] = round(item["generated"] * 1000.0 / dec_ms, 2)
                         if pf_toks > 0 and item["prefill_ms"] > 0:
                             self.metrics["last_prefill_tps"] = round(pf_toks * 1000.0 / float(item["prefill_ms"]), 2)
+                        if "burst_tokens" in item:
+                            self.metrics["burst_tokens_total"] += int(item.get("burst_tokens") or 0)
+                            self.metrics["burst_chunks_total"] += int(item.get("burst_chunks") or 0)
+                            self.metrics["burst_rollbacks_total"] += int(item.get("burst_rollbacks") or 0)
                     elif "error" in item:
                         self.metrics["requests_errors"] += 1
             cb(item)
@@ -1158,12 +1163,17 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 "busy_us": {"prefill": eng.load["prefill_us"]},
             }
 
+    def _prom_escape(val: str) -> str:
+        return str(val).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
     def _metrics_snapshot():
         with eng.load_lock:
             m = dict(eng.metrics)
             ld = dict(eng.load)
         st = dict(eng.state)
         uptime_s = round(max(0.0, time.time() - st["since"]), 1)
+        lanes_cap = int(lanes_fn())
+        lane_util = round(ld["running"] / lanes_cap, 4) if lanes_cap > 0 else 0.0
         acc_rate = round(m["accepted_drafts_total"] / m["spec_rounds_total"], 3) if m["spec_rounds_total"] > 0 else 0.0
         reuse_rate = round(m["reused_prompt_tokens_total"] / m["prompt_tokens_total"], 4) if m["prompt_tokens_total"] > 0 else 0.0
         return {
@@ -1172,11 +1182,17 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             "pid": st["pid"],
             "uptime_seconds": uptime_s,
             "restarts_total": st["restarts"],
-            "lanes_capacity": lanes_fn(),
+            "lanes_capacity": lanes_cap,
+            "lane_utilization": lane_util,
             "requests_running": ld["running"],
             "requests_waiting": ld["waiting"],
             "spec_acceptance_per_round": acc_rate,
             "prefix_reuse_ratio": reuse_rate,
+            "prefill_seconds_total": round(float(m.get("prefill_ms_total", 0.0)) / 1000.0, 6),
+            "wall_seconds_total": round(float(m.get("wall_ms_total", 0.0)) / 1000.0, 6),
+            "burst_tokens_total": int(m.get("burst_tokens_total", 0)),
+            "burst_chunks_total": int(m.get("burst_chunks_total", 0)),
+            "burst_rollbacks_total": int(m.get("burst_rollbacks_total", 0)),
             **m,
         }
 
@@ -1190,28 +1206,38 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         if request.query_params.get("format") == "json" or "application/json" in request.headers.get("accept", ""):
             return JSONResponse(snap)
         up = 1 if snap["state"] == "up" else 0
-        lines = [
-            f'# HELP dankattn_up Engine readiness (1=up, 0=sleeping/down)',
-            f'# TYPE dankattn_up gauge',
-            f'dankattn_up{{model="{model_id}"}} {up}',
-            f'dankattn_uptime_seconds{{model="{model_id}"}} {snap["uptime_seconds"]}',
-            f'dankattn_restarts_total{{model="{model_id}"}} {snap["restarts_total"]}',
-            f'dankattn_lanes_capacity{{model="{model_id}"}} {snap["lanes_capacity"]}',
-            f'dankattn_requests_running{{model="{model_id}"}} {snap["requests_running"]}',
-            f'dankattn_requests_waiting{{model="{model_id}"}} {snap["requests_waiting"]}',
-            f'dankattn_requests_total{{model="{model_id}"}} {snap["requests_total"]}',
-            f'dankattn_requests_errors_total{{model="{model_id}"}} {snap["requests_errors"]}',
-            f'dankattn_requests_resumed_total{{model="{model_id}"}} {snap["requests_resumed_total"]}',
-            f'dankattn_prompt_tokens_total{{model="{model_id}"}} {snap["prompt_tokens_total"]}',
-            f'dankattn_reused_prompt_tokens_total{{model="{model_id}"}} {snap["reused_prompt_tokens_total"]}',
-            f'dankattn_generated_tokens_total{{model="{model_id}"}} {snap["generated_tokens_total"]}',
-            f'dankattn_spec_rounds_total{{model="{model_id}"}} {snap["spec_rounds_total"]}',
-            f'dankattn_accepted_drafts_total{{model="{model_id}"}} {snap["accepted_drafts_total"]}',
-            f'dankattn_spec_acceptance_per_round{{model="{model_id}"}} {snap["spec_acceptance_per_round"]}',
-            f'dankattn_prefix_reuse_ratio{{model="{model_id}"}} {snap["prefix_reuse_ratio"]}',
-            f'dankattn_last_decode_tps{{model="{model_id}"}} {snap["last_decode_tps"]}',
-            f'dankattn_last_prefill_tps{{model="{model_id}"}} {snap["last_prefill_tps"]}',
-        ]
+        lbl = f'model="{_prom_escape(model_id)}"'
+        specs = (
+            ("dankattn_up", "gauge", "Engine readiness (1=up, 0=sleeping/down)", up),
+            ("dankattn_uptime_seconds", "gauge", "Seconds since current engine state began", snap["uptime_seconds"]),
+            ("dankattn_restarts_total", "counter", "Total engine subprocess restarts", snap["restarts_total"]),
+            ("dankattn_lanes_capacity", "gauge", "Configured concurrent serving lanes", snap["lanes_capacity"]),
+            ("dankattn_lane_utilization", "gauge", "Ratio of running requests to configured lane capacity", snap["lane_utilization"]),
+            ("dankattn_requests_running", "gauge", "Currently executing requests", snap["requests_running"]),
+            ("dankattn_requests_waiting", "gauge", "Requests queued waiting for first token", snap["requests_waiting"]),
+            ("dankattn_requests_total", "counter", "Total completed requests", snap["requests_total"]),
+            ("dankattn_requests_errors_total", "counter", "Total failed requests", snap["requests_errors"]),
+            ("dankattn_requests_resumed_total", "counter", "Total requests resumed after engine restart", snap["requests_resumed_total"]),
+            ("dankattn_prompt_tokens_total", "counter", "Total prompt tokens processed", snap["prompt_tokens_total"]),
+            ("dankattn_reused_prompt_tokens_total", "counter", "Total prompt tokens served from prefix cache", snap["reused_prompt_tokens_total"]),
+            ("dankattn_generated_tokens_total", "counter", "Total output tokens generated", snap["generated_tokens_total"]),
+            ("dankattn_spec_rounds_total", "counter", "Total speculative verification rounds", snap["spec_rounds_total"]),
+            ("dankattn_accepted_drafts_total", "counter", "Total accepted speculative draft tokens", snap["accepted_drafts_total"]),
+            ("dankattn_spec_acceptance_per_round", "gauge", "Cumulative mean accepted draft tokens per verification round", snap["spec_acceptance_per_round"]),
+            ("dankattn_prefix_reuse_ratio", "gauge", "Cumulative fraction of prompt tokens reused from cache", snap["prefix_reuse_ratio"]),
+            ("dankattn_prefill_seconds_total", "counter", "Cumulative prompt prefill time in seconds", snap["prefill_seconds_total"]),
+            ("dankattn_wall_seconds_total", "counter", "Cumulative request wall time in seconds", snap["wall_seconds_total"]),
+            ("dankattn_last_decode_tps", "gauge", "Decode throughput (tok/s) of most recent completed request", snap["last_decode_tps"]),
+            ("dankattn_last_prefill_tps", "gauge", "Prefill throughput (tok/s) of most recent completed request", snap["last_prefill_tps"]),
+            ("dankattn_burst_tokens_total", "counter", "Total tokens accepted via burst speculative editing", snap["burst_tokens_total"]),
+            ("dankattn_burst_chunks_total", "counter", "Total burst speculative editing chunks", snap["burst_chunks_total"]),
+            ("dankattn_burst_rollbacks_total", "counter", "Total burst speculative editing rollbacks", snap["burst_rollbacks_total"]),
+        )
+        lines = []
+        for name, mtype, help_text, value in specs:
+            lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} {mtype}")
+            lines.append(f"{name}{{{lbl}}} {value}")
         return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
     @app.post("/tokenize")
