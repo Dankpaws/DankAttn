@@ -1,0 +1,377 @@
+{
+ "meta": {
+  "protocol": "0.3",
+  "model": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B)",
+  "drafter": "DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2 @162f0a5), oMLX defaults for block size and verify",
+  "started": "2026-12-10T12:05:25Z",
+  "engine_commit": "oMLX 0.8.6rc1 (notarized DMG, sha256 409b8dfa)",
+  "engine_repo": "outside engine",
+  "engine_sha256": "c19718e4b03c441fb2d01c9d6e21c393130ca4508db028e74fe2246f9b64b1ff",
+  "macos": "27.0.1 (26A434)",
+  "chip": "Apple M5 Ultra",
+  "model_id": "Mac17,15",
+  "ram_gb": 96,
+  "wired_limit_mb": 90112,
+  "pack": "mlx-community/Qwen4-35B-A3B-oQ8e-mtp @a6ecad0",
+  "pack_bytes": 62053903613,
+  "prompts_sha256": "7a81f3833c0c90151554a5791e014d3401efc472a489f245555b72995dce201b",
+  "dataset": "nvidia/SPEED-Bench v1.1, prepared with specdec_bench (Model-Optimizer d6b941e) incl. cais/hle",
+  "server_env": "engine defaults except: memory guard aggressive, top_k 0, PLE table in RAM, own --base-path",
+  "deviations": "Outside engine on :8346 with DankAttn :8344 paused. Client run_bench_ext.py (adds stream_options.include_usage; reads a 'reasoning' delta too). Memory: one wired reading after warmup at the engine's default context.",
+  "power_start": "AC Power, lowpowermode 0",
+  "sampling": "temperature 1.0, top_p 1.0, top_k off where settable; temperature 0 for exactness",
+  "run_mode": "live server, client on loopback"
+ },
+ "checks": {
+  "requests": 1556,
+  "errors": 0,
+  "max_reused_prompt_tokens": null,
+  "cold_prompt_ok": true,
+  "finish": {
+   "length": 1418,
+   "stop": 138
+  },
+  "retried": 0,
+  "cut_by_engine_exit": [],
+  "power_valid": true,
+  "power": {
+   "start": "AC Power, lowpowermode 0",
+   "end": "AC Power, lowpowermode 0",
+   "engine_switches": null
+  }
+ },
+ "speed/spec-on": {
+  "decode_tok_s_median": 223.73,
+  "decode_tok_s_run_range": [
+   222.65,
+   224.08
+  ],
+  "decode_per_run": [
+   223.73,
+   224.08,
+   222.65
+  ],
+  "drift_first_to_last": -0.0048,
+  "ttft_s_median": 0.13,
+  "by_category": {
+   "coding": 254.5,
+   "humanities": 193.05,
+   "math": 242.26,
+   "multilingual": 247.59,
+   "qa": 204.5,
+   "rag": 233.15,
+   "reasoning": 215.58,
+   "roleplay": 183.42,
+   "stem": 232.91,
+   "summarization": 235.77,
+   "writing": 221.53
+  },
+  "best_category": [
+   "coding",
+   254.5
+  ],
+  "worst_category": [
+   "roleplay",
+   183.42
+  ],
+  "tokens_per_verify_round_median": null,
+  "prompts": 110,
+  "runs": 3
+ },
+ "speed/spec-off": {
+  "decode_tok_s_median": 178.58,
+  "decode_tok_s_run_range": [
+   178.53,
+   178.74
+  ],
+  "decode_per_run": [
+   178.74,
+   178.53,
+   178.58
+  ],
+  "drift_first_to_last": -0.0009,
+  "ttft_s_median": 0.14,
+  "by_category": {
+   "coding": 178.89,
+   "humanities": 179.34,
+   "math": 178.81,
+   "multilingual": 179.0,
+   "qa": 179.52,
+   "rag": 177.55,
+   "reasoning": 178.93,
+   "roleplay": 178.29,
+   "stem": 178.78,
+   "summarization": 177.95,
+   "writing": 177.75
+  },
+  "best_category": [
+   "qa",
+   179.52
+  ],
+  "worst_category": [
+   "rag",
+   177.55
+  ],
+  "tokens_per_verify_round_median": null,
+  "prompts": 110,
+  "runs": 3
+ },
+ "exactness_by_temp": {
+  "0": {
+   "compared": 110,
+   "identical": 110,
+   "differing_ids": []
+  },
+  "1": {
+   "compared": 110,
+   "identical": 0,
+   "differing_ids": [
+    "02c8965f0cc54314829c25183822b645",
+    "04dbbad1651540119148d95967058c11",
+    "0bce5094ae47482faa036ee2d263933b",
+    "0e608dd6d8794d0aa40b1a1b2748b699",
+    "10266986b3974f5f87cb1a292bcdba80",
+    "126235195ce847b09b1dab1507421e64",
+    "1662d26367bc402fbfe14001d3d23ea6",
+    "16c110a393f5465285afcaf0bba7a133",
+    "1a732d5227b341c59a3728363879b8cb",
+    "1bfe2f153ca0465d950ca963fae666ee",
+    "1d2aaf5541b04cc59a12f23a5443d275",
+    "200467e1ca3b4cf2ae72f0be35533df8",
+    "26f6de622e9c44cba7e732f0240065c2",
+    "2b1d624a9878476b883e025d59edab28",
+    "2c50cff8f70e4338bfcdfe71f164afd1",
+    "31de87f7550648da86e5147a1cc65b2c",
+    "325eb186c7f242d2a6431faa2b161157",
+    "3416d0ce7c7a4632943ff1326913437f",
+    "36e8f9d5cd024f4ba05c3d652eac3f2f",
+    "37507e6abb1f4176a4b8262f81e597a0",
+    "378bbbfce1394cc195be68576a11733a",
+    "3f135fc3c6544d9486b2279821dc8fda",
+    "413474a25ae9489da1fae6782e807245",
+    "4450948de1964c38b1afcbaeeba27d0f",
+    "449673b3764947cd96776f2bca09c7c3",
+    "458e21cef03b4dd9b1b0c062d9639119",
+    "459e9fdf35f34b8c95d5327ca99320af",
+    "47510092ba9542f2bd2b252e219b937e",
+    "4b1cb30c6051425d81a78d9ebb27039b",
+    "4b328c08db884b959183f68428cc02cc",
+    "4c9161f2a8bb4be7878500a2a9a7fbc5",
+    "4e52bf06e2d84215a31fb7f850c06276",
+    "4ee80ea583d144cba410406a4b2c9077",
+    "50dd34bf722b47c3b7e7a92a93ffc375",
+    "5695bc1cdc3e472d9e4e5b13c10ff9e9",
+    "5a555855c1214f5c9eac0d56568acb52",
+    "5de62efe068247c4bb29dd5b37b21d80",
+    "5fe103e8a3aa494a8856e93a59cd1eab",
+    "60b60fb5a46c4662b0c9d7551be59904",
+    "62d39190691043659ac41b012f3d719a",
+    "6688448dc9dc409095af2ba569e7e3bc",
+    "66dba8079e7649ad942f7d5c54d14aac",
+    "6ecaec61fd41475eb29cff0d6277829c",
+    "6f0b49dec7d44a09b21255712867b15c",
+    "6ffa3e1fad3e4d568caf0b018cfcb63a",
+    "743357b2d28d40329d3fa319502ae5f9",
+    "75aea11342b146268fc440243acd1632",
+    "770d87ecff044cadb4eb18f930e25a77",
+    "770f1aa84d6540c8b2a65d068a6604c3",
+    "7865fde4fcbc4d7fb316849bd00c93f2",
+    "7b37f555e73547ce9fcd0f9fa1ace96e",
+    "815b09995b82434e94dc2b69853e8d74",
+    "828d65d40f3a43c1b62a3aeb758bc849",
+    "8389ac2f20c74f62a2704a88fe36e297",
+    "8525af1f0d5b42a8aaa9c9028da29a46",
+    "86ffebddbfa4407c893b924e46a3bd06",
+    "87791f973349454392b3f0f17a09b88c",
+    "884b8de7bc174800abedd9c87f24038f",
+    "8b54e2ebf5ca4d5c988f3a23ecda505d",
+    "8bc49b74f8fc40c5ab4ce9b0ca21e4cf",
+    "90443bcccb5245b99cf1bd881fd07b33",
+    "91058e55249d496880af35e58c5e57be",
+    "96f6c3df25ea48829a1030508396ddd2",
+    "9748ad0778ab435187d0049e6f6de1b7",
+    "9807e96e75b64fa1ab39dd7f5753c126",
+    "993d9dea949a4044a10831ab7b87afc1",
+    "9bb734657ad7475589f27e94941aad68",
+    "a58f4fb5e86543e9862b62598fa4913b",
+    "a5ad1f30a87c4ba49033564b0f37c1aa",
+    "a5fece73b7d74a55a4b23addb2a07858",
+    "a619715abcde49f6948c682f1c3e0b0b",
+    "aae8375e3db1404d8def0fbbdaef518c",
+    "ac08cc1b70ad47c799bbd8270e4d1a0f",
+    "ad2488477c5d48b7b31214ff086c57c3",
+    "ae464da777c746c39f80295fb944825d",
+    "afcac885694e44a88d6b28a5d46999c5",
+    "b13893f6d1dd4565ada93a7f35a00bdb",
+    "b13cd37711d74b27b08787f1a626a2f8",
+    "b6648a442592439da879588e0e43bb57",
+    "b7695218960549dcab701b01d91f4f7d",
+    "b76c05c683154ddc867e4d85ec7dde3e",
+    "b8832921930f4ddd835e982a25655aad",
+    "b956e284892c4ec49a7393002cdc28dd",
+    "b9a97c3055334bbd98287bd7651322d4",
+    "b9b5588862dc4c9080f77ec7aee6b769",
+    "b9ba803e36444d06a1a0fe9c8a3c212e",
+    "ba990ae0a48f491aa735ea56e4b1e8f9",
+    "bba6da07402a44e59a444de6f6b672d4",
+    "bf1ff08bcc22452b8dde9636c150e3d3",
+    "c357f9ba56504b14bff0705fdd6ba6d8",
+    "c49bd7aa449844da8c67a1bb6797314e",
+    "c6f62d0db4f0462689f14d17c39e6544",
+    "c8ba010e205445d194a09e452d4229c3",
+    "c9349198f0ab457abed1d3d3aa385300",
+    "ccdfebcaaffe4d8e849e1f03d683bab1",
+    "ce77d02cc5c342cba9c797dabc3fff26",
+    "da81feabec7644328e6620c3a2695d87",
+    "dade029da0b246e5901ebfcc74d2cc9e",
+    "dd2ce65ebb36429a802a23c1e15aa5fd",
+    "e8feb75b28244ba0ae0511b10fa69c30",
+    "ebfaccf5647e40ae866ec574dbd4d945",
+    "ee33b4e809e84757afb898c91e3f2eff",
+    "f38d28752a534e96bba4a5bf62cf78f0",
+    "f4e6eb18883e4760b5b2e34dd9680a4f",
+    "f518fcb451954e35a24f6f2233ef8197",
+    "f6a2a8f72990473780eb77903d2f33ac",
+    "fc4227f6f54440ddb0e9f475d7490f86",
+    "fcb17f13e3cc43fd845e06b1de1c0fea",
+    "feaece4949104cf1a98636d67d1dd8b5",
+    "feb85d4ad3b546dfa65544fde6c1d11b"
+   ]
+  }
+ },
+ "exactness": {
+  "compared": 110,
+  "identical": 110,
+  "differing_ids": []
+ },
+ "turns": {
+  "pairs": 22,
+  "turn1_ttft_s_median": 0.13,
+  "turn2_ttft_s_median": 0.17,
+  "turn2_prompt_tokens_median": 444.0,
+  "turn2_reused_tokens_median": null,
+  "turn2_reused_share_median": 0.0,
+  "turn2_prefill_ms_median": null
+ },
+ "drift_test": {
+  "per_run": [
+   228.32,
+   225.47,
+   226.59
+  ],
+  "drift_first_to_last": -0.0076,
+  "note": "same per-run tag every run; compare with speed/spec-on drift"
+ },
+ "coldstart": {
+  "cache": "file cache purged",
+  "launch_to_first_reply_s": 14.6,
+  "baseline_wired_gb": 3.06,
+  "note": "includes the lazy model load on the first request",
+  "first_token_s": 12.085637917043641
+ },
+ "memory": [
+  {
+   "spec": "on",
+   "wired_gb": 66.03,
+   "wired_above_baseline_gb": 62.97
+  },
+  {
+   "spec": "on",
+   "after": "spec-on phases",
+   "wired_gb": 66.04
+  },
+  {
+   "spec": "off",
+   "after": "ladder",
+   "wired_gb": 69.88
+  }
+ ],
+ "ladder": {
+  "1k": {
+   "prompt_tokens_median": 1078,
+   "ttft_s_median": 0.21,
+   "prefill_tok_s_median": 5242.95,
+   "decode_tok_s_median": 176.68,
+   "decode_tok_s_range": [
+    174.72,
+    177.33
+   ],
+   "wired_gb_max": 65.11,
+   "by_entropy": {
+    "high_entropy": 176.68,
+    "low_entropy": 176.56,
+    "mixed": 176.68
+   }
+  },
+  "8k": {
+   "prompt_tokens_median": 8428,
+   "ttft_s_median": 0.99,
+   "prefill_tok_s_median": 8608.03,
+   "decode_tok_s_median": 160.05,
+   "decode_tok_s_range": [
+    158.48,
+    160.88
+   ],
+   "wired_gb_max": 65.91,
+   "by_entropy": {
+    "high_entropy": 160.44,
+    "low_entropy": 160.67,
+    "mixed": 159.92
+   }
+  },
+  "32k": {
+   "prompt_tokens_median": 33655,
+   "ttft_s_median": 3.71,
+   "prefill_tok_s_median": 9069.71,
+   "decode_tok_s_median": 150.5,
+   "decode_tok_s_range": [
+    150.15,
+    151.05
+   ],
+   "wired_gb_max": 66.73,
+   "by_entropy": {
+    "high_entropy": 150.91,
+    "low_entropy": 150.47,
+    "mixed": 150.5
+   }
+  },
+  "100k": {
+   "prompt_tokens_median": 101966,
+   "ttft_s_median": 11.26,
+   "prefill_tok_s_median": 9053.1,
+   "decode_tok_s_median": 133.23,
+   "decode_tok_s_range": [
+    131.16,
+    134.53
+   ],
+   "wired_gb_max": 70.36,
+   "by_entropy": {
+    "high_entropy": 133.23,
+    "low_entropy": 133.95,
+    "mixed": 131.6
+   }
+  }
+ },
+ "streams": {
+  "1": {
+   "per_user_decode_tok_s_median": 198.91,
+   "aggregate_tok_s_median": 181.72,
+   "ttft_s_median": 0.11
+  },
+  "2": {
+   "per_user_decode_tok_s_median": 164.16,
+   "aggregate_tok_s_median": 257.83,
+   "ttft_s_median": 0.25
+  },
+  "4": {
+   "per_user_decode_tok_s_median": 89.42,
+   "aggregate_tok_s_median": 306.53,
+   "ttft_s_median": 0.34
+  },
+  "8": {
+   "per_user_decode_tok_s_median": 57.83,
+   "aggregate_tok_s_median": 402.55,
+   "ttft_s_median": 0.67
+  }
+ }
+}
