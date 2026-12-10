@@ -1,9 +1,15 @@
 """Pack the PLE n-gram table of a BF16 Qwen4-family checkpoint into the SSD table the engine reads
 (engine/ngram.mm): MLX-style 4-bit affine rows, groups of 32 along the head dim, bf16 scale and bias
-per group (w = scale * q + bias), 8 codes per uint32 little-nibble-first. Writes ngram.bin and
-ngram.json (shard offsets + hash constants) into the pack directory.
+per group (w = scale * q + bias), 8 codes per uint32 little-nibble-first. Writes one file per shard,
+ngram-000.bin ... (codes, scales, biases, each page-aligned), and ngram.json (shard offsets + hash
+constants) into the pack directory.
 
-  python -P tools/ngram_pack.py CKPT PACK_DIR [PLE_LAYER] [--bf16]
+  python -P tools/ngram_pack.py CKPT PACK_DIR [PLE_LAYER] [--bf16] [--one-file]
+
+One file per shard because macOS serializes page faults per file: a cold prefill faults ~16 random rows per
+token across the table, and on a single 12.8 GB file those faults queue in the kernel (cold 8K-token prefill,
+W4 table, M5 Ultra 2026-12-09: 2.3 s with one file vs 1.65 s split, engine fault cap on both; 7.7 s with neither).
+--one-file writes the older single ngram.bin. tools/ngram_split.py splits an existing one byte for byte.
 
 --bf16 writes no ngram.bin: ngram.json points the engine at the checkpoint's own BF16 shards inside its
 safetensors files (absolute paths, so the checkpoint must stay where it is), exact and with no extra disk.
@@ -24,7 +30,8 @@ from convert.ngram_consts import ngram_meta
 GROUP = 32
 PAGE = 16384
 BF16 = "--bf16" in sys.argv
-sys.argv = [a for a in sys.argv if a != "--bf16"]
+ONE_FILE = "--one-file" in sys.argv
+sys.argv = [a for a in sys.argv if a not in ("--bf16", "--one-file")]
 src, out = os.path.abspath(sys.argv[1]), sys.argv[2]
 cfg = json.load(open(os.path.join(src, "config.json")))
 tc = cfg["text_config"]
@@ -86,18 +93,27 @@ if BF16:
                    source=dict(layer=L, bits=16, rel_mse=0.0)), open(os.path.join(out, "ngram.json"), "w"))
     print(f"done: {len(shards)} BF16 shards x {shards[0]['rows']} rows, dim {dim}, read in place from {src}")
     sys.exit(0)
-path = os.path.join(out, "ngram.bin")
-shards, num, den, t0 = [], 0.0, 0.0, time.time()
-with open(path, "wb") as fh:
-    def put(b):
-        pos = fh.tell()
-        fh.write(b)
-        pad = (-fh.tell()) % PAGE
-        if pad:
-            fh.write(b"\0" * pad)
-        return pos
+shards, files, num, den, t0 = [], [], 0.0, 0.0, time.time()
+fh = None
 
+
+def put(b):
+    pos = fh.tell()
+    fh.write(b)
+    pad = (-fh.tell()) % PAGE
+    if pad:
+        fh.write(b"\0" * pad)
+    return pos
+
+
+try:
     for i, n in enumerate(names):
+        fname = "ngram.bin" if ONE_FILE else f"ngram-{i:03d}.bin"
+        if fh is None or fh.name != os.path.join(out, fname):
+            if fh is not None:
+                fh.close()
+            fh = open(os.path.join(out, fname), "wb")
+            files.append(fh.name)
         w = get(n).float()  # [rows, dim]
         R = w.shape[0]
         assert w.shape[1] == dim, (n, w.shape)
@@ -113,18 +129,22 @@ with open(path, "wb") as fh:
         word = torch.zeros(R, dim // 8, dtype=torch.int64)
         for k in range(8):
             word |= qi[..., k] << (4 * k)
-        rec = dict(file="ngram.bin", rows=R)  # relative: engine resolves it against ngram.json's directory
+        rec = dict(file=fname, rows=R)  # relative: engine resolves it against ngram.json's directory
         rec["w"] = put(word.to(torch.int32).numpy().astype("<u4").tobytes())
         rec["s"] = put(s.bfloat16().view(torch.int16).numpy().tobytes())
         rec["b"] = put(b.bfloat16().view(torch.int16).numpy().tobytes())
         shards.append(rec)
         if i % 16 == 15 or i == len(names) - 1:
             print(f"shard {i + 1}/{len(names)} rows {R} {time.time() - t0:.0f}s rel.mse {num / den:.3e}", flush=True)
+finally:
+    if fh is not None:
+        fh.close()
 assert len({s["rows"] for s in shards}) == 1, "non-uniform shards"
 assert shards[0]["rows"] * len(shards) >= offs[-1] + sizes[-1], "table smaller than the hash range"
 eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
 json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=dim, group=GROUP, eos=eos,
                head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards,
                source=dict(layer=L, bits=4, rel_mse=num / den)), open(os.path.join(out, "ngram.json"), "w"))
-print(f"done: {len(shards)} shards x {shards[0]['rows']} rows, dim {dim}, {os.path.getsize(path) / 2**30:.2f} GiB, "
+print(f"done: {len(shards)} shards x {shards[0]['rows']} rows in {len(files)} file(s), dim {dim}, "
+      f"{sum(os.path.getsize(f) for f in files) / 2**30:.2f} GiB, "
       f"rel.mse {num / den:.3e}, {time.time() - t0:.0f}s")

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Cold PLE table fetch (Qwen4, `engine/ngram.mm`)
+The PLE n-gram table is read from the SSD by page faults at hashed offsets, ~16 rows per prompt token. macOS
+serializes part of every fault on the file it hits, so concurrent faults on one file stop scaling and then collapse:
+the published W4 pack keeps its whole table in one 12.8 GB `ngram.bin`, and a cold 8K-token prefill spent ~7 s of wall
+time in the fetch while burning ~60 s of kernel CPU across the cores. Measured on the M5 Ultra (2026-12-09) against the
+previous fetch code (`9806e18`), table evicted before each run:
+- **Cold prefill, prefill wall time:** W4 8K **7.7 → 2.3 s**, 71K **15.9 → 9.8 s**;
+  fp16d (BF16 table read in place from 11 checkpoint shards) 8K **2.7 → 1.7 s**, 71K **13.0–14.8 → 10.9 s**.
+- **Other work on a fully loaded machine** (30 busy threads beside a cold W4 8K fetch) keeps 89–90% of its
+  throughput instead of 63%, five times less work lost. With idle cores to spare there is no difference.
+- **Unchanged:** decode (host time per round 0.29–0.32 ms before and after), warm fetches, bytes read from disk, and
+  a cold prompt prefilled in chunks while lanes decode (W4 same; fp16d ~7% faster).
+- How: `MADV_RANDOM` on the table mappings; no `MADV_WILLNEED` advice at prefill scale (kept, adaptive, for
+  decode-sized fetches, where it starts the reads together); prefill-sized cold fetches run on 8 threads per table
+  file (prefill fetches two chunks at once). Bit-exact: same rows, gate score hash unchanged. Switches:
+  `DANKATTN_NG_MADV=0`, `DANKATTN_NG_WILLNEED=0|1|2`, `DANKATTN_NG_THREADS=n`.
+- **One file per shard (`tools/ngram_pack.py`, new `tools/ngram_split.py`):** the converter now writes
+  `ngram-000.bin` … one per shard (`--one-file` keeps the old layout), and `ngram_split.py` splits an existing
+  `ngram.bin` byte for byte. Split, the fault collapse is gone entirely and a cold W4 8K prefill drops a further
+  2.3 → 1.65 s. **Not in effect for the published W4 pack until it is rebuilt or split**; the converter's output was
+  checked byte-identical (128/128 files) to a split of the shipped table.
+- New bench tools: `bench/ngfetch.mm` (fetch timing + row hash), `bench/evict.mm` (drop one file from the page
+  cache; `-n` reports residency), `bench/cpuvictim.mm`, `bench/lanes_cold.py`.
+
 ### Matmul split table for FP16 dense packs (`engine/model.mm`)
 `pick_split` matched table rows on the weight group size, and FP16 dense tensors carry `gs=32`, so on
 `pack-fp16d-w8g64` every dense matmul took the generic split. Rows for those shapes, swept on that pack: decode step
