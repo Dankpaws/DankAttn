@@ -234,6 +234,10 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e dispatchThreadgroups:MTLSizeMake(use_pf4tg ? ((M + 3) / 4) : (use_pf2 ? ((M + 1) / 2) : M), nkv, 1)
         threadsPerThreadgroup:MTLSizeMake(use_pf4tg ? 256 : 128, 1, 1)];
     } else {
+    // splits the rows can use (attn.metal nsplits): rows hold at most p0 + M keys, sparse rows at most budget + ratio - 1
+    const uint32_t ntok_max = sparse ? std::min<uint32_t>(p0 + M, budget + ratio) : p0 + M;
+    const uint32_t sk = aa.skeys == 0 ? std::max<uint32_t>(32u, (ntok_max + 31u) / 32u) : 128u;
+    const uint32_t attn_z = std::min<uint32_t>(aa.skeys == 0 ? 32u : 16u, (ntok_max + sk - 1) / sk);
     e = rc.op("attn_rows");
     [e setComputePipelineState:k_attn_rows];
     [e setBuffer:q offset:0 atIndex:0];
@@ -244,7 +248,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:nsel offset:0 atIndex:5];
     [e setBuffer:attn_part offset:0 atIndex:6];
     [e setBytes:&aa length:sizeof aa atIndex:7];
-    [e dispatchThreadgroups:MTLSizeMake(M, nkv, ASPLIT) threadsPerThreadgroup:MTLSizeMake(attn_mma ? 128 : 32 * (nh / nkv), 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(M, nkv, attn_z) threadsPerThreadgroup:MTLSizeMake(attn_mma ? 128 : 32 * (nh / nkv), 1, 1)];
     e = rc.op("attn_merge");
     [e setComputePipelineState:k_attn_merge];
     [e setBuffer:attn_part offset:0 atIndex:0];
@@ -266,8 +270,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   mm(rc, "mm.moe.in", l.moe_in, xf, yin, M);
   RouteArgs ra{M, 1, l.moe_in.N, E, I, topk};
   if (dec(M)) {
+    // one row (plain decode): the same routing without the many-row plan's tables and barriers (bit-identical);
+    // DANKATTN_ROUTE1=0 keeps moe_route
+    static const bool route1 = !(getenv("DANKATTN_ROUTE1") && atoi(getenv("DANKATTN_ROUTE1")) == 0);
     e = rc.op("route");
-    [e setComputePipelineState:k_route];
+    [e setComputePipelineState:(route1 && M == 1 && E <= 256 && topk <= 32) ? k_route1 : k_route];
     [e setBuffer:yin offset:0 atIndex:0];
     [e setBuffer:topi offset:0 atIndex:1];
     [e setBuffer:topw offset:0 atIndex:2];
@@ -939,9 +946,28 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
     memcpy(ple_e.contents, pre_frag.data(), pre_frag.size() * 2);
   } else if (ngram) {  // no table without PLE layers (dense Qwen4)
     const size_t tail = ngram->ngram_size + 1;
-    std::vector<uint32_t> hist(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-    hist.insert(hist.end(), toks.begin(), toks.end());
-    ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
+    // decode / verify steps: the rows are fetched on another thread while the host encodes and the GPU runs the
+    // layers before the first PLE layer, which waits for ple_event (as the speculation rounds do). Bit-identical.
+    // DANKATTN_PLAIN_ASYNC=0 fetches them before encoding.
+    static const bool plain_async = !(getenv("DANKATTN_PLAIN_ASYNC") && atoi(getenv("DANKATTN_PLAIN_ASYNC")) == 0);
+    if (plain_async && dec(M) && mtl4 && mtl4->enabled && !profile) {
+      auto hist = std::make_shared<std::vector<uint32_t>>(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
+      hist->insert(hist->end(), toks.begin(), toks.end());
+      const uint64_t val = ++ple_counter;
+      ple_wait = val;
+      plain_rows_grp = dispatch_group_create();
+      const NgramTable* tab = ngram;
+      uint16_t* dst = (uint16_t*)ple_e.contents;
+      id<MTLSharedEvent> evt = ple_event;
+      dispatch_group_async(plain_rows_grp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        tab->rows_frag(*hist, M, dst);
+        evt.signaledValue = val;
+      });
+    } else {
+      std::vector<uint32_t> hist(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
+      hist.insert(hist.end(), toks.begin(), toks.end());
+      ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
+    }
   }
   pre_frag_M = 0;
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel.contents)[r] = 0xFFFFFFFFu;
@@ -961,6 +987,11 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   lp_full = lp_full0;
   vis_rows = 0;
   const double ms = finish(rc, profile);
+  if (plain_rows_grp) {  // the async rows have landed (the GPU passed the PLE layer); ple_e is free again
+    dispatch_group_wait(plain_rows_grp, DISPATCH_TIME_FOREVER);
+    plain_rows_grp = nil;
+    ple_wait = 0;
+  }
   if (gpu_ms) *gpu_ms = ms;
   if (mode == 0) {
     pos += M;

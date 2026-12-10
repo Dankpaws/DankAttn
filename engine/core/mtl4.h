@@ -588,6 +588,15 @@ struct Mtl4Runtime {
   }
 
   void wait_event(uint64_t target) {
+    // Poll rather than sleep on the event: the scheduler wake-up after the GPU finishes cost ~0.07 ms per decode
+    // step (2026-12-10). Keeps one CPU core busy while waiting. DANKATTN_SPIN_WAIT=0 sleeps as before.
+    static const bool spin = !(getenv("DANKATTN_SPIN_WAIT") && atoi(getenv("DANKATTN_SPIN_WAIT")) == 0);
+    if (spin)
+      while (ev.signaledValue < target && !fb_has_err.load(std::memory_order_acquire)) {
+#if defined(__arm64__)
+        __asm__ __volatile__("yield");
+#endif
+      }
     while (ev.signaledValue < target) {
       check_fb_error();
       [ev waitUntilSignaledValue:target timeoutMS:100];

@@ -17,6 +17,12 @@ using dankattn::new_sample_buffer;
 
 struct Args4 { uint32_t N, K, M, ksplit, wstride, sstride, xstride, ystride, yfstride; };
 struct HcArgs { uint32_t M, H, HC, inject, Nd, R, topk; };
+// Decode attention split sizing (attn.metal nsplits): 0 = adaptive (default), 128 = v2026.12.10 (DANKATTN_ATTN_SPLIT=0).
+static uint32_t attn_skeys() {
+  static const uint32_t v = (getenv("DANKATTN_ATTN_SPLIT") && atoi(getenv("DANKATTN_ATTN_SPLIT")) == 0) ? 128u : 0u;
+  return v;
+}
+
 struct MidArgs { uint32_t M, split, N, R, HC, combine; };
 struct MixArgs { uint32_t M, split, H, HC; };
 struct EmbArgs { uint32_t M, H, HC; };
@@ -25,7 +31,8 @@ struct RouteArgs { uint32_t M, split, N, E, I, topk; };
 struct PlanArgs { uint32_t M, topk, E; };
 struct ActArgs { uint32_t M, split, N, I; };
 struct CombArgs { uint32_t M, split, H, topk, ssplit; };
-struct AttnArgs { uint32_t M, split, N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, row0 = 0, kv8 = 0; };
+struct AttnArgs { uint32_t M, split, N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, row0 = 0, kv8 = 0,
+                  skeys = attn_skeys(); };
 struct PleArgs { uint32_t M, split, N, H, HC, par, hist, dil, ksz, mode; };
 
 constexpr size_t PROF_OPS = dankattn::Rec::PROF_OPS;
@@ -650,6 +657,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (vision) k_embed_vis = C.pipe(ops, "embed_vis");
   k_argmax = C.pipe(ops, "argmax_rows");
   k_route = C.pipe(ops, "moe_route");
+  k_route1 = C.pipe(ops, "moe_route1");
   k_plan = C.pipe(ops, "moe_plan");
   if (!dense) {
     k_plan_lists = C.pipe(ops, "moe_plan_lists");

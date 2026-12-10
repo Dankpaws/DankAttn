@@ -770,6 +770,82 @@ kernel void moe_route(device const float* y [[buffer(0)]], device uint* topi [[b
       for (uint t = 0; t < 4; t++) rmask[pos[e] * 4 + t] = t < ntiles ? atomic_load_explicit(&um[e * 4 + t], memory_order_relaxed) : 0u;
 }
 
+// moe_route for one row (plain decode), E <= 256, topk <= 32: the same softmax, top-k and renormalisation code as
+// moe_route (same values, same order of operations), and the same plan it builds for M = 1 (slots = the k chosen
+// experts ascending, nslots = k, slot_of = each choice's rank, rmask = row 0 in tile 0), without the threadgroup
+// tables, atomics and barriers the many-row plan needs. Simdgroup 0 routes; every thread helps with the shared
+// activation. Outputs are bit-identical to moe_route at M = 1.
+kernel void moe_route1(device const float* y [[buffer(0)]], device uint* topi [[buffer(1)]],
+                       device float* topw [[buffer(2)]], device act_t* shf [[buffer(3)]],
+                       device float* sgate [[buffer(4)]], constant RouteArgs& a [[buffer(5)]],
+                       device uint* slots [[buffer(6)]], device uint* nslots [[buffer(7)]],
+                       device uint* slot_of [[buffer(8)]], device uint* rmask [[buffer(9)]],
+                       ushort sgi [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
+                       ushort tid [[thread_index_in_threadgroup]], uint3 ntid3 [[threads_per_threadgroup]],
+                       uint3 g3 [[threadgroup_position_in_grid]], PF_PARAMS) {
+  PF_RIDE(g3, tid)
+  const ushort ntid = ushort(ntid3.x);
+  for (uint j = tid; j < a.I; j += ntid) shf[frag_off(0, j, a.I)] = act_t(silu(y[a.E + j]) * y[a.E + a.I + j]);
+  if (sgi != 0) return;
+  float my_w = 0.0f;
+  uint my_i = 0u;
+  float tot = 0.0f;
+  float p[8];
+  float mx = -INFINITY;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 8; j++) {
+    const uint e = lane + 32 * j;
+    p[j] = e < a.E ? y[e] : -INFINITY;
+    mx = max(mx, p[j]);
+  }
+  mx = simd_max(mx);
+  float den = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 8; j++) {
+    const uint e = lane + 32 * j;
+    p[j] = e < a.E ? exp(p[j] - mx) : 0.0f;
+    den += p[j];
+  }
+  den = simd_sum(den);
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 8; j++) p[j] = (lane + 32 * j) < a.E ? p[j] / den : -1.0f;
+  for (uint k = 0; k < a.topk; k++) {
+    float bv = -2.0f;
+    uint bi = 0xFFFFFFFFu;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++)
+      if (p[j] > bv) { bv = p[j]; bi = lane + 32 * j; }
+    const float m = simd_max(bv);
+    bi = simd_min(bv == m ? bi : 0xFFFFFFFFu);
+    bv = m;
+    if (lane == k) { my_w = bv; my_i = bi; }
+    tot += bv;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++)
+      if (lane + 32 * j == bi) p[j] = -2.0f;
+  }
+  // rank of this lane's expert among the k chosen (distinct): its slot in the ascending plan
+  uint rank = 0;
+  for (uint j = 0; j < a.topk; j++) {
+    const uint other = simd_shuffle(my_i, ushort(j));
+    rank += (lane < a.topk && other < my_i) ? 1u : 0u;
+  }
+  if (lane < a.topk) {
+    topi[lane] = my_i;
+    topw[lane] = my_w / tot;
+    slots[rank] = my_i;
+    slot_of[lane] = rank;
+    rmask[rank * 4 + 0] = 1u;
+    rmask[rank * 4 + 1] = 0u;
+    rmask[rank * 4 + 2] = 0u;
+    rmask[rank * 4 + 3] = 0u;
+  }
+  if (lane == 0) {
+    sgate[0] = sigm(y[a.E + 2 * a.I]);
+    nslots[0] = a.topk;
+  }
+}
+
 struct PlanArgs { uint M, topk, E; };
 // Unique routed experts across rows, ascending: slots[0..n), slot_of[row][k].
 kernel void moe_plan(device const uint* topi [[buffer(0)]], device uint* slots [[buffer(1)]],

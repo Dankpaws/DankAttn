@@ -39,7 +39,7 @@ constexpr uint32_t MAXM = DANKATTN_MAXM;   // most rows of a step on the decode 
 // that does not ask for a wide exact step (Model::wide)
 constexpr uint32_t VMAX = DANKATTN_VMAX;
 static_assert(VMAX <= MAXM && VMAX <= 16, "VMAX: at most 16 rows and at most MAXM");
-constexpr uint32_t ASPLIT = 16; // attention key splits per row (SMAX in attn.metal)
+constexpr uint32_t ASPLIT = 32; // attention key splits per row, max (SMAX in attn.metal)
 #ifndef DANKATTN_MP
 #define DANKATTN_MP 2048
 #endif
@@ -212,7 +212,8 @@ struct Model {
   id<MTLBuffer> roff, rcnt, rlist, wtile, mmpg_ind;
   id<MTLBuffer> nsel_trunk, nsel_mtp;
   id<MTLSharedEvent> ple_event;
-  uint64_t ple_wait = 0, ple_counter = 0;  // > 0: wait for ple_event >= ple_wait before PLE
+  uint64_t ple_wait = 0, ple_counter = 0;
+  dispatch_group_t plain_rows_grp = nil;  // forward(): this step's async n-gram rows (nil: none in flight)  // > 0: wait for ple_event >= ple_wait before PLE
   id<MTLComputePipelineState> k_qsa_scores;
   // long-context block select (attn.metal qsa_mt): decode/verify rows with >= qmt_nb blocks
   // (DANKATTN_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row
@@ -391,6 +392,7 @@ struct Model {
   double dense_bytes = 0;
   std::map<std::string, double> bytes_by_tag;  // btest: dense weight bytes per op tag
   id<MTLBuffer> dump_nslots = nil;
+  id<MTLComputePipelineState> k_route1 = nil;  // moe_route at M = 1 (plain decode)
   id<MTLComputePipelineState> k_copy_u32;  // dtest: every layer's streams and pending MoE output    // joint speculation: driver h_tgt row of this lane's first pending accept pair
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;
