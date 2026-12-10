@@ -33,6 +33,7 @@ struct AttnArgs {
   uint budget;           // indexer token budget (2048)
   uint row0;             // lanes: output-frag row of this dispatch's row 0 (attn_merge only)
   uint kv8;              // K/V caches hold int8 + a half scale per 32 dims (Q8_0); see kv8_scales
+  uint skeys;            // decode attention split sizing: 0 = 32 splits of >= 32 keys, 128 = the v2026.12.10 sizing
 };
 
 // kv8 layout: Kc/Vc are [cap][nkv][hd] int8, then [cap][nkv][hd/32] half scales (absmax / 127).
@@ -416,8 +417,16 @@ kernel void qsa_mt(device const float* scores [[buffer(0)]], device atomic_uint*
 // row's position alone), each walked in 16-token tiles staged once in threadgroup memory
 // and shared by the G heads. Partial (max, sum, acc) per split; attn_merge combines them in
 // split order.
-constant uint SMAX = 16;
-static inline uint nsplits(uint ntok) { return min(SMAX, (ntok + 127) / 128); }
+constant uint SMAX = 32;  // part stride per (row, head); model.h ASPLIT
+// Key splits of one row (attn_rows*, attn_merge). A function of the row's own key count only, so decode, verify and
+// lanes split a row identically (spec == plain). Default: 32 splits of >= 32 keys = 2 kv heads x 32 = 64 threadgroups
+// per decode row, one per core on a 64-core M5 Ultra; the old sizing (<= 16 splits of 128 keys) left most cores idle at
+// decode (2026-12-10: -0.17 to -0.21 ms per M=1 step at 256..32K context, KL vs f32 unchanged within CI).
+// skeys == 128 (DANKATTN_ATTN_SPLIT=0) restores the old sizing bit for bit.
+static inline uint nsplits(uint ntok, uint skeys) {
+  if (skeys == 0u) { const uint k = max(32u, (ntok + 31u) / 32u); return min(32u, (ntok + k - 1u) / k); }
+  return min(16u, (ntok + 127u) / 128u);
+}
 
 kernel void attn_rows(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                       device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
@@ -437,7 +446,7 @@ kernel void attn_rows(device const float* q [[buffer(0)]], device const float* g
   const uint nb_sel = all ? 0 : nsel[row];
   const uint tail0 = ((pos + 1) / a.ratio) * a.ratio;
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
-  const uint S = nsplits(ntok);
+  const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
   const float scale = rsqrt(float(a.hd));
@@ -506,7 +515,7 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
   const uint nb_sel = all ? 0 : nsel[row];
   const uint tail0 = ((pos + 1) / a.ratio) * a.ratio;
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
-  const uint S = nsplits(ntok);
+  const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
   const float scale = rsqrt(float(HD));
@@ -698,7 +707,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
   const uint nb_sel = all ? 0 : nsel[row];
   const uint tail0 = ((pos + 1) / a.ratio) * a.ratio;
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
-  const uint S = nsplits(ntok);
+  const uint S = nsplits(ntok, a.skeys);
   device const float* pp = part + (size_t(row) * a.nh + h) * SMAX * (a.hd + 2);
   float M_ = -INFINITY;
   for (uint s = 0; s < S; s++) M_ = max(M_, pp[s * (a.hd + 2)]);

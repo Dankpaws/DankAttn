@@ -234,6 +234,10 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e dispatchThreadgroups:MTLSizeMake(use_pf4tg ? ((M + 3) / 4) : (use_pf2 ? ((M + 1) / 2) : M), nkv, 1)
         threadsPerThreadgroup:MTLSizeMake(use_pf4tg ? 256 : 128, 1, 1)];
     } else {
+    // splits the rows can use (attn.metal nsplits): rows hold at most p0 + M keys, sparse rows at most budget + ratio - 1
+    const uint32_t ntok_max = sparse ? std::min<uint32_t>(p0 + M, budget + ratio) : p0 + M;
+    const uint32_t sk = aa.skeys == 0 ? std::max<uint32_t>(32u, (ntok_max + 31u) / 32u) : 128u;
+    const uint32_t attn_z = std::min<uint32_t>(aa.skeys == 0 ? 32u : 16u, (ntok_max + sk - 1) / sk);
     e = rc.op("attn_rows");
     [e setComputePipelineState:k_attn_rows];
     [e setBuffer:q offset:0 atIndex:0];
@@ -244,7 +248,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:nsel offset:0 atIndex:5];
     [e setBuffer:attn_part offset:0 atIndex:6];
     [e setBytes:&aa length:sizeof aa atIndex:7];
-    [e dispatchThreadgroups:MTLSizeMake(M, nkv, ASPLIT) threadsPerThreadgroup:MTLSizeMake(attn_mma ? 128 : 32 * (nh / nkv), 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(M, nkv, attn_z) threadsPerThreadgroup:MTLSizeMake(attn_mma ? 128 : 32 * (nh / nkv), 1, 1)];
     e = rc.op("attn_merge");
     [e setComputePipelineState:k_attn_merge];
     [e setBuffer:attn_part offset:0 atIndex:0];

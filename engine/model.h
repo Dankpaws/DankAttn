@@ -39,7 +39,7 @@ constexpr uint32_t MAXM = DANKATTN_MAXM;   // most rows of a step on the decode 
 // that does not ask for a wide exact step (Model::wide)
 constexpr uint32_t VMAX = DANKATTN_VMAX;
 static_assert(VMAX <= MAXM && VMAX <= 16, "VMAX: at most 16 rows and at most MAXM");
-constexpr uint32_t ASPLIT = 16; // attention key splits per row (SMAX in attn.metal)
+constexpr uint32_t ASPLIT = 32; // attention key splits per row, max (SMAX in attn.metal)
 #ifndef DANKATTN_MP
 #define DANKATTN_MP 2048
 #endif
