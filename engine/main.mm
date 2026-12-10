@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
       const size_t i0 = (argc > 5 && atoi(argv[5]) > 0) ? size_t(atoi(argv[5])) : 0;
       std::vector<float> lg;
       const auto res = dankattn::cli::run_score(
-          argv[4], ids, size_t(m.vocab), i0, qwen::MAXM,
+          argv[4], ids, size_t(m.vocab), i0, qwen::VMAX,
           [&](size_t npre, double*) {
             for (size_t i = 0; i < npre; i += qwen::MP) {
               std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(npre, i + qwen::MP));
@@ -129,8 +129,8 @@ int main(int argc, char** argv) {
       const size_t NV = m.lm_head.N;
       double s = 0;
       size_t cnt = 0;
-      for (size_t i = 0; i + 1 < ids.size(); i += qwen::MAXM) {
-        const size_t e = std::min(ids.size() - 1, i + qwen::MAXM);
+      for (size_t i = 0; i + 1 < ids.size(); i += qwen::VMAX) {
+        const size_t e = std::min(ids.size() - 1, i + qwen::VMAX);
         std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + e);
         std::vector<float> lg;
         double ms;
@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
         return out;
       };
       std::vector<float> a, b;
-      auto oa = run(qwen::MAXM, a), ob = run(qwen::MP, b);
+      auto oa = run(qwen::VMAX, a), ob = run(qwen::MP, b);
       bool same = memcmp(a.data(), b.data(), a.size() * 4) == 0 && oa == ob;
       if (const char* dp = getenv("DANKATTN_PTEST_DUMP")) {  // debug: <dp>.a / <dp>.b final logits, continuations on stderr
         FILE* fa = fopen((std::string(dp) + ".a").c_str(), "wb"); fwrite(a.data(), 4, a.size(), fa); fclose(fa);
@@ -337,7 +337,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < s.size();) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); counts.push_back(atoi(s.substr(i, j - i).c_str())); i = j + 1; }
       }
       const uint32_t NMAX = *std::max_element(counts.begin(), counts.end());
-      if (NMAX > uint32_t(qwen::NSLOT) || NMAX > qwen::MAXM) mtl::die("btest: more lanes than NSLOT or MAXM");
+      if (NMAX > uint32_t(qwen::NSLOT) || NMAX > qwen::VMAX) mtl::die("btest: more lanes than NSLOT or VMAX");
       const size_t STR = (ids.size() - WARM - T - 1) / NMAX;
       std::vector<qwen::Model*> L{&m};
       for (uint32_t k = 1; k < NMAX; k++) L.push_back(new qwen::Model(argv[1], m.cap, &m));
@@ -612,7 +612,7 @@ int main(int argc, char** argv) {
       const uint32_t OFF = argc > 9 ? atoi(argv[9]) : 5;
       auto idsB = read_ids(argv[4]);
       if (NL < 2 || NL > uint32_t(qwen::NSLOT)) mtl::die("ntest: 2..NSLOT lanes");
-      if (uint64_t(NL) * RA > qwen::MAXM) mtl::die("ntest: NL * rows exceeds MAXM");
+      if (uint64_t(NL) * RA > qwen::VMAX) mtl::die("ntest: NL * rows exceeds VMAX");
       const uint32_t V = m.vocab;
       auto tok_of = [&](uint32_t k, size_t i) -> uint32_t {
         if (k == 0) return ids[i];
@@ -729,10 +729,10 @@ int main(int argc, char** argv) {
       for (auto* p : L) p->reset();
       for (uint32_t k = 1; k < uint32_t(qwen::NSLOT); k++)
         for (size_t i = 0; i < OFF; i++) L[k]->forward({tok_of(k, i)}, 0);
-      printf("laneprof: %u rows per lane, MAXM %u\n", R, qwen::MAXM);
+      printf("laneprof: %u rows per lane, VMAX %u\n", R, qwen::VMAX);
       double prev = 0;
       for (uint32_t N = 1; N <= uint32_t(qwen::NSLOT); N++) {
-        if (uint64_t(N) * R > qwen::MAXM) break;
+        if (uint64_t(N) * R > qwen::VMAX) break;
         std::vector<qwen::Model*> ln(L.begin(), L.begin() + N);
         auto batch = [&](uint32_t base) {
           std::vector<std::vector<uint32_t>> tk(N);

@@ -111,7 +111,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   }
   // ride-along prefetch of mm.in's weights: the previous layer's route read the head,
   // this layer's first hc_pre continues from there
-  if (M <= MAXM && pf_hc) pf_set(l.in, &l != L.data() ? pf_route : 0);
+  if (dec(M) && pf_hc) pf_set(l.in, &l != L.data() ? pf_route : 0);
   pf_take = pf_hc;
   hc_block(rc, l.ahc_dn, l.ahc_up, l.ahc_norm, M, pending, moe_o);
   pf = {};
@@ -126,7 +126,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
   if (!l.attn) {
-    id<MTLBuffer> gi = M <= MAXM ? l.gin : yin;
+    id<MTLBuffer> gi = dec(M) ? l.gin : yin;
     mm(rc, "mm.in", l.in, xf, gi, M);
     if (!jl.empty() && lane_batch) encode_gdn_lanes_b(rc, l, li, mode); else if (!jl.empty()) encode_gdn_lanes(rc, l, li, mode); else {
     GdnArgs ga{M, 1, l.in.N, nk, nv, dk, dv, conv_par, uint32_t(mode)};
@@ -179,7 +179,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e dispatchThreadgroups:MTLSizeMake(((p0 + M) / ratio + 127) / 128, (M + 16 / inh - 1) / (16 / inh), 1)
          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     const uint32_t maxnb = (p0 + M) / ratio;
-    if (qmt_nb && M <= MAXM && maxnb >= qmt_nb) {
+    if (qmt_nb && dec(M) && maxnb >= qmt_nb) {
       for (uint32_t pass = 0; pass < 6; pass++) {
         struct { uint32_t pass, ch, cmax; } qa{pass, QMT_CH, qmt_cmax};
         e = rc.op("qsa");
@@ -206,7 +206,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     }
     }
     static const bool attn_pf = !(getenv("DANKATTN_ATTN_PF") && atoi(getenv("DANKATTN_ATTN_PF")) == 0);
-    if (!sparse && M > MAXM && attn_mma && attn_pf) {
+    if (!sparse && !dec(M) && attn_mma && attn_pf) {
       e = rc.op("attn_pf");
       [e setComputePipelineState:k_attn_prefill];
       [e setBuffer:q offset:0 atIndex:0];
@@ -216,7 +216,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBuffer:of offset:0 atIndex:4];
       [e setBytes:&aa length:sizeof aa atIndex:5];
       [e dispatchThreadgroups:MTLSizeMake((M + 15) / 16, nh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    } else if (sparse && M > MAXM && attn_mma && attn_pf) {
+    } else if (sparse && !dec(M) && attn_mma && attn_pf) {
       static const bool attn_pf4tg = !(getenv("DANKATTN_ATTN_PF4TG") && atoi(getenv("DANKATTN_ATTN_PF4TG")) == 0);
       static const bool attn_pf2 = !(getenv("DANKATTN_ATTN_PF2") && atoi(getenv("DANKATTN_ATTN_PF2")) == 0);
       const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 262140u);
@@ -265,7 +265,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   }
   mm(rc, "mm.moe.in", l.moe_in, xf, yin, M);
   RouteArgs ra{M, 1, l.moe_in.N, E, I, topk};
-  if (M <= MAXM) {
+  if (dec(M)) {
     e = rc.op("route");
     [e setComputePipelineState:k_route];
     [e setBuffer:yin offset:0 atIndex:0];
@@ -292,6 +292,69 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBuffer:dump_nslots offset:0 atIndex:1];
       [e setBytes:&li length:4 atIndex:2];
       [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    }
+    // A wide step (more than VMAX rows on the decode kernels) gathers each expert's rows into 16-row tiles (the
+    // prefill tile plan) and runs the grouped mm2 GATHER kernels: the decode grouped kernel's per-row arithmetic,
+    // without running every routed expert over all of the step's rows (64 rows: 49 -> 11 ms, M5 Ultra, 2026-12-10).
+    if (M > VMAX && fused_layout) {
+      struct { uint32_t M, topk, E, maxtiles; } ta{M, topk, E, maxtiles};
+      e = rc.op("plan");
+      [e setComputePipelineState:k_plan_count];
+      [e setBuffer:topi offset:0 atIndex:0];
+      [e setBuffer:plan_cnt offset:0 atIndex:1];
+      [e setBytes:&ta length:sizeof ta atIndex:2];
+      [e dispatchThreads:MTLSizeMake(M * topk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      e = rc.op("plan");
+      [e setComputePipelineState:k_plan_prefix];
+      [e setBuffer:plan_cnt offset:0 atIndex:0];
+      [e setBuffer:plan_first offset:0 atIndex:1];
+      [e setBuffer:tile_exp offset:0 atIndex:2];
+      [e setBuffer:ntiles offset:0 atIndex:3];
+      [e setBuffer:tile_rows offset:0 atIndex:4];
+      [e setBytes:&ta length:sizeof ta atIndex:5];
+      [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+      e = rc.op("plan");
+      [e setComputePipelineState:k_plan_scatter];
+      [e setBuffer:topi offset:0 atIndex:0];
+      [e setBuffer:plan_cnt offset:0 atIndex:1];
+      [e setBuffer:plan_first offset:0 atIndex:2];
+      [e setBuffer:tile_rows offset:0 atIndex:3];
+      [e setBuffer:assign_pos offset:0 atIndex:4];
+      [e setBytes:&ta length:sizeof ta atIndex:5];
+      [e dispatchThreads:MTLSizeMake(M * topk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      e = rc.op("plan");
+      [e setComputePipelineState:k_zero];
+      [e setBuffer:plan_cnt offset:0 atIndex:0];
+      [e dispatchThreads:MTLSizeMake(E, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      const uint32_t NT = M * topk / 16 + E < maxtiles ? M * topk / 16 + E : maxtiles;
+      std::swap(slots, tile_exp);
+      std::swap(nslots, ntiles);
+      gather_mode = true;
+      mm(rc, "mm.moe.gu", l.moe_gu, xf, ygu, 16, NT, 16 * H / 8, 16 * l.moe_gu.N, nil, 0, 1.0f, true, 3, af, nil, nil, I);
+      gather_mode = false;
+      mm(rc, "mm.moe.dn", l.moe_dn, af, yd, 16, NT, 16 * I / 8, 16 * l.moe_dn.N);
+      std::swap(slots, tile_exp);
+      std::swap(nslots, ntiles);
+      mm(rc, "mm.moe.sdown", l.moe_sdown, shf, ysh, M);
+      pf = {};
+      if (!dump_h) {
+        pending = 3;
+        return;
+      }
+      CombArgs ca{M, 1, H, topk, 1};
+      e = rc.op("comb");
+      [e setComputePipelineState:k_comb_tiles];
+      [e setBuffer:yd offset:0 atIndex:0];
+      [e setBuffer:ysh offset:0 atIndex:1];
+      [e setBuffer:topi offset:0 atIndex:2];
+      [e setBuffer:topw offset:0 atIndex:3];
+      [e setBuffer:assign_pos offset:0 atIndex:4];
+      [e setBuffer:sgate offset:0 atIndex:5];
+      [e setBuffer:moe_o offset:0 atIndex:6];
+      [e setBytes:&ca length:sizeof ca atIndex:7];
+      [e dispatchThreadgroups:MTLSizeMake((H + 255) / 256, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      pending = 1;
+      return;
     }
     mm(rc, "mm.moe.sdown", l.moe_sdown, shf, ysh, M);
     rmask_on = rmask_ok;  // this route's masks cover the gate|up and down that follow
@@ -515,7 +578,7 @@ void Model::encode_ffn(Rec& rc, Layer& l, uint32_t M) {
 void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M) {
   state_fence(rc);
   id<MTLComputeCommandEncoder> e;
-  if (M <= MAXM) {  // few rows: one kernel (same arithmetic as the split passes)
+  if (dec(M)) {  // few rows: one kernel (same arithmetic as the split passes)
     // a commit replay (mode 2) of layer l reads only layer l's stored inputs, conv history and state and writes no
     // output, so with commit_overlap the layers run without barriers between them and carry no prefetch
     const bool nobar = commit_overlap && ga.mode == 2 && gdn_commit_started;
@@ -683,7 +746,7 @@ void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, 
     [e setBytes:&d0 length:4 atIndex:2];
     [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   };
-  const bool lp_go = lp_mode && !lp_full && (!head || head == &lm_head) && M <= MAXM;
+  const bool lp_go = lp_mode && !lp_full && (!head || head == &lm_head) && M <= VMAX;
   if (lp_go && lp_mode == 2) {  // reference: the full head, argmax and sampler, kept for lp_check
     mm(rc, "mm.lm.head", lm_head, xf, logits, M);
     argmax_sample();
@@ -858,7 +921,7 @@ double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
 std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms,
                                      std::vector<float>* logits_out, std::map<std::string, double>* profile) {
   const uint32_t M = uint32_t(toks.size());
-  if (M == 0 || M > MP || (mode != 0 && M > MAXM)) mtl::die("forward: 1..512 rows (verify: 16)");
+  if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: 1..512 rows (verify: 16)");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
   if (pos + M > cap) mtl::die("forward: KV capacity exceeded");
   memcpy(ids.contents, toks.data(), M * 4);
@@ -938,14 +1001,14 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
   static const bool early_flush = !(getenv("DANKATTN_EARLY_FLUSH") && atoi(getenv("DANKATTN_EARLY_FLUSH")) == 0);
   for (uint32_t li = 0; li < nL; li++) {
     encode_layer(rc, L[li], M, p0, mode, pending);
-    if (early_flush && rc.mtl4_e && !rc.prof && li == 2u && M <= MAXM) rc.mtl4_e = mtl4->flush();
+    if (early_flush && rc.mtl4_e && !rc.prof && li == 2u && dec(M)) rc.mtl4_e = mtl4->flush();
     if (dump_h) {  // dtest: layer li's rows, before the next layer injects the pending MoE output
       copy(rc, h, 0, dump_h, li * M, M, H * HC);
       copy(rc, moe_o, 0, dump_moe, li * M, M, H);
     }
   }
   uint32_t MH = M;
-  if (M > MAXM) {
+  if (!dec(M)) {
     // prefill: only the last row needs logits. Land the MoE output in h, keep every row's
     // final streams for the MTP head, then run the mixer and lm_head on the last row.
     encode_hc_pre(rc, mix_norm, M, pending, moe_o);
@@ -956,13 +1019,13 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
       MH = 1;
     }
   }
-  encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (M > MAXM && MH == 1) ? p0 + M - 1 : p0);
-  if (M <= MAXM) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
+  encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
+  if (dec(M)) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
   if (has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0) {
     struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
-    id<MTLComputeCommandEncoder> e = rc.op("df2.tap", M > MAXM);
+    id<MTLComputeCommandEncoder> e = rc.op("df2.tap", !dec(M));
     [e setComputePipelineState:k_df2_tap_mean];
-    [e setBuffer:(M > MAXM ? h_tgt : h) offset:0 atIndex:0];
+    [e setBuffer:(!dec(M) ? h_tgt : h) offset:0 atIndex:0];
     [e setBuffer:df2_taps offset:0 atIndex:1];
     [e setBytes:&ta length:sizeof ta atIndex:2];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1353,7 +1416,7 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
     jl.push_back({m, M, Ml, m->pos, int(k)});
     M += Ml;
   }
-  if (M > MAXM) mtl::die("forward_lanes: more than MAXM rows");
+  if (M > VMAX) mtl::die("forward_lanes: more than VMAX rows");
   nsel = nsel_trunk;
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel.contents)[r] = 0xFFFFFFFFu;
   const uint32_t Kn = ngram ? (ngram->ngram_size - 1) * ngram->heads_per * ngram->dim : 0;
@@ -1492,7 +1555,7 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   nsel = nsel_mtp;
   id<MTLBuffer> idsb = mtp_ids[slot];
   if (host_toks) memcpy(idsb.contents, host_toks, M * 4);
-  set_rope(mtp_pos, M, M > MAXM ? 0 : slot);
+  set_rope(mtp_pos, M, !dec(M) ? 0 : slot);
   EmbArgs ea{M, H, 1};
   id<MTLComputeCommandEncoder> e = rc.op("embed");
   [e setComputePipelineState:k_embed];
@@ -1531,14 +1594,14 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   uint32_t pending = 0;
   encode_layer(rc, mtp, M, mtp_pos, 0, pending);
   uint32_t MH = M;
-  if (M > MAXM) {  // prefill: every row's streams kept, logits for the last row only
+  if (!dec(M)) {  // prefill: every row's streams kept, logits for the last row only
     encode_hc_pre(rc, mtp_mix_norm, M, pending, moe_o);
     copy(rc, h, 0, mtp_h, 0, M, H * HC);
     copy(rc, mtp_h, M - 1, h, 0, 1, H * HC);
     pending = 0;
     MH = 1;
   }
-  encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, MH, pending, (M > MAXM ? mtp_pos + M - 1 : mtp_pos) + 1,
+  encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, MH, pending, (!dec(M) ? mtp_pos + M - 1 : mtp_pos) + 1,
               has_draft_head ? &mtp_head : nullptr);
   // trailing copies are mutually independent (all read h/mtp_h/amax_i/amax_m written above)
   bool first_cp = true;
@@ -1546,8 +1609,8 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
     copy(rc, s, s0, d, d0, rows, n, first_cp);
     first_cp = false;
   };
-  if (M <= MAXM) cp_indep(h, 0, mtp_h, 0, M, H * HC);
-  cp_indep(M <= MAXM ? h : mtp_h, M - 1, seed_h, 0, 1, H * HC);
+  if (dec(M)) cp_indep(h, 0, mtp_h, 0, M, H * HC);
+  cp_indep(dec(M) ? h : mtp_h, M - 1, seed_h, 0, 1, H * HC);
   if (out_slot >= 0) {
     cp_indep(amax_i, MH - 1, draft_out, out_slot, 1, 1);
     cp_indep(amax_m, MH - 1, draft_m, out_slot, 1, 1);
@@ -1565,7 +1628,7 @@ std::vector<uint32_t> Model::mtp_forward(const std::vector<uint32_t>& toks, id<M
   encode_mtp(rc, M, toks.data(), src, src0, 1, -1);
   const double ms = finish(rc, mtp_profile);
   if (gpu_ms) *gpu_ms = ms;
-  const uint32_t MH = M > MAXM ? 1 : M;
+  const uint32_t MH = !dec(M) ? 1 : M;
   std::vector<uint32_t> out(MH);
   memcpy(out.data(), amax_i.contents, MH * 4);
   return out;
@@ -2123,7 +2186,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     }
     [e dispatchThreadgroups:MTLSizeMake(B, df2_nh + df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
 
-    const bool use_split = gpu_acc ? (df2_ctx_pos + MAXM > 128u) : (df2_ctx_pos > 128u);
+    const bool use_split = gpu_acc ? (df2_ctx_pos + VMAX > 128u) : (df2_ctx_pos > 128u);
     if (use_split) {
       const uint32_t nsp = 8u;
       struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, nsp, use_acc};
@@ -2478,7 +2541,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     return n;
   }
   // Each round: [commit of the last verify, MTP accept call, K-1 chained draft calls], then
-  // the CPU builds the candidate chain and the verify of up to MAXM rows follows. K adapts to
+  // the CPU builds the candidate chain and the verify of up to VMAX rows follows. K adapts to
   // recent acceptance: deep when drafts keep landing (code), shallow when they don't (prose).
   //
   // Hybrid chain: a verify step costs ~13 ms fixed plus ~1.1 ms per row, so rows past the MTP
@@ -2572,41 +2635,70 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         const uint32_t min_burst = lk.has_prediction() ? 16u : 24u;
         if (nr >= min_burst) {
           const auto ts0 = std::chrono::steady_clock::now();
-          Checkpoint s0 = snapshot();
-          double ms = 0;
-          want_all = true;
-          const std::vector<uint32_t> g = forward(v, 0, &ms);
-          want_all = false;
-          uint32_t a = 0;
-          while (a + 1 < nr && g[a] == v[a + 1]) a++;
-          uint32_t nt = g[a];
-          double ms2 = 0;
-          if (a + 1 == nr) {  // every row right: committed as fed; pair the rows for the drafter
-            if (has_df2) {
-              df2_commit(nr, 0, &ms2);
-            } else {
-              std::vector<uint32_t> t(v.begin() + 1, v.end());
-              t.push_back(nt);
-              const auto d = mtp_forward(t, h_tgt, 0, &ms2);
-              seed = d.back();
-              copy_mtp_to_seed(nr - 1);
+          // Bursts are verified in chunks of at most BCH rows through the decode kernels (wide steps), whose per-row
+          // arithmetic equals one-row decode, so the accepted tokens and the committed state are exactly plain
+          // decode's. A chunk is committed as fed while its rows confirm the burst; the chunk holding the first wrong
+          // row is rolled back to its start and its confirmed rows re-fed. (One pass through the prefill kernels, the
+          // old way, picks tokens and writes state with prefill arithmetic: spec could differ from plain at near-ties.)
+          // DANKATTN_BURST_CHUNK=256 restores the one-pass prefill-path burst: faster on copied text, not exact.
+          // Default chunk: MAXM rows as one wide step (dense matmuls as parallel 16-row blocks, each expert's rows gathered
+          // into 16-row tiles: per-row arithmetic of one-row decode, at about the prefill kernels' cost per row).
+          static const uint32_t BCH = getenv("DANKATTN_BURST_CHUNK")
+                                          ? std::min<uint32_t>(SROWS, std::max(1, atoi(getenv("DANKATTN_BURST_CHUNK"))))
+                                          : uint32_t(fused_layout ? MAXM : VMAX);
+          double ms = 0, ms2 = 0;
+          uint32_t a = 0, nt = 0, fed = 0;
+          for (uint32_t off = 0;;) {
+            const uint32_t m = std::min(BCH, nr - off);
+            Checkpoint s0 = snapshot();
+            double msc = 0;
+            want_all = m > MAXM;
+            wide = m <= MAXM;
+            const std::vector<uint32_t> g = forward(std::vector<uint32_t>(v.begin() + off, v.begin() + off + m), 0, &msc);
+            want_all = false;
+            ms += msc;
+            fed += m;
+            uint32_t k = 0;  // row off + k is the first whose argmax does not confirm the next burst token in this chunk
+            while (k + 1 < m && g[k] == v[off + k + 1]) k++;
+            const bool more = k + 1 == m && off + m < nr && g[k] == v[off + m];  // every row confirmed; burst goes on
+            if (k + 1 == m) {  // every row of the chunk holds a confirmed token: committed as fed; pair it for the drafter
+              double msd = 0;
+              if (has_df2) {
+                df2_commit(m, 0, &msd);
+              } else {
+                std::vector<uint32_t> t(v.begin() + off + 1, v.begin() + off + m);
+                t.push_back(more ? v[off + m] : g[k]);
+                const auto d = mtp_forward(t, h_tgt, 0, &msd);
+                seed = d.back();
+                copy_mtp_to_seed(m - 1);
+              }
+              ms2 += msd;
+              ckpt_pool.push_back(s0.blob);
+              if (more) { off += m; continue; }
+              a = off + k;
+              nt = g[k];
+              break;
             }
-          } else {
+            a = off + k;
+            nt = g[k];
             rollback(s0);
+            ckpt_pool.push_back(s0.blob);
             SpecStats tmp;
-            const uint32_t last = feed(std::vector<uint32_t>(v.begin(), v.begin() + a + 1), true, &tmp);
-            ms2 = tmp.prefill_ms;
+            // the re-fed rows (up to BCH - 1) stay on the decode kernels: wide is still set from the chunk
+            const uint32_t last = feed(std::vector<uint32_t>(v.begin() + off, v.begin() + a + 1), true, &tmp);
+            ms2 += tmp.prefill_ms;
             if (last != nt) {  // exactness broken: continue from the re-fed (committed) state instead of exiting
               fprintf(stderr, "dankattn: WARNING streak re-feed gave token %u where the chunk gave %u (exactness broken)\n", last, nt);
               nt = last;
             }
+            break;
           }
+          wide = false;
           lk.on_burst_result(bp.src, bp.pos, nr, a, SROWS, bp.len);
-          ckpt_pool.push_back(s0.blob);
           if (st) {
             st->verify_ms += ms + ms2;
             st->rounds++;
-            st->rows += nr;
+            st->rows += fed;
             st->drafted += nr - 1;
             st->accepted += a;
             st->lk_proposed += nr - 1;
@@ -2647,7 +2739,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     static const uint32_t KMAX = getenv("DANKATTN_KMAX") ? atoi(getenv("DANKATTN_KMAX")) : 13;
     // rows past the reply's remaining room can never be emitted, and near the slot's capacity they would
     // write K/V and draft-head rows past its end: the chain holds at most EMAX tokens after x
-    const uint32_t EMAX = std::min<uint32_t>(MAXM - 1, max_new - n - 1);
+    const uint32_t EMAX = std::min<uint32_t>(VMAX - 1, max_new - n - 1);
     uint32_t K = 0, Keff = 0, appended = 0;
     std::vector<uint32_t> d;
     bool conf = false, m0ok = false;
@@ -2760,7 +2852,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         double P = 1.0;
         bool stop_seen = false;
         for (uint32_t i = 0; i < K; i++) { P *= pc(i); stop_seen |= is_stop(dd[i]); }
-        while (!stop_seen && P > XTH && K + XN <= KMAX && K + XN + 2 <= MAXM && K + XN <= EMAX) {
+        while (!stop_seen && P > XTH && K + XN <= KMAX && K + XN + 2 <= VMAX && K + XN <= EMAX) {
           Rec rx;
           begin(rx, nullptr);
           for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
@@ -3029,7 +3121,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         }
         pre_Keff = df2_sched.choose(pre_dprob, K_next);
         draft_ms_last = dms;
-        const uint32_t EMAX_next = std::min<uint32_t>(MAXM - 1, max_new - n - 1);
+        const uint32_t EMAX_next = std::min<uint32_t>(VMAX - 1, max_new - n - 1);
         if (DF2_CHAIN && pre_Keff == K_next && EMAX_next > K_next) {
           double P_surv = 1.0;
           bool stop_seen = false;
@@ -3273,7 +3365,7 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
     jl.push_back({m, M, Ml, m->mtp_pos, int(k)});
     M += Ml;
   }
-  if (M > MAXM) mtl::die("mtp_lanes: more than MAXM rows");
+  if (M > VMAX) mtl::die("mtp_lanes: more than VMAX rows");
   nsel = nsel_mtp;
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
   for (auto& ln : jl) {
@@ -3369,10 +3461,10 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   std::vector<uint32_t> K(NL, 0);
   for (uint32_t k : live_k) {
     uint32_t kk = std::min<uint32_t>(1u << std::min<uint32_t>(lanes[k]->spec_level, 3), MAXD);
-    while (kk > 1 && uint64_t(NA) * (kk + 1) > MAXM) kk >>= 1;
+    while (kk > 1 && uint64_t(NA) * (kk + 1) > VMAX) kk >>= 1;
     K[k] = kk;
   }
-  if (uint64_t(NA) * 2 > MAXM) mtl::die("spec_lanes_round: too many lanes for one joint verify");
+  if (uint64_t(NA) * 2 > VMAX) mtl::die("spec_lanes_round: too many lanes for one joint verify");
   std::vector<std::vector<uint32_t>> d(NL);
   for (uint32_t k : live_k) d[k].assign(K[k], 0);
   const size_t W = size_t(H) * HC;
@@ -3498,7 +3590,7 @@ std::vector<std::vector<uint32_t>> Model::generate_spec_lanes(Model& drv, const 
   const uint32_t NL = uint32_t(lanes.size());
   if (!NL || prompts.size() != NL) mtl::die("generate_spec_lanes: lanes/prompts mismatch");
   if (!has_mtp) mtl::die("generate_spec_lanes: pack has no MTP head");
-  if (NL > uint32_t(NSLOT) || NL * 2 > MAXM) mtl::die("generate_spec_lanes: at most MAXM/2 lanes");
+  if (NL > uint32_t(NSLOT) || NL * 2 > VMAX) mtl::die("generate_spec_lanes: at most VMAX/2 lanes");
   std::vector<std::vector<uint32_t>> out(NL), acc(NL);
   std::vector<uint32_t> x(NL, 0);
   std::vector<bool> live(NL, true);

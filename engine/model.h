@@ -29,9 +29,16 @@ namespace qwen {
 #define DANKATTN_MP OPUS_MP
 #endif
 #ifndef DANKATTN_MAXM
-#define DANKATTN_MAXM 16
+#define DANKATTN_MAXM 64
 #endif
-constexpr uint32_t MAXM = DANKATTN_MAXM;   // decode / verify rows per step
+constexpr uint32_t MAXM = DANKATTN_MAXM;   // most rows of a step on the decode kernels (capacity; wide exact steps)
+#ifndef DANKATTN_VMAX
+#define DANKATTN_VMAX 16
+#endif
+// decode / verify / lane rows per step: every scheduling decision, and the decode-vs-prefill threshold of any forward
+// that does not ask for a wide exact step (Model::wide)
+constexpr uint32_t VMAX = DANKATTN_VMAX;
+static_assert(VMAX <= MAXM && VMAX <= 16, "VMAX: at most 16 rows and at most MAXM");
 constexpr uint32_t ASPLIT = 16; // attention key splits per row (SMAX in attn.metal)
 #ifndef DANKATTN_MP
 #define DANKATTN_MP 2048
@@ -269,7 +276,7 @@ struct Model {
   std::vector<uint16_t> pre_frag;  // n-gram rows of the next prefill chunk, fetched in the background
   uint32_t pre_frag_M = 0;
   bool pf_mm = false;
-  // mm2 TILES 2 / 4 variants of each decode pipeline (builds with MAXM > 16): steps of 17..64 rows
+  // mm2 TILES 2 / 4 variants of each decode pipeline: not built (wide steps run TILES 1 blocks; kept for experiments)
   std::map<void*, std::array<id<MTLComputePipelineState>, 2>> mm2_tiled;
   static uint32_t tiles_for(uint32_t M) { return M <= 16 ? 1 : M <= 32 ? 2 : 4; }
   bool rmask_on = false;  // decode MoE: moe_route wrote rmask for this step's slots (DANKATTN_RMASK=0 disables)
@@ -307,6 +314,10 @@ struct Model {
   }   // rows from which the prefill matmul twin (mmp) beats mm2 row blocks
   static constexpr uint32_t SROWS = 256;  // most rows of one streak chunk (per-row logits)
   bool want_all = false;    // prefill-path forward: logits / argmax for every row, not just the last
+  // forward(): rows in (VMAX, MAXM] run on the decode kernels, with per-row arithmetic equal to one-row decode (exact
+  // lookup bursts); otherwise more than VMAX rows take the prefill kernels
+  bool wide = false;
+  bool dec(uint32_t M) const { return M <= VMAX || (wide && M <= MAXM); }
   std::vector<uint32_t> stop_ids;  // draft chains end at these (plus eos); drafts only
   Checkpoint snapshot();                 // recurrent state now (not kept in ckpts)
   void rollback(const Checkpoint& c);
