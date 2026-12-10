@@ -23,7 +23,7 @@ Pre-packed weights for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-
 
 Includes the full 40-layer hybrid text decoder (30 Gated DeltaNet linear-attention layers + 10 Qwen Sparse Attention `kv8` layers, 4-stream Hyper-Connections, 256-expert top-8 MoE + shared expert), the native **MTP** drafter (`pack-mtp-00.bin`), the **32K-token W4 sub draft head** (`pack-dh-00.bin`), the standalone **`RadixArk/Qwen4-35B-A3B-Dflash2`** overlay drafter (`pack-df2-00.bin` + `dflash2_manifest.json`, drafts up to 8 tokens in one 5-layer pass), the SSD-resident 4-bit PLE n-gram table (`ngram.bin` + `ngram.json`), `manifest.json`, `tokenizer.json`, and `chat_template.jinja`.
 
-> **Have 64 GB or 96 GB unified memory?** See [`Dankpaws/Qwen4-35B-A3B-DankAttn-w8`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-w8) (`37.8 GB` mapped, W8 experts + W8 MTP + DFlash2, **2.6× lower KL** at `0.0254` / `93.4%` top-1).
+> **Have 64 GB or 96 GB unified memory?** See [`Dankpaws/Qwen4-35B-A3B-DankAttn-Prime`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-Prime), the closest to the original weights (KL `0.0171` / top-1 `95.2%` on the served path), or [`Dankpaws/Qwen4-35B-A3B-DankAttn-w8`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-w8) (`37.8 GB` mapped, W8 experts + W8 MTP + DFlash2, **2.6× lower KL** at `0.0254` / `93.4%` top-1).
 
 ## Quantization & Pack Layout
 

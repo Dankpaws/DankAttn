@@ -36,11 +36,12 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 | :---------------------- | :----------- | :------------- |
 | Qwen4-35B-A3B (W4)      | 32 GB        | `qwen4-35b`    |
 | Qwen4-35B-A3B (W8)      | 64 GB        | `qwen4-35b-w8` |
+| Qwen4-35B-A3B (Prime)   | 64 GB        | `qwen4-35b-prime` |
 | Inkling-2-Mini          | 32 GB        | `inkling2`     |
 | Hy4-flash (220B MoE)    | 96 GB        | `hy4`          |
 | ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`      |
 
-**Qwen4-35B-A3B** is the recommended starting point: `qwen4-35b` (W4) runs on 32 GB+ Macs, `qwen4-35b-w8` on 64 GB+. Both ship with the 11.9 GiB SSD-resident 4-bit PLE n-gram table, native MTP, the `RadixArk/Qwen4-35B-A3B-Dflash2` overlay drafter and a restricted draft vocabulary head (32K tokens on W4, 64K on W8); native **1M context** fits on 96 GB Macs. Dense `qwen4` remains synthetic-only until dense checkpoints ship.
+**Qwen4-35B-A3B** is the recommended starting point: `qwen4-35b` (W4) runs on 32 GB+ Macs, `qwen4-35b-w8` on 64 GB+. Both ship with the 11.9 GiB SSD-resident 4-bit PLE n-gram table, native MTP, the `RadixArk/Qwen4-35B-A3B-Dflash2` overlay drafter and a restricted draft vocabulary head (32K tokens on W4, 64K on W8); native **1M context** fits on 96 GB Macs. `qwen4-35b-prime` (64 GB+, 1M context on 96 GB) is the closest to the original weights: 8-bit experts and attention/GDN input projections, FP16 everywhere else, an 8-bit n-gram table; see [how it compares with other 8-bit builds](docs/benchmarks/qwen4-8bit-comparison.md). Dense `qwen4` remains synthetic-only until dense checkpoints ship.
 
 ## Hardware
 
@@ -101,8 +102,9 @@ Full runs and method are publicly available and most current at: https://bench.d
 
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
-| Qwen4-35B-A3B (W4)  | M5 Ultra, 96 GB       | 126 tok/s | 245 tok/s        |
+| Qwen4-35B-A3B (W4)  | M5 Ultra, 96 GB       | 124 tok/s | 262 tok/s        |
 | Qwen4-35B-A3B (W8)  | M5 Ultra, 96 GB       | 119 tok/s | 209 tok/s        |
+| Qwen4-35B-A3B (Prime) | M5 Ultra, 96 GB     | 109 tok/s | 218 tok/s        |
 | Qwen4-35B-A3B (W4)* | M5 MacBook Pro, 32 GB | 30 tok/s  | 43–91 tok/s      |
 | Inkling-2-Mini | M5 Ultra, 96 GB       | 96 tok/s  | 171 tok/s        |
 | Hy4-flash      | M5 Ultra, 96 GB       | 56 tok/s  | 97 tok/s         |
@@ -110,7 +112,7 @@ Full runs and method are publicly available and most current at: https://bench.d
 | Inkling-2-Mini* | M5 MacBook Pro, 32 GB | 25 tok/s  | 63 tok/s         |
 
 The M5 Ultra rows are protocol v0.3 runs from bench.dankpaws.com: medians over 110 SPEED-Bench
-prompts at temperature 1.0, one request at a time (`v2026.12.08` for Qwen4 W4, Inkling-2-Mini, and Hy4-flash; `v2026.12.05` for Qwen4 W8; `v2026.12.03` for ERNIE-5.5). \*The MacBook rows
+prompts at temperature 1.0, one request at a time (`v2026.12.10` for Qwen4 W4 and Prime; `v2026.12.08` for Inkling-2-Mini and Hy4-flash; `v2026.12.05` for Qwen4 W8; `v2026.12.03` for ERNIE-5.5). \*The MacBook rows
 are CLI runs on short test prompts, not yet protocol runs.
 
 On Qwen4-35B-A3B, Inkling-2-Mini and Hy4-flash, the speculation column produces the same output as
@@ -119,6 +121,7 @@ the plain one. That's the point. ERNIE-5.5 doesn't meet that yet: see its notes 
 ## Going deeper
 
 - [Qwen4-35B-A3B](qwen4/HF_MODEL_CARD.md): pack layout, quality, speculation, flags
+- [Qwen4-35B-A3B at 8 bits: Prime compared with oMLX and mlx-serve](docs/benchmarks/qwen4-8bit-comparison.md)
 - [Inkling-2-Mini](inkling2/ARCHITECTURE_AND_PERF.md): architecture, full benchmarks, flags
 - [Hy4-flash](hy4/ARCHITECTURE_AND_PERF.md): per-op profiles, rejected experiments
 - [ERNIE-5.5](ernie55/ARCHITECTURE_AND_PERF.md): roofline analysis, flags

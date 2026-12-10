@@ -1,7 +1,7 @@
 """Single-port multi-model router for DankAttn.
 
 Exposes one OpenAI + Anthropic-compatible HTTP port (default :8340) over multiple DankAttn
-model servers (`qwen4-35b`, `qwen4-35b-w8`, `hy4`, `ernie55`, `inkling2`). Because 80+ GB packs are RAM-exclusive on a
+model servers (`qwen4-35b`, `qwen4-35b-w8`, `qwen4-35b-prime`, `hy4`, `ernie55`, `inkling2`). Because 80+ GB packs are RAM-exclusive on a
 96 GB Mac Studio, the router keeps at most one backend process resident at a time: when a
 request arrives for a different `model`, it drains and stops the active backend, starts the
 requested backend (waking fast via MTLBinaryArchive + SSD prefix cache), and proxies the
@@ -70,6 +70,16 @@ DEFAULT_SPECS = [
         "engine": os.path.join(_ROOT, "build", "dankattn"),
         "pack_candidates": ["pack-qwen4-35b-e8m8-dh64"],
         "port": 18355,
+        "cap": _qwen4_cap(True),
+        "env": {"DANKATTN_KV8": "1"},
+    },
+    {
+        "id": "qwen4-35b-a3b-prime",
+        "aliases": ["qwen4-35b-prime", "qwen4-prime", "prime"],
+        "server": os.path.join(_HERE, "dankattn_server.py"),
+        "engine": os.path.join(_ROOT, "build", "dankattn"),
+        "pack_candidates": ["pack-qwen4-35b-prime"],
+        "port": 18356,
         "cap": _qwen4_cap(True),
         "env": {"DANKATTN_KV8": "1"},
     },
