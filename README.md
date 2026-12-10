@@ -102,7 +102,7 @@ Full runs and method are publicly available and most current at: https://bench.d
 
 | Model          | Machine               | Plain     | With speculation |
 | :------------- | :-------------------- | --------: | ---------------: |
-| Qwen4-35B-A3B (W4)  | M5 Ultra, 96 GB       | 126 tok/s | 245 tok/s        |
+| Qwen4-35B-A3B (W4)  | M5 Ultra, 96 GB       | 124 tok/s | 262 tok/s        |
 | Qwen4-35B-A3B (W8)  | M5 Ultra, 96 GB       | 119 tok/s | 209 tok/s        |
 | Qwen4-35B-A3B (Prime) | M5 Ultra, 96 GB     | 109 tok/s | 218 tok/s        |
 | Qwen4-35B-A3B (W4)* | M5 MacBook Pro, 32 GB | 30 tok/s  | 43–91 tok/s      |
@@ -112,7 +112,7 @@ Full runs and method are publicly available and most current at: https://bench.d
 | Inkling-2-Mini* | M5 MacBook Pro, 32 GB | 25 tok/s  | 63 tok/s         |
 
 The M5 Ultra rows are protocol v0.3 runs from bench.dankpaws.com: medians over 110 SPEED-Bench
-prompts at temperature 1.0, one request at a time (`v2026.12.10` for Qwen4 Prime; `v2026.12.08` for Qwen4 W4, Inkling-2-Mini, and Hy4-flash; `v2026.12.05` for Qwen4 W8; `v2026.12.03` for ERNIE-5.5). \*The MacBook rows
+prompts at temperature 1.0, one request at a time (`v2026.12.10` for Qwen4 W4 and Prime; `v2026.12.08` for Inkling-2-Mini and Hy4-flash; `v2026.12.05` for Qwen4 W8; `v2026.12.03` for ERNIE-5.5). \*The MacBook rows
 are CLI runs on short test prompts, not yet protocol runs.
 
 On Qwen4-35B-A3B, Inkling-2-Mini and Hy4-flash, the speculation column produces the same output as

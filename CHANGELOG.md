@@ -59,7 +59,7 @@ Qwen4 lanes prefill in chunks of 2048 (1024 at 2+ decoders) instead of 256: TTFT
 
 ### Verification (protocol v0.3, Apple M5 Ultra 96 GB)
 - Prime and fp16d-v2 at `94e0349` (#27's head; same `engine/`, `convert/`, `tools/` as this tag apart from #28's switch removal): Prime `108.75 / 218.34`, fp16d-v2 `99.08 / 201.82 tok/s`, both `110/110` exact at `T=0` and `T=1.0`.
-- W4 (`pack-w4g64-cal-dh`) on this tag: W4_PLACEHOLDER
+- W4 (`pack-w4g64-cal-dh`) on this tag (`3ad8cb7`): spec off `124.39` / on **`261.62 tok/s`** (v2026.12.08: `126.28 / 245.44`), `2.84` tokens per verify, exact `110/110` at `T=0` and `T=1.0`, 8 streams `227.4 tok/s`, 100K prefill `8,518 tok/s`.
 - Studio gate on every merged PR; `main` after each merge is exactly the gated tree.
 
 ## v2026.12.08
