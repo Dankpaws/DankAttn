@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Matmul split table for FP16 dense packs (`engine/model.mm`)
+`pick_split` matched table rows on the weight group size, and FP16 dense tensors carry `gs=32`, so on
+`pack-fp16d-w8g64` every dense matmul took the generic split. Rows for those shapes, swept on that pack: decode step
+**−3.6% / −3.9% / −2.7%** at 1/4/8 rows (ctx 256), −2.2% / −1.4% at 1/5 rows (ctx 8K). Changes rounding order on
+FP16 packs only (wikitext KL vs f32 0.01994 → 0.01992, paired CI ±0.0009); W4/W8 packs untouched (gate hash unchanged).
+
 ## v2026.12.08
 
 ### Cross-Engine Feature Parity & Engine Unification Pass 1 (PR #6)
