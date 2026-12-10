@@ -2572,41 +2572,65 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         const uint32_t min_burst = lk.has_prediction() ? 16u : 24u;
         if (nr >= min_burst) {
           const auto ts0 = std::chrono::steady_clock::now();
-          Checkpoint s0 = snapshot();
-          double ms = 0;
-          want_all = true;
-          const std::vector<uint32_t> g = forward(v, 0, &ms);
-          want_all = false;
-          uint32_t a = 0;
-          while (a + 1 < nr && g[a] == v[a + 1]) a++;
-          uint32_t nt = g[a];
-          double ms2 = 0;
-          if (a + 1 == nr) {  // every row right: committed as fed; pair the rows for the drafter
-            if (has_df2) {
-              df2_commit(nr, 0, &ms2);
-            } else {
-              std::vector<uint32_t> t(v.begin() + 1, v.end());
-              t.push_back(nt);
-              const auto d = mtp_forward(t, h_tgt, 0, &ms2);
-              seed = d.back();
-              copy_mtp_to_seed(nr - 1);
+          // Bursts are verified in chunks of at most BCH rows through the decode kernels (M <= MAXM), whose per-row
+          // arithmetic equals one-row decode, so the accepted tokens and the committed state are exactly plain
+          // decode's. A chunk is committed as fed while its rows confirm the burst; the chunk holding the first wrong
+          // row is rolled back to its start and its confirmed rows re-fed. (One pass through the prefill kernels, the
+          // old way, picks tokens and writes state with prefill arithmetic: spec could differ from plain at near-ties.)
+          // DANKATTN_BURST_CHUNK=256 restores the one-pass prefill-path burst: faster on copied text, not exact.
+          static const uint32_t BCH = getenv("DANKATTN_BURST_CHUNK")
+                                          ? std::min<uint32_t>(SROWS, std::max(1, atoi(getenv("DANKATTN_BURST_CHUNK"))))
+                                          : uint32_t(MAXM);
+          double ms = 0, ms2 = 0;
+          uint32_t a = 0, nt = 0, fed = 0;
+          for (uint32_t off = 0;;) {
+            const uint32_t m = std::min(BCH, nr - off);
+            Checkpoint s0 = snapshot();
+            double msc = 0;
+            want_all = m > MAXM;
+            const std::vector<uint32_t> g = forward(std::vector<uint32_t>(v.begin() + off, v.begin() + off + m), 0, &msc);
+            want_all = false;
+            ms += msc;
+            fed += m;
+            uint32_t k = 0;  // row off + k is the first whose argmax does not confirm the next burst token in this chunk
+            while (k + 1 < m && g[k] == v[off + k + 1]) k++;
+            const bool more = k + 1 == m && off + m < nr && g[k] == v[off + m];  // every row confirmed; burst goes on
+            if (k + 1 == m) {  // every row of the chunk holds a confirmed token: committed as fed; pair it for the drafter
+              double msd = 0;
+              if (has_df2) {
+                df2_commit(m, 0, &msd);
+              } else {
+                std::vector<uint32_t> t(v.begin() + off + 1, v.begin() + off + m);
+                t.push_back(more ? v[off + m] : g[k]);
+                const auto d = mtp_forward(t, h_tgt, 0, &msd);
+                seed = d.back();
+                copy_mtp_to_seed(m - 1);
+              }
+              ms2 += msd;
+              ckpt_pool.push_back(s0.blob);
+              if (more) { off += m; continue; }
+              a = off + k;
+              nt = g[k];
+              break;
             }
-          } else {
+            a = off + k;
+            nt = g[k];
             rollback(s0);
+            ckpt_pool.push_back(s0.blob);
             SpecStats tmp;
-            const uint32_t last = feed(std::vector<uint32_t>(v.begin(), v.begin() + a + 1), true, &tmp);
-            ms2 = tmp.prefill_ms;
+            const uint32_t last = feed(std::vector<uint32_t>(v.begin() + off, v.begin() + a + 1), true, &tmp);
+            ms2 += tmp.prefill_ms;
             if (last != nt) {  // exactness broken: continue from the re-fed (committed) state instead of exiting
               fprintf(stderr, "dankattn: WARNING streak re-feed gave token %u where the chunk gave %u (exactness broken)\n", last, nt);
               nt = last;
             }
+            break;
           }
           lk.on_burst_result(bp.src, bp.pos, nr, a, SROWS, bp.len);
-          ckpt_pool.push_back(s0.blob);
           if (st) {
             st->verify_ms += ms + ms2;
             st->rounds++;
-            st->rows += nr;
+            st->rows += fed;
             st->drafted += nr - 1;
             st->accepted += a;
             st->lk_proposed += nr - 1;
