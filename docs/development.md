@@ -111,6 +111,13 @@ python3 -P convert/draft_head.py <ckpt> <pack> 32768 <corpus files...>       # r
 python3 -P convert/pack_dflash2.py <Qwen4-35B-A3B-Dflash2> <pack> --with-selector   # DFlash2 overlay
 ```
 
+`ngram_pack.py` writes the table as one file per shard (`ngram-000.bin` ...): macOS serializes page faults per file,
+and a cold prefill faults rows all over the table, so a single 12.8 GB file makes those faults queue in the kernel.
+`python3 tools/ngram_split.py <pack>` splits an existing single-file `ngram.bin` byte for byte (then `ngram.bin` can
+go). Table fetch settings: `DANKATTN_NG_THREADS` (cold prefill fetch threads; default 8 per table file),
+`DANKATTN_NG_MADV=0` (no `MADV_RANDOM`), `DANKATTN_NG_WILLNEED=0|1|2` (prefetch advice off / adaptive / always;
+default adaptive for decode-sized fetches only), `DANKATTN_NG_CACHE_MB` (RAM row cache, default 128).
+
 ### Hy4-flash
 
 Conversion scripts for `tencent/Hy4-flash` live in `hy4/convert/`:

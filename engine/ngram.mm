@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <map>
+#include <thread>
 #include <dispatch/dispatch.h>
 
 namespace qwen {
@@ -54,6 +55,9 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
       close(fd);
       if (m == MAP_FAILED) { fprintf(stderr, "fatal: mmap %s\n", f.c_str()); exit(1); }
       maps[f] = (const uint8_t*)m;
+      // Rows are read at hashed (random) offsets: fault one page, not a read-ahead cluster. DANKATTN_NG_MADV=0 skips it.
+      static const bool madv = !(getenv("DANKATTN_NG_MADV") && atoi(getenv("DANKATTN_NG_MADV")) == 0);
+      if (madv) madvise(m, st.st_size, MADV_RANDOM);
     }
     const uint8_t* base = maps[f];
     Shard sh{base + [s[@"w"] unsignedLongLongValue],
@@ -63,6 +67,7 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
     shards.push_back(sh);
   }
   rows_per_shard = shards[0].rows;
+  files = uint32_t(maps.size());
   const size_t cache_mb = getenv("DANKATTN_NG_CACHE_MB") ? size_t(atoll(getenv("DANKATTN_NG_CACHE_MB"))) : 128u;
   if (cache_mb > 0 && dim > 0) {
     // slot layout: [uint32_t seq][uint32_t pad][uint64_t row][uint16_t bf16[dim]]
@@ -157,14 +162,11 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
   for (size_t i = 0; i < NR; i++)
     if (missp[i]) misses.push_back(i);
   if (misses.empty()) return;
-  // DANKATTN_NG_WILLNEED=0 turns it off. Ask for every page the missed rows touch before reading any.
-  // DANKATTN_NG_WILLNEED=2 forces it on every call (the pre-2026-12-04 behaviour); default 1 is adaptive: a mincore
-  // probe of up to 64 missed rows' code pages skips the advice when >= 90% are already resident, where it only
-  // costs syscalls (warm 8K prefill: first-chunk fetch 30-40 ms with it, 4 ms without, measured 2026-12-04).
-  static const int willneed_mode = getenv("DANKATTN_NG_WILLNEED") ? atoi(getenv("DANKATTN_NG_WILLNEED")) : 1;
-  bool willneed = willneed_mode != 0;
   const size_t row_bytes = (bits == 16) ? (size_t(dim) * 2u) : (size_t(words) * 4u);
-  if (willneed_mode == 1) {
+  // Are the missed rows already in the page cache? A mincore probe of up to 64 of them (>= 90% resident = warm).
+  int warm_memo = -1;
+  auto warm = [&]() -> bool {
+    if (warm_memo >= 0) return warm_memo != 0;
     const uintptr_t pg = uintptr_t(getpagesize());
     const size_t step = std::max<size_t>(1, misses.size() / 64);
     unsigned probed = 0, resident = 0;
@@ -175,8 +177,19 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
       if (mincore((void*)(uintptr_t(S.w + (row % rows_per_shard) * row_bytes) & ~(pg - 1)), pg, &v) == 0 && (v & MINCORE_INCORE))
         resident++;
     }
-    willneed = resident * 10 < probed * 9;
-  }
+    warm_memo = resident * 10 >= probed * 9 ? 1 : 0;
+    return warm_memo != 0;
+  };
+  // MADV_WILLNEED for every page the missed rows touch, before reading any. Unset (default): adaptive below 1024
+  // missed rows (skipped when warm), off above. For a decode round's few rows the advice starts every read at once
+  // (without it the host gap grows ~0.06 ms/round, W4 2026-12-09); at prefill scale the sorted, adjacent advice
+  // loses to plain random-order faults (cold 8K prefill host time W4 6.8 -> 1.4 s with the fault cap below, fp16d
+  // 1.3 -> 0.4 s). Warm, it only costs syscalls (8K prefill first-chunk fetch 30-40 ms with it, 4 ms without,
+  // 2026-12-04). DANKATTN_NG_WILLNEED=0/1/2 forces off / adaptive / always (2 = the pre-2026-12-04 behaviour).
+  static const int willneed_env = getenv("DANKATTN_NG_WILLNEED") ? atoi(getenv("DANKATTN_NG_WILLNEED")) : -1;
+  const int willneed_mode = willneed_env >= 0 ? willneed_env : (misses.size() < 1024 ? 1 : 0);
+  bool willneed = willneed_mode != 0;
+  if (willneed_mode == 1) willneed = !warm();
   if (willneed) {
     const uintptr_t pg = uintptr_t(getpagesize());
     const size_t NM = misses.size();
@@ -229,10 +242,31 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
     }
     if (cache_mask) cache_put(row, dst);
   };
-  if (misses.size() <= serial_max * heads)
+  if (misses.size() <= serial_max * heads) {
     for (size_t mi = 0; mi < misses.size(); mi++) fetch(mi);
-  else
-    dispatch_apply(misses.size(), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), fetch);
+  } else {
+    // macOS serializes part of every page fault on the file's VM object, so concurrent faults on one file stop
+    // scaling and then collapse: past ~16 per file, kernel time explodes (W4 table, one 12.8 GB file: cold 8K fetch
+    // 1.1 s at 16 threads, 5 s at 32, 7 s at 64; the same bytes split into 128 files scale flat to 128 threads,
+    // M5 Ultra 2026-12-09). Prefill fetches two chunks at once (this one, and the next behind the GPU), so a large
+    // fetch gets 8 threads per file. Many-file tables exceed the core count and keep dispatch_apply; so do small
+    // (decode) fetches, where starting threads costs more than the fetch, and warm fetches, where nothing faults
+    // and the cap only slows the copy (W4 warm 8K: 48 ms uncapped vs 58 capped). DANKATTN_NG_THREADS=n overrides.
+    static const unsigned env_t = getenv("DANKATTN_NG_THREADS") ? unsigned(atoi(getenv("DANKATTN_NG_THREADS"))) : 0u;
+    static const unsigned ncpu = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned nt = env_t ? env_t : 8u * std::max(1u, files);
+    const size_t NMf = misses.size();
+    if (nt < ncpu && NMf >= 1024 && (env_t || !warm())) {
+      std::atomic<size_t> next{0};
+      std::vector<std::thread> pool;
+      pool.reserve(nt);
+      for (unsigned t = 0; t < nt; t++)
+        pool.emplace_back([&] { for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < NMf;) fetch(k); });
+      for (auto& th : pool) th.join();
+    } else {
+      dispatch_apply(NMf, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), fetch);
+    }
+  }
 }
 
 void NgramTable::rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* out) const {

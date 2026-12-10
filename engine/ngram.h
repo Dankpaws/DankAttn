@@ -14,6 +14,7 @@ struct NgramTable {
   uint32_t ngram_size = 3, heads_per = 8, dim = 160, group = 32, eos = 0, H = 0, bits = 4;
   bool fp16 = false;
   uint64_t rows_per_shard = 0;
+  uint32_t files = 0;  // distinct files the shards live in (bounds concurrent page faults, see rows_bf16)
   mutable std::unique_ptr<uint8_t[]> cache_buf;
   size_t cache_mask = 0;
   size_t cache_stride = 0;
