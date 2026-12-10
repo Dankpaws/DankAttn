@@ -249,9 +249,12 @@ int main(int argc, char** argv) {
       // serving-path prefill timing (feed(), with the background n-gram fetch):
       // dankattn <pack> pftest <ids.bin> <T> [reps] [spec 0|1]. Rep r prefills ids[r*T .. (r+1)*T) after a reset,
       // so each rep hashes fresh n-grams (cold row cache) unless the file is shorter (then it wraps to 0).
+      // [chunk C]: feed the T tokens as consecutive C-token feed() calls, as the lane scheduler does while
+      // other lanes decode (prefill_one_chunk), and report per-chunk GPU time by depth.
       const size_t T = argc > 4 ? size_t(atoi(argv[4])) : 8192;
       const int R = argc > 5 ? atoi(argv[5]) : 3;
       const bool sp = argc > 6 && atoi(argv[6]);
+      const size_t CH = argc > 7 ? size_t(atoi(argv[7])) : 0;
       if (ids.size() < T) { fprintf(stderr, "pftest: ids file has %zu tokens < T\n", ids.size()); return 2; }
       unsigned long long hsum = 0;
       for (int r = 0; r < R; r++) {
@@ -261,7 +264,26 @@ int main(int argc, char** argv) {
         m.t_host = m.t_encode = m.t_ngwait = 0;
         qwen::SpecStats st;
         const auto t0 = std::chrono::steady_clock::now();
-        const uint32_t x = m.feed(p, sp, &st);
+        uint32_t x = 0;
+        if (CH == 0 || CH >= T) {
+          x = m.feed(p, sp, &st);
+        } else {
+          std::vector<double> cms;
+          double gsum = 0;
+          for (size_t i = 0; i < T; i += CH) {
+            std::vector<uint32_t> c(p.begin() + long(i), p.begin() + long(std::min(T, i + CH)));
+            qwen::SpecStats cs;
+            x = m.feed(c, sp, &cs);
+            cms.push_back(cs.prefill_ms);
+            gsum += cs.prefill_ms;
+          }
+          st.prefill_ms = gsum;
+          const size_t n = cms.size(), q = std::max<size_t>(1, n / 4);
+          double a = 0, b = 0;
+          for (size_t i = 0; i < q; i++) { a += cms[i]; b += cms[n - 1 - i]; }
+          fprintf(stderr, "pftest chunk %zu: %zu chunks, GPU ms/chunk first-quarter %.2f last-quarter %.2f mean %.2f\n", CH, n,
+                  a / double(q), b / double(q), gsum / double(n));
+        }
         const double w = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         hsum = hsum * 1099511628211ull + x;
         fprintf(stderr, "pftest rep %d (offset %zu): %zu tokens, wall %.1f ms (%.0f tok/s), GPU %.1f ms (%.0f tok/s), host prep %.1f ms, encode %.1f ms, ngram wait %.1f ms, next token %u\n",
