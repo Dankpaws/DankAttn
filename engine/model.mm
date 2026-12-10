@@ -351,7 +351,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   }
   if (man[@"act_dtype"] && ![man[@"act_dtype"] isEqual:@"fp16"] && ![man[@"act_dtype"] isEqual:@"bf16"])
     mtl::die(("pack act_dtype '" + std::string([man[@"act_dtype"] UTF8String]) + "' unsupported").c_str());
-  act_fp16 = [man[@"act_dtype"] isEqual:@"fp16"] || (getenv("DANKATTN_ACT_FP16") && atoi(getenv("DANKATTN_ACT_FP16")) != 0);
+  act_fp16 = [man[@"act_dtype"] isEqual:@"fp16"];
   if (act_fp16) fprintf(stderr, "dankattn: ACT_FP16=1 (fp16 matmul2d activations)\n");
   if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
   NSString* dname = C.dev.name;
