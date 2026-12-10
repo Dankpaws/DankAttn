@@ -212,7 +212,8 @@ struct Model {
   id<MTLBuffer> roff, rcnt, rlist, wtile, mmpg_ind;
   id<MTLBuffer> nsel_trunk, nsel_mtp;
   id<MTLSharedEvent> ple_event;
-  uint64_t ple_wait = 0, ple_counter = 0;  // > 0: wait for ple_event >= ple_wait before PLE
+  uint64_t ple_wait = 0, ple_counter = 0;
+  dispatch_group_t plain_rows_grp = nil;  // forward(): this step's async n-gram rows (nil: none in flight)  // > 0: wait for ple_event >= ple_wait before PLE
   id<MTLComputePipelineState> k_qsa_scores;
   // long-context block select (attn.metal qsa_mt): decode/verify rows with >= qmt_nb blocks
   // (DANKATTN_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row

@@ -946,9 +946,28 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
     memcpy(ple_e.contents, pre_frag.data(), pre_frag.size() * 2);
   } else if (ngram) {  // no table without PLE layers (dense Qwen4)
     const size_t tail = ngram->ngram_size + 1;
-    std::vector<uint32_t> hist(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-    hist.insert(hist.end(), toks.begin(), toks.end());
-    ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
+    // decode / verify steps: the rows are fetched on another thread while the host encodes and the GPU runs the
+    // layers before the first PLE layer, which waits for ple_event (as the speculation rounds do). Bit-identical.
+    // DANKATTN_PLAIN_ASYNC=0 fetches them before encoding.
+    static const bool plain_async = !(getenv("DANKATTN_PLAIN_ASYNC") && atoi(getenv("DANKATTN_PLAIN_ASYNC")) == 0);
+    if (plain_async && dec(M) && mtl4 && mtl4->enabled && !profile) {
+      auto hist = std::make_shared<std::vector<uint32_t>>(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
+      hist->insert(hist->end(), toks.begin(), toks.end());
+      const uint64_t val = ++ple_counter;
+      ple_wait = val;
+      plain_rows_grp = dispatch_group_create();
+      const NgramTable* tab = ngram;
+      uint16_t* dst = (uint16_t*)ple_e.contents;
+      id<MTLSharedEvent> evt = ple_event;
+      dispatch_group_async(plain_rows_grp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        tab->rows_frag(*hist, M, dst);
+        evt.signaledValue = val;
+      });
+    } else {
+      std::vector<uint32_t> hist(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
+      hist.insert(hist.end(), toks.begin(), toks.end());
+      ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
+    }
   }
   pre_frag_M = 0;
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel.contents)[r] = 0xFFFFFFFFu;
@@ -968,6 +987,11 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   lp_full = lp_full0;
   vis_rows = 0;
   const double ms = finish(rc, profile);
+  if (plain_rows_grp) {  // the async rows have landed (the GPU passed the PLE layer); ple_e is free again
+    dispatch_group_wait(plain_rows_grp, DISPATCH_TIME_FOREVER);
+    plain_rows_grp = nil;
+    ple_wait = 0;
+  }
   if (gpu_ms) *gpu_ms = ms;
   if (mode == 0) {
     pos += M;
