@@ -365,8 +365,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
       static const bool pf_i8_moe = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
       static const bool yd_bf16 = !(getenv("DANKATTN_YD_BF16") && atoi(getenv("DANKATTN_YD_BF16")) == 0);
-      const bool i8_gu = pf_i8_moe && fast_gu && attn_mma && (l.moe_gu.gs == 64 || l.moe_gu.gs == 128);
-      const bool i8_dn = pf_i8_moe && fast_dn && attn_mma && (l.moe_dn.gs == 64 || l.moe_dn.gs == 128) && (!dump_h || !yd_bf16);
+      const bool i8_gu = !act_fp16 && pf_i8_moe && fast_gu && attn_mma && (l.moe_gu.gs == 64 || l.moe_gu.gs == 128);
+      const bool i8_dn = !act_fp16 && pf_i8_moe && fast_dn && attn_mma && (l.moe_dn.gs == 64 || l.moe_dn.gs == 128) && (!dump_h || !yd_bf16);
       yd_is_bf16 = i8_dn && yd_bf16;
       auto enc_q8 = [&](id<MTLBuffer> src, uint32_t rows, uint32_t K, uint32_t gs) {
         struct { uint32_t M, K; } qa{rows, K};

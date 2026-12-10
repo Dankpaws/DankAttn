@@ -690,7 +690,7 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
 
 // Merge a row's splits in split order, apply the output gate -> frag. (row, head) per TG.
 kernel void attn_merge(device const float* part [[buffer(0)]], device const float* gate [[buffer(1)]],
-                       device const uint* nsel [[buffer(2)]], device bfloat* of [[buffer(3)]],
+                       device const uint* nsel [[buffer(2)]], device act_t* of [[buffer(3)]],
                        constant AttnArgs& a [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                        ushort t [[thread_index_in_threadgroup]] LANE_PARAMS) {
   const uint row = g.x, h = g.y, pos = ROW_POS(row);
@@ -709,7 +709,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
     o += pp[s * (a.hd + 2) + 2 + t] * c;
   }
   o = o / L * sigm(gate[row * a.nh * a.hd + h * a.hd + t]);
-  of[frag_off(a.row0 + row, h * a.hd + t, a.nh * a.hd)] = bfloat(o);
+  of[frag_off(a.row0 + row, h * a.hd + t, a.nh * a.hd)] = act_t(o);
 }
 
 // Tiled FlashAttention prefill for dense causal chunks (!sparse, M > MAXM, hd == 256).
@@ -717,7 +717,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
 // single-bf16 Q/P (no hi+lo double op), and fused gate + frag_off write-out (no attn_merge).
 kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
-                             device bfloat* of [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
+                             device act_t* of [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -855,8 +855,8 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint d0 = sg * 64 + dn, d1 = d0 + 32;
     const size_t gb = (size_t(row) * a.nh + h) * HD;
-    of[frag_off(row, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
-    of[frag_off(row, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+    of[frag_off(row, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(row, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }
 
@@ -866,7 +866,7 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
 kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                              device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
-                             device bfloat* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                             device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1037,8 +1037,8 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint d0 = sg * 64 + dn, d1 = d0 + 32;
     const size_t gb = (size_t(row) * a.nh + h) * HD;
-    of[frag_off(a.row0 + row, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
-    of[frag_off(a.row0 + row, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+    of[frag_off(a.row0 + row, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(a.row0 + row, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }
 
@@ -1048,7 +1048,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
 kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                               device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                               device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
-                              device bfloat* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                              device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
                               uint2 g [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1277,8 +1277,8 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint d0 = sg * 64 + dn, d1 = d0 + 32;
     const size_t gb = (size_t(row_i) * a.nh + h) * HD;
-    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
-    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }
 
@@ -1290,7 +1290,7 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
 kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                                  device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                                  device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
-                                 device bfloat* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                                 device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
                                  uint2 g [[threadgroup_position_in_grid]],
                                  ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1547,7 +1547,7 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint d0 = sg4 * 64 + dn, d1 = d0 + 32;
     const size_t gb = (size_t(row_i) * a.nh + h) * HD;
-    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
-    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }

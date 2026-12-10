@@ -3,7 +3,11 @@
 per group (w = scale * q + bias), 8 codes per uint32 little-nibble-first. Writes ngram.bin and
 ngram.json (shard offsets + hash constants) into the pack directory.
 
-  python -P tools/ngram_pack.py CKPT PACK_DIR [PLE_LAYER]
+  python -P tools/ngram_pack.py CKPT PACK_DIR [PLE_LAYER] [--bf16]
+
+--bf16 writes no ngram.bin: ngram.json points the engine at the checkpoint's own BF16 shards inside its
+safetensors files (absolute paths, so the checkpoint must stay where it is), exact and with no extra disk.
+Such a table declares requires=["ngram_bf16"]; engines that predate it misread it, newer ones check.
 
 The hash constants are computed by convert/ngram_consts.py (the transformers rule) and checked
 against the buffers the checkpoint ships (layer_multipliers, ngram_heads_offsets,
@@ -19,7 +23,9 @@ from convert.ngram_consts import ngram_meta
 
 GROUP = 32
 PAGE = 16384
-src, out = sys.argv[1], sys.argv[2]
+BF16 = "--bf16" in sys.argv
+sys.argv = [a for a in sys.argv if a != "--bf16"]
+src, out = os.path.abspath(sys.argv[1]), sys.argv[2]
 cfg = json.load(open(os.path.join(src, "config.json")))
 tc = cfg["text_config"]
 ple_ids = tc.get("ple_layer_ids") or []
@@ -52,6 +58,34 @@ heads = (tc["ngram_size"] - 1) * tc["heads_per_ngram"]
 dim = tc["ple_embed_dim"] // heads
 assert dim % GROUP == 0 and dim % 8 == 0, dim
 os.makedirs(out, exist_ok=True)
+
+
+def st_offset(name):
+    """Byte offset of a BF16 [rows, dim] tensor's data inside its safetensors file, checked."""
+    fp = os.path.join(src, idx[name])
+    with open(fp, "rb") as f:
+        n = int.from_bytes(f.read(8), "little")
+        hdr = json.loads(f.read(n))
+    t = hdr[name]
+    assert t["dtype"] == "BF16" and len(t["shape"]) == 2 and t["shape"][1] == dim, (name, t["dtype"], t["shape"])
+    a, b = t["data_offsets"]
+    assert b - a == t["shape"][0] * dim * 2, (name, a, b)
+    return fp, 8 + n + a, t["shape"][0]
+
+
+if BF16:
+    shards = []
+    for n in names:
+        fp, off, R = st_offset(n)
+        shards.append(dict(file=fp, rows=R, w=off))
+    assert len({s["rows"] for s in shards}) == 1, "non-uniform shards"
+    assert shards[0]["rows"] * len(shards) >= offs[-1] + sizes[-1], "table smaller than the hash range"
+    eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
+    json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=dim, group=GROUP, eos=eos,
+                   head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards, bits=16, requires=["ngram_bf16"],
+                   source=dict(layer=L, bits=16, rel_mse=0.0)), open(os.path.join(out, "ngram.json"), "w"))
+    print(f"done: {len(shards)} BF16 shards x {shards[0]['rows']} rows, dim {dim}, read in place from {src}")
+    sys.exit(0)
 path = os.path.join(out, "ngram.bin")
 shards, num, den, t0 = [], 0.0, 0.0, time.time()
 with open(path, "wb") as fh:
