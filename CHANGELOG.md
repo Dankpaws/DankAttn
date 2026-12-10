@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## v2026.12.10
+
+### Prime: a new Qwen4-35B-A3B pack (`qwen4-35b-prime`, #19, #26, #27, #28)
+- **Prime** (`Dankpaws/Qwen4-35B-A3B-DankAttn-Prime`): routed experts W8-g64, GDN and attention input projections W8, every other dense weight FP16, an 8-bit PLE n-gram table. Wikitext-2 vs the f32 reference: KL `0.0171` / top-1 `95.2%` on the served path (W4: `0.0863` / `88.9%`). Protocol v0.3 on the M5 Ultra: spec off `108.75` / on `218.34 tok/s`, exact `110/110` at `T=0` and `T=1.0`. ~39.2 GB mapped weights: 1M context on 96 GB Macs; the CLI sizes 64 GB Macs to 128K (not yet tested on a 64 GB Mac). `dankattn pull qwen4-35b-prime`.
+- **Compared with other 8-bit Qwen4 builds** on the same Mac: closest to full precision (KL `0.022` vs `0.037` for oMLX's oQ8e and mlx-serve's 8-bit), within 3% of the fastest with speculation, slower without (`109` vs `179` / `144 tok/s`). [docs/benchmarks/qwen4-8bit-comparison.md](docs/benchmarks/qwen4-8bit-comparison.md) (#29).
+- **FP16 precision path (#19):** FP16 dense weights (`WBITS=16`), FP16 activations into `matmul2d`, and the PLE table read as exact BF16 in place from the checkpoint. BF16 packs compile the same code as before.
+- **Pack `requires`:** `act_fp16`, `w16`, `ngram_bf16`, `ngram_q8`, `ngram_inline`. An engine that lacks one now refuses the pack at load (`fatal: pack requires '…'`) instead of serving garbage.
+- **Per-group dense precision (`DENSE_BITS_MAP`, #27):** e.g. `gdn.in=8,attn.in=8`. Without a map the packer's output is byte-identical to before.
+- **8-bit PLE table (`tools/ngram_pack.py --bits=8 [--inline]`, #27):** `21.5 GiB` against `41 GB` for BF16, decoded bit-exactly and checked against an independent Python oracle.
+- **Exact `lm_head` pruning for 16-bit heads (#26, `DANKATTN_LM_PRUNE`, default on):** a W8 shadow head and a per-row error bound pick the only tokens that can reach the sampler's top K; those are recomputed exactly. Same tokens bit for bit, `+4.3%` / `+4.9%` spec tok/s (`T=1` / greedy) on fp16d. `=0` off, `=2` checks every bound on the GPU.
+- `DANKATTN_ACT_FP16` removed (#28); the manifest's `act_dtype` is the switch.
 
 ### Cold PLE table fetch (Qwen4, `engine/ngram.mm`)
 The PLE n-gram table is read from the SSD by page faults at hashed offsets, ~16 rows per prompt token. macOS
@@ -31,6 +41,26 @@ previous fetch code (`9806e18`), table evicted before each run:
 `pack-fp16d-w8g64` every dense matmul took the generic split. Rows for those shapes, swept on that pack: decode step
 **−3.6% / −3.9% / −2.7%** at 1/4/8 rows (ctx 256), −2.2% / −1.4% at 1/5 rows (ctx 8K). Changes rounding order on
 FP16 packs only (wikitext KL vs f32 0.01994 → 0.01992, paired CI ±0.0009); W4/W8 packs untouched (gate hash unchanged).
+
+### Kernel passes (#10)
+Fewer barriers in chunked GDN prefill (`gdn_chunk_wy` 63 → 2), int8 quantization fused into `hc_pre`, BF16 prefill intermediates, a 4-row shared-memory prefill attention kernel, deeper int8 `mmp`/`mmpg` K tiles, zero-atomic `sgs=8` decode matmuls, halved `mm2` threadgroup memory at `M ≤ 8`, per-lane register top-k in `moe_route`. W4 spot checks: prefill `M=4096` `~8.7K → ~10K tok/s`, 8-row verify `~10%` faster. **Output changes on W4** (summation order, BF16 intermediates): wikitext KL decode path `0.0986 → 0.0980`, served path `0.0835 → 0.0869`, neither distinguishable from zero per chunk; score hash `c0d5d1fc → 709d3d3b`. Kill switches: `DANKATTN_HC_Q8=0`, `DANKATTN_HN_BF16=0`, `DANKATTN_YD_BF16=0`, `DANKATTN_ATTN_PF4TG=0`.
+
+### Lane prefill chunk (#25, `DANKATTN_PF_DEC_CHUNK`)
+Qwen4 lanes prefill in chunks of 2048 (1024 at 2+ decoders) instead of 256: TTFT for a ~20K-token prompt while 3 streams decode `15.3–18.0 → 4.1–4.7 s`, and those streams lose `2.5–3.3×` fewer tokens. Other engines keep 256.
+
+### Front end, CLI and API (#8)
+- Qwen4 tool calls: an empty `<parameter=…>` (LF or CRLF) parses. JSON Schema: top-level numbers complete correctly, `allOf` merges, `const` narrows the type, lone UTF-16 surrogates are rejected. `/metrics` label values escaped; burst-editing counters exported.
+- `dankattn` CLI and the router know `qwen4-35b-prime` (aliases `qwen4-prime`, `prime`; router port 18356).
+
+### Tests, CI and docs (#9, #16, #18, #20, #22)
+- Score gate only compares or blesses a successful run (#18, thanks @chriskzy). `prof` no longer reads past a short ids file (timings on `bench/code_low.bin` before #26 are void). `spec` prints whole-stream hashes. New: `pftest [chunk C]`.
+- `docs/REVIEW.md`, CODEOWNERS, area labels, a hardware table that lists only what was checked, actions pinned to commit SHAs, issue forms, `SECURITY.md`, Dependabot; `studio-gate` gates a PR's merge commit.
+- Docs: Python 3.11+ prerequisite, the default base URL, Fast edits, `docs/api.md`.
+
+### Verification (protocol v0.3, Apple M5 Ultra 96 GB)
+- Prime and fp16d-v2 at `94e0349` (#27's head; same `engine/`, `convert/`, `tools/` as this tag apart from #28's switch removal): Prime `108.75 / 218.34`, fp16d-v2 `99.08 / 201.82 tok/s`, both `110/110` exact at `T=0` and `T=1.0`.
+- W4 (`pack-w4g64-cal-dh`) on this tag: W4_PLACEHOLDER
+- Studio gate on every merged PR; `main` after each merge is exactly the gated tree.
 
 ## v2026.12.08
 

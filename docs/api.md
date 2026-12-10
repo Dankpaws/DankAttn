@@ -6,7 +6,7 @@
 
 | Model | Default Base URL | CLI command |
 | :--- | :--- | :--- |
-| `qwen4-35b` / `qwen4-35b-w8` | `http://127.0.0.1:8344/v1` | `dankattn run qwen4-35b` |
+| `qwen4-35b` / `qwen4-35b-w8` / `qwen4-35b-prime` | `http://127.0.0.1:8344/v1` | `dankattn run qwen4-35b` |
 | `inkling2` | `http://127.0.0.1:8342/v1` | `dankattn run inkling2` |
 | `hy4` | `http://127.0.0.1:8341/v1` | `dankattn run hy4` |
 | `ernie55` | `http://127.0.0.1:8343/v1` | `dankattn run ernie55` |
