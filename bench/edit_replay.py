@@ -42,6 +42,24 @@ def tool_case(name, seed, text, instruction, target, *, before="", stream=False)
                                  temperature=0.7, stream=stream), target, op, path, before)
 
 
+def followup():
+    # The second user turn edits the result of an earlier completed task.
+    original = "".join(f"entry_{i} = db.load(item_{i}, cache=True)\n" for i in range(12))
+    current = original.replace("db.load", "store.get")
+    target = current.replace(", cache=True", "")
+    case = tool_case("followup", 239, current,
+                     "Remove the cache argument from every store.get call. End the file with a newline.",
+                     target, stream=True)
+    prior = dict(name="write", arguments=json.dumps(dict(filePath=case.path, content=current)))
+    case.request["messages"][:0] = [
+        dict(role="user", content="Migrate db.load to store.get in src/cache.py. Write the file.\n" + original),
+        dict(role="assistant", content="", tool_calls=[dict(id="first", type="function", function=prior)]),
+        dict(role="tool", tool_call_id="first", content="File written successfully."),
+        dict(role="assistant", content="Migrated all 12 calls."),
+    ]
+    return case
+
+
 def cases():
     rows = "".join(f"    record_{i} = await legacy.fetch_user(user_{i}, include_profile=True, timeout=30)\n"
                    for i in range(24))
@@ -65,6 +83,14 @@ def cases():
                     large.replace(before, before.replace("3600", "60")), before=before, stream=True)
     yield Case("prose", 238, dict(messages=[dict(role="user", content="Explain how a rainbow forms in 80 words.")],
                                   max_tokens=160), None)
+    yield followup()
+    config = "".join(f"workers.{name}.timeout = 45\n" for name in
+                     ("report", "search", "load", "persist", "monitor", "reset", "fetch", "update",
+                      "flush", "notify", "count", "remove", "sort", "refresh", "insert", "read"))
+    yield rewrite("exceptions", 240, config,
+                  "Set all timeouts to 90 except search and notify. Preserve order.",
+                  "".join(line if any(k in line for k in (".search.", ".notify.")) else line.replace("45", "90")
+                          for line in config.splitlines(True)))
 
 
 def valid(case, text, calls, finish):
