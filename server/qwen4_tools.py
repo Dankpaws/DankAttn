@@ -170,7 +170,9 @@ def as_text(text: str) -> str:
 def parse_content(text: str, tools, *, enabled: bool = True, truncated: bool = False) -> tuple[str, list]:
     """Assistant content (with call markers) -> (content without calls, tool_calls)."""
     if not enabled or CALL_OPEN not in text and CALL_CLOSE not in text:
-        return as_text(text).strip(), []
+        # Ordinary content is already emitted verbatim over SSE. Indentation
+        # and trailing newlines are part of the generated text.
+        return as_text(text), []
     calls, parts, pos = [], [], 0
     while True:
         i = text.find(CALL_OPEN, pos)
