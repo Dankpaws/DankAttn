@@ -5,7 +5,10 @@ using namespace metal;
 
 // 0. GPU-side exact acceptance + next-draft anchor setup (1 TG, 32 threads).
 // gpu_acc layout: [0]=a, [1]=j=a+1, [2]=nt=amax_i[a], [3]=new_df2_ctx_pos, [4..19]=g[0..MV-1].
-struct Df2AccArgs { uint E, B, df2_ctx_pos, df2_mask_id; };
+// left: tokens the reply may still emit; think_left: thinking tokens until the budget is spent (0xFFFFFFFF: none);
+// stops: the request's stop ids. Acceptance ends at the accepted token that ends the reply (it becomes nt, unfed),
+// as Model::cut_accept does on the host.
+struct Df2AccArgs { uint E, B, df2_ctx_pos, df2_mask_id, left, think_left, think_end, nstop; uint stops[8]; };
 kernel void df2_gpu_accept(device const uint* v_ids [[buffer(0)]],
                            device const uint* amax_i [[buffer(1)]],
                            device uint* gpu_acc [[buffer(2)]],
@@ -16,7 +19,19 @@ kernel void df2_gpu_accept(device const uint* v_ids [[buffer(0)]],
     const uint MV = a.E + 1u;
     for (uint r = 0u; r < MV; r++) gpu_acc[4u + r] = amax_i[r];
     uint acc = 0u;
-    while (acc < a.E && v_ids[acc + 1u] == amax_i[acc]) acc++;
+    bool on = a.think_left != 0xFFFFFFFFu;
+    uint tl = a.think_left;
+    while (acc < a.E && v_ids[acc + 1u] == amax_i[acc]) {
+      const uint t = amax_i[acc];
+      bool end = acc + 1u >= a.left;
+      for (uint s = 0u; s < a.nstop; s++) end = end || t == a.stops[s];
+      if (!end && on) {
+        if (t == a.think_end) on = false;
+        else if (--tl == 0u) end = true;
+      }
+      if (end) break;
+      acc++;
+    }
     const uint j = acc + 1u;
     const uint nt = amax_i[acc];
     gpu_acc[0] = acc;

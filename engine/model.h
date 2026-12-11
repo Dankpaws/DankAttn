@@ -523,6 +523,27 @@ struct Model {
   // Set by on_round_yield (the pool hands this request to a lane): generate() returns at this round boundary,
   // with everything but the last emitted token committed (pos == history.size()), as at a stop token.
   bool handoff_now = false;
+  // Where a reply ends, for cutting a speculation round's acceptance there (serve sets them per request): the accepted
+  // token that ends the reply (a request stop, the last token max_new allows, the one that spends the thinking budget)
+  // becomes the round's final, unfed token, so the slot ends a reply holding the emitted tokens minus the last, as a lane
+  // does. Without the cut a round could commit the rows of accepted drafts past the end, which the conversation never had.
+  uint32_t think_end_id = 0xFFFFFFFFu;
+  std::function<uint32_t()> think_left;  // thinking tokens until the budget is spent; UINT32_MAX (or unset): none
+  // accepted drafts c[0..a) of a round, n tokens emitted before it: how many of them to accept
+  uint32_t cut_accept(const uint32_t* c, uint32_t a, uint32_t n, uint32_t max_new) const {
+    const uint32_t tl0 = think_left ? think_left() : 0xFFFFFFFFu;
+    bool on = tl0 != 0xFFFFFFFFu;
+    uint32_t tl = tl0;
+    for (uint32_t k = 0; k < a; k++) {
+      const uint32_t t = c[k];
+      if (n + k + 1 >= max_new || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end()) return k;
+      if (on) {
+        if (t == think_end_id) on = false;
+        else if (--tl == 0) return k;
+      }
+    }
+    return a;
+  }
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                     const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
