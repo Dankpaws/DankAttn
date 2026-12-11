@@ -11,7 +11,7 @@ with the tools below.
 | Tool | What it measures |
 |---|---|
 | `build/hwprobe <test>` (`bench/hwprobe.mm`) | Dispatch and barrier costs, memory latency per level, bandwidth vs threads and transfer size, atomics, threadgroup barriers and reduces, split-K joins, two-queue overlap, access patterns, CPU↔GPU memory interference |
-| `build/mmlad` (`bench/mmlad.mm`) | The real `mm2` kernel on real shapes, cold and hot, with pieces removed by source substitution, and swept over PF and (sgs, ksplit). `MMLAD_M` rows, `MMLAD_SPAN_GB` spreads the weight copies over a larger virtual span, `MMLAD_SHAPES` filters, `MMLAD_QUICK=1` runs the engine split only |
+| `build/mmlad` (`bench/mmlad.mm`) | The real `mm2` kernel on real shapes, cold and hot, with pieces removed by source substitution, and swept over PF and (sgs, ksplit). `MMLAD_M` rows, `MMLAD_SPAN_GB` spreads the weight copies over a larger virtual span, `MMLAD_SHAPES` filters, `MMLAD_QUICK=1` runs the engine split only, `MMLAD_XW` adds a writer dispatch before each call (1 = its input, 2 = a dummy), `MMLAD_EPI` runs a fused epilogue |
 | `build/cpuload <threads> read\|trickle\|spin <s>` | Background CPU memory traffic, to price CPU work that runs during inference |
 | `DANKATTN_AUDIT=1 build/dankattn <pack> sdump <ids> [M] [ctx]` | One decode step's stage graph: every dispatch's op, kernel, barrier, grid, threads and declared weight bytes (CSV) |
 | `tools/stage_model.py <sdump.csv>` | The step predicted from the constants below, per mechanism, next to the measured step |
@@ -97,10 +97,20 @@ With these as a measured term, the model on `sdump`s of main `d671c80` (ctx 1K):
 
 ## What's not explained yet
 
-- **A ~0.5–1.1 ms term inside the engine**, nearly the same on both packs and at every row count. It shows as the gap between
-  the same `mm2` call in a lab chain and in the engine (~2.6 µs per call on v2026.12.10). Address translation is ruled out:
-  the same weights spread over 1.5, 8 or 40 GB of virtual span cost the same (`MMLAD_SPAN_GB`), because a weight stream uses
-  every byte of the 16 KB pages it touches. Next suspect: activations and scales freshly written by another dispatch, which the
-  lab keeps hot.
-- The `SMALL` per-call costs in `tools/stage_model.py` were measured on v2026.12.10. Main has a cheaper `route` and attention
-  since #31, so they overstate those ops by ~0.3 ms, and the M=1 residual on main is ~0.3 ms smaller than the true one.
+The model on main's stage graphs (`tools/stage_model.py`, with the per-call costs of the non-matmul ops refreshed on main,
+the fused epilogues and ride-along) leaves **0.67 ms at M=1, 0.45 at M=4 and M=8, 0.33 at M=16, and 0.69 on W4**. Comparing
+each matmul class's in-engine cost per call (`prof`, minus the 2.45 µs one-pass-per-op profiling adds) with its model cost
+puts it in two places:
+
+- **Routed experts, ~0.25 ms:** `mm.moe.gu` +3.5 µs and `mm.moe.dn` +2.8 µs per call. The engine runs them grouped (slot
+  indirection, row masks) with the SwiGLU epilogue (EPI 3); the lab hasn't rebuilt that path yet.
+- **Hyper-connection matmuls, ~0.2 ms:** `mm.dn`/`mm.up` +1.35 µs per call left after their epilogues.
+
+Ruled out, each by a direct test:
+
+| Suspect | Test | Result |
+|---|---|---|
+| Address translation | `MMLAD_SPAN_GB`: the same weights over 1.5 / 8 / 40 GB of virtual span | same cost within 1% (a stream uses every byte of its 16 KB pages) |
+| Activations freshly written by another dispatch | `MMLAD_XW=1` vs `2`: a writer dispatch rewrites X, or a dummy buffer, before every `mm2` | −0.04 to +0.04 µs on all five shapes |
+| Ride-along prefetch making the carriers slower | `DANKATTN_RIDE=0` vs `1`, `prof` × 3 | it saves 0.19 ms per step (`mm.in` −0.10, `mm.out` −0.04) and costs its carriers nothing measurable |
+| The fused epilogues | `MMLAD_EPI=1` (HC down) / `2` (HC up) | +0.53 / +0.98 µs per call, now in the model |

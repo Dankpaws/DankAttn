@@ -20,6 +20,11 @@ static const char* kAux = R"(
 #include <metal_stdlib>
 using namespace metal;
 kernel void empty(device uint* d [[buffer(0)]], uint t [[thread_position_in_grid]]) { if (t == 0xFFFFFFFFu) d[0] = 1; }
+// writes n uints of X (the matmul's activation input) from a few threadgroups, as hc_pre / route do before a matmul
+kernel void xwrite(device uint* x [[buffer(0)]], constant uint2& a [[buffer(1)]], uint gid [[thread_position_in_grid]],
+                   uint gsz [[threads_per_grid]]) {
+  for (uint j = gid; j < a.x; j += gsz) x[j] = (x[j] & 0x7BFF7BFFu) ^ (a.y & 0x00010001u);  // keeps fp16 finite
+}
 kernel void evict(device const uint4* W [[buffer(0)]], device uint* o [[buffer(1)]], constant uint& n [[buffer(2)]],
                   uint gid [[thread_position_in_grid]], uint gsz [[threads_per_grid]]) {
   uint4 s = 0; for (uint j = gid; j < n; j += gsz) s += W[j]; o[gid & 4095] = s.x + s.y + s.z + s.w;
@@ -55,7 +60,13 @@ int main(int argc, char** argv) {
     mtl::Ctx C;
     const std::string root = argc > 1 ? argv[1] : ".";
     const std::string mmsrc = "#define ACT_FP16 1\n" + mtl::slurp(root + "/engine/kernels/mm2.metal");
-    id<MTLComputePipelineState> pe = C.pipe(kAux, "empty"), pev = C.pipe(kAux, "evict");
+    id<MTLComputePipelineState> pe = C.pipe(kAux, "empty"), pev = C.pipe(kAux, "evict"), pxw = C.pipe(kAux, "xwrite");
+    // MMLAD_XW: 1 = a 4-threadgroup dispatch rewrites X before every mm2 (fresh input, as in the engine);
+    //           2 = the same dispatch writes a dummy buffer instead (control: same dispatch + barrier cost)
+    const int XW = getenv("MMLAD_XW") ? atoi(getenv("MMLAD_XW")) : 0;
+    // MMLAD_EPI: run mm2 with this fused epilogue (1 = HC down silu(y/HC) frag, 2 = HC up stream mix), as the engine does
+    const int EPIV = getenv("MMLAD_EPI") ? atoi(getenv("MMLAD_EPI")) : 0;
+    id<MTLBuffer> E0b = C.buf(size_t(64) << 20), E1b = C.buf(size_t(64) << 20), E2b = C.buf(size_t(64) << 20);
     const size_t EV = size_t(3) << 30;
     id<MTLBuffer> evb = C.buf(EV), evo = C.buf(16384), dbuf = C.buf(64);
     memset(evb.contents, 1, EV);
@@ -75,6 +86,8 @@ int main(int argc, char** argv) {
         {"gdn.in", 12352, 2048, 8, 128, 2, 1},  // mm.in in the stage dump: 193 TGs x 128 threads, 25.7 MB
         {"out", 2048, 4096, 16, 32, 8, 1},      // fp16, 64 TGs x 256
         {"hc.dn", 288, 8192, 16, 32, 4, 16},    // fp16, 9x16 TGs x 128
+        {"hc.up", 8192, 256, 16, 32, 2, 1},     // fp16, 128 TGs x 128
+        {"moe.in", 1312, 2048, 16, 32, 4, 4},   // fp16, 41x4 TGs x 128
     };
     const uint32_t MR = getenv("MMLAD_M") ? uint32_t(atoi(getenv("MMLAD_M"))) : 1u;  // rows (<= 16)
     const double SPAN = getenv("MMLAD_SPAN_GB") ? atof(getenv("MMLAD_SPAN_GB")) : 0.0;  // > 0: copies spread over this span
@@ -102,6 +115,7 @@ int main(int argc, char** argv) {
         else for (size_t j = 0; j < wbytes; j++) w[j] = uint8_t(rr());
         __fp16* sc = (__fp16*)St[i].contents; for (size_t j = 0; j < sbytes / 2; j++) sc[j] = __fp16(0.001f * (1 + rr() % 7));
       }
+      id<MTLBuffer> XD = C.buf(size_t(16) * sh.K * 2);  // dummy target for MMLAD_XW=2
       id<MTLBuffer> Xb = C.buf(size_t(16) * sh.K * 2), Pb = C.buf(size_t(64) * 16 * sh.N * 4 + 64), Yb = C.buf(size_t(16) * sh.N * 4),
                     Cb = C.buf(size_t(sh.N / 32) * 4 * 64 + 64), Db = C.buf(1 << 16);
       { __fp16* x = (__fp16*)Xb.contents; for (size_t j = 0; j < size_t(16) * sh.K; j++) x[j] = __fp16(float(int(rr() % 200) - 100) / 100.f); }
@@ -126,7 +140,8 @@ int main(int argc, char** argv) {
       for (const auto& c : cfgs) {
         std::map<std::string, std::string> defs = {{"XMASK", "1"}, {"WBITS", std::to_string(sh.wbits)}, {"GS", std::to_string(sh.gs)},
                                                    {"PF", std::to_string(c.pf)}};
-        const std::string key = std::to_string(c.pf) + "/" + std::to_string(c.abl);
+        if (EPIV) defs["EPI"] = std::to_string(EPIV);
+        const std::string key = std::to_string(c.pf) + "/" + std::to_string(c.abl) + "/" + std::to_string(EPIV);
         if (!pipes.count(key)) pipes[key] = C.pipe(ablate(mmsrc, c.abl), "mm2", defs);
         id<MTLComputePipelineState> pm = pipes[key];
         uint32_t nft = 1;
@@ -134,11 +149,21 @@ int main(int argc, char** argv) {
         const uint32_t tgs = sh.N / 32 / nft, tpg = 32 * c.sgs * nft, nks = KS / (c.sgs * c.ks);
         MmArgs a{};
         a.N = sh.N; a.K = sh.K; a.M = MR; a.ksplit = c.ks; a.sgs = c.sgs; a.xdiv = 1.0f; a.psplit = 16 * sh.N; a.pstride = 16 * sh.N;
+        if (EPIV == 1) { a.xdiv = 4.0f; a.R = 256; }   // engine: mm.dn with xdiv HC, epiR = R
+        a.H = 2048; a.HC = 4;
         auto chain = [&](bool cold, bool emptyk) {
           id<MTLCommandBuffer> cb = [C.q commandBuffer];
           id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
           [e setComputePipelineState:emptyk ? pe : pm];
           for (int i = 0; i < NW; i++) {
+            if (XW && !emptyk) {  // the writer dispatch before this matmul (serial encoder: a barrier between them)
+              const uint32_t xa[2] = {uint32_t(size_t(16) * sh.K * 2 / 4), uint32_t(i)};
+              [e setComputePipelineState:pxw];
+              [e setBuffer:(XW == 1 ? Xb : XD) offset:0 atIndex:0];
+              [e setBytes:xa length:8 atIndex:1];
+              [e dispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+              [e setComputePipelineState:pm];
+            }
             if (emptyk) { [e setBuffer:dbuf offset:0 atIndex:0]; }
             else {
               [e setBuffer:Wt[cold ? i : 0] offset:Woff[cold ? i : 0] atIndex:0];
@@ -147,7 +172,7 @@ int main(int argc, char** argv) {
               [e setBuffer:Pb offset:0 atIndex:3];
               [e setBuffer:Yb offset:0 atIndex:4];
               [e setBytes:&a length:sizeof a atIndex:5];
-              for (int b = 6; b <= 15; b++) [e setBuffer:(b == 8 ? Cb : Db) offset:0 atIndex:b];
+              for (int b = 6; b <= 15; b++) [e setBuffer:(b == 8 ? Cb : b == 9 ? E0b : b == 10 ? E1b : b == 11 ? E2b : Db) offset:0 atIndex:b];
               [e setThreadgroupMemoryLength:(c.sgs > 1 ? size_t(c.sgs) * nft * 32 * (MR <= 8 ? 8 : 16) * 4 : 16) atIndex:0];
             }
             [e dispatchThreadgroups:MTLSizeMake(tgs, c.ks, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
@@ -162,9 +187,9 @@ int main(int argc, char** argv) {
         for (int r = 0; r < 5; r++) ve.push_back(chain(false, true));
         std::sort(vc.begin(), vc.end()); std::sort(vh.begin(), vh.end()); std::sort(ve.begin(), ve.end());
         const char* an[] = {"full", "noop", "noX"};
-        printf("R mm2 M=%u span_gb=%.1f shape=%s abl=%s sgs=%u ksplit=%u nft=%u pf=%u tgs=%u tpg=%u simdgroups=%u ksteps_per_sg=%u inflight_kb=%.0f "
+        printf("R mm2 epi=%d xw=%d M=%u span_gb=%.1f shape=%s abl=%s sgs=%u ksplit=%u nft=%u pf=%u tgs=%u tpg=%u simdgroups=%u ksteps_per_sg=%u inflight_kb=%.0f "
                "cold_us=%.2f hot_us=%.2f empty_us=%.2f cold_gbs=%.0f\n",
-               MR, SPAN > 0 ? SPAN : NW * wbytes / 1073741824.0, sh.nm, an[c.abl], c.sgs, c.ks, nft, c.pf, tgs * c.ks, tpg, tgs * c.ks * tpg / 32, nks,
+               EPIV, XW, MR, SPAN > 0 ? SPAN : NW * wbytes / 1073741824.0, sh.nm, an[c.abl], c.sgs, c.ks, nft, c.pf, tgs * c.ks, tpg, tgs * c.ks * tpg / 32, nks,
                double(tgs * c.ks * tpg / 32) * c.pf * (sh.wbits == 16 ? 2048 : 1024) / 1024.0, vc[2], vh[2], ve[2], wbytes / (vc[2] * 1e-6) / 1e9);
         fflush(stdout);
       }
