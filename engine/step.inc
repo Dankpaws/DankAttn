@@ -1838,9 +1838,14 @@ struct Q4PrefixHdr {
   uint32_t pos;
   uint32_t conv_par;
   uint32_t ple_par;
-  uint32_t reserved;
+  uint32_t flags;  // Q4PC_DF2: the DFlash2 context ring follows the trunk state
 };
 static constexpr uint32_t Q4_PCACHE_MAGIC = 0x51345043u;  // "Q4PC"
+// v2 (2026-12-11): carries the DFlash2 drafter's context ring. v1 files restored the trunk but left the drafter
+// unsynced, so generate() with speculation (every normal slot request) discarded the restore and re-prefilled from
+// zero. v1 files fail the header check and the cache scan deletes them.
+static constexpr uint32_t Q4_PCACHE_VERSION = 2u;
+static constexpr uint32_t Q4PC_DF2 = 1u;
 
 uint64_t Model::prefix_fingerprint() const {
   uint64_t h = 1469598103934665603ull;
@@ -1852,11 +1857,16 @@ uint64_t Model::prefix_fingerprint() const {
     mix(l.convh ? l.convh.length : 0u);
     mix(l.plehist ? l.plehist.length : 0u);
   }
+  if (has_df2) { mix(df2_nL); mix(df2_cap); mix(df2_nkv); mix(df2_hd); }
   return h;
 }
 
+// The drafter's persistent state: per layer a K and a V ring of df2_cap fp16 rows (slot = position % df2_cap).
+size_t Model::df2_ring_bytes() const { return size_t(df2_cap) * df2_nkv * df2_hd * 2u; }
+
 size_t Model::prefix_bytes(uint32_t p) const {
   size_t tot = sizeof(Q4PrefixHdr) + size_t(p) * 4u + size_t(H) * HC * 4u;
+  if (has_df2) tot += 4u + size_t(df2_nL) * 2u * df2_ring_bytes();
   for (const auto& l : L) {
     if (l.attn && l.Kc) {
       if (!kv8) tot += size_t(p) * nkv * hd * 4u;
@@ -1875,7 +1885,7 @@ bool Model::read_prefix_header(const std::string& path, uint64_t expected_fp,
   if (!f) return false;
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
-      hdr.version != 1u || hdr.fp != expected_fp || hdr.pos == 0) {
+      hdr.version != Q4_PCACHE_VERSION || hdr.fp != expected_fp || hdr.pos == 0) {
     fclose(f);
     return false;
   }
@@ -1903,7 +1913,11 @@ bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_byt
     written += n;
     return true;
   };
-  const Q4PrefixHdr hdr{Q4_PCACHE_MAGIC, 1u, prefix_fingerprint(), pos, conv_par, ple_par, 0u};
+  // The ring is only worth keeping when it is in step with the trunk (the last request speculated). Without it the
+  // next speculative request finds the drafter unsynced and starts over, as v1 did for every file.
+  const bool with_df2 = has_df2 && df2_synced;
+  const Q4PrefixHdr hdr{Q4_PCACHE_MAGIC, Q4_PCACHE_VERSION, prefix_fingerprint(), pos, conv_par, ple_par,
+                        with_df2 ? Q4PC_DF2 : 0u};
   bool ok = wr(&hdr, sizeof(hdr)) && wr(history.data(), size_t(pos) * 4u);
   const size_t P = pos;
   for (const auto& l : L) {
@@ -1925,6 +1939,10 @@ bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_byt
       if (b) ok = ok && wr(b.contents, b.length);
   }
   ok = ok && wr(h_last_row.contents, size_t(H) * HC * 4u);
+  if (with_df2) {
+    ok = ok && wr(&df2_ctx_pos, 4u);
+    for (const auto& dl : df2_L) ok = ok && wr(dl.k_cache.contents, df2_ring_bytes()) && wr(dl.v_cache.contents, df2_ring_bytes());
+  }
   if (fclose(f) != 0) ok = false;
   if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
     unlink(tmp.c_str());
@@ -1942,7 +1960,8 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
   if (!f) return false;
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
-      hdr.version != 1u || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap) {
+      hdr.version != Q4_PCACHE_VERSION || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap ||
+      ((hdr.flags & Q4PC_DF2) && !has_df2)) {
     fclose(f);
     return false;
   }
@@ -1975,22 +1994,42 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
       if (b) ok = ok && rdb(b.contents, b.length);
   }
   ok = ok && rdb(h_last_row.contents, size_t(H) * HC * 4u);
+  const bool with_df2 = (hdr.flags & Q4PC_DF2) != 0u;
+  uint32_t ring_pos = 0;
+  if (with_df2) {
+    ok = ok && rdb(&ring_pos, 4u);
+    for (auto& dl : df2_L) ok = ok && rdb(dl.k_cache.contents, df2_ring_bytes()) && rdb(dl.v_cache.contents, df2_ring_bytes());
+  }
   fclose(f);
   if (!ok) {
     reset();
     return false;
   }
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
-  ckpts.clear();
-  branch_pts.clear();
+  // Checkpoints of the conversation this slot held stay valid up to where it and the loaded one agree (a recurrent
+  // state at p depends only on the tokens before p): usually the shared system prompt, so a later turn that edits the
+  // loaded conversation below its end can resume there instead of from zero.
+  size_t common = 0;
+  while (common < history.size() && common < toks.size() && history[common] == toks[common]) common++;
+  {
+    std::vector<Checkpoint> kept;
+    for (auto& c : ckpts) {
+      if (c.pos <= common) kept.push_back(c);
+      else ckpt_pool.push_back(c.blob);
+    }
+    ckpts.swap(kept);
+  }
+  branch_pts.erase(std::remove_if(branch_pts.begin(), branch_pts.end(), [&](size_t b) { return b > common; }),
+                   branch_pts.end());
   vspans.clear();
   pos = hdr.pos;
   conv_par = hdr.conv_par;
   ple_par = hdr.ple_par;
   history = std::move(toks);
-  lk.clear_all();
-  mtp_synced = df2_synced = false;
+  lk.clear_all();  // rebuilt from history by the next speculative round (lk.sync_history), as after restore_ckpt
+  mtp_synced = false;  // the MTP head is not saved: with DFlash2 the slot path does not use it
   mtp_pos = 0;
+  df2_ctx_pos = ring_pos;
+  df2_synced = with_df2;
   if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return true;
 }

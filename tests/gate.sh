@@ -13,6 +13,8 @@
 #           prefill (default since 2026-12-03) sums in another order than decode; PTEST_STRICT=1 counts it
 #   spec    speculative vs plain decode at 8k context, greedy and sampled; 256 tokens from 300 (lookup bursts)
 #   ctest   resume from a checkpoint vs a fresh run, without and with speculation
+#   pcache  SSD prefix cache: save, another conversation, load; the next turn resumes from the whole file and
+#           matches the run that never left the slot, without and with speculation (DFlash2 ring restored)
 #   ntest   4-lane joint decode & 4-row verify vs solo reference (bit-identical)
 #   jtest   4-lane joint speculation vs solo reference (exact token match)
 #   vtower  (when DANKATTN_VISION_GOLDEN is set and <pack>/vision exists) 3-run determinism + still_frame kernel
@@ -27,7 +29,7 @@ fail=0
 check() {  # check <name> <pattern that must appear> <command...>
   name=$1; pat=$2; shift 2
   all=$("$@" 2>&1); rc=$?
-  out=$(echo "$all" | grep -E "^(vtest|ptest|ctest|spec ==|ntest verify|jtest spec=|vtower:)" | tail -1)
+  out=$(echo "$all" | grep -E "^(vtest|ptest|ctest|pcachetest|spec ==|ntest verify|jtest spec=|vtower:)" | tail -1)
   if [ "$rc" -eq 0 ] && echo "$out" | grep -q "$pat" && ! echo "$out" | grep -Eq "DIFFER|MISMATCH"; then echo "ok    $name: $out"
   else echo "FAIL  $name (rc=$rc): ${out:-$(echo "$all" | tail -1 | cut -c1-160)}"; fail=1; fi
 }
@@ -72,6 +74,8 @@ DANKATTN_CLI_CAP=32768 check "spec sampled" "(identical)" $B $P spec $D/ids8k.bi
 DANKATTN_CLI_CAP=32768 check "spec greedy 256 (bursts)" "(identical)" $B $P spec $D/ids300.bin 256
 DANKATTN_CLI_CAP=32768 check "ctest plain" "continuation identical" $B $P ctest $D/ids8k.bin 0
 DANKATTN_CLI_CAP=32768 check "ctest spec" "continuation identical" $B $P ctest $D/ids8k.bin 1
+DANKATTN_CLI_CAP=32768 check "pcache plain" "BIT-IDENTICAL" $B $P pcachetest $D/ids8k.bin 3072 48 0
+DANKATTN_CLI_CAP=32768 check "pcache spec" "BIT-IDENTICAL" $B $P pcachetest $D/ids8k.bin 3072 48 1
 if [ "${GATE_SKIP_BATCH:-0}" != 1 ]; then
   DANKATTN_CLI_CAP=8192 check "ntest 4 lanes x 4" "bit-identical" $B $P ntest $D/ids300.bin $D/ids300.bin 4 32 4
   DANKATTN_CLI_CAP=8192 check "jtest 4 lanes spec" "match" $B $P jtest $D/ids300.bin 48 4 1
