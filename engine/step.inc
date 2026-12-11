@@ -2747,6 +2747,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   dankattn::EditRun run;
   dankattn::TransformStats stats;
   dankattn::TransformEdit edits(prompt.size());
+  const size_t learn_after = TRANSFORM && BURST_EDIT && LK_ON && !xh
+      ? edits.delay(prompt.size(), max_new, lk.has_prediction()) : SIZE_MAX;
   lk.enabled = BURST_EDIT;
   lk.hist_smin = SMIN;
   lk.good = 0;
@@ -2790,7 +2792,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   std::deque<uint32_t> forced_q;      // exact: forced tokens (OPFF) already emitted, not yet fed
   std::vector<uint32_t> after_mask;   // exact: the mask for the token after the forced span
   while (n < max_new) {
-    if (TRANSFORM && BURST_EDIT && LK_ON && !xh) edits.observe(lk, history);
+    if (n >= learn_after) edits.observe(lk, history);
     if (!xh && LK_ON && (lk.has_prediction() || SMIN > 0) && max_new - n >= 16) {
       lk.sync_history(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
@@ -3574,7 +3576,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   (void)stopped;
   if (pending) settle();
   if (MEASURE && TRANSFORM)
-    fprintf(stderr, "EDIT_RUN extended=%u resumed=%u fallback=%u\n", run.extended, run.resumed, unsigned(run.fallback));
+    fprintf(stderr, "EDIT_RUN extended=%u resumed=%u fallback=%u prediction=%zu delay=%zu compound=%u\n",
+            run.extended, run.resumed, unsigned(run.fallback), lk.pred_idx.tok.size(), learn_after, edits.compound);
   if (MEASURE) stats.report(st ? st->draft_ms : -1);
   return n;
 }

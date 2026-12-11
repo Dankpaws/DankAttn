@@ -363,6 +363,45 @@ static void test_numbered_deletion() {
   assert(!edits.propose(old, 34, 16, 100, stop).changed);
 }
 
+static void test_compound_edit() {
+  using Edit = dankattn::TransformEdit;
+  using Tokens = std::vector<uint32_t>;
+  const auto stop = [](uint32_t t) { return t == 99; };
+  assert(Edit::delay(20000, 850, false) == 128);
+  assert(Edit::delay(20000, 850, true) == 0);
+  assert(Edit::delay(20000, 6000, false) == 0);
+  assert(Edit::delay(500, 40, false) == SIZE_MAX);
+  // parse(v1) -> validate(clean(v1)). The inner argument varies between
+  // rows. Neither the prefix nor the closing punctuation is safe alone.
+  BurstEdit lk;
+  Tokens h;
+  for (unsigned i : {1,2,3}) {
+    h.insert(h.end(), {7,8,i,4, 20,21,i,22, 6,7,8,9});
+  }
+  lk.sync_history(h);
+  Edit edits(h.size());
+  auto emit = [&](unsigned row, unsigned value, unsigned close) {
+    h.insert(h.end(), {7,8,row,4, 30,31,21,value,close, 6,7,8,9});
+    edits.observe(lk, h);
+  };
+  emit(1,1,32);
+  assert(!edits.active);
+  emit(2,2,32);
+  assert(edits.compound == 1);
+  Tokens input{4,20,21,3,22,6};
+  auto d = edits.propose(input, 1, 20, 100, stop, true);
+  assert(d.changed && d.tokens == Tokens({30,31,21,3,32,6}));
+  assert(d.offsets == Tokens({1,1,1,1,1,5,6}));
+  assert(d.replaced == std::vector<uint8_t>({1,1,1,0,1,0}));
+  for (auto bad : {Tokens{4,20,21,99,22,6}, Tokens{4,20,21,FlatNgramIndex::SENTINEL,22,6},
+                   Tokens{4,20,21,3,23,6}, Tokens{4,20,21,3,22,7}}) {
+    assert(!edits.propose(bad, 1, 16, 100, stop).changed);
+  }
+  emit(3,3,33);  // conflicting output retires the pattern
+  assert(!edits.propose(input, 1, 20, 100, stop).changed);
+  printf("PASS: test_compound_edit\n");
+}
+
 static void test_transform() {
   using Edit = dankattn::TransformEdit;
   using Tokens = std::vector<uint32_t>;
@@ -468,6 +507,7 @@ static void test_transform() {
 int main() {
   test_gaps();
   test_numbered_deletion();
+  test_compound_edit();
   test_transform();
   test_forward_cursor_relock();
   test_multi_hunk_edit_simulation();

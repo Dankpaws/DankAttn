@@ -102,7 +102,7 @@ QWEN4_EFFORT = "Supported efforts are xhigh, high, low and off" in template_src
 # message text can't become a control token; DANKATTN_QWEN4_ENCODER=0 falls back to the Jinja template
 QWEN4 = None
 if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
-    from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt, numbered_read
+    from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt, draft_read
     import qwen4_tools
     QWEN4 = Qwen4Prompt(os.path.join(args.pack, "tokenizer.json"))
     EFFORT_QWEN4 = EFFORT_ALIASES
@@ -305,7 +305,7 @@ async def chat(request: Request):
             and os.getenv("DANKATTN_LK", "1") != "0"):
         # Keep line numbers in the real prompt. Only the verifier's proposals
         # see this additional view, tokenized as data without control tokens.
-        source = numbered_read(body["messages"])
+        source = draft_read(body["messages"], eff_tools, max_new)
         if source:
             pred_ids = await asyncio.to_thread(QWEN4.tok.tokenize_segment, source)
     lanes = []
