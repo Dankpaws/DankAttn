@@ -419,6 +419,7 @@ struct Model {
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
   uint64_t prefix_fingerprint() const;
   size_t prefix_bytes(uint32_t p) const;
+  size_t df2_ring_bytes() const;  // one DFlash2 context ring (K or V) of one drafter layer
   static bool read_prefix_header(const std::string& path, uint64_t expected_fp,
                                  std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr);
   bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);

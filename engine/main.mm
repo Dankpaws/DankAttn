@@ -1045,30 +1045,48 @@ int main(int argc, char** argv) {
       }
       printf("qsatest ctx %u qmt_nb %u blocks %u hash %016llx\n", N, m.qmt_nb, N / m.ratio, (unsigned long long)h);
     } else if (mode == "pcachetest") {
-      // Round-trip SSD prefix cache exactness: dankattn <pack> pcachetest <ids.bin> [n_prefill] [n_gen]
-      const uint32_t N = argc > 4 ? uint32_t(atoi(argv[4])) : std::min<uint32_t>(4096u, uint32_t(ids.size() - 1));
+      // SSD prefix cache as the server uses it: dankattn <pack> pcachetest <ids.bin> [n_prefill] [n_gen] [spec 0|1]
+      // Turn 1 of conversation A (generate), save; turn 2 of A run straight on (the reference); then another
+      // conversation takes the model, A's file is loaded and turn 2 runs again. Passes when turn 2 after the load
+      // resumes from the whole saved prefix and matches the reference token for token. Rounds and accepted drafts
+      // are printed for both: with the drafter state restored they match too.
+      const uint32_t N = argc > 4 ? uint32_t(atoi(argv[4])) : std::min<uint32_t>(4096u, uint32_t(ids.size() / 2));
       const uint32_t G = argc > 5 ? uint32_t(atoi(argv[5])) : 32u;
-      if (ids.size() <= N) { fprintf(stderr, "pcachetest: ids too short\n"); return 2; }
-      std::vector<uint32_t> pre(ids.begin(), ids.begin() + N);
-      for (size_t i = 0; i < pre.size(); i += qwen::MP)
-        m.step(std::vector<uint32_t>(pre.begin() + i, pre.begin() + std::min(pre.size(), i + qwen::MP)));
-      const std::string tmp = "/tmp/dankattn_pcachetest.q4p";
+      const bool sp = argc > 6 && atoi(argv[6]);
+      const uint32_t EXT = 64;  // turn 2 adds the reply and EXT more prompt tokens
+      if (ids.size() < size_t(N) * 2 + EXT + 1 || N < 2048) { fprintf(stderr, "pcachetest: ids too short (need 2*N+%u, N >= 2048)\n", EXT); return 2; }
+      auto run = [&](const std::vector<uint32_t>& p, qwen::SpecStats* st) {
+        std::vector<uint32_t> o;
+        m.lk.set_prediction({});  // per request, as set_sampling does in the server
+        m.generate(p, G, sp, [&](uint32_t t) { o.push_back(t); return true; }, st);
+        return o;
+      };
+      std::vector<uint32_t> A(ids.begin(), ids.begin() + N);
+      m.reset();
+      const auto r1 = run(A, nullptr);
+      std::vector<uint32_t> A2 = A;
+      A2.insert(A2.end(), r1.begin(), r1.end());
+      A2.insert(A2.end(), ids.begin() + N, ids.begin() + N + EXT);
+      const std::string tmp = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/dankattn_pcachetest.q4p";
       double sms = 0.0, lms = 0.0;
       size_t bytes = 0;
       if (!m.save_prefix(tmp, &sms, &bytes)) { fprintf(stderr, "pcachetest: save_prefix failed\n"); return 1; }
-      std::vector<uint32_t> ref;
-      uint32_t t = ids[N];
-      for (uint32_t i = 0; i < G; i++) { t = m.step({t}).back(); ref.push_back(t); }
-      m.reset();
+      const uint32_t saved = m.pos;
+      qwen::SpecStats s_ref, s_got;
+      const auto ref = run(A2, &s_ref);
+      // another conversation on the same first 1,024 tokens (a shared system prompt) takes the model
+      std::vector<uint32_t> B(ids.begin(), ids.begin() + 1024);
+      B.insert(B.end(), ids.begin() + N + EXT, ids.begin() + N + EXT + (N - 1024));
+      run(B, nullptr);
       if (!m.load_prefix(tmp, &lms)) { unlink(tmp.c_str()); fprintf(stderr, "pcachetest: load_prefix failed\n"); return 1; }
       unlink(tmp.c_str());
-      std::vector<uint32_t> got;
-      t = ids[N];
-      for (uint32_t i = 0; i < G; i++) { t = m.step({t}).back(); got.push_back(t); }
-      const bool eq = (ref == got);
-      printf("pcachetest N=%u G=%u: %.1f MB, save %.1f ms, load %.1f ms — %s\n",
-             N, G, bytes / 1e6, sms, lms, eq ? "BIT-IDENTICAL" : "MISMATCH");
-      return eq ? 0 : 1;
+      const auto got = run(A2, &s_got);
+      const bool eq = ref == got, full = s_got.reused == saved;
+      printf("pcachetest(spec=%d) N=%u G=%u: %.1f MB, save %.1f ms, load %.1f ms; turn 2 reused %u of %u saved "
+             "(reference %u), rounds %u/%u, accepted %u/%u — %s%s\n",
+             sp, N, G, bytes / 1e6, sms, lms, s_got.reused, saved, s_ref.reused, s_got.rounds, s_ref.rounds,
+             s_got.accepted, s_ref.accepted, eq ? "BIT-IDENTICAL" : "MISMATCH", full ? "" : " (PARTIAL REUSE)");
+      return eq && full ? 0 : 1;
     } else if (mode == "ctxprof") {
       // decode step time vs context, one prefill: dankattn <pack> ctxprof <ids.bin> <ctx,ctx,...> [steps]
       // At each checkpoint: unprofiled M=1 / M=4 step time, greedy and sampled (T=1, top_p .95, top_k 20),

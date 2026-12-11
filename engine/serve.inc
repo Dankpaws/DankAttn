@@ -1236,9 +1236,8 @@ struct Server {
     in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr});
     if (pool) {
       run_pool();
-      pcache().wait_save();
-      pcache().wait_load();
       in.join();
+      save_on_stop();
       return;
     }
     std::deque<ReqP> lone_q;
@@ -1294,6 +1293,15 @@ struct Server {
       }
     }
     in.join();
+    save_on_stop();
+  }
+  // A clean stop (stdin closed: qwen4_serve.sh stop, the front end's --idle-unload sleep) keeps slot 0's
+  // conversation in the SSD prefix cache for the next start, as the Hy4 and ERNIE servers do. No-op without
+  // DANKATTN_PCACHE, under PC_MIN tokens, or with images in the conversation.
+  void save_on_stop() {
+    pcache().wait_save();
+    pcache().wait_load();
+    if (!slots.empty()) pcache().save(*slots[0]);  // synchronous; logs "pcache: saved ..."
   }
 };
 
