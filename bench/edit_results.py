@@ -39,6 +39,8 @@ def read(root, arm):
             raise ValueError(f"{arm} invalid result for {name}")
         rows[name] = (digests.pop(case.seed), item["sha256"], item["tokens"],
                       item["prompt"], item["finish"], item["correct"])
+    if len(rows) != len(data["rows"]):
+        raise ValueError(f"{arm} duplicate task name")
     if digests:
         raise ValueError(f"{arm} unexpected tokens")
     if arm.startswith("edit"):
