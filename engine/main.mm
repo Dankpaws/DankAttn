@@ -772,6 +772,7 @@ int main(int argc, char** argv) {
       // reference: each lane alone, spec or plain
       std::vector<std::vector<uint32_t>> ref(NL);
       double solo_wall = 0;
+      uint32_t solo_rounds = 0, solo_acc = 0;
       for (uint32_t k = 0; k < NL; k++) {
         qwen::SpecStats s1;
         L[k]->reset();
@@ -781,6 +782,8 @@ int main(int argc, char** argv) {
           L[k]->generate(prompts[k], ntok, false, [&](uint32_t t) { ref[k].push_back(t); return true; }, &s1);
         }
         solo_wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        solo_rounds += s1.rounds;
+        solo_acc += s1.accepted;
       }
       // joint decoding stops a lane at end-of-sequence; the reference runs on past it
       for (auto& r : ref)
@@ -815,6 +818,7 @@ int main(int argc, char** argv) {
       printf("jtest spec=%d %u lanes x %u tokens: %zu/%zu match | rounds %u, %.2f tok/round, %.2f drafts/round, %.2f accepted/round\n",
              int(sp), NL, ntok, ok, tot, sj.rounds, NL * ntok / double(std::max(1u, sj.rounds)),
              double(sj.drafted) / std::max(1u, sj.rounds), double(sj.accepted) / std::max(1u, sj.rounds));
+      printf("jtest solo (slot path): %.2f accepted/round per lane over %u rounds\n", double(solo_acc) / std::max(1u, solo_rounds), solo_rounds);
       printf("jtest GPU per round: drafts %.2f ms, verify %.2f ms (%.1f rows), commit %.2f ms\n", sj.draft_ms / std::max(1u, sj.rounds),
              sj.verify_ms / std::max(1u, sj.rounds), double(sj.rows) / std::max(1u, sj.rounds), sj.commit_ms / std::max(1u, sj.rounds));
       printf("jtest wall: solo %.0f ms (%.1f tok/s/lane), joint %.0f ms (%.1f tok/s/lane, %.1f aggregate)\n",

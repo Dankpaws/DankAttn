@@ -374,6 +374,17 @@ struct Model {
   void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc = nil,
                         uint32_t pos_off = 0);
   void df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms = nullptr);
+  // DFlash2 on pool lanes (joint speculation). Called on the driver after a joint verify: its taps hold every lane's
+  // rows; the context projections run once over all rows, then each lane's accepted rows go into that lane's own ring.
+  void encode_df2_commit_lanes(Rec& rc, const std::vector<Model*>& L, const std::vector<uint32_t>& row0,
+                               const std::vector<uint32_t>& n);
+  // A lane drafts with DFlash2 while its ring holds every committed position (df2_ctx_pos == pos); the drafts below
+  // were made for anchor df2_lane_anchor at position df2_lane_pos (a lane whose drafts don't match drafts again).
+  bool df2_lane_ok() const { return has_df2 && df2_synced && df2_ctx_pos == pos; }
+  std::vector<uint32_t> df2_lane_d;
+  uint32_t df2_lane_pos = 0xFFFFFFFFu, df2_lane_anchor = 0;
+  float df2_lane_p[16] = {};  // the drafts' selector probabilities (df2_sched picks the chain length from them)
+  void df2_lane_take(uint32_t anchor, uint32_t gamma);  // after a draft: keep its tokens and probabilities
   Layer mtp;
   Lin mtp_mix_dn, mtp_mix_up, mtp_fc_emb, mtp_fc_hid, mtp_head;  // mtp_head: draft-only 4-bit lm_head
   bool has_draft_head = false, has_sub_head = false;
