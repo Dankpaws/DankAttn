@@ -119,3 +119,30 @@ class Qwen4Prompt:
         expanded by the caller to the image's token count); otherwise they are dropped, as before."""
         ids, thinking, _ = self.encode_with_messages(body, keep_vision=keep_vision)
         return ids, thinking
+
+
+def numbered_read(messages):
+    """Recover a draft-only copy of a recent OpenCode read result."""
+    for msg in reversed(messages[-4:]):
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            break
+        text = msg.get("content")
+        if not isinstance(text, str) or len(text) > 131072:
+            continue
+        _, tag, block = text.replace("\r\n", "\n").partition("<content>\n")
+        if not tag:
+            continue
+        lines = []
+        expected = None
+        for line in block.split("\n", 2048)[:2048]:
+            number, sep, code = line.partition(": ")
+            if not sep or len(number) > 8 or not number.isascii() or not number.isdecimal():
+                break
+            if expected is not None and int(number) != expected:
+                lines.clear()
+                break
+            lines.append(code)
+            expected = int(number) + 1
+        if len(lines) >= 4:
+            return "\n".join(lines) + "\n"
+    return None

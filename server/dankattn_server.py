@@ -102,7 +102,7 @@ QWEN4_EFFORT = "Supported efforts are xhigh, high, low and off" in template_src
 # message text can't become a control token; DANKATTN_QWEN4_ENCODER=0 falls back to the Jinja template
 QWEN4 = None
 if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
-    from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt
+    from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt, numbered_read
     import qwen4_tools
     QWEN4 = Qwen4Prompt(os.path.join(args.pack, "tokenizer.json"))
     EFFORT_QWEN4 = EFFORT_ALIASES
@@ -298,6 +298,16 @@ async def chat(request: Request):
         return bad_request("start_group does not support images")
     pred_ids = await asyncio.to_thread(parse_prediction, body, tok)
     pred_ws = is_prediction_workset(body)
+    if (QWEN4 is not None and spec and use_tools and grp is None
+            and "prediction" not in body and "speculate_buffers" not in body
+            and os.getenv("DANKATTN_TRANSFORM") == "1" and not vision_imgs and n_choices == 1
+            and os.getenv("DANKATTN_BURST_EDIT", "1") != "0"
+            and os.getenv("DANKATTN_LK", "1") != "0"):
+        # Keep line numbers in the real prompt. Only the verifier's proposals
+        # see this additional view, tokenized as data without control tokens.
+        source = numbered_read(body["messages"])
+        if source:
+            pred_ids = await asyncio.to_thread(QWEN4.tok.tokenize_segment, source)
     lanes = []
     cdrvs = []
     try:
