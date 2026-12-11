@@ -901,6 +901,10 @@ struct Server {
     qwen::SpecStats st;
     const auto t0 = std::chrono::steady_clock::now();
     Think th(q);
+    // generate() cuts a round's acceptance where the reply ends (Model::cut_accept): the budget's state is read live
+    m.think_end_id = q.think_end;
+    m.think_left = [&th]() -> uint32_t { return th.on ? th.budget - th.n : 0xFFFFFFFFu; };
+    struct ThinkOff { qwen::Model& m; ~ThinkOff() { m.think_left = nullptr; m.think_end_id = 0xFFFFFFFFu; } } think_off{m};
     bool spent = false;
     std::vector<uint32_t> said;  // emitted tokens, for the second phase of a spent budget
     auto say = [&](uint32_t t) {

@@ -3092,12 +3092,16 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     static const bool dconf = getenv("DANKATTN_DCONF") != nullptr;
     static const uint32_t dprof_n_chk = getenv("DANKATTN_DPROF") ? uint32_t(atoi(getenv("DANKATTN_DPROF"))) : 0;
     const bool fuse_round = SINGLE_SYNC && has_df2 && df2_has_sel && !xh && TOL == 0.0f && !dlog && !dconf &&
-                            !dprof_n_chk && !forced_round && mtl4 && mtl4->enabled && (max_new - n > 1u);
+                            !dprof_n_chk && !forced_round && mtl4 && mtl4->enabled && (max_new - n > 1u) &&
+                            stop_ids.size() <= 8;
     if (fuse_round) {
       Rec rv;
       begin(rv, nullptr);
       encode_trunk(rv, MV, 1, pos);
-      struct { uint32_t E, B, df2_ctx_pos, df2_mask_id; } aa{E, df2_block, df2_ctx_pos, df2_mask_id};
+      struct { uint32_t E, B, df2_ctx_pos, df2_mask_id, left, think_left, think_end, nstop, stops[8]; } aa{
+          E, df2_block, df2_ctx_pos, df2_mask_id, max_new - n, think_left ? think_left() : 0xFFFFFFFFu, think_end_id,
+          uint32_t(stop_ids.size()), {}};
+      for (size_t i = 0; i < stop_ids.size(); i++) aa.stops[i] = stop_ids[i];
       id<MTLComputeCommandEncoder> ea = rv.op("df2.accept");
       [ea setComputePipelineState:k_df2_gpu_accept];
       {
@@ -3289,6 +3293,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         }
         break;
       }
+      a = cut_accept(c.data(), a, n, max_new);
     }
     const uint32_t nt = g[a];
     if (st) st->accepted += a;
