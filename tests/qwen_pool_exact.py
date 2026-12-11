@@ -19,6 +19,8 @@ def request(rid, i, flags, temp=1., minimum=0., k=20, n=32):
     packet += struct.pack("<ffIQ", temp, .95, k, 42 + i)
     if flags & 2:
         packet += words(55, 4, i)
+    if flags & 4:
+        packet += words(3, 900, 2, 901, 900)
     if flags & 16:
         packet += struct.pack("<f", minimum)
     if flags & 128:
@@ -100,7 +102,15 @@ def main():
     assert ref[0][0][1:3] == [400, 401] and len(ref[1][1]) == 32
     assert solo[4][0][0] == solo[5][0][0], "min_p=1 differs from greedy"
     assert solo[6][0][0] == solo[7][0][0] == solo[8][0][0] == ref[3][0], "min_p differs with logprobs/spec"
-    batches = list(run(args, True, [rows, rows, rows, [(i, flags | 2, *rest) for i, flags, *rest in rows]]))
+    grouped = [(i, flags | 2, *rest) for i, flags, *rest in rows]
+    budgets = [(i, flags | 2 | 4, 1., 0., 20, 8) for i, flags in enumerate((0, 128, 256, 384))]
+    duplicates = [budgets[0]] * 4
+    *batches, forced, refused = list(run(args, True, [rows, rows, rows, grouped, budgets, duplicates]))
+    for i, (tokens, lps, err) in enumerate(forced):
+        assert not err and tokens[3:5] == [901, 900], (i, tokens, err)
+        if i in (1, 3):
+            assert [lp[0] for lp in lps] == tokens
+    assert all(error and "duplicate" in error and not tokens for tokens, _, error in refused)
     for results in batches:
         for j, (a, b) in enumerate(zip(results, ref)):
             if a != b:
