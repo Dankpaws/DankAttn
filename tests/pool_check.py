@@ -105,6 +105,28 @@ check("D: late request finished while the first was still decoding", y["t1"] < x
 xa, ya = post(X[0], **X[1]), post(Y[0], **Y[1])
 check("D: both equal their alone runs", x.get("text") == xa.get("text") and y.get("text") == ya.get("text"))
 
+# H. handoff: a slot request that is decoding when a second request starts moves to a lane (DANKATTN_HANDOFF, needs
+#    an idle lane); both replies equal their alone runs, and the moved conversation's next turn equals the next turn
+#    of the same conversation never moved (alone on the slot throughout)
+HX = (user("List the first 60 chemical elements with their symbols, one per line."), dict(max_tokens=600, temperature=1.0, seed=21))
+HY = (user("Name four rivers in Africa."), dict(max_tokens=80, temperature=1.0, seed=22))
+hx_alone = post(HX[0], **HX[1])
+hx2_msgs = lambda c: HX[0] + [{"role": "assistant", "content": c}, {"role": "user", "content": "Which of those are noble gases?"}]
+hx2_alone = post(hx2_msgs(hx_alone.get("content", "")), max_tokens=120)
+hy_alone = post(HY[0], **HY[1])
+res = {}
+tx = threading.Thread(target=lambda: res.__setitem__("x", post(HX[0], **HX[1])))
+tx.start()
+time.sleep(1.0)
+res["y"] = post(HY[0], **HY[1])
+tx.join()
+check("H: moved request and newcomer equal their alone runs",
+      res["x"].get("text") == hx_alone.get("text") and res["y"].get("text") == hy_alone.get("text"))
+hx2 = post(hx2_msgs(res["x"].get("content", "")), max_tokens=120)
+check("H: the moved conversation's next turn equals the never-moved one", hx2.get("text") == hx2_alone.get("text"))
+print(f"      turn 2 reused {hx2.get('usage', {}).get('dankattn', {}).get('reused_prompt_tokens')} of "
+      f"{hx2.get('usage', {}).get('prompt_tokens')}", flush=True)
+
 # F. siblings on one long system prompt (subagents): later ones fork from the first lane's checkpoint,
 #    including while that lane is decoding; replies equal their alone runs
 SYS = {"role": "system", "content": "You are an exploration agent. Rules:\n" + "\n".join(
