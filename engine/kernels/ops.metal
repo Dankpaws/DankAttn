@@ -82,16 +82,26 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
   threadgroup float wt[16];
   PF_RIDE(g3, tid)
   const uint2 g = g3.xy;
-  const uint row = g.x, s = g.y, W = a.H * a.HC;
-  device float* hr = h + size_t(row) * W + s * a.H;
+#ifdef HC_WIDTH
+  constexpr uint width = HC_WIDTH;
+#else
+  const uint width = a.H;
+#endif
+#ifdef HC_EXPERTS
+  constexpr uint experts = HC_EXPERTS;
+#else
+  const uint experts = a.topk;
+#endif
+  const uint row = g.x, s = g.y, W = width * a.HC;
+  device float* hr = h + size_t(row) * W + s * width;
   const float iv = a.inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
   float sgt = 0.0f;
   if (a.inject >= 2) {
 #ifdef HC_SORT1
     if (tid == 0) {
       uint id[16];
-      for (uint k = 0; k < a.topk; k++) { id[k] = topi[row * a.topk + k]; sl[k] = slot_of[row * a.topk + k]; wt[k] = topw[row * a.topk + k]; }
-      for (uint i = 1; i < a.topk; i++)  // insertion sort by expert id (ids are distinct)
+      for (uint k = 0; k < experts; k++) { id[k] = topi[row * experts + k]; sl[k] = slot_of[row * experts + k]; wt[k] = topw[row * experts + k]; }
+      for (uint i = 1; i < experts; i++)  // insertion sort by expert id (ids are distinct)
         for (uint j = i; j > 0 && id[j] < id[j - 1]; j--) {
           uint t = id[j]; id[j] = id[j - 1]; id[j - 1] = t;
           t = sl[j]; sl[j] = sl[j - 1]; sl[j - 1] = t;
@@ -101,12 +111,12 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
 #else
     // ascending by expert id (ids are distinct): each of the first topk threads writes its entry at its rank, the
     // order the single-thread insertion sort (HC_SORT1, DANKATTN_HC_SORT1=1) produces, without its serial chain
-    if (tid < a.topk) {
-      const uint id = topi[row * a.topk + tid];
+    if (tid < experts) {
+      const uint id = topi[row * experts + tid];
       uint rank = 0;
-      for (uint q = 0; q < a.topk; q++) rank += topi[row * a.topk + q] < id ? 1u : 0u;
-      sl[rank] = slot_of[row * a.topk + tid];
-      wt[rank] = topw[row * a.topk + tid];
+      for (uint q = 0; q < experts; q++) rank += topi[row * experts + q] < id ? 1u : 0u;
+      sl[rank] = slot_of[row * experts + tid];
+      wt[rank] = topw[row * experts + tid];
     }
 #endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -118,22 +128,22 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
 #endif
   float v[(HC_HMAX + HCT - 1) / HCT];
   float ss = 0.0f;
-  for (uint j = 0; j < (a.H + NT - 1) / NT; j++) {
+  for (uint j = 0; j < (width + NT - 1) / NT; j++) {
     const uint c = tid + NT * j;
-    if (c >= a.H) break;
+    if (c >= width) break;
     float x = hr[c];
     if (a.inject) {
       float oc;
       if (a.inject == 1) {
-        oc = o[size_t(row) * a.H + c];
+        oc = o[size_t(row) * width + c];
       } else if (a.inject == 2) {
         oc = 0.0f;
-        for (uint q = 0; q < a.topk; q++) oc += yd[(size_t(sl[q]) * a.M + row) * a.H + c] * wt[q];
-        oc += sgt * ysh[size_t(row) * a.H + c];
+        for (uint q = 0; q < experts; q++) oc += yd[(size_t(sl[q]) * a.M + row) * width + c] * wt[q];
+        oc += sgt * ysh[size_t(row) * width + c];
       } else {
         oc = 0.0f;
-        for (uint q = 0; q < a.topk; q++) oc += yd[size_t(sl[q]) * a.H + c] * wt[q];
-        oc += sgt * ysh[size_t(row) * a.H + c];
+        for (uint q = 0; q < experts; q++) oc += yd[size_t(sl[q]) * width + c] * wt[q];
+        oc += sgt * ysh[size_t(row) * width + c];
       }
       x = fma(oc, iv, x);
       hr[c] = x;
@@ -141,10 +151,10 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
     v[j] = x;
     ss = fma(x, x, ss);
   }
-  const float inv = rsqrt(tg_sum(ss, tmp, sg, lane, NT / 32) / float(a.H) + EPS);
-  for (uint j = 0; j < (a.H + NT - 1) / NT; j++) {
-    const uint c = tid + NT * j, e = s * a.H + c;
-    if (c >= a.H) break;
+  const float inv = rsqrt(tg_sum(ss, tmp, sg, lane, NT / 32) / float(width) + EPS);
+  for (uint j = 0; j < (width + NT - 1) / NT; j++) {
+    const uint c = tid + NT * j, e = s * width + c;
+    if (c >= width) break;
     const float y = v[j] * inv * (1.0f + w[e]);
     hn[size_t(row) * W + e] = y;
     hnf[frag_off(row, e, W)] = act_t(y);
