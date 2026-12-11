@@ -82,6 +82,7 @@ case "$target" in
     build_one "build/cpuvictim"     "$@" bench/cpuvictim.mm $FRAMEWORKS
     build_one "build/hwprobe"       "$@" bench/hwprobe.mm $FRAMEWORKS
     build_one "build/mmlad"         "$@" bench/mmlad.mm $FRAMEWORKS
+    build_one "build/mmexp"         "$@" bench/mmexp.mm $FRAMEWORKS
     mkdir -p build && $CXX -std=c++20 -O2 bench/cpuload.cpp -o build/cpuload.new && mv build/cpuload.new build/cpuload && echo "built build/cpuload"
     ;;
   *)
