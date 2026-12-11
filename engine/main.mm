@@ -960,6 +960,46 @@ int main(int argc, char** argv) {
       std::sort(v.rbegin(), v.rend());
       printf("MTP draft call %.3f ms (unprofiled)  sum of ops %.3f ms (profiled)\n", plain / steps, tot);
       for (auto& [ms, k] : v) printf("  %-22s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
+    } else if (mode == "sdump") {
+      // per-dispatch stage descriptors of one decode step: DANKATTN_AUDIT=1 dankattn <pack> sdump <ids.bin> [M] [ctx]
+      // CSV on stdout: one line per dispatch (op, function, barrier before it, grid, threads, declared weight bytes),
+      // plus the router's distinct experts per layer. Analysis only; the step itself is encoded as in production.
+      if (!dankattn::audit::on()) { fprintf(stderr, "sdump: set DANKATTN_AUDIT=1\n"); return 2; }
+      const uint32_t M = argc > 4 ? atoi(argv[4]) : 1;
+      const uint32_t ctx = uint32_t(std::min<size_t>(argc > 5 ? atoi(argv[5]) : 1024, ids.size() - M));
+      for (size_t i = 0; i < ctx; i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, ctx)));
+      m.dump_nslots = m.C.buf(size_t(m.nL) * 4);
+      if (m.mtl4) m.mtl4->add_buffers({m.dump_nslots});
+      memset(m.dump_nslots.contents, 0xff, size_t(m.nL) * 4);
+      const std::vector<uint32_t> t(ids.begin() + ctx, ids.begin() + ctx + M);
+      double plain = 0;
+      const int NT = 20;
+      for (int s = 0; s < NT + 3; s++) {  // timed steps at the same position (rolled back), the first 3 warm
+        double ms = 0;
+        m.step(t, &ms);
+        if (s >= 3) plain += ms;
+        m.pos -= M; m.history.resize(m.history.size() - M);
+      }
+      dankattn::audit::log().clear();
+      dankattn::audit::cur_bytes() = 0;
+      dankattn::audit::cur_grouped() = 0;
+      dankattn::audit::recording() = true;
+      m.step(t);
+      dankattn::audit::recording() = false;
+      m.pos -= M; m.history.resize(m.history.size() - M);
+      printf("# sdump M=%u ctx=%u step_ms=%.4f nL=%u topk=%u E=%u\n", M, ctx, plain / NT, m.nL, m.topk, m.E);
+      const uint32_t* ns = (const uint32_t*)m.dump_nslots.contents;
+      printf("# nslots");
+      for (uint32_t li = 0; li < m.nL; li++) printf(" %u", ns[li]);
+      printf("\n");
+      printf("idx,op,fn,barrier,forced,gx,gy,gz,tx,ty,tz,indirect,wbytes,grouped,nranges\n");
+      const auto& v = dankattn::audit::log();
+      for (size_t i = 0; i < v.size(); i++) {
+        const auto& d = v[i];
+        printf("%zu,%s,%s,%d,%d,%u,%u,%u,%u,%u,%u,%d,%.0f,%u,%zu\n", i, d.op.c_str(), d.fn.c_str(), int(d.barrier), int(d.forced),
+               d.g[0], d.g[1], d.g[2], d.t[0], d.t[1], d.t[2], int(d.ind), d.wbytes, d.grouped, d.r.size());
+      }
     } else if (mode == "prof") {
       // per-op GPU time of decode steps at M rows: dankattn <pack> prof <ids.bin> <M> <steps>
       uint32_t M = argc > 4 ? atoi(argv[4]) : 1, steps = argc > 5 ? atoi(argv[5]) : 20;

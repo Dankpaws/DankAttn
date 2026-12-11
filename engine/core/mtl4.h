@@ -48,6 +48,7 @@
 }
 - (void)auditBaked:(const id<MTLBuffer>*)bufs offsets:(const NSUInteger*)offs count:(uint32_t)count bytesIndex:(uint32_t)bi;
 - (void)auditDispatch;
+- (void)auditGrid:(MTLSize)g tg:(MTLSize)t ind:(bool)ind;
 - (void)resetState;
 - (void)setBakedTable:(id<MTL4ArgumentTable>)table;
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
@@ -145,7 +146,18 @@
       }
     }
   }
+  d.wbytes = dankattn::audit::cur_bytes();
+  d.grouped = dankattn::audit::cur_grouped();
+  dankattn::audit::cur_bytes() = 0;
+  dankattn::audit::cur_grouped() = 0;
   dankattn::audit::log().push_back(std::move(d));
+}
+- (void)auditGrid:(MTLSize)g tg:(MTLSize)t ind:(bool)ind {
+  if (!dankattn::audit::recording() || dankattn::audit::log().empty()) return;
+  auto& d = dankattn::audit::log().back();
+  d.g[0] = uint32_t(g.width); d.g[1] = uint32_t(g.height); d.g[2] = uint32_t(g.depth);
+  d.t[0] = uint32_t(t.width); d.t[1] = uint32_t(t.height); d.t[2] = uint32_t(t.depth);
+  d.ind = ind;
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
   [_enc setThreadgroupMemoryLength:length atIndex:index];
@@ -159,7 +171,7 @@
   _barrier_done = true;
 }
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg {
-  if (dankattn::audit::on()) [self auditDispatch];
+  if (dankattn::audit::on()) { [self auditDispatch]; [self auditGrid:grid tg:tg ind:false]; }
   if (_auto_barrier && _dispatched && !_barrier_done) {
     [_enc barrierAfterEncoderStages:MTLStageDispatch
                 beforeEncoderStages:MTLStageDispatch
@@ -178,7 +190,11 @@
   _barrier_done = false;
 }
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)tg {
-  if (dankattn::audit::on()) [self auditDispatch];
+  if (dankattn::audit::on()) {
+    [self auditDispatch];
+    [self auditGrid:MTLSizeMake((threads.width + tg.width - 1) / tg.width, (threads.height + tg.height - 1) / tg.height,
+                                (threads.depth + tg.depth - 1) / tg.depth) tg:tg ind:false];
+  }
   if (_auto_barrier && _dispatched && !_barrier_done) {
     [_enc barrierAfterEncoderStages:MTLStageDispatch
                 beforeEncoderStages:MTLStageDispatch
@@ -199,7 +215,7 @@
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf
                           indirectBufferOffset:(NSUInteger)off
                          threadsPerThreadgroup:(MTLSize)tg {
-  if (dankattn::audit::on()) [self auditDispatch];
+  if (dankattn::audit::on()) { [self auditDispatch]; [self auditGrid:MTLSizeMake(0, 0, 0) tg:tg ind:true]; }
   if (_auto_barrier && _dispatched && !_barrier_done) {
     [_enc barrierAfterEncoderStages:MTLStageDispatch
                 beforeEncoderStages:MTLStageDispatch
