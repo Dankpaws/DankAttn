@@ -14,6 +14,7 @@ with the tools below.
 | `build/mmlad` (`bench/mmlad.mm`) | The real `mm2` kernel on real shapes, cold and hot, with pieces removed by source substitution, and swept over PF and (sgs, ksplit). `MMLAD_M` rows, `MMLAD_SPAN_GB` spreads the weight copies over a larger virtual span, `MMLAD_SHAPES` filters, `MMLAD_QUICK=1` runs the engine split only, `MMLAD_XW` adds a writer dispatch before each call (1 = its input, 2 = a dummy), `MMLAD_EPI` runs a fused epilogue |
 | `build/cpuload <threads> read\|trickle\|spin <s>` | Background CPU memory traffic, to price CPU work that runs during inference |
 | `DANKATTN_AUDIT=1 build/dankattn <pack> sdump <ids> [M] [ctx]` | One decode step's stage graph: every dispatch's op, kernel, barrier, grid, threads and declared weight bytes (CSV) |
+| `build/mmexp` (`bench/mmexp.mm`) | The routed-expert pair (gate\|up grouped with SwiGLU, down grouped) on cold random experts, against the same path without the epilogue, a dense matmul of the same bytes, and slots written on the GPU just before |
 | `tools/stage_model.py <sdump.csv>` | The step predicted from the constants below, per mechanism, next to the measured step |
 | `bench/ab_step.sh <engine A> <engine B> <pack> <ids>` | 1:1 A/B of two builds: same pack, context and rows, runs interleaved, mean and delta per row count; `AB_SDUMP=1` adds both stage graphs through the model |
 
@@ -102,8 +103,10 @@ the fused epilogues and ride-along) leaves **0.67 ms at M=1, 0.45 at M=4 and M=8
 each matmul class's in-engine cost per call (`prof`, minus the 2.45 µs one-pass-per-op profiling adds) with its model cost
 puts it in two places:
 
-- **Routed experts, ~0.25 ms:** `mm.moe.gu` +3.5 µs and `mm.moe.dn` +2.8 µs per call. The engine runs them grouped (slot
-  indirection, row masks) with the SwiGLU epilogue (EPI 3); the lab hasn't rebuilt that path yet.
+- **Routed experts, ~0.19 ms:** the engine's gate|up + down pair costs ~38.7 µs per layer. `bench/mmexp` rebuilds the pair
+  (grouped, slot indirection, SwiGLU EPI 3, 8 cold experts of 256) at 33.6 µs, close to the model's 32.5. Measured parts: the
+  grouped indirection costs +1.7 µs per pair over a dense matmul of the same bytes; the SwiGLU epilogue ~0; slots freshly
+  written on the GPU just before (as `route` does) +0.3 µs. That leaves ~4.8 µs per pair that only appears in the engine.
 - **Hyper-connection matmuls, ~0.2 ms:** `mm.dn`/`mm.up` +1.35 µs per call left after their epilogues.
 
 Ruled out, each by a direct test:
@@ -114,3 +117,8 @@ Ruled out, each by a direct test:
 | Activations freshly written by another dispatch | `MMLAD_XW=1` vs `2`: a writer dispatch rewrites X, or a dummy buffer, before every `mm2` | −0.04 to +0.04 µs on all five shapes |
 | Ride-along prefetch making the carriers slower | `DANKATTN_RIDE=0` vs `1`, `prof` × 3 | it saves 0.19 ms per step (`mm.in` −0.10, `mm.out` −0.04) and costs its carriers nothing measurable |
 | The fused epilogues | `MMLAD_EPI=1` (HC down) / `2` (HC up) | +0.53 / +0.98 µs per call, now in the model |
+| The experts' grouped path, their epilogue, fresh slots | `bench/mmexp` variants | +1.7 / ~0 / +0.3 µs per pair: together ~2 of the ~6.9 µs gap to the dense model |
+
+Every engine-only effect a lab chain can reproduce has been tried. Two candidates are left: the pack's file-backed (mmapped)
+memory, which the lab's fresh buffers don't reproduce, and the per-class split itself, which leans on `prof` attribution
+(the step-level residual is the robust number).
