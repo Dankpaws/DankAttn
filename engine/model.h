@@ -383,7 +383,8 @@ struct Model {
   bool df2_lane_ok() const { return has_df2 && df2_synced && df2_ctx_pos == pos; }
   std::vector<uint32_t> df2_lane_d;
   uint32_t df2_lane_pos = 0xFFFFFFFFu, df2_lane_anchor = 0;
-  float df2_lane_ema = 3.0f;  // accepted drafts per round, for the chain length
+  float df2_lane_p[16] = {};  // the drafts' selector probabilities (df2_sched picks the chain length from them)
+  void df2_lane_take(uint32_t anchor, uint32_t gamma);  // after a draft: keep its tokens and probabilities
   Layer mtp;
   Lin mtp_mix_dn, mtp_mix_up, mtp_fc_emb, mtp_fc_hid, mtp_head;  // mtp_head: draft-only 4-bit lm_head
   bool has_draft_head = false, has_sub_head = false;

@@ -2190,6 +2190,20 @@ void Model::df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms) {
   if (ms) *ms = t;
 }
 
+void Model::df2_lane_take(uint32_t anchor, uint32_t gamma) {
+  df2_lane_d.assign((const uint32_t*)amax_i.contents, (const uint32_t*)amax_i.contents + gamma);
+  df2_lane_pos = uint32_t(pos);
+  df2_lane_anchor = anchor;
+  for (uint32_t p = 0; p < gamma && p < 16; p++) {
+    if (!df2_has_sel) { df2_lane_p[p] = 0.5f; continue; }
+    const float* sd = (const float*)df2_sel_dbg.contents + p * 17;
+    float mx = -1e30f, z = 0.0f;
+    for (int k = 0; k < 16; k++) mx = std::max(mx, sd[k]);
+    for (int k = 0; k < 16; k++) z += expf(sd[k] - mx);
+    df2_lane_p[p] = expf(sd[uint32_t(sd[16])] - mx) / z;
+  }
+}
+
 void Model::encode_df2_commit_lanes(Rec& rc, const std::vector<Model*>& L, const std::vector<uint32_t>& row0,
                                     const std::vector<uint32_t>& n) {
   if (!has_df2 || L.empty()) return;
@@ -3610,11 +3624,6 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   for (uint32_t k : live_k) {
     uint32_t kk = std::min<uint32_t>(1u << std::min<uint32_t>(lanes[k]->spec_level, 3), MAXD);
     while (kk > 1 && uint64_t(NA) * (kk + 1) > VMAX) kk >>= 1;
-    if (use2[k]) {  // chain length from the lane's recent acceptance, within its share of the joint verify
-      const uint32_t cap = std::min<uint32_t>(gam, std::max<uint32_t>(1u, VMAX / NA) - 1u);
-      kk = std::min<uint32_t>(cap, std::max<uint32_t>(1u, uint32_t(lanes[k]->df2_lane_ema * 1.5f + 1.5f)));
-      kk = std::max<uint32_t>(kk, 1u);
-    }
     K[k] = kk;
   }
   {  // DFlash2 lanes without drafts for this round's anchor (after a prefill, forced tokens, a handoff) draft now
@@ -3630,13 +3639,14 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     }
     if (any) {
       dms_pre = drv.finish(rc, nullptr);
-      for (uint32_t k : fresh) {
-        Model& m = *lanes[k];
-        m.df2_lane_d.assign((const uint32_t*)m.amax_i.contents, (const uint32_t*)m.amax_i.contents + gam);
-        m.df2_lane_pos = m.pos;
-        m.df2_lane_anchor = x[k];
-      }
+      for (uint32_t k : fresh) lanes[k]->df2_lane_take(x[k], gam);
     }
+    // chain length: the lane's own scheduler over its selector probabilities, within its share of the joint verify
+    for (uint32_t k : live_k)
+      if (use2[k]) {
+        const uint32_t cap = std::min<uint32_t>(gam, std::max<uint32_t>(1u, VMAX / NA) - 1u);
+        K[k] = lanes[k]->df2_sched.choose(lanes[k]->df2_lane_p, cap);
+      }
   }
   if (uint64_t(NA) * 2 > VMAX) mtl::die("spec_lanes_round: too many lanes for one joint verify");
   std::vector<std::vector<uint32_t>> d(NL);
@@ -3712,6 +3722,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   drv.begin(rc_commit, nullptr);
   std::vector<Model*> c2_lanes;
   std::vector<uint32_t> c2_row0, c2_n, c2_k;
+  uint32_t c2_tok = 0;
   for (size_t i = 0; i < live_k.size(); i++) {
     const uint32_t k = live_k[i];
     Model& m = *lanes[k];
@@ -3746,7 +3757,9 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     m.encode_commit_lane(rc_commit, drv, row0[k], a + 1);  // also appends x and the accepted drafts to history
     if (use2[k]) {  // the ring takes x and the accepted drafts (below, for every DFlash2 lane at once)
       c2_lanes.push_back(&m); c2_row0.push_back(row0[k]); c2_n.push_back(a + 1); c2_k.push_back(k);
-      m.df2_lane_ema = 0.7f * m.df2_lane_ema + 0.3f * float(a);
+      m.df2_sched.learn(m.df2_lane_p, K[k], a);
+      m.df2_sched.observe(M, vms);
+      c2_tok += a + 1;
       m.mtp_synced = false;
       acc[k].clear();
     } else {
@@ -3780,11 +3793,11 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   }
   const double cms = drv.finish(rc_commit, nullptr);
   if (st) st->commit_ms += cms;
-  for (uint32_t k : drafted) {
-    Model& m = *lanes[k];
-    m.df2_lane_d.assign((const uint32_t*)m.amax_i.contents, (const uint32_t*)m.amax_i.contents + gam);
-    m.df2_lane_pos = m.pos;
-    m.df2_lane_anchor = x[k];
+  for (uint32_t k : drafted) lanes[k]->df2_lane_take(x[k], gam);
+  // value of a row: the round's tokens per ms (the joint verify's rows serve every lane)
+  if (!c2_lanes.empty()) {  // an added row costs every lane's tokens: price it at the aggregate rate
+    const double lamv = double(c2_tok) / std::max(1e-3, vms + cms);
+    for (auto* m : c2_lanes) m->df2_sched.lam = 0.95 * m->df2_sched.lam + 0.05 * lamv;
   }
 }
 
