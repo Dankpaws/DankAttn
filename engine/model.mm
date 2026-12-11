@@ -1152,6 +1152,11 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
                uint32_t slots_max, uint32_t xstride, uint32_t ystride, id<MTLComputePipelineState> pipe,
                uint32_t ldx, float xdiv, bool barrier, int epi, id<MTLBuffer> e0, id<MTLBuffer> e1, id<MTLBuffer> e2,
                uint32_t epiR) {
+  if (dankattn::audit::on()) {
+    dankattn::audit::cur_bytes() = w.bits == 16 ? double(w.N) * w.K * 2
+                                                : (double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2);
+    dankattn::audit::cur_grouped() = slots_max;
+  }
   if (count_bytes && !slots_max) {
     const double b = w.bits == 16 ? double(w.N) * w.K * 2 : (double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2);
     dense_bytes += b;
