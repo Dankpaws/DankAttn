@@ -92,11 +92,17 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
 #else
   const uint experts = a.topk;
 #endif
+#ifdef HC_RESIDUAL
+  // The post-attention residual never needs the expert sort or its barrier.
+  constexpr uint inject = 1;
+#else
+  const uint inject = a.inject;
+#endif
   const uint row = g.x, s = g.y, W = width * a.HC;
   device float* hr = h + size_t(row) * W + s * width;
-  const float iv = a.inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
+  const float iv = inject ? 2.0f * sigm(ydn[size_t(row) * a.Nd + a.R + s] / float(a.HC)) : 0.0f;
   float sgt = 0.0f;
-  if (a.inject >= 2) {
+  if (inject >= 2) {
 #ifdef HC_SORT1
     if (tid == 0) {
       uint id[16];
@@ -132,11 +138,11 @@ kernel void hc_pre(device float* h [[buffer(0)]], device const float* o [[buffer
     const uint c = tid + NT * j;
     if (c >= width) break;
     float x = hr[c];
-    if (a.inject) {
+    if (inject) {
       float oc;
-      if (a.inject == 1) {
+      if (inject == 1) {
         oc = o[size_t(row) * width + c];
-      } else if (a.inject == 2) {
+      } else if (inject == 2) {
         oc = 0.0f;
         for (uint q = 0; q < experts; q++) oc += yd[(size_t(sl[q]) * a.M + row) * width + c] * wt[q];
         oc += sgt * ysh[size_t(row) * width + c];

@@ -266,7 +266,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
                 device const uint4* RAW [[buffer(13)]], device uint* pfsink [[buffer(14)]],
 #endif
                 device const uint* rmask [[buffer(15)]]) {
-#if !defined(GROUPED) && EPI != 4
+#if !defined(GROUPED) && EPI != 4 && !defined(ONE_K)
   if (tg.z >= a.pf_z0) {
     const uint i = (((tg.z - a.pf_z0) * a.pf_gy + tg.y) * a.pf_gx + tg.x) * a.pf_tpt + uint(sg) * 32 + l;
     const uint b = i * 16;
@@ -277,11 +277,20 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     return;
   }
 #endif
-  const ushort nft = nsg / a.sgs, fl = sg / a.sgs;   // fragments per threadgroup, this simdgroup's fragment
+#ifdef ONE_K
+  constexpr uint width = ONE_K, slices = ONE_SG, splits = ONE_SP;
+#else
+  const uint width = a.K, slices = a.sgs, splits = a.ksplit;
+#endif
+  const ushort nft = nsg / slices, fl = sg / slices;   // fragments per threadgroup, this simdgroup's fragment
+#if defined(ONE_K) && ONE_SP > 1
+  const uint nf = tg.y * nft + fl, split = tg.x;
+#else
   const uint nf = tg.x * nft + fl, split = tg.y;
-  const ushort sl = sg % a.sgs;                      // this simdgroup's slice of the fragment
+#endif
+  const ushort sl = sg % slices;                      // this simdgroup's slice of the fragment
   uint Mloc[TILES];  // rows of each 16-row tile
-  const uint KF = (a.K / 32) * 64;                   // uint4 per 16-row block of a bf16 frag
+  const uint KF = (width / 32) * 64;                   // uint4 per 16-row block of a bf16 frag
 #ifdef GROUPED
   if (tg.z >= nslots[0]) return;
   {
@@ -302,6 +311,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   for (uint t = 0; t < TILES; t++) Mloc[t] = TILES == 1 ? a.M : (a.M > 16 * t ? min(16u, a.M - 16 * t) : 0u);
 #else
   // row blocks: tg.z picks 16 * TILES rows; their outputs, partials and counters are disjoint
+#ifndef ONE_K
   if (a.red == 2) {  // the follow-up dispatch of red 1: tg.z is one 16-row block whatever TILES is
     const uint rb = tg.z;
     Y += size_t(rb) * 16 * a.N;
@@ -313,12 +323,12 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     for (uint idx = l; idx < Mb * 32; idx += 32) {
       const uint m = idx >> 5, n = fb + (idx & 31);
       float s = 0.0f;
-      for (uint c = 0; c < a.ksplit; c += 16) {  // 16 partials at a time: issue every load first, then sum in split order
+      for (uint c = 0; c < splits; c += 16) {  // 16 partials at a time: issue every load first, then sum in split order
         float v[16];
 #pragma clang loop unroll(full)
-        for (uint p = 0; p < 16; p++) v[p] = c + p < a.ksplit ? P[size_t(c + p) * a.psplit + m * a.N + n] : 0.0f;
+        for (uint p = 0; p < 16; p++) v[p] = c + p < splits ? P[size_t(c + p) * a.psplit + m * a.N + n] : 0.0f;
 #pragma clang loop unroll(full)
-        for (uint p = 0; p < 16; p++) if (c + p < a.ksplit) s += v[p];
+        for (uint p = 0; p < 16; p++) if (c + p < splits) s += v[p];
       }
       Y[m * a.N + n] = s;
     }
@@ -333,6 +343,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     cnt += tg.z * (a.N / 32);
     for (uint t = 0; t < TILES; t++) Mloc[t] = a.M > (rb + t) * 16 ? min(16u, a.M - (rb + t) * 16) : 0u;
   }
+#endif
   const uint row0 = tg.z * TILES * 16;
 #endif
   constexpr auto desc =
@@ -350,13 +361,13 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
 
 #if WBITS == 40 || WBITS == 16
-  const uint KS = a.K / 32, G = a.K / (WBITS == 40 ? 16 : 32);
-  const uint ksper = KS / (a.ksplit * a.sgs);
-  const uint ks0 = (split * a.sgs + sl) * ksper, nks = ksper;
+  const uint KS = width / 32, G = width / (WBITS == 40 ? 16 : 32);
+  const uint ksper = KS / (splits * slices);
+  const uint ks0 = (split * slices + sl) * ksper, nks = ksper;
 #else
-  const uint KS = a.K / 32, G = a.K / GS, KPG = GS / 32;
-  const uint gper = G / (a.ksplit * a.sgs);            // groups per simdgroup slice
-  const uint ks0 = (split * a.sgs + sl) * gper * KPG, nks = gper * KPG;
+  const uint KS = width / 32, G = width / GS, KPG = GS / 32;
+  const uint gper = G / (splits * slices);            // groups per simdgroup slice
+  const uint ks0 = (split * slices + sl) * gper * KPG, nks = gper * KPG;
 #endif
   const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
   device const WLOAD* Wp = W + (size_t(nf) * KS * 32 + l) * WV;
@@ -367,7 +378,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   // frag_off(src, 32 ks + n0 + 16 h, K) = goff[h][r] + 512 ks: the row and lane part, once
   uint goff[2][2];
   for (int h = 0; h < 2; h++)
-    for (int r = 0; r < 2; r++) goff[h][r] = grow[r] == 0xFFFFFFFFu ? 0u : frag_off(grow[r], n0 + 16 * h, a.K);
+    for (int r = 0; r < 2; r++) goff[h][r] = grow[r] == 0xFFFFFFFFu ? 0u : frag_off(grow[r], n0 + 16 * h, width);
 #endif
   float acc[TILES][16];
   for (int t = 0; t < TILES; t++)
@@ -400,7 +411,11 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #ifdef GROUPED
   if (a.rm) xlive = rmask[tg.z * 4];
 #endif
+#ifdef ONE_K
+  const bool xl0 = m0 == 0, xl1 = false;
+#else
   const bool xl0 = m0 < Mloc[0] && ((xlive >> m0) & 1u), xl1 = m0 + 8 < Mloc[0] && ((xlive >> (m0 + 8)) & 1u);
+#endif
 #define LOAD_X(tt)                                                                                         \
       {                                                                                                    \
         const device uint2* xp2 = (const device uint2*)(X + size_t(tt) * KF + (ks * 32 + l) * 2);          \
@@ -422,7 +437,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #if XMODE == 1
 #define XVAL(m, k) act_t(xsilu(xr[(m) * a.ldx + (k)] / a.xdiv))
 #else
-#define XVAL(m, k) act_t(xsilu(xr[(m) * a.ldx + (k)]) * xr[(m) * a.ldx + a.K + (k)])
+#define XVAL(m, k) act_t(xsilu(xr[(m) * a.ldx + (k)]) * xr[(m) * a.ldx + width + (k)])
 #endif
 #define LOAD_X(tt)                                                                                         \
       {                                                                                                    \
@@ -513,6 +528,76 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
   }
 #endif
+#ifdef ONE_K
+  // Only lanes 0, 1, 8 and 9 own row zero. Each holds four columns from
+  // each half of the fragment. Single-slice experts need no reduction.
+#if ONE_SG == 1
+#if EPI == 3
+  epi3_regs(acc[0], nf * 32, 1, 0, n0, m0, E0, a);
+#else
+  if (m0 == 0)
+    for (uint j = 0; j < 4; j++) {
+      Y[nf * 32 + n0 + j] = acc[0][j];
+      Y[nf * 32 + n0 + j + 16] = acc[0][8 + j];
+    }
+#endif
+#else
+  {
+    // One 32-float row per simdgroup. Keep the generic slice order.
+    if (m0 == 0) {
+      for (uint i = 0; i < 4; i++) {
+        red[sg * 32 + n0 + i] = acc[0][i];
+        red[sg * 32 + n0 + 16 + i] = acc[0][8 + i];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sl != 0) return;
+#if EPI == 2
+    // Restore the register layout for the original paired HC products.
+    float r[16] = {};
+    for (uint i = 0; i < slices; i++) {
+      for (uint j = 0; j < 4; j++) {
+        r[j] += red[(sg + i) * 32 + n0 + j];
+        r[j + 8] += red[(sg + i) * 32 + n0 + 16 + j];
+      }
+    }
+    epi2_regs(r, nf * 32, 1, 0, l, m0, E0, E1, E2, a);
+#else
+    const uint n = nf * 32 + l;
+    float s = 0.0f;
+    for (uint i = 0; i < slices; i++) s += red[(sg + i) * 32 + l];
+#if ONE_SP > 1
+    // Store splits together per fragment. The last arrival still sums
+    // in split order, with the same device fences as the tiled path.
+    device atomic_float* parts = (device atomic_float*)P + nf * splits * 32 + l;
+    const uint pitch = 32;
+    atomic_store_explicit(&parts[split * pitch], s, memory_order_relaxed);
+    simdgroup_barrier(mem_flags::mem_device);
+    bool done = false;
+    if (l == 0) {
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      done = atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == splits - 1;
+      if (done) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    if (!simd_any(done)) return;
+    simdgroup_barrier(mem_flags::mem_device);
+
+    float v[splits];
+    for (uint i = 0; i < splits; i++) v[i] = atomic_load_explicit(&parts[i * pitch], memory_order_relaxed);
+    s = 0.0f;
+    for (uint i = 0; i < splits; i++) s += v[i];
+    if (!l) atomic_store_explicit(&cnt[nf], 0u, memory_order_relaxed);
+#endif
+#if EPI == 1
+    if (n < a.R) E0[frag_off(0, n, a.R)] = act_t(xsilu(s / a.xdiv));
+    else Y[n] = s;
+#else
+    Y[n] = s;
+#endif
+#endif
+  }
+#endif
+#else
   // level 1: simdgroups of this threadgroup, in order (each tile on its own)
   const bool par_join = (a.sgs > 1 && a.ksplit > 1 && a.red == 0 && nft == 1);
   if (a.sgs > 1) {
@@ -671,6 +756,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
       }
   }
+#endif
 #endif
 }
 
