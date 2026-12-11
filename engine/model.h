@@ -520,6 +520,9 @@ struct Model {
   // allowing Server::run_pool() to admit and step concurrent pool lanes without waiting for slot 0.
   std::function<bool()> has_yield_work = nullptr;
   std::function<void()> on_round_yield = nullptr;
+  // Set by on_round_yield (the pool hands this request to a lane): generate() returns at this round boundary,
+  // with everything but the last emitted token committed (pos == history.size()), as at a stop token.
+  bool handoff_now = false;
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                     const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
