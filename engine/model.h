@@ -476,9 +476,10 @@ struct Model {
                              std::map<std::string, double>* profile = nullptr);  // per-op GPU ms
   void reset();
   // mode 0: feed and commit; mode 1: verify (commit later with commit(j))
+  enum class Output { Tokens, PrefillLast, PrefillState };
   std::vector<uint32_t> forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms = nullptr,
                                 std::vector<float>* logits_out = nullptr,
-                                std::map<std::string, double>* profile = nullptr);
+                                std::map<std::string, double>* profile = nullptr, Output output = Output::Tokens);
   void commit(uint32_t j);
   // Lanes: several conversations (Models on the same pack, built with `share`) advance in ONE step.
   // The rows of all lanes are concatenated (at most MAXM in total); every stateless op runs once over
@@ -573,7 +574,7 @@ struct Model {
   void sync_copies() { if (mtl4 && mtl4->enabled) mtl4->wait_copies(); }  // CPU: those copies have finished
   // checkpoint blob copies: q4 (ordered by state_fence) with MTL4, else the legacy queue as before
   void state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait);
-  uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0);
+  uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output = Output::Tokens);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
                   int out_slot);
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,

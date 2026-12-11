@@ -926,7 +926,7 @@ double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
 // Trunk forward over M tokens at positions pos.. . mode 0 commits every row; mode 1
 // (verify) leaves recurrent state, conv/PLE history and pos untouched until commit(j).
 std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms,
-                                     std::vector<float>* logits_out, std::map<std::string, double>* profile) {
+                                     std::vector<float>* logits_out, std::map<std::string, double>* profile, Output output) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: 1..512 rows (verify: 16)");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
@@ -981,7 +981,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   begin(rc, profile);
   const bool lp_full0 = lp_full;
   if (logits_out) lp_full = true;  // the caller reads every logit
-  const uint32_t MH = encode_trunk(rc, M, mode, p0);
+  const uint32_t MH = encode_trunk(rc, M, mode, p0, output);
   lp_full = lp_full0;
   vis_rows = 0;
   const double ms = finish(rc, profile);
@@ -1002,13 +1002,13 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
     memcpy(logits_out->data(), logits.contents, size_t(MH) * vocab * 4);
   }
   std::vector<uint32_t> out(MH);
-  memcpy(out.data(), amax_i.contents, MH * 4);
+  if (MH) memcpy(out.data(), amax_i.contents, MH * 4);
   return out;
 }
 
 // Embedding -> layers -> head for M rows at p0 (ids, rope, n-gram rows already in place).
 // Returns the number of logit rows (1 for prefill chunks).
-uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
+uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output) {
   EmbArgs ea{M, H, HC};
   id<MTLComputeCommandEncoder> e = rc.op("embed");
   [e setComputePipelineState:k_embed];
@@ -1043,12 +1043,13 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
     encode_hc_pre(rc, mix_norm, M, pending, moe_o);
     copy(rc, h, 0, h_tgt, 0, M, H * HC);
     pending = 0;
-    if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
+    if (output == Output::PrefillState) MH = 0;
+    else if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
       copy(rc, h_tgt, M - 1, h, 0, 1, H * HC);
       MH = 1;
     }
   }
-  encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
+  if (MH) encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
   if (dec(M)) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
   if (has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0) {
     struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
@@ -1059,6 +1060,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
     [e setBytes:&ta length:sizeof ta atIndex:2];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
+  if (output != Output::Tokens) copy(rc, h_tgt, M - 1, h_last_row, 0, 1, H * HC);
   return MH;
 }
 
@@ -2521,15 +2523,12 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ tab->rows_frag(*hist2, m2, out->data()); });
     }
     double ms;
-    last = forward(c, 0, &ms).back();
+    // Every non-final chunk has a known successor, including shifted MTP input.
+    // Small decode tiles still need the mixer to materialize the final streams.
+    auto out = forward(c, 0, &ms, nullptr, nullptr,
+                       i2 == toks.size() ? Output::PrefillLast : Output::PrefillState);
+    if (i2 == toks.size()) last = out.back();
     if (st) st->prefill_ms += ms;
-    {
-      Rec rc;
-      begin(rc, nullptr);
-      state_fence(rc);
-      copy(rc, h_tgt, uint32_t(c.size()) - 1, h_last_row, 0, 1, H * HC);
-      finish(rc, nullptr);
-    }
     if (with_mtp) {
       if (has_df2) {
         if (i + c.size() + df2_window >= toks.size()) {
