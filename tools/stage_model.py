@@ -22,13 +22,21 @@ SUB = 1.06       # mm2's per-simdgroup sub-streams vs one interleaved stream (hw
 T_SC = 1.8       # mm2 scale loads + epilogue per call (mmlad gdn.in: 27.15 lab - 23.1 stage - 1.5 sub-streams - 0.7 reduce)
 TGRED = {1: 0.0, 2: 0.7, 4: 1.35, 8: 2.6, 16: 5.0}  # threadgroup-memory reduce by simdgroups (hwprobe tgred)
 JOIN0, JOINF = 1.1, 0.03                             # split-K join: flat + per extra split (hwprobe join)
-# measured per call (us, barrier included), Prime M=1 ctx 1K, release v2026.12.10, in-situ A/B (no lab constant yet)
-SMALL = {"hc_pre": 5.1, "route": 10.5, "gdn": 11.7, "attn_prep": 23.0, "attn_rows": 23.0, "attn_merge": 23.0}
+# measured per call (us, barrier included) on main d671c80, Prime M=1 ctx 1K: each op's `prof` time / its calls, minus the
+# 2.45 us per dispatch that profiling's one-pass-per-op adds ((profiled sum - unprofiled step) / dispatches)
+SMALL = {"argmax": 70.6, "attn_merge": 17.8, "attn_prep": 6.2, "attn_rows": 43.1, "copy": 0.6, "df2.tap": 3.8, "embed": 3.6,
+         "gdn": 11.0, "hc_pre": 8.0, "lm.gather": 4.6, "lm.scatter": 1.6, "lm.select": 12.2, "ple_conv": 5.6,
+         "ple_gate": 50.6, "route": 6.7}
 # measured per added row per step (us), from prof at M=1 and M=16 on main d671c80 (Prime, ctx 1K), scaled from profiled to
 # unprofiled time; "experts (beyond bytes)" is the routed-expert growth left after the bytes the model already counts
 ROW_US = {"gdn": 53.8, "attn_rows": 51.5, "attn_blocks": 4.1, "route": 19.2, "hc_pre": 10.9, "lm.select": 5.0,
           "mm.dn": 29.0, "mm.up": 16.8, "mm.out": 10.3, "mm.moe.in": 10.2, "mm.moe.sdown": 8.4, "mm.in": 8.4,
           "experts (beyond bytes)": 111.9}
+# fused epilogues the engine runs on these ops (mmlad MMLAD_EPI, cold, us per call over plain mm2): HC down silu(y/HC)
+# frag (EPI 1), HC up stream mix (EPI 2)
+EPI_US = {"mm.dn": 0.53, "mm.up": 0.98}
+# ride-along weight prefetch (DANKATTN_RIDE, on by default on big GPUs): measured step saving, Prime M=1 ctx 1K, main d671c80
+RIDE_MS = -0.194
 KSET = {256, 320, 512, 640, 1024, 2048, 2560, 4096, 6144, 8192, 10240}
 
 
@@ -69,7 +77,7 @@ def model(path):
     terms = collections.OrderedDict((k, 0.0) for k in (
         "dependency (barriers)", "issue (no barrier)", "first touch", "bytes at 1.19 TB/s", "sub-streams",
         "scales + epilogue", "threadgroup reduce", "split-K join", "other ops (measured, beyond floor)",
-        "row-dependent (measured)"))
+        "fused epilogues", "ride-along prefetch (measured)", "row-dependent (measured)"))
     unresolved = collections.Counter()
     layer, stages, wbytes = -1, 0, 0.0
     for r in rows:
@@ -98,9 +106,11 @@ def model(path):
             terms["threadgroup reduce"] += TGRED.get(sgs, 0.0)
             if not grouped and gy > 1:
                 terms["split-K join"] += JOIN0 + JOINF * (gy - 1)
+            terms["fused epilogues"] += EPI_US.get(op, 0.0)
         elif op in SMALL:
             terms["other ops (measured, beyond floor)"] += max(0.0, SMALL[op] - T_DEP)
     terms["row-dependent (measured)"] = (int(head["M"]) - 1) * sum(ROW_US.values())
+    terms["ride-along prefetch (measured)"] = RIDE_MS * 1000
     measured = head["step_ms"] - 40 * T_DEP / 1000  # the dump's timed steps include its 40 copy stages
     return head, stages, wbytes, sum(terms.values()) / 1000, measured, terms, unresolved
 
