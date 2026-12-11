@@ -24,6 +24,11 @@ TGRED = {1: 0.0, 2: 0.7, 4: 1.35, 8: 2.6, 16: 5.0}  # threadgroup-memory reduce 
 JOIN0, JOINF = 1.1, 0.03                             # split-K join: flat + per extra split (hwprobe join)
 # measured per call (us, barrier included), Prime M=1 ctx 1K, release v2026.12.10, in-situ A/B (no lab constant yet)
 SMALL = {"hc_pre": 5.1, "route": 10.5, "gdn": 11.7, "attn_prep": 23.0, "attn_rows": 23.0, "attn_merge": 23.0}
+# measured per added row per step (us), from prof at M=1 and M=16 on main d671c80 (Prime, ctx 1K), scaled from profiled to
+# unprofiled time; "experts (beyond bytes)" is the routed-expert growth left after the bytes the model already counts
+ROW_US = {"gdn": 53.8, "attn_rows": 51.5, "attn_blocks": 4.1, "route": 19.2, "hc_pre": 10.9, "lm.select": 5.0,
+          "mm.dn": 29.0, "mm.up": 16.8, "mm.out": 10.3, "mm.moe.in": 10.2, "mm.moe.sdown": 8.4, "mm.in": 8.4,
+          "experts (beyond bytes)": 111.9}
 KSET = {256, 320, 512, 640, 1024, 2048, 2560, 4096, 6144, 8192, 10240}
 
 
@@ -63,7 +68,8 @@ def model(path):
     head, ns, rows = load(path)
     terms = collections.OrderedDict((k, 0.0) for k in (
         "dependency (barriers)", "issue (no barrier)", "first touch", "bytes at 1.19 TB/s", "sub-streams",
-        "scales + epilogue", "threadgroup reduce", "split-K join", "other ops (measured, beyond floor)"))
+        "scales + epilogue", "threadgroup reduce", "split-K join", "other ops (measured, beyond floor)",
+        "row-dependent (measured)"))
     unresolved = collections.Counter()
     layer, stages, wbytes = -1, 0, 0.0
     for r in rows:
@@ -94,6 +100,7 @@ def model(path):
                 terms["split-K join"] += JOIN0 + JOINF * (gy - 1)
         elif op in SMALL:
             terms["other ops (measured, beyond floor)"] += max(0.0, SMALL[op] - T_DEP)
+    terms["row-dependent (measured)"] = (int(head["M"]) - 1) * sum(ROW_US.values())
     measured = head["step_ms"] - 40 * T_DEP / 1000  # the dump's timed steps include its 40 copy stages
     return head, stages, wbytes, sum(terms.values()) / 1000, measured, terms, unresolved
 

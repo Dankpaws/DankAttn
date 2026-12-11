@@ -11,7 +11,7 @@ with the tools below.
 | Tool | What it measures |
 |---|---|
 | `build/hwprobe <test>` (`bench/hwprobe.mm`) | Dispatch and barrier costs, memory latency per level, bandwidth vs threads and transfer size, atomics, threadgroup barriers and reduces, split-K joins, two-queue overlap, access patterns, CPU↔GPU memory interference |
-| `build/mmlad` (`bench/mmlad.mm`) | The real `mm2` kernel on real shapes at M=1, cold and hot, with pieces removed by source substitution, and swept over PF and (sgs, ksplit) |
+| `build/mmlad` (`bench/mmlad.mm`) | The real `mm2` kernel on real shapes, cold and hot, with pieces removed by source substitution, and swept over PF and (sgs, ksplit). `MMLAD_M` rows, `MMLAD_SPAN_GB` spreads the weight copies over a larger virtual span, `MMLAD_SHAPES` filters, `MMLAD_QUICK=1` runs the engine split only |
 | `build/cpuload <threads> read\|trickle\|spin <s>` | Background CPU memory traffic, to price CPU work that runs during inference |
 | `DANKATTN_AUDIT=1 build/dankattn <pack> sdump <ids> [M] [ctx]` | One decode step's stage graph: every dispatch's op, kernel, barrier, grid, threads and declared weight bytes (CSV) |
 | `tools/stage_model.py <sdump.csv>` | The step predicted from the constants below, per mechanism, next to the measured step |
@@ -78,9 +78,29 @@ this machine: lab chains miss the in-engine neighbourhood (see "What's not expla
 The same model predicts the W4 pack (1.15 GB fewer bytes) at 6.86 ms against 7.97 measured: the residual is 1.10 ms on
 both packs (+1.107 Prime, +1.103 W4).
 
+## Rows (verify width)
+
+Per added row of a decode/verify step, measured with `prof` at M=1 and M=16 (main `d671c80`, Prime, ctx 1K, unprofiled
+time): routed experts beyond the extra bytes the model already counts 112 µs, GDN 54, attention 56, `route` 19, `hc_pre` 11,
+dense matmuls 8–29 each, lm select 5. In the lab, dense `mm2` calls cost the same at 4 rows as at 1; at 16 rows `gdn.in` adds
+3.5%, `out` 12%, and `hc.dn` (16-way split-K) 40%.
+
+With these as a measured term, the model on `sdump`s of main `d671c80` (ctx 1K):
+
+| Case | Predicted ms | Measured ms | Residual |
+|---|---:|---:|---:|
+| Prime M=1 | 8.14 | 8.96 | +0.81 |
+| Prime M=4 (held out) | 10.72 | 11.31 | +0.59 |
+| Prime M=8 (held out) | 13.32 | 13.92 | +0.60 |
+| Prime M=16 | 17.13 | 17.61 | +0.47 |
+| W4 M=1 (held out) | 6.86 | 7.66 | +0.80 |
+
 ## What's not explained yet
 
-- **~2.6 µs per matmul inside the engine.** The ~1.1 ms residual above doesn't depend on the pack, and appears as the gap
-  between the same `mm2` call in a lab chain and in the engine.
-- **Row-dependent costs.** At 4 and 16 rows the model under-predicts by 15% and 30%: matrix work becomes visible once rows
-  multiply, and `route`, attention and sampling grow with rows.
+- **A ~0.5–1.1 ms term inside the engine**, nearly the same on both packs and at every row count. It shows as the gap between
+  the same `mm2` call in a lab chain and in the engine (~2.6 µs per call on v2026.12.10). Address translation is ruled out:
+  the same weights spread over 1.5, 8 or 40 GB of virtual span cost the same (`MMLAD_SPAN_GB`), because a weight stream uses
+  every byte of the 16 KB pages it touches. Next suspect: activations and scales freshly written by another dispatch, which the
+  lab keeps hot.
+- The `SMALL` per-call costs in `tools/stage_model.py` were measured on v2026.12.10. Main has a cheaper `route` and attention
+  since #31, so they overstate those ops by ~0.3 ms, and the M=1 residual on main is ~0.3 ms smaller than the true one.
