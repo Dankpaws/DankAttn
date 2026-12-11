@@ -146,6 +146,7 @@ struct DankSampleArgs {
   float min_p;     // > 0
   uint s0, s1;     // seed lo/hi
   uint pos;        // token position
+  uint selected;   // < V: logprobs for the token already sampled by the model
 };
 
 struct DankSampleOut {
@@ -244,7 +245,8 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
   uint chosen = sh_i[0];
 
   // Pass 2: temperature + min_p / top_k / top_p + deterministic Gumbel-max sampling.
-  if (a.temp > 0.0f && isfinite(max_l)) {
+  if (a.selected < a.V) chosen = a.selected;
+  else if (a.temp > 0.0f && isfinite(max_l)) {
     const float it = 1.0f / a.temp;
     const float M_ = max_l * it;
     const float lmin = (a.min_p > 0.0f) ? log(a.min_p) : -1e30f;

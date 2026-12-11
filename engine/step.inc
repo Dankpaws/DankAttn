@@ -725,9 +725,9 @@ void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, 
   const bool sampled = per_row || (!lane_rows && temp > 0.0f);  // sampled tokens overwrite the argmax
   if (per_row && row_samp.size() < M) mtl::die("encode_head: row_samp has fewer rows than the step");
   // row r predicts position p0 + r + 1
-  struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
+  SampleArgs sa{
       M, head ? head->N : lm_head.N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), p0 + 1,
-      mapped ? 1u : 0u, per_row ? 1u : 0u};
+      mapped ? 1u : 0u, per_row ? 1u : 0u, min_p};
   const void* rs = per_row ? (const void*)row_samp.data() : (const void*)&sa;
   const size_t rs_len = per_row ? row_samp.size() * sizeof(RowSamp) : sizeof sa;
   id<MTLComputeCommandEncoder> e;
@@ -1473,7 +1473,7 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
     for (auto& ln : jl)
       for (uint32_t r = 0; r < ln.M; r++)
         row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 1});
+                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 1, ln.m->min_p});
   pre_frag_M = 0;
   Rec rc;
   begin(rc, profile);
@@ -2474,9 +2474,9 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   [e setBytes:&ga length:sizeof ga atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   if (temp > 0.0f) {
-    struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
+    SampleArgs sa{
         gamma, head->N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), df2_ctx_pos + 1u,
-        mapped ? 1u : 0u, 0u};
+        mapped ? 1u : 0u, 0u, min_p};
     encode_sample(rc, "df2.sample", logits, amax_i, &sa, sizeof sa, mapped ? sub_ids.b : logits, mapped ? sub_ids.off : 0,
                   &sa, sizeof sa, gamma, sa.N);
   }
@@ -2527,7 +2527,10 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     // Small decode tiles still need the mixer to materialize the final streams.
     auto out = forward(c, 0, &ms, nullptr, nullptr,
                        i2 == toks.size() ? Output::PrefillLast : Output::PrefillState);
-    if (i2 == toks.size()) last = out.back();
+    if (i2 == toks.size()) {
+      last = out.back();
+      last_feed_row = uint32_t(out.size() - 1);
+    }
     if (st) st->prefill_ms += ms;
     if (with_mtp) {
       if (has_df2) {
@@ -2658,7 +2661,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // exact speculation: the prompt's last token is the first anchor (fed by the first verify), so even the
   // first reply token is sampled by the hook under its mask
   uint32_t x = 0;
-  if (xh) {
+  if (xh && !xh->observe) {
     if (suffix.empty()) mtl::die("generate: empty suffix");
     if (suffix.size() > 1) feed(std::vector<uint32_t>(suffix.begin(), suffix.end() - 1), spec, st);
     x = suffix.back();
@@ -2671,7 +2674,12 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count(), st ? st->prefill_ms : 0.0,
             t_host - th_0, t_encode - te_0);
   uint32_t n = 0;
-  if (!xh && (!cb(x) || ++n >= max_new)) return n;
+  if (xh && xh->observe) {
+    // DFlash2 commits hidden states without touching the target logits.
+    xh->sample(logits, size_t(last_feed_row) * vocab * sizeof(float), nullptr, pos, 0);
+    xh->lp(0, x);
+  }
+  if ((!xh || xh->observe) && (!cb(x) || ++n >= max_new)) return n;
   if (!spec) {
     while (n < max_new) {
       double ms;
@@ -3572,7 +3580,7 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
     for (auto& ln : jl)
       for (uint32_t r = 0; r < ln.M; r++)
         row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 2});
+                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 2, ln.m->min_p});
   lane_rows = true;
   encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, M, pending, jl[0].p0 + 1, has_draft_head ? &mtp_head : nullptr);
   lane_rows = false;

@@ -1,0 +1,101 @@
+"""Run against a built Qwen engine and pack. No HTTP service or tokenizer required."""
+import argparse
+import os
+from pathlib import Path
+import signal
+import struct
+import subprocess
+import time
+
+
+def words(*values):
+    return struct.pack(f"<{len(values)}I", *values)
+
+
+def request(rid, i, flags, temp=1., minimum=0., k=20, n=32):
+    ids = [1200 + i * 80 + j for j in range(64)]
+    packet = words(0x5355504F, rid, len(ids), *ids, n, flags, 0)
+    packet += struct.pack("<ffIQ", temp, .95, k, 42 + i)
+    if flags & 2:
+        packet += words(55, 2, i)
+    if flags & 16:
+        packet += struct.pack("<f", minimum)
+    if flags & 128:
+        packet += words(2)
+    if flags & 256:
+        packet += struct.pack("<fffI", .15, .2, 1.1, 0)
+    if flags & 64:
+        mask = words(0x4B4D504F, rid, 4, 110, 111, 112, 113)
+        packet += mask + words(0x4646504F, rid, 2, 400, 401) + mask * (n - 3)
+    return packet
+
+
+def run(args, pool, cases):
+    env = dict(os.environ, DANKATTN_POOL=str(int(pool)), DANKATTN_LANES="4" if pool else "0",
+               DANKATTN_SLOT_KEEP="0", DANKATTN_SLOT_PROTECT_S="999999", DANKATTN_WARM="0", DANKATTN_PCACHE="0")
+    proc = subprocess.Popen([args.engine, args.pack, "serve", "8192"], env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def read(fmt):
+        return struct.unpack("<" + fmt, proc.stdout.read(struct.calcsize("<" + fmt)))
+
+    try:
+        assert read("II") == (0, 0xFFFFFFFD)
+        for batch, rows in enumerate(cases):
+            ids = [batch * 10 + j + 1 for j in range(len(rows))]
+            results = {rid: [[], [], None] for rid in ids}
+            start = time.monotonic()
+            proc.stdin.write(b"".join(request(rid, *row) for rid, row in zip(ids, rows)))
+            proc.stdin.flush()
+            left = len(ids)
+            while left:
+                rid, t = read("II")
+                tokens, lps, _ = results[rid]
+                if t == 0xFFFFFFFF:
+                    read("6I2f")
+                    left -= 1
+                elif t == 0xFFFFFFFE:
+                    results[rid][2] = proc.stdout.read(read("I")[0]).decode()
+                    left -= 1
+                elif t == 0xFFFFFFFB:
+                    token, lp, count = read("IfI")
+                    lps.append((token, lp, proc.stdout.read(count * 8)))
+                elif t == 0xFFFFFFF8:
+                    read("3I")
+                else:
+                    assert t < 0xFFFFFF00, hex(t)
+                    tokens.append(t)
+            print("pool", pool, "batch", batch, "seconds", round(time.monotonic() - start, 3), flush=True)
+            yield list(results.values())
+    finally:
+        proc.stdin.close()
+        if proc.wait(timeout=30):
+            raise RuntimeError("engine exited unsuccessfully")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("engine", type=Path)
+    parser.add_argument("pack", type=Path)
+    args = parser.parse_args()
+    signal.alarm(600)
+    rows = [(0, 64), (1, 128), (2, 256), (3, 16, 1., .25)]
+    solo = list(run(args, False, [[r] for r in rows] + [
+        [(3, 0, 0.)], [(3, 16, 1., 1.)], [(3, 144, 1., .25)], [(3, 17, 1., .25)], [(3, 145, 1., .25)]]))
+    ref = [s[0] for s in solo[:4]]
+    assert all(len(tokens) == 32 and not err for tokens, _, err in ref)
+    assert ref[0][0][1:3] == [400, 401] and len(ref[1][1]) == 32
+    assert solo[4][0][0] == solo[5][0][0], "min_p=1 differs from greedy"
+    assert solo[6][0][0] == solo[7][0][0] == solo[8][0][0] == ref[3][0], "min_p differs with logprobs/spec"
+    batches = list(run(args, True, [rows, rows, rows, [(0, 258), (1, 2)]]))
+    for results in batches[:3]:
+        for j, (a, b) in enumerate(zip(results, ref)):
+            if a != b:
+                print("lane", j, "tokens", a[0], b[0], "lp count", len(a[1]), len(b[1]))
+        assert results == ref, "joint and solo token/logprob mismatch"
+    assert all(r[2] and "full sampling" in r[2] for r in batches[-1])
+    print("PASS")
+
+
+if __name__ == "__main__":
+    main()

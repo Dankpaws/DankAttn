@@ -149,14 +149,20 @@ struct Think {
   }
 };
 
-// The fast sampler only represents top-k up to 64 and has no min-p filter.
+// The fast sampler only represents top-k up to 64.
 static bool needs_full_sampler(const Req& q) {
-  return (q.flags & EXACT_FLAGS) || q.min_p > 0 || q.top_k > 64;
+  return (q.flags & EXACT_FLAGS) || q.top_k > 64;
+}
+
+// Reporting probabilities must not replace the model's seeded sampler.
+static bool observe_only(const Req& q) {
+  return (q.flags & EXACT_FLAGS) == 128u && q.top_k <= 64;
 }
 
 void set_sampling(qwen::Model& m, const Req& q) {
   m.temp = q.temp;
   m.top_p = q.top_p;
+  m.min_p = std::max(0.0f, q.min_p);
   m.top_k = q.top_k ? std::min<uint32_t>(q.top_k, 64) : 64;
   m.sample_seed = q.seed;
   m.stop_ids = q.stops;
@@ -219,7 +225,7 @@ struct ServeHook : qwen::ExactHook {
   const Req& q;
   qwen::Model& m;
   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
-  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; }
+  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; observe = observe_only(q); }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
     return in.pop_ctrl(q.rid, q.cancel, is_ff, ids);
@@ -234,7 +240,8 @@ struct ServeHook : qwen::ExactHook {
     if (lps.size() <= row) lps.resize(row + 1);
     float lp = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
-    const uint32_t t = dankattn::sched::sample_row_exact(q, gpu_sampler(), m.C, lg, off, m.vocab, allow, 0.0f, pos, lp, tops, m.mtl4);
+    const uint32_t t = dankattn::sched::sample_row_exact(q, gpu_sampler(), m.C, lg, off, m.vocab, allow, 0.0f, pos, lp, tops, m.mtl4,
+        observe ? static_cast<const uint32_t*>(m.amax_i.contents)[off / (size_t(m.vocab) * 4)] : UINT32_MAX);
     if (q.flags & 256u) q.seen_counts[t]++;
     lps[row] = {lp, std::move(tops)};
     return t;
@@ -251,7 +258,10 @@ struct ServeHook : qwen::ExactHook {
 uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecStats& st, bool& length) {
   auto& in = inbox_state();
   const auto tp = std::chrono::steady_clock::now();
-  st.reused = prefill_to(m, std::vector<uint32_t>(q.ids.begin(), q.ids.end() - 1), &st);
+  const bool observe = observe_only(q);
+  const std::vector<uint32_t> head(q.ids.begin(), q.ids.end() - 1);
+  st.reused = observe ? resume_to(m, head) : prefill_to(m, head, &st);
+  if (observe) m.feed(std::vector<uint32_t>(q.ids.begin() + m.pos, q.ids.end()), false, &st);
   m.mtp_synced = m.df2_synced = false;
   st.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
   uint32_t n = 0;
@@ -280,14 +290,15 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
     return 0;
   };
   double ms = 0;
-  m.step({q.ids.back()}, &ms);
+  if (!observe) m.step({q.ids.back()}, &ms);
   st.verify_ms += ms;
-  size_t off = 0;
+  size_t off = observe ? size_t(m.last_feed_row) * m.vocab * 4 : 0;
   for (;;) {
     // m.pos itself: a forced span fed here moves it, and the sample after it is at that position (as Hy4)
     uint32_t tok = 0;
     if (!dankattn::sched::sample_or_jump_forward_gpu(in, q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok,
-                                                     emit, feed_ff, m.mtl4))
+                                                     emit, feed_ff, m.mtl4,
+                                                     observe ? static_cast<const uint32_t*>(m.amax_i.contents)[off / (size_t(m.vocab) * 4)] : UINT32_MAX))
       break;
     const bool stop = emit(tok);
     flush();
@@ -589,6 +600,14 @@ struct Server {
       return;
     }
     if (r->exact) {
+      if (observe_only(*q)) {
+        m.feed(std::vector<uint32_t>(q->ids.begin() + m.pos, q->ids.end()), false, &st);
+        r->pre_ms = float(st.prefill_ms);
+        lane_used[k] = ++tick;
+        if (exact_sample_and_emit(*r, size_t(m.last_feed_row) * m.vocab * 4)) runs.push_back(std::move(r));
+        else finish_run(*r);
+        return;
+      }
       if (m.pos < head.size()) m.feed(std::vector<uint32_t>(head.begin() + m.pos, head.end()), false, &st);
       m.mtp_synced = m.df2_synced = false;
       double gms = 0;
@@ -607,8 +626,7 @@ struct Server {
       memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
       m.spec_level = 0;
     } else {
-      if (m.pos < head.size()) m.feed(std::vector<uint32_t>(head.begin() + m.pos, head.end()), false, &st);
-      r->x = m.feed({q->ids.back()}, false, &st);
+      r->x = m.feed(std::vector<uint32_t>(q->ids.begin() + m.pos, q->ids.end()), false, &st);
     }
     r->pre_ms = float(st.prefill_ms);
     lane_used[k] = ++tick;
@@ -623,8 +641,10 @@ struct Server {
   }
   // Sample the current logits row on an exact (constrained/logprobs/penalties) pool lane and emit it.
   // Returns true while the run remains active, false when finished/cancelled.
-  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0) {
+  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0, uint32_t selected = UINT32_MAX) {
     qwen::Model& m = *lanes[r.lane];
+    if (observe_only(*r.q) && selected == UINT32_MAX)
+      selected = static_cast<const uint32_t*>(m.amax_i.contents)[logits_off / (size_t(m.vocab) * 4)];
     auto emit_e = [&](uint32_t t) -> bool {
       {
         std::lock_guard<std::mutex> g(out_mu);
@@ -651,7 +671,7 @@ struct Server {
     uint32_t tok = 0;
     const bool sampled = dankattn::sched::sample_or_jump_forward_gpu(
         inbox_state(), *r.q, gpu_sampler(), m.C, m.logits, logits_off,
-        m.vocab, 0.0f, m.pos, tok, emit_e, feed_ff, m.mtl4);
+        m.vocab, 0.0f, m.pos, tok, emit_e, feed_ff, m.mtl4, selected);
     if (!pending.empty()) memcpy(next, pending.data(), pending.size());
     if (!sampled) {
       std::lock_guard<std::mutex> g(out_mu);
@@ -683,12 +703,14 @@ struct Server {
         ++r.steps;
       }
       auto& driver = *active.front();  // an exact lane always has lp_full set
-      if (count == 1) driver.step(tokens.front());
-      else driver.forward_lanes(active, tokens, 0);
+      std::vector<std::vector<uint32_t>> choices;
+      if (count == 1) choices.push_back(driver.step(tokens.front()));
+      else choices = driver.forward_lanes(active, tokens, 0);
       const size_t stride = size_t(driver.vocab) * sizeof(float);
       for (size_t j = 0; j < count; ++j) {
         const size_t i = indices[start + j];
-        if (!exact_sample_and_emit(*runs[i], j * stride, (count - j - 1) * stride)) done.push_back(i);
+        if (!exact_sample_and_emit(*runs[i], j * stride, (count - j - 1) * stride,
+                                   observe_only(*runs[i]->q) ? choices[j][0] : UINT32_MAX)) done.push_back(i);
       }
     }
     for (auto it = done.rbegin(); it != done.rend(); ++it) {
@@ -732,6 +754,15 @@ struct Server {
     qwen::Model& m = *lanes[r.lane];
     set_sampling(m, *r.q);
     qwen::SpecStats st;
+    if (r.exact && !r.prefilling() && observe_only(*r.q)) {
+      m.feed(chunk, false, &st);
+      r.pre_ms += float(st.prefill_ms);
+      if (!exact_sample_and_emit(r, size_t(m.last_feed_row) * m.vocab * 4)) {
+        finish_run(r);
+        runs.erase(it);
+      }
+      return;
+    }
     if (r.exact && !r.prefilling()) {
       if (chunk.size() > 1) m.feed(std::vector<uint32_t>(chunk.begin(), chunk.end() - 1), false, &st);
       m.mtp_synced = m.df2_synced = false;
@@ -1056,7 +1087,7 @@ struct Server {
     for (uint32_t k = 0; k < N; k++) {
       const Req& q = *g[k];
       if (needs_full_sampler(q)) {
-        refuse("full sampling (grammar, logprobs, penalties, min_p or top_k > 64) requires independent requests");
+        refuse("full sampling (grammar, logprobs, penalties or top_k > 64) requires independent requests");
         return;
       }
       if (q.ids.empty() || !q.max_new) { refuse("member " + std::to_string(k) + " has an empty prompt or max_tokens 0"); return; }

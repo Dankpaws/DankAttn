@@ -75,6 +75,7 @@ struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of C
 // drafts as usual, but every verify row is re-sampled by the caller's exact sampler under the request's
 // token mask, and drafts are kept while they equal those samples. Implemented by serve.inc.
 struct ExactHook {
+  bool observe = false;  // report logprobs without changing the native sample
   bool constrained = false;  // masks come from the front end (OPMK / OPFF / OPSM)
   virtual ~ExactHook() = default;
   // the control message for the token after the current anchor: a mask (empty: any token) or, is_ff,
@@ -408,13 +409,19 @@ struct Model {
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;
   // sampling (temp <= 0: greedy)
-  float temp = 0.0f, top_p = 1.0f;
+  float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
   bool tol_off = false;  // this request asked for exact acceptance (request flags & 8): DANKATTN_TOL does not apply
   uint32_t top_k = 20;
   uint64_t sample_seed = 0;
   // joint steps: each row sampled with its own lane's settings and position (forward_lanes fills this
   // while it encodes, and only when some lane samples; layout matches RowSamp in ops.metal)
-  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; };
+  struct SampleArgs {
+    uint32_t M, N;
+    float temp, top_p;
+    uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row;
+    float min_p;
+  };
+  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; float min_p; };
   std::vector<RowSamp> row_samp;
   bool lane_rows = false;  // a forward_lanes step is being encoded: sampling comes from row_samp only
   id<MTLComputePipelineState> k_sample;
@@ -526,6 +533,7 @@ struct Model {
   void encode_attn_lanes_b(Rec& rc, Layer& l, size_t li);
   std::vector<uint32_t> mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
                                     double* gpu_ms = nullptr);
+  uint32_t last_feed_row = 0;  // final logits row before any native MTP pass
   uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr);
   ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
   // Optional cooperative yield hooks called between generate() rounds when the GPU is idle,

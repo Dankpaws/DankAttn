@@ -1226,8 +1226,9 @@ struct SampleArgs {
   uint pos0;             // position predicted by row 0 (row r predicts pos0 + r)
   uint mapped;           // logits index i is token idmap[i] (restricted draft head)
   uint per_row;          // settings and position per row from RowSamp[row] (joint steps); temp <= 0 keeps argmax
+  float min_p;
 };
-struct RowSamp { float temp, top_p; uint top_k, seed_lo, seed_hi, pos; };
+struct RowSamp { float temp, top_p; uint top_k, seed_lo, seed_hi, pos; float min_p; };
 
 static inline ulong mix64(ulong v) {
   v += 0x9E3779B97F4A7C15ul;
@@ -1236,6 +1237,46 @@ static inline ulong mix64(ulong v) {
   return v ^ (v >> 31);
 }
 // fkey(float) lives in sampling.metal included above.
+
+static inline uint choose_candidate(constant SampleArgs& a, constant RowSamp* rs, uint row,
+                                    device const uint* idmap, threadgroup uint* cand_i, threadgroup float* cand_v,
+                                    uint K, float temp, float top_p, uint seed_lo, uint seed_hi, uint pos) {
+  uint n = K;
+  // sort by logit desc, ties by index asc (insertion; n <= 64)
+  for (uint i = 1; i < n; i++)
+    for (uint j = i; j > 0 && (cand_v[j] > cand_v[j - 1] || (cand_v[j] == cand_v[j - 1] && cand_i[j] < cand_i[j - 1])); j--) {
+      float tv = cand_v[j]; cand_v[j] = cand_v[j - 1]; cand_v[j - 1] = tv;
+      uint ti = cand_i[j]; cand_i[j] = cand_i[j - 1]; cand_i[j - 1] = ti;
+    }
+  const float mx = cand_v[0] / temp;
+  const float min_p = a.per_row ? rs[row].min_p : a.min_p;
+  if (min_p > 0.0f) {
+    const float threshold = mx + log(min_p);
+    while (n > 1 && cand_v[n - 1] / temp < threshold) --n;
+  }
+  float den = 0.0f;
+  for (uint i = 0; i < n; i++) den += exp(cand_v[i] / temp - mx);
+  float cum = 0.0f;
+  uint keep = n;
+  for (uint i = 0; i < n; i++) {
+    cum += exp(cand_v[i] / temp - mx) / den;
+    if (cum >= top_p) { keep = i + 1; break; }
+  }
+  const ulong seed = (ulong(seed_hi) << 32) | seed_lo;
+  const ulong p = pos;
+  float best = -INFINITY;
+  uint bi = cand_i[0];
+  for (uint i = 0; i < keep; i++) {
+    const uint tokid = a.mapped ? idmap[cand_i[i]] : cand_i[i];
+    const ulong h = mix64(seed ^ mix64(p * 0x9E3779B97F4A7C15ul ^ (ulong(tokid) << 1)));
+    // 23 bits: x + 0.5 is exact, so u stays inside (0, 1) (24 bits rounded 2^24 - 0.5 up to u = 1, g = +inf)
+    const float u = (float((h >> 41) & 0x7FFFFFul) + 0.5f) / 8388608.0f;
+    const float g = -log(-log(u));
+    const float sc = cand_v[i] / temp + g;
+    if (sc > best) { best = sc; bi = cand_i[i]; }
+  }
+  return bi;
+}
 
 kernel void sample_rows(device const float* lg [[buffer(0)]], device uint* out [[buffer(1)]],
                         constant SampleArgs& a [[buffer(2)]], device const uint* idmap [[buffer(3)]],
@@ -1314,36 +1355,7 @@ kernel void sample_rows(device const float* lg [[buffer(0)]], device uint* out [
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
-    const uint n = K;
-    // sort by logit desc, ties by index asc (insertion; n <= 64)
-    for (uint i = 1; i < n; i++)
-      for (uint j = i; j > 0 && (cand_v[j] > cand_v[j - 1] || (cand_v[j] == cand_v[j - 1] && cand_i[j] < cand_i[j - 1])); j--) {
-        float tv = cand_v[j]; cand_v[j] = cand_v[j - 1]; cand_v[j - 1] = tv;
-        uint ti = cand_i[j]; cand_i[j] = cand_i[j - 1]; cand_i[j - 1] = ti;
-      }
-    const float mx = cand_v[0] / temp;
-    float den = 0.0f;
-    for (uint i = 0; i < n; i++) den += exp(cand_v[i] / temp - mx);
-    float cum = 0.0f;
-    uint keep = n;
-    for (uint i = 0; i < n; i++) {
-      cum += exp(cand_v[i] / temp - mx) / den;
-      if (cum >= top_p) { keep = i + 1; break; }
-    }
-    const ulong seed = (ulong(seed_hi) << 32) | seed_lo;
-    const ulong p = pos;
-    float best = -INFINITY;
-    uint bi = cand_i[0];
-    for (uint i = 0; i < keep; i++) {
-      const uint tokid = a.mapped ? idmap[cand_i[i]] : cand_i[i];
-      const ulong h = mix64(seed ^ mix64(p * 0x9E3779B97F4A7C15ul ^ (ulong(tokid) << 1)));
-      // 23 bits: x + 0.5 is exact, so u stays inside (0, 1) (24 bits rounded 2^24 - 0.5 up to u = 1, g = +inf)
-      const float u = (float((h >> 41) & 0x7FFFFFul) + 0.5f) / 8388608.0f;
-      const float g = -log(-log(u));
-      const float sc = cand_v[i] / temp + g;
-      if (sc > best) { best = sc; bi = cand_i[i]; }
-    }
-    out[row] = bi;
+    out[row] = choose_candidate(a, rs, row, idmap, cand_i, cand_v, K, temp, top_p, seed_lo, seed_hi, pos);
   }
 }
 
@@ -1467,34 +1479,7 @@ kernel void sample_merge(device const float* lg [[buffer(0)]], device uint* out 
   if (tid < K) { cand_i[tid] = si[tid]; cand_v[tid] = r[si[tid]]; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {  // from here on sample_rows' code
-    const uint n = K;
-    for (uint i = 1; i < n; i++)
-      for (uint j = i; j > 0 && (cand_v[j] > cand_v[j - 1] || (cand_v[j] == cand_v[j - 1] && cand_i[j] < cand_i[j - 1])); j--) {
-        float tv = cand_v[j]; cand_v[j] = cand_v[j - 1]; cand_v[j - 1] = tv;
-        uint ti = cand_i[j]; cand_i[j] = cand_i[j - 1]; cand_i[j - 1] = ti;
-      }
-    const float mx = cand_v[0] / temp;
-    float den = 0.0f;
-    for (uint i = 0; i < n; i++) den += exp(cand_v[i] / temp - mx);
-    float cum = 0.0f;
-    uint keep = n;
-    for (uint i = 0; i < n; i++) {
-      cum += exp(cand_v[i] / temp - mx) / den;
-      if (cum >= top_p) { keep = i + 1; break; }
-    }
-    const ulong seed = (ulong(seed_hi) << 32) | seed_lo;
-    const ulong p = pos;
-    float best = -INFINITY;
-    uint bi = cand_i[0];
-    for (uint i = 0; i < keep; i++) {
-      const uint tokid = a.mapped ? idmap[cand_i[i]] : cand_i[i];
-      const ulong h = mix64(seed ^ mix64(p * 0x9E3779B97F4A7C15ul ^ (ulong(tokid) << 1)));
-      const float u = (float((h >> 41) & 0x7FFFFFul) + 0.5f) / 8388608.0f;
-      const float g = -log(-log(u));
-      const float sc = cand_v[i] / temp + g;
-      if (sc > best) { best = sc; bi = cand_i[i]; }
-    }
-    out[row] = bi;
+    out[row] = choose_candidate(a, rs, row, idmap, cand_i, cand_v, K, temp, top_p, seed_lo, seed_hi, pos);
   }
 }
 
