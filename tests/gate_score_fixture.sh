@@ -16,6 +16,7 @@ case "$2" in
   ptest) echo 'ptest logits bit-identical, continuation identical' ;;
   spec) echo 'spec == (identical)' ;;
   ctest) echo 'ctest continuation identical' ;;
+  pcachetest) echo 'pcachetest turn 2 reused 3119 of 3119 saved — BIT-IDENTICAL' ;;
 esac
 STUB
 chmod +x "$tmp/engine"
