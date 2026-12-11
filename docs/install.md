@@ -64,7 +64,7 @@ Useful commands:
 - `dankattn doctor` — verify chip, RAM, `iogpu.wired_limit_mb`, toolchain, downloaded packs, and auto-sized profiles.
 - `dankattn models` — which models are installed and the profile each gets on this Mac.
 - `dankattn run ~/path/to/pack` — run any DankAttn pack directory; the engine comes from its `manifest.json`. `dankattn pull <org>/<repo>` downloads any pack repo into `models/<repo>`, after which `dankattn run <repo>` works.
-- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model; Qwen4 supports opt-in SSD prefix caching via `DANKATTN_PCACHE=<dir>`.
+- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model. Every model keeps an SSD prefix cache in the engine tree (Qwen4: `pcache_q4/`, up to 40 GB, keeping 15 GB of the disk free); `DANKATTN_PCACHE=<dir>` moves it, `DANKATTN_PCACHE=0` turns it off.
 - `dankattn update` — pull the latest release and rebuild installed binaries (~4 seconds).
 
 ## Requirements
