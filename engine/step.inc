@@ -3620,7 +3620,11 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   static const bool DF2L = !(getenv("DANKATTN_LANE_DF2") && atoi(getenv("DANKATTN_LANE_DF2")) == 0);
   std::vector<bool> use2(NL, false);
   const uint32_t gam = has_df2 ? df2_block - 1u : 0u;
-  for (uint32_t k : live_k) use2[k] = DF2L && gam && lanes[k]->df2_lane_ok();
+  // Each lane drafts in its own drafter pass (~1.1 ms on the M5 Ultra), so past DANKATTN_LANE_DF2_MAX live lanes (default
+  // 4, where every lane still gets a chain of 3) the batched MTP pass is cheaper: 2026-12-11, served 8 streams on 8 lanes
+  // 435 -> 389 tok/s with DFlash2 on every lane, 2 streams 197 -> 257, 4 streams 291 -> 329.
+  static const uint32_t DF2_MAX = getenv("DANKATTN_LANE_DF2_MAX") ? uint32_t(atoi(getenv("DANKATTN_LANE_DF2_MAX"))) : 4u;
+  for (uint32_t k : live_k) use2[k] = DF2L && gam && NA <= DF2_MAX && lanes[k]->df2_lane_ok();
   for (uint32_t k : live_k) {
     uint32_t kk = std::min<uint32_t>(1u << std::min<uint32_t>(lanes[k]->spec_level, 3), MAXD);
     while (kk > 1 && uint64_t(NA) * (kk + 1) > VMAX) kk >>= 1;
