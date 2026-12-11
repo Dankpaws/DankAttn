@@ -76,15 +76,28 @@ int main(int argc, char** argv) {
         {"out", 2048, 4096, 16, 32, 8, 1},      // fp16, 64 TGs x 256
         {"hc.dn", 288, 8192, 16, 32, 4, 16},    // fp16, 9x16 TGs x 128
     };
+    const uint32_t MR = getenv("MMLAD_M") ? uint32_t(atoi(getenv("MMLAD_M"))) : 1u;  // rows (<= 16)
+    const double SPAN = getenv("MMLAD_SPAN_GB") ? atof(getenv("MMLAD_SPAN_GB")) : 0.0;  // > 0: copies spread over this span
+    const char* only = getenv("MMLAD_SHAPES");
+    const bool quick = getenv("MMLAD_QUICK") != nullptr;  // engine split (PF 1, full kernel) only
     std::mt19937 rr(5);
     for (const auto& sh : shapes) {
+      if (only && !strstr(only, sh.nm)) continue;
       const size_t wbytes = sh.wbits == 16 ? size_t(sh.N) * sh.K * 2 : size_t(sh.N) * sh.K * sh.wbits / 8;
       const size_t sbytes = sh.wbits == 16 ? 64 : size_t(sh.N) * (sh.K / sh.gs) * 2;
       const int NW = int(std::max<size_t>(8, std::min<size_t>(400, (size_t(1536) << 20) / wbytes)));
       std::vector<id<MTLBuffer>> Wt(NW), St(NW);
+      std::vector<size_t> Woff(NW, 0);
+      id<MTLBuffer> big = nil;
+      if (SPAN > 0) {  // one large buffer, copy i at offset i * span / NW (16 KB aligned): same bytes, larger virtual span
+        big = C.buf(size_t(SPAN * 1073741824.0));
+        for (int i = 0; i < NW; i++) Woff[i] = (size_t(SPAN * 1073741824.0) / NW) & ~size_t(16383);
+        for (int i = 0; i < NW; i++) Woff[i] *= size_t(i);
+      }
       for (int i = 0; i < NW; i++) {
-        Wt[i] = C.buf(wbytes); St[i] = C.buf(sbytes);
-        uint8_t* w = (uint8_t*)Wt[i].contents;
+        if (big) Wt[i] = big; else Wt[i] = C.buf(wbytes);
+        St[i] = C.buf(sbytes);
+        uint8_t* w = (uint8_t*)Wt[i].contents + Woff[i];
         if (sh.wbits == 16) { __fp16* h = (__fp16*)w; for (size_t j = 0; j < wbytes / 2; j++) h[j] = __fp16(float(int(rr() % 200) - 100) * 1e-4f); }
         else for (size_t j = 0; j < wbytes; j++) w[j] = uint8_t(rr());
         __fp16* sc = (__fp16*)St[i].contents; for (size_t j = 0; j < sbytes / 2; j++) sc[j] = __fp16(0.001f * (1 + rr() % 7));
@@ -93,14 +106,14 @@ int main(int argc, char** argv) {
                     Cb = C.buf(size_t(sh.N / 32) * 4 * 64 + 64), Db = C.buf(1 << 16);
       { __fp16* x = (__fp16*)Xb.contents; for (size_t j = 0; j < size_t(16) * sh.K; j++) x[j] = __fp16(float(int(rr() % 200) - 100) / 100.f); }
       memset(Cb.contents, 0, Cb.length);
-      printf("\nR shape %s N=%u K=%u W%u g%u %.2f MB per call, %d cold copies; engine split sgs %u ksplit %u\n", sh.nm, sh.N, sh.K,
-             sh.wbits, sh.gs, wbytes / 1048576.0, NW, sh.sgs, sh.ks);
+      printf("\nR shape %s N=%u K=%u W%u g%u %.2f MB per call, %d cold copies; engine split sgs %u ksplit %u; M=%u span_gb=%.1f\n", sh.nm,
+             sh.N, sh.K, sh.wbits, sh.gs, wbytes / 1048576.0, NW, sh.sgs, sh.ks, MR, SPAN > 0 ? SPAN : NW * wbytes / 1073741824.0);
       struct Cfg { uint32_t sgs, ks, pf; int abl; };
       std::vector<Cfg> cfgs;
-      for (uint32_t pf : {1u, 2u, 4u}) cfgs.push_back({sh.sgs, sh.ks, pf, 0});
-      for (int abl : {1, 2}) cfgs.push_back({sh.sgs, sh.ks, 1, abl});
+      for (uint32_t pf : {1u, 2u, 4u}) if (!quick || pf == 1) cfgs.push_back({sh.sgs, sh.ks, pf, 0});
+      if (!quick) for (int abl : {1, 2}) cfgs.push_back({sh.sgs, sh.ks, 1, abl});
       const uint32_t KS = sh.K / 32;
-      for (uint32_t sgs : {1u, 2u, 4u, 8u, 16u})
+      if (!quick) for (uint32_t sgs : {1u, 2u, 4u, 8u, 16u})
         for (uint32_t ks : {1u, 2u, 4u, 8u, 16u, 32u}) {
           if (sgs == sh.sgs && ks == sh.ks) continue;
           const uint32_t G = sh.wbits == 16 ? KS : sh.K / sh.gs;  // split unit: k-steps (fp16) or scale groups (W8)
@@ -120,7 +133,7 @@ int main(int argc, char** argv) {
         while (c.sgs * nft < 4 && (sh.N / 32) % (nft * 2) == 0) nft *= 2;
         const uint32_t tgs = sh.N / 32 / nft, tpg = 32 * c.sgs * nft, nks = KS / (c.sgs * c.ks);
         MmArgs a{};
-        a.N = sh.N; a.K = sh.K; a.M = 1; a.ksplit = c.ks; a.sgs = c.sgs; a.xdiv = 1.0f; a.psplit = 16 * sh.N; a.pstride = 16 * sh.N;
+        a.N = sh.N; a.K = sh.K; a.M = MR; a.ksplit = c.ks; a.sgs = c.sgs; a.xdiv = 1.0f; a.psplit = 16 * sh.N; a.pstride = 16 * sh.N;
         auto chain = [&](bool cold, bool emptyk) {
           id<MTLCommandBuffer> cb = [C.q commandBuffer];
           id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
@@ -128,14 +141,14 @@ int main(int argc, char** argv) {
           for (int i = 0; i < NW; i++) {
             if (emptyk) { [e setBuffer:dbuf offset:0 atIndex:0]; }
             else {
-              [e setBuffer:Wt[cold ? i : 0] offset:0 atIndex:0];
+              [e setBuffer:Wt[cold ? i : 0] offset:Woff[cold ? i : 0] atIndex:0];
               [e setBuffer:St[cold ? i : 0] offset:0 atIndex:1];
               [e setBuffer:Xb offset:0 atIndex:2];
               [e setBuffer:Pb offset:0 atIndex:3];
               [e setBuffer:Yb offset:0 atIndex:4];
               [e setBytes:&a length:sizeof a atIndex:5];
               for (int b = 6; b <= 15; b++) [e setBuffer:(b == 8 ? Cb : Db) offset:0 atIndex:b];
-              [e setThreadgroupMemoryLength:(c.sgs > 1 ? size_t(c.sgs) * nft * 32 * 8 * 4 : 16) atIndex:0];
+              [e setThreadgroupMemoryLength:(c.sgs > 1 ? size_t(c.sgs) * nft * 32 * (MR <= 8 ? 8 : 16) * 4 : 16) atIndex:0];
             }
             [e dispatchThreadgroups:MTLSizeMake(tgs, c.ks, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
           }
@@ -149,9 +162,9 @@ int main(int argc, char** argv) {
         for (int r = 0; r < 5; r++) ve.push_back(chain(false, true));
         std::sort(vc.begin(), vc.end()); std::sort(vh.begin(), vh.end()); std::sort(ve.begin(), ve.end());
         const char* an[] = {"full", "noop", "noX"};
-        printf("R mm2 shape=%s abl=%s sgs=%u ksplit=%u nft=%u pf=%u tgs=%u tpg=%u simdgroups=%u ksteps_per_sg=%u inflight_kb=%.0f "
+        printf("R mm2 M=%u span_gb=%.1f shape=%s abl=%s sgs=%u ksplit=%u nft=%u pf=%u tgs=%u tpg=%u simdgroups=%u ksteps_per_sg=%u inflight_kb=%.0f "
                "cold_us=%.2f hot_us=%.2f empty_us=%.2f cold_gbs=%.0f\n",
-               sh.nm, an[c.abl], c.sgs, c.ks, nft, c.pf, tgs * c.ks, tpg, tgs * c.ks * tpg / 32, nks,
+               MR, SPAN > 0 ? SPAN : NW * wbytes / 1073741824.0, sh.nm, an[c.abl], c.sgs, c.ks, nft, c.pf, tgs * c.ks, tpg, tgs * c.ks * tpg / 32, nks,
                double(tgs * c.ks * tpg / 32) * c.pf * (sh.wbits == 16 ? 2048 : 1024) / 1024.0, vc[2], vh[2], ve[2], wbytes / (vc[2] * 1e-6) / 1e9);
         fflush(stdout);
       }
