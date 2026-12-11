@@ -1,0 +1,58 @@
+base-equal.log:dankattn: state buffers 11.6 GiB in 1 slot(s) and 4 lane(s) of 8192 tokens
+base-equal.log:pool=True batch=0 mean=2.2825s last=2.3433s tok/s=54.6 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+base-equal.log:pool=True batch=1 mean=1.7881s last=1.8547s tok/s=69.0 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+base-equal.log:pool=True batch=2 mean=1.7929s last=1.8595s tok/s=68.8 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+base-equal.log:pool=True batch=3 mean=1.7894s last=1.8558s tok/s=69.0 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+base-equal.log:pool=True batch=4 mean=1.8049s last=1.8547s tok/s=69.0 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+candidate-equal.log:dankattn: state buffers 11.6 GiB in 1 slot(s) and 4 lane(s) of 8192 tokens
+candidate-equal.log:pool=True batch=0 mean=1.5789s last=1.6097s tok/s=79.5 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+candidate-equal.log:pool=True batch=1 mean=1.0848s last=1.1158s tok/s=114.7 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+candidate-equal.log:pool=True batch=2 mean=1.0859s last=1.1171s tok/s=114.6 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+candidate-equal.log:pool=True batch=3 mean=1.0849s last=1.1160s tok/s=114.7 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+candidate-equal.log:pool=True batch=4 mean=1.0869s last=1.1083s tok/s=115.5 sha256=4e2e742c283d1d3c12a7de65c0b156fe56aa2dd769c135722a7e901821302074
+work-M1.log:M=1  step 8.714 ms (unprofiled)  sum of ops 10.232 ms (profiled)
+work-M1.log:  hc_pre                    0.858 ms    8.4%
+work-M1.log:M=1  step 8.729 ms (unprofiled)  sum of ops 10.241 ms (profiled)
+work-M1.log:  hc_pre                    0.858 ms    8.4%
+work-M4.log:M=4  step 11.293 ms (unprofiled)  sum of ops 12.814 ms (profiled)
+work-M4.log:  hc_pre                    0.871 ms    6.8%
+work-M4.log:M=4  step 11.247 ms (unprofiled)  sum of ops 12.836 ms (profiled)
+work-M4.log:  hc_pre                    0.869 ms    6.8%
+hc-M1.log:M=1  step 8.605 ms (unprofiled)  sum of ops 10.137 ms (profiled)
+hc-M1.log:  hc_pre                    0.730 ms    7.2%
+hc-M1.log:M=1  step 8.645 ms (unprofiled)  sum of ops 10.177 ms (profiled)
+hc-M1.log:  hc_pre                    0.730 ms    7.2%
+hc-M4.log:M=4  step 11.163 ms (unprofiled)  sum of ops 12.717 ms (profiled)
+hc-M4.log:  hc_pre                    0.742 ms    5.8%
+hc-M4.log:M=4  step 11.187 ms (unprofiled)  sum of ops 12.773 ms (profiled)
+hc-M4.log:  hc_pre                    0.735 ms    5.8%
+work-pf.log:pftest rep 0 (offset 0): 8192 tokens, wall 1078.0 ms (7599 tok/s), GPU 1035.6 ms (7911 tok/s), host prep 30.5 ms, encode 0.9 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest rep 1 (offset 0): 8192 tokens, wall 1047.1 ms (7823 tok/s), GPU 1029.3 ms (7959 tok/s), host prep 14.8 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest rep 2 (offset 0): 8192 tokens, wall 1046.6 ms (7827 tok/s), GPU 1029.7 ms (7956 tok/s), host prep 14.6 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest rep 3 (offset 0): 8192 tokens, wall 1046.7 ms (7826 tok/s), GPU 1029.3 ms (7959 tok/s), host prep 15.0 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest: 8192 tokens x 4 reps, next-token chain d0353000760554c0, buffers 8.48 GiB (MP 4096)
+work-pf.log:pftest rep 0 (offset 0): 8192 tokens, wall 1077.3 ms (7604 tok/s), GPU 1036.2 ms (7906 tok/s), host prep 29.3 ms, encode 0.9 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest rep 1 (offset 0): 8192 tokens, wall 1047.1 ms (7824 tok/s), GPU 1029.8 ms (7955 tok/s), host prep 14.6 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest rep 2 (offset 0): 8192 tokens, wall 1046.9 ms (7825 tok/s), GPU 1029.8 ms (7955 tok/s), host prep 14.6 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest rep 3 (offset 0): 8192 tokens, wall 1046.8 ms (7826 tok/s), GPU 1029.6 ms (7956 tok/s), host prep 15.0 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+work-pf.log:pftest: 8192 tokens x 4 reps, next-token chain d0353000760554c0, buffers 8.48 GiB (MP 4096)
+base-pf.log:pftest rep 0 (offset 0): 8192 tokens, wall 1197.1 ms (6843 tok/s), GPU 1036.8 ms (7901 tok/s), host prep 144.4 ms, encode 1.2 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest rep 1 (offset 0): 8192 tokens, wall 1047.4 ms (7822 tok/s), GPU 1030.3 ms (7951 tok/s), host prep 14.2 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest rep 2 (offset 0): 8192 tokens, wall 1049.7 ms (7804 tok/s), GPU 1031.0 ms (7946 tok/s), host prep 15.4 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest rep 3 (offset 0): 8192 tokens, wall 1049.0 ms (7810 tok/s), GPU 1030.8 ms (7947 tok/s), host prep 15.3 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest: 8192 tokens x 4 reps, next-token chain d0353000760554c0, buffers 8.48 GiB (MP 4096)
+base-pf.log:pftest rep 0 (offset 0): 8192 tokens, wall 1078.9 ms (7593 tok/s), GPU 1036.9 ms (7901 tok/s), host prep 29.5 ms, encode 0.9 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest rep 1 (offset 0): 8192 tokens, wall 1048.5 ms (7813 tok/s), GPU 1030.3 ms (7951 tok/s), host prep 15.3 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest rep 2 (offset 0): 8192 tokens, wall 1048.2 ms (7815 tok/s), GPU 1030.6 ms (7949 tok/s), host prep 14.8 ms, encode 0.5 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest rep 3 (offset 0): 8192 tokens, wall 1049.6 ms (7805 tok/s), GPU 1030.3 ms (7951 tok/s), host prep 16.0 ms, encode 0.6 ms, ngram wait 0.0 ms, next token 24
+base-pf.log:pftest: 8192 tokens x 4 reps, next-token chain d0353000760554c0, buffers 8.48 GiB (MP 4096)
+base-score.log:scored 8192 tokens, GPU 9793.9 ms, logits hash 8ed1952ea6264fcc
+joint-score.log:scored 8192 tokens, GPU 9705.2 ms, logits hash 8ed1952ea6264fcc
+base-wall.log:walltest slot  1 row : wall   8.97 ms  GPU   8.79 ms  host  0.19 ms ( 2.1%)  ops/step 605
+base-wall.log:walltest lanes  1 rows: wall   9.01 ms  GPU   8.80 ms  host  0.21 ms ( 2.3%)  ops/step 605  111.0 tok/s
+base-wall.log:walltest slot  1 row : wall   8.97 ms  GPU   8.77 ms  host  0.21 ms ( 2.3%)  ops/step 605
+base-wall.log:walltest lanes  1 rows: wall   9.02 ms  GPU   8.81 ms  host  0.21 ms ( 2.3%)  ops/step 605  110.9 tok/s
+candidate-wall.log:walltest slot  1 row : wall   8.85 ms  GPU   8.64 ms  host  0.22 ms ( 2.4%)  ops/step 605
+candidate-wall.log:walltest lanes  1 rows: wall   8.88 ms  GPU   8.67 ms  host  0.20 ms ( 2.3%)  ops/step 605  112.7 tok/s
+candidate-wall.log:walltest slot  1 row : wall   8.85 ms  GPU   8.63 ms  host  0.22 ms ( 2.5%)  ops/step 605
+candidate-wall.log:walltest lanes  1 rows: wall   8.88 ms  GPU   8.67 ms  host  0.20 ms ( 2.3%)  ops/step 605  112.7 tok/s

@@ -15,6 +15,7 @@ with the tools below.
 | `build/cpuload <threads> read\|trickle\|spin <s>` | Background CPU memory traffic, to price CPU work that runs during inference |
 | `DANKATTN_AUDIT=1 build/dankattn <pack> sdump <ids> [M] [ctx]` | One decode step's stage graph: every dispatch's op, kernel, barrier, grid, threads and declared weight bytes (CSV) |
 | `build/mmexp` (`bench/mmexp.mm`) | The routed-expert pair (gate\|up grouped with SwiGLU, down grouped) on cold random experts, against the same path without the epilogue, a dense matmul of the same bytes, and slots written on the GPU just before |
+| `python3 tools/decode_report.py build/dankattn <pack> <new-output-dir>` | Wall time, GPU time, per-operation profile and stage model in one JSON report with raw logs. [Example and limitations](benchmarks/qwen4-engine.md) |
 | `tools/stage_model.py <sdump.csv>` | The step predicted from the constants below, per mechanism, next to the measured step |
 | `bench/ab_step.sh <engine A> <engine B> <pack> <ids>` | 1:1 A/B of two builds: same pack, context and rows, runs interleaved, mean and delta per row count; `AB_SDUMP=1` adds both stage graphs through the model |
 
