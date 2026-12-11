@@ -26,7 +26,17 @@ int main(int argc, char** argv) {
   @autoreleasepool {
     if (argc < 3) { fprintf(stderr, "usage: dankattn <pack> score|gen|spec|vtest|prof|serve ...\n"); return 2; }
     std::string mode = argv[2];
-    if (mode == "serve") return serve::main(argc, argv);
+    if (mode == "serve") {
+      auto device = MTLCreateSystemDefaultDevice();
+      if (!device) { fprintf(stderr, "DankAttn requires a visible Metal device.\n"); return 2; }
+      if ([device.name isEqualToString:@"Apple M4 Max"] &&
+          (!getenv("DANKATTN_ALLOW_UNVERIFIED_M4_MAX") || strcmp(getenv("DANKATTN_ALLOW_UNVERIFIED_M4_MAX"), "1"))) {
+        fprintf(stderr, "Qwen serving disabled on M4 Max due to incorrect output (#11). "
+                        "Set DANKATTN_ALLOW_UNVERIFIED_M4_MAX=1 only for validation.\n");
+        return 2;
+      }
+      return serve::main(argc, argv);
+    }
     if (mode == "vtower") {
       // dankattn <vision dir> vtower <golden.bin> [reps]: the Metal vision tower alone (no text pack) against
       // qwen4/ref/vision_golden.py's f32 BF16 reference and its W8 arm (the pack's own weights)
