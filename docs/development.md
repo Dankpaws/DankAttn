@@ -142,6 +142,11 @@ DANKATTN_PACK=models/pack-qwen4-35b-w4g64-cal sh tests/gate.sh
 from decode (`PTEST_STRICT=1` counts it). Speculative and plain decode stay identical. Another pack needs its own
 golden hash: `DANKATTN_GATE_GOLDEN=<file> sh tests/gate.sh --bless` once, on a build you trust.
 
+Speed: measure a change 1:1 against the build it replaces with `bench/ab_step.sh <engine A> <engine B> <pack> <ids>`
+(same pack, context and rows, interleaved runs), and, for a change aimed at one mechanism, `AB_SDUMP=1` to check the
+term it should move. The hardware constants, the stage-graph dump (`sdump`) and the step model are in
+[hardware.md](hardware.md).
+
 The Qwen engine's settings are `DANKATTN_*` environment variables (`DANKATTN_KV8`, `DANKATTN_LANES`, ...). Until
 2026-12 they were `OPUS_*`, after the engine's first name; those still work, and the engine prints one line saying
 which it read. Two names stay as they were because published packs and older engines depend on them: the pack
