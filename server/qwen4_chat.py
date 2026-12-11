@@ -121,13 +121,33 @@ class Qwen4Prompt:
         return ids, thinking
 
 
-def numbered_read(messages):
+def draft_read(messages, tools, budget):
+    """Skip building a second token index for small or local edits.
+
+    Bound work before splitting the read. Eight characters per output token
+    allows slack for dense source and the line numbers in a tool response.
+    """
+    if budget < 96:
+        return None
+    if tools and all(_substring_tool(t) for t in tools):
+        return None
+    return numbered_read(messages, limit=min(131072, 8 * budget))
+
+
+def _substring_tool(tool):
+    fn = tool.get("function") if isinstance(tool, dict) else None
+    params = fn.get("parameters") if isinstance(fn, dict) else None
+    props = params.get("properties") if isinstance(params, dict) else None
+    return isinstance(props, dict) and {"oldString", "newString"} <= props.keys() and "content" not in props
+
+
+def numbered_read(messages, *, limit=131072):
     """Recover a draft-only copy of a recent OpenCode read result."""
     for msg in reversed(messages[-4:]):
         if not isinstance(msg, dict) or msg.get("role") != "tool":
             break
         text = msg.get("content")
-        if not isinstance(text, str) or len(text) > 131072:
+        if not isinstance(text, str) or len(text) > limit:
             continue
         _, tag, block = text.replace("\r\n", "\n").partition("<content>\n")
         if not tag:

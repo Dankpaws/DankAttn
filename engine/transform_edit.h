@@ -17,9 +17,46 @@ class TransformEdit {
     uint32_t left = 0, right = 0, before_left = 0;
     unsigned hits = 0;
     bool anchored = false;
+    size_t arg = 0, out = 0, len = 0;
+
+    bool accepts(const uint32_t* at) const {
+      for (size_t k = 0; k < old_n; ++k) {
+        if (at[k] == Index::SENTINEL) return false;
+        if ((k < arg || k >= arg + len) && from[k] != at[k]) return false;
+      }
+      return true;
+    }
+
+    bool copies(size_t k) const { return k >= out && k < out + len; }
+    uint32_t emit(const uint32_t* at, size_t k) const {
+      return copies(k) ? at[arg + (k - out)] : to[k];
+    }
+
+    // Infer one short variable inside two otherwise identical rewrites.
+    // Both examples must preserve that value at the same output offset.
+    // Keep literal tokens on each side in both source and replacement.
+    bool generalize(const uint32_t* a, const uint32_t* b) {
+      if (hits != 1 || len || old_n < 3 || new_n < 3 ||
+          a[-1] != left || a[old_n] != right) return false;
+      size_t i = 0, j = 0;
+      while (i < old_n && from[i] == a[i]) ++i;
+      while (j < new_n && to[j] == b[j]) ++j;
+      if (!i || !j || i >= old_n - 1 || j >= new_n - 1) return false;
+      for (size_t n = 1; n <= 3 && i + n < old_n && j + n < new_n; ++n) {
+        if (from[i+n-1] != to[j+n-1] || a[i+n-1] != b[j+n-1]) break;
+        if (!std::equal(a+i+n, a+old_n, from.begin()+i+n) ||
+            !std::equal(b+j+n, b+new_n, to.begin()+j+n)) continue;
+        arg = i;
+        out = j;
+        len = n;
+        return true;
+      }
+      return false;
+    }
 
     bool matches(const uint32_t* at, bool have_two) const {
       const bool same_left = at[-1] == left, same_right = at[old_n] == right;
+      if (len) return same_left && same_right;
       if (!anchored) return same_left || same_right;
       // A deletion can follow a changing row ID (payload_1, payload_2).
       // Require the whole deleted span, its anchor and the next token,
@@ -34,15 +71,27 @@ class TransformEdit {
   void record(const uint32_t* a, size_t na, const uint32_t* b, size_t nb, bool anchored = false) {
     for (size_t i = 0; i < count; ++i) {
       auto& r = rules[i];
-      if (r.old_n != na || !std::equal(a, a + na, r.from.begin())) continue;
+      if (r.old_n != na || !r.accepts(a)) continue;
       // A one-sided edit consumes a shared anchor. Distinguish different
       // insertion contexts even when they share the same punctuation.
       if (r.anchored != anchored) continue;
-      if (anchored && !r.matches(a, true)) continue;
+      if ((anchored || r.len) && !r.matches(a, true)) continue;
       // Ambiguous substitutions stay disabled for the rest of this reply.
-      if (r.new_n != nb || !std::equal(b, b + nb, r.to.begin())) r.hits = 0;
-      else if (r.hits == 1) { r.hits = 2; active = true; }
+      if (r.new_n != nb) r.hits = 0;
+      for (size_t k = 0; r.hits && k < nb; ++k)
+        if (r.emit(a, k) != b[k]) r.hits = 0;
+      if (r.hits == 1) { r.hits = 2; active = true; }
       return;
+    }
+    if (!anchored) {
+      for (size_t i = 0; i < count; ++i) {
+        auto& r = rules[i];
+        if (r.anchored || r.old_n != na || r.new_n != nb || !r.generalize(a, b)) continue;
+        r.hits = 2;
+        ++compound;
+        active = true;
+        return;
+      }
     }
     if (count == rules.size()) return;
     auto& r = rules[count++];
@@ -104,6 +153,13 @@ class TransformEdit {
 
  public:
   bool active = false;
+  unsigned compound = 0;
+  // Defer the search on long prompts with a small reply budget. If the
+  // answer grows into a rewrite, observe() catches up on verified tokens.
+  static size_t delay(size_t prompt, size_t budget, bool prediction) {
+    if (budget < 64) return SIZE_MAX;
+    return !prediction && prompt >= 8192 && budget < prompt / 8 ? 128 : 0;
+  }
   explicit TransformEdit(size_t prompt_size) : seen(prompt_size), start(prompt_size) {}
 
   void observe(const BurstEdit& lk, const Tokens& h) {
@@ -144,17 +200,17 @@ class TransformEdit {
         const auto& r = rules[i];
         if (r.hits < 2 || !pos || r.old_n >= end - pos || s[pos] != r.from[0]) continue;
         if (!r.matches(s.data() + pos, pos >= 2)) continue;
-        if (!std::equal(r.from.begin(), r.from.begin() + r.old_n, s.data() + pos)) continue;
+        if (!r.accepts(s.data() + pos)) continue;
         if (std::any_of(s.begin() + pos, s.begin() + pos + r.old_n, stop)) continue;
         if (!best || r.old_n > best->old_n) best = &r;
       }
       const size_t n = best ? best->new_n : 1;
       for (size_t k = 0; k < n && d.tokens.size() < cap; ++k) {
-        const auto t = best ? best->to[k] : s[pos];
+        const auto t = best ? best->emit(s.data() + pos, k) : s[pos];
         if (t >= vocab) return d;
         d.changed |= best != nullptr;
         d.tokens.push_back(t);
-        if (measure) d.replaced.push_back(best != nullptr);
+        if (measure) d.replaced.push_back(best && !best->copies(k));
         if (k + 1 == n) {
           pos += best ? best->old_n : 1;
           if (best) ++d.replacements;
