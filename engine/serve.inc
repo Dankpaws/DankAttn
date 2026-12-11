@@ -623,7 +623,7 @@ struct Server {
   }
   // Sample the current logits row on an exact (constrained/logprobs/penalties) pool lane and emit it.
   // Returns true while the run remains active, false when finished/cancelled.
-  bool exact_sample_and_emit(Run& r, size_t logits_off) {
+  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0) {
     qwen::Model& m = *lanes[r.lane];
     auto emit_e = [&](uint32_t t) -> bool {
       {
@@ -635,7 +635,12 @@ struct Server {
       if (r.guard.push(t, loop_guard_lim)) { r.looped = true; return true; }
       return r.n >= r.max_new || m.pos + 2 >= m.cap;
     };
+    // A forced span reuses the shared logits buffer. Save later rows lazily,
+    // only when a grammar actually jumps, and restore after sampling the span.
+    std::vector<uint8_t> pending;
+    auto* next = static_cast<uint8_t*>(m.logits.contents) + logits_off + size_t(m.vocab) * 4;
     auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {
+      if (pending_bytes && pending.empty()) pending.assign(next, next + pending_bytes);
       for (size_t i = 0; i < f.size(); i += qwen::MP) {
         std::vector<uint32_t> c(f.begin() + long(i), f.begin() + long(std::min(f.size(), i + qwen::MP)));
         m.step(c);
@@ -644,8 +649,11 @@ struct Server {
       return 0u;
     };
     uint32_t tok = 0;
-    if (!dankattn::sched::sample_or_jump_forward_gpu(inbox_state(), *r.q, gpu_sampler(), m.C, m.logits, logits_off,
-                                                     m.vocab, 0.0f, m.pos, tok, emit_e, feed_ff, m.mtl4)) {
+    const bool sampled = dankattn::sched::sample_or_jump_forward_gpu(
+        inbox_state(), *r.q, gpu_sampler(), m.C, m.logits, logits_off,
+        m.vocab, 0.0f, m.pos, tok, emit_e, feed_ff, m.mtl4);
+    if (!pending.empty()) memcpy(next, pending.data(), pending.size());
+    if (!sampled) {
       std::lock_guard<std::mutex> g(out_mu);
       flush();
       return false;
@@ -658,27 +666,41 @@ struct Server {
     }
     return !stop;
   }
-  bool exact_lane_step(Run& r) {
-    qwen::Model& m = *lanes[r.lane];
-    m.step({r.x});
-    r.steps++;
-    return exact_sample_and_emit(r, 0u);
+  // Batch the expensive trunk, keeping each request's mask, RNG and penalties independent.
+  void exact_step() {
+    std::vector<size_t> indices, done;
+    for (size_t i = 0; i < runs.size(); ++i)
+      if (!runs[i]->prefilling() && runs[i]->exact) indices.push_back(i);
+    const size_t limit = lanes[0]->fused_layout ? qwen::VMAX : 1;
+    for (size_t start = 0; start < indices.size(); start += limit) {
+      const size_t count = std::min(limit, indices.size() - start);
+      std::vector<qwen::Model*> active;
+      std::vector<std::vector<uint32_t>> tokens;
+      for (size_t j = 0; j < count; ++j) {
+        Run& r = *runs[indices[start + j]];
+        active.push_back(lanes[r.lane].get());
+        tokens.push_back({r.x});
+        ++r.steps;
+      }
+      auto& driver = *active.front();  // an exact lane always has lp_full set
+      if (count == 1) driver.step(tokens.front());
+      else driver.forward_lanes(active, tokens, 0);
+      const size_t stride = size_t(driver.vocab) * sizeof(float);
+      for (size_t j = 0; j < count; ++j) {
+        const size_t i = indices[start + j];
+        if (!exact_sample_and_emit(*runs[i], j * stride, (count - j - 1) * stride)) done.push_back(i);
+      }
+    }
+    for (auto it = done.rbegin(); it != done.rend(); ++it) {
+      finish_run(*runs[*it]);
+      runs.erase(runs.begin() + *it);
+    }
   }
   void step_pool_lanes() {
     if (runs.empty()) return;
     prefill_one_chunk();
-    // 1) Step any exact (constrained/logprobs/penalties) decoding lanes individually
-    for (size_t i = 0; i < runs.size();) {
-      if (!runs[i]->prefilling() && runs[i]->exact) {
-        if (!exact_lane_step(*runs[i])) {
-          finish_run(*runs[i]);
-          runs.erase(runs.begin() + long(i));
-          continue;
-        }
-      }
-      i++;
-    }
-    // 2) Step remaining normal decoding lanes jointly
+    exact_step();
+    // Step remaining normal decoding lanes jointly
     size_t n_dec = 0;
     bool all_spec = true;
     for (auto& r : runs) {
