@@ -5,6 +5,7 @@
 #include "model.h"
 #include "qvision.h"
 #include "core/cli.h"
+#include "core/runtime.h"
 #include <chrono>
 #include <memory>
 #include <cmath>
@@ -1124,6 +1125,65 @@ int main(int argc, char** argv) {
         printf("\n");
         fflush(stdout);
       }
+    } else if (mode == "walltest") {
+      // host share of a decode step: dankattn <pack> walltest <ids.bin> [T=48] [warm=1024]
+      // Wall clock vs GPU time and ops encoded per step, for a one-row slot step (m.step) and for joint one-row
+      // lane steps (forward_lanes, WALLTEST_LANES, default 1,2,4,8). wall - GPU = encode + commit + wait + readback.
+      const uint32_t T = argc > 4 ? atoi(argv[4]) : 48, WARM = argc > 5 ? atoi(argv[5]) : 1024;
+      std::vector<uint32_t> counts;
+      {
+        std::string s = getenv("WALLTEST_LANES") ? getenv("WALLTEST_LANES") : "1,2,4,8";
+        for (size_t i = 0; i < s.size();) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); counts.push_back(atoi(s.substr(i, j - i).c_str())); i = j + 1; }
+      }
+      const uint32_t NMAX = *std::max_element(counts.begin(), counts.end());
+      if (NMAX > uint32_t(qwen::NSLOT) || NMAX > qwen::VMAX) mtl::die("walltest: more lanes than NSLOT or VMAX");
+      if (ids.size() < size_t(WARM) * NMAX + T + 2) mtl::die("walltest: ids file too short");
+      using clk = std::chrono::steady_clock;
+      auto& ops = dankattn::Rec::op_count();
+      {  // slot: one-row decode steps, the token fed back
+        m.reset();
+        m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + WARM), false, nullptr);
+        uint32_t x = ids[WARM];
+        for (int i = 0; i < 4; i++) x = m.step({x})[0];  // warm
+        double g = 0, w = 0; uint64_t o0 = ops;
+        for (uint32_t t = 0; t < T; t++) {
+          double ms = 0;
+          auto t0 = clk::now();
+          x = m.step({x}, &ms)[0];
+          w += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+          g += ms;
+        }
+        printf("walltest slot  1 row : wall %6.2f ms  GPU %6.2f ms  host %5.2f ms (%4.1f%%)  ops/step %llu\n", w / T, g / T,
+               (w - g) / T, 100 * (w - g) / w, (unsigned long long)((ops - o0) / T));
+      }
+      std::vector<qwen::Model*> L{&m};
+      for (uint32_t k = 1; k < NMAX; k++) L.push_back(new qwen::Model(argv[1], m.cap, &m));
+      const size_t STR = (ids.size() - WARM - T - 1) / NMAX;
+      for (uint32_t NL : counts) {
+        for (uint32_t k = 0; k < NL; k++) {
+          L[k]->reset();
+          L[k]->feed(std::vector<uint32_t>(ids.begin() + k * STR, ids.begin() + k * STR + WARM), false, nullptr);
+        }
+        std::vector<qwen::Model*> act(L.begin(), L.begin() + NL);
+        std::vector<std::vector<uint32_t>> tk(NL);
+        for (uint32_t k = 0; k < NL; k++) tk[k] = {ids[k * STR + WARM]};
+        for (int i = 0; i < 4; i++) {  // warm
+          auto o = m.forward_lanes(act, tk, 0);
+          for (uint32_t k = 0; k < NL; k++) tk[k] = {o[k].back()};
+        }
+        double g = 0, w = 0; uint64_t o0 = ops;
+        for (uint32_t t = 0; t < T; t++) {
+          double ms = 0;
+          auto t0 = clk::now();
+          auto o = m.forward_lanes(act, tk, 0, nullptr, &ms);
+          w += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+          g += ms;
+          for (uint32_t k = 0; k < NL; k++) tk[k] = {o[k].back()};
+        }
+        printf("walltest lanes %2u rows: wall %6.2f ms  GPU %6.2f ms  host %5.2f ms (%4.1f%%)  ops/step %llu  %5.1f tok/s\n", NL,
+               w / T, g / T, (w - g) / T, 100 * (w - g) / w, (unsigned long long)((ops - o0) / T), NL * 1000.0 * T / w);
+      }
+      return 0;
     } else if (mode == "idletest") {
       // first-step latency after an idle gap: dankattn <pack> idletest <ids.bin> <idle seconds>
       const int idle = argc > 4 ? atoi(argv[4]) : 20;
