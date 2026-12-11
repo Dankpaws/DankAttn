@@ -65,6 +65,25 @@ All four engines wire DankAttn's shared prediction index (`engine/core/burst_edi
 
 On **Qwen4**, matched spans escalate to a 32–256-row prefill-path burst verifier (and conversation history / `<think>` blocks are indexed automatically even without `prediction`). On **Inkling-2, Hy4, and ERNIE-5.5**, matched prediction spans are proposed directly into each engine's speculative verifier up to its per-round draft cap. Plain chat and novel generation run at normal speed with no penalty.
 
+### Experimental Qwen4 edit drafts
+
+Set `DANKATTN_TRANSFORM=1` before launching the server to try repeated
+edits in speculative slot generation. It defaults off. The slot learns
+short replacements, insertions and deletions from verified tokens in
+this reply. Every proposed token still passes through the target.
+The table is discarded after generation. Joint pool lanes keep their
+existing drafter.
+
+For a single-choice text chat with tools, the Qwen4 encoder can recover
+a second, unnumbered copy of consecutive lines in a recent OpenCode
+`<content>` result. Only the prediction buffer sees this copy. The
+conversation still contains the original line numbers. Explicit
+`prediction` and `speculate_buffers` take precedence. This feature does
+not write files, execute tools or repair formatting mistakes.
+
+See the [edit replay](../bench/edit_replay.md) for verification and
+optional aggregate diagnostics.
+
 ### Example: `prediction` buffer request
 
 ```sh
