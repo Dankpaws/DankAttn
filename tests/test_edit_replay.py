@@ -7,9 +7,33 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from edit_replay import cases, response, stream_events, suite, valid
 from edit_results import report
+from edit_sessions import Repo, git
 
 
 class Replay(unittest.TestCase):
+    def test_repositories(self):
+        for task in ("parser", "wrap", "options"):
+            with self.subTest(task=task), tempfile.TemporaryDirectory() as tmp:
+                repo = Repo(Path(tmp), task)
+                args = dict(filePath=repo.path)
+                self.assertIn("1: ", repo.invoke("read", args))
+                if task == "parser":
+                    change = dict(oldString="as_text(text).strip()", newString="as_text(text)")
+                    repo.invoke("edit", dict(change, filePath="../outside"))
+                    repo.invoke("edit", dict(args, oldString="", newString="x"))
+                    self.assertEqual(repo.file.read_text(), repo.original)
+                    self.assertEqual(repo.invoke("edit", dict(args, **change)), "File updated.")
+                else:
+                    write = dict(args, content=repo.target.removesuffix("\n"))
+                    repo.invoke("write", dict(write, finalNewline="false"))
+                    self.assertEqual(repo.file.read_text(), repo.original)
+                    repo.invoke("write", dict(write, finalNewline=False))
+                    self.assertFalse(repo.check())
+                    self.assertEqual(repo.invoke("write", dict(write, finalNewline=True)), "File updated.")
+                self.assertEqual(repo.invoke("test", {}), "Tests passed.")
+                self.assertTrue(git(repo.root, "diff", "--", repo.path))
+                self.assertEqual(repo.file.read_bytes(), repo.target.encode())
+
     def test_content(self):
         for case in cases():
             if case.expected is None:
