@@ -170,6 +170,8 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix) {
     // m holds a prefix of `prefix`
   } else if (!m.restore_ckpt(c)) {
     m.reset();
+  } else if (m.has_df2 && m.df2_synced && m.df2_ctx_pos >= m.pos) {
+    m.df2_ctx_pos = uint32_t(m.pos);  // the ring's positions below the checkpoint hold the same tokens (as generate())
   }
   return m.pos;
 }

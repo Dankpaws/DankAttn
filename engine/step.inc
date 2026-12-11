@@ -1817,6 +1817,13 @@ void Model::fork_from(const Model& src) {
     cp(src.mtp.rawk, mtp.rawk, P * ihd * 2);
     cp(src.mtp.bk, mtp.bk, (P / ratio) * ihd * 4);
   }
+  // the DFlash2 context ring (positional, df2_cap slots per drafter layer), so a forked lane drafts with DFlash2 at once
+  const bool copy_df2 = has_df2 && src.has_df2 && src.df2_synced && src.df2_ctx_pos == src.pos;
+  if (copy_df2)
+    for (uint32_t l = 0; l < df2_nL; l++) {
+      cp(src.df2_L[l].k_cache, df2_L[l].k_cache, df2_ring_bytes());
+      cp(src.df2_L[l].v_cache, df2_L[l].v_cache, df2_ring_bytes());
+    }
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
@@ -1829,6 +1836,9 @@ void Model::fork_from(const Model& src) {
   lk.clear_all();
   mtp_synced = copy_mtp;
   mtp_pos = copy_mtp ? src.mtp_pos : 0;
+  df2_synced = copy_df2;
+  df2_ctx_pos = copy_df2 ? src.df2_ctx_pos : 0;
+  df2_lane_pos = 0xFFFFFFFFu;
 }
 
 struct Q4PrefixHdr {
@@ -2178,6 +2188,57 @@ void Model::df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms) {
   encode_df2_commit(rc, n_commit, tap_row0);
   double t = finish(rc, nullptr);
   if (ms) *ms = t;
+}
+
+void Model::encode_df2_commit_lanes(Rec& rc, const std::vector<Model*>& L, const std::vector<uint32_t>& row0,
+                                    const std::vector<uint32_t>& n) {
+  if (!has_df2 || L.empty()) return;
+  uint32_t M = 0;
+  for (size_t i = 0; i < L.size(); i++) M = std::max(M, row0[i] + n[i]);
+  if (M == 0u) return;
+  const uint32_t n_taps = uint32_t(df2_target_layers.size());
+  struct { uint32_t H, MP, n_taps, row0, use_acc; } ca{H, MP, n_taps, 0u, 0u};
+  id<MTLComputeCommandEncoder> e = rc.op("df2.cat");
+  [e setComputePipelineState:k_df2_cat_taps];
+  [e setBuffer:df2_taps offset:0 atIndex:0];
+  [e setBuffer:df2_taps_frag offset:0 atIndex:1];
+  [e setBytes:&ca length:sizeof ca atIndex:2];
+  [e setBuffer:df2_gpu_acc offset:0 atIndex:3];
+  [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  mm(rc, "df2.fc", df2_fc, df2_taps_frag, df2_ctx_h, M);
+  struct { uint32_t H, row_off, write_f32, write_frag; float eps; uint32_t use_acc; } ra{H, 0u, 0u, 1u, df2_eps, 0u};
+  e = rc.op("df2.hnorm");
+  [e setComputePipelineState:k_df2_rms];
+  [e setBuffer:df2_ctx_h offset:0 atIndex:0];
+  [e setBuffer:df2_hidden_norm.b offset:df2_hidden_norm.off atIndex:1];
+  [e setBuffer:df2_h_norm offset:0 atIndex:2];
+  [e setBuffer:df2_frag offset:0 atIndex:3];
+  [e setBytes:&ra length:sizeof ra atIndex:4];
+  [e setBuffer:df2_gpu_acc offset:0 atIndex:5];
+  [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  const size_t row_bytes = size_t(2u) * df2_nkv * df2_hd * 4u;
+  for (uint32_t l = 0; l < df2_nL; l++) {
+    mm(rc, "df2.kv", df2_L[l].kv, df2_frag, df2_kv_ctx, M);
+    bool first = true;
+    for (size_t i = 0; i < L.size(); i++) {
+      if (!n[i]) continue;
+      Model& lm = *L[i];
+      auto& dl = lm.df2_L[l];
+      struct { uint32_t nkv, hd, pos0, cap; float eps, rope_theta; uint32_t use_acc; } ka{
+          df2_nkv, df2_hd, lm.df2_ctx_pos, df2_cap, df2_eps, df2_rope_theta, 0u};
+      e = rc.op("df2.kv_ctx", first);  // the lanes' rings are separate buffers: their scatters overlap
+      first = false;
+      [e setComputePipelineState:k_df2_kv_ctx];
+      [e setBuffer:df2_kv_ctx offset:row0[i] * row_bytes atIndex:0];
+      [e setBuffer:df2_L[l].k_norm.b offset:df2_L[l].k_norm.off atIndex:1];
+      [e setBuffer:dl.k_cache offset:0 atIndex:2];
+      [e setBuffer:dl.v_cache offset:0 atIndex:3];
+      [e setBytes:&ka length:sizeof ka atIndex:4];
+      [e setBuffer:df2_gpu_acc offset:0 atIndex:5];
+      [e dispatchThreadgroups:MTLSizeMake(n[i], df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
+    }
+  }
+  for (size_t i = 0; i < L.size(); i++) L[i]->df2_ctx_pos += n[i];
 }
 
 void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc,
@@ -3538,16 +3599,53 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   // chain depth per lane: 1, 2, 4, 8 (at most MAXD) while the whole chain keeps landing; the verify of
   // every live lane's [x, drafts] must fit one joint step
   std::vector<uint32_t> K(NL, 0);
+  double dms_pre = 0;
+  // DFlash2 lanes (DANKATTN_LANE_DF2, default on): a lane whose drafter ring holds every committed position drafts with
+  // DFlash2 (its own ring and sampler, the shared drafter weights), the others with the MTP chain below. The drafts only
+  // decide how many tokens a round yields: acceptance is the same seeded per-row rule, so a reply is the same tokens.
+  static const bool DF2L = !(getenv("DANKATTN_LANE_DF2") && atoi(getenv("DANKATTN_LANE_DF2")) == 0);
+  std::vector<bool> use2(NL, false);
+  const uint32_t gam = has_df2 ? df2_block - 1u : 0u;
+  for (uint32_t k : live_k) use2[k] = DF2L && gam && lanes[k]->df2_lane_ok();
   for (uint32_t k : live_k) {
     uint32_t kk = std::min<uint32_t>(1u << std::min<uint32_t>(lanes[k]->spec_level, 3), MAXD);
     while (kk > 1 && uint64_t(NA) * (kk + 1) > VMAX) kk >>= 1;
+    if (use2[k]) {  // chain length from the lane's recent acceptance, within its share of the joint verify
+      const uint32_t cap = std::min<uint32_t>(gam, std::max<uint32_t>(1u, VMAX / NA) - 1u);
+      kk = std::min<uint32_t>(cap, std::max<uint32_t>(1u, uint32_t(lanes[k]->df2_lane_ema * 1.5f + 1.5f)));
+      kk = std::max<uint32_t>(kk, 1u);
+    }
     K[k] = kk;
+  }
+  {  // DFlash2 lanes without drafts for this round's anchor (after a prefill, forced tokens, a handoff) draft now
+    Rec rc;
+    bool any = false;
+    std::vector<uint32_t> fresh;
+    for (uint32_t k : live_k) {
+      Model& m = *lanes[k];
+      if (!use2[k] || (m.df2_lane_pos == m.pos && m.df2_lane_anchor == x[k] && m.df2_lane_d.size() >= gam)) continue;
+      if (!any) { drv.begin(rc, nullptr); any = true; }
+      m.encode_df2_draft(rc, x[k], gam);
+      fresh.push_back(k);
+    }
+    if (any) {
+      dms_pre = drv.finish(rc, nullptr);
+      for (uint32_t k : fresh) {
+        Model& m = *lanes[k];
+        m.df2_lane_d.assign((const uint32_t*)m.amax_i.contents, (const uint32_t*)m.amax_i.contents + gam);
+        m.df2_lane_pos = m.pos;
+        m.df2_lane_anchor = x[k];
+      }
+    }
   }
   if (uint64_t(NA) * 2 > VMAX) mtl::die("spec_lanes_round: too many lanes for one joint verify");
   std::vector<std::vector<uint32_t>> d(NL);
-  for (uint32_t k : live_k) d[k].assign(K[k], 0);
+  for (uint32_t k : live_k) {
+    if (use2[k]) d[k].assign(lanes[k]->df2_lane_d.begin(), lanes[k]->df2_lane_d.begin() + K[k]);
+    else d[k].assign(K[k], 0);
+  }
   const size_t W = size_t(H) * HC;
-  double dms = 0;
+  double dms = dms_pre;
   // each draft pass is one batched MTP step over the lanes that draft in it (mtp_lanes)
   static const bool SERIAL = getenv("DANKATTN_MTP_SERIAL") != nullptr;  // A/B: the lanes' MTP calls one by one
   auto draft_pass = [&](uint32_t j) {  // j = 0: accept calls, else chained single j
@@ -3557,7 +3655,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     std::vector<id<MTLBuffer>> seed;
     std::vector<uint32_t> ran;
     for (uint32_t k : live_k) {
-      if (j >= K[k] || (j == 0 && acc[k].empty())) continue;  // first round: the prefill drafted d[k][0]
+      if (use2[k] || j >= K[k] || (j == 0 && acc[k].empty())) continue;  // first round: the prefill drafted d[k][0]
       Model& m = *lanes[k];
       ml.push_back(&m);
       mt.push_back(j == 0 ? acc[k] : std::vector<uint32_t>{d[k][j - 1]});
@@ -3587,7 +3685,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       d[ran[i]][j] = ((const uint32_t*)ml[i]->amax_i.contents)[mt[i].size() - 1];
   };
   for (uint32_t k : live_k)
-    if (acc[k].empty()) d[k][0] = lanes[k]->seed;
+    if (!use2[k] && acc[k].empty()) d[k][0] = lanes[k]->seed;
   for (uint32_t j = 0; j < MAXD; j++) draft_pass(j);
   if (st) { st->draft_ms += dms; st->rounds++; }
 
@@ -3612,6 +3710,8 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   std::vector<uint32_t> g((const uint32_t*)drv.amax_i.contents, (const uint32_t*)drv.amax_i.contents + M);
   Rec rc_commit;  // every lane's commit in one command buffer
   drv.begin(rc_commit, nullptr);
+  std::vector<Model*> c2_lanes;
+  std::vector<uint32_t> c2_row0, c2_n, c2_k;
   for (size_t i = 0; i < live_k.size(); i++) {
     const uint32_t k = live_k[i];
     Model& m = *lanes[k];
@@ -3644,6 +3744,12 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     }
     const uint32_t nt = g[row0[k] + a];
     m.encode_commit_lane(rc_commit, drv, row0[k], a + 1);  // also appends x and the accepted drafts to history
+    if (use2[k]) {  // the ring takes x and the accepted drafts (below, for every DFlash2 lane at once)
+      c2_lanes.push_back(&m); c2_row0.push_back(row0[k]); c2_n.push_back(a + 1); c2_k.push_back(k);
+      m.df2_lane_ema = 0.7f * m.df2_lane_ema + 0.3f * float(a);
+      m.mtp_synced = false;
+      acc[k].clear();
+    } else {
     m.spec_level = (a == K[k]) ? std::min<uint32_t>(m.spec_level + 1, 3) : 0;
     // MTP cache: the chained calls appended pairs for d[0..K-2]; keep those that were accepted
     const uint32_t appended = K[k] - 1, keep = std::min(a, appended);
@@ -3651,6 +3757,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     acc[k].assign(t.begin() + 1 + keep, t.begin() + 1 + a);
     acc[k].push_back(nt);
     m.acc_src0 = row0[k] + keep;  // the verify's final hidden rows of those pairs, in the driver's h_tgt
+    }
     for (uint32_t r = 1; r <= a + 1 && live[k]; r++) {
       const uint32_t tok = r <= a ? t[r] : nt;
       out[k].push_back(tok);
@@ -3659,8 +3766,26 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     x[k] = nt;
     if (st) st->accepted += a;
   }
+  // DFlash2 lanes: the rings take this round's rows, then each live lane drafts the next round from its new anchor,
+  // in the same command buffer (one wait per round)
+  std::vector<uint32_t> drafted;
+  if (!c2_lanes.empty()) {
+    drv.encode_df2_commit_lanes(rc_commit, c2_lanes, c2_row0, c2_n);
+    for (size_t i = 0; i < c2_lanes.size(); i++) {
+      const uint32_t k = c2_k[i];
+      if (!live[k]) continue;
+      c2_lanes[i]->encode_df2_draft(rc_commit, x[k], gam);
+      drafted.push_back(k);
+    }
+  }
   const double cms = drv.finish(rc_commit, nullptr);
   if (st) st->commit_ms += cms;
+  for (uint32_t k : drafted) {
+    Model& m = *lanes[k];
+    m.df2_lane_d.assign((const uint32_t*)m.amax_i.contents, (const uint32_t*)m.amax_i.contents + gam);
+    m.df2_lane_pos = m.pos;
+    m.df2_lane_anchor = x[k];
+  }
 }
 
 std::vector<std::vector<uint32_t>> Model::generate_spec_lanes(Model& drv, const std::vector<Model*>& lanes,
