@@ -42,13 +42,14 @@ trap 'rm -rf "$score_tmp"' EXIT
 digest=$(
   {
     score_rc=0
-    DANKATTN_CLI_CAP=32768 "$B" "$P" score "$D/ids8k.bin" /dev/stdout 2>"$score_tmp/stderr" || score_rc=$?
+    DANKATTN_CLI_CAP=32768 "$B" "$P" score "$D/ids8k.bin" - 2>"$score_tmp/stderr" || score_rc=$?
     printf '%s\n' "$score_rc" > "$score_tmp/status"
   } | shasum -a 256
 )
 digest_rc=$?
 h=${digest%% *}
 if [ "$digest_rc" -ne 0 ] || [ "$(cat "$score_tmp/status" 2>/dev/null)" != 0 ] ||
+   [ "$h" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] ||
    [ "${#h}" -ne 64 ] || ! grep -q '^scored 8192 tokens,' "$score_tmp/stderr"; then
   echo "FAIL  score run: $(tail -1 "$score_tmp/stderr" | cut -c1-160)"
   fail=1
