@@ -5,6 +5,7 @@
 #   PYTHON=.venv/bin/python sh tests/ci_cpu.sh
 # Optional:
 #   QWEN4_DIR=<dir with tokenizer-compat/tokenizer.json>  runs the full tokenizer/grammar/tools suite
+#   INKLING_REPLAY_PACK=<Inkling pack>                   checks SSE with real tokenizer and fake replies
 #   QWEN4_SKIP_REF=1                                      skips HF transformers reference comparison
 set -eu
 cd "$(dirname "$0")/.."
@@ -63,7 +64,11 @@ run_step "server/selfcheck.py" "$PY" server/selfcheck.py
 
 # 4. Python unit tests (chat, grammar, tools, vision, parallel_2d, API parity)
 export QWEN4_SKIP_REF="${QWEN4_SKIP_REF:-1}"
-for t in tests/test_qwen4_chat.py \
+run_step "serve packet fixture" "$PY" tests/served_exact.py --fixture
+if [ -n "${INKLING_REPLAY_PACK:-}" ]; then
+  run_step "Inkling SSE replay" "$PY" tests/inkling_replay.py "$INKLING_REPLAY_PACK"
+fi
+for t in tests/test_contracts.py tests/test_lifecycle.py tests/test_qwen4_chat.py \
          tests/test_qwen4_grammar.py \
          tests/test_qwen4_tools.py \
          tests/test_qwen4_vision.py \
@@ -85,7 +90,7 @@ check_cpp() {
   trap - EXIT
   return "$rc"
 }
-for t in tests/test_burst_edit.cpp tests/test_qwen_execution.cpp; do
+for t in tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp; do
   run_step "$t" check_cpp "$t"
 done
 

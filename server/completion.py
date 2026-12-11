@@ -1,0 +1,253 @@
+"""One chat lifecycle for any number of choices. The engine owns tokens.
+Each Choice owns its decoder, stop state, tool parser and terminal result.
+Only the outer adapter knows whether the HTTP client asked for SSE.
+"""
+import asyncio
+import json
+from dataclasses import dataclass, field
+from contextlib import aclosing
+
+from fastapi.responses import Response, StreamingResponse
+import engine_frontend as ef
+from json_schema_dfa import parse_response_format, validate_json_schema
+
+
+@dataclass
+class Choice:
+    index: int
+    eid: int
+    queue: asyncio.Queue
+    sp: object
+    parser: object
+    held: str = ""
+    in_tool: bool = False
+    stopped: bool = False
+    stats: dict | None = None
+    result: dict | None = None
+    schema: dict | None = None
+    lps: list = field(default_factory=list)
+    sent_lp: int = 0
+
+    def delta(self, **fields):
+        probs = self.lps[self.sent_lp:]
+        self.sent_lp = len(self.lps)
+        return fields, ({"content": probs} if probs else None)
+
+    def token(self, item, stops, keep, marker, eng):
+        if self.stopped:
+            return
+        reason, content = self.sp.push(item)
+        if reason:
+            yield self.delta(reasoning_content=reason)
+        if not content:
+            return
+        if self.in_tool and self.parser:
+            if ds := self.parser.feed(content):
+                yield self.delta(tool_calls=ds)
+            return
+        self.held += content
+        cut = ef.find_stop_cut(self.held, stops)
+        if cut is not None:
+            # The decoder sees the whole token. Trim its suffix too, before parsing.
+            self.sp.content = self.sp.content[:len(self.sp.content) - len(self.held) + cut]
+            self.held = self.held[:cut]
+            self.stopped = True
+            eng.cancel(self.eid)
+        if marker and not self.in_tool and marker in self.held:
+            self.in_tool = True
+            if self.parser:
+                pos = self.held.index(marker)
+                before, tool = self.held[:pos], self.held[pos:]
+                self.held = ""
+                if before:
+                    yield self.delta(content=before)
+                if ds := self.parser.feed(tool):
+                    yield self.delta(tool_calls=ds)
+        if self.in_tool:
+            return
+        # Hold only a possible delimiter. A complete tool span is parsed at EOF.
+        if marker:
+            for n in range(min(len(self.held), len(marker) - 1), 0, -1):
+                if self.held.endswith(marker[:n]):
+                    keep = max(keep, n)
+                    break
+        if len(self.held) > keep:
+            end = len(self.held) - keep
+            text, self.held = self.held[:end], self.held[end:]
+            yield self.delta(content=text)
+
+    def finish(self, parse, truncate, limit, strip, rf, want_lp):
+        truncated = self.stopped or self.stats.get("length") or self.stats["generated"] >= limit
+        content, calls = parse(self.sp, bool(truncated)) if truncate else parse(self.sp)
+        if rf:
+            content, self.schema = check_schema(content, rf)
+        msg = {"role": "assistant", "content": content or None}
+        if self.sp.reasoning:
+            msg["reasoning_content"] = self.sp.reasoning
+        if calls:
+            msg["tool_calls"] = calls
+        finish = "stop" if self.stopped else ef.finish_reason_of(self.stats, calls, limit)
+        self.result = dict(index=self.index, message=msg, finish_reason=finish)
+        if want_lp:
+            self.result["logprobs"] = {"content": self.lps}
+        if self.in_tool and self.parser:
+            if tail := self.parser.finish():
+                yield self.delta(tool_calls=tail)
+            if self.parser.call_idx >= 0 and not self.stopped:
+                self.result["finish_reason"] = "tool_calls"
+            return
+        rest = self.held
+        if self.in_tool and strip is not None:
+            rest = strip.sub("", rest)
+        if rest:
+            yield self.delta(content=rest)
+        if calls:
+            yield self.delta(tool_calls=[dict(c, index=i) for i, c in enumerate(calls)])
+
+
+def check_schema(content, rf):
+    cleaned = (content or "").strip()
+    lines = cleaned.splitlines()
+    if cleaned.startswith("```") and len(lines) >= 3 and lines[-1].strip() == "```":
+        cleaned = "\n".join(lines[1:-1]).strip()
+    try:
+        value = json.loads(cleaned)
+    except ValueError as exc:
+        return content, {"valid": False, "error": f"invalid json: {exc}"}
+    try:
+        ok, err = validate_json_schema(value, rf.get("schema"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        return content, {"valid": False, "error": f"schema evaluation failed: {exc}"}
+    return cleaned, {"valid": ok, **({"error": err} if err else {})}
+
+
+def usage(choices):
+    # Prompt billed once. Cache credit is conservative and independent of arrival order.
+    rows = [c.stats for c in choices]
+    st = dict(rows[0])
+    st["reused"] = min(s["reused"] for s in rows)
+    st["wall_ms"] = max(s["wall_ms"] for s in rows)
+    for key in ("generated", "rounds", "accepted", "prefill_ms", "burst_tokens",
+                "burst_chunks", "burst_rollbacks", "resumed"):
+        st[key] = sum(s.get(key, 0) for s in rows)
+    out = ef.make_usage(st, sum(c.sp.n_reasoning for c in choices))
+    if choices[0].schema is not None:
+        schemas = [c.schema for c in choices]
+        out["dankattn"]["schema"] = schemas[0] if len(choices) == 1 else {
+            "valid": all(s["valid"] for s in schemas), "choices": schemas}
+    return out
+
+
+async def records(request, choices):
+    """One outstanding read per choice. Never drain into another unbounded queue."""
+    if len(choices) == 1:
+        c = choices[0]
+        watch = ef.Watch(c.queue, request)
+        while c.stats is None:
+            yield c, await watch.get()
+        return
+    tasks = {asyncio.create_task(c.queue.get()): c for c in choices}
+    try:
+        while tasks:
+            done, _ = await asyncio.wait(tasks, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+            if not done and await request.is_disconnected():
+                raise ef.ClientGone
+            for task in sorted(done, key=lambda t: tasks[t].index):
+                c = tasks.pop(task)
+                yield c, task.result()
+                if c.stats is None:
+                    tasks[asyncio.create_task(c.queue.get())] = c
+    finally:
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class EngineFailure(Exception):
+    pass
+
+
+async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new,
+                   stop_strs, parse_tools_for_sp, use_tools, tool_start=None,
+                   tool_strip_re=None, tool_lookback=24, tool_stream_parser_factory=None,
+                   stream_usage_mode=None, tools_take_truncated=False):
+    choices = [Choice(i, eid, q, sp, tool_stream_parser_factory() if tool_stream_parser_factory else None)
+               for i, (eid, q, sp) in enumerate(lanes)]
+    stream = body.get("stream", False)
+    mode = stream_usage_mode or ef.parse_stream_options(body)
+    rf = parse_response_format(body)
+    want_lp = bool(body.get("logprobs"))
+    keep = max((len(s) - 1 for s in stop_strs), default=0)
+    marker = tool_start if use_tools else None
+    meta = (rid, created, model_id)
+
+    async def events():
+        finished = 0
+        announce = stream
+        try:
+            async with aclosing(records(request, choices)) as source:
+                async for c, item in source:
+                    if isinstance(item, tuple):
+                        if item[0] == "logprob" and want_lp and not c.stopped:
+                            c.lps.append(ef.format_logprob_entry(c.sp.tok, *item[1:]))
+                        continue
+                    if isinstance(item, dict):
+                        c.stats = item
+                        if "error" in item:
+                            raise EngineFailure(item["error"])
+                        deltas = c.finish(parse_tools_for_sp, tools_take_truncated, max_new,
+                                          tool_strip_re, rf, want_lp)
+                    else:
+                        deltas = c.token(item, stop_strs, keep, marker, eng)
+                    # An accepted token can be buffered by the decoder, stop matcher
+                    # or tool parser. Send the role without waiting for visible text.
+                    if announce:
+                        announce = False
+                        for choice in choices:
+                            yield ef.make_sse_chunk(*meta, {"role": "assistant", "content": ""}, index=choice.index)
+                    for delta, lp in deltas:
+                        if stream:
+                            yield ef.make_sse_chunk(*meta, delta, logprobs=lp, index=c.index)
+                    if c.stats is not None:
+                        finished += 1
+                        if stream:
+                            u = usage(choices) if finished == len(choices) and mode == "inline" else None
+                            _, lp = c.delta()
+                            yield ef.make_sse_chunk(*meta, {}, c.result["finish_reason"], u, lp, c.index)
+            if stream and mode == "separate":
+                yield ef.make_sse_usage_chunk(*meta, usage(choices))
+        finally:
+            for c in choices:
+                if c.stats is None and not c.stopped:
+                    eng.cancel(c.eid)
+
+    async def sse(source, first):
+        try:
+            async with aclosing(source):
+                yield first
+                async for event in source:
+                    yield event
+                yield "data: [DONE]\n\n"
+        except (EngineFailure, ef.ToolCallError) as exc:
+            err = exc.body() if isinstance(exc, ef.ToolCallError) else ef.api_error(str(exc))[1]
+            yield "data: " + json.dumps({"error": err}, ensure_ascii=False) + "\n\n"
+        except ef.ClientGone:
+            return
+
+    try:
+        source = events()
+        if stream:
+            # Prime before committing HTTP 200, so a refused first event keeps its status.
+            first = await anext(source)
+            return StreamingResponse(sse(source, first), media_type="text/event-stream")
+        async for _ in source:
+            pass
+        return dict(id=rid, object="chat.completion", created=created, model=model_id,
+                    choices=[c.result for c in choices], usage=usage(choices))
+    except EngineFailure as exc:
+        return ef.error_response(str(exc))
+    except ef.ToolCallError as exc:
+        return ef.tool_call_error(exc)
+    except ef.ClientGone:
+        return Response(status_code=499)

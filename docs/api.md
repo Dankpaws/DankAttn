@@ -11,7 +11,7 @@
 | `hy4` | `http://127.0.0.1:8341/v1` | `dankattn run hy4` |
 | `ernie55` | `http://127.0.0.1:8343/v1` | `dankattn run ernie55` |
 
-If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Bearer <key>` on every request.
+If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Bearer <key>` on every request except `/health`.
 
 ## Endpoints
 
@@ -30,11 +30,25 @@ If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Beare
 
 ---
 
+## Chat choices and usage
+
+Omit the token limit to accept the server default. An explicit limit must be positive. Each of the 1–16 choices has its own grammar, stop matcher and seed. Streaming clients can request a separate final usage event with `stream_options.include_usage=true`. A stream that terminates with an error has no success marker.
+
+The server counts the prompt once, uses the smallest cached prefix across choices and sums generated tokens. Prefill time sums the work across choices. Wall time uses the longest choice. For structured output, check `usage.dankattn.schema.valid`. With multiple choices, `schema.choices` contains individual validation results in index order.
+
+Grouped, constrained, penalized and explicitly strict requests fail on engine loss because a partial replay could change their result. Other requests can resume by prefill. Set `DANKATTN_RESUME=0` to disable recovery.
+
 ## Qwen4 sampling
 
 `min_p` accepts values from 0 to 1 and defaults to 0. After temperature scaling and top-k selection, the sampler drops candidates below `min_p` times the most likely token's probability. It then applies `top_p`. With a unique maximum, `min_p=1` leaves only that token. Greedy decoding ignores the probability filters.
 
 The native sampler handles up to 64 candidates. Larger `top_k` values use full logits and may take longer. Requesting `logprobs` alone preserves the native sampler's token choice. Grammar masks, penalties and logit bias can change the distribution. A `start_group` containing a full-logit request uses the pool's per-lane sampler and checkpoint reuse instead of the shared prefill fork.
+
+Read `/v1/models` before sending images or parallel work. Image inputs require an active vision tower. The `infill` capability requires one lane and `parallel_2d` requires two.
+
+An independent request uses a lane only if it can retain the output allowance available on the largest slot. It may queue longer as a result. To start a group, send one text request per lane with `n=1` and a shared `start_group.id` and `start_group.count` (2 to 16, up to the configured lane count). Use each zero-based `start_group.index` exactly once. Explicit groups use the lane context limit. A complete group can wait for earlier work to drain. The timeout applies while members are missing.
+
+The tokens that close a thinking block count against the output limit. Requests combining a thinking budget and full logits use single-step sampling so that forced tokens receive matching logprobs and penalty counts. An explicit positive thinking budget cannot force closing tokens inside a grammar.
 
 ## Predicted Outputs & Burst Speculative Editing
 
@@ -77,6 +91,8 @@ curl http://127.0.0.1:8344/v1/chat/completions \
 ## Multi-Hole Infill (`POST /v1/infill`)
 
 Available on Qwen4 when serving with lanes (`DANKATTN_LANES >= 1`). Place `[[EDIT:id]]` or `[[MASK:id]]` markers in `code`; the server prefills the shared file once on Lane 0, forks the KV + GDN state across lanes, decodes all holes simultaneously, and stitches the result back into `code`.
+
+For both edit endpoints, treat deltas as previews. Apply changes only after `done`. Discard previews on a region error, length limit or disconnect. Repeated markers share a replacement. Explicit hole IDs must be unique and refer to original markers. Omitted markers remain untouched, and generated text is never scanned for new markers.
 
 ### Request fields
 

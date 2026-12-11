@@ -52,6 +52,7 @@ engine/
     serve.inc           Binary protocol ('OPUS'/'OPCX' frames) + continuous multi-lane scheduler
     main.mm             CLI driver (bench, spec, vtest, ntest, ctest, jtest, pprof, dprof, serve)
 server/
+  completion.py         Per-choice chat state, streaming and JSON results, usage and cancellation
   engine_frontend.py    Shared subprocess supervisor, binary framing, prefix splicer, HTTP helpers
   inkling2_server.py    OpenAI-compatible FastAPI server for Inkling-2-Mini (tools, reasoning, :Nx-fast / :Nx-select)
   inkling2_serve.sh     Start/stop/status/smoke wrapper for :8342

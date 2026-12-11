@@ -325,7 +325,7 @@ def read_exact(f, n):
 class EngineProc:
     """Supervises a DankAttn engine subprocess and multiplexes its OPUS/OPCX binary stream.
 
-    Stream resume: when the engine exits mid-request, a plain request (no group, no constrained decoding)
+    Stream resume: when the engine exits mid-request, a plain request (no group, constraints, penalties or explicit strict mode)
     is not failed. The front end keeps its prompt and the tokens already streamed, and once the restarted
     engine is ready it resubmits prompt + streamed tokens under the same rid, with the same seed and the
     remaining max_new / thinking budget. The client sees a pause, then the stream continues. Sampling is
@@ -376,14 +376,19 @@ class EngineProc:
     def metered(self, cb):
         """Wrap a request callback to track waiting, running, decode, and prefill counters."""
         first = [True]
+        ended = False
         with self.load_lock:
             self.load["waiting"] += 1
 
         def f(item):
+            nonlocal ended
             if isinstance(item, tuple):
                 cb(item)
                 return
             with self.load_lock:
+                if ended:
+                    return
+                ended = isinstance(item, dict)
                 if isinstance(item, int):
                     if first[0]:
                         self.load["waiting"] -= 1
@@ -422,6 +427,7 @@ class EngineProc:
                         self.metrics["requests_errors"] += 1
             cb(item)
 
+        f.reject = lambda: f({"error": "submission failed"})
         return f
 
     def _demux(self, proc):
@@ -643,7 +649,15 @@ class EngineProc:
             self.state["restarts"] += 1
             time.sleep(2)
 
-    def submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb,
+    def submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb, *args, **options):
+        try:
+            return self._submit(ids, max_new, spec, temp, top_p, top_k, seed, cb, *args, **options)
+        except Exception:
+            if hasattr(cb, "reject"):
+                cb.reject()
+            raise
+
+    def _submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb,
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
                penalties=None, prediction=None, prediction_workset=False):
@@ -675,7 +689,7 @@ class EngineProc:
                          group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg)
         with self.streams_lock:
             self.streams[rid] = cb
-            if self.RESUME_MAX and not group and not constrained:
+            if self.RESUME_MAX and not group and not constrained and not has_pen and not strict:
                 self.reqs[rid] = dict(
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
                     top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
@@ -695,7 +709,15 @@ class EngineProc:
 
     async def submit_async(self, *args, **kwargs):
         """Offload ensure_awake(), packet packing, and stdin.write() off the asyncio event loop."""
-        return await asyncio.to_thread(self.submit, *args, **kwargs)
+        task = asyncio.create_task(asyncio.to_thread(self.submit, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            def abandon(t):
+                if not t.cancelled() and t.exception() is None:
+                    self.cancel(t.result())
+            task.add_done_callback(abandon)
+            raise
 
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
               group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None):
@@ -771,6 +793,15 @@ class EngineProc:
         except (OSError, ValueError):
             pass
 
+    def fail_constraint(self, rid):
+        # A dead mask worker otherwise leaves the native step waiting for OPMK.
+        with self.streams_lock:
+            cb = self.streams.pop(rid, None)
+            self.reqs.pop(rid, None)
+        if cb is not None:
+            self._send_cancel(rid)
+            cb({"error": "constrained decoding failed"})
+
     def cancel(self, rid):
         with self.streams_lock:
             if rid not in self.streams:
@@ -786,6 +817,9 @@ class EngineProc:
             cb(self._resumed_stats(rec, dict(reused=0, prompt=0, generated=0, rounds=0, accepted=0,
                                              length=False, prefill_ms=0.0, wall_ms=0.0)))
             return
+        self._send_cancel(rid)
+
+    def _send_cancel(self, rid):
         try:
             with self.write_lock:
                 self.engine.stdin.write(struct.pack("<II", 0x5843504F, rid))
@@ -1011,6 +1045,10 @@ def _parse_allow_hosts(cli_hosts) -> set[str]:
 
 def install_security_middleware(app, allow_hosts=(), api_key="", max_body_mb=DEFAULT_MAX_BODY_MB):
     """Enforce Host/Origin checks (DNS rebinding & CSRF), Content-Type on POST, optional Bearer auth, and body size cap."""
+    @app.exception_handler(BadRequest)
+    async def invalid_request(request, exc):
+        return bad_request(str(exc))
+
     allowed = _parse_allow_hosts(allow_hosts)
     allow_any_host = "*" in allowed
     max_mb = max(1, int(max_body_mb))
@@ -1528,7 +1566,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
 def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_top_p=1.0,
                       default_top_k=0, default_min_p=None, parse_stops=True):
     """Parse common OpenAI sampling, budget, and stop-sequence fields from a chat request body."""
-    max_new = num(body, "max_tokens", int, 0, 0, 0xFFFFFFFF) or num(body, "max_completion_tokens", int, 0, 0, 0xFFFFFFFF) or default_max_new
+    max_new = num(body, "max_tokens", int, None, 1, 0xFFFFFFFF) or num(body, "max_completion_tokens", int, default_max_new, 1, 0xFFFFFFFF)
     temp = num(body, "temperature", float, default_temp, 0.0, 100.0)
     top_p = num(body, "top_p", float, default_top_p, 0.0, 1.0)
     top_k = max(0, num(body, "top_k", int, default_top_k, -1, 0xFFFFFFFF))
@@ -1557,6 +1595,10 @@ def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_t
     logprobs = bool(body.get("logprobs"))
     top_logprobs = num(body, "top_logprobs", int, 0, 0, 20) if logprobs else None
     rf = parse_response_format(body)
+    raw_format = body.get("response_format")
+    if raw_format is not None and rf is None and not (
+            isinstance(raw_format, dict) and raw_format.get("type") == "text"):
+        raise BadRequest("response_format must specify text, json_object or json_schema with a schema")
     return {
         "max_new": max_new, "temp": temp, "top_p": top_p, "top_k": top_k,
         "min_p": min_p, "seed": seed, "thinking_budget": tb, "stop_strs": stop_strs,
@@ -1609,7 +1651,8 @@ class ConstrainedDriver:
         self.tok = tok
         self.masker = masker if masker is not None else get_vocab_masker(tok)
         # dfa: any grammar with JsonSchemaDFA's interface (Qwen4 tool calls: qwen4_grammar.ToolGrammar)
-        self.dfa = dfa if dfa is not None else JsonSchemaDFA(rf.get("schema"))
+        # Grammar templates may be shared by every choice in the request.
+        self.dfa = dfa.clone() if dfa is not None else JsonSchemaDFA(rf.get("schema"))
         self.eos_ids = tuple(int(x) for x in eos_ids if x is not None)
         self.in_think = bool(thinking and think_close)
         self.think_close = think_close
@@ -1641,7 +1684,10 @@ class ConstrainedDriver:
             self._skip_ff += len(ff_ids)
             self.eng.send_ff(self.rid, ff_ids)
         if not self._closed:
-            self.eng.send_mask(self.rid, self.masker.allowed_ids(self.dfa, self.eos_ids, self._mask_cache))
+            allowed = self.masker.allowed_ids(self.dfa, self.eos_ids, self._mask_cache)
+            if not allowed:
+                raise ValueError("grammar has no legal continuation")
+            self.eng.send_mask(self.rid, allowed)
 
     def _handle_start(self, rid: int):
         self.rid = rid
@@ -1744,7 +1790,10 @@ class ConstrainedDriver:
                     break
             if ff_blocked:
                 break
-            masks.append(self.masker.allowed_ids(c_dfa, self.eos_ids, self._mask_cache))
+            allowed = self.masker.allowed_ids(c_dfa, self.eos_ids, self._mask_cache)
+            if not allowed:
+                break  # empty wire masks mean unrestricted sampling
+            masks.append(allowed)
             i += 1
         if not self._closed:
             self.eng.send_spec_masks(self.rid, masks)
@@ -1774,6 +1823,8 @@ class ConstrainedDriver:
             except Exception as e:
                 print(f"dankattn: constrained driver error on rid {self.rid}: {e}", file=sys.stderr, flush=True)
                 self.close()
+                if self.rid is not None:
+                    self.eng.fail_constraint(self.rid)
                 return
 
     def _enqueue(self, kind: int, val):
@@ -2083,468 +2134,18 @@ async def run_chat_completion(
     stream_usage_mode: str | None = None,
     tools_take_truncated: bool = False,
 ):
-    """Shared streaming and non-streaming OpenAI chat completion driver.
+    def parse(_sp, truncated=False):
+        return parse_tools_fn(truncated=truncated) if tools_take_truncated else parse_tools_fn()
 
-    parse_tools_fn() -> (content, calls) may raise ToolCallError (answered as a typed error); with
-    tools_take_truncated it is called as parse_tools_fn(truncated=...), truncated meaning the reply
-    was cut (max_tokens, capacity or a stop string) rather than ended by the model."""
-    watch = Watch(q, request)
-
-    def run_parse(item, cut):
-        if not tools_take_truncated:
-            return parse_tools_fn()
-        truncated = bool(cut or item.get("length") or item.get("generated", 0) >= max_new)
-        return parse_tools_fn(truncated=truncated)
-    max_stop_len = max((len(s) for s in stop_strs), default=0)
-    if stream_usage_mode is None:
-        try:
-            stream_usage_mode = parse_stream_options(body)
-        except BadRequest:
-            stream_usage_mode = "inline"
-
-    def chunk(delta, finish=None, usage=None, lp=None):
-        return make_sse_chunk(rid, created, model_id, delta, finish, usage, logprobs=lp)
-
-    def usage_of(st):
-        return make_usage(st, sp.n_reasoning)
-
-    tok_ref = getattr(sp, "tok", None)
-    want_lp = bool(body.get("logprobs")) and tok_ref is not None
-    lp_content: list[dict] = []
-
-    if body.get("stream"):
-        try:
-            first = await watch.get()
-        except ClientGone:
-            eng.cancel(eid)
-            return Response(status_code=499)
-        except asyncio.CancelledError:
-            eng.cancel(eid)
-            raise
-        if isinstance(first, dict) and "error" in first:
-            return error_response(first["error"])
-
-        async def gen():
-            done = False
-            try:
-                yield chunk({"role": "assistant", "content": ""})
-                held = ""
-                in_tool_call = False
-                stopped_by_str = False
-                pending = [first]
-                pending_lp = None
-                while True:
-                    item = pending.pop() if pending else await q.get()
-                    if isinstance(item, tuple) and item and item[0] == "logprob":
-                        if want_lp:
-                            pending_lp = format_logprob_entry(tok_ref, item[1], item[2], item[3])
-                        continue
-                    if isinstance(item, dict):
-                        if "error" in item:
-                            yield "data: " + json.dumps({"error": api_error(item["error"])[1]}, ensure_ascii=False) + "\n\n"
-                            done = True
-                            break
-                        u = usage_of(item)
-                        inline_u = u if stream_usage_mode == "inline" else None
-                        if stopped_by_str:
-                            yield chunk({}, "stop", inline_u)
-                            if stream_usage_mode == "separate":
-                                yield make_sse_usage_chunk(rid, created, model_id, u)
-                            yield "data: [DONE]\n\n"
-                            break
-                        if in_tool_call and tool_stream_parser is not None:
-                            tail_deltas = tool_stream_parser.finish()
-                            if tail_deltas:
-                                yield chunk({"tool_calls": tail_deltas})
-                            has_calls = tool_stream_parser.call_idx >= 0
-                            fr = "tool_calls" if has_calls else ("length" if item.get("length") or item["generated"] >= max_new else "stop")
-                            yield chunk({}, fr, inline_u)
-                            if stream_usage_mode == "separate":
-                                yield make_sse_usage_chunk(rid, created, model_id, u)
-                            yield "data: [DONE]\n\n"
-                            break
-                        try:
-                            _, calls = run_parse(item, False)
-                        except ToolCallError as e:
-                            yield "data: " + json.dumps({"error": e.body()}, ensure_ascii=False) + "\n\n"
-                            done = True
-                            break
-                        if calls:
-                            if tool_strip_re is not None:
-                                rest = tool_strip_re.sub("", held).strip()
-                                if rest:
-                                    yield chunk({"content": rest})
-                            elif held:
-                                yield chunk({"content": held})
-                            yield chunk({"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]})
-                        elif held:
-                            rest = tool_strip_re.sub("", held) if (tool_strip_re is not None and in_tool_call) else held
-                            if rest:
-                                yield chunk({"content": rest})
-                        yield chunk({}, finish_reason_of(item, calls, max_new), inline_u)
-                        if stream_usage_mode == "separate":
-                            yield make_sse_usage_chunk(rid, created, model_id, u)
-                        yield "data: [DONE]\n\n"
-                        break
-                    if stopped_by_str:
-                        continue
-                    r, c = sp.push(item)
-                    lp_obj = {"content": [pending_lp]} if pending_lp is not None else None
-                    pending_lp = None
-                    if r:
-                        yield chunk({"reasoning_content": r}, lp=lp_obj)
-                        lp_obj = None
-                    if c:
-                        if in_tool_call and tool_stream_parser is not None:
-                            deltas = tool_stream_parser.feed(c)
-                            if deltas:
-                                yield chunk({"tool_calls": deltas}, lp=lp_obj)
-                            continue
-                        held += c
-                        if stop_strs:
-                            cut_at = find_stop_cut(held, stop_strs)
-                            if cut_at is not None:
-                                if cut_at > 0:
-                                    yield chunk({"content": held[:cut_at]}, lp=lp_obj)
-                                held = ""
-                                stopped_by_str = True
-                                eng.cancel(eid)
-                                continue
-                        if tool_start and use_tools and not in_tool_call and tool_start in held:
-                            in_tool_call = True
-                            if tool_stream_parser is not None:
-                                ts_idx = held.find(tool_start)
-                                pre = held[:ts_idx]
-                                rest_tool = held[ts_idx:]
-                                held = ""
-                                if pre:
-                                    yield chunk({"content": pre}, lp=lp_obj)
-                                    lp_obj = None
-                                deltas = tool_stream_parser.feed(rest_tool)
-                                if deltas:
-                                    yield chunk({"tool_calls": deltas}, lp=lp_obj)
-                                continue
-                        if not in_tool_call:
-                            keep = 0
-                            if tool_start and use_tools and tool_lookback > 0 and "<" in held[-tool_lookback:]:
-                                keep = max(keep, len(held) - held.rfind("<"))
-                            if max_stop_len > 1:
-                                keep = max(keep, max_stop_len - 1)
-                            if len(held) > keep:
-                                emit_s = held[:-keep] if keep else held
-                                held = held[-keep:] if keep else ""
-                                yield chunk({"content": emit_s}, lp=lp_obj)
-                done = True
-            finally:
-                if not done:
-                    eng.cancel(eid)
-
-        return StreamingResponse(gen(), media_type="text/event-stream")
-
-    stopped_by_str = False
-    try:
-        while True:
-            item = await watch.get()
-            if isinstance(item, tuple) and item and item[0] == "logprob":
-                if want_lp:
-                    lp_content.append(format_logprob_entry(tok_ref, item[1], item[2], item[3]))
-                continue
-            if isinstance(item, dict):
-                if "error" in item:
-                    return error_response(item["error"])
-                break
-            if stopped_by_str:
-                continue
-            sp.push(item)
-            if stop_strs and sp.content:
-                cut_at = find_stop_cut(sp.content, stop_strs)
-                if cut_at is not None:
-                    sp.content = sp.content[:cut_at]
-                    stopped_by_str = True
-                    eng.cancel(eid)
-    except ClientGone:
-        eng.cancel(eid)
-        return Response(status_code=499)
-    except asyncio.CancelledError:
-        eng.cancel(eid)
-        raise
-
-    try:
-        content, calls = run_parse(item, stopped_by_str)
-    except ToolCallError as e:
-        return tool_call_error(e)
-    rf = parse_response_format(body)
-    schema_meta = None
-    if rf and content:
-        cleaned = content.strip()
-        if cleaned.startswith("```"):
-            lines = cleaned.splitlines()
-            if len(lines) >= 3 and lines[-1].strip() == "```":
-                cleaned = "\n".join(lines[1:-1]).strip()
-        try:
-            parsed_obj = json.loads(cleaned)
-            ok, err = validate_json_schema(parsed_obj, rf.get("schema"))
-            content = cleaned
-            schema_meta = {"valid": ok, **({"error": err} if err else {})}
-        except Exception as e:
-            schema_meta = {"valid": False, "error": f"invalid json: {e}"}
-    msg = {"role": "assistant", "content": content or None}
-    if sp.reasoning:
-        msg["reasoning_content"] = sp.reasoning
-    if calls:
-        msg["tool_calls"] = calls
-    usage = usage_of(item)
-    if schema_meta is not None:
-        usage["dankattn"]["schema"] = schema_meta
-    choice_obj = {
-        "index": 0, "message": msg,
-        "finish_reason": "stop" if stopped_by_str else finish_reason_of(item, calls, max_new),
-    }
-    if want_lp:
-        choice_obj["logprobs"] = {"content": lp_content}
-    return {
-        "id": rid, "object": "chat.completion", "created": created, "model": model_id,
-        "choices": [choice_obj],
-        "usage": usage,
-    }
+    return await run_chat_completion_n(
+        request, body, eng, [(eid, q, sp)], rid=rid, created=created, model_id=model_id,
+        max_new=max_new, stop_strs=stop_strs, parse_tools_for_sp=parse, use_tools=use_tools,
+        tool_start=tool_start, tool_strip_re=tool_strip_re, tool_lookback=tool_lookback,
+        tool_stream_parser_factory=lambda: tool_stream_parser, stream_usage_mode=stream_usage_mode,
+        tools_take_truncated=tools_take_truncated,
+    )
 
 
-async def run_chat_completion_n(
-    request: Request,
-    body: dict,
-    eng: EngineProc,
-    lanes: list[tuple[int, asyncio.Queue, object]],
-    *,
-    rid: str,
-    created: int,
-    model_id: str,
-    max_new: int,
-    stop_strs,
-    parse_tools_for_sp,
-    use_tools: bool,
-    tool_start: str | None = None,
-    tool_strip_re=None,
-    tool_lookback: int = 24,
-    tool_stream_parser_factory=None,
-    stream_usage_mode: str | None = None,
-    tools_take_truncated: bool = False,
-):
-    """Multi-choice (n > 1) streaming and non-streaming OpenAI chat completion driver."""
-    n_choices = len(lanes)
-    if n_choices == 1:
-        eid, q, sp = lanes[0]
-        return await run_chat_completion(
-            request, body, eng, eid, q, sp,
-            rid=rid, created=created, model_id=model_id, max_new=max_new,
-            stop_strs=stop_strs,
-            parse_tools_fn=(lambda truncated=False: parse_tools_for_sp(sp, truncated)) if tools_take_truncated else (lambda: parse_tools_for_sp(sp)),
-            use_tools=use_tools, tool_start=tool_start, tool_strip_re=tool_strip_re,
-            tool_lookback=tool_lookback,
-            tool_stream_parser=tool_stream_parser_factory() if tool_stream_parser_factory else None,
-            stream_usage_mode=stream_usage_mode,
-            tools_take_truncated=tools_take_truncated,
-        )
-
-    if stream_usage_mode is None:
-        try:
-            stream_usage_mode = parse_stream_options(body)
-        except BadRequest:
-            stream_usage_mode = "inline"
-    max_stop_len = max((len(s) for s in stop_strs), default=0)
-    want_lp = bool(body.get("logprobs"))
-
-    if body.get("stream"):
-        async def _gen():
-            done = False
-            try:
-                merged_q: asyncio.Queue = asyncio.Queue()
-                async def _pump(idx, q):
-                    while True:
-                        it = await q.get()
-                        await merged_q.put((idx, it))
-                        if isinstance(it, dict):
-                            return
-                tasks = [asyncio.create_task(_pump(i, q)) for i, (_, q, _) in enumerate(lanes)]
-                try:
-                    for i in range(n_choices):
-                        yield make_sse_chunk(rid, created, model_id, {"role": "assistant", "content": ""}, index=i)
-                    helds = ["" for _ in range(n_choices)]
-                    in_tc = [False for _ in range(n_choices)]
-                    stopped = [False for _ in range(n_choices)]
-                    parsers = [tool_stream_parser_factory() if tool_stream_parser_factory else None for _ in range(n_choices)]
-                    pending_lps = [None for _ in range(n_choices)]
-                    finished = 0
-                    agg_st = None
-                    while finished < n_choices:
-                        idx, item = await merged_q.get()
-                        eid, _, sp = lanes[idx]
-                        tok_ref = getattr(sp, "tok", None)
-                        if isinstance(item, tuple) and item and item[0] == "logprob":
-                            if want_lp and tok_ref is not None:
-                                pending_lps[idx] = format_logprob_entry(tok_ref, item[1], item[2], item[3])
-                            continue
-                        if isinstance(item, dict):
-                            finished += 1
-                            if "error" in item:
-                                yield "data: " + json.dumps({"error": api_error(item["error"])[1]}, ensure_ascii=False) + "\n\n"
-                                done = True
-                                return
-                            if agg_st is None:
-                                agg_st = dict(item)
-                            else:
-                                agg_st["generated"] += item["generated"]
-                                agg_st["rounds"] += item["rounds"]
-                                agg_st["accepted"] += item["accepted"]
-                                agg_st["wall_ms"] = max(agg_st["wall_ms"], item["wall_ms"])
-                            total_r = sum(getattr(s, "n_reasoning", 0) for _, _, s in lanes)
-                            inline_u = make_usage(agg_st, total_r) if (finished == n_choices and stream_usage_mode == "inline") else None
-                            if stopped[idx]:
-                                yield make_sse_chunk(rid, created, model_id, {}, "stop", inline_u, index=idx)
-                                continue
-                            if in_tc[idx] and parsers[idx] is not None:
-                                tail_d = parsers[idx].finish()
-                                if tail_d:
-                                    yield make_sse_chunk(rid, created, model_id, {"tool_calls": tail_d}, index=idx)
-                                fr = "tool_calls" if parsers[idx].call_idx >= 0 else ("length" if item.get("length") or item["generated"] >= max_new else "stop")
-                                yield make_sse_chunk(rid, created, model_id, {}, fr, inline_u, index=idx)
-                                continue
-                            _, calls = parse_tools_for_sp(sp)
-                            if calls:
-                                if tool_strip_re is not None:
-                                    rest = tool_strip_re.sub("", helds[idx]).strip()
-                                    if rest:
-                                        yield make_sse_chunk(rid, created, model_id, {"content": rest}, index=idx)
-                                elif helds[idx]:
-                                    yield make_sse_chunk(rid, created, model_id, {"content": helds[idx]}, index=idx)
-                                yield make_sse_chunk(rid, created, model_id, {"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]}, index=idx)
-                            elif helds[idx]:
-                                yield make_sse_chunk(rid, created, model_id, {"content": helds[idx]}, index=idx)
-                            yield make_sse_chunk(rid, created, model_id, {}, finish_reason_of(item, calls, max_new), inline_u, index=idx)
-                            continue
-                        if stopped[idx]:
-                            continue
-                        r, c = sp.push(item)
-                        lp_obj = {"content": [pending_lps[idx]]} if pending_lps[idx] is not None else None
-                        pending_lps[idx] = None
-                        if r:
-                            yield make_sse_chunk(rid, created, model_id, {"reasoning_content": r}, logprobs=lp_obj, index=idx)
-                            lp_obj = None
-                        if c:
-                            if in_tc[idx] and parsers[idx] is not None:
-                                ds = parsers[idx].feed(c)
-                                if ds:
-                                    yield make_sse_chunk(rid, created, model_id, {"tool_calls": ds}, logprobs=lp_obj, index=idx)
-                                continue
-                            helds[idx] += c
-                            if stop_strs:
-                                cut_at = find_stop_cut(helds[idx], stop_strs)
-                                if cut_at is not None:
-                                    if cut_at > 0:
-                                        yield make_sse_chunk(rid, created, model_id, {"content": helds[idx][:cut_at]}, logprobs=lp_obj, index=idx)
-                                    helds[idx] = ""
-                                    stopped[idx] = True
-                                    eng.cancel(eid)
-                                    continue
-                            if tool_start and use_tools and not in_tc[idx] and tool_start in helds[idx]:
-                                in_tc[idx] = True
-                                if parsers[idx] is not None:
-                                    ts_i = helds[idx].find(tool_start)
-                                    pre, rest_t = helds[idx][:ts_i], helds[idx][ts_i:]
-                                    helds[idx] = ""
-                                    if pre:
-                                        yield make_sse_chunk(rid, created, model_id, {"content": pre}, logprobs=lp_obj, index=idx)
-                                        lp_obj = None
-                                    ds = parsers[idx].feed(rest_t)
-                                    if ds:
-                                        yield make_sse_chunk(rid, created, model_id, {"tool_calls": ds}, logprobs=lp_obj, index=idx)
-                                    continue
-                            if not in_tc[idx]:
-                                keep = 0
-                                if tool_start and use_tools and "<" in helds[idx][-tool_lookback:]:
-                                    keep = max(keep, len(helds[idx]) - helds[idx].rfind("<"))
-                                if max_stop_len > 1:
-                                    keep = max(keep, max_stop_len - 1)
-                                if len(helds[idx]) > keep:
-                                    emit_s = helds[idx][:-keep] if keep else helds[idx]
-                                    helds[idx] = helds[idx][-keep:] if keep else ""
-                                    yield make_sse_chunk(rid, created, model_id, {"content": emit_s}, logprobs=lp_obj, index=idx)
-                    if stream_usage_mode == "separate" and agg_st is not None:
-                        total_r = sum(getattr(s, "n_reasoning", 0) for _, _, s in lanes)
-                        yield make_sse_usage_chunk(rid, created, model_id, make_usage(agg_st, total_r))
-                    yield "data: [DONE]\n\n"
-                    done = True
-                finally:
-                    for t in tasks:
-                        t.cancel()
-            finally:
-                if not done:
-                    for eid, _, _ in lanes:
-                        eng.cancel(eid)
-        return StreamingResponse(_gen(), media_type="text/event-stream")
-
-    async def _collect(idx, eid, q, sp):
-        watch = Watch(q, request)
-        tok_ref = getattr(sp, "tok", None)
-        lps = []
-        stopped_by_str = False
-        while True:
-            item = await watch.get()
-            if isinstance(item, tuple) and item and item[0] == "logprob":
-                if want_lp and tok_ref is not None:
-                    lps.append(format_logprob_entry(tok_ref, item[1], item[2], item[3]))
-                continue
-            if isinstance(item, dict):
-                return idx, item, sp, stopped_by_str, lps
-            if stopped_by_str:
-                continue
-            sp.push(item)
-            if stop_strs and sp.content:
-                cut_at = find_stop_cut(sp.content, stop_strs)
-                if cut_at is not None:
-                    sp.content = sp.content[:cut_at]
-                    stopped_by_str = True
-                    eng.cancel(eid)
-
-    try:
-        results = await asyncio.gather(*(_collect(i, eid, q, sp) for i, (eid, q, sp) in enumerate(lanes)))
-    except ClientGone:
-        for eid, _, _ in lanes:
-            eng.cancel(eid)
-        return Response(status_code=499)
-    except asyncio.CancelledError:
-        for eid, _, _ in lanes:
-            eng.cancel(eid)
-        raise
-
-    choices_out = []
-    agg_st = None
-    total_r = 0
-    for idx, item, sp, stopped_by_str, lps in sorted(results, key=lambda x: x[0]):
-        if "error" in item:
-            return error_response(item["error"])
-        total_r += getattr(sp, "n_reasoning", 0)
-        if agg_st is None:
-            agg_st = dict(item)
-        else:
-            agg_st["generated"] += item["generated"]
-            agg_st["rounds"] += item["rounds"]
-            agg_st["accepted"] += item["accepted"]
-            agg_st["wall_ms"] = max(agg_st["wall_ms"], item["wall_ms"])
-        content, calls = parse_tools_for_sp(sp)
-        msg = {"role": "assistant", "content": content or None}
-        if sp.reasoning:
-            msg["reasoning_content"] = sp.reasoning
-        if calls:
-            msg["tool_calls"] = calls
-        ch_obj = {
-            "index": idx, "message": msg,
-            "finish_reason": "stop" if stopped_by_str else finish_reason_of(item, calls, max_new),
-        }
-        if want_lp:
-            ch_obj["logprobs"] = {"content": lps}
-        choices_out.append(ch_obj)
-    return {
-        "id": rid, "object": "chat.completion", "created": created, "model": model_id,
-        "choices": choices_out,
-        "usage": make_usage(agg_st, total_r),
-    }
+async def run_chat_completion_n(request, body, eng, lanes, **options):
+    from completion import complete
+    return await complete(request, body, eng, lanes, **options)

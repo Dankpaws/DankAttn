@@ -16,6 +16,7 @@ regions decoded simultaneously in lockstep via `forward_lanes`):
       (fast 1-lane JSON contract -> K parallel forked writers).
 """
 import asyncio, json, re, textwrap, time, uuid
+from contextlib import aclosing
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -67,7 +68,11 @@ def _extract_holes(code: str, holes_in):
             instr = str(h.get("instruction") or h.get("spec") or "Implement this region cleanly.")
         else:
             raise BadRequest("each hole must be an object {id, instruction} or string")
-        marker = found_markers.get(hid) or f"[[EDIT:{hid}]]"
+        if hid not in found_markers:
+            raise BadRequest(f"no marker for hole {hid!r}")
+        if any(h["id"] == hid for h in out):
+            raise BadRequest(f"duplicate hole {hid!r}")
+        marker = found_markers[hid]
         out.append({"id": hid, "instruction": instr, "marker": marker})
     return out
 
@@ -82,7 +87,7 @@ def _normalize_block_indent(rep: str, target_indent: str) -> str:
         other_indents = [len(ln) - len(ln.lstrip(" \t")) for ln in lines[1:] if ln.strip()]
         if other_indents:
             min_other = min(other_indents)
-            if min_other > 0:
+            if min_other > 0 and not lines[0].rstrip().endswith((":", "{", "(", "[")):
                 lines[0] = (" " * min_other) + lines[0]
     dedented = textwrap.dedent("\n".join(lines))
     if not target_indent:
@@ -91,31 +96,43 @@ def _normalize_block_indent(rep: str, target_indent: str) -> str:
 
 
 def _stitch_code(code: str, holes: list[dict], filled: dict[str, str]) -> str:
-    out = code
-    for h in holes:
-        hid = h["id"]
-        if hid not in filled:
+    """Apply one edit per original occurrence. Generated text is never scanned for holes."""
+    selected = {h["id"] for h in holes}
+    blocks, cursor = [], 0
+    for m in _HOLE_RE.finditer(code):
+        hid = m.group(1)
+        if hid not in selected:
             continue
         raw = _strip_fences(filled[hid])
-        marker = h["marker"]
-        # Match full line containing marker so we preserve its exact leading whitespace
-        pat = re.compile(r"^([ \t]*)" + re.escape(marker) + r"[ \t]*$", re.M)
-        m = pat.search(out)
-        if m:
-            indent = m.group(1)
-            # If marker sits at col 0 directly under a `:` block header (Python), infer +4 spaces
-            if not indent:
-                prev_nl = out.rfind("\n", 0, m.start())
-                prev_prev_nl = out.rfind("\n", 0, prev_nl) if prev_nl > 0 else -1
-                prev_line = out[prev_prev_nl + 1:prev_nl] if prev_nl > 0 else ""
-                if prev_line.rstrip().endswith(":"):
-                    prev_indent = prev_line[:len(prev_line) - len(prev_line.lstrip(" \t"))]
-                    indent = prev_indent + "    "
+        start, end = m.span()
+        line = code.rfind("\n", 0, start) + 1
+        eol = code.find("\n", end)
+        if eol < 0:
+            eol = len(code)
+        indent = code[line:start]
+        if not indent.strip(" \t") and not code[end:eol].strip(" \t\r"):
+            start, end = line, eol
+            if end > start and code[end-1] == "\r":
+                end -= 1
+            if not indent and line:
+                prev = code[code.rfind("\n", 0, line-1)+1:line-1]
+                if prev.rstrip().endswith(":"):
+                    indent = prev[:len(prev)-len(prev.lstrip(" \t"))] + "    "
             rep = _normalize_block_indent(raw, indent)
-            out = out[:m.start()] + rep + out[m.end():]
+            if code[end:end+2] == "\r\n":
+                rep = rep.replace("\n", "\r\n")
         else:
-            out = out.replace(marker, raw.rstrip("\n"), 1)
-    return out
+            rep = raw.rstrip("\r\n")
+        blocks.extend((code[cursor:start], rep))
+        cursor = end
+    blocks.append(code[cursor:])
+    return "".join(blocks)
+
+
+async def _serialize(events):
+    async with aclosing(events):
+        async for name, data in events:
+            yield _sse(name, data)
 
 
 def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, model_id,
@@ -123,7 +140,7 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
                        stop_markers=("<|im_end|>", "<|endoftext|>"), use_group=True):
     """Attach /v1/infill and /v1/parallel routes to the FastAPI app."""
 
-    async def _run_group_stream(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
+    async def _group_events(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
                                 thinkings: list[bool], max_new: int, temp: float, top_p: float,
                                 top_k: int, seed: int, init_payload: dict, stitch_fn=None):
         K = len(region_meta)
@@ -134,7 +151,6 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
             for i in range(K)
         ]
         gid = next_gid_fn()
-        eids = []
         t0 = time.monotonic()
 
         def make_cb(idx: int):
@@ -143,34 +159,41 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
             return eng.metered(on_item)
 
         def _submit_all():
-            out_ids = []
-            for idx in range(K):
-                grp = (gid, K, idx) if (use_group and K > 1) else None
-                eid = eng.submit(
-                    prompts_ids[idx], max_new, not no_spec, temp, top_p, top_k,
-                    (seed + idx) & ((1 << 64) - 1), make_cb(idx), group=grp,
-                )
-                out_ids.append(eid)
-            return out_ids
+            ids = []
+            try:
+                for idx in range(K):
+                    grp = (gid, K, idx) if (use_group and K > 1) else None
+                    ids.append(eng.submit(
+                        prompts_ids[idx], max_new, not no_spec, temp, top_p, top_k,
+                        (seed + idx) & ((1 << 64) - 1), make_cb(idx), group=grp,
+                    ))
+                return ids
+            except Exception:
+                for eid in ids:
+                    eng.cancel(eid)
+                raise
 
+        # Cancelling to_thread does not stop a submission already writing a packet.
+        # Ensure the eventual owner always cancels every abandoned request.
+        task = asyncio.create_task(asyncio.to_thread(_submit_all))
         try:
-            # Submit all K members back-to-back in one thread so they arrive in the same C++ queue drain
-            eids = await asyncio.to_thread(_submit_all)
-        except Unavailable as e:
-            for eid in eids:
-                eng.cancel(eid)
-            raise e
+            eids = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            def abandon(t):
+                if not t.cancelled() and t.exception() is None:
+                    for eid in t.result():
+                        eng.cancel(eid)
+            task.add_done_callback(abandon)
+            raise
 
         async def event_gen():
-            yield _sse("init", init_payload)
             done_set = set()
             tok_counts = [0] * K
             texts = [""] * K
             try:
+                yield "init", init_payload
                 while len(done_set) < K:
                     if await request.is_disconnected():
-                        for eid in eids:
-                            eng.cancel(eid)
                         return
                     try:
                         idx, item = await asyncio.wait_for(merged_q.get(), timeout=0.5)
@@ -181,16 +204,19 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
                         _, d_content = splitters[idx].push(item)
                         if d_content:
                             texts[idx] += d_content
-                            yield _sse("region_delta", {
+                            yield ("region_delta", {
                                 "id": region_meta[idx]["id"],
                                 "index": idx,
                                 "delta": d_content,
                             })
                     elif isinstance(item, dict):
-                        if "error" in item:
-                            yield _sse("error", {"id": region_meta[idx]["id"], "index": idx, "error": item["error"]})
                         done_set.add(idx)
-                        yield _sse("region_done", {
+                        if "error" in item or item.get("length"):
+                            yield "error", {"id": region_meta[idx]["id"], "index": idx,
+                                            "error": item.get("error", "region reached its token limit")}
+                            return
+                        tok_counts[idx] = item.get("generated", tok_counts[idx])
+                        yield ("region_done", {
                             "id": region_meta[idx]["id"],
                             "index": idx,
                             "tokens": tok_counts[idx],
@@ -211,10 +237,10 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
                 }
                 if stitch_fn is not None:
                     done_obj["code"] = stitch_fn(filled)
-                yield _sse("done", done_obj)
+                yield "done", done_obj
             finally:
-                if len(done_set) < K:
-                    for eid in eids:
+                for i, eid in enumerate(eids):
+                    if i not in done_set:
                         eng.cancel(eid)
 
         return event_gen()
@@ -222,26 +248,23 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
     async def _collect_group(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
                              thinkings: list[bool], max_new: int, temp: float, top_p: float,
                              top_k: int, seed: int, stitch_fn=None):
-        gen = await _run_group_stream(
+        gen = await _group_events(
             request, region_meta, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, {}, stitch_fn,
         )
-        final_obj = None
-        errors = []
-        async for chunk in gen:
-            if chunk.startswith("event: error\n"):
-                data_line = chunk.split("data: ", 1)[1].strip()
-                errors.append(json.loads(data_line).get("error", "unknown engine error"))
-            elif chunk.startswith("event: done\n"):
-                data_line = chunk.split("data: ", 1)[1].strip()
-                final_obj = json.loads(data_line)
-        if errors:
-            raise Unavailable("; ".join(errors))
-        return final_obj or {"regions": {}, "stats": {}}
+        async with aclosing(gen):
+            async for name, payload in gen:
+                if name == "error":
+                    raise Unavailable(payload["error"])
+                if name == "done":
+                    return payload
+        raise Unavailable("region generation interrupted")
 
     @app.post("/v1/infill")
     async def v1_infill(request: Request):
         try:
             body = await json_body(request)
+            if not isinstance(body, dict):
+                raise BadRequest("the request body must be a JSON object")
         except PayloadTooLarge as e:
             return payload_too_large(str(e))
         except BadRequest as e:
@@ -252,7 +275,7 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
             return bad_request("`code` must be a non-empty string containing [[EDIT:id]] or [[MASK:id]] markers")
         try:
             holes = _extract_holes(code, body.get("holes"))
-            max_lanes = max(1, int(max_lanes_fn()))
+            max_lanes = int(max_lanes_fn())
             if len(holes) > max_lanes:
                 return bad_request(f"requested {len(holes)} parallel holes, but server has DANKATTN_LANES={max_lanes}")
             max_new = num(body, "max_tokens", int, 512, 1, 16384)
@@ -303,10 +326,10 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
 
         try:
             if stream:
-                gen = await _run_group_stream(
+                gen = await _group_events(
                     request, holes, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload, stitch_fn,
                 )
-                return StreamingResponse(gen, media_type="text/event-stream")
+                return StreamingResponse(_serialize(gen), media_type="text/event-stream")
             res = await _collect_group(
                 request, holes, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, stitch_fn,
             )
@@ -318,6 +341,8 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
     async def v1_parallel(request: Request):
         try:
             body = await json_body(request)
+            if not isinstance(body, dict):
+                raise BadRequest("the request body must be a JSON object")
         except PayloadTooLarge as e:
             return payload_too_large(str(e))
         except BadRequest as e:
@@ -327,7 +352,9 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
         if not prompt:
             return bad_request("`prompt` must be a non-empty string")
         try:
-            max_lanes = max(1, int(max_lanes_fn()))
+            max_lanes = int(max_lanes_fn())
+            if max_lanes < 2:
+                raise BadRequest("parallel generation requires at least two lanes")
             max_new = num(body, "max_tokens", int, 768, 1, 16384)
             temp = num(body, "temperature", float, 0.2, 0.0, 2.0)
             top_p = num(body, "top_p", float, 0.95, 0.0, 1.0)
@@ -379,6 +406,8 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
             if not regions:
                 return bad_request("auto-skeleton produced 0 regions")
 
+        if len({r["id"] for r in regions}) != len(regions):
+            return bad_request("region IDs must be unique")
         region_list = "\n".join(f"- {r['id']}: {r['spec']}" for r in regions)
         shared_prefix = (
             f"Project task:\n{prompt}\n\n"
@@ -403,10 +432,10 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
         }
         try:
             if stream:
-                gen = await _run_group_stream(
+                gen = await _group_events(
                     request, regions, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload,
                 )
-                return StreamingResponse(gen, media_type="text/event-stream")
+                return StreamingResponse(_serialize(gen), media_type="text/event-stream")
             res = await _collect_group(
                 request, regions, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed,
             )

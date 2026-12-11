@@ -66,6 +66,8 @@ THINK_FORCE = tok.encode("\n\n</think>\n\n", add_special_tokens=False).ids
 EFFORT_BUDGET = {"low": 2048, "medium": 8192}
 
 LANES = int(os.environ.get("DANKATTN_LANES", "0"))
+if not 0 <= LANES <= 16:
+    ap.error("DANKATTN_LANES must be between 0 and 16")
 groups = {}
 gids = itertools.count(1)
 
@@ -80,14 +82,17 @@ eng = EngineProc(
 
 def group_of(body):
     g = body.get("start_group")
-    if not g or int(g.get("count", 1)) < 2:
+    if g is None:
         return None
+    count, index = g["count"], g["index"]
+    if type(count) is not int or type(index) is not int or not 2 <= count <= 16:
+        raise ValueError("invalid group")
     key = str(g["id"])
     if key not in groups:
         if len(groups) > 1024:
             groups.pop(next(iter(groups)))
         groups[key] = next(gids)
-    return groups[key], int(g["count"]), int(g.get("index", 0))
+    return groups[key], count, index
 
 
 # Qwen4 templates take reasoning_effort in {xhigh, high, low, off} and fail on anything else; map the
@@ -113,7 +118,7 @@ else:
     EFFORT_QWEN4 = {"none": "off", "minimal": "off", "off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
 
 # Images: a pack with a vision tower (<pack>/vision, convert/pack_vision.py) on the Qwen4 encoder path.
-# Without one, image parts are dropped as before.
+# Text-only packs must never answer as if they saw an image.
 VISION = QWEN4 is not None and os.path.exists(os.path.join(args.pack, "vision", "manifest.json")) and \
     os.environ.get("DANKATTN_VISION", "1") != "0"
 if VISION:
@@ -127,6 +132,14 @@ def encode_with_vision(body):
 
     Expands <|image_pad|> runs using the exact normalized/reordered messages rendered by Qwen4ChatEncoder,
     so /v1/chat/completions, /tokenize, and /v1/messages/count_tokens all agree on token counts and order."""
+    if not VISION:
+        for m in body.get("messages", []):
+            parts = m.get("content") if isinstance(m, dict) else None
+            if isinstance(parts, list) and any(isinstance(p, dict) and (
+                p.get("type") in ("image", "image_url", "video", "video_url")
+                or any(k in p for k in ("image", "image_url", "video", "video_url"))
+            ) for p in parts):
+                raise BadRequest("this pack has no active vision tower; use a vision-enabled pack")
     if QWEN4 is None:
         prompt = render(body)
         return tok.encode(prompt, add_special_tokens=False).ids, prompt.rstrip().endswith("<think>"), None
@@ -205,11 +218,13 @@ app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: max(LANES, 1), render, tok,
-    extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES, "vision": VISION, "parallel_2d": True}},
+    extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES, "vision": VISION, "parallel_2d": LANES >= 2,
+                                           "infill": LANES >= 1, "max_choices": 16,
+                                           "structured_outputs": QWEN4 is not None}},
     encode_fn=lambda body: encode(body)[0],
 )
 register_2d_routes(
-    app, eng, tok, encode, lambda: next(gids), lambda: max(LANES, 1), args.model_id,
+    app, eng, tok, encode, lambda: next(gids), lambda: LANES, args.model_id,
     think_end=THINK_END, no_spec=args.no_spec,
 )
 
@@ -256,8 +271,10 @@ async def chat(request: Request):
     try:
         grp = group_of(body)
     except (TypeError, ValueError, KeyError, AttributeError):
-        return bad_request("start_group must be {id, count, index} with integer count and index")
-    n_choices = 1 if grp is not None else p["n"]
+        return bad_request("start_group must be {id, count, index} with integer count (2 to 16) and index")
+    if grp and (p["n"] != 1 or not 0 <= grp[2] < grp[1]):
+        return bad_request("start_group requires n=1 and 0 <= index < count")
+    n_choices = p["n"]
     extra_stops = []
     for s in stop_strs:
         sids = tok.encode(s, add_special_tokens=False).ids
@@ -273,9 +290,13 @@ async def chat(request: Request):
         except (BadRequest, ValueError) as e:
             return bad_request(str(e))
         if dfa is not None:
+            if tb and budget:
+                return bad_request("explicit thinking_budget cannot force tokens inside a grammar")
             budget = 0  # forced closing tokens would bypass the grammar
 
-    pred_ids = parse_prediction(body, tok)
+    if grp and vision_imgs:
+        return bad_request("start_group does not support images")
+    pred_ids = await asyncio.to_thread(parse_prediction, body, tok)
     pred_ws = is_prediction_workset(body)
     lanes = []
     cdrvs = []
@@ -313,6 +334,12 @@ async def chat(request: Request):
             else:
                 sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"))
             lanes.append((eid, q, sp))
+    except asyncio.CancelledError:
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
+        raise
     except Unavailable as e:
         for c in cdrvs:
             c.close()
