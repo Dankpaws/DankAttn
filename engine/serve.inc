@@ -149,6 +149,11 @@ struct Think {
   }
 };
 
+// The fast sampler only represents top-k up to 64 and has no min-p filter.
+static bool needs_full_sampler(const Req& q) {
+  return (q.flags & EXACT_FLAGS) || q.min_p > 0 || q.top_k > 64;
+}
+
 void set_sampling(qwen::Model& m, const Req& q) {
   m.temp = q.temp;
   m.top_p = q.top_p;
@@ -329,8 +334,8 @@ struct Server {
     bool spec = false;  // admitted with the MTP pass: may run joint speculation rounds
     bool exact = false; // constrained / logprobs / penalties (EXACT_FLAGS)
     bool looped = false;
-    std::vector<uint32_t> pf_rest;  // remaining prompt tokens for interleaved chunked prefill
-    bool prefilling() const { return !pf_rest.empty(); }
+    size_t pf_next = SIZE_MAX;  // cursor into the immutable request prompt
+    bool prefilling() const { return pf_next < q->ids.size(); }
     std::vector<uint32_t> acc;  // joint speculation: pairs awaiting the next accept call
     uint32_t accepted = 0, rounds = 0;
     Think th;
@@ -569,7 +574,7 @@ struct Server {
       r->fork_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tf).count();
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
-    r->exact = (q->flags & EXACT_FLAGS) != 0u;
+    r->exact = needs_full_sampler(*q);
     m.lp_full = r->exact;  // exact lanes sample from whole logits rows (lm_head pruning stays off for them)
     r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
@@ -578,7 +583,7 @@ struct Server {
     if (pf_dec_chunk > 0 && any_decoding && rem > pf_dec_chunk) {
       // Interleave chunked prefill with active decoding lanes so they never freeze on long prompts.
       if (r->spec) m.mtp_pos = m.pos;
-      r->pf_rest.assign(q->ids.begin() + m.pos, q->ids.end());
+      r->pf_next = m.pos;
       lane_used[k] = ++tick;
       runs.push_back(std::move(r));
       return;
@@ -699,13 +704,13 @@ struct Server {
     uint32_t n_dec = in_slot ? 1u : 0u;
     for (const auto& rp : runs) if (!rp->prefilling()) n_dec++;
     const uint32_t lim = dankattn::sched::adaptive_pf_chunk(qwen::MP, pf_dec_chunk, 64u, n_dec);
-    const size_t take = std::min<size_t>(lim, r.pf_rest.size());
-    std::vector<uint32_t> chunk(r.pf_rest.begin(), r.pf_rest.begin() + long(take));
-    r.pf_rest.erase(r.pf_rest.begin(), r.pf_rest.begin() + long(take));
+    const size_t end = std::min(r.pf_next + lim, r.q->ids.size());
+    std::vector<uint32_t> chunk(r.q->ids.begin() + r.pf_next, r.q->ids.begin() + end);
+    r.pf_next = end;
     qwen::Model& m = *lanes[r.lane];
     set_sampling(m, *r.q);
     qwen::SpecStats st;
-    if (r.exact && r.pf_rest.empty()) {
+    if (r.exact && !r.prefilling()) {
       if (chunk.size() > 1) m.feed(std::vector<uint32_t>(chunk.begin(), chunk.end() - 1), false, &st);
       m.mtp_synced = m.df2_synced = false;
       double gms = 0;
@@ -719,7 +724,7 @@ struct Server {
     }
     const uint32_t last = m.feed(chunk, r.spec, &st);
     r.pre_ms += float(st.prefill_ms);
-    if (r.pf_rest.empty()) {
+    if (!r.prefilling()) {
       r.x = last;
       if (r.spec) {
         memcpy(m.seed_h_lane[r.lane].contents, m.seed_h.contents, m.seed_h.length);
@@ -918,7 +923,7 @@ struct Server {
     dankattn::sched::LoopGuard guard;
     bool looped = false;
     try {
-    if ((q.flags & EXACT_FLAGS) && exact_spec && (q.flags & 1) && m.has_df2) {
+    if (needs_full_sampler(q) && exact_spec && (q.flags & 1) && m.has_df2) {
       ServeHook hook(inbox_state(), q, m);
       m.exact_hook = &hook;
       const uint32_t n = m.generate(q.ids, max_new, true, [&](uint32_t t) {
@@ -935,7 +940,7 @@ struct Server {
       end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new || looped);
       return false;
     }
-    if (q.flags & EXACT_FLAGS) {
+    if (needs_full_sampler(q)) {
       bool length = false;
       m.lp_full = true;  // exact_run samples from whole logits rows
       const uint32_t n = exact_run(m, q, max_new, st, length);
@@ -1028,6 +1033,10 @@ struct Server {
     std::vector<uint32_t> max_new(N);
     for (uint32_t k = 0; k < N; k++) {
       const Req& q = *g[k];
+      if (needs_full_sampler(q)) {
+        refuse("full sampling (grammar, logprobs, penalties, min_p or top_k > 64) requires independent requests");
+        return;
+      }
       if (q.ids.empty() || !q.max_new) { refuse("member " + std::to_string(k) + " has an empty prompt or max_tokens 0"); return; }
       if (q.ids.size() + 9 > cap) {
         refuse("member " + std::to_string(k) + " prompt of " + std::to_string(q.ids.size()) +

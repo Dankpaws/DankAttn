@@ -1,5 +1,6 @@
 #define DANKATTN_MTL4_IMPL
 #include "model.h"
+#include "prompt_window.h"
 #include "core/runtime.h"
 #include "mm_args.h"
 #include "ngram.h"

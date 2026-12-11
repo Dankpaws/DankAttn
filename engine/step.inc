@@ -945,14 +945,13 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
     // rows fetched in the background while the previous chunk was on the GPU (see feed)
     memcpy(ple_e.contents, pre_frag.data(), pre_frag.size() * 2);
   } else if (ngram) {  // no table without PLE layers (dense Qwen4)
-    const size_t tail = ngram->ngram_size + 1;
     // decode / verify steps: the rows are fetched on another thread while the host encodes and the GPU runs the
     // layers before the first PLE layer, which waits for ple_event (as the speculation rounds do). Bit-identical.
     // DANKATTN_PLAIN_ASYNC=0 fetches them before encoding.
     static const bool plain_async = !(getenv("DANKATTN_PLAIN_ASYNC") && atoi(getenv("DANKATTN_PLAIN_ASYNC")) == 0);
     if (plain_async && dec(M) && mtl4 && mtl4->enabled && !profile) {
-      auto hist = std::make_shared<std::vector<uint32_t>>(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-      hist->insert(hist->end(), toks.begin(), toks.end());
+      auto hist = std::make_shared<std::vector<uint32_t>>(
+          dankattn::prompt_window(history, toks.data(), M, ngram->ngram_size));
       const uint64_t val = ++ple_counter;
       ple_wait = val;
       plain_rows_grp = dispatch_group_create();
@@ -964,8 +963,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
         evt.signaledValue = val;
       });
     } else {
-      std::vector<uint32_t> hist(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-      hist.insert(hist.end(), toks.begin(), toks.end());
+      auto hist = dankattn::prompt_window(history, toks.data(), M, ngram->ngram_size);
       ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
     }
   }
@@ -1457,9 +1455,10 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
     memcpy((uint32_t*)ids.contents + ln.row0, t.data(), ln.M * 4);
     set_rope(ln.p0, ln.M, ln.slot);
     ln.m->pending_toks = t;
-    std::vector<uint32_t> hist = ln.m->history;
-    hist.insert(hist.end(), t.begin(), t.end());
-    if (ngram) ngram->rows_frag_at(hist, ln.M, ln.row0, (uint16_t*)ple_e.contents);
+    if (ngram) {
+      auto hist = dankattn::prompt_window(ln.m->history, t.data(), ln.M, ngram->ngram_size);
+      ngram->rows_frag_at(hist, ln.M, ln.row0, (uint16_t*)ple_e.contents);
+    }
   }
   rope = rope_slot[0];
   rope_blk = rope_blk_slot[0];
@@ -2513,8 +2512,8 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     const size_t i2 = i + c.size();
     if (PRE_ROWS && ngram && i2 < toks.size()) {
       const uint32_t m2 = uint32_t(std::min<size_t>(MP, toks.size() - i2));
-      auto hist2 = std::make_shared<std::vector<uint32_t>>(history);
-      hist2->insert(hist2->end(), toks.begin() + i, toks.begin() + i2 + m2);
+      auto hist2 = std::make_shared<std::vector<uint32_t>>(
+          dankattn::prompt_window(history, toks.data() + i, c.size() + m2, ngram->ngram_size));
       nx = std::make_shared<std::vector<uint16_t>>(size_t((m2 + 15) / 16 * 16) * (ngram->ngram_size - 1) * ngram->heads_per * ngram->dim);
       grp = dispatch_group_create();
       const NgramTable* tab = ngram;
@@ -3139,9 +3138,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (ngram) {  // no table without PLE layers (dense Qwen4)
       // the rows hash at most ngram_size tokens back: the history's tail is enough once it is longer
       // than that (same rows as the whole history)
-      const size_t tail = ngram->ngram_size + 1;
-      auto hist = std::make_shared<std::vector<uint32_t>>(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-      hist->insert(hist->end(), v.begin(), v.end());
+      auto hist = std::make_shared<std::vector<uint32_t>>(
+          dankattn::prompt_window(history, v.data(), v.size(), ngram->ngram_size));
       if (ASYNC_ROWS) {
         const uint64_t val = ++ple_counter;
         ple_wait = val;
