@@ -1,0 +1,14 @@
+diff --git a/server/engine_frontend.py b/server/engine_frontend.py
+--- a/server/engine_frontend.py
++++ b/server/engine_frontend.py
+@@ -486,6 +486,10 @@
+                                 rec["thinking"] = False
+                             else:
+                                 rec["nthink"] += 1
++                if final and rec is not None:
++                    ids = rec["gen"]
++                    digest = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
++                    print("EDIT_IDS", rec["seed"], len(ids), digest, file=sys.stderr, flush=True)
+                 if final:
+                     self.last_active = time.monotonic()
+                     if rec is not None and rec["resumes"] and "prompt" in item:
