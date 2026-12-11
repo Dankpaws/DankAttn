@@ -14,9 +14,18 @@ class TransformEdit {
   struct Rule {
     std::array<uint32_t, width> from{}, to{};
     size_t old_n = 0, new_n = 0;
-    uint32_t left = 0, right = 0;
+    uint32_t left = 0, right = 0, before_left = 0;
     unsigned hits = 0;
     bool anchored = false;
+
+    bool matches(const uint32_t* at, bool have_two) const {
+      const bool same_left = at[-1] == left, same_right = at[old_n] == right;
+      if (!anchored) return same_left || same_right;
+      // A deletion can follow a changing row ID (payload_1, payload_2).
+      // Require the whole deleted span, its anchor and the next token,
+      // plus either the preceding token or the separator before that ID.
+      return same_right && (same_left || (old_n > 1 && have_two && at[-2] == before_left));
+    }
   };
   std::array<Rule, 16> rules{};
   size_t count = 0, seen;
@@ -28,7 +37,8 @@ class TransformEdit {
       if (r.old_n != na || !std::equal(a, a + na, r.from.begin())) continue;
       // A one-sided edit consumes a shared anchor. Distinguish different
       // insertion contexts even when they share the same punctuation.
-      if (r.anchored != anchored || (anchored && (a[-1] != r.left || a[na] != r.right))) continue;
+      if (r.anchored != anchored) continue;
+      if (anchored && !r.matches(a, true)) continue;
       // Ambiguous substitutions stay disabled for the rest of this reply.
       if (r.new_n != nb || !std::equal(b, b + nb, r.to.begin())) r.hits = 0;
       else if (r.hits == 1) { r.hits = 2; active = true; }
@@ -41,6 +51,7 @@ class TransformEdit {
     r.new_n = nb;
     std::copy_n(a, na, r.from.begin());
     std::copy_n(b, nb, r.to.begin());
+    r.before_left = a[-2];
     r.left = a[-1];
     r.right = a[na];
     r.hits = 1;
@@ -52,29 +63,43 @@ class TransformEdit {
     const auto* b = h.data() + end - flank;
     // The index points one past the indexed triple. Use the first three
     // tokens of the right flank so a match can end at the last source token.
+    // Repeated rows share the suffix. The newest match may belong to
+    // another row and spuriously replace its ID as well as the edit.
+    const uint32_t* best = nullptr;
+    size_t old_n = 0, new_n = 0, cost = 2 * width + 1;
     unsigned budget = Index::CAND;
     for (auto p = idx.head[Index::bucket_of(b)]; p != Index::NONE && budget; p = idx.prev[p], --budget) {
       if (p >= limit || p < Index::N + flank) continue;
       const auto* a = s.data() + p - Index::N;
-      if (a[-1] == b[-1] || !std::equal(b, b + flank, a)) continue;
+      if (!std::equal(b, b + flank, a)) continue;
+      if (a[-1] == b[-1]) {
+        if (std::equal(a - flank, a, b - flank)) return false;
+        continue;
+      }
       // A pure insertion or deletion includes the first common token
       // on the right. Both cursors advance only after that anchor matches.
       const size_t old_max = std::min(width, size_t(p) - Index::N - flank);
       const size_t new_max = std::min(width, end - start - 2 * flank);
-      for (size_t i = 0; i <= old_max; ++i) {
+      for (size_t i = 0; i <= old_max && i < cost; ++i) {
         if (i && *(a - i) == Index::SENTINEL) break;
         if (std::find(a - i - flank, a - i, Index::SENTINEL) != a - i) break;
-        for (size_t j = i ? 0 : 1; j <= new_max; ++j) {
+        for (size_t j = i ? 0 : 1; j <= new_max && i + j < cost; ++j) {
           if (i && j && *(a - i) == *(b - j)) continue;
           if (!std::equal(a - i - flank, a - i, b - j - flank)) continue;
           const bool anchor = !i || !j;
           if (anchor && (i == width || j == width)) continue;
-          record(a - i, i + anchor, b - j, j + anchor, anchor);
-          return true;
+          best = a - i;
+          old_n = i;
+          new_n = j;
+          cost = i + j;
+          break;
         }
       }
     }
-    return false;
+    if (!best) return false;
+    const bool anchor = !old_n || !new_n;
+    record(best, old_n + anchor, b - new_n, new_n + anchor, anchor);
+    return true;
   }
 
  public:
@@ -118,8 +143,7 @@ class TransformEdit {
       for (size_t i = 0; i < count; ++i) {
         const auto& r = rules[i];
         if (r.hits < 2 || !pos || r.old_n >= end - pos || s[pos] != r.from[0]) continue;
-        const bool left = s[pos - 1] == r.left, right = s[pos + r.old_n] == r.right;
-        if (r.anchored ? !(left && right) : !(left || right)) continue;
+        if (!r.matches(s.data() + pos, pos >= 2)) continue;
         if (!std::equal(r.from.begin(), r.from.begin() + r.old_n, s.data() + pos)) continue;
         if (std::any_of(s.begin() + pos, s.begin() + pos + r.old_n, stop)) continue;
         if (!best || r.old_n > best->old_n) best = &r;

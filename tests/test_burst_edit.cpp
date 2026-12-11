@@ -344,6 +344,25 @@ static void test_gaps() {
   }
 }
 
+static void test_numbered_deletion() {
+  // Seven BPE tokens for ", expire=3600", followed by a shared right anchor.
+  using T = std::vector<uint32_t>;
+  T old, done;
+  for (uint32_t i : {1u,2u,3u}) {
+    old.insert(old.end(), {10,11,12,i, 20,21,22,23,24,25,25, 30,31,32,33});
+    if (i < 3) done.insert(done.end(), {10,11,12,i, 30,31,32,33});
+  }
+  BurstEdit lk;
+  lk.set_prediction(old);
+  dankattn::TransformEdit edits(0);
+  edits.observe(lk, done);
+  auto stop = [](uint32_t) { return false; };
+  auto d = edits.propose(old, 34, 16, 100, stop);
+  assert(d.changed && d.tokens == T({30,31,32,33}) && d.offsets[1] == 42);
+  old[32] = 88;
+  assert(!edits.propose(old, 34, 16, 100, stop).changed);
+}
+
 static void test_transform() {
   using Edit = dankattn::TransformEdit;
   using Tokens = std::vector<uint32_t>;
@@ -448,6 +467,7 @@ static void test_transform() {
 
 int main() {
   test_gaps();
+  test_numbered_deletion();
   test_transform();
   test_forward_cursor_relock();
   test_multi_hunk_edit_simulation();
