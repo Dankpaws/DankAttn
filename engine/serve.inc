@@ -6,9 +6,10 @@
 //                 then for a group member (flags & 2): group id, group size, member index,
 //                 then for a thinking budget (flags & 4): budget, end-of-thinking token, nforce, force[nforce];
 //                 flags & 8: exact acceptance for this request (no DANKATTN_TOL), no extra fields
+//                 flags & 16: f32 min_p
 //                 flags & 64 / 128 / 256: constrained decoding (OPMK masks, OPFF jump-forward spans from the front
-//                 end), logprobs, sampling penalties (fields: core/proto.h). Such a request runs on a slot, one row
-//                 per step, sampled by the shared exact sampler (exact_run below).
+//                 end), logprobs, sampling penalties (fields: core/proto.h). Slots and joint lanes
+//                 share full-logit handling. Logprobs alone observe the native sampler.
 //   in,  cancel:  'OPCX', rid
 //   out: records of (rid, word): a token; 0xFFFFFFFF then the stats {u32 reused, n_prompt, n_gen, rounds,
 //        accepted, flags (1 = the reply reached its token limit: max_new or the capacity), f32 prefill_ms_gpu,
@@ -149,9 +150,20 @@ struct Think {
   }
 };
 
+// The fast sampler only represents top-k up to 64.
+static bool needs_full_sampler(const Req& q) {
+  return (q.flags & EXACT_FLAGS) || q.top_k > 64;
+}
+
+// Reporting probabilities must not replace the model's seeded sampler.
+static bool observe_only(const Req& q) {
+  return (q.flags & EXACT_FLAGS) == 128u && q.top_k <= 64;
+}
+
 void set_sampling(qwen::Model& m, const Req& q) {
   m.temp = q.temp;
   m.top_p = q.top_p;
+  m.min_p = std::max(0.0f, q.min_p);
   m.top_k = q.top_k ? std::min<uint32_t>(q.top_k, 64) : 64;
   m.sample_seed = q.seed;
   m.stop_ids = q.stops;
@@ -214,7 +226,7 @@ struct ServeHook : qwen::ExactHook {
   const Req& q;
   qwen::Model& m;
   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
-  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; }
+  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; observe = observe_only(q); }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
     return in.pop_ctrl(q.rid, q.cancel, is_ff, ids);
@@ -229,7 +241,8 @@ struct ServeHook : qwen::ExactHook {
     if (lps.size() <= row) lps.resize(row + 1);
     float lp = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
-    const uint32_t t = dankattn::sched::sample_row_exact(q, gpu_sampler(), m.C, lg, off, m.vocab, allow, 0.0f, pos, lp, tops, m.mtl4);
+    const uint32_t t = dankattn::sched::sample_row_exact(q, gpu_sampler(), m.C, lg, off, m.vocab, allow, 0.0f, pos, lp, tops, m.mtl4,
+        observe ? static_cast<const uint32_t*>(m.amax_i.contents)[off / (size_t(m.vocab) * 4)] : UINT32_MAX);
     if (q.flags & 256u) q.seen_counts[t]++;
     lps[row] = {lp, std::move(tops)};
     return t;
@@ -239,15 +252,57 @@ struct ServeHook : qwen::ExactHook {
   }
 };
 
+static size_t row_stride(const qwen::Model& m) { return size_t(m.vocab) * sizeof(float); }
+
+// End a prefill with full logits for a slot, an admitted lane or the last interleaved chunk.
+// Logprobs alone must preserve the native prefill arithmetic. A mask or penalty instead
+// consumes an anchor row, matching the first verify row of the speculative path.
+static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint32_t>& suffix, qwen::SpecStats& st) {
+  if (observe_only(q)) {
+    m.feed(suffix, false, &st);
+    return m.last_feed_row * row_stride(m);
+  }
+  if (suffix.size() > 1) m.feed({suffix.begin(), suffix.end() - 1}, false, &st);
+  m.mtp_synced = m.df2_synced = false;
+  double ms = 0;
+  m.step({suffix.back()}, &ms);
+  st.prefill_ms += ms;
+  return 0;
+}
+
+// One implementation for both slot and pool. A forced span can overwrite the
+// shared logits. Only save later rows when a jump actually occurs.
+template<class Emit>
+static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok, Emit emit,
+                        size_t pending_bytes = 0, uint32_t selected = UINT32_MAX, double* verify_ms = nullptr) {
+  if (observe_only(q) && selected == UINT32_MAX)
+    selected = static_cast<const uint32_t*>(m.amax_i.contents)[off / row_stride(m)];
+  std::vector<uint8_t> pending;
+  auto* next = static_cast<uint8_t*>(m.logits.contents) + off + row_stride(m);
+  auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {
+    if (pending_bytes && pending.empty()) pending.assign(next, next + pending_bytes);
+    size_t last = 0;
+    for (size_t i = 0; i < f.size(); i += qwen::MP) {
+      double ms = 0;
+      last = m.step({f.begin() + i, f.begin() + std::min(f.size(), i + qwen::MP)}, &ms).size() - 1;
+      if (verify_ms) *verify_ms += ms;
+    }
+    return last * row_stride(m);
+  };
+  const bool sampled = dankattn::sched::sample_or_jump_forward_gpu(
+      inbox_state(), q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok, emit, feed_ff, m.mtl4, selected);
+  if (!pending.empty()) memcpy(next, pending.data(), pending.size());
+  return sampled;
+}
+
 // Exact one-row decode for a request with constrained decoding, logprobs or penalties (EXACT_FLAGS).
 // Each step's logits are sampled by dankattn::sched::sample_or_jump_forward_gpu: under the front end's
 // OPMK mask for this token, or after feeding an OPFF span of forced tokens in one forward pass. No
 // speculation, so the slot's draft state is marked stale for the next speculative request.
 uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecStats& st, bool& length) {
-  auto& in = inbox_state();
   const auto tp = std::chrono::steady_clock::now();
-  st.reused = prefill_to(m, std::vector<uint32_t>(q.ids.begin(), q.ids.end() - 1), &st);
-  m.mtp_synced = m.df2_synced = false;
+  st.reused = resume_to(m, {q.ids.begin(), q.ids.end() - 1});
+  size_t off = prefill_full(m, q, {q.ids.begin() + m.pos, q.ids.end()}, st);
   st.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
   uint32_t n = 0;
   dankattn::sched::LoopGuard guard;
@@ -263,27 +318,10 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
     if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
     return false;
   };
-  auto row_off = [&](size_t M) { return (M > qwen::VMAX ? 0 : M - 1) * size_t(m.vocab) * 4; };
-  auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {  // forced span: one forward pass
-    double ms = 0;
-    for (size_t i = 0; i < f.size(); i += qwen::MP) {
-      std::vector<uint32_t> c(f.begin() + i, f.begin() + std::min(f.size(), i + qwen::MP));
-      m.step(c, &ms);
-      st.verify_ms += ms;
-      if (i + qwen::MP >= f.size()) return row_off(c.size());
-    }
-    return 0;
-  };
   double ms = 0;
-  m.step({q.ids.back()}, &ms);
-  st.verify_ms += ms;
-  size_t off = 0;
   for (;;) {
-    // m.pos itself: a forced span fed here moves it, and the sample after it is at that position (as Hy4)
     uint32_t tok = 0;
-    if (!dankattn::sched::sample_or_jump_forward_gpu(in, q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok,
-                                                     emit, feed_ff, m.mtl4))
-      break;
+    if (!sample_full(m, q, off, tok, emit, 0, UINT32_MAX, &st.verify_ms)) break;
     const bool stop = emit(tok);
     flush();
     if (stop) break;
@@ -329,8 +367,8 @@ struct Server {
     bool spec = false;  // admitted with the MTP pass: may run joint speculation rounds
     bool exact = false; // constrained / logprobs / penalties (EXACT_FLAGS)
     bool looped = false;
-    std::vector<uint32_t> pf_rest;  // remaining prompt tokens for interleaved chunked prefill
-    bool prefilling() const { return !pf_rest.empty(); }
+    size_t pf_next = SIZE_MAX;  // cursor into the immutable request prompt
+    bool prefilling() const { return pf_next < q->ids.size(); }
     std::vector<uint32_t> acc;  // joint speculation: pairs awaiting the next accept call
     uint32_t accepted = 0, rounds = 0;
     Think th;
@@ -480,7 +518,7 @@ struct Server {
     flush();
     return on;
   }
-  // one joint speculation round over every running lane (all admitted with the MTP pass)
+  // one joint speculation round over the ordinary decoding lanes
   void spec_step() {
     const uint32_t NL = uint32_t(lanes.size());
     std::vector<qwen::Model*> L;
@@ -569,7 +607,7 @@ struct Server {
       r->fork_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tf).count();
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
-    r->exact = (q->flags & EXACT_FLAGS) != 0u;
+    r->exact = needs_full_sampler(*q);
     m.lp_full = r->exact;  // exact lanes sample from whole logits rows (lm_head pruning stays off for them)
     r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
@@ -578,19 +616,16 @@ struct Server {
     if (pf_dec_chunk > 0 && any_decoding && rem > pf_dec_chunk) {
       // Interleave chunked prefill with active decoding lanes so they never freeze on long prompts.
       if (r->spec) m.mtp_pos = m.pos;
-      r->pf_rest.assign(q->ids.begin() + m.pos, q->ids.end());
+      r->pf_next = m.pos;
       lane_used[k] = ++tick;
       runs.push_back(std::move(r));
       return;
     }
     if (r->exact) {
-      if (m.pos < head.size()) m.feed(std::vector<uint32_t>(head.begin() + m.pos, head.end()), false, &st);
-      m.mtp_synced = m.df2_synced = false;
-      double gms = 0;
-      m.step({q->ids.back()}, &gms);
-      r->pre_ms = float(st.prefill_ms + gms);
+      const size_t off = prefill_full(m, *q, {q->ids.begin() + m.pos, q->ids.end()}, st);
+      r->pre_ms = float(st.prefill_ms);
       lane_used[k] = ++tick;
-      if (exact_sample_and_emit(*r, 0u)) runs.push_back(std::move(r));
+      if (exact_sample_and_emit(*r, off)) runs.push_back(std::move(r));
       else finish_run(*r);
       return;
     }
@@ -602,8 +637,7 @@ struct Server {
       memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
       m.spec_level = 0;
     } else {
-      if (m.pos < head.size()) m.feed(std::vector<uint32_t>(head.begin() + m.pos, head.end()), false, &st);
-      r->x = m.feed({q->ids.back()}, false, &st);
+      r->x = m.feed(std::vector<uint32_t>(q->ids.begin() + m.pos, q->ids.end()), false, &st);
     }
     r->pre_ms = float(st.prefill_ms);
     lane_used[k] = ++tick;
@@ -618,7 +652,7 @@ struct Server {
   }
   // Sample the current logits row on an exact (constrained/logprobs/penalties) pool lane and emit it.
   // Returns true while the run remains active, false when finished/cancelled.
-  bool exact_sample_and_emit(Run& r, size_t logits_off) {
+  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0, uint32_t selected = UINT32_MAX) {
     qwen::Model& m = *lanes[r.lane];
     auto emit_e = [&](uint32_t t) -> bool {
       {
@@ -630,17 +664,9 @@ struct Server {
       if (r.guard.push(t, loop_guard_lim)) { r.looped = true; return true; }
       return r.n >= r.max_new || m.pos + 2 >= m.cap;
     };
-    auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {
-      for (size_t i = 0; i < f.size(); i += qwen::MP) {
-        std::vector<uint32_t> c(f.begin() + long(i), f.begin() + long(std::min(f.size(), i + qwen::MP)));
-        m.step(c);
-        if (i + qwen::MP >= f.size()) return (c.size() > qwen::VMAX ? 0u : c.size() - 1u) * size_t(m.vocab) * 4u;
-      }
-      return 0u;
-    };
     uint32_t tok = 0;
-    if (!dankattn::sched::sample_or_jump_forward_gpu(inbox_state(), *r.q, gpu_sampler(), m.C, m.logits, logits_off,
-                                                     m.vocab, 0.0f, m.pos, tok, emit_e, feed_ff, m.mtl4)) {
+    const bool sampled = sample_full(m, *r.q, logits_off, tok, emit_e, pending_bytes, selected);
+    if (!sampled) {
       std::lock_guard<std::mutex> g(out_mu);
       flush();
       return false;
@@ -653,38 +679,21 @@ struct Server {
     }
     return !stop;
   }
-  bool exact_lane_step(Run& r) {
-    qwen::Model& m = *lanes[r.lane];
-    m.step({r.x});
-    r.steps++;
-    return exact_sample_and_emit(r, 0u);
-  }
+  // All one-row requests share a trunk. Dispatch a separate speculative round
+  // only when all ordinary lanes can use it together.
   void step_pool_lanes() {
     if (runs.empty()) return;
     prefill_one_chunk();
-    // 1) Step any exact (constrained/logprobs/penalties) decoding lanes individually
-    for (size_t i = 0; i < runs.size();) {
-      if (!runs[i]->prefilling() && runs[i]->exact) {
-        if (!exact_lane_step(*runs[i])) {
-          finish_run(*runs[i]);
-          runs.erase(runs.begin() + long(i));
-          continue;
-        }
-      }
-      i++;
-    }
-    // 2) Step remaining normal decoding lanes jointly
-    size_t n_dec = 0;
-    bool all_spec = true;
+    size_t ordinary = 0;
+    bool speculate = lane_spec;
     for (auto& r : runs) {
       if (r->prefilling() || r->exact) continue;
-      n_dec++;
-      if (!r->spec || !r->force.empty()) all_spec = false;
+      ++ordinary;
+      if (!r->spec || !r->force.empty()) speculate = false;
     }
-    if (n_dec > 0) {
-      if (lane_spec && all_spec && n_dec * 2 <= qwen::VMAX) spec_step();
-      else pool_step();
-    }
+    speculate = speculate && ordinary && ordinary * 2 <= qwen::VMAX;
+    pool_step(speculate);
+    if (speculate) spec_step();
   }
   // Advance one prefilling lane by one adaptive chunk; emits its first token once its prompt finishes.
   void prefill_one_chunk() {
@@ -699,19 +708,16 @@ struct Server {
     uint32_t n_dec = in_slot ? 1u : 0u;
     for (const auto& rp : runs) if (!rp->prefilling()) n_dec++;
     const uint32_t lim = dankattn::sched::adaptive_pf_chunk(qwen::MP, pf_dec_chunk, 64u, n_dec);
-    const size_t take = std::min<size_t>(lim, r.pf_rest.size());
-    std::vector<uint32_t> chunk(r.pf_rest.begin(), r.pf_rest.begin() + long(take));
-    r.pf_rest.erase(r.pf_rest.begin(), r.pf_rest.begin() + long(take));
+    const size_t end = std::min(r.pf_next + lim, r.q->ids.size());
+    std::vector<uint32_t> chunk(r.q->ids.begin() + r.pf_next, r.q->ids.begin() + end);
+    r.pf_next = end;
     qwen::Model& m = *lanes[r.lane];
     set_sampling(m, *r.q);
     qwen::SpecStats st;
-    if (r.exact && r.pf_rest.empty()) {
-      if (chunk.size() > 1) m.feed(std::vector<uint32_t>(chunk.begin(), chunk.end() - 1), false, &st);
-      m.mtp_synced = m.df2_synced = false;
-      double gms = 0;
-      m.step({chunk.back()}, &gms);
-      r.pre_ms += float(st.prefill_ms + gms);
-      if (!exact_sample_and_emit(r, 0u)) {
+    if (r.exact && !r.prefilling()) {
+      const size_t off = prefill_full(m, *r.q, chunk, st);
+      r.pre_ms += float(st.prefill_ms);
+      if (!exact_sample_and_emit(r, off)) {
         finish_run(r);
         runs.erase(it);
       }
@@ -719,7 +725,7 @@ struct Server {
     }
     const uint32_t last = m.feed(chunk, r.spec, &st);
     r.pre_ms += float(st.prefill_ms);
-    if (r.pf_rest.empty()) {
+    if (!r.prefilling()) {
       r.x = last;
       if (r.spec) {
         memcpy(m.seed_h_lane[r.lane].contents, m.seed_h.contents, m.seed_h.length);
@@ -737,44 +743,54 @@ struct Server {
       }
     }
   }
-  // one joint step over every decoding lane
-  void pool_step() {
-    std::vector<qwen::Model*> act;
-    std::vector<std::vector<uint32_t>> tk;
-    std::vector<size_t> dec_i;
-    for (size_t j = 0; j < runs.size(); j++) {
-      if (runs[j]->prefilling() || runs[j]->exact) continue;
-      dec_i.push_back(j);
-      act.push_back(lanes[runs[j]->lane].get());
-      tk.push_back({runs[j]->x});
-    }
-    if (act.empty()) return;
-    auto out = lanes[0]->forward_lanes(act, tk, 0);
-    pool_steps++;
-    pool_rows += act.size();
-    for (size_t j : dec_i) {
-      auto& r = runs[j];
-      if (r->spec) {  // a plain step between speculation rounds: the draft cache skips this position
-        qwen::Model& m = *lanes[r->lane];
-        r->acc.clear();
-        m.mtp_pos = m.pos;
-        m.spec_level = 0;
+  void pool_step(bool exact_only) {
+    std::vector<size_t> indices, done;
+    for (size_t i = 0; i < runs.size(); ++i)
+      if (!runs[i]->prefilling() && (!exact_only || runs[i]->exact)) indices.push_back(i);
+    if (indices.empty()) return;
+    const size_t limit = lanes[0]->fused_layout ? qwen::VMAX : 1;
+    for (size_t start = 0; start < indices.size(); start += limit) {
+      const size_t count = std::min(limit, indices.size() - start);
+      std::vector<qwen::Model*> active;
+      std::vector<std::vector<uint32_t>> tokens;
+      size_t driver = 0;
+      for (size_t j = 0; j < count; ++j) {
+        Run& r = *runs[indices[start + j]];
+        if (r.exact) driver = j;  // full logits when any row needs them
+        active.push_back(lanes[r.lane].get());
+        tokens.push_back({r.x});
+        ++r.steps;
       }
-    }
-    std::vector<size_t> done;
-    {
+      auto& m = *active[driver];
+      std::vector<std::vector<uint32_t>> choices;
+      if (count == 1) choices.push_back(m.step(tokens.front()));
+      else choices = m.forward_lanes(active, tokens, 0);
+      ++pool_steps;
+      pool_rows += count;
+      const size_t stride = size_t(m.vocab) * sizeof(float);
+      for (size_t j = 0; j < count; ++j) {
+        const size_t i = indices[start + j];
+        Run& r = *runs[i];
+        if (r.exact) {
+          const uint32_t selected = observe_only(*r.q) ? choices[j][0] : UINT32_MAX;
+          if (!exact_sample_and_emit(r, j * stride, (count - j - 1) * stride, selected)) done.push_back(i);
+          continue;
+        }
+        if (r.spec) {  // a plain step skipped a draft position
+          r.acc.clear();
+          active[j]->mtp_pos = active[j]->pos;
+          active[j]->spec_level = 0;
+        }
+        r.x = choices[j][0];
+        std::lock_guard<std::mutex> g(out_mu);
+        if (!emit(r)) done.push_back(i);
+      }
       std::lock_guard<std::mutex> g(out_mu);
-      for (size_t k = 0; k < dec_i.size(); k++) {
-        const size_t j = dec_i[k];
-        runs[j]->x = out[k][0];
-        runs[j]->steps++;
-        if (!emit(*runs[j])) done.push_back(j);
-      }
       flush();
     }
-    for (size_t i = done.size(); i-- > 0;) {
-      finish_run(*runs[done[i]]);
-      runs.erase(runs.begin() + long(done[i]));
+    for (auto it = done.rbegin(); it != done.rend(); ++it) {
+      finish_run(*runs[*it]);
+      runs.erase(runs.begin() + *it);
     }
   }
 
@@ -918,7 +934,7 @@ struct Server {
     dankattn::sched::LoopGuard guard;
     bool looped = false;
     try {
-    if ((q.flags & EXACT_FLAGS) && exact_spec && (q.flags & 1) && m.has_df2) {
+    if (needs_full_sampler(q) && exact_spec && (q.flags & 1) && m.has_df2) {
       ServeHook hook(inbox_state(), q, m);
       m.exact_hook = &hook;
       const uint32_t n = m.generate(q.ids, max_new, true, [&](uint32_t t) {
@@ -935,7 +951,7 @@ struct Server {
       end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new || looped);
       return false;
     }
-    if (q.flags & EXACT_FLAGS) {
+    if (needs_full_sampler(q)) {
       bool length = false;
       m.lp_full = true;  // exact_run samples from whole logits rows
       const uint32_t n = exact_run(m, q, max_new, st, length);
@@ -1036,20 +1052,22 @@ struct Server {
       }
       max_new[k] = std::min<uint32_t>(q.max_new, uint32_t(cap - q.ids.size() - 8));
     }
-    // longest common prefix, leaving every member at least one token of its own
-    size_t P = g[0]->ids.size() - 1;
-    for (auto& q : g) {
-      P = std::min(P, q->ids.size() - 1);
-      size_t c = 0;
-      while (c < P && q->ids[c] == g[0]->ids[c]) c++;
-      P = c;
-    }
     for (auto& q : g)
       if (!q->imgs.empty()) { refuse("images in fanout groups are not supported (send them as a lone request)"); return; }
+    // A group owns all its lanes until completion. Reuse the pool's per-row
+    // sampler and forced-span handling when the simple fanout path can't.
+    if (std::any_of(g.begin(), g.end(), [](const ReqP& q) { return needs_full_sampler(*q); })) {
+      for (uint32_t k = 0; k < N; ++k) admit(g[k], k);
+      while (!runs.empty()) step_pool_lanes();
+      return;
+    }
+    // longest common prefix, leaving every member at least one token of its own
+    size_t P = g[0]->ids.size() - 1;
+    for (auto& q : g) P = std::min({P, q->ids.size() - 1, common(q->ids, g[0]->ids)});
     const auto t0 = std::chrono::steady_clock::now();
     qwen::Model& drv = *lanes[0];
     drv.set_vision({});
-    set_sampling(drv, *g[0]);  // one setting for every row of a joint step
+    set_sampling(drv, *g[0]);  // shared prefix uses lane 0
     static const bool group_spec_env = !(getenv("DANKATTN_GROUP_SPEC") && atoi(getenv("DANKATTN_GROUP_SPEC")) == 0);
     const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::VMAX) &&
                           std::all_of(g.begin(), g.end(), [](const ReqP& q) { return (q->flags & 1) != 0; });

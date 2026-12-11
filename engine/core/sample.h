@@ -33,7 +33,7 @@ inline uint32_t sample_and_logprobs(
     float temp, float top_p, uint32_t top_k, float min_p,
     uint64_t seed, uint32_t pos,
     bool want_lp, uint32_t n_top,
-    float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) {
+    float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops, uint32_t selected = UINT32_MAX) {
   out_lp = 0.0f;
   out_tops.clear();
   if (V == 0) return 0;
@@ -56,7 +56,8 @@ inline uint32_t sample_and_logprobs(
   }
 
   uint32_t chosen = best_id;
-  if (temp > 0.0f) {
+  if (selected < V) chosen = selected;
+  else if (temp > 0.0f) {
     const float inv_t = 1.0f / temp;
     const float max_s = max_l * inv_t;
     const float min_floor = (min_p > 0.0f) ? (max_s + std::log(min_p)) : -std::numeric_limits<float>::infinity();

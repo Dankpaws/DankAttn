@@ -76,17 +76,18 @@ for t in tests/test_qwen4_chat.py \
 done
 
 # 5. C++ unit tests (no Metal required)
-check_burst_cpp() {
-  tmpbin="${TMPDIR:-/tmp}/dankattn_test_burst_edit.$$"
+check_cpp() {
+  tmpbin=$(mktemp "${TMPDIR:-/tmp}/dankattn_test.XXXXXX") || return 1
   trap 'rm -f "$tmpbin"' EXIT
-  "$CXX" -std=c++20 -O2 -Iengine tests/test_burst_edit.cpp -o "$tmpbin"
-  "$tmpbin"
+  rc=0
+  "$CXX" -std=c++20 -O2 -Iengine "$1" -o "$tmpbin" && "$tmpbin" || rc=$?
   rm -f "$tmpbin"
   trap - EXIT
+  return "$rc"
 }
-if [ -f tests/test_burst_edit.cpp ]; then
-  run_step "tests/test_burst_edit.cpp" check_burst_cpp
-fi
+for t in tests/test_burst_edit.cpp tests/test_qwen_execution.cpp; do
+  run_step "$t" check_cpp "$t"
+done
 
 # 6. Fake-engine HTTP/SSE error & crash-recovery suite (runs when a pack dir is provided)
 if [ -n "${DANKATTN_PACK:-}" ] && [ -f "$DANKATTN_PACK/tokenizer.json" ] && [ -f tests/fake/err_check.sh ]; then
