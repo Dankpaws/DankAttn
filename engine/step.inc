@@ -716,6 +716,18 @@ void Model::encode_sample(Rec& rc, const char* name, id<MTLBuffer> lg, id<MTLBuf
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
 }
 
+// A trunk row predicts the next token, an MTP row the one after it.
+void Model::prepare_sampling_rows(uint32_t ahead) {
+  row_samp.clear();
+  bool any_sampled = false;
+  for (auto& ln : jl) any_sampled |= ln.m->temp > 0.0f;
+  if (any_sampled)
+    for (auto& ln : jl)
+      for (uint32_t r = 0; r < ln.M; r++)
+        row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
+                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + ahead, ln.m->min_p});
+}
+
 // mixer read-out of h (after injecting the pending MoE output) -> lm_head -> argmax
 void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                         const Lin* head) {
@@ -1007,7 +1019,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
 }
 
 // Embedding -> layers -> head for M rows at p0 (ids, rope, n-gram rows already in place).
-// Returns the number of logit rows (1 for prefill chunks).
+// Returns the number of logit rows (zero for intermediate prefill chunks without a head).
 uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output) {
   EmbArgs ea{M, H, HC};
   id<MTLComputeCommandEncoder> e = rc.op("embed");
@@ -1466,14 +1478,7 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
   rope_blk = rope_blk_slot[0];
   if (lane_batch) lanes_tables();
   // each row samples with its own lane's settings, keyed by its own position (as when the lane runs alone)
-  row_samp.clear();
-  bool any_sampled = false;
-  for (auto& ln : jl) any_sampled |= ln.m->temp > 0.0f;
-  if (any_sampled)
-    for (auto& ln : jl)
-      for (uint32_t r = 0; r < ln.M; r++)
-        row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 1, ln.m->min_p});
+  prepare_sampling_rows(1);
   pre_frag_M = 0;
   Rec rc;
   begin(rc, profile);
@@ -3573,14 +3578,7 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   uint32_t pending = 0;
   encode_layer(rc, mtp, M, jl[0].p0, 0, pending);
   // drafts sample like the verify will: each row with its lane's settings at the position it predicts
-  row_samp.clear();
-  bool any_sampled = false;
-  for (auto& ln : jl) any_sampled |= ln.m->temp > 0.0f;
-  if (any_sampled)
-    for (auto& ln : jl)
-      for (uint32_t r = 0; r < ln.M; r++)
-        row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 2, ln.m->min_p});
+  prepare_sampling_rows(2);
   lane_rows = true;
   encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, M, pending, jl[0].p0 + 1, has_draft_head ? &mtp_head : nullptr);
   lane_rows = false;

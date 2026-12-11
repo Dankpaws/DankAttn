@@ -1,5 +1,6 @@
 """Run against a built Qwen engine and pack. No HTTP service or tokenizer required."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -17,7 +18,7 @@ def request(rid, i, flags, temp=1., minimum=0., k=20, n=32):
     packet = words(0x5355504F, rid, len(ids), *ids, n, flags, 0)
     packet += struct.pack("<ffIQ", temp, .95, k, 42 + i)
     if flags & 2:
-        packet += words(55, 2, i)
+        packet += words(55, 4, i)
     if flags & 16:
         packet += struct.pack("<f", minimum)
     if flags & 128:
@@ -48,11 +49,13 @@ def run(args, pool, cases):
             proc.stdin.write(b"".join(request(rid, *row) for rid, row in zip(ids, rows)))
             proc.stdin.flush()
             left = len(ids)
+            ends = []
             while left:
                 rid, t = read("II")
                 tokens, lps, _ = results[rid]
                 if t == 0xFFFFFFFF:
                     read("6I2f")
+                    ends.append(time.monotonic() - start)
                     left -= 1
                 elif t == 0xFFFFFFFE:
                     results[rid][2] = proc.stdout.read(read("I")[0]).decode()
@@ -65,7 +68,10 @@ def run(args, pool, cases):
                 else:
                     assert t < 0xFFFFFF00, hex(t)
                     tokens.append(t)
-            print("pool", pool, "batch", batch, "seconds", round(time.monotonic() - start, 3), flush=True)
+            if ends:
+                digest = hashlib.sha256(b"".join(words(*r[0]) for r in results.values())).hexdigest()
+                print(f"pool={pool} batch={batch} mean={sum(ends)/len(ends):.4f}s last={max(ends):.4f}s "
+                      f"tok/s={sum(len(r[0]) for r in results.values()) / max(ends):.1f} sha256={digest}", flush=True)
             yield list(results.values())
     finally:
         proc.stdin.close()
@@ -77,8 +83,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("engine", type=Path)
     parser.add_argument("pack", type=Path)
+    parser.add_argument("--bench", action="store_true", help="compare four full-sampler lanes across builds")
     args = parser.parse_args()
     signal.alarm(600)
+    if args.bench:
+        rows = [(0, 64), (1, 192), (2, 256), (3, 256)]
+        results = list(run(args, True, [rows] * 5))
+        assert all(batch == results[0] for batch in results)
+        assert all(len(t) == 32 and not error for t, _, error in results[0])
+        return
     rows = [(0, 64), (1, 128), (2, 256), (3, 16, 1., .25)]
     solo = list(run(args, False, [[r] for r in rows] + [
         [(3, 0, 0.)], [(3, 16, 1., 1.)], [(3, 144, 1., .25)], [(3, 17, 1., .25)], [(3, 145, 1., .25)]]))
@@ -87,13 +100,12 @@ def main():
     assert ref[0][0][1:3] == [400, 401] and len(ref[1][1]) == 32
     assert solo[4][0][0] == solo[5][0][0], "min_p=1 differs from greedy"
     assert solo[6][0][0] == solo[7][0][0] == solo[8][0][0] == ref[3][0], "min_p differs with logprobs/spec"
-    batches = list(run(args, True, [rows, rows, rows, [(0, 258), (1, 2)]]))
-    for results in batches[:3]:
+    batches = list(run(args, True, [rows, rows, rows, [(i, flags | 2, *rest) for i, flags, *rest in rows]]))
+    for results in batches:
         for j, (a, b) in enumerate(zip(results, ref)):
             if a != b:
                 print("lane", j, "tokens", a[0], b[0], "lp count", len(a[1]), len(b[1]))
         assert results == ref, "joint and solo token/logprob mismatch"
-    assert all(r[2] and "full sampling" in r[2] for r in batches[-1])
     print("PASS")
 
 

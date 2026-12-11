@@ -423,6 +423,7 @@ struct Model {
   };
   struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; float min_p; };
   std::vector<RowSamp> row_samp;
+  void prepare_sampling_rows(uint32_t ahead);
   bool lane_rows = false;  // a forward_lanes step is being encoded: sampling comes from row_samp only
   id<MTLComputePipelineState> k_sample;
   bool mtp_synced = false;
