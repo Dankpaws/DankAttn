@@ -60,9 +60,13 @@ class Replay(unittest.TestCase):
                 self.assertFalse(valid(case, "", [changed], "tool_calls"))
 
     def test_multifile(self):
+        for distinct in (False, True):
+            self.check_multifile(distinct)
+
+    def check_multifile(self, distinct):
         for task in ("contacts", "ledger"):
             with self.subTest(task=task), tempfile.TemporaryDirectory() as tmp:
-                repo = Project(Path(tmp), task)
+                repo = Project(Path(tmp), task, distinct=distinct)
                 for stage, target in enumerate(repo.targets):
                     repo.stage = stage
                     self.assertFalse(repo.check())

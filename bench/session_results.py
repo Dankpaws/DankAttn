@@ -59,7 +59,7 @@ def compare(root):
     return result
 
 
-def multi(root, arm):
+def multi(root, arm, *, distinct=False):
     import tempfile
     from multifile import Project, digest
     rows = json.loads((root / (arm + ".json")).read_text())
@@ -71,7 +71,7 @@ def multi(root, arm):
     for row in rows:
         task = row["task"]
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Project(Path(tmp), task)
+            repo = Project(Path(tmp), task, distinct=distinct)
         for stage, target in enumerate(repo.targets):
             result = row["stages"][stage]
             expected = repo.files if stage else repo.files[:2]
@@ -113,6 +113,27 @@ def compare_multi(root):
     return result
 
 
+def compare_memory(root):
+    result = {}
+    for prefix in ("multi", "distinct"):
+        distinct = prefix == "distinct"
+        plain, result[prefix+"plain"] = multi(root, prefix+"plain", distinct=distinct)
+        for suffix in ("prev", "edit", "edit2", "prev2"):
+            arm = prefix + suffix
+            rows, metrics = multi(root, arm, distinct=distinct)
+            if rows != plain:
+                raise ValueError(f"{arm} differs from plain decode")
+            log = (root / (arm + ".log")).read_text()
+            lines = re.findall(r"^EDIT_MEMORY lines=(\d+)$", log, re.M)
+            if lines != (["28", "28"] if "edit" in suffix else []):
+                raise ValueError(f"{arm} unexpected migration coverage {lines}")
+            metrics["memory_lines"] = list(map(int, lines))
+            result[arm] = metrics
+    return result
+
+
 if __name__ == "__main__":
     check = compare_multi if "--multi" in sys.argv[2:] else compare
+    if "--memory" in sys.argv[2:]:
+        check = compare_memory
     print(json.dumps(check(Path(sys.argv[1])), indent=2))

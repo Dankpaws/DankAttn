@@ -11,7 +11,7 @@ from edit_sessions import READ, WRITE, EDIT, TEST, digest, file_tool, git, play
 class Project:
     """The agent can edit three named files. Tests only run on trusted bytes."""
 
-    def __init__(self, root, task):
+    def __init__(self, root, task, *, distinct=False):
         self.root = root
         self.tested = False
         self.writes = 0
@@ -52,13 +52,16 @@ class Project:
         fields = [f"field_{i}" for i in range(count)]
         for revision in (self.original, *self.targets):
             revision[1] = revision[1].replace(", ".join(fields), ", ".join(reversed(fields)))
+            if distinct:
+                revision[1] = revision[1].replace("field_", "item_")
+        second = "item_17" if distinct else "field_17"
         self.prompts = [
             f"Migrate {a}.py and {b}.py. Work on each file separately, read it then write it before opening "
             f"the next. Replace every {legacy.format('N')} with {target.format('N')} for all indexes N. "
             "Preserve everything else including imports, return order and the final newline. Leave policy.py alone.",
             f"Now read policy.py and set PREFIX to \"id:\". Keep two legacy exceptions. In {a}.py only "
             f"restore the expression for field_7 to {legacy.format(7)}. In {b}.py only restore the expression "
-            f"for field_17 to {legacy.format(17)}. Use one targeted edit per file. Keep the rest unchanged.",
+            f"for {second} to {legacy.format(17)}. Use one targeted edit per file. Keep the rest unchanged.",
         ]
         for path, source in zip(self.files, self.original, strict=True):
             (root / path).write_bytes(source.encode())
@@ -103,8 +106,8 @@ class Project:
         return file_tool(self, self.root / path, name, args)
 
 
-def run(root, task, seed, url):
-    repo = Project(root, task)
+def run(root, task, seed, url, *, distinct=False):
+    repo = Project(root, task, distinct=distinct)
     messages, stages = [], []
     for stage, prompt in enumerate(repo.prompts):
         repo.stage = stage
@@ -131,5 +134,5 @@ if __name__ == "__main__":
     results = []
     for i, task in enumerate(("contacts", "ledger")):
         with tempfile.TemporaryDirectory() as tmp:
-            results.append(run(Path(tmp), task, 400 + i*50, sys.argv[1]))
+            results.append(run(Path(tmp), task, 400 + i*50, sys.argv[1], distinct="--distinct" in sys.argv[2:]))
     print(json.dumps(results, indent=2))
