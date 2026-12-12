@@ -1,0 +1,21 @@
+# Changes to these paths need the maintainer's review before they merge (see docs/REVIEW.md).
+# Shared core: every engine depends on it.
+/engine/kernels/                @Dankpaws
+/engine/core/                   @Dankpaws
+/engine/mtl.h                   @Dankpaws
+/engine/mm_args.h               @Dankpaws
+/engine/lookup.h                @Dankpaws
+/engine/model.h                 @Dankpaws
+/engine/model.mm                @Dankpaws
+/engine/step.inc                @Dankpaws
+/engine/serve.inc               @Dankpaws
+/server/engine_frontend.py      @Dankpaws
+# What runs on the gate machine and on users' Macs.
+/.github/                       @Dankpaws
+/tests/                         @Dankpaws
+/build.sh                       @Dankpaws
+/install.sh                     @Dankpaws
+/update.sh                      @Dankpaws
+/sync.sh                        @Dankpaws
+/requirements.txt               @Dankpaws
+/requirements.lock              @Dankpaws

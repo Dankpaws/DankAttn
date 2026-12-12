@@ -1,0 +1,14 @@
+# Keeps the actions used in .github/workflows up to date (one grouped PR a week).
+# Python dependencies are not here on purpose: requirements.lock is regenerated with tools/lock_deps.sh and
+# checked daily by deps-canary, which is the update signal for them.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

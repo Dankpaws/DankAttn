@@ -1,10 +1,24 @@
 # On-demand hardware exactness gate on the Apple Silicon self-hosted runner (Mac Studio).
-# Never runs automatically on push — trigger manually via "Run workflow" (or `gh workflow run studio-gate.yml`)
-# when a branch or commit is ready to go through the gate.
+# Never runs automatically on push. Trigger it by hand: Actions -> studio-gate -> Run workflow
+# (or `gh workflow run studio-gate.yml -f pr=<n> -f diff_read=true`).
+#   - With a PR number, it gates that PR's merge commit (the PR as it would land on main) and posts the
+#     result to the PR. Read the full diff first (docs/REVIEW.md, step 1): the PR's code runs on the Studio.
+#   - Without one, it gates the branch picked in "Use workflow from".
+# The workflow definition always comes from the branch you run it from, never from the PR.
 name: studio-gate
 on:
   workflow_dispatch:
     inputs:
+      pr:
+        description: "Pull request number to gate (empty: gate the branch picked above)"
+        required: false
+        default: ""
+        type: string
+      diff_read:
+        description: "I read this PR's full diff (required with a PR number)"
+        required: false
+        default: false
+        type: boolean
       build_target:
         description: "Engine build target (all or qwen4)"
         required: false
@@ -32,14 +46,83 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs on GitHub's machines, so a bad input never touches the Studio.
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      ref: ${{ steps.pr.outputs.ref }}
+      merge_sha: ${{ steps.pr.outputs.merge_sha }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    steps:
+      - name: Resolve the PR's merge commit
+        id: pr
+        env:
+          PR: ${{ inputs.pr }}
+          DIFF_READ: ${{ inputs.diff_read }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$PR" ]; then echo "ref=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          case "$PR" in *[!0-9]*) echo "::error::pr must be a number"; exit 1 ;; esac
+          [ "$DIFF_READ" = true ] || { echo "::error::Read PR #$PR's full diff first (docs/REVIEW.md step 1), then tick the box"; exit 1; }
+          for i in 1 2 3 4 5 6; do
+            j=$(gh api "repos/$REPO/pulls/$PR")
+            m=$(echo "$j" | jq -r .mergeable)
+            [ "$m" != null ] && break
+            sleep 5
+          done
+          [ "$(echo "$j" | jq -r .state)" = open ] || { echo "::error::PR #$PR is not open"; exit 1; }
+          [ "$m" = true ] || { echo "::error::PR #$PR does not merge cleanly into its base; it needs a rebase"; exit 1; }
+          echo "ref=refs/pull/$PR/merge" >> "$GITHUB_OUTPUT"
+          echo "merge_sha=$(echo "$j" | jq -r .merge_commit_sha)" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(echo "$j" | jq -r .head.sha)" >> "$GITHUB_OUTPUT"
+
   gate:
+    needs: preflight
     runs-on: [self-hosted, macOS, ARM64, studio]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+          persist-credentials: false
+      - name: Confirm the commit under test
+        if: needs.preflight.outputs.ref != ''
+        env:
+          WANT: ${{ needs.preflight.outputs.merge_sha }}
+        run: |
+          [ "$(git rev-parse HEAD)" = "$WANT" ] || { echo "::error::the PR changed after this run started; run it again"; exit 1; }
       - name: Run Studio Gate
         env:
           BUILD_TARGET: ${{ inputs.build_target || 'all' }}
           PTEST_STRICT: ${{ inputs.strict_ptest && '1' || '0' }}
           LIVE_SMOKE: ${{ inputs.live_smoke && '1' || '0' }}
         run: sh tests/gate_studio.sh
+
+  # Posts the result to the PR from GitHub's machines; the Studio job never holds a write token.
+  report:
+    needs: [preflight, gate]
+    if: always() && inputs.pr != '' && needs.preflight.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+          RESULT: ${{ needs.gate.result }}
+          MERGE_SHA: ${{ needs.preflight.outputs.merge_sha }}
+          HEAD_SHA: ${{ needs.preflight.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TARGET: ${{ inputs.build_target || 'all' }}
+        run: |
+          case "$RESULT" in success) s="passed" ;; failure) s="failed" ;; *) s="did not finish ($RESULT)" ;; esac
+          body="Studio gate **$s** on the M5 Ultra (build target \`$TARGET\`) for this PR's merge commit \`${MERGE_SHA:0:12}\` (PR head \`${HEAD_SHA:0:12}\`). [Run log]($RUN_URL)
+
+          This covers that head commit only; a new push needs a new gate run. Review checklist: [docs/REVIEW.md](https://github.com/$REPO/blob/main/docs/REVIEW.md)."
+          gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null

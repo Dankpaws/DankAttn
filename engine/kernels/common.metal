@@ -3,6 +3,19 @@
 #ifndef DANKATTN_COMMON_METAL
 #define DANKATTN_COMMON_METAL
 
+#ifndef DANKATTN_ACT_T
+#define DANKATTN_ACT_T
+#ifdef ACT_FP16
+typedef half act_t;
+typedef half2 act2_t;
+typedef half4 act4_t;
+#else
+typedef bfloat act_t;
+typedef bfloat2 act2_t;
+typedef bfloat4 act4_t;
+#endif
+#endif
+
 // Register-direct left-operand ("frag") layout offset for Metal 4 matmul2d (16x32 bf16 tiles).
 static inline uint frag_off(uint m, uint k, uint K) {
   const uint kk = k & 31, mm = m & 15;

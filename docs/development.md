@@ -111,6 +111,13 @@ python3 -P convert/draft_head.py <ckpt> <pack> 32768 <corpus files...>       # r
 python3 -P convert/pack_dflash2.py <Qwen4-35B-A3B-Dflash2> <pack> --with-selector   # DFlash2 overlay
 ```
 
+`ngram_pack.py` writes the table as one file per shard (`ngram-000.bin` ...): macOS serializes page faults per file,
+and a cold prefill faults rows all over the table, so a single 12.8 GB file makes those faults queue in the kernel.
+`python3 tools/ngram_split.py <pack>` splits an existing single-file `ngram.bin` byte for byte (then `ngram.bin` can
+go). Table fetch settings: `DANKATTN_NG_THREADS` (cold prefill fetch threads; default 8 per table file),
+`DANKATTN_NG_MADV=0` (no `MADV_RANDOM`), `DANKATTN_NG_WILLNEED=0|1|2` (prefetch advice off / adaptive / always;
+default adaptive for decode-sized fetches only), `DANKATTN_NG_CACHE_MB` (RAM row cache, default 128).
+
 ### Hy4-flash
 
 Conversion scripts for `tencent/Hy4-flash` live in `hy4/convert/`:
@@ -134,6 +141,11 @@ DANKATTN_PACK=models/pack-qwen4-35b-w4g64-cal sh tests/gate.sh
 `ptest` (prefill vs 16-row steps) is printed but does not count: the fast prefill matmuls sum in a different order
 from decode (`PTEST_STRICT=1` counts it). Speculative and plain decode stay identical. Another pack needs its own
 golden hash: `DANKATTN_GATE_GOLDEN=<file> sh tests/gate.sh --bless` once, on a build you trust.
+
+Speed: measure a change 1:1 against the build it replaces with `bench/ab_step.sh <engine A> <engine B> <pack> <ids>`
+(same pack, context and rows, interleaved runs), and, for a change aimed at one mechanism, `AB_SDUMP=1` to check the
+term it should move. The hardware constants, the stage-graph dump (`sdump`) and the step model are in
+[hardware.md](hardware.md).
 
 The Qwen engine's settings are `DANKATTN_*` environment variables (`DANKATTN_KV8`, `DANKATTN_LANES`, ...). Until
 2026-12 they were `OPUS_*`, after the engine's first name; those still work, and the engine prints one line saying

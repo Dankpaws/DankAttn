@@ -40,6 +40,9 @@ def pack_codes(q, bits):
     q4 = q.reshape(NF, 32, KS, 32)
     # e[nf, ks, l, i] = q[nf*32 + RN[l,i], ks*32 + RK[l,i]]
     e = q4.transpose(0, 2, 1, 3)[:, :, RN, RK]  # [NF, KS, 32, 32]
+    if bits == 16:
+        # 64 bytes per lane per k-step: 32 x fp16 values in register-direct order
+        return np.ascontiguousarray(e, dtype=np.float16).view(np.uint8).reshape(-1)
     if bits == 8:
         return e.astype(np.int8).view(np.uint8).reshape(-1)
     if bits == 2:
