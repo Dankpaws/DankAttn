@@ -1375,7 +1375,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         penalties = (freq_pen, pres_pen, rep_pen, logit_bias)
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
-        max_stop_len = max((len(s) for s in stop_strs), default=0)
+
 
         def _submit_one(choice_idx: int):
             q: asyncio.Queue = asyncio.Queue()
@@ -1400,167 +1400,9 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 eng.cancel(eid)
             return bad_request(f"request does not fit the engine protocol: {e}")
 
-        def _cmpl_chunk(choice_obj, usage=None):
-            d = {
-                "id": rid, "object": "text_completion", "created": created, "model": model_id,
-                "choices": [choice_obj] if choice_obj is not None else [],
-            }
-            if usage is not None:
-                d["usage"] = usage
-            return "data: " + json.dumps(d, ensure_ascii=False) + "\n\n"
-
-        def _fmt_cmpl_lp(entries):
-            if not entries:
-                return None
-            tokens, token_lps, top_lps, offsets = [], [], [], []
-            off = len(echo_prefix)
-            for e in entries:
-                tokens.append(e["token"])
-                token_lps.append(e["logprob"])
-                top_lps.append({t["token"]: t["logprob"] for t in e.get("top_logprobs") or []})
-                offsets.append(off)
-                off += len(e["token"])
-            return {"tokens": tokens, "token_logprobs": token_lps, "top_logprobs": top_lps, "text_offset": offsets}
-
-        if body.get("stream"):
-            async def _gen():
-                done = False
-                try:
-                    merged_q: asyncio.Queue = asyncio.Queue()
-                    async def _pump(idx, q):
-                        while True:
-                            it = await q.get()
-                            await merged_q.put((idx, it))
-                            if isinstance(it, dict):
-                                return
-                    tasks = [asyncio.create_task(_pump(i, q)) for i, (_, q) in enumerate(lanes)]
-                    try:
-                        sps = [Splitter(tok, False, "", ()) for _ in range(n_choices)]
-                        helds = ["" for _ in range(n_choices)]
-                        stopped = [False for _ in range(n_choices)]
-                        pending_lps = [None for _ in range(n_choices)]
-                        if echo_prefix:
-                            for i in range(n_choices):
-                                yield _cmpl_chunk({"index": i, "text": echo_prefix, "logprobs": None, "finish_reason": None})
-                        finished = 0
-                        agg_st = None
-                        while finished < n_choices:
-                            idx, item = await merged_q.get()
-                            if isinstance(item, tuple) and item and item[0] == "logprob":
-                                if top_lp is not None:
-                                    pending_lps[idx] = format_logprob_entry(tok, item[1], item[2], item[3])
-                                continue
-                            if isinstance(item, dict):
-                                finished += 1
-                                if "error" in item:
-                                    yield "data: " + json.dumps({"error": api_error(item["error"])[1]}, ensure_ascii=False) + "\n\n"
-                                    done = True
-                                    return
-                                if agg_st is None:
-                                    agg_st = dict(item)
-                                else:
-                                    agg_st["generated"] += item["generated"]
-                                    agg_st["rounds"] += item["rounds"]
-                                    agg_st["accepted"] += item["accepted"]
-                                    agg_st["wall_ms"] = max(agg_st["wall_ms"], item["wall_ms"])
-                                if helds[idx] and not stopped[idx]:
-                                    yield _cmpl_chunk({"index": idx, "text": helds[idx], "logprobs": None, "finish_reason": None})
-                                fr = "stop" if stopped[idx] else ("length" if item.get("length") or item["generated"] >= max_new else "stop")
-                                inline_u = make_usage(agg_st, 0) if (finished == n_choices and stream_usage_mode == "inline") else None
-                                yield _cmpl_chunk({"index": idx, "text": "", "logprobs": None, "finish_reason": fr}, usage=inline_u)
-                                continue
-                            if stopped[idx]:
-                                continue
-                            _, c = sps[idx].push(item)
-                            lp_obj = _fmt_cmpl_lp([pending_lps[idx]]) if pending_lps[idx] is not None else None
-                            pending_lps[idx] = None
-                            if c:
-                                helds[idx] += c
-                                if stop_strs:
-                                    cut_at = find_stop_cut(helds[idx], stop_strs)
-                                    if cut_at is not None:
-                                        if cut_at > 0:
-                                            yield _cmpl_chunk({"index": idx, "text": helds[idx][:cut_at], "logprobs": lp_obj, "finish_reason": None})
-                                        helds[idx] = ""
-                                        stopped[idx] = True
-                                        eng.cancel(lanes[idx][0])
-                                        continue
-                                keep = max_stop_len - 1 if max_stop_len > 1 else 0
-                                if len(helds[idx]) > keep:
-                                    emit_s = helds[idx][:-keep] if keep else helds[idx]
-                                    helds[idx] = helds[idx][-keep:] if keep else ""
-                                    yield _cmpl_chunk({"index": idx, "text": emit_s, "logprobs": lp_obj, "finish_reason": None})
-                        if stream_usage_mode == "separate" and agg_st is not None:
-                            yield _cmpl_chunk(None, usage=make_usage(agg_st, 0))
-                        yield "data: [DONE]\n\n"
-                        done = True
-                    finally:
-                        for t in tasks:
-                            t.cancel()
-                finally:
-                    if not done:
-                        for eid, _ in lanes:
-                            eng.cancel(eid)
-            return StreamingResponse(_gen(), media_type="text/event-stream")
-
-        async def _collect(idx, eid, q):
-            watch = Watch(q, request)
-            sp = Splitter(tok, False, "", ())
-            lps = []
-            stopped_by_str = False
-            while True:
-                item = await watch.get()
-                if isinstance(item, tuple) and item and item[0] == "logprob":
-                    if top_lp is not None:
-                        lps.append(format_logprob_entry(tok, item[1], item[2], item[3]))
-                    continue
-                if isinstance(item, dict):
-                    return idx, item, sp.content, stopped_by_str, lps
-                if stopped_by_str:
-                    continue
-                sp.push(item)
-                if stop_strs and sp.content:
-                    cut_at = find_stop_cut(sp.content, stop_strs)
-                    if cut_at is not None:
-                        sp.content = sp.content[:cut_at]
-                        stopped_by_str = True
-                        eng.cancel(eid)
-
-        try:
-            results = await asyncio.gather(*(_collect(i, eid, q) for i, (eid, q) in enumerate(lanes)))
-        except ClientGone:
-            for eid, _ in lanes:
-                eng.cancel(eid)
-            return Response(status_code=499)
-        except asyncio.CancelledError:
-            for eid, _ in lanes:
-                eng.cancel(eid)
-            raise
-
-        choices_out = []
-        agg_st = None
-        for idx, item, text, stopped_by_str, lps in sorted(results, key=lambda x: x[0]):
-            if "error" in item:
-                return error_response(item["error"])
-            if agg_st is None:
-                agg_st = dict(item)
-            else:
-                agg_st["generated"] += item["generated"]
-                agg_st["rounds"] += item["rounds"]
-                agg_st["accepted"] += item["accepted"]
-                agg_st["wall_ms"] = max(agg_st["wall_ms"], item["wall_ms"])
-            fr = "stop" if stopped_by_str else ("length" if item.get("length") or item["generated"] >= max_new else "stop")
-            choices_out.append({
-                "index": idx,
-                "text": echo_prefix + text,
-                "logprobs": _fmt_cmpl_lp(lps) if top_lp is not None else None,
-                "finish_reason": fr,
-            })
-        return {
-            "id": rid, "object": "text_completion", "created": created, "model": model_id,
-            "choices": choices_out,
-            "usage": make_usage(agg_st, 0),
-        }
+        from completion import complete_text
+        return await complete_text(request, body, eng, lanes, tok, rid, created, model_id,
+                                   max_new, stop_strs, top_lp, echo_prefix, stream_usage_mode)
 
 
 def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_top_p=1.0,
