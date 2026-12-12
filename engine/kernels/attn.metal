@@ -9,6 +9,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+#include "fragment_matmul.metal"
 
 constant float EPS = 1e-6f;
 
@@ -582,8 +583,8 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]));
           }
         for (int i = 0; i < 16; i++) c8[i] = 0.0f;
-        if (ks == 0) { op.run(q0h, wb, c8); op.run(q0l, wb, c8); }
-        else { op.run(q1h, wb, c8); op.run(q1l, wb, c8); }
+        if (ks == 0) { DANKATTN_FRAGMENT_RUN(op, q0h, wb, c8, l); DANKATTN_FRAGMENT_RUN(op, q0l, wb, c8, l); }
+        else { DANKATTN_FRAGMENT_RUN(op, q1h, wb, c8, l); DANKATTN_FRAGMENT_RUN(op, q1l, wb, c8, l); }
         for (int i = 0; i < 16; i++) {
           const uint tt = tv[(i >> 3) * 4 + (i & 3)];
           const float sc = tt != 0xFFFFFFFFu ? float(Ksc[(size_t(tt) * a.nkv + kvh) * (HD / 32) + grp]) : 0.0f;
@@ -605,8 +606,8 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
             const bfloat4 b4 = as_type<bfloat4>(w);
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
           }
-        if (ks == 0) { op.run(q0h, wb, cs); op.run(q0l, wb, cs); }
-        else { op.run(q1h, wb, cs); op.run(q1l, wb, cs); }
+        if (ks == 0) { DANKATTN_FRAGMENT_RUN(op, q0h, wb, cs, l); DANKATTN_FRAGMENT_RUN(op, q0l, wb, cs, l); }
+        else { DANKATTN_FRAGMENT_RUN(op, q1h, wb, cs, l); DANKATTN_FRAGMENT_RUN(op, q1l, wb, cs, l); }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);  // every simdgroup done reading the last tile's S
@@ -657,8 +658,8 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
             const char4 c4 = as_type<char4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = bfloat(float(c4[jq]));
           }
-        if (nc == 0) { op.run(xa, wb, o0); op.run(xl, wb, o0); }
-        else { op.run(xa, wb, o1); op.run(xl, wb, o1); }
+        if (nc == 0) { DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); DANKATTN_FRAGMENT_RUN(op, xl, wb, o0, l); }
+        else { DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l); DANKATTN_FRAGMENT_RUN(op, xl, wb, o1, l); }
       }
       continue;
     }
@@ -677,8 +678,8 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
             const bfloat4 b4 = as_type<bfloat4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = b4[jq];
           }
-        if (nc == 0) { op.run(xa, wb, o0); op.run(xl, wb, o0); }
-        else { op.run(xa, wb, o1); op.run(xl, wb, o1); }
+        if (nc == 0) { DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); DANKATTN_FRAGMENT_RUN(op, xl, wb, o0, l); }
+        else { DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l); DANKATTN_FRAGMENT_RUN(op, xl, wb, o1, l); }
       }
     }
   }
@@ -778,7 +779,7 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]) * sc);
           }
         }
-        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+        if (ks == 0) DANKATTN_FRAGMENT_RUN(op, q0h, wb, cs, l); else DANKATTN_FRAGMENT_RUN(op, q1h, wb, cs, l);
       }
     } else {
       for (int ks = 0; ks < 2; ks++) {
@@ -791,7 +792,7 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
           }
         }
-        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+        if (ks == 0) DANKATTN_FRAGMENT_RUN(op, q0h, wb, cs, l); else DANKATTN_FRAGMENT_RUN(op, q1h, wb, cs, l);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -839,7 +840,7 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
             const char4 c4 = as_type<char4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = bfloat(float(c4[jq]));
           }
-        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+        if (nc == 0) DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); else DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l);
       }
     } else {
       for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i]);
@@ -852,7 +853,7 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
             const bfloat4 b4 = as_type<bfloat4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = b4[jq];
           }
-        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+        if (nc == 0) DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); else DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l);
       }
     }
   }
@@ -948,7 +949,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]) * sc);
           }
         }
-        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+        if (ks == 0) DANKATTN_FRAGMENT_RUN(op, q0h, wb, cs, l); else DANKATTN_FRAGMENT_RUN(op, q1h, wb, cs, l);
       }
     } else {
       for (int ks = 0; ks < 2; ks++) {
@@ -961,7 +962,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
           }
         }
-        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+        if (ks == 0) DANKATTN_FRAGMENT_RUN(op, q0h, wb, cs, l); else DANKATTN_FRAGMENT_RUN(op, q1h, wb, cs, l);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1020,7 +1021,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
             const char4 c4 = as_type<char4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = bfloat(float(c4[jq]));
           }
-        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+        if (nc == 0) DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); else DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l);
       }
     } else {
       for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i]);
@@ -1033,7 +1034,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
             const bfloat4 b4 = as_type<bfloat4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = b4[jq];
           }
-        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+        if (nc == 0) DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); else DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l);
       }
     }
   }
@@ -1196,7 +1197,7 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]) * sc);
           }
         }
-        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+        if (ks == 0) DANKATTN_FRAGMENT_RUN(op, q0h, wb, cs, l); else DANKATTN_FRAGMENT_RUN(op, q1h, wb, cs, l);
       }
     } else {
       for (int ks = 0; ks < 2; ks++) {
@@ -1209,7 +1210,7 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
             for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = b4[e];
           }
         }
-        if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+        if (ks == 0) DANKATTN_FRAGMENT_RUN(op, q0h, wb, cs, l); else DANKATTN_FRAGMENT_RUN(op, q1h, wb, cs, l);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1260,7 +1261,7 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
             const char4 c4 = as_type<char4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = bfloat(float(c4[jq]));
           }
-        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+        if (nc == 0) DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); else DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l);
       }
     } else {
       for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i]);
@@ -1273,7 +1274,7 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
             const bfloat4 b4 = as_type<bfloat4>(w);
             for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = b4[jq];
           }
-        if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+        if (nc == 0) DANKATTN_FRAGMENT_RUN(op, xa, wb, o0, l); else DANKATTN_FRAGMENT_RUN(op, xa, wb, o1, l);
       }
     }
   }

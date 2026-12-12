@@ -56,6 +56,7 @@ Only what has actually been checked is listed. Every merge to `main` passes the 
 ## Get started
 
 You need an Apple Silicon Mac with Metal 4, the Xcode Command Line Tools, and **Python 3.11+** (stock macOS Python is older; install via `brew install python@3.12` or python.org).
+For Qwen4, Metal 4 alone is not sufficient: startup checks the GPU's cooperative-matrix layout. The original M5 layout uses the unchanged direct path. For local text-only testing, `DANKATTN_EXPERIMENTAL_M4=1` enables the hard-coded M4 layout only if all cooperative coordinates match the GPU probe. It reads the same packs without repacking; the vision tower is not loaded in this mode. Unknown layouts are still rejected. This compatibility path is not a speed optimisation. FP16 activations and W16 weights are not supported in M4 mode; sparse prefill uses the existing remapped kernels rather than PF4TG.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
