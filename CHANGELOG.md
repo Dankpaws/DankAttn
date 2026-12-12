@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Release updates now keep downloaded models, protect local commits when switching branches and report Python setup failures. If an older updater stops after a model download, [rerun the installer from outside the checkout](docs/install.md#recovering-an-older-release-install).
 - Fix missing output rows in the shared split-K Metal kernel. This corrects ERNIE-5.5 replies and also affects non-default Inkling configurations. ERNIE skips older disk snapshots on the first run and rebuilds them as needed.
 - Qwen4 enables SSD prefix caching by default for text conversations from 4,096 processed tokens. Set `DANKATTN_PCACHE=0` before launch to opt out. [Storage and cleanup](docs/install.md#ssd-prefix-cache-storage) covers the 40 GB budget and how to delete saved conversation data.
 - SSD caches use private, single-writer directories. Qwen4 v3 validates the pack and configuration, checks snapshot integrity and shares a disk budget across packs. Existing snapshots stay on disk and start cold. See [migration and cleanup](docs/install.md#ssd-prefix-cache-storage).
