@@ -50,7 +50,7 @@ Only what has actually been checked is listed. Every merge to `main` passes the 
 | Mac                 | Status                                                                                       | Evidence                     |
 | :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------- |
 | M5 Ultra            | Gated on every merge                                                                         | `studio-gate` runs           |
-| M4 Max              | **Qwen4 gives wrong output today.** A startup check and an opt-in M4 path are in review (#12, #13) | M4 Max, 2026-12-09 (#11)     |
+| M4 Max              | **Qwen serving disabled by default** after incorrect output (#11). For validation only, set `DANKATTN_ALLOW_UNVERIFIED_M4_MAX=1`. See #12 and #13 for the proposed layout fixes. | M4 Max, 2026-12-09 (#11)     |
 | Anything else       | Untested. Reports are welcome through the bug template                                       |                              |
 
 ## Get started

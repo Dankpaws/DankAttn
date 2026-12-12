@@ -360,6 +360,39 @@ class TestHy4StreamToolParser(unittest.TestCase):
         got = self._assemble(deltas)
         self.assertEqual(json.loads(got[0]["arguments"]), {"cmd": 'true && echo "ok"'})
 
+    def test_hy4_tool_eof_and_truncation(self):
+        opening = "<tool_calls:opensource>"
+        call = ("<tool_call:opensource>lookup\n<arg_key:opensource>city</arg_key:opensource>"
+                "<arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource>")
+        xml = opening + call + call + "</tool_calls:opensource>"
+        for cut in range(len(opening), len(xml)):
+            parser = ef.Hy4StreamToolParser()
+            parser.feed(xml[:cut])
+            with self.assertRaises(ef.ToolCallError, msg=cut):
+                parser.finish()
+        for n in (1, 2):
+            for cut in (len(opening) + 3, xml.index("Paris") + 3, xml.rindex("Paris") + 3, len(xml)-1):
+                text = "intro" + xml[:cut]
+                app, _ = _build_test_app(lambda *args: (text, 0))
+                client = TestClient(app)
+                body = dict(messages=[dict(role="user", content="go")], max_tokens=len(text), n=n,
+                            tools=[dict(type="function", function=dict(name="lookup", parameters={"type":"object"}))])
+                url = "/v1/chat/completions"
+                choices = client.post(url, json=body).json()["choices"]
+                self.assertEqual(len(choices), n)
+                for choice in choices:
+                    self.assertEqual(choice["finish_reason"], "length")
+                    self.assertEqual(choice["message"], {"role":"assistant", "content":"intro"})
+                stream = client.post(url, json=dict(body, stream=True)).text
+                chunks = [json.loads(line[6:])["choices"][0] for line in stream.splitlines()
+                          if line.startswith("data: ") and line != "data: [DONE]"]
+                self.assertEqual([c["finish_reason"] for c in chunks if c["finish_reason"]], ["length"]*n)
+                error = client.post(url, json=dict(body, max_tokens=len(text)+1))
+                self.assertEqual(error.json()["error"]["code"], "incomplete_tool_call")
+                failed = client.post(url, json=dict(body, stream=True, max_tokens=len(text)+1)).text
+                self.assertIn("incomplete_tool_call", failed)
+                self.assertNotIn("[DONE]", failed)
+
     def test_streaming_http_with_prefix_text_and_tool_calls(self):
         xml = (
             "Let me check that file."
@@ -438,6 +471,35 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         self.assertEqual(txt, " world!")
         self.assertEqual(evs[-1]["choices"], [])
         self.assertEqual(evs[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 3)
+
+    def test_unicode_sse_and_out_of_range_numbers(self):
+        text = "a\u2028b\u0085c\u2029d"
+        app, _ = _build_test_app(lambda *args: (text, 0))
+        client = TestClient(app)
+        for url, body, kind in [
+            ("/v1/responses", {"input": "hi"}, "response.output_text.delta"),
+            ("/v1/messages", dict(messages=[dict(role="user", content="hi")], max_tokens=32),
+             "content_block_delta"),
+        ]:
+            res = client.post(url, json=dict(body, stream=True))
+            events = [json.loads(line[6:]) for line in res.text.split("\n") if line.startswith("data: ")]
+            parts = [e["delta"] for e in events if e["type"] == kind]
+            self.assertEqual("".join(d if isinstance(d, str) else d["text"] for d in parts), text)
+        for value in [10**400, "inf", "-inf", "NaN"]:
+            with self.assertRaises(ef.BadRequest):
+                ef.parse_chat_params({"temperature": value})
+
+    def test_responses_truncated_function(self):
+        fragment = ("<tool_calls:opensource><tool_call:opensource>lookup\n"
+                    "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Par")
+        app, _ = _build_test_app(lambda *args: (fragment, 0))
+        res = TestClient(app).post("/v1/responses", json=dict(
+            input="hi", stream=True, max_output_tokens=len(fragment),
+            tools=[dict(type="function", name="lookup", parameters={"type": "object"})]))
+        events = [json.loads(line[6:]) for line in res.text.split("\n") if line.startswith("data: ")]
+        self.assertEqual(events[-1]["type"], "response.incomplete")
+        self.assertNotIn("response.function_call_arguments.done", [e["type"] for e in events])
+        self.assertEqual(events[-1]["response"]["output"][-1]["status"], "incomplete")
 
     def test_responses_endpoint_non_stream_and_stream(self):
         xml = (
@@ -528,6 +590,75 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         self.assertEqual(json.loads("".join(deltas)), {"path": "src/app.py"})
         md = [e for e in evs if e["type"] == "message_delta"][0]
         self.assertEqual(md["usage"]["cache_read_input_tokens"], 7)
+
+
+class TestCompletionEdges(unittest.TestCase):
+    def client(self, events):
+        app, eng = _build_test_app(None)
+        eng.cancelled = []
+        eng.cancel = eng.cancelled.append
+
+        def submit(ids, limit, spec, t, p, k, seed, cb, **kw):
+            eng._rid += 1
+            for event in events(eng._rid):
+                cb(event)
+            return eng._rid
+
+        eng.submit = submit
+        return TestClient(app), eng
+
+    @staticmethod
+    def tokens(text, cached=0):
+        for b in text.encode():
+            yield ("logprob", b, -1., [(b, -1.)])
+            yield b
+        yield dict(prompt=10, generated=len(text.encode()), reused=cached, rounds=1, accepted=0,
+                   length=False, prefill_ms=3, wall_ms=8)
+
+    @staticmethod
+    def events(res):
+        return [json.loads(s[6:]) for s in res.text.split("\n") if s.startswith("data: ") and s != "data: [DONE]"]
+
+    def test_cancel_silent_sibling_on_first_error(self):
+        for stream in [True, False]:
+            client, eng = self.client(lambda rid: [{"error": "engine exited"}] if rid == 1 else [])
+            req = client._call("POST", "/v1/completions", dict(prompt="hi", n=2, stream=stream))
+            res = asyncio.run(asyncio.wait_for(req, timeout=2))
+            self.assertIn("error", res.text)
+            self.assertEqual(eng.cancelled, [2])
+
+    def test_offsets_stop_buffer_and_usage(self):
+        for text in ("abc", "abcSTOPmore"):
+            for first in (1, 8):
+                for stream in (False, True):
+                    c, _ = self.client(lambda rid: self.tokens(text, first if rid == 1 else 9-first))
+                    res = c.post("/v1/completions", json=dict(prompt="1234567890", n=2, echo=True,
+                                 stream=stream, stop="STOP", logprobs=1, stream_options={"include_usage": True}))
+                    records = self.events(res) if stream else [res.json()]
+                    u = records[-1]["usage"]
+                    self.assertEqual((u["prompt_tokens_details"]["cached_tokens"], u["dankattn"]["prefill_ms"]), (1, 6))
+                    for i in (0, 1):
+                        parts = [ch for e in records for ch in e["choices"] if ch["index"] == i]
+                        self.assertEqual("".join(ch["text"] for ch in parts), "1234567890abc")
+                        probs = [ch["logprobs"] for ch in parts if ch.get("logprobs")]
+                        self.assertEqual([t for lp in probs for t in lp["tokens"]], list("abc"))
+                        self.assertEqual([x for lp in probs for x in lp["text_offset"]], [10, 11, 12])
+
+    def test_chat_stops_and_json_fences(self):
+        url = "/v1/chat/completions"
+        body = dict(messages=[dict(role="user", content="hi")])
+        c, _ = self.client(lambda _: self.tokens("aSTOP"))
+        for stream in (True, False):
+            res = c.post(url, json=dict(body, stop="STOP", logprobs=True, stream=stream))
+            rows = self.events(res) if stream else [res.json()]
+            entries = [lp for e in rows for ch in e["choices"] for lp in (ch.get("logprobs") or {}).get("content", [])]
+            self.assertEqual([e["token"] for e in entries], ["a"])
+        c, _ = self.client(lambda _: self.tokens('```json\n{"x":1}\n```'))
+        body["response_format"] = dict(type="json_object")
+        plain = c.post(url, json=body).json()["choices"][0]["message"]["content"]
+        events = self.events(c.post(url, json=dict(body, stream=True)))
+        self.assertEqual(plain, '{"x":1}')
+        self.assertEqual("".join(ch["delta"].get("content", "") for e in events for ch in e["choices"]), plain)
 
 
 class TestPenaltyBinaryPacking(unittest.TestCase):

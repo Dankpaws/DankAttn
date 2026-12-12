@@ -316,7 +316,9 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
 
             async for raw in res.body_iterator:
                 chunk_s = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                for line in chunk_s.splitlines():
+                # Upstream emits complete SSE records. Unicode separators
+                # inside a JSON string are data, not SSE line boundaries.
+                for line in chunk_s.replace("\r", "\n").split("\n"):
                     if not line.startswith("data: "):
                         continue
                     payload = line[6:].strip()
@@ -324,8 +326,10 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
                         continue
                     try:
                         ev = json.loads(payload)
-                    except Exception:
-                        continue
+                        if not isinstance(ev, dict):
+                            raise ValueError
+                    except ValueError:
+                        ev = {"error": {"type": "api_error", "message": "Malformed upstream SSE event"}}
                     if "error" in ev:
                         yield _sse("error", {"type": "error", "error": {"type": "api_error", "message": str(ev["error"])}})
                         return

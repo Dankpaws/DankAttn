@@ -68,7 +68,7 @@ template <typename PrefillFn, typename StepFn>
 inline ScoreResult run_score(const char* out_path, const std::vector<uint32_t>& ids, size_t vocab,
                              size_t n_prefill, size_t max_m, PrefillFn&& prefill_fn, StepFn&& step_fn,
                              bool as_f32 = false) {
-  FILE* f = fopen(out_path, "wb");
+  FILE* f = !std::strcmp(out_path, "-") ? stdout : fopen(out_path, "wb");
   if (!f) mtl::die("score: cannot open output");
   ScoreResult res;
   if (n_prefill > 0) {
@@ -87,7 +87,7 @@ inline ScoreResult run_score(const char* out_path, const std::vector<uint32_t>& 
     fnv1a_update(res.hash, lg, n_floats * sizeof(float));
     write_logits(f, lg, n_floats, hbuf, as_f32);
   }
-  fclose(f);
+  if (std::fflush(f) || std::ferror(f) || (f != stdout && std::fclose(f))) mtl::die("score: write failed");
   return res;
 }
 

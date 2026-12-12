@@ -54,6 +54,10 @@ start_fe "$TMP/server.log" env DANKATTN_CRASH_MAX="${DANKATTN_CRASH_MAX:-10}"
 big=$("$PY" -c 'import json;print(json.dumps({"messages":[{"role":"user","content":" ".join("w%d"%i for i in range(3000))}],"max_tokens":20}))')
 M='"messages":[{"role":"user","content":"hi"}]'
 
+req "invalid prediction"             400 'prediction'                    "{$M,\"prediction\":{\"type\":\"bad\"}}"
+req "invalid group index"            400 'start_group'                   "{$M,\"logprobs\":true,\"start_group\":{\"id\":\"q\",\"count\":2,\"index\":2}}"
+req "group full sampler"             409 'group'                         "{$M,\"logprobs\":true,\"top_k\":128,\"min_p\":0.1,\"start_group\":{\"id\":\"q\",\"count\":2,\"index\":0}}"
+req "invalid response format"        400 'response_format'               "{$M,\"response_format\":{\"type\":\"json_schema\"}}"
 req "plain ok"                       200 '"choices"'                     "{$M,\"max_tokens\":20}"
 req "stream ok"                      200 'data: \[DONE\]'                "{$M,\"max_tokens\":20,\"stream\":true}"
 req "oversize (non-stream)"          400 'context_length_exceeded|exceeds' "$big"
