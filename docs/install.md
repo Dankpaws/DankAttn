@@ -120,6 +120,14 @@ fast-forward an existing local branch. A failed tag lookup stops the update.
 If setup or compilation fails, the checkout can already show the new version.
 Fix the reported problem and rerun the installer before restarting the server.
 
+### If a model download stops early
+
+Run `dankattn doctor` to identify missing or short shards declared by the main manifest.
+For a named model, retry `dankattn pull <model>` or use `dankattn run <model> --pull`.
+For a custom pack, restore the missing files from its original source. Stop any server
+using that pack before replacing mapped files. These checks read file sizes and tensor
+ranges. They cannot detect corruption that preserves file sizes or verify every optional asset.
+
 ### If the server answers HTTP 500 or fails to start
 
 Run `dankattn doctor`: its `Front end` line runs the self-check and names the failing package versions. `sh tools/setup_venv.sh --force` rebuilds `.venv` from the tested set (the previous environment stays in `.venv.prev`). On 2026-12-04, `opentelemetry-api` 1.46.0 made every FastAPI request return 500 on fresh installs; `requirements.lock` and `requirements.txt` now exclude it, and `dankattn update` repairs installs made that day.
