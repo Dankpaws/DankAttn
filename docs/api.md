@@ -100,16 +100,24 @@ completed read/write pairs in order. On each later file, it compares
 the rule's proposed changes with the acknowledged write. Only lines the
 rule would change count. At least two must match exactly and at least
 80% must agree. A single exception among five changes can pass this
-test. A reversal pauses reuse, including any competing replacement,
-until a later write confirms it. An unrelated pattern with no matching
-lines can start independently.
+test. Weaker evidence pauses reuse. An unrelated pattern with no
+matching lines can start independently.
+
+When at least three predictions all fail and the write demonstrates
+a competing rule, the server can keep both options. Both must change
+the same lines in the next file, differ on at least two of them and
+fit together in the ordinary read budget. The shared token prefix
+ends before the first disagreement. Separate suffixes let lookup
+follow the target's output. A later matching write restores a single
+rule.
 
 The score is reconstructed from client-supplied history, which may be
 wrong. There is no shared migration cache. Missing history or a new
 instruction resets confidence. A paused rule leaves the ordinary read
 draft intact. The target still verifies every proposal. With aggregate
 statistics on, `EDIT_CONFIDENCE` records the decision and latest hit and
-miss counts. `EDIT_MEMORY lines=N` counts proposed lines only.
+miss counts. A `split` decision indicates competing drafts.
+`EDIT_MEMORY lines=N` counts lines in a single transformed draft.
 
 Qwen4 text replies without tool calls preserve leading and trailing
 whitespace in both streaming and non-streaming mode, independent of the

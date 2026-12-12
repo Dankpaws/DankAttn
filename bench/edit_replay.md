@@ -233,8 +233,12 @@ last write, including HTTP and prefill. They alternate JSON and SSE.
 They cover initial reuse, repeated agreement, one exception in 20 lines,
 a reversal, a lasting switch and recovery. The reversal and switch
 have identical earlier tool results and different user instructions.
-The cautious choice can cost time when the switch persists. Recovery
-needs one more acknowledged file. No generated code executes.
+The adaptive arm must split the draft in both cases. Each continuation
+begins with up to two tokens of overlap so the three-token lookup can
+match it after the first disagreement. A separator prevents a burst
+from crossing into the other alternative. The recovery case requires
+a single rule again after another acknowledged file. No generated code
+executes.
 
 The comparison requires the exact requested write including the newline
 flag, matching raw token signatures and client digests, and the expected
