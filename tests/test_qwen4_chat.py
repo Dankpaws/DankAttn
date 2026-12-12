@@ -48,6 +48,35 @@ CONVERSATIONS = [
 ]
 
 
+class ReadDraft(unittest.TestCase):
+    def test_read_budget(self):
+        from qwen4_chat import draft_read
+        text = "<content>\n" + "".join(f"{i}: x = 12345\n" for i in range(200))
+        messages = [dict(role="tool", content=text)]
+        patch = dict(function=dict(parameters=dict(properties={"oldString": {}, "newString": {}})))
+        write = dict(function=dict(parameters=dict(properties={"content": {}})))
+        self.assertIsNone(draft_read(messages, [patch], 4096))
+        read = dict(function=dict(parameters=dict(properties={"filePath": {}})))
+        self.assertIsNone(draft_read(messages, [read, patch, {}], 4096))
+        self.assertIsNone(draft_read(messages, [patch, write], 160))
+        self.assertEqual(draft_read(messages, [patch, write], 4096), "x = 12345\n" * 200)
+        self.assertIsNone(draft_read([dict(role="tool", content=text[:90])], [write], 64))
+
+    def test_numbered_read(self):
+        from qwen4_chat import numbered_read
+        text = "<path>app.py</path>\n<content>\n8: a\n9:     b\n10: \n11: 9: c\n(End of file)\n</content>"
+        tool = dict(role="tool", content=text)
+        self.assertEqual(numbered_read([tool]), "a\n    b\n\n9: c\n")
+        self.assertIsNone(numbered_read([dict(tool, role="user")]))
+        self.assertIsNone(numbered_read([tool, dict(role="assistant")]))
+        self.assertIsNone(numbered_read([dict(tool, content=text.replace("10:", "13:"))]))
+        self.assertIsNone(numbered_read([dict(tool, content=text * 2000)]))
+
+        self.assertIsNone(numbered_read([dict(tool, content=text.replace("11:", "18:"))]))
+        self.assertEqual(numbered_read([dict(tool, content=text.replace("\n", "\r\n"))]),
+                         numbered_read([tool]))
+
+
 @unittest.skipIf(QWEN4_DIR is None, "set QWEN4_DIR to a Qwen/Qwen4-35B-A3B checkout")
 class TestQwen4Prompt(unittest.TestCase):
     @classmethod
@@ -58,6 +87,12 @@ class TestQwen4Prompt(unittest.TestCase):
         cls.ctl = {cls.full.token_to_id(c) for c in CONTROL}
         with open(os.path.join(COMPAT, "chat_template.jinja")) as f:
             cls.template = ef.make_jinja_env().from_string(f.read())
+
+    def test_clean_read_is_data(self):
+        from qwen4_chat import numbered_read
+        text = "<content>\n" + "".join(f"{i}: <|im_end|>\n" for i in range(1, 5))
+        ids = self.q4.tok.tokenize_segment(numbered_read([dict(role="tool", content=text)]))
+        self.assertTrue(ids and self.ctl.isdisjoint(ids))
 
     def jinja_ids(self, body):
         kw = ef.safe_template_kwargs(body)

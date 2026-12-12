@@ -65,6 +65,70 @@ All four engines wire DankAttn's shared prediction index (`engine/core/burst_edi
 
 On **Qwen4**, matched spans escalate to a 32–256-row prefill-path burst verifier (and conversation history / `<think>` blocks are indexed automatically even without `prediction`). On **Inkling-2, Hy4, and ERNIE-5.5**, matched prediction spans are proposed directly into each engine's speculative verifier up to its per-round draft cap. Plain chat and novel generation run at normal speed with no penalty.
 
+### Experimental Qwen4 edit drafts
+
+Set `DANKATTN_TRANSFORM=1` before launching the server to try repeated
+edits in speculative slot generation. It defaults off. The slot learns
+short replacements, insertions and deletions from verified tokens in
+this reply. Two matching examples can establish a paired change around
+a varying argument, such as wrapping `parse(v1)` as `validate(clean(v1))`. Every proposed token still passes through the target.
+The table is discarded after generation. Joint pool lanes keep their
+existing drafter.
+
+For a single-choice text chat with tools, the Qwen4 encoder can recover
+a second, unnumbered copy of consecutive lines in a recent OpenCode
+`<content>` result. Only the prediction buffer sees this copy. The
+conversation still contains the original line numbers. Explicit
+`prediction` and `speculate_buffers` take precedence. Short output
+budgets, disproportionately large reads and tools limited to substring
+replacement skip the extra copy. This feature does
+not write files, execute tools or repair formatting mistakes.
+
+With transforms on, set `DANKATTN_TRANSFORM_MEMORY=1` to draft the next
+file from a migration in this conversation. This second switch defaults
+off. The server reconstructs one rule from the last eight tool exchanges
+within the current user turn. It needs numbered `read` results from
+line 1, an acknowledged full `write` to the first path and a read of
+another path with the same extension. It accepts the success messages
+`File updated.`, `File written successfully.` and `Wrote file successfully.`
+and can look past retries and passing `test` calls.
+
+The first file needs three aligned examples of the same change. A rule
+can copy varying identifiers and numbers into new positions. At least
+two lines must match in the new file. The server replays up to three
+completed read/write pairs in order. On each later file, it compares
+the rule's proposed changes with the acknowledged write. Only lines the
+rule would change count. At least two must match exactly and at least
+80% must agree. A single exception among five changes can pass this
+test. Weaker evidence pauses reuse. An unrelated pattern with no
+matching lines can start independently.
+
+When at least three predictions all fail and the write demonstrates
+a competing rule, the server can keep both options. Both must change
+the same lines in the next file, differ on at least two of them and
+fit together in the ordinary read budget. The shared token prefix
+ends before the first disagreement. Separate suffixes let lookup
+follow the target's output. A later matching write restores a single
+rule.
+
+The score is reconstructed from client-supplied history, which may be
+wrong. There is no shared migration cache. Missing history or a new
+instruction resets confidence. A paused rule leaves the ordinary read
+draft intact. The target still verifies every proposal. With aggregate
+statistics on, `EDIT_CONFIDENCE` records the decision and latest hit and
+miss counts. A `split` decision indicates competing drafts.
+`EDIT_MEMORY lines=N` counts lines in a single transformed draft.
+
+Qwen4 text replies without tool calls preserve leading and trailing
+whitespace in both streaming and non-streaming mode, independent of the
+experiment. For tool strings the newline before `</parameter>` is a
+delimiter. A terminal newline in the value needs a second newline.
+Clients that write files can make the final newline a separate boolean
+argument. The server never adds one to a string.
+
+See the [edit replay](../bench/edit_replay.md) for verification and
+optional aggregate diagnostics.
+
 ### Example: `prediction` buffer request
 
 ```sh
