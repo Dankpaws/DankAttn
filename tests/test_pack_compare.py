@@ -31,6 +31,18 @@ class PackCompare(unittest.TestCase):
         self.assertEqual(result["ttft_ms"], 150)
         self.assertEqual(result["prefill_tok_s"], 12800)
 
+    def test_prediction_and_burst_receipt(self):
+        proc = self.proc()
+        stream = proc.stdout.read()
+        proc.stdout = io.BytesIO(stream[:24] + words(1, 0xFFFFFFF8, 2, 1, 1) + stream[24:])
+        ids = []
+        with patch("pack_compare.time.perf_counter", side_effect=[0., .125, .25, .375]):
+            result = request(proc, 1, bytes(4096), 0, True, 3, capture=ids, prediction=[40, 99, 42])
+        self.assertEqual(ids, [40, 41, 42])
+        self.assertEqual(struct.unpack_from("<I", proc.stdin.getvalue(), 4112)[0], 521)
+        self.assertTrue(proc.stdin.getvalue().endswith(words(3, 40, 99, 42)))
+        self.assertEqual([result[k] for k in ("burst_tokens", "burst_chunks", "burst_rollbacks")], [2, 1, 1])
+
     def test_reject_cache_hit(self):
         with self.assertRaisesRegex(ValueError, "reused=1"):
             request(self.proc(1), 1, bytes(4096), 1, True, 3)

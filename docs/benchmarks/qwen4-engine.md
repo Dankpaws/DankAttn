@@ -98,3 +98,14 @@ The quick run measures one greedy and one seeded 128-token reply per pack and sp
 The Studio workflow accepts `benchmark=quick` or `benchmark=full` for a branch dispatch without a PR number. The benchmark only builds Qwen4. The default remains a full release gate. The Studio runner pauses production for each job, including a short run. Keep jobs serial and wait until a pending job starts before queuing another.
 
 Read `BENCH_JSON` rows in the log or the Actions summary. Decode speed divides all intervals by their combined time, excluding prefill. Time to first token (TTFT) starts at the binary request write. Engine prefill timing is reported separately. The fixture uses 1,024 prompt tokens, greedy or T=1 with seed 42, top-k 20, top-p 0.95, one slot, 8,192 capacity, int8 KV and no SSD prefix cache. Each setting gets a 64-token warm-up. These short measurements do not establish long-context speed, HTTP latency or sustained performance.
+
+The runner needs read access to the pack directories. Set the Actions variable
+`PRIME_PACK` to a runner-readable Prime path if it is outside the standard pack
+directories. Use `benchmark=w4` to request the full W4 measurements alone.
+Missing Prime fails a two-pack run. All modes include a synthetic prediction
+test on the same warm process. The prediction is the pack's greedy output with
+every 53rd interval changed. Full mode adds a clean copy and changes every
+23 tokens. Each must trigger burst verification and reproduce plain token IDs.
+These are controlled copy tests. Report actual file rewrites separately.
+Full mode also runs the solo vs pooled checks and the four-lane benchmark
+above. Look for the `burst` and `pool` records in the `BENCH_JSON` log.
