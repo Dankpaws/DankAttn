@@ -417,6 +417,7 @@ int main(int argc, char** argv) {
       m.dump_h = m.C.buf(size_t(m.nL) * M * W * 4);
       m.dump_moe = m.C.buf(size_t(m.nL) * M * m.H * 4);
       id<MTLBuffer> dh = m.dump_h, dm = m.dump_moe;
+      if (m.mtl4 && m.mtl4->enabled) m.mtl4->add_unwired_buffers({dh, dm});
       m.dump_h = nil;
       m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + P), false, nullptr);
       m.dump_h = dh;
