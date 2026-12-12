@@ -848,6 +848,15 @@ void Model::load(const std::string& pack_dir, uint32_t max_cap, uint32_t passes_
   p_attn_dec_local = C.pipe(attn_src, "ink_attn_split_gqa", {{"ATT_LOCAL", "1"}, {"ATT_KV8", "0"}});
   p_attn_dec_global_bf16 = C.pipe(attn_src, "ink_attn_split_gqa", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "0"}});
   p_attn_dec_global_kv8 = C.pipe(attn_src, "ink_attn_split_gqa", {{"ATT_LOCAL", "0"}, {"ATT_KV8", "1"}});
+  // A pair reuses each global K/V tile across two verification positions.
+  // The crossover was measured on M5 Ultra with a linear, 8-bit cache.
+  const bool pair_default = use_kv8 && [[C.dev name] containsString:@"M5 Ultra"];
+  verify_kv_min = uint32_t(std::max(0, dankattn::env_i("INK_VERIFY_KV_MIN", 65536)));
+  if (dankattn::env_i("INK_VERIFY_KV_ROWS", pair_default ? 2 : 1) == 2 && cap > verify_kv_min) {
+    verify_kv_rows = 2;
+    p_attn_verify_global = C.pipe(attn_src, "ink_attn_split_gqa",
+        {{"ATT_LOCAL", "0"}, {"ATT_KV8", use_kv8 ? "1" : "0"}, {"ATT_QROWS", "2"}});
+  }
 
   p_embed = C.pipe(ink_src, "ink_embed");
   p_attn_res = C.pipe(ink_src, "ink_attn_res");
@@ -1945,7 +1954,10 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
         const uint32_t fpos = pl ? lr.fork_pos : 0u;
         const size_t r0 = lr.r0;
         AttnDecArgs da{lr.m, nh, nkv, hd, rel_extent, *lr.pos, sl.cap, window, nsp, fpos};
-        [enc setComputePipelineState:p_dec];
+        const bool shared = !ly.is_local && p_attn_verify_global && lr.m >= 3 && *lr.pos >= verify_kv_min &&
+                            sl.kv8 == use_kv8 && !fpos && uint64_t(*lr.pos) + lr.m <= sl.cap;
+        const uint32_t rows = shared ? verify_kv_rows : 1u;
+        [enc setComputePipelineState:shared ? p_attn_verify_global : p_dec];
         [enc setBuffer:b_Q offset:r0 * nh * hd * sizeof(float) atIndex:0];
         [enc setBuffer:(sl.k_cache ? sl.k_cache : b_dummy) offset:0 atIndex:1];
         [enc setBuffer:(sl.v_cache ? sl.v_cache : b_dummy) offset:0 atIndex:2];
@@ -1962,7 +1974,7 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
         [enc setBuffer:(pl && pl->k_sc ? pl->k_sc : b_dummy) offset:0 atIndex:13];
         [enc setBuffer:(pl && pl->v_i8 ? pl->v_i8 : b_dummy) offset:0 atIndex:14];
         [enc setBuffer:(pl && pl->v_sc ? pl->v_sc : b_dummy) offset:0 atIndex:15];
-        [enc dispatchThreadgroups:MTLSizeMake(lr.m, nkv, nsp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((lr.m + rows - 1u) / rows, nkv, nsp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       }
       barrier();
 
