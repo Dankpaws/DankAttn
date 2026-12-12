@@ -70,7 +70,8 @@ On **Qwen4**, matched spans escalate to a 32–256-row prefill-path burst verifi
 Set `DANKATTN_TRANSFORM=1` before launching the server to try repeated
 edits in speculative slot generation. It defaults off. The slot learns
 short replacements, insertions and deletions from verified tokens in
-this reply. Every proposed token still passes through the target.
+this reply. Two matching examples can establish a paired change around
+a varying argument, such as wrapping `parse(v1)` as `validate(clean(v1))`. Every proposed token still passes through the target.
 The table is discarded after generation. Joint pool lanes keep their
 existing drafter.
 
@@ -78,8 +79,17 @@ For a single-choice text chat with tools, the Qwen4 encoder can recover
 a second, unnumbered copy of consecutive lines in a recent OpenCode
 `<content>` result. Only the prediction buffer sees this copy. The
 conversation still contains the original line numbers. Explicit
-`prediction` and `speculate_buffers` take precedence. This feature does
+`prediction` and `speculate_buffers` take precedence. Short output
+budgets, disproportionately large reads and tools limited to substring
+replacement skip the extra copy. This feature does
 not write files, execute tools or repair formatting mistakes.
+
+Qwen4 text replies without tool calls preserve leading and trailing
+whitespace in both streaming and non-streaming mode, independent of the
+experiment. For tool strings the newline before `</parameter>` is a
+delimiter. A terminal newline in the value needs a second newline.
+Clients that write files can make the final newline a separate boolean
+argument. The server never adds one to a string.
 
 See the [edit replay](../bench/edit_replay.md) for verification and
 optional aggregate diagnostics.

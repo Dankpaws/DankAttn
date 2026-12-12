@@ -6,6 +6,12 @@ requires two observations before use. Conflicting outputs retire a rule.
 Each side uses up to eight tokens. An insertion or deletion includes the
 first common token on the right so that neither cursor can get stuck.
 
+Two examples can also agree on two changes separated by a copied span
+of one to three tokens. The varying span must be internal, occupy the
+same positions in both examples and appear verbatim in each replacement.
+This rule requires both neighbors to match. It advances the source only
+after the last token of the pair. Copied arguments count as copies.
+
 The first transformed probe uses up to 48 rows with a prediction buffer
 and 96 with history alone. The next probe can reach 256 rows when a full
 acceptance and the target's next token confirm a complete source operation.
@@ -18,7 +24,13 @@ The ordinary lookup and burst switches still apply. The slot preserves
 the request's prediction across reset and checkpoint restore when the
 feature is enabled. The exact sampler hook skips learning. The frontend
 bounds automatic read copies to 131072 input characters and 2048 lines,
-requiring at least four lines in sequence. A prediction is only a draft.
+requiring at least four lines in sequence. It skips automatic copies
+below 96 output tokens, above eight read characters per allowed output
+token, or when a tool offers `oldString` and `newString`
+without any whole-file `content` tool. The learner skips budgets under 64. With no
+prediction and at least 8192 prompt tokens, a budget smaller than one
+eighth of the prompt defers learning until 128 tokens have been emitted.
+These are experimental cutoffs. A prediction is only a draft.
 
 ## Verification
 
@@ -28,8 +40,9 @@ Build separate clean exports for the base and this change. Run
 uses no new GPU buffers or kernels. Check the reported state buffer sizes
 against the base. Run `sh tests/ci_cpu.sh` for the learner and replay tests.
 
-Use an isolated local server and synthetic inputs. Apply the trial's
-`bench/selector_ids.patch` to the Python frontend of both exports **only
+Use an isolated local server and synthetic inputs. Use the trial frontend
+for *all* binaries to hold whitespace handling constant. Apply the trial's
+`bench/selector_ids.patch` to the Python frontend of the trial **only
 for this replay**. It logs a seed, token count and SHA-256 of generated
 IDs including stops. Keep request resumption enabled so the frontend
 records IDs. Use fresh processes in the order below. Use Prime, KV8,
@@ -76,3 +89,38 @@ passes, including prefill. Report the prose control separately. Pool rate
 uses wall time for the entire batch. Check lane traffic before inferring
 coverage. These synthetic timings do not measure editor integration,
 production cache behavior or general model quality.
+
+
+## Coding sessions
+
+Use the same serial server setup, one fresh server per arm. Run in order
+`agentstock`, `agentedit`, `agentprev`, `agentedit2`, `agentstock2`,
+`agentplain`. The stock and plain arms use the base engine. The edit arms
+use this engine with transforms enabled. The comparison arm `agentprev`
+uses the initial transform engine at `0d0bbb6` with the switch on.
+Use the same frontend for every arm as above. Save logs as `$ARM.log`.
+
+```sh
+python3 bench/edit_sessions.py "$URL" > "$RESULTS/$ARM.json"
+python3 bench/session_results.py "$RESULTS"
+```
+
+The model operates on temporary Git repositories. It starts with only
+the user's request and tool definitions, sees the actual numbered read,
+makes edits and receives the test result before its final answer. Requests
+alternate JSON and SSE. The first task reintroduces the ordinary-text
+whitespace bug in the current Qwen4 parser and runs its TestParse suite.
+The other two use small Python migrations with executable behavior tests.
+Only one file per repository is writable. The test command is fixed and
+runs only on trusted original or exact reference bytes. No arbitrary
+model-generated code or shell command runs. For full writes, the tool
+requires a separate boolean for the terminal newline. The original replay
+retains its string-only schema to expose ambiguous endings.
+
+Session time starts after fixture creation and the initial failing test.
+It includes generation, HTTP, real file operations and the model-requested
+test. The independent final test and Git diff check run outside the timer.
+The reporter requires matching raw token signatures, client responses,
+tool sequences, final files and diffs for every arm. This measures a
+bounded coding agent, without the UI, network or background tools of a
+full editor.

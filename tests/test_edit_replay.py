@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from edit_replay import cases, response, stream_events, suite, valid
 from edit_results import report
 from edit_sessions import Repo, git
+import session_results
 
 
 class Replay(unittest.TestCase):
@@ -56,6 +57,38 @@ class Replay(unittest.TestCase):
                 bad[key] += "!"
                 changed = dict(call, arguments=json.dumps(bad))
                 self.assertFalse(valid(case, "", [changed], "tool_calls"))
+
+    def test_session_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = ["dankattn: serving (cap 32768 tokens)"]
+            rows = []
+            for i, task in enumerate(("parser", "wrap", "options")):
+                turns = []
+                for j, name in enumerate(["read", "edit" if i == 0 else "write", "test", None]):
+                    seed = 300 + i*10 + j
+                    turns.append(dict(seed=seed, seconds=0.1, tokens=5, calls=[name] if name else [],
+                                      finish="tool_calls" if name else "stop", sha256=f"{seed:064x}"))
+                    log += ["EDIT_RUN delay=0 compound=1", "EDIT_STATS proposed=2 accepted=1 passed=1",
+                            f"EDIT_IDS {seed} 6 {seed:064x}"]
+                rows.append(dict(task=task, seconds=1, passed=True, tests=True, writes=1,
+                                 diff="diff --git a/f b/f", file_sha256="a"*64, turns=turns))
+            for arm in ("plain", "stock", "edit", "prev", "edit2", "stock2"):
+                (root / f"agent{arm}.json").write_text(json.dumps(rows))
+                (root / f"agent{arm}.log").write_text("\n".join(log))
+            self.assertEqual(session_results.compare(root)["agentedit"]["turns"], 12)
+            for file, old, new in [
+                ("agentstock.log", "EDIT_IDS 310 6", "EDIT_IDS 310 5"),
+                ("agentedit.json", '"passed": true', '"passed": false'),
+                ("agentprev.json", 'diff --git a/f', 'diff --git a/g'),
+                ("agentplain.json", '"sha256": "0', '"sha256": "1'),
+            ]:
+                path = root / file
+                before = path.read_text()
+                path.write_text(before.replace(old, new))
+                with self.subTest(file=file), self.assertRaises(ValueError):
+                    session_results.compare(root)
+                path.write_text(before)
 
     def test_sse(self):
         def chunk(value):
