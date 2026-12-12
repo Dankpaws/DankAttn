@@ -73,6 +73,28 @@ class Memory(unittest.TestCase):
         msgs[-2:-2] = sum((pair(str(i), "test", "Tests passed.") for i in range(6)), [])
         self.assertEqual(draft(msgs), (SOURCE, 0))
 
+    def test_chain_uses_latest_pair(self):
+        msgs = history()
+        last = "convert(row[{}], scale=100)"
+        msgs += pair("d", "write", "Wrote file successfully.", filePath="second.py",
+                     content=code(last, "value", 30))
+        msgs += read("e", "third.py", code(OLD, "other", 90))
+        self.assertEqual(draft(msgs), (code(last, "other", 90), 5))
+        msgs[-3]["content"] = "Write failed."
+        self.assertEqual(draft(msgs), (code(OLD, "other", 90), 0))
+
+    def test_budget_and_partial_reads(self):
+        msgs = history("validate_and_normalize_with_an_extra_long_name(row[{}])")
+        msgs[-2:] = read("c", "second.py", SOURCE * 4)
+        self.assertEqual(draft_read(msgs, [], 120), SOURCE * 4)
+        self.assertEqual(migration_draft(msgs, SOURCE * 4, 120), (SOURCE * 4, 0))
+        msgs = history()
+        msgs[1]["tool_calls"][0]["function"]["arguments"]["offset"] = 10
+        self.assertEqual(draft(msgs), (SOURCE, 0))
+        msgs = history()
+        msgs[-1]["content"] = msgs[-1]["content"].replace("</content>", "")
+        self.assertEqual(draft(msgs), (SOURCE, 0))
+
     def test_bad_evidence(self):
         for content in ("Invalid arguments.", "Write failed", None, ["File updated."]):
             msgs = history()

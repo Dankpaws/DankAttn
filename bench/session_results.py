@@ -113,6 +113,39 @@ def compare_multi(root):
     return result
 
 
+def memory_hits(log):
+    """Pair diagnostics with the corresponding request on the serial server."""
+    hits = {}
+    pending = None
+    for line in log.splitlines():
+        if line.startswith("EDIT_MEMORY lines="):
+            if pending is not None:
+                raise ValueError("duplicate memory diagnostics")
+            pending = int(line.split("=")[1])
+        elif line.startswith("EDIT_IDS ") and pending is not None:
+            hits[int(line.split()[1])] = pending
+            pending = None
+    if pending is not None:
+        raise ValueError("unmatched memory diagnostics")
+    return hits
+
+
+def compare_conflict(root):
+    result = {}
+    for arm in ("conflictplain", "conflictedit"):
+        turns = json.loads((root / (arm + ".json")).read_text())
+        seconds = sum(t["seconds"] for t in turns)
+        log = signatures(root, arm, turns)
+        if [t["seed"] for t in turns] != [500, 501] or not all(t["passed"] for t in turns):
+            raise ValueError(f"{arm} wrong second-file change")
+        if arm == "conflictplain":
+            plain = turns
+        elif turns != plain or memory_hits(log) != {500: 16, 501: 16}:
+            raise ValueError(f"{arm} missing conflict or different continuation")
+        result[arm] = dict(seconds=seconds, turns=len(turns), tokens=sum(t["tokens"] for t in turns))
+    return result
+
+
 def compare_memory(root):
     result = {}
     for prefix in ("multi", "distinct"):
@@ -124,10 +157,23 @@ def compare_memory(root):
             if rows != plain:
                 raise ValueError(f"{arm} differs from plain decode")
             log = (root / (arm + ".log")).read_text()
-            lines = re.findall(r"^EDIT_MEMORY lines=(\d+)$", log, re.M)
-            if lines != (["28", "28"] if "edit" in suffix else []):
-                raise ValueError(f"{arm} unexpected migration coverage {lines}")
-            metrics["memory_lines"] = list(map(int, lines))
+            expected = {}
+            # Separate the affected calls from first-file generation and tests.
+            raw = json.loads((root / (arm + ".json")).read_text())
+            metrics["second_write_seconds"] = {}
+            for row in raw:
+                stage = row["stages"][0]
+                _, second = dict.fromkeys(path for name, path in stage["events"] if name == "write")
+                idx = stage["events"].index(["write", second])
+                if any(len(t["calls"]) != 1 for t in stage["turns"][:idx+1]):
+                    raise ValueError(f"{arm} expected one call per turn")
+                turn = stage["turns"][idx]
+                metrics["second_write_seconds"][row["task"]] = turn["seconds"]
+                if "edit" in suffix:
+                    expected[turn["seed"]] = 28
+            metrics["memory_lines"] = memory_hits(log)
+            if metrics["memory_lines"] != expected:
+                raise ValueError(f"{arm} unexpected migration coverage")
             result[arm] = metrics
     return result
 
@@ -136,4 +182,6 @@ if __name__ == "__main__":
     check = compare_multi if "--multi" in sys.argv[2:] else compare
     if "--memory" in sys.argv[2:]:
         check = compare_memory
+    if "--conflict" in sys.argv[2:]:
+        check = compare_conflict
     print(json.dumps(check(Path(sys.argv[1])), indent=2))

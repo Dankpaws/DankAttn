@@ -118,6 +118,24 @@ class Replay(unittest.TestCase):
             with self.assertRaises(ValueError):
                 session_results.multi(root, "x")
 
+    def test_conflict_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            turns = [dict(seed=i, tokens=4, seconds=0.2, sha256="a"*64, passed=True)
+                     for i in (500, 501)]
+            for arm in ("conflictplain", "conflictedit"):
+                memory = "EDIT_MEMORY lines=16\n" if arm.endswith("edit") else ""
+                log = "dankattn: serving (test)\n" + "".join(
+                    f"{memory}EDIT_IDS {i} 5 {i:064x}\n" for i in (500, 501))
+                (root / f"{arm}.log").write_text(log)
+                (root / f"{arm}.json").write_text(json.dumps(turns))
+            self.assertEqual(session_results.compare_conflict(root)["conflictedit"]["tokens"], 8)
+            path = root / "conflictedit.log"
+            for line in ("EDIT_IDS 500 5", "EDIT_MEMORY lines=16"):
+                path.write_text(log.replace(line, "", 1))
+                with self.assertRaises(ValueError):
+                    session_results.compare_conflict(root)
+
     def test_session_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

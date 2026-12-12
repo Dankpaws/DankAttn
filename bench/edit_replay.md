@@ -172,3 +172,40 @@ and end with passing tests, expected file hashes and a final reply.
 All tool requests including repeats count toward latency. The agent has
 14 turns per stage and can only access the two adapters and policy module. The trusted-byte execution restriction above applies to both.
 The reporter compares every turn and both staged results to plain decode.
+
+## Conversation-scoped migrations
+
+Run the serial protocol above with aggregate edit statistics and the
+token signature patch. Use the same frontend for every arm. Save each
+server log and client result under the arm name. Use prefixes `multi`
+for the original projects and `distinct` for the variant with different
+field names in the second adapter. Use these suffixes for both prefixes.
+
+| Suffix | Engine | Transform | Transform memory |
+|---|---|---:|---:|
+| plain | base with --no-spec | 0 | 0 |
+| prev, prev2 | 4accd8c | 1 | 0 |
+| edit, edit2 | current | 1 | 1 |
+
+For each project pair run the appropriate client once per fresh server.
+Reverse the order of the two speculative arms on the second pass. The
+reporter checks both stages against plain decode and requires a draft
+of 28 lines on each second-file write only. It reports the affected
+calls separately from the total time spent in the agent loop.
+
+```sh
+python3 bench/multifile.py "$URL" > "$RESULTS/$ARM.json"             # multi
+python3 bench/multifile.py "$URL" --distinct > "$RESULTS/$ARM.json"  # distinct
+python3 bench/session_results.py "$RESULTS" --memory
+```
+
+Finally run `conflictplain` and `conflictedit` with the corresponding
+settings above. The supplied history says the first file used `clean`.
+The user asked for `validate` in the second file. Check that both JSON
+and SSE have a 16-line proposal in the enabled arm and return the same
+correct write as plain decode. No generated code runs in this check.
+
+```sh
+python3 bench/memory_conflict.py "$URL" > "$RESULTS/$ARM.json"
+python3 bench/session_results.py "$RESULTS" --conflict
+```
