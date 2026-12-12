@@ -14,13 +14,18 @@ FRAMEWORKS="-framework Metal -framework Foundation"
 
 # Prefill rows per step (DANKATTN_MP, compile time). 4096 on Macs with >= 64 GB: on the 64-core M5 Ultra it
 # prefills 9-13% faster than 2048 (Qwen4-35B-A3B, 8K-32K, measured 2026-12-04) for +2.6 GiB of buffers.
-# Smaller Macs keep 2048. An explicit -DDANKATTN_MP=... (or the older -DOPUS_MP=...) in the extra flags wins;
+# Qwen on <= 32 GiB uses 1024 to leave room for 64K KV and DF2 while retaining chunked GDN.
+# Other smaller Macs keep 2048. An explicit -DDANKATTN_MP=... (or the older -DOPUS_MP=...) in the extra flags wins;
 # DANKATTN_MP=n in the environment also sets it.
 mp_flag() {
   case " $* " in *" -DDANKATTN_MP="*|*" -DOPUS_MP="*) return ;; esac
   if [ -n "${DANKATTN_MP:-}" ]; then echo "-DDANKATTN_MP=$DANKATTN_MP"; return; fi
   mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-  [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DDANKATTN_MP=4096"
+  if [ "$mem" -ge 68719476736 ] 2>/dev/null; then
+    echo "-DDANKATTN_MP=4096"
+  elif [ "$mem" -gt 0 ] 2>/dev/null && [ "$mem" -le 34359738368 ]; then
+    case " $* " in *" engine/model.mm "*) echo "-DDANKATTN_MP=1024" ;; esac
+  fi
 }
 
 build_one() {
