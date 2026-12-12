@@ -78,6 +78,23 @@ if __name__ == "__main__":
     # python tests/qwen_cache.py W4_PACK E8_PACK (same model dimensions)
     a, b = map(Path, sys.argv[1:])
     with tempfile.TemporaryDirectory() as root:
+        # Redirect the engine tree so default-mode tests cannot touch a live cache.
+        tree = Path(root) / "tree"
+        tree.mkdir()
+        (tree / "engine").symlink_to(Path("engine").resolve())
+        default = tree / "pcache_q4"
+        run("disabled", a, "0", 4096, tree=tree)
+        assert not default.exists()
+        run("below threshold", a, None, 4095, tree=tree)
+        assert not list(default.glob("dankattn.q4p/*.q4p"))
+        run("default save", a, None, 4096, tree=tree)
+        saved, = (default / "dankattn.q4p").glob("*.q4p")
+        stamp = saved.stat().st_mtime_ns
+        assert run("disabled with snapshot", a, "0", 4097, tree=tree)[0] == 0
+        assert saved.stat().st_mtime_ns == stamp
+        baseline = run("resident W4", a, "0", 4097, warm=True, tree=tree)
+        assert baseline[0] == 4096
+        assert run("default restore", a, None, 4097, tree=tree) == baseline
         cache = os.path.join(root, "shared")
         cold, reference = run("fresh", b, "0", 4097)
         assert cold == 0

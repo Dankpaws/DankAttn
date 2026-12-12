@@ -54,7 +54,8 @@ using dankattn::sched::ReqP;
 static dankattn::sched::Inbox& inbox_state() { static dankattn::sched::Inbox in; return in; }
 static dankattn::GpuSampler& gpu_sampler() { static dankattn::GpuSampler gs; return gs; }
 
-// Opt-in SSD prefix cache for slot 0 (enabled when DANKATTN_PCACHE=<dir> is set and != "0").
+// SSD prefix cache for slot 0: on by default in <tree>/pcache_q4 (DANKATTN_PCACHE=<dir> moves it, =0 turns it off),
+// shared by Qwen4 packs with distinct v3 fingerprints. See docs/install.md for retention and cleanup.
 // Supports non-blocking async save/load while pool lanes decode concurrently.
 struct PrefixCache : dankattn::pcache::AsyncCache {
   static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
@@ -69,11 +70,11 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
 
   void init(const qwen::Model& m) {
     const auto cfg = dankattn::CommonConfig::load(nullptr, dankattn::CommonDefaults{
-        .pcache_dir = "",
+        .pcache_dir = mtl::tree_root() + "/pcache_q4",
         .pcache_gb = 40.0,
         .pcache_free_gb = 15.0,
     });
-    if (!cfg.pcache_set || cfg.pcache_dir.empty() || cfg.pcache_dir == "0") return;
+    if (cfg.pcache_dir.empty() || cfg.pcache_dir == "0") return;
     fp = m.prefix_fingerprint();
     key_salt = fp;
     AsyncCache::init("dankattn", ".q4p", cfg.pcache_dir,
@@ -1447,8 +1448,8 @@ struct Server {
     save_on_stop();
   }
   // A clean stop (stdin closed: qwen4_serve.sh stop, the front end's --idle-unload sleep) keeps slot 0's
-  // conversation in the SSD prefix cache for the next start, as the Hy4 and ERNIE servers do. No-op without
-  // DANKATTN_PCACHE, under PC_MIN tokens, or with images in the conversation.
+  // conversation in the SSD prefix cache for the next start, as the Hy4 and ERNIE servers do. No-op with
+  // DANKATTN_PCACHE=0, under PC_MIN tokens, or with images in the conversation.
   void save_on_stop() {
     pcache().wait_save();
     pcache().wait_load();
