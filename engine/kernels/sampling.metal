@@ -166,9 +166,10 @@ static inline bool mask_ok(device const uint* mask, uint use_mask, uint i) {
 // over tokens passing `mask_ok`.
 static inline float radix_kth_masked(device const float* r, device const uint* mask, uint use_mask,
                                      uint N, float scale, uint k_want,
-                                     threadgroup atomic_uint* hist, threadgroup uint* pref_need,
+                                     threadgroup atomic_uint* hist, threadgroup uint* pref_need, thread uint& last_id,
                                      ushort tid, ushort ntg) {
-  if (tid == 0) { pref_need[0] = 0u; pref_need[1] = k_want; }
+  last_id = N;
+  if (tid == 0) { pref_need[0] = 0u; pref_need[1] = k_want; pref_need[2] = 0u; }
   uint m = 0u;
   for (int shift = 24; shift >= 0; shift -= 8) {
     for (uint i = tid; i < 256u; i += ntg) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
@@ -176,7 +177,8 @@ static inline float radix_kth_masked(device const float* r, device const uint* m
     const uint p = pref_need[0];
     for (uint i = tid; i < N; i += ntg) {
       if (!mask_ok(mask, use_mask, i)) continue;
-      const uint k = fkey(r[i] * scale);
+      const float v = r[i] * scale;
+      const uint k = fkey(v == 0.0f ? 0.0f : v);
       if ((k & m) == p) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -185,7 +187,12 @@ static inline float radix_kth_masked(device const float* r, device const uint* m
       uint chosen_b = 0u;
       for (int b = 255; b >= 0; b--) {
         const uint h = atomic_load_explicit(&hist[b], memory_order_relaxed);
-        if (acc + h >= nd) { chosen_b = uint(b); pref_need[1] = nd - acc; break; }
+        if (acc + h >= nd) {
+          chosen_b = uint(b);
+          pref_need[1] = nd - acc;
+          if (shift == 0 && h > nd - acc) pref_need[2] = 1u;
+          break;
+        }
         acc += h;
       }
       pref_need[0] = p | (chosen_b << shift);
@@ -193,7 +200,37 @@ static inline float radix_kth_masked(device const float* r, device const uint* m
     threadgroup_barrier(mem_flags::mem_threadgroup);
     m |= 255u << shift;
   }
-  return fkey_inv(pref_need[0]);
+  // No radix bucket reaches k when fewer than k IDs are allowed.
+  const float kth = pref_need[0] ? fkey_inv(pref_need[0]) : -INFINITY;
+  // Only a tie straddling rank k needs a second key. Bucket equal logits
+  // by contiguous token ranges, then resolve the last range in ID order.
+  if (pref_need[2]) {
+    const uint width = (N + 255u) / 256u;
+    if (tid < 256u) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < N; i += ntg)
+      if (mask_ok(mask, use_mask, i) && r[i] * scale == kth)
+        atomic_fetch_add_explicit(&hist[i / width], 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) {
+      uint need = pref_need[1];
+      for (uint b = 0; b < 256u; ++b) {
+        const uint n = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        if (need > n) { need -= n; continue; }
+        for (uint i = b * width; i < min(N, (b + 1u) * width); ++i) {
+          if (mask_ok(mask, use_mask, i) && r[i] * scale == kth && --need == 0u) {
+            pref_need[0] = i;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    last_id = pref_need[0];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return kth;
 }
 
 // Single-threadgroup (1024 threads) GPU masked sampler + exact logprobs / top-K logprobs.
@@ -207,7 +244,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
   threadgroup float sh_v[32];
   threadgroup uint sh_i[32];
   threadgroup atomic_uint hist[256];
-  threadgroup uint pref_need[2];
+  threadgroup uint pref_need[3];
   threadgroup atomic_uint top_cnt;
   threadgroup uint top_ids[64];
   threadgroup float top_vals[64];
@@ -251,8 +288,11 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
     const float M_ = max_l * it;
     const float lmin = (a.min_p > 0.0f) ? log(a.min_p) : -1e30f;
     float floor_ = M_ + lmin;
+    uint last_id = a.V;
+    float kth = -INFINITY;
     if (a.top_k > 0u && a.top_k < a.V) {
-      floor_ = max(floor_, radix_kth_masked(r, mask, a.use_mask, a.V, it, a.top_k, hist, pref_need, tid, NTG));
+      kth = radix_kth_masked(r, mask, a.use_mask, a.V, it, a.top_k, hist, pref_need, last_id, tid, NTG);
+      floor_ = max(floor_, kth);
     }
     if (a.top_p > 0.0f && a.top_p < 1.0f) {
       for (uint i = tid; i < 256u; i += NTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
@@ -261,7 +301,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
       for (uint i = tid; i < a.V; i += NTG) {
         if (!mask_ok(mask, a.use_mask, i)) continue;
         const float l = r[i] * it;
-        if (l >= floor_) {
+        if (l >= floor_ && (l != kth || i <= last_id)) {
           const float w = exp(l - M_);
           z += w;
           const uint b = uint(clamp(int((M_ - l) * 8.0f), 0, 255));
@@ -293,6 +333,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
         for (uint i = tid; i < a.V; i += NTG) {
           if (!mask_ok(mask, a.use_mask, i)) continue;
           const float l = r[i] * it;
+          if (l == kth && i > last_id) continue;
           if (l >= hi) {
             above += exp(l - M_);
           } else if (l >= lo) {
@@ -325,7 +366,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
     for (uint i = tid; i < a.V; i += NTG) {
       if (!mask_ok(mask, a.use_mask, i)) continue;
       const float ls = r[i] * it;
-      if (ls >= floor_) {
+      if (ls >= floor_ && (ls != kth || i <= last_id)) {
         const float g = ls + gumbel(a.s0, a.s1, a.pos, i);
         if (g > bg || (g == bg && i < bi)) { bg = g; bi = i; }
       }
@@ -364,23 +405,15 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
 
     const uint k_want = min(a.n_top, 20u);
     if (k_want > 0u) {
-      const float kth = radix_kth_masked(r, mask, a.use_mask, a.V, 1.0f, k_want, hist, pref_need, tid, NTG);
+      uint last_id;
+      const float kth = radix_kth_masked(r, mask, a.use_mask, a.V, 1.0f, k_want, hist, pref_need, last_id, tid, NTG);
       if (tid == 0) atomic_store_explicit(&top_cnt, 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      // Collect strictly greater first so ties at kth can never crowd out higher logits
+      // The ID cutoff leaves at most k_want entries, even on a flat row.
       for (uint i = tid; i < a.V; i += NTG) {
         if (!mask_ok(mask, a.use_mask, i)) continue;
         const float v = r[i];
-        if (v > kth) {
-          const uint slot = atomic_fetch_add_explicit(&top_cnt, 1u, memory_order_relaxed);
-          if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = v; }
-        }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint i = tid; i < a.V; i += NTG) {
-        if (!mask_ok(mask, a.use_mask, i)) continue;
-        const float v = r[i];
-        if (v == kth) {
+        if (v > kth || (v == kth && i <= last_id)) {
           const uint slot = atomic_fetch_add_explicit(&top_cnt, 1u, memory_order_relaxed);
           if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = v; }
         }
