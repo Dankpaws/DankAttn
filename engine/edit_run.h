@@ -31,7 +31,7 @@ struct EditRun {
       return {};
     }
     const unsigned rows = std::min(budget, continuing ? 256u : lk.has_prediction() ? 48u : 96u);
-    if (!continuing && !lk.cooldown && lk.has_prediction() && edits.compound) {
+    if (!continuing && !lk.cooldown && lk.has_prediction()) {
       const auto& file = lk.pred_idx.tok;
       const auto pos = edits.relock(file, tail, vocab, stop);
       if (pos != BurstEdit::NONE) {
