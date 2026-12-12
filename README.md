@@ -45,7 +45,13 @@ Models and architectures will be built out as the frontier expands. DankAttn cur
 
 ## Hardware
 
-Only what has actually been checked is listed. Every merge to `main` passes the exactness gate on the M5 Ultra; other rows come from contributors' runs and name the commit and date they were checked on.
+Hardware status applies to the model and code path tested. The M5 Ultra is **maintainer-tested** on
+every merge to `main`. **Community-verified** results cover the listed chip, commit and date.
+Contributors have [no ongoing testing obligation](CONTRIBUTING.md#hardware--verification-requirements).
+
+**Experimental** features require explicit opt-in and correctness checks on the target hardware.
+Paths with no current results are **unverified**. **Known incompatible** paths can give incorrect
+output and should stay disabled.
 
 | Mac                 | Status                                                                                       | Evidence                     |
 | :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------- |

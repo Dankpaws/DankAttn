@@ -15,7 +15,9 @@
 ## Test Environment (Required)
 - **Hardware:** <!-- e.g., Mac Studio M5 Ultra 96 GB / MacBook Pro M4 Max 36 GB -->
 - **macOS / Xcode CLT:** <!-- e.g., macOS 26.x -->
-- **Model / Pack tested:** <!-- e.g., Hy4 pack-g64-gptq-v3, or new model checkpoint -->
+- **Tested commit SHA and baseline:** <!-- Include the agreed release tag for hardware outside the Studio gate. -->
+- **Model / pack revision:** <!-- Include the exact variant used. -->
+- **Coverage and known limitations:** <!-- Which paths ran? What remains unverified? -->
 
 ## Verification & Benchmarks (Required)
 <!-- Paste exact commands run and key output (e.g., vtest/ntest/ctest/bench/spec, or reference logit/token comparison for a new model). -->
