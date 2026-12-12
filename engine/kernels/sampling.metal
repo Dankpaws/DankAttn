@@ -233,6 +233,21 @@ static inline float radix_kth_masked(device const float* r, device const uint* m
   return kth;
 }
 
+static inline void sort_candidates(threadgroup float* top_vals, threadgroup uint* top_ids, uint cnt) {
+  for (uint i = 1; i < cnt; i++) {
+    const float kv = top_vals[i];
+    const uint ki = top_ids[i];
+    int j = int(i) - 1;
+    while (j >= 0 && (kv > top_vals[j] || (kv == top_vals[j] && ki < top_ids[j]))) {
+      top_vals[j + 1] = top_vals[j];
+      top_ids[j + 1] = top_ids[j];
+      j--;
+    }
+    top_vals[j + 1] = kv;
+    top_ids[j + 1] = ki;
+  }
+}
+
 // Single-threadgroup (1024 threads) GPU masked sampler + exact logprobs / top-K logprobs.
 // Eliminates the 800 KB logits memcpy and 200k-element CPU scan on OPMK and logprobs requests.
 kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
@@ -294,7 +309,40 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
       kth = radix_kth_masked(r, mask, a.use_mask, a.V, it, a.top_k, hist, pref_need, last_id, tid, NTG);
       floor_ = max(floor_, kth);
     }
-    if (a.top_p > 0.0f && a.top_p < 1.0f) {
+    const bool nucleus = a.top_p > 0.0f && a.top_p < 1.0f;
+    if (nucleus && a.top_k > 0u && a.top_k <= 64u) {
+      // Top-k already bounds the set. Reuse the logprob scratch to rank it
+      // directly, avoiding both histogram passes and preserving tied ranks.
+      if (!tid) atomic_store_explicit(&top_cnt, 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = tid; i < a.V; i += NTG) {
+        if (!mask_ok(mask, a.use_mask, i)) continue;
+        const float l = r[i] * it;
+        if (l >= floor_ && (l != kth || i <= last_id)) {
+          const uint slot = atomic_fetch_add_explicit(&top_cnt, 1u, memory_order_relaxed);
+          if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = l; }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!tid) {
+        const uint n = min(atomic_load_explicit(&top_cnt, memory_order_relaxed), 64u);
+        sort_candidates(top_vals, top_ids, n);
+        float z = 0.0f;
+        for (uint i = 0; i < n; ++i) z += exp(top_vals[i] - M_);
+        float acc = 0.0f;
+        pref_need[0] = 0u;
+        for (uint i = 0; i < n; ++i) {
+          acc += exp(top_vals[i] - M_);
+          pref_need[0] = i;
+          if (acc >= a.top_p * z) break;
+        }
+        if (!n) { top_vals[0] = INFINITY; top_ids[0] = 0u; }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      kth = floor_ = top_vals[pref_need[0]];
+      last_id = top_ids[pref_need[0]];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (nucleus) {
       for (uint i = tid; i < 256u; i += NTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       float z = 0.0f;
@@ -421,18 +469,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (tid == 0) {
         const uint cnt = min(atomic_load_explicit(&top_cnt, memory_order_relaxed), 64u);
-        for (uint i = 1; i < cnt; i++) {
-          const float kv = top_vals[i];
-          const uint ki = top_ids[i];
-          int j = int(i) - 1;
-          while (j >= 0 && (kv > top_vals[j] || (kv == top_vals[j] && ki < top_ids[j]))) {
-            top_vals[j + 1] = top_vals[j];
-            top_ids[j + 1] = top_ids[j];
-            j--;
-          }
-          top_vals[j + 1] = kv;
-          top_ids[j + 1] = ki;
-        }
+        sort_candidates(top_vals, top_ids, cnt);
         n_out = min(cnt, k_want);
         for (uint i = 0; i < n_out; i++) {
           out->top_ids[i] = top_ids[i];
