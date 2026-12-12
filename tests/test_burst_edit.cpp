@@ -2,6 +2,8 @@
 // Build & run on any host:
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_burst_edit.cpp -Iengine -o /tmp/test_burst_edit && /tmp/test_burst_edit
 #include "core/burst_edit.h"
+#include "transform_stats.h"
+#include "edit_run.h"
 #include "core/proto.h"
 #include <cassert>
 #include <cstdio>
@@ -317,7 +319,281 @@ static void test_workset_ema_backoff() {
   printf("PASS: test_workset_ema_backoff\n");
 }
 
+static void test_gaps() {
+  using T = std::vector<uint32_t>;
+  const T plain{1,2,3,4,6,7,8,9,11,12,13,4,6,7,18,19};
+  const T longer{1,2,3,4,20,21,6,7,8,9,11,12,13,4,20,21,6,7,18,19};
+  auto stop = [](uint32_t t) { return t == 99; };
+  for (bool insert : {false,true}) {
+    BurstEdit lk;
+    lk.set_prediction(insert ? plain : longer);
+    dankattn::TransformEdit edits(0);
+    edits.observe(lk, insert ? longer : plain);
+    assert(edits.active);
+    T next = insert ? T{4,6,7,99} : T{4,20,21,6,7,99};
+    auto d = edits.propose(next, 1, 16, 100, stop);
+    assert(d.changed && d.replacements == 1);
+    assert(d.tokens == (insert ? T{20,21,6,7,99} : T{6,7,99}));
+    assert(d.resume(insert ? 2 : 0, 6) == (insert ? 2u : 4u));
+    if (insert) assert(d.resume(0, 20) == FlatNgramIndex::NONE);
+    next[0] = 55;
+    assert(!edits.propose(next, 1, 16, 100, stop).changed);
+    next[0] = 4;
+    next[next.size()-2] = FlatNgramIndex::SENTINEL;
+    assert(!edits.propose(next, 1, 16, 100, stop).changed);
+  }
+}
+
+static void test_numbered_deletion() {
+  // Seven BPE tokens for ", expire=3600", followed by a shared right anchor.
+  using T = std::vector<uint32_t>;
+  T old, done;
+  for (uint32_t i : {1u,2u,3u}) {
+    old.insert(old.end(), {10,11,12,i, 20,21,22,23,24,25,25, 30,31,32,33});
+    if (i < 3) done.insert(done.end(), {10,11,12,i, 30,31,32,33});
+  }
+  BurstEdit lk;
+  lk.set_prediction(old);
+  dankattn::TransformEdit edits(0);
+  edits.observe(lk, done);
+  auto stop = [](uint32_t) { return false; };
+  auto d = edits.propose(old, 34, 16, 100, stop);
+  assert(d.changed && d.tokens == T({30,31,32,33}) && d.offsets[1] == 42);
+  old[32] = 88;
+  assert(!edits.propose(old, 34, 16, 100, stop).changed);
+}
+
+static void test_compound_edit() {
+  using Edit = dankattn::TransformEdit;
+  using Tokens = std::vector<uint32_t>;
+  const auto stop = [](uint32_t t) { return t == 99; };
+  assert(Edit::delay(20000, 850, false) == 128);
+  assert(Edit::delay(20000, 850, true) == 0);
+  assert(Edit::delay(20000, 6000, false) == 0);
+  assert(Edit::delay(500, 40, false) == SIZE_MAX);
+  // parse(v1) -> validate(clean(v1)). The inner argument varies between
+  // rows. Neither the prefix nor the closing punctuation is safe alone.
+  BurstEdit lk;
+  Tokens h;
+  for (unsigned i : {1,2,3}) {
+    h.insert(h.end(), {7,8,i,4, 20,21,i,22, 6,7,8,9});
+  }
+  lk.sync_history(h);
+  Edit edits(h.size());
+  auto emit = [&](unsigned row, unsigned value, unsigned close) {
+    h.insert(h.end(), {7,8,row,4, 30,31,21,value,close, 6,7,8,9});
+    edits.observe(lk, h);
+  };
+  emit(1,1,32);
+  assert(!edits.active);
+  emit(2,2,32);
+  assert(edits.compound == 1);
+  Tokens input{4,20,21,3,22,6};
+  auto d = edits.propose(input, 1, 20, 100, stop, true);
+  assert(d.changed && d.tokens == Tokens({30,31,21,3,32,6}));
+  assert(d.offsets == Tokens({1,1,1,1,1,5,6}));
+  assert(d.replaced == std::vector<uint8_t>({1,1,1,0,1,0}));
+  for (auto bad : {Tokens{4,20,21,99,22,6}, Tokens{4,20,21,FlatNgramIndex::SENTINEL,22,6},
+                   Tokens{4,20,21,3,23,6}, Tokens{4,20,21,3,22,7}}) {
+    assert(!edits.propose(bad, 1, 16, 100, stop).changed);
+  }
+  // A two- or three-token argument uses the same surrounding rewrite.
+  auto wide = edits.propose({4,20,21,1,0,22,6}, 1, 20, 100, stop, true);
+  assert(wide.tokens == Tokens({30,31,21,1,0,32,6}));
+  assert(wide.offsets == Tokens({1,1,1,1,1,1,6,7}));
+  assert(wide.replaced == std::vector<uint8_t>({1,1,1,0,0,1,0}));
+  assert(edits.propose({4,20,21,1,0,0,22,6}, 1, 20, 100, stop).changed);
+  // A budget cut inside any width must not consume the rest of the
+  // source. Every prefix has a corresponding source cursor.
+  for (unsigned width = 1; width <= 3; ++width) {
+    Tokens source{4,20,21}, expected{30,31,21};
+    for (unsigned i = 0; i < width; ++i) {
+      source.push_back(40+i);
+      expected.push_back(40+i);
+    }
+    source.insert(source.end(), {22,6});
+    expected.insert(expected.end(), {32,6});
+    for (size_t limit = 0; limit <= expected.size(); ++limit) {
+      auto cut = edits.propose(source, 1, limit, 100, stop, true);
+      assert(cut.tokens == Tokens(expected.begin(), expected.begin() + limit));
+      assert(cut.replaced.size() == limit && cut.offsets.size() == limit + 1);
+      assert(cut.offsets.back() == (limit + 1 < expected.size() ? 1 : limit));
+      assert(cut.replacements == (limit + 1 >= expected.size()));
+    }
+  }
+  for (auto bad : {Tokens{4,20,21,3,99,22,6}, Tokens{4,20,21,3,FlatNgramIndex::SENTINEL,22,6},
+                   Tokens{4,20,21,1,0,0,0,22,6}, Tokens{4,20,21,1,0,22}}) {
+    assert(!edits.propose(bad, 1, 20, 100, stop).changed);
+  }
+  emit(3,3,33);  // conflicting output retires the pattern
+  assert(!edits.propose(input, 1, 20, 100, stop).changed);
+  // Learn on two-token arguments, then shrink. The literal output suffix
+  // still follows the last copied token. An exception at this width retires it.
+  Tokens wide_file, wide_answer;
+  for (unsigned i : {1, 2}) {
+    wide_file.insert(wide_file.end(), {7,8,i,4, 20,21,i,i,22, 6,7,8,9});
+    wide_answer.insert(wide_answer.end(), {7,8,i,4, 30,31,21,i,i,32, 6,7,8,9});
+  }
+  wide_file.insert(wide_file.end(), {7,8,3,4, 20,21,3,22, 6,7,8,9});
+  lk.set_prediction(wide_file, true);
+  Edit shrink(0);
+  shrink.observe(lk, wide_answer);
+  assert(shrink.propose(input, 1, 20, 100, stop).tokens == d.tokens);
+  wide_answer.insert(wide_answer.end(), {7,8,3,4, 30,31,21,3,33, 6,7,8,9});
+  shrink.observe(lk, wide_answer);
+  assert(!shrink.propose(input, 1, 20, 100, stop).changed);
+
+  // The right flank of the last confirmed rewrite survives a short suffix.
+  Tokens file, answer;
+  for (unsigned i = 1; i <= 6; ++i) {
+    file.insert(file.end(), {7,8,i,4, 20,21,i,22, 6,7,8,9});
+    if (i <= 2) answer.insert(answer.end(), {7,8,i,4, 30,31,21,i,32, 6,7,8,9});
+  }
+  lk.set_prediction(file, true);
+  Edit paired(0);
+  paired.observe(lk, answer);
+  assert(paired.relock(file, {7}, 100, stop) == 25);
+  assert(paired.relock(file, {8}, 100, stop) == FlatNgramIndex::NONE);
+  BurstEdit::BurstPlan plan{};
+  dankattn::EditRun run;
+  auto burst = run.select(plan, lk, paired, {7}, 0, 48, 100, stop, true);
+  assert(plan.fire && plan.pos == 25 && plan.src == BurstEdit::SRC_PRED);
+  assert(run.relocked == 1 && burst.replacements == 4);
+  answer.insert(answer.end(), {7,8,3,4});
+  paired.observe(lk, answer);
+  assert(paired.relock(file, {7,8,3,4,30}, 100, stop) == FlatNgramIndex::NONE);
+  answer.insert(answer.end(), {30,31,21,3});
+  paired.observe(lk, answer);
+  assert(paired.relock(file, {7,8,3,4,30,31,21,3,32}, 100, stop) == 32);
+  assert(paired.relock(file, {7,8,4,4,30,31,21,3,32}, 100, stop) == FlatNgramIndex::NONE);
+  answer.insert(answer.end(), 32, 77);
+  paired.observe(lk, answer);
+  assert(paired.relock(file, answer, 100, stop) == FlatNgramIndex::NONE);
+  // A long exact match in a prior tool result must still be able to
+  // burst after learning a rule. Never use this path for a short suffix
+  // or copy past the original prompt into this generation.
+  Tokens previous(100, 17);
+  lk.sync_history(previous);
+  for (auto length : {8u, 16u}) {
+    plan = {true, BurstEdit::SRC_HIST, 35, length, 48};
+    auto literal = run.select(plan, lk, paired, {}, 60, 48, 100, stop, true);
+    assert(literal.tokens.empty());
+    assert(plan.fire == (length == 16));
+    if (plan.fire) assert(plan.rows == 26);
+  }
+  plan = {true, BurstEdit::SRC_HIST, 55, 32, 48};
+  run.select(plan, lk, paired, {}, 60, 48, 100, stop, false);
+  assert(!plan.fire);
+  printf("PASS: test_compound_edit\n");
+}
+
+static void test_transform() {
+  using Edit = dankattn::TransformEdit;
+  using Tokens = std::vector<uint32_t>;
+  auto stop = [](uint32_t t) { return t == 99; };
+  // Model sees two old calls in a tool result and emits two migrated calls.
+  const Tokens file{1,2,3,4, 20,21, 6,7,8,9, 11,12,13,4, 20,21, 6,17,18,19};
+  const Tokens first{1,2,3,4, 30,31,32, 6,7,8,9};
+  const Tokens second{11,12,13,4, 30,31,32, 6,17,18,19};
+  for (bool explicit_buffer : {false, true}) {
+    BurstEdit lk;
+    Tokens h{77};
+    if (explicit_buffer) lk.set_prediction(file, true);
+    else h = file;
+    lk.sync_history(h);
+    Edit edits(h.size());
+    h.insert(h.end(), first.begin(), first.end());
+    edits.observe(lk, h);
+    edits.observe(lk, h);
+    assert(!edits.active);
+    for (auto t : second) {
+      h.push_back(t);
+      lk.sync_history(h);
+      edits.observe(lk, h);
+    }
+    assert(edits.active);
+    Tokens next{4,20,21,6,37,38,99,54};
+    auto d = edits.propose(next, 1, 16, 100, stop);
+    assert(d.changed && d.tokens == Tokens({30,31,32,6,37,38,99}));
+    assert(d.replaced.empty());
+    assert(d.resume(0, 30) == FlatNgramIndex::NONE);
+    assert(d.resume(2, 32) == 3 && d.resume(3, 77) == FlatNgramIndex::NONE);
+    assert(d.resume(4, 37) == 5 && d.resume(7, 0) == FlatNgramIndex::NONE);
+    assert(edits.propose(next, 1, 16, 100, stop, true, 4).tokens == Tokens({30,31,32,6}));
+    dankattn::EditRun run;
+    BurstEdit::BurstPlan bp{true, BurstEdit::SRC_HIST, 1, 6, 5};
+    run.finish(bp, d, 5, 4, 37);
+    assert(run.next.fire && run.next.pos == 5);
+    // Stale continuation cannot enter generated text.
+    auto empty = run.select(bp, lk, edits, {}, 5, 64, 100, stop, true);
+    assert(!bp.fire && empty.tokens.empty() && !run.next.fire);
+    run.finish(bp, d, 5, 1, 31);
+    assert(!run.next.fire && run.backoff == 4 && !run.fallback);
+    bp.src = BurstEdit::SRC_PRED;
+    run.finish(bp, d, 5, 1, 31);
+    assert(run.fallback);
+
+    // Verify a full probe, consume the independent bonus, then resume
+    // without searching a repeated suffix. Never cross a file separator.
+    BurstEdit files;
+    Tokens repeated;
+    for (int i = 0; i < 12; ++i) repeated.insert(repeated.end(), file.begin(), file.end());
+    repeated.push_back(FlatNgramIndex::SENTINEL);
+    repeated.insert(repeated.end(), file.begin(), file.end());
+    files.set_prediction(repeated, true);
+    {
+      dankattn::EditRun route;
+      BurstEdit::BurstPlan plan{true, BurstEdit::SRC_PRED, 4, 6, 32};
+      auto probe = route.select(plan, files, edits, {}, 0, 256, 100, stop, true);
+      assert(plan.fire && plan.rows == 48u);
+      assert(probe.tokens.size() == plan.rows && probe.changed);
+      // A split replacement must never advance to the next source operation.
+      if (probe.offsets.back() == probe.offsets[plan.rows - 1]) {
+        route.finish(plan, probe, plan.rows, plan.rows - 1, probe.tokens.back());
+        assert(!route.next.fire);
+        continue;
+      }
+      route.finish(plan, probe, plan.rows, plan.rows - 1, probe.tokens.back());
+      assert(route.next.fire);
+      auto more = route.select(plan, files, edits, {}, 0, 256, 100, stop, true);
+      assert(plan.fire && plan.pos == probe.offsets.back());
+      assert(more.offsets.back() == 12 * file.size() && route.resumed == 1);
+    }
+    auto measured = edits.propose(file, 4, 9, 100, stop, true);
+    assert(measured.replaced == std::vector<uint8_t>({1,1,1,0,0,0,0,0,0}));
+    auto src = explicit_buffer ? BurstEdit::SRC_PRED : BurstEdit::SRC_HIST;
+    dankattn::TransformStats stats;
+    stats.record(1, 1, 77, 10, 2.5, measured.tokens.data(), 9, measured, lk, src, 4);
+    assert(stats.proposed == 3 && stats.tested == 2 && stats.accepted == 1);
+    assert(stats.passed == 1 && stats.misses == 1 && stats.copies == 0);
+    stats.record(3, 0, 55, 1, 2.0, nullptr, 0, {}, lk, BurstEdit::SRC_NONE, 0);
+    Tokens df{30,31,99};
+    std::vector<BurstEdit::Source> sources(9, src);
+    stats.record(4, 9, 55, 10, 1.0, measured.tokens.data(), 9, measured, lk,
+                 BurstEdit::SRC_NONE, 0, sources.data(), nullptr, &df);
+    assert(stats.recovered == 1 && stats.gap_rounds == 1 && stats.gap_tokens == 1 && stats.gap_ms == 2);
+    assert(stats.df_compared == 3 && stats.df_same == 2 && stats.chain_edits == 1);
+    assert(stats.accepted == 4 && stats.copies == 6 && stats.burst_edits == 1);
+    assert(stats.rows == 21 && stats.rounds == 3 && stats.verify_ms == 5.5);
+    assert(d.offsets == Tokens({1,1,1,3,4,5,6,7}));
+    assert(edits.propose(next, 1, 2, 100, stop).tokens == Tokens({30,31}));
+    assert(edits.propose(next, 1, 8, 31, stop).tokens == Tokens({30}));
+    assert(!edits.propose({7,20,21,8}, 1, 8, 100, stop).changed);
+    assert(!edits.propose({4,20,FlatNgramIndex::SENTINEL,21,6}, 1, 8, 100, stop).changed);
+    assert(!Edit(h.size()).propose(next, 1, 8, 100, stop).changed);
+    // A conflicting verified edit retires the rule.
+    h.insert(h.end(), {1,2,3,4, 50, 6,7,8,9});
+    edits.observe(lk, h);
+    assert(!edits.propose(next, 1, 8, 100, stop).changed);
+  }
+  printf("PASS: test_transform\n");
+}
+
 int main() {
+  test_gaps();
+  test_numbered_deletion();
+  test_compound_edit();
+  test_transform();
   test_forward_cursor_relock();
   test_multi_hunk_edit_simulation();
   test_sentinel_isolation();

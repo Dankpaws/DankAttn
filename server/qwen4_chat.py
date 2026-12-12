@@ -119,3 +119,53 @@ class Qwen4Prompt:
         expanded by the caller to the image's token count); otherwise they are dropped, as before."""
         ids, thinking, _ = self.encode_with_messages(body, keep_vision=keep_vision)
         return ids, thinking
+
+
+def draft_read(messages, tools, budget):
+    """Skip building a second token index for small or local edits.
+
+    Bound work before splitting the read. Eight characters per output token
+    allows slack for dense source and the line numbers in a tool response.
+    """
+    if budget < 96:
+        return None
+    fields = [_tool_fields(t) for t in tools or ()]
+    # A read or test tool can accompany a local edit. Give a whole-file
+    # writer precedence when the same request offers both kinds of edit.
+    if any({"oldString", "newString"} <= f for f in fields) and not any("content" in f for f in fields):
+        return None
+    return numbered_read(messages, limit=min(131072, 8 * budget))
+
+
+def _tool_fields(tool):
+    fn = tool.get("function") if isinstance(tool, dict) else None
+    params = fn.get("parameters") if isinstance(fn, dict) else None
+    props = params.get("properties") if isinstance(params, dict) else None
+    return props.keys() if isinstance(props, dict) else frozenset()
+
+
+def numbered_read(messages, *, limit=131072):
+    """Recover a draft-only copy of a recent OpenCode read result."""
+    for msg in reversed(messages[-4:]):
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            break
+        text = msg.get("content")
+        if not isinstance(text, str) or len(text) > limit:
+            continue
+        _, tag, block = text.replace("\r\n", "\n").partition("<content>\n")
+        if not tag:
+            continue
+        lines = []
+        expected = None
+        for line in block.split("\n", 2048)[:2048]:
+            number, sep, code = line.partition(": ")
+            if not sep or len(number) > 8 or not number.isascii() or not number.isdecimal():
+                break
+            if expected is not None and int(number) != expected:
+                lines.clear()
+                break
+            lines.append(code)
+            expected = int(number) + 1
+        if len(lines) >= 4:
+            return "\n".join(lines) + "\n"
+    return None

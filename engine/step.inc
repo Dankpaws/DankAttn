@@ -2626,6 +2626,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   } lp_guard{lp_full, lp_full};
   if (xh) lp_full = true;
   const auto tg0 = std::chrono::steady_clock::now();
+  static const bool TRANSFORM = getenv("DANKATTN_TRANSFORM") && atoi(getenv("DANKATTN_TRANSFORM")) == 1;
   size_t reuse = 0;
   const size_t vcap = vis_reuse_cap;  // set_vision: an image differs from what this conversation holds
   vis_reuse_cap = SIZE_MAX;
@@ -2633,6 +2634,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       (!spec || (has_df2 ? df2_synced : mtp_synced))) {
     reuse = history.size();
   } else {
+    // set_sampling already installed this request's prediction. Both reset
+    // and checkpoint restore clear the lookup state for the old context.
+    const bool preserve = TRANSFORM && spec && lk.has_prediction();
+    auto prediction = preserve ? std::move(lk.pred_idx) : dankattn::FlatNgramIndex{};
+    const bool apply = lk.pred_apply;
     // longest common prefix; resume from the last recurrent-state checkpoint inside it
     size_t common = 0;
     while (common < history.size() && common < prompt.size() - 1 && common < vcap && history[common] == prompt[common]) common++;
@@ -2656,6 +2662,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
     } else {
       reset();
+    }
+    if (preserve) {
+      lk.pred_idx = std::move(prediction);
+      lk.pred_apply = apply;
+      if (apply) {
+        lk.cursor_src = Lookup::SRC_PRED;
+        lk.cursor_pos = 0;
+      }
     }
   }
   if (st) st->reused = uint32_t(reuse);
@@ -2729,6 +2743,12 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   static const bool BURST_EDIT = !(getenv("DANKATTN_BURST_EDIT") && atoi(getenv("DANKATTN_BURST_EDIT")) == 0);
   static const bool SMIN_SET = getenv("DANKATTN_STREAK_MIN") != nullptr;
   static const uint32_t SMIN = SMIN_SET ? uint32_t(atoi(getenv("DANKATTN_STREAK_MIN"))) : (BURST_EDIT ? 16u : 48u);
+  static const bool MEASURE = getenv("DANKATTN_EDIT_STATS") && atoi(getenv("DANKATTN_EDIT_STATS"));
+  dankattn::EditRun run;
+  dankattn::TransformStats stats;
+  dankattn::TransformEdit edits(prompt.size());
+  const size_t learn_after = TRANSFORM && BURST_EDIT && LK_ON && !xh
+      ? edits.delay(prompt.size(), max_new, lk.has_prediction()) : SIZE_MAX;
   lk.enabled = BURST_EDIT;
   lk.hist_smin = SMIN;
   lk.good = 0;
@@ -2772,21 +2792,31 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   std::deque<uint32_t> forced_q;      // exact: forced tokens (OPFF) already emitted, not yet fed
   std::vector<uint32_t> after_mask;   // exact: the mask for the token after the forced span
   while (n < max_new) {
+    if (n >= learn_after) edits.observe(lk, history);
     if (!xh && LK_ON && (lk.has_prediction() || SMIN > 0) && max_new - n >= 16) {
       lk.sync_history(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
       tail.push_back(x);
-      const auto bp = lk.plan_burst(tail, max_new - n, SROWS);
+      auto bp = lk.plan_burst(tail, max_new - n, SROWS);
+      dankattn::TransformEdit::Draft draft;
+      if (!run.fallback && edits.active)
+        draft = run.select(bp, lk, edits, tail, prompt.size(), std::min(max_new - n, SROWS), vocab, is_stop, MEASURE);
       if (bp.fire) {
         if (pending) settle();
         const auto& src_buf = lk.buf_of(bp.src);
         std::vector<uint32_t> v{x};
         v.reserve(bp.rows);
-        for (uint32_t i = 0; i + 1 < bp.rows && bp.pos + i < src_buf.size(); i++) {
-          const uint32_t tok_i = src_buf[bp.pos + i];
-          if (tok_i == dankattn::FlatNgramIndex::SENTINEL || tok_i >= vocab) break;
-          v.push_back(tok_i);
-          if (is_stop(tok_i)) break;
+        if (run.fallback && edits.active)
+          draft = edits.propose(src_buf, bp.pos, bp.rows - 1, vocab, is_stop, MEASURE);
+        if (draft.changed) {
+          v.insert(v.end(), draft.tokens.begin(), draft.tokens.begin() + std::min<size_t>(draft.tokens.size(), bp.rows - 1));
+        } else {
+          for (uint32_t i = 0; i + 1 < bp.rows && bp.pos + i < src_buf.size(); i++) {
+            const uint32_t tok_i = src_buf[bp.pos + i];
+            if (tok_i == dankattn::FlatNgramIndex::SENTINEL || tok_i >= vocab) break;
+            v.push_back(tok_i);
+            if (is_stop(tok_i)) break;
+          }
         }
         const uint32_t nr = uint32_t(v.size());
         const uint32_t min_burst = lk.has_prediction() ? 16u : 24u;
@@ -2844,6 +2874,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             // the re-fed rows (up to BCH - 1) stay on the decode kernels: wide is still set from the chunk
             const uint32_t last = feed(std::vector<uint32_t>(v.begin() + off, v.begin() + a + 1), true, &tmp);
             ms2 += tmp.prefill_ms;
+            if (MEASURE) {
+              ++stats.rollbacks;
+              stats.refed += k + 1;
+              stats.refeed_ms += tmp.prefill_ms;
+            }
             if (last != nt) {  // exactness broken: continue from the re-fed (committed) state instead of exiting
               fprintf(stderr, "dankattn: WARNING streak re-feed gave token %u where the chunk gave %u (exactness broken)\n", last, nt);
               nt = last;
@@ -2851,7 +2886,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             break;
           }
           wide = false;
+          if (MEASURE)
+            stats.record(n, a, nt, fed, ms + ms2, v.data() + 1, nr - 1, draft, lk, bp.src, bp.pos);
+          if (!run.fallback) run.finish(bp, draft, nr, a, nt);
           lk.on_burst_result(bp.src, bp.pos, nr, a, SROWS, bp.len);
+          if (draft.changed) {
+            if (a) lk.cursor_pos = draft.offsets[a];
+            if (getenv("DANKATTN_TRACE")) fprintf(stderr, "TRACE transform burst rows %u accepted %u\n", nr, a);
+          }
           if (st) {
             st->verify_ms += ms + ms2;
             st->rounds++;
@@ -3064,6 +3106,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     std::vector<uint32_t> c, clen, mpos;
     std::vector<uint8_t> src;
     std::vector<Lookup::Source> msrc;
+    dankattn::TransformEdit::Draft chain;
     uint32_t jd = 0;  // leading chain tokens equal to the MTP drafts
     if (forced_round) {
       while (!forced_q.empty() && c.size() < EMAX) {
@@ -3079,9 +3122,24 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
       tail.push_back(x);
       auto mlk = lk.find(tail);
+      // Short copies and tool arguments often never reach the burst threshold.
+      // Keep the ordinary mask, sampling, verification and commit paths below.
+      if (edits.active && run.failures < 2 && mlk.valid() && mlk.len >= 4 && !lk.cooldown && EMAX) {
+        auto& draft = chain;
+        draft = edits.propose(lk.buf_of(mlk.src), mlk.pos, EMAX, vocab, is_stop, MEASURE);
+        if (draft.changed) {
+          c = std::move(draft.tokens);
+          while (jd < c.size() && jd < K && c[jd] == d[jd]) ++jd;
+          src.assign(c.size(), 4);  // independent of verbatim lookup's acceptance EMA
+          clen.assign(c.size(), 0);
+          msrc.assign(c.size(), mlk.src);
+          for (size_t i = 1; i <= c.size(); ++i) mpos.push_back(draft.offsets[i] - 1);
+        }
+      }
       bool mtp_ok = true;
       double p = 1.0;
-      while (c.size() < EMAX) {
+      const bool transformed = !c.empty();
+      while (!transformed && c.size() < EMAX) {
         const uint32_t i = uint32_t(c.size());
         const bool hm = mtp_ok && i < Keff;
         const bool hl = lk.can_advance(mlk) && lk.token_at(mlk) < vocab;
@@ -3127,9 +3185,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       clen.clear();
       jd = 0;
     }
+    if (trace && !src.empty() && src[0] == 4) fprintf(stderr, "TRACE transform chain tokens %zu\n", c.size());
     const bool probed = xh && xh->constrained && !forced_round && !c.empty();
     if (probed) xh->probe(c);  // the front end computes the drafts' masks while the GPU verifies
     const uint32_t E = uint32_t(c.size()), MV = E + 1;
+    const auto measure_chain = [&, emitted = n](unsigned accepted, unsigned bonus, double ms) {
+      stats.record(emitted, accepted, bonus, MV, ms, c.data(), E, chain, lk, Lookup::SRC_NONE, 0,
+                   msrc.data(), mpos.data(), has_df2 && !forced_round ? &d : nullptr);
+    };
     std::vector<uint32_t> v{x};
     v.insert(v.end(), c.begin(), c.end());
     static double tA = 0, tB = 0, tC = 0; static int tn = 0;
@@ -3259,6 +3322,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       mtl4->wait_deferred(ev_target, fb_upto, &tot_ms, &vms_split);
       const double vms = (vms_split > 0.0 && vms_split <= tot_ms) ? vms_split : tot_ms;
       const double dms = std::max(0.0, tot_ms - vms);
+      if (chain.changed) run.short_result(E, a);
+      if (MEASURE) measure_chain(a, nt, vms);
       if (st) { st->verify_ms += vms; st->draft_ms += dms; st->rounds++; st->drafted += E; st->rows += MV; st->accepted += a; }
       if (sched) {
         df2_sched.learn(dprob, std::min(Keff, jd), a);
@@ -3381,6 +3446,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       a = cut_accept(c.data(), a, n, max_new);
     }
     const uint32_t nt = g[a];
+    if (chain.changed) run.short_result(E, a);
+    if (MEASURE) measure_chain(a, nt, vms);
     if (st) st->accepted += a;
     if (sched) {
       df2_sched.learn(dprob, std::min(Keff, jd), a);
@@ -3508,6 +3575,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // settle: commit the last verify and feed the accept pairs so the state is consistent
   (void)stopped;
   if (pending) settle();
+  if (MEASURE && TRANSFORM)
+    fprintf(stderr, "EDIT_RUN relocked=%u literal_runs=%u extended=%u resumed=%u fallback=%u prediction=%zu delay=%zu compound=%u\n",
+            run.relocked, run.literal_runs, run.extended, run.resumed, unsigned(run.fallback), lk.pred_idx.tok.size(), learn_after, edits.compound);
+  if (MEASURE) stats.report(st ? st->draft_ms : -1);
   return n;
 }
 
