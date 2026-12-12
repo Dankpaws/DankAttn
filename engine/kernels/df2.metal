@@ -244,7 +244,7 @@ kernel void df2_conv1_rms(device const float* x [[buffer(0)]],
     hr[c] = hv;
     s2 += hv * hv;
   }
-  if (r < a.rms_row_off || r >= a.rms_row_off + a.rms_rows) return;
+  if (r_blk < a.rms_row_off || r_blk >= a.rms_row_off + a.rms_rows) return;
   s2 = simd_sum(s2);
   if ((tid & 31u) == 0u) sm[tid >> 5] = s2;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -255,7 +255,8 @@ kernel void df2_conv1_rms(device const float* x [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inv = sm[0];
-  const uint out_r = r - a.rms_row_off;
+  // Final norm drops the anchor in *each* block, packing all proposal rows.
+  const uint out_r = (r / a.B) * a.rms_rows + r_blk - a.rms_row_off;
   device float* yr = y_f32 + size_t(out_r) * a.H;
   for (uint c = tid; c < a.H; c += tpg) {
     const float v = float(bfloat(hr[c] * inv * norm_w[c]));
@@ -352,9 +353,9 @@ kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
   }
 }
 
-// 8a. Non-causal SWA-2048 Block Attention (4 Q heads per TG, supports any G = nh/nkv divisible by 4).
+// 8a. Causal SWA-2048 Block Attention (4 Q heads per TG, supports any G = nh/nkv divisible by 4).
 // Grid: (B, nh / 4, 1), TG: 128 threads (4 simdgroups).
-struct Df2AttnArgs { uint B, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; };
+struct Df2AttnArgs { uint row0, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; };
 kernel void df2_attn(device const float4* Q [[buffer(0)]],
                      device const bfloat4* K_ctx [[buffer(1)]],
                      device const bfloat4* V_ctx [[buffer(2)]],
@@ -430,10 +431,10 @@ kernel void df2_attn(device const float4* Q [[buffer(0)]],
   const float4 out4 = oo / max(ll, 1e-30f);
   const uint K_tot = a.nh * a.hd;
   const uint k0 = qh * a.hd + lane * 4u;
-  out_frag[frag_off(row, k0 + 0u, K_tot)] = act_t(out4.x);
-  out_frag[frag_off(row, k0 + 1u, K_tot)] = act_t(out4.y);
-  out_frag[frag_off(row, k0 + 2u, K_tot)] = act_t(out4.z);
-  out_frag[frag_off(row, k0 + 3u, K_tot)] = act_t(out4.w);
+  out_frag[frag_off(a.row0 + row, k0 + 0u, K_tot)] = act_t(out4.x);
+  out_frag[frag_off(a.row0 + row, k0 + 1u, K_tot)] = act_t(out4.y);
+  out_frag[frag_off(a.row0 + row, k0 + 2u, K_tot)] = act_t(out4.z);
+  out_frag[frag_off(a.row0 + row, k0 + 3u, K_tot)] = act_t(out4.w);
 }
 
 // 8b. Split-K SWA-2048 Block Attention for ctx_len > 128. Grid: (B, nh / 4, n_splits), TG: 128 threads.
@@ -550,10 +551,10 @@ kernel void df2_attn_reduce(device const float* part_out [[buffer(0)]],
   const float4 out4 = oo / max(ll, 1e-30f);
   const uint K_tot = a.nh * a.hd;
   const uint k0 = qh * a.hd + lane * 4u;
-  out_frag[frag_off(row, k0 + 0u, K_tot)] = act_t(out4.x);
-  out_frag[frag_off(row, k0 + 1u, K_tot)] = act_t(out4.y);
-  out_frag[frag_off(row, k0 + 2u, K_tot)] = act_t(out4.z);
-  out_frag[frag_off(row, k0 + 3u, K_tot)] = act_t(out4.w);
+  out_frag[frag_off(a.row0 + row, k0 + 0u, K_tot)] = act_t(out4.x);
+  out_frag[frag_off(a.row0 + row, k0 + 1u, K_tot)] = act_t(out4.y);
+  out_frag[frag_off(a.row0 + row, k0 + 2u, K_tot)] = act_t(out4.z);
+  out_frag[frag_off(a.row0 + row, k0 + 3u, K_tot)] = act_t(out4.w);
 }
 
 // 9a. Exact Top-16 over V_valid logits (Stage 1: Grid (rows, n_blk, 1), TG 256).

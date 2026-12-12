@@ -50,8 +50,13 @@ Only what has actually been checked is listed. Every merge to `main` passes the 
 | Mac                 | Status                                                                                       | Evidence                     |
 | :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------- |
 | M5 Ultra            | Gated on every merge                                                                         | `studio-gate` runs           |
+| M5 | Qwen4 QSA selector only. Both pipelines checked against CPU and real Prime block IDs. | `8cdd998`, 2026-12-12 |
 | M4 Max              | **Qwen serving disabled by default** after incorrect output (#11). For validation only, set `DANKATTN_ALLOW_UNVERIFIED_M4_MAX=1`. See #12 and #13 for the proposed layout fixes. | M4 Max, 2026-12-09 (#11)     |
 | Anything else       | Untested. Reports are welcome through the bug template                                       |                              |
+
+## Qwen4 prefill and concurrent drafting
+
+For long Qwen4 prompts, `DANKATTN_QSA_COMPACT_NB` sets the block threshold and `DANKATTN_QSA_SLAB_ROWS` can bound score storage. The M5 Ultra can batch draft projections and sparse indexing across lanes. See [prefill and lane controls](docs/qwen4-prefill-lanes.md) for model shapes, comparison flags, diagnostics and rollback.
 
 ## Get started
 

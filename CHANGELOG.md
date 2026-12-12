@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Qwen4 batches eligible DFlash2 drafts and sparse lane indexing on M5 Ultra, and compacts long-prompt selection on M5 and M5 Ultra. Interleaved prompts preserve the natural prefill tile arithmetic, which can correct replies that differed from solo. See [controls and tests](docs/qwen4-prefill-lanes.md).
 - Qwen4 now applies `min_p` in native sampling and honors `top_k` above 64 through the full sampler. Requesting logprobs alone reports the native sample. These fixes can change seeded replies compared with older versions.
 - Qwen4 pool and grouped requests can share a forward pass with grammar masks, logprobs and penalties. Forced grammar spans preserve outstanding rows.
 - Qwen4 bounds n-gram history, skips unused prefill projections and specializes the hyper-connection kernel for the loaded model. See the [Studio measurements](docs/benchmarks/qwen4-engine.md).

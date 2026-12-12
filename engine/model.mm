@@ -4,6 +4,7 @@
 #include "core/runtime.h"
 #include "mm_args.h"
 #include "ngram.h"
+#include "core/qsa_plan.h"
 #include <cmath>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -716,6 +717,18 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_attn_blocks = C.pipe(at, "attn_blocks");
   k_qsa = C.pipe(at, "qsa_select");
   k_qsa_scores = C.pipe(at, "qsa_scores");
+  // Only default on for measured devices. All policy is fixed at load time.
+  const bool ultra = [dname isEqualToString:@"Apple M5 Ultra"];
+  const bool qsa_shape = ratio == 4 && budget == 2048 && inh == 4 && ihd == 128;
+  if (qsa_shape) {
+    const int threshold = (ultra || [dname isEqualToString:@"Apple M5"]) ? dankattn::qsa::min_blocks : 0;
+    qsa_compact_nb = uint32_t(std::max(0, dankattn::env_i("DANKATTN_QSA_COMPACT_NB", threshold)));
+    if (qsa_compact_nb && cap / ratio >= qsa_compact_nb) {
+      auto compact = C.pipe(at, "qsa_compact");
+      if (compact.threadExecutionWidth == 32 && compact.maxTotalThreadsPerThreadgroup >= 1024)
+        k_qsa_compact = compact;
+    }
+  }
   if (kv8 && !attn_mma) mtl::die("DANKATTN_KV8 needs the matrix-unit attention (hd 256, no DANKATTN_ATTN_SCALAR)");
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");
@@ -731,6 +744,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     const std::map<std::string, std::string> ld = {{"LANES", "1"}};
     k_attn_prep_l = C.pipe(at, "attn_prep", ld);
     k_attn_blocks_l = C.pipe(at, "attn_blocks", ld);
+    if (dankattn::env_b("DANKATTN_LANE_QSA", ultra && qsa_shape)) {
+      k_qsa_scores_l = C.pipe(at, "qsa_scores", ld);
+      k_qsa_l = C.pipe(at, "qsa_select", ld);
+    }
     k_attn_rows_l = C.pipe(at, "attn_rows_mma", ld);
     k_attn_merge_l = C.pipe(at, "attn_merge", ld);
     lane_attn_tab = C.buf(size_t(nL + 1) * NSLOT * 48);  // per attention layer (the MTP layer last), per lane
@@ -894,7 +911,16 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   attn_part = share ? share->attn_part : C.buf(size_t(M) * nh * ASPLIT * (hd + 2) * 4);
   gate = share ? share->gate : C.buf(size_t(M) * nh * hd * 4);
   iq = share ? share->iq : C.buf(size_t(M) * inh * ihd * 4);
-  scores = share ? share->scores : C.buf(size_t(M) * (cap / ratio + 1) * 4);
+  // Preserve a full-width row for each possible decode/verify row. Prefill
+  // reuses the same storage with a stride based on the last live block.
+  const uint32_t requested = uint32_t(std::max(0, dankattn::env_i("DANKATTN_QSA_SLAB_ROWS", 0)));
+  const uint32_t sr = requested ? std::min(M, std::max({MAXM, 16u, requested})) : M;
+  const size_t words = size_t(sr) * (cap / ratio + 1);
+  scores = share ? share->scores : C.buf(words * sizeof(float));
+  if (scores.length / sizeof(float) < size_t(std::min(M, std::max(MAXM, 16u))) * (cap / ratio))
+    mtl::die("QSA score buffer too small for shared decode");
+  if (scores.length / sizeof(float) < size_t(M) * (cap / ratio))
+    qsa_slab_words = scores.length / sizeof(float);
   sel = C.buf(size_t(M) * (budget / ratio) * 4);
   {
     const char* e = getenv("DANKATTN_QSA_MT_NB");
@@ -976,6 +1002,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         df2_softcap = [dc[@"final_logit_softcapping"] floatValue];
       df2_has_sel = dc[@"has_selector"] && [dc[@"has_selector"] boolValue] &&
                     !(getenv("DANKATTN_DF2_NO_SEL") && atoi(getenv("DANKATTN_DF2_NO_SEL")) != 0);
+      const bool lane_defaults = ultra && qsa_shape && act_fp16 && H == 2048 && HC == 4 &&
+                                 df2_has_sel && df2_block == 8 && df2_nL == 5 && VMAX == 16;
+      lane_df2_batch = dankattn::env_b("DANKATTN_LANE_DF2_BATCH", lane_defaults);
+      lane_mtp_cold = dankattn::env_b("DANKATTN_LANE_MTP_COLD", lane_defaults);
+      lane_df2_keep = uint32_t(std::max(0, dankattn::env_i("DANKATTN_LANE_DF2_KEEP", lane_defaults ? 64 : 0)));
       df2_target_layers.clear();
       for (NSNumber* tl in dc[@"target_layer_ids"]) df2_target_layers.push_back([tl unsignedIntValue]);
       const int tap_off = getenv("DANKATTN_DF2_TAP_OFF") ? atoi(getenv("DANKATTN_DF2_TAP_OFF")) : 0;
@@ -1100,26 +1131,29 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       df2_frag = C.buf(size_t((MP + 15) / 16 * 16) * H * 2);
       df2_kv_ctx = C.buf(size_t(MP) * 2u * df2_nkv * df2_hd * 4);
       for (uint32_t l = 0; l < df2_nL; l++) df2_kv_ctx_l.push_back(C.buf(size_t(MAXM) * 2u * df2_nkv * df2_hd * 4));  // per layer, for overlapped commits
-      df2_ids = C.buf(B * 4);
-      df2_h = C.buf(B * H * 4);
-      df2_h_norm = C.buf(B * H * 4);
-      df2_dyn = C.buf(B * (4u * (H / df2_conv_gs)) * 4);
-      df2_qkv = C.buf(B * (df2_nh + 2u * df2_nkv) * df2_hd * 4);
+      // A group of causal draft prefixes, anchors included, fits one verify tile.
+      // Q/K/V, split partials and per-lane selector outputs still hold one block.
+      const size_t rows = lane_df2_batch && df2_has_sel ? std::max<size_t>(B, VMAX) : B;
+      df2_ids = C.buf(rows * 4);
+      df2_h = C.buf(rows * H * 4);
+      df2_h_norm = C.buf(rows * H * 4);
+      df2_dyn = C.buf(rows * (4u * (H / df2_conv_gs)) * 4);
+      df2_qkv = C.buf(rows * (df2_nh + 2u * df2_nkv) * df2_hd * 4);
       df2_Q = C.buf(B * df2_nh * df2_hd * 4);
       df2_K_blk = C.buf(B * df2_nkv * df2_hd * 2);
       df2_V_blk = C.buf(B * df2_nkv * df2_hd * 2);
       df2_o_frag = C.buf(16u * df2_nh * df2_hd * 2);
-      df2_o_out = C.buf(B * H * 4);
+      df2_o_out = C.buf(rows * H * 4);
       df2_gu_frag = C.buf(16u * df2_I * 2);
-      df2_dn_out = C.buf(B * H * 4);
+      df2_dn_out = C.buf(rows * H * 4);
       df2_apart = C.buf(B * df2_nh * 8u * 130u * 4);
-      df2_tmp = C.buf(B * 2u * df2_I * 4);
+      df2_tmp = C.buf(rows * 2u * df2_I * 4);
       if (df2_has_sel) {
-        df2_hsel = C.buf(B * 256u * 4);
-        df2_pv = C.buf(B * 64u * 16u * 4);
-        df2_pi = C.buf(B * 64u * 16u * 4);
-        df2_tv = C.buf(B * 16u * 4);
-        df2_ti = C.buf(B * 16u * 4);
+        df2_hsel = C.buf(rows * 256u * 4);
+        df2_pv = C.buf(rows * 64u * 16u * 4);
+        df2_pi = C.buf(rows * 64u * 16u * 4);
+        df2_tv = C.buf(rows * 16u * 4);
+        df2_ti = C.buf(rows * 16u * 4);
         df2_sel_dbg = C.buf(B * 17u * 4);
       }
       fprintf(stderr, "dankattn: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
@@ -1149,6 +1183,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     C.track = false;
     C.made.clear();
   }
+  if (dankattn::env_b("DANKATTN_LANE_TRACE", false))
+    fprintf(stderr, "lane_plan cap=%u df2_batch=%d cold=%d keep=%u grouped=%d compact_nb=%u score_bytes=%zu\n",
+            cap, int(lane_df2_batch), int(lane_mtp_cold), lane_df2_keep, int(k_qsa_scores_l != nil),
+            k_qsa_compact ? qsa_compact_nb : 0u, size_t(scores.length));
   reset();
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr, "dankattn: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
@@ -1162,8 +1200,10 @@ void Model::reset() {
   ckpts.clear();
   pos = 0;
   mtp_pos = 0;
+  mtp_lane_origin = 0;
   mtp_synced = false;
   df2_ctx_pos = 0;
+  df2_lane_pos = UINT32_MAX;
   df2_synced = false;
   conv_par = ple_par = 0;
   history.clear();
@@ -1191,7 +1231,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     dense_bytes += b;
     bytes_by_tag[tag] += b;
   }
-  if (use_mmp && !slots_max && !dec(M) && M >= mmp_min && (!pipe || epi) && epi <= 2) {
+  if (use_mmp && !slots_max && !dec(M) && mmp_eligible(M) && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
     static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
@@ -1425,7 +1465,7 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
   static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
   static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
   const bool pf_hct = !dec(M);
-  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && M >= mmp_min && pf_fast && pf_i8 &&
+  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && mmp_eligible(M) && pf_fast && pf_i8 &&
                        fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
                        mix_dn.gs == 128;
   const uint32_t nt = pf_hct ? 256u : hct;
