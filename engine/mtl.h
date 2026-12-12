@@ -324,18 +324,24 @@ inline double gpu_seconds(id<MTLCommandBuffer> cb) { return cb.GPUEndTime - cb.G
 
 // Warn loudly at startup if total wired footprint (mapped weights + state) exceeds iogpu.wired_limit_mb
 // (or recommendedMaxWorkingSetSize when the sysctl is unset/0, e.g. after a reboot).
-inline void check_wired_limit(size_t need_bytes, id<MTLDevice> dev) {
+inline uint64_t wired_limit_bytes(id<MTLDevice> dev, bool* configured = nullptr) {
   uint64_t mb = 0;
   size_t sz = sizeof(mb);
   if (sysctlbyname("iogpu.wired_limit_mb", &mb, &sz, nullptr, 0) != 0) mb = 0;
   const uint64_t rec = dev ? uint64_t(dev.recommendedMaxWorkingSetSize) : 0;
-  const uint64_t lim = mb > 0 ? mb * 1048576ull : rec;
+  if (configured) *configured = mb > 0;
+  return mb > 0 ? mb * 1048576ull : rec;
+}
+
+inline void check_wired_limit(size_t need_bytes, id<MTLDevice> dev) {
+  bool configured;
+  const uint64_t lim = wired_limit_bytes(dev, &configured);
   if (lim > 0 && need_bytes > lim) {
     const uint64_t suggest_mb = (need_bytes / 1048576ull) + 2048ull;
     fprintf(stderr,
             "WARNING: wired footprint %.2f GiB exceeds %s (%.2f GiB) — expect swap/slowdown or OOM!\n"
             "         Run: sudo sysctl iogpu.wired_limit_mb=%llu\n",
-            need_bytes / 1073741824.0, mb > 0 ? "iogpu.wired_limit_mb" : "recommendedMaxWorkingSetSize",
+            need_bytes / 1073741824.0, configured ? "iogpu.wired_limit_mb" : "recommendedMaxWorkingSetSize",
             lim / 1073741824.0, (unsigned long long)suggest_mb);
   }
 }
