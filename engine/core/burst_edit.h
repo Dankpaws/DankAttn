@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace dankattn {
@@ -237,18 +238,19 @@ struct BurstEdit {
     reset_request();
   }
 
+  // Also used when reattaching an already indexed prediction after a slot reset.
+  void start_prediction(bool apply_mode) {
+    pred_apply = apply_mode;
+    if (apply_mode && has_prediction()) {
+      cursor_src = SRC_PRED;
+      cursor_pos = 0;  // bias initial match toward the top of the file
+    }
+  }
+
   void set_prediction(const std::vector<uint32_t>& pred, bool apply_mode = true) {
     reset_request();
-    pred_apply = apply_mode;
-    if (!pred.empty()) {
-      pred_idx.build(pred);
-      if (apply_mode) {
-        cursor_src = SRC_PRED;
-        cursor_pos = 0;  // bias initial match toward the top of the file in apply mode
-      }
-      cursor_age = 0;
-      burst_bet = 32;
-    }
+    if (!pred.empty()) pred_idx.build(pred);
+    start_prediction(apply_mode);
   }
 
   void sync_history(const std::vector<uint32_t>& hist) { hist_idx.sync(hist, true); }
@@ -527,6 +529,25 @@ struct BurstEdit {
     if (accepted < E) {
       good = 0;
     }
+  }
+};
+
+// reset() and restore_ckpt() discard old history and request state. Keep only
+// the current request's prediction across that operation, without reindexing.
+struct PendingPrediction {
+  BurstEdit& lookup;
+  FlatNgramIndex index;
+  const bool apply;
+
+  PendingPrediction(BurstEdit& lk, bool spec) : lookup(lk), apply(lk.pred_apply) {
+    if (spec && lk.has_prediction()) std::swap(index, lk.pred_idx);
+  }
+  PendingPrediction(const PendingPrediction&) = delete;
+  PendingPrediction& operator=(const PendingPrediction&) = delete;
+  ~PendingPrediction() {
+    if (index.tok.empty()) return;
+    std::swap(index, lookup.pred_idx);
+    lookup.start_prediction(apply);
   }
 };
 
