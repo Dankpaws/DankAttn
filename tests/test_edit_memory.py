@@ -74,6 +74,21 @@ class Memory(unittest.TestCase):
         msgs[-3]["content"] = "Tests failed."
         self.assertEqual(draft(msgs), (SOURCE, 0))
 
+    def test_replay_is_bounded_and_request_local(self):
+        corrected = code(NEW, "value", 30)
+        conflict = code("convert(row[{}], scale=100)", "value", 30)
+        # Identical paths and tool IDs must not share feedback.
+        transcripts = [chain(corrected), chain(conflict), chain(SOURCE)] * 8
+        originals = copy.deepcopy(transcripts)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            states = [d.state for d in pool.map(decision, transcripts)]
+        self.assertEqual(states, ["confirmed", "split", "paused"] * 8)
+        self.assertEqual(transcripts, originals)
+        msgs = chain(conflict)
+        msgs[5:5] = [dict(role="user", content="Use the new rule from here.")]
+        self.assertEqual(decision(msgs).state, "seed")
+        self.assertEqual(decision(msgs).hits, 0)
+
     def test_scope(self):
         for change in (dict(role="user"), dict(role="system"), dict(role="assistant")):
             msgs = history()
@@ -113,6 +128,17 @@ class Memory(unittest.TestCase):
         self.assertEqual(tokens, [*a[:pos].encode(), _PRED_SENTINEL, *a[pos-2:].encode(),
                                   _PRED_SENTINEL, *b[pos-2:].encode()])
         self.assertEqual(split.tokens(lambda _: [1, 2]), [1, 2])
+
+    def test_no_split_when_ambiguous_or_over_budget(self):
+        msgs = chain(code("convert(row[{}], scale=100)", "value", 30))
+        # Each complete draft fits, the two together do not.
+        source = code(OLD, "other", 90) * 3
+        msgs[-2:] = read("e", "third.py", source)
+        self.assertEqual(draft_read(msgs, [], 128), source)
+        self.assertEqual(migration_draft(msgs, source, 128), Draft(source, 0, "paused", 0, 5))
+        msgs[-2:] = read("e", "third.py", code("unrelated(row[{}])"))
+        self.assertEqual(decision(msgs).state, "paused")
+        self.assertEqual(decision(msgs).alternatives, ())
 
     def test_exceptions_and_reversal(self):
         output = code(NEW, "value", 30)
