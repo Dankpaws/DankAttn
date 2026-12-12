@@ -716,6 +716,18 @@ void Model::encode_sample(Rec& rc, const char* name, id<MTLBuffer> lg, id<MTLBuf
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
 }
 
+// A trunk row predicts the next token, an MTP row the one after it.
+void Model::prepare_sampling_rows(uint32_t ahead) {
+  row_samp.clear();
+  bool any_sampled = false;
+  for (auto& ln : jl) any_sampled |= ln.m->temp > 0.0f;
+  if (any_sampled)
+    for (auto& ln : jl)
+      for (uint32_t r = 0; r < ln.M; r++)
+        row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
+                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + ahead, ln.m->min_p});
+}
+
 // mixer read-out of h (after injecting the pending MoE output) -> lm_head -> argmax
 void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                         const Lin* head) {
@@ -725,9 +737,9 @@ void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, 
   const bool sampled = per_row || (!lane_rows && temp > 0.0f);  // sampled tokens overwrite the argmax
   if (per_row && row_samp.size() < M) mtl::die("encode_head: row_samp has fewer rows than the step");
   // row r predicts position p0 + r + 1
-  struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
+  SampleArgs sa{
       M, head ? head->N : lm_head.N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), p0 + 1,
-      mapped ? 1u : 0u, per_row ? 1u : 0u};
+      mapped ? 1u : 0u, per_row ? 1u : 0u, min_p};
   const void* rs = per_row ? (const void*)row_samp.data() : (const void*)&sa;
   const size_t rs_len = per_row ? row_samp.size() * sizeof(RowSamp) : sizeof sa;
   id<MTLComputeCommandEncoder> e;
@@ -926,7 +938,7 @@ double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
 // Trunk forward over M tokens at positions pos.. . mode 0 commits every row; mode 1
 // (verify) leaves recurrent state, conv/PLE history and pos untouched until commit(j).
 std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms,
-                                     std::vector<float>* logits_out, std::map<std::string, double>* profile) {
+                                     std::vector<float>* logits_out, std::map<std::string, double>* profile, Output output) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: 1..512 rows (verify: 16)");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
@@ -945,14 +957,13 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
     // rows fetched in the background while the previous chunk was on the GPU (see feed)
     memcpy(ple_e.contents, pre_frag.data(), pre_frag.size() * 2);
   } else if (ngram) {  // no table without PLE layers (dense Qwen4)
-    const size_t tail = ngram->ngram_size + 1;
     // decode / verify steps: the rows are fetched on another thread while the host encodes and the GPU runs the
     // layers before the first PLE layer, which waits for ple_event (as the speculation rounds do). Bit-identical.
     // DANKATTN_PLAIN_ASYNC=0 fetches them before encoding.
     static const bool plain_async = !(getenv("DANKATTN_PLAIN_ASYNC") && atoi(getenv("DANKATTN_PLAIN_ASYNC")) == 0);
     if (plain_async && dec(M) && mtl4 && mtl4->enabled && !profile) {
-      auto hist = std::make_shared<std::vector<uint32_t>>(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-      hist->insert(hist->end(), toks.begin(), toks.end());
+      auto hist = std::make_shared<std::vector<uint32_t>>(
+          dankattn::prompt_window(history, toks.data(), M, ngram->ngram_size));
       const uint64_t val = ++ple_counter;
       ple_wait = val;
       plain_rows_grp = dispatch_group_create();
@@ -964,8 +975,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
         evt.signaledValue = val;
       });
     } else {
-      std::vector<uint32_t> hist(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-      hist.insert(hist.end(), toks.begin(), toks.end());
+      auto hist = dankattn::prompt_window(history, toks.data(), M, ngram->ngram_size);
       ngram->rows_frag(hist, M, (uint16_t*)ple_e.contents);
     }
   }
@@ -983,7 +993,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   begin(rc, profile);
   const bool lp_full0 = lp_full;
   if (logits_out) lp_full = true;  // the caller reads every logit
-  const uint32_t MH = encode_trunk(rc, M, mode, p0);
+  const uint32_t MH = encode_trunk(rc, M, mode, p0, output);
   lp_full = lp_full0;
   vis_rows = 0;
   const double ms = finish(rc, profile);
@@ -1004,13 +1014,13 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
     memcpy(logits_out->data(), logits.contents, size_t(MH) * vocab * 4);
   }
   std::vector<uint32_t> out(MH);
-  memcpy(out.data(), amax_i.contents, MH * 4);
+  if (MH) memcpy(out.data(), amax_i.contents, MH * 4);
   return out;
 }
 
 // Embedding -> layers -> head for M rows at p0 (ids, rope, n-gram rows already in place).
-// Returns the number of logit rows (1 for prefill chunks).
-uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
+// Returns the number of logit rows (zero for intermediate prefill chunks without a head).
+uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output) {
   EmbArgs ea{M, H, HC};
   id<MTLComputeCommandEncoder> e = rc.op("embed");
   [e setComputePipelineState:k_embed];
@@ -1045,12 +1055,13 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
     encode_hc_pre(rc, mix_norm, M, pending, moe_o);
     copy(rc, h, 0, h_tgt, 0, M, H * HC);
     pending = 0;
-    if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
+    if (output == Output::PrefillState) MH = 0;
+    else if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
       copy(rc, h_tgt, M - 1, h, 0, 1, H * HC);
       MH = 1;
     }
   }
-  encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
+  if (MH) encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
   if (dec(M)) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
   if (has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0) {
     struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
@@ -1061,6 +1072,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0) {
     [e setBytes:&ta length:sizeof ta atIndex:2];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
+  if (output != Output::Tokens) copy(rc, h_tgt, M - 1, h_last_row, 0, 1, H * HC);
   return MH;
 }
 
@@ -1457,22 +1469,16 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
     memcpy((uint32_t*)ids.contents + ln.row0, t.data(), ln.M * 4);
     set_rope(ln.p0, ln.M, ln.slot);
     ln.m->pending_toks = t;
-    std::vector<uint32_t> hist = ln.m->history;
-    hist.insert(hist.end(), t.begin(), t.end());
-    if (ngram) ngram->rows_frag_at(hist, ln.M, ln.row0, (uint16_t*)ple_e.contents);
+    if (ngram) {
+      auto hist = dankattn::prompt_window(ln.m->history, t.data(), ln.M, ngram->ngram_size);
+      ngram->rows_frag_at(hist, ln.M, ln.row0, (uint16_t*)ple_e.contents);
+    }
   }
   rope = rope_slot[0];
   rope_blk = rope_blk_slot[0];
   if (lane_batch) lanes_tables();
   // each row samples with its own lane's settings, keyed by its own position (as when the lane runs alone)
-  row_samp.clear();
-  bool any_sampled = false;
-  for (auto& ln : jl) any_sampled |= ln.m->temp > 0.0f;
-  if (any_sampled)
-    for (auto& ln : jl)
-      for (uint32_t r = 0; r < ln.M; r++)
-        row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 1});
+  prepare_sampling_rows(1);
   pre_frag_M = 0;
   Rec rc;
   begin(rc, profile);
@@ -2473,9 +2479,9 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   [e setBytes:&ga length:sizeof ga atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   if (temp > 0.0f) {
-    struct { uint32_t M, N; float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row; } sa{
+    SampleArgs sa{
         gamma, head->N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), df2_ctx_pos + 1u,
-        mapped ? 1u : 0u, 0u};
+        mapped ? 1u : 0u, 0u, min_p};
     encode_sample(rc, "df2.sample", logits, amax_i, &sa, sizeof sa, mapped ? sub_ids.b : logits, mapped ? sub_ids.off : 0,
                   &sa, sizeof sa, gamma, sa.N);
   }
@@ -2513,8 +2519,8 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     const size_t i2 = i + c.size();
     if (PRE_ROWS && ngram && i2 < toks.size()) {
       const uint32_t m2 = uint32_t(std::min<size_t>(MP, toks.size() - i2));
-      auto hist2 = std::make_shared<std::vector<uint32_t>>(history);
-      hist2->insert(hist2->end(), toks.begin() + i, toks.begin() + i2 + m2);
+      auto hist2 = std::make_shared<std::vector<uint32_t>>(
+          dankattn::prompt_window(history, toks.data() + i, c.size() + m2, ngram->ngram_size));
       nx = std::make_shared<std::vector<uint16_t>>(size_t((m2 + 15) / 16 * 16) * (ngram->ngram_size - 1) * ngram->heads_per * ngram->dim);
       grp = dispatch_group_create();
       const NgramTable* tab = ngram;
@@ -2522,15 +2528,15 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ tab->rows_frag(*hist2, m2, out->data()); });
     }
     double ms;
-    last = forward(c, 0, &ms).back();
-    if (st) st->prefill_ms += ms;
-    {
-      Rec rc;
-      begin(rc, nullptr);
-      state_fence(rc);
-      copy(rc, h_tgt, uint32_t(c.size()) - 1, h_last_row, 0, 1, H * HC);
-      finish(rc, nullptr);
+    // Every non-final chunk has a known successor, including shifted MTP input.
+    // Small decode tiles still need the mixer to materialize the final streams.
+    auto out = forward(c, 0, &ms, nullptr, nullptr,
+                       i2 == toks.size() ? Output::PrefillLast : Output::PrefillState);
+    if (i2 == toks.size()) {
+      last = out.back();
+      last_feed_row = uint32_t(out.size() - 1);
     }
+    if (st) st->prefill_ms += ms;
     if (with_mtp) {
       if (has_df2) {
         if (i + c.size() + df2_window >= toks.size()) {
@@ -2660,7 +2666,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // exact speculation: the prompt's last token is the first anchor (fed by the first verify), so even the
   // first reply token is sampled by the hook under its mask
   uint32_t x = 0;
-  if (xh) {
+  if (xh && !xh->observe) {
     if (suffix.empty()) mtl::die("generate: empty suffix");
     if (suffix.size() > 1) feed(std::vector<uint32_t>(suffix.begin(), suffix.end() - 1), spec, st);
     x = suffix.back();
@@ -2673,7 +2679,12 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count(), st ? st->prefill_ms : 0.0,
             t_host - th_0, t_encode - te_0);
   uint32_t n = 0;
-  if (!xh && (!cb(x) || ++n >= max_new)) return n;
+  if (xh && xh->observe) {
+    // DFlash2 commits hidden states without touching the target logits.
+    xh->sample(logits, size_t(last_feed_row) * vocab * sizeof(float), nullptr, pos, 0);
+    xh->lp(0, x);
+  }
+  if ((!xh || xh->observe) && (!cb(x) || ++n >= max_new)) return n;
   if (!spec) {
     while (n < max_new) {
       double ms;
@@ -3139,9 +3150,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (ngram) {  // no table without PLE layers (dense Qwen4)
       // the rows hash at most ngram_size tokens back: the history's tail is enough once it is longer
       // than that (same rows as the whole history)
-      const size_t tail = ngram->ngram_size + 1;
-      auto hist = std::make_shared<std::vector<uint32_t>>(history.size() > tail ? history.end() - long(tail) : history.begin(), history.end());
-      hist->insert(hist->end(), v.begin(), v.end());
+      auto hist = std::make_shared<std::vector<uint32_t>>(
+          dankattn::prompt_window(history, v.data(), v.size(), ngram->ngram_size));
       if (ASYNC_ROWS) {
         const uint64_t val = ++ple_counter;
         ple_wait = val;
@@ -3568,14 +3578,7 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   uint32_t pending = 0;
   encode_layer(rc, mtp, M, jl[0].p0, 0, pending);
   // drafts sample like the verify will: each row with its lane's settings at the position it predicts
-  row_samp.clear();
-  bool any_sampled = false;
-  for (auto& ln : jl) any_sampled |= ln.m->temp > 0.0f;
-  if (any_sampled)
-    for (auto& ln : jl)
-      for (uint32_t r = 0; r < ln.M; r++)
-        row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + 2});
+  prepare_sampling_rows(2);
   lane_rows = true;
   encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, M, pending, jl[0].p0 + 1, has_draft_head ? &mtp_head : nullptr);
   lane_rows = false;

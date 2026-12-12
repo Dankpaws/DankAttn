@@ -30,6 +30,12 @@ If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Beare
 
 ---
 
+## Qwen4 sampling
+
+`min_p` accepts values from 0 to 1 and defaults to 0. After temperature scaling and top-k selection, the sampler drops candidates below `min_p` times the most likely token's probability. It then applies `top_p`. With a unique maximum, `min_p=1` leaves only that token. Greedy decoding ignores the probability filters.
+
+The native sampler handles up to 64 candidates. Larger `top_k` values use full logits and may take longer. Requesting `logprobs` alone preserves the native sampler's token choice. Grammar masks, penalties and logit bias can change the distribution. A `start_group` containing a full-logit request uses the pool's per-lane sampler and checkpoint reuse instead of the shared prefill fork.
+
 ## Predicted Outputs & Burst Speculative Editing
 
 All four engines wire DankAttn's shared prediction index (`engine/core/burst_edit.h`) into `/v1/chat/completions`:

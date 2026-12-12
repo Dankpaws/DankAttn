@@ -75,6 +75,7 @@ struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of C
 // drafts as usual, but every verify row is re-sampled by the caller's exact sampler under the request's
 // token mask, and drafts are kept while they equal those samples. Implemented by serve.inc.
 struct ExactHook {
+  bool observe = false;  // report logprobs without changing the native sample
   bool constrained = false;  // masks come from the front end (OPMK / OPFF / OPSM)
   virtual ~ExactHook() = default;
   // the control message for the token after the current anchor: a mask (empty: any token) or, is_ff,
@@ -408,14 +409,21 @@ struct Model {
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;
   // sampling (temp <= 0: greedy)
-  float temp = 0.0f, top_p = 1.0f;
+  float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
   bool tol_off = false;  // this request asked for exact acceptance (request flags & 8): DANKATTN_TOL does not apply
   uint32_t top_k = 20;
   uint64_t sample_seed = 0;
   // joint steps: each row sampled with its own lane's settings and position (forward_lanes fills this
   // while it encodes, and only when some lane samples; layout matches RowSamp in ops.metal)
-  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; };
+  struct SampleArgs {
+    uint32_t M, N;
+    float temp, top_p;
+    uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row;
+    float min_p;
+  };
+  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; float min_p; };
   std::vector<RowSamp> row_samp;
+  void prepare_sampling_rows(uint32_t ahead);
   bool lane_rows = false;  // a forward_lanes step is being encoded: sampling comes from row_samp only
   id<MTLComputePipelineState> k_sample;
   bool mtp_synced = false;
@@ -476,9 +484,10 @@ struct Model {
                              std::map<std::string, double>* profile = nullptr);  // per-op GPU ms
   void reset();
   // mode 0: feed and commit; mode 1: verify (commit later with commit(j))
+  enum class Output { Tokens, PrefillLast, PrefillState };
   std::vector<uint32_t> forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms = nullptr,
                                 std::vector<float>* logits_out = nullptr,
-                                std::map<std::string, double>* profile = nullptr);
+                                std::map<std::string, double>* profile = nullptr, Output output = Output::Tokens);
   void commit(uint32_t j);
   // Lanes: several conversations (Models on the same pack, built with `share`) advance in ONE step.
   // The rows of all lanes are concatenated (at most MAXM in total); every stateless op runs once over
@@ -525,6 +534,7 @@ struct Model {
   void encode_attn_lanes_b(Rec& rc, Layer& l, size_t li);
   std::vector<uint32_t> mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
                                     double* gpu_ms = nullptr);
+  uint32_t last_feed_row = 0;  // final logits row before any native MTP pass
   uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr);
   ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
   // Optional cooperative yield hooks called between generate() rounds when the GPU is idle,
@@ -573,7 +583,7 @@ struct Model {
   void sync_copies() { if (mtl4 && mtl4->enabled) mtl4->wait_copies(); }  // CPU: those copies have finished
   // checkpoint blob copies: q4 (ordered by state_fence) with MTL4, else the legacy queue as before
   void state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait);
-  uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0);
+  uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output = Output::Tokens);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
                   int out_slot);
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Qwen4 now applies `min_p` in native sampling and honors `top_k` above 64 through the full sampler. Requesting logprobs alone reports the native sample. These fixes can change seeded replies compared with older versions.
+- Qwen4 pool and grouped requests can share a forward pass with grammar masks, logprobs and penalties. Forced grammar spans preserve outstanding rows.
+- Qwen4 bounds n-gram history, skips unused prefill projections and specializes the hyper-connection kernel for the loaded model. See the [Studio measurements](docs/benchmarks/qwen4-engine.md).
+
 ## v2026.12.10
 
 ### Prime: a new Qwen4-35B-A3B pack (`qwen4-35b-prime`, #19, #26, #27, #28)

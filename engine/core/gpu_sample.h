@@ -24,7 +24,7 @@ struct GpuSampler {
     uint32_t top_k;
     float min_p;
     uint32_t s0, s1;
-    uint32_t pos;
+    uint32_t pos, selected;
   };
   struct Out {
     uint32_t chosen;
@@ -70,7 +70,7 @@ struct GpuSampler {
       uint64_t seed, uint32_t pos,
       bool want_lp, uint32_t n_top,
       float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops,
-      Mtl4Runtime* mtl4 = nullptr) {
+      Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
     out_lp = 0.0f;
     out_tops.clear();
     if (vocab == 0 || !logits_buf) return 0;
@@ -97,7 +97,7 @@ struct GpuSampler {
         min_p > 0.0f ? min_p : 0.0f,
         uint32_t(seed & 0xFFFFFFFFu),
         uint32_t(seed >> 32),
-        pos,
+        pos, selected,
     };
 
     if (mtl4 && mtl4->enabled) {

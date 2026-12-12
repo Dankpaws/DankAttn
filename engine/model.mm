@@ -1,5 +1,6 @@
 #define DANKATTN_MTL4_IMPL
 #include "model.h"
+#include "prompt_window.h"
 #include "core/runtime.h"
 #include "mm_args.h"
 #include "ngram.h"
@@ -634,6 +635,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::map<std::string, std::string> hd_ = {{"HCT", std::to_string(hct)}};
     if (getenv("DANKATTN_HC_SORT1")) hd_["HC_SORT1"] = "1";  // the old single-thread routing sort in hc_pre (A/B)
     if (H > 2560) hd_["HC_HMAX"] = std::to_string(H);
+    // These dimensions are fixed for the lifetime of the pipeline.
+    hd_["HC_WIDTH"] = std::to_string(H);
+    if (topk) hd_["HC_EXPERTS"] = std::to_string(topk);
     k_hc_pre = C.pipe(ops, "hc_pre", hd_);
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
     if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
