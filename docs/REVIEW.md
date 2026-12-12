@@ -51,10 +51,20 @@ for one device shows the gated device's numbers unchanged.
 
 ## 7. Hardware the gate doesn't cover
 
-Code for other hardware is detected at startup or opt-in, and refuses to run on hardware it doesn't
-recognize rather than guessing. The PR carries the evidence: chip, memory, macOS, exact commands and
-output. The README's hardware table records it by chip, commit and date. Evidence goes stale: a
-release that changes the code path without new evidence marks that row unverified.
+Agree on a release tag as the baseline. Record the exact commit tested with the chip, memory, macOS,
+pack revision, commands, output and known limitations. The maintainer handles integration and repeats
+the Studio gate on the merge commit. A new push requires that gate even when the other device's code
+path is unchanged.
+
+An experimental path can land behind an opt-in once it is isolated, rejects unrecognized layouts and
+has reproducible correctness results on the target device. Investigate unexplained numerical differences
+before accepting the affected path. Enabling it by default or committing to ongoing hardware coverage
+is a separate decision.
+
+Record the scope, chip, commit and date in the [hardware table](../README.md#hardware). If a later
+change affects that path, explain which checks need repeating and why. Follow-up testing is voluntary.
+Without fresh evidence, mark the affected path unverified. If it could silently produce incorrect
+output, keep it disabled until the issue is resolved.
 
 ## 8. Docs
 

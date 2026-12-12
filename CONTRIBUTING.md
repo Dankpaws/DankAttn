@@ -38,11 +38,21 @@ DankAttn avoids a heavy "universal framework" layer so each engine stays fast, r
 
 All PRs **must be built and verified on Apple Silicon** by the contributor, with actual command output and results included in the PR description. Untested PRs or unverified draft ports will not be merged.
 
-Include your test environment in the PR:
+Document the test setup and results in your PR.
+
+- Tested commit SHA, model and pack revision, and any known limitations
 - Apple Silicon chip, unified memory, and macOS version
 - Exact commands run and their output
 
-Your numbers come from your Mac. Before merging, the maintainer also runs the exactness gate on the gated machine (an M5 Ultra) against your PR's merge commit, and the result is posted to the PR. If you're on other hardware, the gate is what checks that your change doesn't move anything there; your own runs are what show it works on yours. Code that only matters on other hardware has to be detected at startup or opt-in, and must refuse to run on hardware it doesn't recognize.
+**Ongoing testing is voluntary.** Contributing a patch or test results creates no obligation to maintain
+a hardware port, track `main`, or benchmark future releases. For hardware outside the Studio gate, we
+agree on a release tag as a baseline and record the exact commit you tested. You can decline follow-up
+requests. Anyone with the relevant hardware can supply the results.
+
+The maintainer handles integration and release decisions, runs the M5 Ultra exactness gate on the
+merge commit and posts the result on the PR. [Other hardware](docs/REVIEW.md#7-hardware-the-gate-doesnt-cover)
+needs its own results. Detect device-specific paths at startup or make them opt-in. Always reject
+unrecognized layouts. The same numerical correctness requirements apply on every device.
 
 ### Changes to existing engines (Qwen4, Inkling-2-Mini, Hy4, ERNIE-5.5)
 - **Correctness:** Pass the built-in bit-exactness checks (`vtest`, `ntest`, `ctest`, `jtest`, or `tests/gate.sh` for Qwen4 / `hy4/test_gate.sh` for Hy4, as applicable). A change that alters numerics on purpose re-blesses the golden hash and reports KL / top-1 against the reference.
