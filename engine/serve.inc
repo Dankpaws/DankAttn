@@ -41,6 +41,7 @@
 #include "core/pcache.h"
 #include "core/scheduler.h"
 #include "core/qwen_plan.h"
+#include "core/qwen_prefill.h"
 
 namespace serve {
 
@@ -720,10 +721,20 @@ struct Server {
     uint32_t n_dec = in_slot ? 1u : 0u;
     for (const auto& rp : runs) if (!rp->prefilling()) n_dec++;
     const uint32_t lim = dankattn::sched::adaptive_pf_chunk(qwen::MP, pf_dec_chunk, 64u, n_dec);
-    const size_t end = std::min(r.pf_next + lim, r.q->ids.size());
+    // The exact masked sampler consumes its last anchor as a single, separate step.
+    const bool anchor = r.exact && !observe_only(*r.q);
+    const uint32_t total = uint32_t(r.q->ids.size()) - uint32_t(anchor);
+    const auto slice = dankattn::qwen_pf::slice(uint32_t(r.pf_next), total, lim, qwen::MP, r.reused);
+    static const bool match = dankattn::env_b("DANKATTN_PF_MATCH", true);
+    size_t end = match ? r.pf_next + slice.rows : std::min(r.pf_next + lim, r.q->ids.size());
+    if (match && anchor && end == total) end++;
     std::vector<uint32_t> chunk(r.q->ids.begin() + r.pf_next, r.q->ids.begin() + end);
     r.pf_next = end;
     qwen::Model& m = *lanes[r.lane];
+    // Preserve the canonical dense kernel on every slice of the tile.
+    // This hint belongs only to this prefill, including all early returns.
+    m.unsplit_rows = match ? slice.full_rows : 0;
+    struct Restore { qwen::Model& m; ~Restore() { m.unsplit_rows = 0; } } restore{m};
     set_sampling(m, *r.q);
     qwen::SpecStats st;
     if (r.exact && !r.prefilling()) {

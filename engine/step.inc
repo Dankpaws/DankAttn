@@ -170,40 +170,51 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(ihd, 1, 1)];
     }
     if (sparse) {
-    e = rc.op("qsa_sc");
-    [e setComputePipelineState:k_qsa_scores];
-    [e setBuffer:iq offset:0 atIndex:0];
-    [e setBuffer:l.bk offset:0 atIndex:1];
-    [e setBuffer:scores offset:0 atIndex:2];
-    [e setBytes:&aa length:sizeof aa atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(((p0 + M) / ratio + 127) / 128, (M + 16 / inh - 1) / (16 / inh), 1)
-         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    const uint32_t maxnb = (p0 + M) / ratio;
-    if (qmt_nb && dec(M) && maxnb >= qmt_nb) {
-      for (uint32_t pass = 0; pass < 6; pass++) {
-        struct { uint32_t pass, ch, cmax; } qa{pass, QMT_CH, qmt_cmax};
-        e = rc.op("qsa");
-        [e setComputePipelineState:k_qsa_mt];
-        [e setBuffer:scores offset:0 atIndex:0];
-        [e setBuffer:qmt_h offset:0 atIndex:1];
-        [e setBuffer:qmt_c offset:0 atIndex:2];
-        [e setBuffer:sel offset:0 atIndex:3];
-        [e setBuffer:nsel offset:0 atIndex:4];
-        [e setBytes:&aa length:sizeof aa atIndex:5];
-        [e setBytes:&qa length:sizeof qa atIndex:6];
-        [e dispatchThreadgroups:MTLSizeMake((maxnb + QMT_CH - 1) / QMT_CH, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      const uint32_t maxnb = (p0 + M) / ratio;
+      const bool decode = dec(M);
+      const auto plan = dankattn::qsa::plan(M, cap / ratio, maxnb, decode ? 0 : qsa_slab_words);
+      for (uint32_t first = 0; first < M; first += plan.rows) {
+        AttnArgs sa = aa;
+        sa.M = std::min(plan.rows, M - first);
+        sa.p0 += first;
+        sa.cap = plan.stride * ratio;  // these kernels only use cap for the scores
+        const size_t iq_off = size_t(first) * inh * ihd * 4;
+        e = rc.op("qsa_sc");
+        [e setComputePipelineState:k_qsa_scores];
+        [e setBuffer:iq offset:iq_off atIndex:0];
+        [e setBuffer:l.bk offset:0 atIndex:1];
+        [e setBuffer:scores offset:0 atIndex:2];
+        [e setBytes:&sa length:sizeof sa atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(((sa.p0 + sa.M) / ratio + 127) / 128, (sa.M + 16 / inh - 1) / (16 / inh), 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (qmt_nb && decode && maxnb >= qmt_nb) {
+          // Decode always uses one full-stride slab, including the multi-pass selector.
+          for (uint32_t pass = 0; pass < 6; pass++) {
+            struct { uint32_t pass, ch, cmax; } qa{pass, QMT_CH, qmt_cmax};
+            e = rc.op("qsa");
+            [e setComputePipelineState:k_qsa_mt];
+            [e setBuffer:scores offset:0 atIndex:0];
+            [e setBuffer:qmt_h offset:0 atIndex:1];
+            [e setBuffer:qmt_c offset:0 atIndex:2];
+            [e setBuffer:sel offset:0 atIndex:3];
+            [e setBuffer:nsel offset:0 atIndex:4];
+            [e setBytes:&aa length:sizeof aa atIndex:5];
+            [e setBytes:&qa length:sizeof qa atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake((maxnb + QMT_CH - 1) / QMT_CH, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+          }
+        } else {
+          e = rc.op("qsa");
+          const bool compact = k_qsa_compact && dankattn::qsa::use_compact(decode, sa.M, (sa.p0 + 1) / ratio, qsa_compact_nb);
+          [e setComputePipelineState:compact ? k_qsa_compact : k_qsa];
+          [e setBuffer:iq offset:iq_off atIndex:0];
+          [e setBuffer:l.bk offset:0 atIndex:1];
+          [e setBuffer:scores offset:0 atIndex:2];
+          [e setBuffer:sel offset:size_t(first) * (budget / ratio) * 4 atIndex:3];
+          [e setBuffer:nsel offset:size_t(first) * 4 atIndex:4];
+          [e setBytes:&sa length:sizeof sa atIndex:5];
+          [e dispatchThreadgroups:MTLSizeMake(sa.M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        }
       }
-    } else {
-    e = rc.op("qsa");
-    [e setComputePipelineState:k_qsa];
-    [e setBuffer:iq offset:0 atIndex:0];
-    [e setBuffer:l.bk offset:0 atIndex:1];
-    [e setBuffer:scores offset:0 atIndex:2];
-    [e setBuffer:sel offset:0 atIndex:3];
-    [e setBuffer:nsel offset:0 atIndex:4];
-    [e setBytes:&aa length:sizeof aa atIndex:5];
-    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-    }
     }
     static const bool attn_pf = !(getenv("DANKATTN_ATTN_PF") && atoi(getenv("DANKATTN_ATTN_PF")) == 0);
     if (!sparse && !dec(M) && attn_mma && attn_pf) {
@@ -721,11 +732,15 @@ void Model::prepare_sampling_rows(uint32_t ahead) {
   row_samp.clear();
   bool any_sampled = false;
   for (auto& ln : jl) any_sampled |= ln.m->temp > 0.0f;
-  if (any_sampled)
-    for (auto& ln : jl)
-      for (uint32_t r = 0; r < ln.M; r++)
-        row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                            uint32_t(ln.m->sample_seed >> 32), ln.p0 + r + ahead, ln.m->min_p});
+  if (!any_sampled) return;
+  for (auto& ln : jl) {
+    // The MTP suffix uses local RoPE positions, but sampling still uses
+    // the absolute position of the token being proposed.
+    const uint32_t start = ln.p0 + ahead + (ahead == 2 ? ln.m->mtp_lane_origin : 0u);
+    for (uint32_t r = 0; r < ln.M; r++)
+      row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
+                          uint32_t(ln.m->sample_seed >> 32), start + r, ln.m->min_p});
+  }
 }
 
 // mixer read-out of h (after injecting the pending MoE output) -> lm_head -> argmax
@@ -1276,7 +1291,7 @@ void Model::encode_attn_lanes(Rec& rc, Layer& l, size_t li) {
 }
 
 // ---- lane-batched stateful ops (one dispatch per layer for every lane; see model.h lane_batch)
-struct LaneAttnH { uint64_t Kc, Vc, rawk, bk; uint32_t p0, row0, pad0, pad1; };
+struct LaneAttnH { uint64_t Kc, Vc, rawk, bk; uint32_t p0, row0, rows, pad; };
 struct LaneGdnH { uint64_t S, convh; uint32_t M, row0, conv_par, pad; };
 
 void Model::lanes_tables() {
@@ -1347,11 +1362,17 @@ void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
   LaneAttnH* tab = (LaneAttnH*)lane_attn_tab.contents + slot * NSLOT;
   const size_t toff = slot * NSLOT * sizeof(LaneAttnH);
   std::vector<id<MTLResource>> res;
-  uint32_t M = 0;
+  uint32_t M = 0, sparse = 0, maxrows = 0, maxnb = 0;
   bool completes = false;
   for (size_t k = 0; k < jl.size(); k++) {
     Layer& ll = is_mtp ? jl[k].m->mtp : jl[k].m->L[li];
-    tab[k] = {ll.Kc.gpuAddress, ll.Vc.gpuAddress, ll.rawk.gpuAddress, ll.bk.gpuAddress, jl[k].p0, jl[k].row0, 0, 0};
+    tab[k] = {ll.Kc.gpuAddress, ll.Vc.gpuAddress, ll.rawk.gpuAddress, ll.bk.gpuAddress, jl[k].p0, jl[k].row0, jl[k].M, 0};
+    const uint32_t nb = (jl[k].p0 + jl[k].M) / ratio;
+    if (nb > budget / ratio) {
+      sparse++;
+      maxnb = std::max(maxnb, nb);
+      maxrows = std::max(maxrows, jl[k].M);
+    }
     for (id<MTLBuffer> b : {ll.Kc, ll.Vc, ll.rawk, ll.bk}) res.push_back(b);
     for (uint32_t r = 0; r < jl[k].M; r++) completes |= (jl[k].p0 + r + 1) % ratio == 0;
     M += jl[k].M;
@@ -1393,33 +1414,55 @@ void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
     lanes_bind(e);
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(ihd, 1, 1)];
   }
-  // sparse block selection stays per lane: a threadgroup's rows share block keys
-  for (auto& ln : jl) {
-    Layer& ll = is_mtp ? ln.m->mtp : ln.m->L[li];
-    const uint32_t Ml = ln.M, p0 = ln.p0;
-    bool sparse = false;
-    for (uint32_t r = 0; r < Ml; r++) sparse |= (p0 + r + 1) / ratio > budget / ratio;
-    if (!sparse) continue;
-    const size_t r0 = ln.row0, o_iq = r0 * inh * ihd * 4, o_sc = r0 * (cap / ratio) * 4, o_sel = r0 * (budget / ratio) * 4,
-                 o_n = r0 * 4;
-    AttnArgs al{Ml, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, ln.row0, kv8};
+  if (sparse > 1 && k_qsa_scores_l) {
+    // Z identifies the block-key cache. Selection can then use the flat
+    // row grid, including dense sentinels and partial final tiles.
+    const uint32_t rpt = 16 / inh;
     e = rc.op("qsa_sc");
-    [e setComputePipelineState:k_qsa_scores];
-    [e setBuffer:iq offset:o_iq atIndex:0];
-    [e setBuffer:ll.bk offset:0 atIndex:1];
-    [e setBuffer:scores offset:o_sc atIndex:2];
-    [e setBytes:&al length:sizeof al atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(((p0 + Ml) / ratio + 127) / 128, (Ml + 16 / inh - 1) / (16 / inh), 1)
+    [e setComputePipelineState:k_qsa_scores_l];
+    [e setBuffer:iq offset:0 atIndex:0];
+    [e setBuffer:l0.bk offset:0 atIndex:1];
+    [e setBuffer:scores offset:0 atIndex:2];
+    [e setBytes:&aa length:sizeof aa atIndex:3];
+    lanes_bind(e);
+    [e dispatchThreadgroups:MTLSizeMake((maxnb + 127) / 128, (maxrows + rpt - 1) / rpt, jl.size())
          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     e = rc.op("qsa");
-    [e setComputePipelineState:k_qsa];
-    [e setBuffer:iq offset:o_iq atIndex:0];
-    [e setBuffer:ll.bk offset:0 atIndex:1];
-    [e setBuffer:scores offset:o_sc atIndex:2];
-    [e setBuffer:sel offset:o_sel atIndex:3];
-    [e setBuffer:nsel offset:o_n atIndex:4];
-    [e setBytes:&al length:sizeof al atIndex:5];
-    [e dispatchThreadgroups:MTLSizeMake(Ml, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [e setComputePipelineState:k_qsa_l];
+    [e setBuffer:iq offset:0 atIndex:0];
+    [e setBuffer:l0.bk offset:0 atIndex:1];
+    [e setBuffer:scores offset:0 atIndex:2];
+    [e setBuffer:sel offset:0 atIndex:3];
+    [e setBuffer:nsel offset:0 atIndex:4];
+    [e setBytes:&aa length:sizeof aa atIndex:5];
+    lanes_bind(e);
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  } else if (sparse) {
+    for (auto& ln : jl) {
+      Layer& ll = is_mtp ? ln.m->mtp : ln.m->L[li];
+      const uint32_t Ml = ln.M, p0 = ln.p0;
+      if ((p0 + Ml) / ratio <= budget / ratio) continue;
+      const size_t r0 = ln.row0, o_iq = r0 * inh * ihd * 4, o_sc = r0 * (cap / ratio) * 4, o_sel = r0 * (budget / ratio) * 4,
+                   o_n = r0 * 4;
+      AttnArgs al{Ml, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, ln.row0, kv8};
+      e = rc.op("qsa_sc");
+      [e setComputePipelineState:k_qsa_scores];
+      [e setBuffer:iq offset:o_iq atIndex:0];
+      [e setBuffer:ll.bk offset:0 atIndex:1];
+      [e setBuffer:scores offset:o_sc atIndex:2];
+      [e setBytes:&al length:sizeof al atIndex:3];
+      [e dispatchThreadgroups:MTLSizeMake(((p0 + Ml) / ratio + 127) / 128, (Ml + 16 / inh - 1) / (16 / inh), 1)
+           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      e = rc.op("qsa");
+      [e setComputePipelineState:k_qsa];
+      [e setBuffer:iq offset:o_iq atIndex:0];
+      [e setBuffer:ll.bk offset:0 atIndex:1];
+      [e setBuffer:scores offset:o_sc atIndex:2];
+      [e setBuffer:sel offset:o_sel atIndex:3];
+      [e setBuffer:nsel offset:o_n atIndex:4];
+      [e setBytes:&al length:sizeof al atIndex:5];
+      [e dispatchThreadgroups:MTLSizeMake(Ml, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    }
   }
   e = rc.op("attn_rows");
   [e setComputePipelineState:k_attn_rows_l];
@@ -1586,7 +1629,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
 // row's argmax to draft_out[out_slot] and chains it into ids for the next call; the last
 // row's pre-mixer streams go to seed_h.
 void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
-                       int out_slot) {
+                       int out_slot, uint32_t sample_base) {
   if (M == 0 || M * HC > MP) mtl::die("mtp: too many rows");
   if (mtp_pos + M > cap) mtl::die("mtp: draft-head KV capacity exceeded");
   nsel = nsel_mtp;
@@ -1638,7 +1681,7 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
     pending = 0;
     MH = 1;
   }
-  encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, MH, pending, (!dec(M) ? mtp_pos + M - 1 : mtp_pos) + 1,
+  encode_head(rc, mtp_mix_dn, mtp_mix_up, mtp_mix_norm, MH, pending, sample_base + (!dec(M) ? mtp_pos + M - 1 : mtp_pos) + 1,
               has_draft_head ? &mtp_head : nullptr);
   // trailing copies are mutually independent (all read h/mtp_h/amax_i/amax_m written above)
   bool first_cp = true;
@@ -1844,7 +1887,8 @@ void Model::fork_from(const Model& src) {
   mtp_pos = copy_mtp ? src.mtp_pos : 0;
   df2_synced = copy_df2;
   df2_ctx_pos = copy_df2 ? src.df2_ctx_pos : 0;
-  df2_lane_pos = 0xFFFFFFFFu;
+  df2_lane_pos = UINT32_MAX;
+  mtp_lane_origin = 0;
 }
 
 struct Q4PrefixHdr {
@@ -2262,17 +2306,25 @@ void Model::encode_df2_commit_lanes(Rec& rc, const std::vector<Model*>& L, const
 }
 
 void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc,
-                             uint32_t pos_off) {
-  const uint32_t B = df2_block;
+                             uint32_t pos_off, std::span<const Df2Lane> batch) {
+  // A lane needs just the causal prefix it can verify. Convolution and attention
+  // have no forward dependencies, and the selector advances left to right.
+  static const bool df2_fuse = !(getenv("DANKATTN_DF2_FUSE") && atoi(getenv("DANKATTN_DF2_FUSE")) == 0);
+  const uint32_t count = batch.empty() ? 1u : uint32_t(batch.size());
+  const uint32_t block = batch.empty() ? df2_block : gamma + 1u;
+  const uint32_t B = count * block, proposals = count * gamma;
+  if (!batch.empty() && (B > VMAX || block > df2_block || !df2_fuse || !df2_has_sel || gpu_acc || pos_off))
+    mtl::die("invalid joint DFlash2 draft");
   if (!gpu_acc) {
     uint32_t* idp = (uint32_t*)df2_ids.contents;
-    idp[0] = anchor_tok;
-    for (uint32_t i = 1; i < B; i++) idp[i] = df2_mask_id;
+    for (uint32_t i = 0; i < count; i++) {
+      idp[i * block] = batch.empty() ? anchor_tok : batch[i].anchor;
+      std::fill_n(idp + i * block + 1, block - 1, df2_mask_id);
+    }
   }
   const uint32_t use_acc = gpu_acc ? 1u : 0u;
   id<MTLBuffer> acc_buf = gpu_acc ? gpu_acc : df2_gpu_acc;
 
-  static const bool df2_fuse = !(getenv("DANKATTN_DF2_FUSE") && atoi(getenv("DANKATTN_DF2_FUSE")) == 0);
   const bool use_baked = rc.mtl4_e && mtl4 && mtl4->enabled;
   auto bind_df2 = [&](id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pso,
                       const id<MTLBuffer>* bufs, const NSUInteger* offs, uint32_t count,
@@ -2306,7 +2358,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   }
 
   struct { uint32_t H, row_off, write_f32, write_frag; float eps; uint32_t use_acc; } ra{H, 0u, 1u, 1u, df2_eps, 0u};
-  struct { uint32_t H, group_size, stage, B; } ca0{H, df2_conv_gs, 0u, B}, ca1{H, df2_conv_gs, 1u, B};
+  struct { uint32_t H, group_size, stage, B; } ca0{H, df2_conv_gs, 0u, block}, ca1{H, df2_conv_gs, 1u, block};
   struct Df2Conv1RmsArgs { uint32_t H, group_size, B, rms_row_off, rms_rows, write_f32, write_frag; float eps; };
   for (uint32_t l = 0; l < df2_nL; l++) {
     auto& dl = df2_L[l];
@@ -2328,44 +2380,51 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     mm(rc, "df2.qkv", dl.qkv, df2_frag, df2_qkv, B);
-    struct { uint32_t nh, nkv, hd, pos0; float eps, rope_theta; uint32_t use_acc; } qa{df2_nh, df2_nkv, df2_hd, df2_ctx_pos + pos_off, df2_eps, df2_rope_theta, use_acc};
-    e = rc.op("df2.qkv_r");
-    {
-      const id<MTLBuffer> bufs[8] = {df2_qkv, dl.q_norm.b, dl.k_norm.b, df2_Q, df2_K_blk, df2_V_blk, nil, acc_buf};
-      const NSUInteger offs[8] = {0, dl.q_norm.off, dl.k_norm.off, 0, 0, 0, 0, 0};
-      bind_df2(e, k_df2_qkv_rope, bufs, offs, 8u, 6u, &qa, sizeof qa);
-    }
-    [e dispatchThreadgroups:MTLSizeMake(B, df2_nh + df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
+    // Keep each ring, split decision, position and local causal mask separate.
+    // Only the QKV input and the output fragment have a row displacement.
+    for (uint32_t i = 0; i < count; i++) {
+      Model& m = batch.empty() ? *this : *batch[i].model;
+      const uint32_t row0 = i * block;
+      const NSUInteger qkv_off = size_t(row0) * (df2_nh + 2u * df2_nkv) * df2_hd * sizeof(float);
+      struct { uint32_t nh, nkv, hd, pos0; float eps, rope_theta; uint32_t use_acc; } qa{df2_nh, df2_nkv, df2_hd, m.df2_ctx_pos + pos_off, df2_eps, df2_rope_theta, use_acc};
+      e = rc.op("df2.qkv_r");
+      {
+        const id<MTLBuffer> bufs[8] = {df2_qkv, dl.q_norm.b, dl.k_norm.b, df2_Q, df2_K_blk, df2_V_blk, nil, acc_buf};
+        const NSUInteger offs[8] = {qkv_off, dl.q_norm.off, dl.k_norm.off, 0, 0, 0, 0, 0};
+        bind_df2(e, k_df2_qkv_rope, bufs, offs, 8u, 6u, &qa, sizeof qa);
+      }
+      [e dispatchThreadgroups:MTLSizeMake(block, df2_nh + df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
 
-    const bool use_split = gpu_acc ? (df2_ctx_pos + VMAX > 128u) : (df2_ctx_pos > 128u);
-    if (use_split) {
-      const uint32_t nsp = 8u;
-      struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, nsp, use_acc};
-      e = rc.op("df2.attn");
-      {
-        const id<MTLBuffer> bufs[8] = {df2_Q, dl.k_cache, dl.v_cache, df2_K_blk, df2_V_blk, df2_apart, nil, acc_buf};
-        bind_df2(e, k_df2_attn_split, bufs, nullptr, 8u, 6u, &aa, sizeof aa);
+      const bool use_split = gpu_acc ? (m.df2_ctx_pos + VMAX > 128u) : (m.df2_ctx_pos > 128u);
+      if (use_split) {
+        const uint32_t nsp = 8u;
+        struct { uint32_t row0, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{row0, df2_nh, df2_nkv, df2_hd, m.df2_ctx_pos, df2_cap, df2_window, nsp, use_acc};
+        e = rc.op("df2.attn");
+        {
+          const id<MTLBuffer> bufs[8] = {df2_Q, m.df2_L[l].k_cache, m.df2_L[l].v_cache, df2_K_blk, df2_V_blk, df2_apart, nil, acc_buf};
+          bind_df2(e, k_df2_attn_split, bufs, nullptr, 8u, 6u, &aa, sizeof aa);
+        }
+        [e dispatchThreadgroups:MTLSizeMake(block, df2_nh / 4u, nsp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        e = rc.op("df2.ared");
+        {
+          const id<MTLBuffer> bufs[3] = {df2_apart, df2_o_frag, nil};
+          bind_df2(e, k_df2_attn_reduce, bufs, nullptr, 3u, 2u, &aa, sizeof aa);
+        }
+        [e dispatchThreadgroups:MTLSizeMake(block, df2_nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      } else {
+        struct { uint32_t row0, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{row0, df2_nh, df2_nkv, df2_hd, m.df2_ctx_pos, df2_cap, df2_window, 1u, use_acc};
+        e = rc.op("df2.attn");
+        {
+          const id<MTLBuffer> bufs[8] = {df2_Q, m.df2_L[l].k_cache, m.df2_L[l].v_cache, df2_K_blk, df2_V_blk, df2_o_frag, nil, acc_buf};
+          bind_df2(e, k_df2_attn, bufs, nullptr, 8u, 6u, &aa, sizeof aa);
+        }
+        [e dispatchThreadgroups:MTLSizeMake(block, df2_nh / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       }
-      [e dispatchThreadgroups:MTLSizeMake(B, df2_nh / 4u, nsp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      e = rc.op("df2.ared");
-      {
-        const id<MTLBuffer> bufs[3] = {df2_apart, df2_o_frag, nil};
-        bind_df2(e, k_df2_attn_reduce, bufs, nullptr, 3u, 2u, &aa, sizeof aa);
-      }
-      [e dispatchThreadgroups:MTLSizeMake(B, df2_nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    } else {
-      struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, 1u, use_acc};
-      e = rc.op("df2.attn");
-      {
-        const id<MTLBuffer> bufs[8] = {df2_Q, dl.k_cache, dl.v_cache, df2_K_blk, df2_V_blk, df2_o_frag, nil, acc_buf};
-        bind_df2(e, k_df2_attn, bufs, nullptr, 8u, 6u, &aa, sizeof aa);
-      }
-      [e dispatchThreadgroups:MTLSizeMake(B, df2_nh / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     mm(rc, "df2.o", dl.o, df2_o_frag, df2_o_out, B);
     if (df2_fuse) {
-      Df2Conv1RmsArgs cra{H, df2_conv_gs, B, 0u, B, 1u, 1u, df2_eps};
+      Df2Conv1RmsArgs cra{H, df2_conv_gs, block, 0u, block, 1u, 1u, df2_eps};
       e = rc.op("df2.c1_mrms");
       const id<MTLBuffer> bufs[8] = {df2_o_out, df2_dyn, dl.attn_conv_base.b, df2_h, dl.mlp_norm.b, df2_h_norm, df2_frag, nil};
       const NSUInteger offs[8] = {0, 0, dl.attn_conv_base.off, 0, dl.mlp_norm.off, 0, 0, 0};
@@ -2403,7 +2462,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     if (df2_fuse) {
       const bool last = (l + 1u == df2_nL);
       const Raw& nw = last ? df2_norm : df2_L[l + 1u].attn_norm;
-      Df2Conv1RmsArgs cra{H, df2_conv_gs, B, last ? 1u : 0u, last ? gamma : B, last ? 0u : 1u, 1u, df2_eps};
+      Df2Conv1RmsArgs cra{H, df2_conv_gs, block, last ? 1u : 0u, last ? gamma : block, last ? 0u : 1u, 1u, df2_eps};
       e = rc.op(last ? "df2.mc1_fnorm" : "df2.mc1_rms");
       const id<MTLBuffer> bufs[8] = {df2_dn_out, df2_dyn, dl.mlp_conv_base.b, df2_h, nw.b, df2_h_norm, df2_frag, nil};
       const NSUInteger offs[8] = {0, 0, dl.mlp_conv_base.off, 0, nw.off, 0, 0, 0};
@@ -2429,7 +2488,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   }
 
   const Lin* head = has_draft_head ? &mtp_head : &lm_head;
-  mm(rc, "df2.head", *head, df2_frag, logits, gamma);
+  mm(rc, "df2.head", *head, df2_frag, logits, proposals);
   const bool mapped = (head == &mtp_head) && has_sub_head;
   if (df2_has_sel) {
     const uint32_t n_blk = (head->N <= 32768u) ? 16u : 64u;
@@ -2439,10 +2498,10 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
       const id<MTLBuffer> bufs[4] = {logits, df2_pv, df2_pi, nil};
       bind_df2(e, k_df2_topk16_p1, bufs, nullptr, 4u, 3u, &tka, sizeof tka);
     }
-    [e dispatchThreadgroups:MTLSizeMake(gamma, n_blk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(proposals, n_blk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     // df2.hsel reads df2_frag (ready before df2.head) and writes df2_hsel; overlaps df2.tk1 with no barrier.
-    mm(rc, "df2.hsel", df2_sel_hproj, df2_frag, df2_hsel, gamma, 0, 0, 0, nil, 0, 1.0f, !df2_fuse);
+    mm(rc, "df2.hsel", df2_sel_hproj, df2_frag, df2_hsel, proposals, 0, 0, 0, nil, 0, 1.0f, !df2_fuse);
 
     e = rc.op("df2.tk2");
     {
@@ -2450,23 +2509,28 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
       const NSUInteger offs[6] = {0, 0, 0, 0, (mapped ? sub_ids.off : 0), 0};
       bind_df2(e, k_df2_topk16_p2, bufs, offs, 6u, 5u, &tka, sizeof tka);
     }
-    [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(proposals, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    const float inv_t = temp > 0.0f ? (1.0f / temp) : -1.0f;
-    // DANKATTN_DF2_GUMBEL=0: the selector's own (uncoupled) noise hash, as before 2026-12-05
-    static const uint32_t coupled = !(getenv("DANKATTN_DF2_GUMBEL") && atoi(getenv("DANKATTN_DF2_GUMBEL")) == 0);
-    // DANKATTN_DF2_SEL_SCALE: selector scores times this before the noise. The packed scores are under-dispersed against the
-    // target's logits: on 110 SPEED-Bench prompts at T=1 (2026-12-05) 1.25-2.0 all beat 1.0, 1.5 gave 2.59 -> 2.74 tok/round
-    static const float sel_scale = getenv("DANKATTN_DF2_SEL_SCALE") ? float(atof(getenv("DANKATTN_DF2_SEL_SCALE"))) : 1.5f;
-    struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint32_t coupled; float scale; uint32_t use_acc; } sa{
-        gamma, anchor_tok, df2_ctx_pos + pos_off + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale, use_acc};
-    e = rc.op("df2.sel");
-    {
-      const id<MTLBuffer> bufs[9] = {df2_tv, df2_ti, df2_hsel, df2_sel_pred_cb.b, df2_sel_succ_cb.b, amax_i, nil, df2_sel_dbg, acc_buf};
-      const NSUInteger offs[9] = {0, 0, 0, df2_sel_pred_cb.off, df2_sel_succ_cb.off, 0, 0, 0, 0};
-      bind_df2(e, k_df2_select, bufs, offs, 9u, 6u, &sa, sizeof sa);
+    for (uint32_t i = 0; i < count; i++) {
+      Model& m = batch.empty() ? *this : *batch[i].model;
+      const uint32_t anchor = batch.empty() ? anchor_tok : batch[i].anchor;
+      const NSUInteger off = size_t(i) * gamma * sizeof(float);
+      const float inv_t = m.temp > 0.0f ? (1.0f / m.temp) : -1.0f;
+      // DANKATTN_DF2_GUMBEL=0: the selector's own (uncoupled) noise hash, as before 2026-12-05
+      static const uint32_t coupled = !(getenv("DANKATTN_DF2_GUMBEL") && atoi(getenv("DANKATTN_DF2_GUMBEL")) == 0);
+      // DANKATTN_DF2_SEL_SCALE: selector scores times this before the noise. The packed scores are under-dispersed against the
+      // target's logits: on 110 SPEED-Bench prompts at T=1 (2026-12-05) 1.25-2.0 all beat 1.0, 1.5 gave 2.59 -> 2.74 tok/round
+      static const float sel_scale = getenv("DANKATTN_DF2_SEL_SCALE") ? float(atof(getenv("DANKATTN_DF2_SEL_SCALE"))) : 1.5f;
+      struct { uint32_t gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint32_t coupled; float scale; uint32_t use_acc; } sa{
+          gamma, anchor, m.df2_ctx_pos + pos_off + 1u, uint32_t(m.sample_seed), uint32_t(m.sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale, use_acc};
+      e = rc.op("df2.sel");
+      {
+        const id<MTLBuffer> bufs[9] = {df2_tv, df2_ti, df2_hsel, df2_sel_pred_cb.b, df2_sel_succ_cb.b, m.amax_i, nil, m.df2_sel_dbg, acc_buf};
+        const NSUInteger offs[9] = {off * 16u, off * 16u, off * 256u, df2_sel_pred_cb.off, df2_sel_succ_cb.off, 0, 0, 0, 0};
+        bind_df2(e, k_df2_select, bufs, offs, 9u, 6u, &sa, sizeof sa);
+      }
+      [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     return;
   }
   ArgArgs ga{gamma, 1, head->N};
@@ -2496,6 +2560,10 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
 }
 
 uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st) {
+  // New prompts and forced spans invalidate a pending lane proposal, even if
+  // they happen to end at the same position with the same sampled anchor.
+  df2_lane_pos = UINT32_MAX;
+  mtp_lane_origin = 0;
   static const bool PRE_ROWS = !(getenv("DANKATTN_PRE_ROWS") && atoi(getenv("DANKATTN_PRE_ROWS")) == 0);
   uint32_t last = 0;
   size_t i = 0;
@@ -3623,39 +3691,85 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   static const bool DF2L = !(getenv("DANKATTN_LANE_DF2") && atoi(getenv("DANKATTN_LANE_DF2")) == 0);
   std::vector<bool> use2(NL, false);
   const uint32_t gam = has_df2 ? df2_block - 1u : 0u;
-  // Each lane drafts in its own drafter pass (~1.1 ms on the M5 Ultra), so past DANKATTN_LANE_DF2_MAX live lanes (default
-  // 4, where every lane still gets a chain of 3) the batched MTP pass is cheaper: 2026-12-11, served 8 streams on 8 lanes
-  // 435 -> 389 tok/s with DFlash2 on every lane, 2 streams 197 -> 257, 4 streams 291 -> 329.
-  static const uint32_t DF2_MAX = getenv("DANKATTN_LANE_DF2_MAX") ? uint32_t(atoi(getenv("DANKATTN_LANE_DF2_MAX"))) : 4u;
+  // Above this cutoff, keep the batched MTP policy. Only one proposal per
+  // lane fits at eight streams, even when all draft projections run together.
+  static const uint32_t DF2_MAX = uint32_t(std::max(0, dankattn::env_i("DANKATTN_LANE_DF2_MAX", 4)));
   for (uint32_t k : live_k) use2[k] = DF2L && gam && NA <= DF2_MAX && lanes[k]->df2_lane_ok();
   for (uint32_t k : live_k) {
     uint32_t kk = std::min<uint32_t>(1u << std::min<uint32_t>(lanes[k]->spec_level, 3), MAXD);
     while (kk > 1 && uint64_t(NA) * (kk + 1) > VMAX) kk >>= 1;
     K[k] = kk;
   }
-  {  // DFlash2 lanes without drafts for this round's anchor (after a prefill, forced tokens, a handoff) draft now
-    Rec rc;
-    bool any = false;
+  if (!NA) return;
+  if (uint64_t(NA) * 2 > VMAX) mtl::die("spec_lanes_round: too many lanes for one joint verify");
+  // DF2 prefill only initializes its own ring. A handoff, plain interruption or
+  // crossing the lane cutoff can leave no valid MTP seed. Verify the anchor
+  // alone once. Its real (hidden, next token) pair starts a fresh suffix.
+  if (lane_mtp_cold) for (uint32_t k : live_k) {
+    Model& m = *lanes[k];
+    if (m.has_df2 && !use2[k] && acc[k].empty()) {
+      m.mtp_lane_origin = m.pos;
+      m.mtp_pos = 0;
+      m.mtp_synced = false;
+      K[k] = 0;
+    }
+  }
+  const uint32_t cap = std::min(gam, VMAX / NA - 1u);
+  static const bool fused = !(getenv("DANKATTN_DF2_FUSE") && atoi(getenv("DANKATTN_DF2_FUSE")) == 0);
+  const bool batch = lane_df2_batch && drv.lane_df2_batch && fused && drv.df2_has_sel && NA > 1;
+  const uint32_t width = batch ? cap : gam;
+  auto draft = [&](Rec& rc, const std::vector<uint32_t>& keys) {
+    if (batch && keys.size() > 1) {
+      Df2Lane group[VMAX];
+      for (size_t i = 0; i < keys.size(); i++) group[i] = {lanes[keys[i]], x[keys[i]]};
+      drv.encode_df2_draft(rc, 0, width, nil, 0, {group, keys.size()});
+    } else {
+      for (uint32_t k : keys) lanes[k]->encode_df2_draft(rc, x[k], width);
+    }
+  };
+  auto take = [&](const std::vector<uint32_t>& keys) {
+    for (uint32_t k : keys) lanes[k]->df2_lane_take(x[k], width);
+    // Diagnostic only. Re-run the original full, independent blocks on the
+    // very same rings, even on anchors following a partial acceptance.
+    static const bool check = getenv("DANKATTN_LANE_DF2_CHECK") && atoi(getenv("DANKATTN_LANE_DF2_CHECK"));
+    if (!check || !batch || keys.size() < 2) return;
+    std::vector<float> scores(keys.size() * width * 17);
+    Rec ref;
+    drv.begin(ref, nullptr);
+    for (size_t i = 0; i < keys.size(); i++) {
+      const uint32_t k = keys[i];
+      memcpy(scores.data() + i * width * 17, lanes[k]->df2_sel_dbg.contents, width * 17 * sizeof(float));
+      lanes[k]->encode_df2_draft(ref, x[k], gam);
+    }
+    drv.finish(ref, nullptr);
+    for (size_t i = 0; i < keys.size(); i++) {
+      const Model& m = *lanes[keys[i]];
+      if (memcmp(m.df2_lane_d.data(), m.amax_i.contents, width * sizeof(uint32_t)) ||
+          memcmp(scores.data() + i * width * 17, m.df2_sel_dbg.contents, width * 17 * sizeof(float)))
+        mtl::die("DFlash2 joint draft differs from serial");
+    }
+    fprintf(stderr, "DFlash2 checked %zu lanes x %u proposals\n", keys.size(), width);
+  };
+  {  // Fresh anchors after prefill, handoff, forced tokens, or a larger share than last round.
     std::vector<uint32_t> fresh;
     for (uint32_t k : live_k) {
-      Model& m = *lanes[k];
-      if (!use2[k] || (m.df2_lane_pos == m.pos && m.df2_lane_anchor == x[k] && m.df2_lane_d.size() >= gam)) continue;
-      if (!any) { drv.begin(rc, nullptr); any = true; }
-      m.encode_df2_draft(rc, x[k], gam);
-      fresh.push_back(k);
+      const Model& m = *lanes[k];
+      if (use2[k] && !(m.df2_lane_pos == m.pos && m.df2_lane_anchor == x[k] && m.df2_lane_d.size() >= width))
+        fresh.push_back(k);
     }
-    if (any) {
+    if (!fresh.empty()) {
+      Rec rc;
+      drv.begin(rc, nullptr);
+      draft(rc, fresh);
       dms_pre = drv.finish(rc, nullptr);
-      for (uint32_t k : fresh) lanes[k]->df2_lane_take(x[k], gam);
+      take(fresh);
     }
     // chain length: the lane's own scheduler over its selector probabilities, within its share of the joint verify
     for (uint32_t k : live_k)
       if (use2[k]) {
-        const uint32_t cap = std::min<uint32_t>(gam, std::max<uint32_t>(1u, VMAX / NA) - 1u);
         K[k] = lanes[k]->df2_sched.choose(lanes[k]->df2_lane_p, cap);
       }
   }
-  if (uint64_t(NA) * 2 > VMAX) mtl::die("spec_lanes_round: too many lanes for one joint verify");
   std::vector<std::vector<uint32_t>> d(NL);
   for (uint32_t k : live_k) {
     if (use2[k]) d[k].assign(lanes[k]->df2_lane_d.begin(), lanes[k]->df2_lane_d.begin() + K[k]);
@@ -3694,7 +3808,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       Model& m = *ml[i];
       for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)m.nsel_mtp.contents)[r] = 0xFFFFFFFFu;
       const uint32_t Mk = uint32_t(mt[i].size());
-      m.encode_mtp(rc, Mk, mt[i].data(), ms[i].first, ms[i].second, 1, -1);
+      m.encode_mtp(rc, Mk, mt[i].data(), ms[i].first, ms[i].second, 1, -1, m.mtp_lane_origin);
       m.copy(rc, m.mtp_h, Mk - 1, seed[i], 0, 1, uint32_t(W));
     }
     dms += drv.finish(rc, nullptr);
@@ -3702,7 +3816,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       d[ran[i]][j] = ((const uint32_t*)ml[i]->amax_i.contents)[mt[i].size() - 1];
   };
   for (uint32_t k : live_k)
-    if (!use2[k] && acc[k].empty()) d[k][0] = lanes[k]->seed;
+    if (!use2[k] && K[k] && acc[k].empty()) d[k][0] = lanes[k]->seed;
   for (uint32_t j = 0; j < MAXD; j++) draft_pass(j);
   if (st) { st->draft_ms += dms; st->rounds++; }
 
@@ -3761,22 +3875,28 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       a = std::max<uint32_t>(1, std::min<uint32_t>((*cut)(k, e), a + 1)) - 1;
     }
     const uint32_t nt = g[row0[k] + a];
+    // Only pay to maintain an idle drafter when it recently produced a draft.
+    // Never charge a sustained wide batch that started on MTP.
+    const bool track = !use2[k] && m.df2_lane_pos <= m.pos && m.pos - m.df2_lane_pos < lane_df2_keep &&
+                       DF2L && m.df2_lane_ok();
     m.encode_commit_lane(rc_commit, drv, row0[k], a + 1);  // also appends x and the accepted drafts to history
-    if (use2[k]) {  // the ring takes x and the accepted drafts (below, for every DFlash2 lane at once)
-      c2_lanes.push_back(&m); c2_row0.push_back(row0[k]); c2_n.push_back(a + 1); c2_k.push_back(k);
+    if (use2[k] || track) {
+      c2_lanes.push_back(&m); c2_row0.push_back(row0[k]); c2_n.push_back(a + 1);
+    }
+    if (use2[k]) {
+      c2_k.push_back(k);
       m.df2_sched.learn(m.df2_lane_p, K[k], a);
       m.df2_sched.observe(M, vms);
       c2_tok += a + 1;
       m.mtp_synced = false;
       acc[k].clear();
     } else {
-    m.spec_level = (a == K[k]) ? std::min<uint32_t>(m.spec_level + 1, 3) : 0;
-    // MTP cache: the chained calls appended pairs for d[0..K-2]; keep those that were accepted
-    const uint32_t appended = K[k] - 1, keep = std::min(a, appended);
-    m.mtp_pos -= appended - keep;
-    acc[k].assign(t.begin() + 1 + keep, t.begin() + 1 + a);
-    acc[k].push_back(nt);
-    m.acc_src0 = row0[k] + keep;  // the verify's final hidden rows of those pairs, in the driver's h_tgt
+      m.spec_level = (K[k] && a == K[k]) ? std::min<uint32_t>(m.spec_level + 1, 3) : 0;
+      const uint32_t appended = K[k] ? K[k] - 1 : 0, keep = std::min(a, appended);
+      m.mtp_pos -= appended - keep;
+      acc[k].assign(t.begin() + 1 + keep, t.begin() + 1 + a);
+      acc[k].push_back(nt);
+      m.acc_src0 = row0[k] + keep;
     }
     for (uint32_t r = 1; r <= a + 1 && live[k]; r++) {
       const uint32_t tok = r <= a ? t[r] : nt;
@@ -3791,20 +3911,18 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   std::vector<uint32_t> drafted;
   if (!c2_lanes.empty()) {
     drv.encode_df2_commit_lanes(rc_commit, c2_lanes, c2_row0, c2_n);
-    for (size_t i = 0; i < c2_lanes.size(); i++) {
-      const uint32_t k = c2_k[i];
-      if (!live[k]) continue;
-      c2_lanes[i]->encode_df2_draft(rc_commit, x[k], gam);
-      drafted.push_back(k);
-    }
+    for (uint32_t k : c2_k) if (live[k]) drafted.push_back(k);
+    draft(rc_commit, drafted);
   }
   const double cms = drv.finish(rc_commit, nullptr);
   if (st) st->commit_ms += cms;
-  for (uint32_t k : drafted) lanes[k]->df2_lane_take(x[k], gam);
+  take(drafted);
+  static const bool trace = getenv("DANKATTN_LANE_TRACE") && atoi(getenv("DANKATTN_LANE_TRACE"));
+  if (trace) fprintf(stderr, "lane_trace %u %u %zu %u %.6f %.6f %.6f\n", NA, M, c2_k.size(), c2_tok, dms, vms, cms);
   // value of a row: the round's tokens per ms (the joint verify's rows serve every lane)
-  if (!c2_lanes.empty()) {  // an added row costs every lane's tokens: price it at the aggregate rate
+  if (!c2_k.empty()) {  // an added row costs every lane's tokens: price it at the aggregate rate
     const double lamv = double(c2_tok) / std::max(1e-3, vms + cms);
-    for (auto* m : c2_lanes) m->df2_sched.lam = 0.95 * m->df2_sched.lam + 0.05 * lamv;
+    for (uint32_t k : c2_k) lanes[k]->df2_sched.lam = 0.95 * lanes[k]->df2_sched.lam + 0.05 * lamv;
   }
 }
 

@@ -76,6 +76,7 @@ case "$target" in
     build_one "build/kv_pager_test" "$@" bench/kv_pager_test.mm $FRAMEWORKS
     build_one "build/mtl4_floor"    "$@" bench/mtl4_floor.mm $FRAMEWORKS
     build_one "build/sample_test"   "$@" bench/sample_test.mm $FRAMEWORKS
+    build_one "build/qsa_select_test" "$@" bench/qsa_select_test.mm $FRAMEWORKS
     build_one "build/moe_bw"        "$@" bench/moe_bw.mm $FRAMEWORKS
     build_one "build/ngfetch"       "$@" bench/ngfetch.mm engine/ngram.mm -Iengine $FRAMEWORKS
     build_one "build/evict"         "$@" bench/evict.mm $FRAMEWORKS
