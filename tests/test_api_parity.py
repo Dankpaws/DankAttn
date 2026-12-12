@@ -472,6 +472,35 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         self.assertEqual(evs[-1]["choices"], [])
         self.assertEqual(evs[-1]["usage"]["prompt_tokens_details"]["cached_tokens"], 3)
 
+    def test_unicode_sse_and_out_of_range_numbers(self):
+        text = "a\u2028b\u0085c\u2029d"
+        app, _ = _build_test_app(lambda *args: (text, 0))
+        client = TestClient(app)
+        for url, body, kind in [
+            ("/v1/responses", {"input": "hi"}, "response.output_text.delta"),
+            ("/v1/messages", dict(messages=[dict(role="user", content="hi")], max_tokens=32),
+             "content_block_delta"),
+        ]:
+            res = client.post(url, json=dict(body, stream=True))
+            events = [json.loads(line[6:]) for line in res.text.split("\n") if line.startswith("data: ")]
+            parts = [e["delta"] for e in events if e["type"] == kind]
+            self.assertEqual("".join(d if isinstance(d, str) else d["text"] for d in parts), text)
+        for value in [10**400, "inf", "-inf", "NaN"]:
+            with self.assertRaises(ef.BadRequest):
+                ef.parse_chat_params({"temperature": value})
+
+    def test_responses_truncated_function(self):
+        fragment = ("<tool_calls:opensource><tool_call:opensource>lookup\n"
+                    "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Par")
+        app, _ = _build_test_app(lambda *args: (fragment, 0))
+        res = TestClient(app).post("/v1/responses", json=dict(
+            input="hi", stream=True, max_output_tokens=len(fragment),
+            tools=[dict(type="function", name="lookup", parameters={"type": "object"})]))
+        events = [json.loads(line[6:]) for line in res.text.split("\n") if line.startswith("data: ")]
+        self.assertEqual(events[-1]["type"], "response.incomplete")
+        self.assertNotIn("response.function_call_arguments.done", [e["type"] for e in events])
+        self.assertEqual(events[-1]["response"]["output"][-1]["status"], "incomplete")
+
     def test_responses_endpoint_non_stream_and_stream(self):
         xml = (
             "<tool_calls:opensource><tool_call:opensource>get_weather\n"
