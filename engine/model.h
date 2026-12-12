@@ -1,5 +1,6 @@
 // DankAttn: Qwen3.8-Flash-Next (qwen4_exp) on a DankAttn pack, M <= 16 rows per step.
 #pragma once
+#include "core/pack_identity.h"
 #include "core/pack.h"
 #include "core/mtl4.h"
 #include "core/burst_edit.h"
@@ -172,6 +173,7 @@ inline bool kv8_default() {
 }
 
 struct Model {
+  dankattn::PackIdentity pack_identity;
   mtl::Ctx C;
   std::string dir;
   // config
@@ -446,8 +448,8 @@ struct Model {
   uint64_t prefix_fingerprint() const;
   size_t prefix_bytes(uint32_t p) const;
   size_t df2_ring_bytes() const;  // one DFlash2 context ring (K or V) of one drafter layer
-  static bool read_prefix_header(const std::string& path, uint64_t expected_fp,
-                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr);
+  bool read_prefix_header(const std::string& path, uint64_t expected_fp,
+                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr) const;
   bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
   bool load_prefix(const std::string& path, double* out_ms = nullptr);
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)

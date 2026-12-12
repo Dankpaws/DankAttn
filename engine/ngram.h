@@ -1,5 +1,6 @@
 // PLE n-gram embedding rows, gathered on the CPU from an SSD-resident table.
 #pragma once
+#include "core/pack_identity.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -8,6 +9,7 @@
 namespace qwen {
 
 struct NgramTable {
+  dankattn::PackIdentity pack_identity;
   struct Shard { const uint8_t *w, *s, *b; uint64_t rows; };
   std::vector<Shard> shards;
   std::vector<int64_t> head_size, head_off, mult;

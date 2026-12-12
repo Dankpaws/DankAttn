@@ -1859,13 +1859,19 @@ struct Q4PrefixHdr {
 static constexpr uint32_t Q4_PCACHE_MAGIC = 0x51345043u;  // "Q4PC"
 // v2 (2026-12-11): carries the DFlash2 drafter's context ring. v1 files restored the trunk but left the drafter
 // unsynced, so generate() with speculation (every normal slot request) discarded the restore and re-prefilled from
-// zero. v1 files fail the header check and the cache scan deletes them.
-static constexpr uint32_t Q4_PCACHE_VERSION = 2u;
+// zero. v3 binds the snapshot to the mapped pack, overlay, n-gram table and prefill settings.
+static constexpr uint32_t Q4_PCACHE_VERSION = 3u;
 static constexpr uint32_t Q4PC_DF2 = 1u;
 
 uint64_t Model::prefix_fingerprint() const {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+  mix(pack_identity.value); mix(MP); mix(act_fp16); mix(attn_skeys());
+  for (const char* key : {"DANKATTN_GDN_CHUNK", "DANKATTN_PF_FAST"}) {
+    const char* value = getenv(key);
+    mix(!value || atoi(value) != 0);
+  }
+  for (int tap : df2_tap_at_layer) mix(tap);
   mix(L.size()); mix(H); mix(HC); mix(nkv); mix(hd); mix(ihd); mix(ratio); mix(kv8 ? 1u : 0u); mix(vocab);
   for (const auto& l : L) {
     mix(l.attn ? 1u : 0u);
@@ -1896,21 +1902,26 @@ size_t Model::prefix_bytes(uint32_t p) const {
 }
 
 bool Model::read_prefix_header(const std::string& path, uint64_t expected_fp,
-                               std::vector<uint32_t>& out_toks, size_t* out_bytes) {
+                               std::vector<uint32_t>& out_toks, size_t* out_bytes) const {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
-      hdr.version != Q4_PCACHE_VERSION || hdr.fp != expected_fp || hdr.pos == 0) {
+      hdr.version != Q4_PCACHE_VERSION || hdr.fp != expected_fp || hdr.pos == 0 || hdr.pos > cap ||
+      (hdr.flags & ~Q4PC_DF2) || ((hdr.flags & Q4PC_DF2) && !has_df2)) {
+    fclose(f);
+    return false;
+  }
+  size_t expected = prefix_bytes(hdr.pos);
+  if (has_df2 && !(hdr.flags & Q4PC_DF2)) expected -= 4u + size_t(df2_nL) * 2u * df2_ring_bytes();
+  struct stat st{};
+  if (fstat(fileno(f), &st) || size_t(st.st_size) != expected) {
     fclose(f);
     return false;
   }
   out_toks.resize(hdr.pos);
   const bool ok = fread(out_toks.data(), 4, hdr.pos, f) == hdr.pos;
-  if (ok && out_bytes) {
-    fseek(f, 0, SEEK_END);
-    *out_bytes = size_t(ftell(f));
-  }
+  if (ok && out_bytes) *out_bytes = expected;
   fclose(f);
   return ok;
 }
