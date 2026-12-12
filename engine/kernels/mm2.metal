@@ -11,6 +11,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
+#include "fragment_matmul.metal"
 
 #ifndef DANKATTN_ACT_T
 #define DANKATTN_ACT_T
@@ -468,13 +469,13 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #ifndef XFIRST
       LOAD_X(0)
 #endif
-      op.run(xa, wb, c0);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, c0, l);
 #if TILES > 1
-      if (Mloc[1]) { LOAD_X(1) op.run(xa, wb, c1); }
+      if (Mloc[1]) { LOAD_X(1) DANKATTN_FRAGMENT_RUN(op, xa, wb, c1, l); }
 #endif
 #if TILES > 2
-      if (Mloc[2]) { LOAD_X(2) op.run(xa, wb, c2); }
-      if (Mloc[3]) { LOAD_X(3) op.run(xa, wb, c3); }
+      if (Mloc[2]) { LOAD_X(2) DANKATTN_FRAGMENT_RUN(op, xa, wb, c2, l); }
+      if (Mloc[3]) { LOAD_X(3) DANKATTN_FRAGMENT_RUN(op, xa, wb, c3, l); }
 #endif
 #undef LOAD_X
 #if WBITS != 40 && WBITS != 16
@@ -776,14 +777,14 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         const char4 wv = Wt[0][u][q][l];
         wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
       }
-      op.run(xa, wb, c0);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, c0, l);
       if (has1) {
 #pragma clang loop unroll(full)
         for (int q = 0; q < 8; q++) {
           const char4 wv = Wt[1][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
-        op.run(xa, wb, c1);
+        DANKATTN_FRAGMENT_RUN(op, xa, wb, c1, l);
       }
       if ((ks + 1) % KPG == 0) {
         const uint gi = ks / KPG;
@@ -904,13 +905,13 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         const act4_t wv = Wt[0][u][q][l];
         wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
       }
-      op.run(xa, wb, c0);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, c0, l);
       if (has1) {
         for (int q = 0; q < 8; q++) {
           const act4_t wv = Wt[1][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
-        op.run(xa, wb, c1);
+        DANKATTN_FRAGMENT_RUN(op, xa, wb, c1, l);
       }
 #if WBITS != 40 && WBITS != 16
       if ((ks + 1) % KPG == 0) {
@@ -1035,7 +1036,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       for (int i = 0; i < 16; i++) xa[i] = xp[i];
       for (int q = 0; q < 4; q++)
         for (int i = 0; i < 8; i++) wb[q * 8 + i] = Wt[u][q][l][i];
-      op.run(xa, wb, c);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, c, l);
 #if WBITS == 16
 #if MMP_FAST == 0
       if ((ks + 1) % sks == 0) {
@@ -1200,7 +1201,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
           const act4_t xv = Xt[u][l][q];
           xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
         }
-        op.run(xa, wb, c);
+        DANKATTN_FRAGMENT_RUN(op, xa, wb, c, l);
 #if WBITS != 40
         if ((ks + 1) % KPG == 0) {
           const device half* sp = Sp + (ks / KPG) * 32;
@@ -1315,14 +1316,14 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         const char4 wv = Wt[0][u][q][l];
         wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
       }
-      op.run(xa, wb, c0);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, c0, l);
       if (has1) {
 #pragma clang loop unroll(full)
         for (int q = 0; q < 8; q++) {
           const char4 wv = Wt[1][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
-        op.run(xa, wb, c1);
+        DANKATTN_FRAGMENT_RUN(op, xa, wb, c1, l);
       }
       if ((ks + 1) % KPG == 0) {
         const uint gi = ks / KPG;
@@ -1475,13 +1476,13 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         const act4_t wv = Wt[0][u][q][l];
         wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
       }
-      op.run(xa, wb, c0);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, c0, l);
       if (has1) {
         for (int q = 0; q < 8; q++) {
           const act4_t wv = Wt[1][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
-        op.run(xa, wb, c1);
+        DANKATTN_FRAGMENT_RUN(op, xa, wb, c1, l);
       }
 #if WBITS != 40 && WBITS != 16
       if ((ks + 1) % KPG == 0) {
@@ -1633,7 +1634,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         }
       for (int q = 0; q < 4; q++)
         for (int i = 0; i < 8; i++) wb[q * 8 + i] = Wt[u][q][l][i];
-      op.run(xa, wb, c);
+      DANKATTN_FRAGMENT_RUN(op, xa, wb, c, l);
 #if WBITS == 16
 #if MMP_FAST == 0
       if ((ks + 1) % sks == 0) {

@@ -219,7 +219,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     } else if (sparse && !dec(M) && attn_mma && attn_pf) {
       static const bool attn_pf4tg = !(getenv("DANKATTN_ATTN_PF4TG") && atoi(getenv("DANKATTN_ATTN_PF4TG")) == 0);
       static const bool attn_pf2 = !(getenv("DANKATTN_ATTN_PF2") && atoi(getenv("DANKATTN_ATTN_PF2")) == 0);
-      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 262140u);
+      const bool use_pf4tg = attn_pf4tg && k_attn_rows_pf4_tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 262140u);
       const bool use_pf2 = !use_pf4tg && attn_pf2 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512);
       e = rc.op("attn_rows_pf");
       [e setComputePipelineState:(use_pf4tg ? k_attn_rows_pf4_tg : (use_pf2 ? k_attn_rows_pf2 : k_attn_rows_pf))];

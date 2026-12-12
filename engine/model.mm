@@ -262,8 +262,34 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool
   }
 }
 
+// Packs and the register-direct kernels use the same fixed cooperative tensor layout.
+bool use_m4_fragment_layout(mtl::Ctx& C) {
+  const auto source = mtl::slurp(mtl::tree_root() + "/engine/kernels/fragment_layout.metal");
+  const auto pipeline = C.pipe(source, "check_fragment_layout");
+  auto result = C.buf(32 * sizeof(uint32_t));
+  auto cb = [C.q commandBuffer];
+  auto enc = [cb computeCommandEncoder];
+  [enc setComputePipelineState:pipeline];
+  [enc setBuffer:result offset:0 atIndex:0];
+  [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [enc endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (cb.error) mtl::die("Qwen4 fragment layout probe", cb.error);
+  const auto* valid = static_cast<const uint32_t*>(result.contents);
+  uint32_t mask = 3;
+  for (uint32_t lane = 0; lane < 32; ++lane) mask &= valid[lane];
+  if (mask == 1) return false;
+  if (mask != 2) mtl::die("Qwen4: incompatible Metal cooperative tensor layout");
+  if (!dankattn::env_b("DANKATTN_EXPERIMENTAL_M4", false))
+    mtl::die("Qwen4: incompatible Metal cooperative tensor layout; M4 needs DANKATTN_EXPERIMENTAL_M4=1");
+  fprintf(stderr, "dankattn: experimental M4 cooperative fragment layout\n");
+  return true;
+}
+
 Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share) : dir(pack_dir), cap(capacity) {
   if (share) C = share->C;
+  m4_fragments = share ? share->m4_fragments : use_m4_fragment_layout(C);
   C.made.clear();
   const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
   if (!share && want_mtl4) {
@@ -276,6 +302,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
                              (!getenv("DANKATTN_RESIDENCY_MS") || atoll(getenv("DANKATTN_RESIDENCY_MS")) > 0);
   C.track = want_state_rs || (mtl4 && mtl4->enabled);
   NSDictionary* man = jload(dir + "/manifest.json");
+  if (m4_fragments && ([man[@"act_dtype"] isEqual:@"fp16"] || [man[@"requires"] containsObject:@"act_fp16"] ||
+                       [man[@"requires"] containsObject:@"w16"]))
+    mtl::die("Qwen4: the experimental M4 layout is not verified for FP16 activations or W16 weights");
   NSDictionary* cfg = man[@"config"];
   H = [cfg[@"hidden_size"] unsignedIntValue];
   HC = [cfg[@"hc_count"] unsignedIntValue];
@@ -375,6 +404,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     l.gs = [t[@"gs"] unsignedIntValue];
     l.experts = [t[@"experts"] unsignedIntValue];
     if (l.bits == 16) {
+      if (m4_fragments) mtl::die("Qwen4: the experimental M4 layout is not verified for W16 weights");
       l.s = l.w;
       l.soff = 0;
       if (l.gs == 0) l.gs = 32;
@@ -506,7 +536,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     vision = share->vision;
   } else if (!(getenv("DANKATTN_VISION") && atoi(getenv("DANKATTN_VISION")) == 0)) {
     auto v = std::make_shared<QVision>();
-    if (v->load(C, dir + "/vision")) {
+    if (v->load(C, dir + "/vision", m4_fragments)) {
       if (v->out_H != H) mtl::die("vision sub-pack: out_hidden_size != hidden_size");
       if (!v->mrope_interleaved || v->mrope_section[0] + v->mrope_section[1] + v->mrope_section[2] != rot / 2)
         mtl::die("vision sub-pack: only interleaved MRoPE with sections summing to rot / 2 is supported");
@@ -517,9 +547,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
 
   // kernels
   const std::string kdir = mtl::tree_root() + "/engine/kernels/";
-  std::string mm = mtl::slurp(kdir + "mm2.metal");
+  const std::string frag_define = m4_fragments ? "#define DANKATTN_M4_FRAGMENTS 1\n" : "";
+  std::string mm = frag_define + mtl::slurp(kdir + "mm2.metal");
   std::string ops = mtl::slurp(kdir + "ops.metal");
-  std::string at = mtl::slurp(kdir + "attn.metal");
+  std::string at = frag_define + mtl::slurp(kdir + "attn.metal");
   if (act_fp16) {
     mm = "#define ACT_FP16 1\n" + mm;
     ops = "#define ACT_FP16 1\n" + ops;
@@ -694,7 +725,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     k_attn_prefill = C.pipe(at, "attn_prefill_mma");
     k_attn_rows_pf = C.pipe(at, "attn_rows_pf_mma");
     k_attn_rows_pf2 = C.pipe(at, "attn_rows_pf2_mma");
-    k_attn_rows_pf4_tg = C.pipe(at, "attn_rows_pf4_tg_mma");
+    // PF4TG uses the direct cooperative layout. Use the remapped PF2/PF kernels on M4.
+    if (!m4_fragments) k_attn_rows_pf4_tg = C.pipe(at, "attn_rows_pf4_tg_mma");
   }
   lane_batch = !(getenv("DANKATTN_LANE_BATCH") && atoi(getenv("DANKATTN_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {
@@ -717,7 +749,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_gdn_scan = C.pipe(ops, "gdn_scan", gdn_defs);
   k_gdn_post = C.pipe(ops, "gdn_post", gdn_defs);
   if (attn_mma && dk == 128 && dv == 128 && MP >= 1024) {
-    std::string gc = mtl::slurp(kdir + "gdn_chunk.metal");
+    std::string gc = frag_define + mtl::slurp(kdir + "gdn_chunk.metal");
     k_gdn_chunk_wy = C.pipe(gc, "gdn_chunk_wy");
     k_gdn_chunk_recur = C.pipe(gc, "gdn_chunk_recur");
   }
