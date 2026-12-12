@@ -209,3 +209,35 @@ correct write as plain decode. No generated code runs in this check.
 python3 bench/memory_conflict.py "$URL" > "$RESULTS/$ARM.json"
 python3 bench/session_results.py "$RESULTS" --conflict
 ```
+
+## Confidence across files
+
+Use the serial setup and the signature patch above. Run a fresh server
+for each arm in the order below. The earlier frontend is necessary for
+the previous behavior because the confidence decision lives in Python.
+
+| Arm | Build and frontend | Settings |
+|---|---|---|
+| confidenceplain | Base engine, current frontend | --no-spec, transforms off |
+| confidenceprev | 5344538 | Transforms and memory on |
+| confidenceedit, confidenceedit2 | Current | Transforms and memory on |
+| confidenceprev2 | 5344538 | Transforms and memory on |
+
+```sh
+python3 bench/edit_confidence.py "$URL" > "$RESULTS/$ARM.json"
+python3 bench/edit_confidence.py --compare "$RESULTS"
+```
+
+The six requests supply a controlled tool history and time just the
+last write, including HTTP and prefill. They alternate JSON and SSE.
+They cover initial reuse, repeated agreement, one exception in 20 lines,
+a reversal, a lasting switch and recovery. The reversal and switch
+have identical earlier tool results and different user instructions.
+The cautious choice can cost time when the switch persists. Recovery
+needs one more acknowledged file. No generated code executes.
+
+The comparison requires the exact requested write including the newline
+flag, matching raw token signatures and client digests, and the expected
+decisions, counts and per-request proposal coverage. The supplied files
+are fixtures. Use the multi-file sessions above to measure complete
+agent loops.

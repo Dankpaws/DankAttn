@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from edit_replay import cases, response, stream_events, suite, valid
 from edit_results import report
 from edit_sessions import Repo, digest, git
+import edit_confidence
 import session_results
 from multifile import Project
 
@@ -117,6 +118,38 @@ class Replay(unittest.TestCase):
             (root / "x.json").write_text(json.dumps(rows))
             with self.assertRaises(ValueError):
                 session_results.multi(root, "x")
+
+    def test_confidence_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for arm in ("plain", "prev", "edit", "edit2", "prev2"):
+                base = root / ("confidence" + arm)
+                log, turns = ["dankattn: serving (test)"], []
+                for seed, (name, _, _, decision) in enumerate(edit_confidence.CASES, 600):
+                    state, hits, misses = decision
+                    if arm.startswith("edit"):
+                        log.append(f"EDIT_CONFIDENCE state={state} hits={hits} misses={misses}")
+                        if state != "paused":
+                            log.append("EDIT_MEMORY lines=20")
+                    if arm.startswith("prev") and name != "exception":
+                        log.append("EDIT_MEMORY lines=20")
+                    log.append(f"EDIT_IDS {seed} 5 {seed:064x}")
+                    turns.append(dict(name=name, seed=seed, tokens=4, seconds=1, sha256="a"*64, passed=True))
+                base.with_suffix(".log").write_text("\n".join(log))
+                base.with_suffix(".json").write_text(json.dumps(turns))
+            self.assertEqual(edit_confidence.compare(root)["confidenceedit"]["seconds"], 6)
+            for file, old, new in [
+                ("confidenceedit.log", "hits=19", "hits=20"),
+                ("confidenceedit2.log", "EDIT_IDS 604", "EDIT_MEMORY lines=20\nEDIT_IDS 604"),
+                ("confidenceprev2.json", '"passed": true', '"passed": false'),
+                ("confidenceedit.json", '"sha256": "a', '"sha256": "b'),
+            ]:
+                path = root / file
+                before = path.read_text()
+                path.write_text(before.replace(old, new, 1))
+                with self.subTest(file=file), self.assertRaises(ValueError):
+                    edit_confidence.compare(root)
+                path.write_text(before)
 
     def test_conflict_parity(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -93,14 +93,23 @@ another path with the same extension. It accepts the success messages
 `File updated.`, `File written successfully.` and `Wrote file successfully.`
 and can look past retries and passing `test` calls.
 
-The learner needs at least three aligned examples of the same line
-change and two matching lines in the new file. It can copy varying
-identifiers and numbers into new positions. Ambiguous changes, unmatched
-calls or an intervening user instruction leave the ordinary read draft
-in place. History is supplied by the client and may be wrong. The
-server keeps no shared migration cache. Only the proposed tokens change
-and the target still verifies them. Aggregate edit statistics include
-`EDIT_MEMORY lines=N` when the server proposes a migration.
+The first file needs three aligned examples of the same change. A rule
+can copy varying identifiers and numbers into new positions. At least
+two lines must match in the new file. The server replays up to three
+completed read/write pairs in order. On each later file, it compares
+the rule's proposed changes with the acknowledged write. Only lines the
+rule would change count. At least two must match exactly and at least
+80% must agree. A single exception among five changes can pass this
+test. A reversal pauses reuse, including any competing replacement,
+until a later write confirms it. An unrelated pattern with no matching
+lines can start independently.
+
+The score is reconstructed from client-supplied history, which may be
+wrong. There is no shared migration cache. Missing history or a new
+instruction resets confidence. A paused rule leaves the ordinary read
+draft intact. The target still verifies every proposal. With aggregate
+statistics on, `EDIT_CONFIDENCE` records the decision and latest hit and
+miss counts. `EDIT_MEMORY lines=N` counts proposed lines only.
 
 Qwen4 text replies without tool calls preserve leading and trailing
 whitespace in both streaming and non-streaming mode, independent of the
