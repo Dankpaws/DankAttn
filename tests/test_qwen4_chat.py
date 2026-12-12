@@ -56,6 +56,8 @@ class ReadDraft(unittest.TestCase):
         patch = dict(function=dict(parameters=dict(properties={"oldString": {}, "newString": {}})))
         write = dict(function=dict(parameters=dict(properties={"content": {}})))
         self.assertIsNone(draft_read(messages, [patch], 4096))
+        read = dict(function=dict(parameters=dict(properties={"filePath": {}})))
+        self.assertIsNone(draft_read(messages, [read, patch, {}], 4096))
         self.assertIsNone(draft_read(messages, [patch, write], 160))
         self.assertEqual(draft_read(messages, [patch, write], 4096), "x = 12345\n" * 200)
         self.assertIsNone(draft_read([dict(role="tool", content=text[:90])], [write], 64))

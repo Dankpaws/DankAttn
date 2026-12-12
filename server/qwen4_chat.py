@@ -129,16 +129,19 @@ def draft_read(messages, tools, budget):
     """
     if budget < 96:
         return None
-    if tools and all(_substring_tool(t) for t in tools):
+    fields = [_tool_fields(t) for t in tools or ()]
+    # A read or test tool can accompany a local edit. Give a whole-file
+    # writer precedence when the same request offers both kinds of edit.
+    if any({"oldString", "newString"} <= f for f in fields) and not any("content" in f for f in fields):
         return None
     return numbered_read(messages, limit=min(131072, 8 * budget))
 
 
-def _substring_tool(tool):
+def _tool_fields(tool):
     fn = tool.get("function") if isinstance(tool, dict) else None
     params = fn.get("parameters") if isinstance(fn, dict) else None
     props = params.get("properties") if isinstance(params, dict) else None
-    return isinstance(props, dict) and {"oldString", "newString"} <= props.keys() and "content" not in props
+    return props.keys() if isinstance(props, dict) else frozenset()
 
 
 def numbered_read(messages, *, limit=131072):
