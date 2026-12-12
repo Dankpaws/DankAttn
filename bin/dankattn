@@ -95,7 +95,7 @@ model_meta() {
       M_NAME="hy4"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-v4-h128-w6"
       M_PACK_DIRNAME="pack-v4-h128-w6"; family_meta hy4 ;;
     hy4-v3)
-      M_NAME="hy4"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3"
+      M_NAME="hy4-v3"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3"
       M_PACK_DIRNAME="pack-g64-gptq-v3"; family_meta hy4 ;;
     ernie55|ernie|ernie-5.5|ernie-5.5-flash)
       M_NAME="ernie55"; M_HF_REPO="Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32"
