@@ -234,6 +234,8 @@ struct Model {
   uint32_t core_start = 6, core_end = 18, num_passes = 3, gate_rank = 64;
   uint32_t eos = 200006, cap = 32768;
   uint32_t nsp_local = 8, nsp_global = 8;
+  uint32_t verify_kv_rows = 1, verify_kv_min = 65536;
+  id<MTLComputePipelineState> p_attn_verify_global = nil;
   bool big_gpu = false;
   uint32_t ring_extra = 0;  // INK_RING_SLACK: extra local-ring rows, so a lane can rewind MP + ring_extra tokens
   bool qrel_mma = true;  // INK_QREL_MMA: prefill rel_logits via matmul2d (ink_q_rel_prep + ink_q_rel_mma)

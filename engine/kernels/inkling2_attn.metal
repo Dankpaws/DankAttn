@@ -374,7 +374,10 @@ kernel void ink_attn_pf_mma(device const float* Q [[buffer(0)]],          // [M,
 
 // GQA G=3 Shared-KV Split-K Decode/Verify Attention (compile-time ATT_LOCAL / ATT_KV8, modulo-free ring).
 // Each TG handles 1 KV head x 3 Q heads -> 3x fewer KV cache DRAM reads, 100% bit-exact across M.
-// Grid: (M, nkv, n_splits), TG: 128 threads (4 simdgroups).
+// Grid: (ceil(M / ATT_QROWS), nkv, n_splits), TG: 128 threads (4 simdgroups).
+#ifndef ATT_QROWS
+#define ATT_QROWS 1
+#endif
 struct AttnDecArgs {
   uint M, nh, nkv, hd, rel_extent, pos0, cap, window, n_splits, fork_pos;
 };
@@ -396,6 +399,102 @@ kernel void ink_attn_split_gqa(device const float4* Q [[buffer(0)]],         // 
                                device const half* V_pref_sc [[buffer(15)]],
                                uint3 tg [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]]) {
+#if ATT_QROWS > 1
+  // Global verification only. Share each KV load across adjacent positions
+  // and all three query heads, but keep every row's own split boundaries.
+  constexpr uint R = ATT_QROWS;
+  const uint row0 = tg.x * R, kvh = tg.y, sp = tg.z;
+  const uint sg = tid >> 5, lane = tid & 31u, h0 = kvh * 3u;
+  const float scale = rsqrt(float(a.hd));
+  uint lo[R], hi[R];
+  float4 query[R][3], sum[R][3];
+  float mx[R][3], den[R][3];
+  uint end = 0;
+  #pragma unroll
+  for (uint r = 0; r < R; r++) {
+    const uint row = min(row0 + r, a.M - 1u);
+    const uint n = a.pos0 + row + 1u;
+    const uint chunk = (n + a.n_splits - 1u) / a.n_splits;
+    lo[r] = sp * chunk;
+    hi[r] = row0 + r < a.M ? min(n, lo[r] + chunk) : 0u;
+    end = max(end, hi[r]);
+    #pragma unroll
+    for (uint g = 0; g < 3; g++) {
+      query[r][g] = Q[(size_t(row) * a.nh + h0 + g) * 32u + lane] * scale;
+      sum[r][g] = float4(0.0f);
+      mx[r][g] = -1e30f;
+      den[r][g] = 0.0f;
+    }
+  }
+  // lo is nondecreasing. Walk the union with four strided streams, then
+  // rotate the partials back to match the original per-position SIMD order.
+  for (uint t = lo[0] + sg; t < end; t += 4u) {
+    // Only selected for non-forked, unwrapped global histories.
+    const size_t sc = size_t(t) * a.nkv + kvh, kv = sc * 32u + lane;
+#if ATT_KV8
+    const float4 key = float4(K_i8[kv]), val = float4(V_i8[kv]);
+    const float ksc = float(K_sc[sc]), vsc = float(V_sc[sc]);
+#else
+    const float4 key = float4(K_cache[kv]), val = float4(V_cache[kv]);
+#endif
+    #pragma unroll
+    for (uint r = 0; r < R; r++) {
+      if (t < lo[r] || t >= hi[r]) continue;
+      const uint dist = a.pos0 + row0 + r - t;
+      #pragma unroll
+      for (uint g = 0; g < 3; g++) {
+        float score = simd_sum(dot(query[r][g], key));
+#if ATT_KV8
+        score *= ksc;
+#endif
+        if (dist < a.rel_extent) score += rel_logits[(size_t(row0 + r) * a.nh + h0 + g) * a.rel_extent + dist];
+        const float mn = max(mx[r][g], score);
+        const float al = den[r][g] > 0.0f ? exp(mx[r][g] - mn) : 0.0f;
+        const float p = exp(score - mn);
+#if ATT_KV8
+        sum[r][g] = fma(p * vsc, val, sum[r][g] * al);
+#else
+        sum[r][g] = fma(p, val, sum[r][g] * al);
+#endif
+        den[r][g] = den[r][g] * al + p;
+        mx[r][g] = mn;
+      }
+    }
+  }
+  threadgroup float sm_m[R * 3][4], sm_l[R * 3][4];
+  threadgroup float4 sm_o[R * 3][4][32];
+  #pragma unroll
+  for (uint r = 0; r < R; r++) {
+    const uint slot = (lo[0] + sg - lo[r]) & 3u;
+    #pragma unroll
+    for (uint g = 0; g < 3; g++) {
+      const uint h = 3u * r + g;
+      if (lane == 0) { sm_m[h][slot] = mx[r][g]; sm_l[h][slot] = den[r][g]; }
+      sm_o[h][slot][lane] = sum[r][g];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint h = sg; h < R * 3u; h += 4u) {
+    const uint row = row0 + h / 3u;
+    if (row >= a.M) break;
+    float fm = -1e30f, fl = 0.0f;
+    float4 fo = float4(0.0f);
+    for (uint s = 0; s < 4u; s++) {
+      const float sl = sm_l[h][s];
+      if (sl <= 0.0f) continue;
+      const float smv = sm_m[h][s];
+      const float mn = max(fm, smv);
+      const float a0 = (fl > 0.0f) ? exp(fm - mn) : 0.0f;
+      const float a1 = exp(smv - mn);
+      fo = fo * a0 + sm_o[h][s][lane] * a1;
+      fl = fl * a0 + sl * a1;
+      fm = mn;
+    }
+    device float* dst = part_out + ((size_t(row) * a.nh + h0 + h % 3u) * a.n_splits + sp) * 130u;
+    if (lane == 0u) { dst[0] = fm; dst[1] = fl; }
+    ((device float4*)(dst + 2u))[lane] = fo;
+  }
+#else
   const uint row = tg.x, kvh = tg.y, sp = tg.z;
   const uint sg = tid >> 5, lane = tid & 31u;
   const uint h0 = kvh * 3u;
@@ -596,6 +695,7 @@ kernel void ink_attn_split_gqa(device const float4* Q [[buffer(0)]],         // 
     if (lane == 0u) { dst[0] = fm; dst[1] = fl; }
     ((device float4*)(dst + 2u))[lane] = fo;
   }
+#endif
 }
 
 // ============================================================================

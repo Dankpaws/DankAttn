@@ -123,6 +123,10 @@ are CLI runs on short test prompts, not yet protocol runs.
 On Qwen4-35B-A3B, Inkling-2-Mini and Hy4-flash, the speculation column produces the same output as
 the plain one. That's the point. ERNIE-5.5 doesn't meet that yet: see its notes for why and `E5_EXACT`.
 
+## Inkling 2 Mini global attention
+
+On M5 Ultra with KV8, global verification can share key/value reads across two positions. `INK_VERIFY_KV_ROWS=1` disables pairing and `INK_VERIFY_KV_MIN` sets the minimum prefix length. See [paired verification](docs/inkling-verify.md) for the benchmark and eligibility checks.
+
 ## Going deeper
 
 - [Qwen4-35B-A3B](qwen4/HF_MODEL_CARD.md): pack layout, quality, speculation, flags
