@@ -6,16 +6,16 @@
 #   - Without one, it gates the branch picked in "Use workflow from".
 # The workflow definition always comes from the branch you run it from, never from the PR.
 name: studio-gate
-run-name: ${{ (inputs.benchmark == 'quick' || inputs.benchmark == 'full') && format('Studio W4 + Prime benchmark ({0})', inputs.benchmark) || 'studio-gate' }}
+run-name: ${{ (inputs.benchmark == 'quick' || inputs.benchmark == 'full' || inputs.benchmark == 'w4') && format('Studio pack benchmark ({0})', inputs.benchmark) || 'studio-gate' }}
 on:
   workflow_dispatch:
     inputs:
       benchmark:
-        description: "Branch only. quick/full run W4 and Prime timings instead of the release gate"
+        description: "Branch only. quick/full time both packs. w4 runs W4 alone. off runs the release gate"
         required: false
         default: "off"
         type: choice
-        options: ["off", quick, full]
+        options: ["off", quick, full, w4]
       pr:
         description: "Pull request number to gate (empty: gate the branch picked above)"
         required: false
@@ -104,13 +104,14 @@ jobs:
           WANT: ${{ needs.preflight.outputs.merge_sha }}
         run: |
           [ "$(git rev-parse HEAD)" = "$WANT" ] || { echo "::error::the PR changed after this run started; run it again"; exit 1; }
-      - name: Run W4 and Prime benchmark
-        if: inputs.benchmark == 'quick' || inputs.benchmark == 'full'
+      - name: Run pack benchmark
+        if: inputs.benchmark == 'quick' || inputs.benchmark == 'full' || inputs.benchmark == 'w4'
         env:
           BENCHMARK: ${{ inputs.benchmark }}
+          PRIME_PACK: ${{ vars.PRIME_PACK }}
         run: sh tests/gate_studio.sh "$BENCHMARK"
       - name: Run Studio Gate
-        if: inputs.benchmark != 'quick' && inputs.benchmark != 'full'
+        if: inputs.benchmark != 'quick' && inputs.benchmark != 'full' && inputs.benchmark != 'w4'
         env:
           BUILD_TARGET: ${{ inputs.build_target || 'all' }}
           PTEST_STRICT: ${{ inputs.strict_ptest && '1' || '0' }}
