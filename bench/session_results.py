@@ -6,14 +6,12 @@ import re
 import sys
 
 
-def read(root, arm):
-    rows = json.loads((root / (arm + ".json")).read_text())
+def signatures(root, arm, turns):
     log = (root / (arm + ".log")).read_text()
     if log.count("dankattn: serving (") != 1 or "exactness broken" in log:
         raise ValueError(f"{arm} server restarted or verification failed")
     log = log.split("dankattn: serving (", 1)[1]  # discard engine warm-up
     ids = re.findall(r"^EDIT_IDS (\d+) (\d+) ([a-f0-9]{64})$", log, re.M)
-    turns = [turn for row in rows for turn in row["turns"]]
     if len(ids) != len(turns) or len({t["seed"] for t in turns}) != len(turns):
         raise ValueError(f"{arm} invalid turn count or seeds")
     for turn, (seed, n, sha) in zip(turns, ids, strict=True):
@@ -21,6 +19,13 @@ def read(root, arm):
                 or not 0 < turn.pop("seconds") < math.inf or not re.fullmatch("[a-f0-9]{64}", turn["sha256"])):
             raise ValueError(f"{arm} invalid turn {seed}")
         turn["raw"] = [int(n), sha]
+    return log
+
+
+def read(root, arm):
+    rows = json.loads((root / (arm + ".json")).read_text())
+    turns = [turn for row in rows for turn in row["turns"]]
+    log = signatures(root, arm, turns)
     if [row["task"] for row in rows] != ["parser", "wrap", "options"]:
         raise ValueError(f"{arm} missing task")
     metrics = dict(seconds=0, tokens=sum(t["tokens"] for t in turns), turns=len(turns), tasks={})
@@ -54,5 +59,60 @@ def compare(root):
     return result
 
 
+def multi(root, arm):
+    import tempfile
+    from multifile import Project, digest
+    rows = json.loads((root / (arm + ".json")).read_text())
+    turns = [t for row in rows for stage in row["stages"] for t in stage["turns"]]
+    log = signatures(root, arm, turns)
+    metrics = dict(seconds=0, tokens=sum(t["tokens"] for t in turns), turns=len(turns), stages={})
+    if [row["task"] for row in rows] != ["contacts", "ledger"]:
+        raise ValueError(f"{arm} missing project")
+    for row in rows:
+        task = row["task"]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Project(Path(tmp), task)
+        for stage, target in enumerate(repo.targets):
+            result = row["stages"][stage]
+            expected = repo.files if stage else repo.files[:2]
+            events = result["events"]
+            calls = [name for turn in result["turns"] for name in turn["calls"]]
+            op = "edit" if stage else "write"
+            seconds = result.pop("seconds")
+            if (not 0 < seconds < math.inf or not result["passed"] or calls[-1:] != ["test"]
+                    or "read" not in calls or result["turns"][-1]["finish"] != "stop"
+                    or [name for name, _ in events] != calls or not result["diff"].startswith("diff --git ")
+                    or any([op, path] not in events for path in expected)
+                    or sorted(expected) != result["files"]
+                    or result["hashes"] != [digest(t.encode()) for t in target]):
+                raise ValueError(f"{arm} failed {task} stage {stage}")
+            metrics["seconds"] += seconds
+            metrics["stages"][task+str(stage)] = dict(seconds=seconds, calls=calls)
+        if len(row["stages"]) != 2:
+            raise ValueError(f"{arm} unexpected stage count")
+    if "edit" in arm or "prev" in arm:
+        stats = re.findall(r"^EDIT_STATS .*? accepted=(\d+) ", log, re.M)
+        if len(stats) != len(turns):
+            raise ValueError(f"{arm} missing transform statistics")
+        metrics["accepted"] = list(map(int, stats))
+    if "edit" in arm:
+        locks = re.findall(r"^EDIT_RUN relocked=(\d+) ", log, re.M)
+        if len(locks) != len(turns):
+            raise ValueError(f"{arm} missing alignment statistics")
+        metrics["relocked"] = list(map(int, locks))
+    return rows, metrics
+
+
+def compare_multi(root):
+    result = {}
+    plain, result["multiplain"] = multi(root, "multiplain")
+    for arm in ("multistock", "multiprev", "multiedit", "multiedit2", "multiprev2", "multistock2"):
+        rows, result[arm] = multi(root, arm)
+        if rows != plain:
+            raise ValueError(f"{arm} differs from plain decode")
+    return result
+
+
 if __name__ == "__main__":
-    print(json.dumps(compare(Path(sys.argv[1])), indent=2))
+    check = compare_multi if "--multi" in sys.argv[2:] else compare
+    print(json.dumps(check(Path(sys.argv[1])), indent=2))

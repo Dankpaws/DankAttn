@@ -403,6 +403,24 @@ static void test_compound_edit() {
   assert(wide.offsets == Tokens({1,1,1,1,1,1,6,7}));
   assert(wide.replaced == std::vector<uint8_t>({1,1,1,0,0,1,0}));
   assert(edits.propose({4,20,21,1,0,0,22,6}, 1, 20, 100, stop).changed);
+  // A budget cut inside any width must not consume the rest of the
+  // source. Every prefix has a corresponding source cursor.
+  for (unsigned width = 1; width <= 3; ++width) {
+    Tokens source{4,20,21}, expected{30,31,21};
+    for (unsigned i = 0; i < width; ++i) {
+      source.push_back(40+i);
+      expected.push_back(40+i);
+    }
+    source.insert(source.end(), {22,6});
+    expected.insert(expected.end(), {32,6});
+    for (size_t limit = 0; limit <= expected.size(); ++limit) {
+      auto cut = edits.propose(source, 1, limit, 100, stop, true);
+      assert(cut.tokens == Tokens(expected.begin(), expected.begin() + limit));
+      assert(cut.replaced.size() == limit && cut.offsets.size() == limit + 1);
+      assert(cut.offsets.back() == (limit + 1 < expected.size() ? 1 : limit));
+      assert(cut.replacements == (limit + 1 >= expected.size()));
+    }
+  }
   for (auto bad : {Tokens{4,20,21,3,99,22,6}, Tokens{4,20,21,3,FlatNgramIndex::SENTINEL,22,6},
                    Tokens{4,20,21,1,0,0,0,22,6}, Tokens{4,20,21,1,0,22}}) {
     assert(!edits.propose(bad, 1, 20, 100, stop).changed);

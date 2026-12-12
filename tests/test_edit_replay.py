@@ -7,7 +7,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from edit_replay import cases, response, stream_events, suite, valid
 from edit_results import report
-from edit_sessions import Repo, git
+from edit_sessions import Repo, digest, git
 import session_results
 from multifile import Project
 
@@ -82,6 +82,37 @@ class Replay(unittest.TestCase):
                 repo.invoke("edit", dict(filePath="policy.py", oldString="PREFIX =", newString="OTHER ="))
                 self.assertFalse(repo.tested)
                 self.assertFalse(repo.check())
+
+    def test_multifile_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows, log = [], ["dankattn: serving (cap 32768 tokens)"]
+            seed = 400
+            for task in ("contacts", "ledger"):
+                project = root / task
+                project.mkdir()
+                repo = Project(project, task)
+                stages = []
+                for stage, target in enumerate(repo.targets):
+                    paths = repo.files if stage else repo.files[:2]
+                    events = [["read", paths[0]]]
+                    events += [["edit" if stage else "write", p] for p in paths] + [["test", ""]]
+                    turns = []
+                    for name in [name for name, _ in events] + [None]:
+                        turns.append(dict(seed=seed, tokens=3, seconds=.1, sha256=f"{seed:064x}",
+                                          calls=[name] if name else [], finish="tool_calls" if name else "stop"))
+                        log.append(f"EDIT_IDS {seed} 4 {seed:064x}")
+                        seed += 1
+                    stages.append(dict(seconds=1, turns=turns, events=events, passed=True, files=sorted(paths),
+                                       hashes=[digest(s.encode()) for s in target], diff="diff --git a/f b/f"))
+                rows.append(dict(task=task, stages=stages))
+            (root / "x.log").write_text("\n".join(log))
+            (root / "x.json").write_text(json.dumps(rows))
+            self.assertEqual(session_results.multi(root, "x")[1]["turns"], len(log)-1)
+            rows[1]["stages"][1]["hashes"][0] = "0"*64
+            (root / "x.json").write_text(json.dumps(rows))
+            with self.assertRaises(ValueError):
+                session_results.multi(root, "x")
 
     def test_session_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
