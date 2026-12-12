@@ -1,5 +1,6 @@
 // Shared pack, weight-descriptor, mmap, JSON, and host-clock primitives for DankAttn engines.
 #pragma once
+#include "pack_identity.h"
 #include "../mtl.h"
 #import <Foundation/Foundation.h>
 #include <cstdint>
@@ -32,9 +33,10 @@ struct Raw {
 };
 
 // Load and parse a JSON file into an NSDictionary.
-inline NSDictionary* jload(const std::string& p) {
+inline NSDictionary* jload(const std::string& p, PackIdentity* identity = nullptr) {
   NSData* d = [NSData dataWithContentsOfFile:@(p.c_str())];
   if (!d) mtl::die(("read " + p).c_str());
+  if (identity) identity->manifest(d.bytes, d.length);
   NSError* e = nil;
   NSDictionary* j = [NSJSONSerialization JSONObjectWithData:d options:0 error:&e];
   if (!j) mtl::die(("parse " + p).c_str(), e);
@@ -64,7 +66,7 @@ inline NSDictionary* parse_json(const std::string& s) {
 
 // Memory-map a pack file into a zero-copy MTLBuffer (page-aligned, munmap on dealloc).
 inline id<MTLBuffer> mmap_file(id<MTLDevice> dev, const std::string& path, size_t& out_bytes,
-                               int map_flags = MAP_PRIVATE) {
+                               int map_flags = MAP_PRIVATE, PackIdentity* identity = nullptr) {
   int fd = open(path.c_str(), O_RDONLY);
   if (fd < 0) mtl::die(("open " + path).c_str());
   struct stat st;
@@ -72,6 +74,7 @@ inline id<MTLBuffer> mmap_file(id<MTLDevice> dev, const std::string& path, size_
     close(fd);
     mtl::die(("stat " + path).c_str());
   }
+  if (identity) identity->shard(st);
   const size_t sz = size_t(st.st_size);
   if (sz == 0) {
     close(fd);

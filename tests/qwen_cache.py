@@ -1,0 +1,73 @@
+"""Run from a built DankAttn checkout. Supply two same-shape Qwen4 packs with different weights."""
+import io, os, struct, subprocess, sys, tempfile
+from pathlib import Path
+
+def run(label, pack, cache, count, warm=False):
+    def packet(rid, n):
+        prompt = Path("tests/data/ids8k.bin").read_bytes()[:4*n]
+        return (struct.pack("<III", 0x5355504F, rid, n) + prompt
+                + struct.pack("<IIIffIQI", 1, 136, 0, 0., 1., 0, 42, 3))
+    data = (packet(2, 4096) if warm else b"") + packet(1, count)
+    env = {k:v for k,v in os.environ.items() if not k.startswith(("DANKATTN_", "OPUS_"))}
+    env.update(DANKATTN_PCACHE=cache,DANKATTN_WARM="0",DANKATTN_KV8="1",DANKATTN_CKPT_KEEP="0")
+    p = subprocess.run([os.getenv("REVIEW_ENGINE","build/dankattn"),pack,"serve","8192"],input=data,env=env,capture_output=True,timeout=240)
+    if p.returncode:
+        raise RuntimeError(p.stderr.decode(errors="replace")[-1000:])
+    for line in p.stderr.decode(errors="replace").splitlines():
+        if "pcache" in line: print(line)
+    f = io.BytesIO(p.stdout)
+    def read(fmt): return struct.unpack(fmt,f.read(struct.calcsize(fmt)))
+    assert read("<II") == (0,0xFFFFFFFD)
+    lp = []
+    tokens = []
+    while True:
+        rid,tag = read("<II")
+        assert rid == 1 or (warm and rid == 2)
+        if tag==0xffffffff:
+            reused,n,gen,*_ = read("<6I2f")
+            if rid == 2:
+                lp.clear()
+                tokens.clear()
+                continue
+            assert n == count and tokens and lp
+            print(label, "prompt", n, "reused", reused, "output", tokens, "scores", lp,flush=True)
+            return reused,lp
+        elif tag==0xfffffffb:
+            t,l,m=read("<IfI")
+            lp.append((t,l,[read("<If") for _ in range(m)]))
+        elif tag==0xfffffff8: read("<III")
+        elif tag==0xfffffffe: raise RuntimeError(f.read(read("<I")[0]))
+        else: tokens.append(tag)
+
+if __name__ == "__main__":
+    # python tests/qwen_cache.py W4_PACK E8_PACK (same model dimensions)
+    import json
+    a, b = map(Path, sys.argv[1:])
+    with tempfile.TemporaryDirectory() as root:
+        cache = os.path.join(root, "shared")
+        cold, reference = run("fresh", b, "0", 4097)
+        assert cold == 0
+        run("W4 save", a, cache, 4096)
+        assert list(Path(cache).rglob("*.q4p")), "no prefix saved"
+        # Switch between packs in the same directory and then replace one
+        # mapped shard at the same path. Use APFS clonefile to avoid a full copy.
+        alias = Path(root) / "pack"
+        alias.mkdir()
+        for f in b.iterdir():
+            (alias / f.name).symlink_to(f.resolve())
+        reused, lp = run("different weights", alias, cache, 4097)
+        assert reused == 0 and lp == reference
+        reused, resident = run("resident", alias, "0", 4097, warm=True)
+        assert reused == 4096
+        same = os.path.join(root, "same")
+        run("E8 save", alias, same, 4096)
+        import shutil
+        replacement = os.path.join(root, "replacement")
+        shutil.copytree(same, replacement)  # keep a 4096-token candidate before LRU pruning
+        reused, lp = run("same weights", alias, same, 4097)
+        assert reused == 4096 and lp == resident
+        shard = json.loads((b / "manifest.json").read_text())["files"][0]
+        (alias / shard).unlink()
+        subprocess.run(["cp", "-c", str(b / shard), str(alias / shard)], check=True)
+        reused, lp = run("replaced shard", alias, replacement, 4097)
+        assert reused == 0 and lp == reference

@@ -74,11 +74,13 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
     });
     if (!cfg.pcache_set || cfg.pcache_dir.empty() || cfg.pcache_dir == "0") return;
     fp = m.prefix_fingerprint();
-    AsyncCache::init("dankattn", ".q4p", cfg.pcache_dir,
+    char suffix[32];
+    snprintf(suffix, sizeof suffix, "-%016llx.q4p", (unsigned long long)fp);
+    AsyncCache::init("dankattn", suffix, cfg.pcache_dir,
                      size_t(cfg.pcache_gb * 1e9), size_t(cfg.pcache_free_gb * 1e9),
                      PC_MIN, PC_GAIN,
-                     [this](const std::string& p, Entry& en) {
-                       if (!qwen::Model::read_prefix_header(p, fp, en.toks, &en.bytes)) return false;
+                     [this, &m](const std::string& p, Entry& en) {
+                       if (!m.read_prefix_header(p, fp, en.toks, &en.bytes)) return false;
                        en.floor = uint32_t(en.toks.size());
                        return true;
                      });
