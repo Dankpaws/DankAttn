@@ -394,7 +394,7 @@ install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_k
 _gids = itertools.count(1)
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: 1 + SIDE_LANES, render, _CommonTokShim(),
-    extra_model_fields={"capabilities": {"synchronized_start": SIDE_LANES > 0, "max_group": 1 + SIDE_LANES, "vision": False, "parallel_2d": True}},
+    extra_model_fields={"capabilities": {"synchronized_start": SIDE_LANES > 0, "max_group": 1 + SIDE_LANES, "vision": False, "parallel_2d": SIDE_LANES > 0}},
 )
 def _ernie_encode_2d(body):
     rendered = render(body)
@@ -470,7 +470,7 @@ async def chat(request: Request):
                     eng, tok, {} if tool_dfa is not None else rf,
                     tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE,
                     allow_ff=(top_lp is None), masker=masker,
-                    dfa=tool_dfa.clone() if tool_dfa is not None else None,
+                    dfa=tool_dfa,
                 )
                 if need_constrained else None
             )
@@ -504,6 +504,12 @@ async def chat(request: Request):
                 cdrv.start(eid)
             sp = ErnieTokenSplitter(tok, thinking, use_tools)
             lanes.append((eid, q, sp))
+    except asyncio.CancelledError:
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
+        raise
     except Unavailable as e:
         for c in cdrvs:
             c.close()

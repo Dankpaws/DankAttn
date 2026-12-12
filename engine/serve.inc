@@ -40,6 +40,7 @@
 #include "core/config.h"
 #include "core/pcache.h"
 #include "core/scheduler.h"
+#include "core/qwen_plan.h"
 
 namespace serve {
 
@@ -273,9 +274,13 @@ static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint3
 // One implementation for both slot and pool. A forced span can overwrite the
 // shared logits. Only save later rows when a jump actually occurs.
 template<class Emit>
-static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok, Emit emit,
+static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok, Emit emit, std::deque<uint32_t>& force,
                         size_t pending_bytes = 0, uint32_t selected = UINT32_MAX, double* verify_ms = nullptr) {
-  if (observe_only(q) && selected == UINT32_MAX)
+  // Select the forced token on this row to retain logprobs and penalty counts.
+  if (!force.empty()) {
+    selected = force.front();
+    force.pop_front();
+  } else if (observe_only(q) && selected == UINT32_MAX)
     selected = static_cast<const uint32_t*>(m.amax_i.contents)[off / row_stride(m)];
   std::vector<uint8_t> pending;
   auto* next = static_cast<uint8_t*>(m.logits.contents) + off + row_stride(m);
@@ -302,6 +307,8 @@ static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok,
 uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecStats& st, bool& length) {
   const auto tp = std::chrono::steady_clock::now();
   st.reused = resume_to(m, {q.ids.begin(), q.ids.end() - 1});
+  Think th(q);
+  std::deque<uint32_t> force;
   size_t off = prefill_full(m, q, {q.ids.begin() + m.pos, q.ids.end()}, st);
   st.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
   uint32_t n = 0;
@@ -321,10 +328,11 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
   double ms = 0;
   for (;;) {
     uint32_t tok = 0;
-    if (!sample_full(m, q, off, tok, emit, 0, UINT32_MAX, &st.verify_ms)) break;
+    if (!sample_full(m, q, off, tok, emit, force, 0, UINT32_MAX, &st.verify_ms)) break;
     const bool stop = emit(tok);
     flush();
     if (stop) break;
+    if (th.spent(tok)) force.assign(q.force.begin(), q.force.end());
     m.step({tok}, &ms);
     st.verify_ms += ms;
     off = 0;
@@ -428,7 +436,10 @@ struct Server {
     for (auto& r : runs) if (r->lane == k) return true;
     return false;
   }
-  bool fits_lane(const Req& q) const { return q.ids.size() + 9 + lane_min_out <= lanes[0]->cap; }
+  bool fits_lane(const Req& q) const {
+    const auto plan = dankattn::plan::make(q, slots[0]->cap);
+    return plan.fits_lane(q.ids.size(), lanes[0]->cap, lane_min_out);
+  }
   // the idle lane holding this request's conversation (longest shared prefix), or -1
   int lane_of(const Req& q) const {
     int best = -1;
@@ -468,7 +479,7 @@ struct Server {
   bool emit(Run& r) {
     if (!r.force.empty()) { r.x = r.force.front(); r.force.pop_front(); }
     put(r.q->rid, r.x);
-    if (r.th.spent(r.x)) r.force.assign(r.q->force.begin(), r.q->force.end());
+    if (!is_stop(r, r.x) && r.th.spent(r.x)) r.force.assign(r.q->force.begin(), r.q->force.end());
     const bool stop = r.force.empty() && (r.x == lanes[0]->eos ||
                       std::find(r.q->stops.begin(), r.q->stops.end(), r.x) != r.q->stops.end());
     if (!stop && r.guard.push(r.x, loop_guard_lim)) { r.looped = true; r.n++; return false; }
@@ -557,7 +568,7 @@ struct Server {
         for (uint32_t t : o) {  // the cut guarantees an ending token is the round's last
           r.x = t;
           put(r.q->rid, t);
-          if (r.th.spent(t)) r.force.assign(r.q->force.begin(), r.q->force.end());
+          if (!is_stop(r, t) && r.th.spent(t)) r.force.assign(r.q->force.begin(), r.q->force.end());
           const bool stop = r.force.empty() && is_stop(r, t);
           if (!stop && r.guard.push(t, loop_guard_lim)) { r.looped = true; r.n++; on = false; break; }
           if (stop || ++r.n >= r.max_new || r.q->cancel) on = false;
@@ -579,7 +590,7 @@ struct Server {
     auto r = std::make_unique<Run>(q);
     r->lane = k;
     if (q->ids.empty() || !q->max_new) { error(*q, "empty prompt or max_tokens 0"); forget(q->rid); return; }
-    r->max_new = std::min<uint32_t>(q->max_new, uint32_t(lanes[k]->cap - q->ids.size() - 8));
+    r->max_new = dankattn::plan::make(*q, lanes[k]->cap).output;
     qwen::Model& m = *lanes[k];
     set_sampling(m, *q);
     qwen::SpecStats st;
@@ -665,7 +676,7 @@ struct Server {
       return r.n >= r.max_new || m.pos + 2 >= m.cap;
     };
     uint32_t tok = 0;
-    const bool sampled = sample_full(m, *r.q, logits_off, tok, emit_e, pending_bytes, selected);
+    const bool sampled = sample_full(m, *r.q, logits_off, tok, emit_e, r.force, pending_bytes, selected);
     if (!sampled) {
       std::lock_guard<std::mutex> g(out_mu);
       flush();
@@ -673,6 +684,7 @@ struct Server {
     }
     r.x = tok;
     const bool stop = emit_e(tok);
+    if (!stop && r.th.spent(tok)) r.force.assign(r.q->force.begin(), r.q->force.end());
     {
       std::lock_guard<std::mutex> g(out_mu);
       flush();
@@ -811,7 +823,7 @@ struct Server {
     int k = -1;
     for (uint32_t i = 0; i < lanes.size(); i++)
       if (!lane_busy(i) && (k < 0 || lane_used[i] < lane_used[size_t(k)])) k = int(i);
-    if (k < 0 || P + 9 + lane_min_out > lanes[0]->cap) return false;
+    if (k < 0 || !fits_lane(q) || P + 9 + lane_min_out > lanes[0]->cap) return false;
     qwen::Model& L = *lanes[size_t(k)];
     const auto tf = std::chrono::steady_clock::now();
     L.fork_from(m);
@@ -820,7 +832,7 @@ struct Server {
     L.lp_full = false;
     auto r = std::make_unique<Run>(qp);
     r->lane = uint32_t(k);
-    r->max_new = std::min<uint32_t>(max_new, uint32_t(L.cap - q.ids.size() - 8));
+    r->max_new = max_new;
     r->n = n;
     r->th = th;
     r->guard = guard;
@@ -934,7 +946,8 @@ struct Server {
     dankattn::sched::LoopGuard guard;
     bool looped = false;
     try {
-    if (needs_full_sampler(q) && exact_spec && (q.flags & 1) && m.has_df2) {
+    // Closing a thinking block is a committed token sequence, outside the draft.
+    if (needs_full_sampler(q) && !(q.flags & 4u) && exact_spec && (q.flags & 1) && m.has_df2) {
       ServeHook hook(inbox_state(), q, m);
       m.exact_hook = &hook;
       const uint32_t n = m.generate(q.ids, max_new, true, [&](uint32_t t) {
@@ -966,14 +979,14 @@ struct Server {
     auto cb1 = [&](uint32_t t) {
       say(t);
       said.push_back(t);
+      if (q.cancel || dankattn::sched::is_stop_token(m.eos, q, t)) return false;
       if (th.spent(t)) { spent = true; return false; }
-      if (q.cancel || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end()) return false;
       if (guard.push(t, loop_guard_lim)) { looped = true; return false; }
       return true;
     };
     // while lanes run, the yield hook may ask generate() to stop at a round boundary (handoff_now): the request then
     // moves to a lane, or, when that is not possible after all, continues here from what the slot holds
-    slot_m = (qp && handoff && pool && !lanes.empty() && (q.flags & 1) && q.imgs.empty()) ? &m : nullptr;
+    slot_m = (qp && handoff && pool && !lanes.empty() && fits_lane(q) && (q.flags & 1) && q.imgs.empty()) ? &m : nullptr;
     struct SlotOff { Server& s; qwen::Model& m; ~SlotOff() { s.slot_m = nullptr; m.handoff_now = false; } } slot_off{*this, m};
     uint32_t n = m.generate(q.ids, max_new, q.flags & 1, cb1, &st);
     while (m.handoff_now) {
@@ -992,7 +1005,13 @@ struct Server {
     // what the slot holds, so nothing is prefilled again). generate does not count the token its
     // callback refused, so count what was emitted.
     if (spent) n = uint32_t(said.size());
-    if (spent && !q.cancel && !looped && n + q.force.size() < max_new) {
+    if (spent && !q.cancel && !looped && n < max_new && q.force.size() >= max_new - n) {
+      for (uint32_t t : q.force) {
+        if (n >= max_new || q.cancel) break;
+        say(t);
+        ++n;
+      }
+    } else if (spent && !q.cancel && !looped && n + q.force.size() < max_new) {
       std::vector<uint32_t> p2 = q.ids;
       p2.insert(p2.end(), said.begin(), said.end());
       p2.insert(p2.end(), q.force.begin(), q.force.end());
@@ -1044,13 +1063,14 @@ struct Server {
     std::vector<uint32_t> max_new(N);
     for (uint32_t k = 0; k < N; k++) {
       const Req& q = *g[k];
+      if (q.grp1 != N || q.grp2 != k) { refuse("inconsistent group size or duplicate index"); return; }
       if (q.ids.empty() || !q.max_new) { refuse("member " + std::to_string(k) + " has an empty prompt or max_tokens 0"); return; }
       if (q.ids.size() + 9 > cap) {
         refuse("member " + std::to_string(k) + " prompt of " + std::to_string(q.ids.size()) +
                " tokens exceeds the lane capacity of " + std::to_string(cap) + " (DANKATTN_LANE_CAP)");
         return;
       }
-      max_new[k] = std::min<uint32_t>(q.max_new, uint32_t(cap - q.ids.size() - 8));
+      max_new[k] = dankattn::plan::make(q, cap).output;
     }
     for (auto& q : g)
       if (!q->imgs.empty()) { refuse("images in fanout groups are not supported (send them as a lone request)"); return; }
@@ -1108,7 +1128,7 @@ struct Server {
     auto emit = [&](uint32_t k) {  // x[k] is lane k's next token
       if (!force[k].empty()) { x[k] = force[k].front(); force[k].pop_front(); }
       put(g[k]->rid, x[k]);
-      if (th[k].spent(x[k])) force[k].assign(g[k]->force.begin(), g[k]->force.end());
+      if (!stop_tok(k, x[k]) && th[k].spent(x[k])) force[k].assign(g[k]->force.begin(), g[k]->force.end());
       const bool stop = force[k].empty() && stop_tok(k, x[k]);
       if (!stop && guards[k].push(x[k], loop_guard_lim)) { looped[k] = true; n[k]++; on[k] = false; return; }
       if (stop || ++n[k] >= max_new[k] || g[k]->cancel) on[k] = false;
@@ -1156,7 +1176,7 @@ struct Server {
             for (uint32_t t : out[k]) {
               x[k] = t;
               put(g[k]->rid, t);
-              if (th[k].spent(t)) force[k].assign(g[k]->force.begin(), g[k]->force.end());
+              if (!stop_tok(k, t) && th[k].spent(t)) force[k].assign(g[k]->force.begin(), g[k]->force.end());
               const bool stop = force[k].empty() && stop_tok(k, t);
               if (!stop && guards[k].push(t, loop_guard_lim)) { looped[k] = true; n[k]++; on[k] = false; break; }
               if (stop || ++n[k] >= max_new[k] || g[k]->cancel) on[k] = false;
@@ -1197,17 +1217,48 @@ struct Server {
             total / std::max(1e-9, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()));
   }
 
+  using Pending = std::map<uint32_t, std::vector<ReqP>>;
+
+  // A group's queue time begins when its last member arrives. A complete group
+  // must not expire while draining earlier lane work. One ordering for both modes.
+  static Pending::iterator ready_group(Pending& pending) {
+    return dankattn::plan::oldest_ready(pending);
+  }
+
+  void expire_groups(Pending& pending) {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = pending.begin(); it != pending.end();) {
+      auto& members = it->second;
+      const bool incomplete = members.size() < members.front()->grp1;
+      const bool expired = incomplete && std::chrono::duration<double>(now - members.front()->arrived).count() > group_wait_s;
+      const bool gone = std::any_of(members.begin(), members.end(), [](auto& q) { return q->cancel.load(); });
+      if (!expired && !gone) { ++it; continue; }
+      for (auto& q : members) {
+        error(*q, "group " + std::to_string(q->grp0) + (gone ? ": member cancelled" : ": timed out awaiting members"));
+        forget(q->rid);
+      }
+      it = pending.erase(it);
+    }
+  }
+
+  void dispatch_group(Pending& pending, Pending::iterator it) {
+    auto grp = std::move(it->second);
+    pending.erase(it);
+    group(grp);
+    for (auto& q : grp) forget(q->rid);
+  }
+
   void run_pool() {
     auto& in = inbox_state();
     std::deque<ReqP> slot_q, lane_q;
-    std::map<uint32_t, std::vector<ReqP>> pending;  // group id -> members so far
+    Pending pending;
     auto drop = [](const ReqP& q) { end(*q, 0, 0, 0, 0, 0, 0); forget(q->rid); };
     for (;;) {
       std::vector<ReqP> fresh;
       Refused refused;
       {
         std::unique_lock<std::mutex> lk(in.mu);
-        const bool busy = !runs.empty() || !slot_q.empty() || !lane_q.empty();
+        const bool busy = !runs.empty() || !slot_q.empty() || !lane_q.empty() || ready_group(pending) != pending.end();
         if (in.queue.empty() && !busy && !in.closed) in.cv.wait_for(lk, std::chrono::seconds(pending.empty() ? 3600 : 1));
         if (in.closed && in.queue.empty() && !busy) break;
         for (auto& q : in.queue) {
@@ -1224,29 +1275,29 @@ struct Server {
         if (q->cancel) { drop(q); continue; }
         (to_lane(*q, !slot_q.empty() || !lane_q.empty() || fresh.size() > 1) ? lane_q : slot_q).push_back(q);
       }
-      // a complete group runs when no lane is busy: it takes lanes 0..N-1 from scratch
-      if (runs.empty() && lane_q.empty()) {
-        bool ran = false;
-        for (auto it = pending.begin(); it != pending.end(); ++it) {
-          auto& m = it->second;
-          if (m.size() < m[0]->grp1) continue;
-          auto grp = std::move(m);
-          pending.erase(it);
-          group(grp);
-          for (auto& q : grp) forget(q->rid);
-          ran = true;
-          break;
-        }
-        if (ran) continue;
+      expire_groups(pending);
+      auto ready = ready_group(pending);
+      // Once at the head, drain active lanes. Later arrivals cannot steal their places.
+      if (ready != pending.end() &&
+          (lane_q.empty() || ready->second.back()->arrived <= lane_q.front()->arrived) &&
+          (slot_q.empty() || ready->second.back()->arrived <= slot_q.front()->arrived)) {
+        if (runs.empty()) dispatch_group(pending, ready);
+        else step_pool_lanes();
+        continue;
       }
-      // waiting lane requests join on idle lanes, between steps
+      // Waiting lane requests join on idle lanes, up to the next ready group.
       for (auto it = lane_q.begin(); it != lane_q.end();) {
         if ((*it)->cancel) { drop(*it); it = lane_q.erase(it); continue; }
+        if (ready != pending.end() && ready->second.back()->arrived <= (*it)->arrived) break;
         const int k = idle_lane(**it);
         if (k < 0) break;
         auto q = *it;
         it = lane_q.erase(it);
         admit(q, uint32_t(k));
+      }
+      if (ready != pending.end() && (slot_q.empty() || ready->second.back()->arrived <= slot_q.front()->arrived)) {
+        step_pool_lanes();
+        continue;
       }
       // poll background slot-0 SSD prefix cache I/O so lanes never stall
       if (!pcache().saving.load() && pcache().save_th.joinable()) pcache().wait_save();
@@ -1300,8 +1351,10 @@ struct Server {
               if (rq->cancel) { drop(rq); continue; }
               (to_lane(*rq, /*concurrent=*/true) ? lane_q : slot_q).push_back(rq);
             }
+            auto next_group = ready_group(pending);
             for (auto it = lane_q.begin(); it != lane_q.end();) {
               if ((*it)->cancel) { drop(*it); it = lane_q.erase(it); continue; }
+              if (next_group != pending.end() && next_group->second.back()->arrived <= (*it)->arrived) break;
               const int k = idle_lane(**it);
               if (k < 0) break;
               auto rq = *it;
@@ -1328,20 +1381,6 @@ struct Server {
         continue;
       }
       step_pool_lanes();
-      const auto now = std::chrono::steady_clock::now();
-      for (auto it = pending.begin(); it != pending.end();) {
-        auto& m = it->second;
-        const bool stale = std::chrono::duration<double>(now - m[0]->arrived).count() > group_wait_s;
-        const bool gone = std::all_of(m.begin(), m.end(), [](const ReqP& q) { return q->cancel.load(); });
-        if (stale || gone) {
-          for (auto& q : m) {
-            error(*q, "group " + std::to_string(q->grp0) + ": " + std::to_string(m.size()) + " of " +
-                          std::to_string(q->grp1) + " members arrived");
-            forget(q->rid);
-          }
-          it = pending.erase(it);
-        } else ++it;
-      }
     }
   }
 
@@ -1356,14 +1395,14 @@ struct Server {
       return;
     }
     std::deque<ReqP> lone_q;
-    std::map<uint32_t, std::vector<ReqP>> pending;  // group id -> members so far
+    Pending pending;
     for (;;) {
       Refused refused;
       {
         std::unique_lock<std::mutex> lk(in.mu);
-        if (in.queue.empty() && lone_q.empty() && !in.closed)
+        if (in.queue.empty() && lone_q.empty() && !in.closed && ready_group(pending) == pending.end())
           in.cv.wait_for(lk, std::chrono::seconds(pending.empty() ? 3600 : 1));
-        if (in.closed && in.queue.empty() && lone_q.empty()) break;
+        if (in.closed && in.queue.empty() && lone_q.empty() && ready_group(pending) == pending.end()) break;
         for (auto& q : in.queue) {
           if (refuse_bad_ids(q, refused)) continue;
           if (q->flags & 2) pending[q->grp0].push_back(q);
@@ -1372,39 +1411,16 @@ struct Server {
         in.queue.clear();
       }
       send_refused(refused);
-      // a complete group first: its members are all waiting; then one lone request
-      bool ran = false;
-      for (auto it = pending.begin(); it != pending.end(); ++it) {
-        auto& m = it->second;
-        if (m.size() < m[0]->grp1) continue;
-        auto grp = std::move(m);
-        pending.erase(it);
-        group(grp);
-        for (auto& q : grp) forget(q->rid);
-        ran = true;
-        break;
-      }
-      if (!ran && !lone_q.empty()) {
+      expire_groups(pending);
+      auto ready = ready_group(pending);
+      if (ready != pending.end() && (lone_q.empty() || ready->second.back()->arrived <= lone_q.front()->arrived)) {
+        dispatch_group(pending, ready);
+      } else if (!lone_q.empty()) {
         auto q = lone_q.front();
         lone_q.pop_front();
         if (!q->cancel) lone(*q);
         else end(*q, 0, 0, 0, 0, 0, 0);
         forget(q->rid);
-      }
-      // a group that never completes is refused rather than holding lanes and its members forever
-      const auto now = std::chrono::steady_clock::now();
-      for (auto it = pending.begin(); it != pending.end();) {
-        auto& m = it->second;
-        const bool stale = std::chrono::duration<double>(now - m[0]->arrived).count() > group_wait_s;
-        const bool gone = std::all_of(m.begin(), m.end(), [](const ReqP& q) { return q->cancel.load(); });
-        if (stale || gone) {
-          for (auto& q : m) {
-            error(*q, "group " + std::to_string(q->grp0) + ": " + std::to_string(m.size()) + " of " +
-                          std::to_string(q->grp1) + " members arrived");
-            forget(q->rid);
-          }
-          it = pending.erase(it);
-        } else ++it;
       }
     }
     in.join();

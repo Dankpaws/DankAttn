@@ -376,7 +376,9 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
 
             async for raw in res.body_iterator:
                 chunk_s = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-                for line in chunk_s.splitlines():
+                # Upstream emits complete SSE records. Unicode separators
+                # inside a JSON string are data, not SSE line boundaries.
+                for line in chunk_s.replace("\r", "\n").split("\n"):
                     if not line.startswith("data: "):
                         continue
                     payload = line[6:].strip()
@@ -384,8 +386,10 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                         continue
                     try:
                         ev = json.loads(payload)
-                    except Exception:
-                        continue
+                        if not isinstance(ev, dict):
+                            raise ValueError
+                    except ValueError:
+                        ev = {"error": {"type": "api_error", "message": "Malformed upstream SSE event"}}
                     if "error" in ev:
                         yield emit("response.failed", {"response": dict(base_resp, status="failed", error=ev["error"])})
                         return
@@ -472,13 +476,15 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
             for t_idx in sorted(fc_map):
                 rec = fc_map[t_idx]
                 item = {
-                    "id": rec["item_id"], "type": "function_call", "status": "completed",
+                    "id": rec["item_id"], "type": "function_call",
+                    "status": "completed" if finish_reason == "tool_calls" else "incomplete",
                     "call_id": rec["call_id"], "name": rec["name"], "arguments": rec["args"],
                 }
                 output_items[rec["out_idx"]] = item
-                yield emit("response.function_call_arguments.done", {
-                    "item_id": rec["item_id"], "output_index": rec["out_idx"], "arguments": rec["args"],
-                })
+                if finish_reason == "tool_calls":
+                    yield emit("response.function_call_arguments.done", {
+                        "item_id": rec["item_id"], "output_index": rec["out_idx"], "arguments": rec["args"],
+                    })
                 yield emit("response.output_item.done", {"output_index": rec["out_idx"], "item": item})
 
             status = "incomplete" if finish_reason == "length" else "completed"
@@ -490,6 +496,6 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                 usage=_make_usage(last_usage),
                 incomplete_details={"reason": "max_output_tokens"} if status == "incomplete" else None,
             )
-            yield emit("response.completed", {"response": final_resp})
+            yield emit("response." + status, {"response": final_resp})
 
         return StreamingResponse(_translate_sse(), media_type="text/event-stream")
