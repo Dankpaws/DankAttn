@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <chrono>
+#include <arm_acle.h>
 
 namespace qwen {
 
@@ -277,7 +278,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   const bool want_state_rs = getenv("DANKATTN_RESIDENCY_STATE") &&
                              (!getenv("DANKATTN_RESIDENCY_MS") || atoll(getenv("DANKATTN_RESIDENCY_MS")) > 0);
   C.track = want_state_rs || (mtl4 && mtl4->enabled);
-  NSDictionary* man = jload(dir + "/manifest.json");
+  NSDictionary* man = jload(dir + "/manifest.json", &pack_identity);
   NSDictionary* cfg = man[@"config"];
   H = [cfg[@"hidden_size"] unsignedIntValue];
   HC = [cfg[@"hc_count"] unsignedIntValue];
@@ -338,7 +339,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::string fn = [f UTF8String];
     mtl::check_pack_filename(fn);
     std::string p = dir + "/" + fn;
-    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, total, MAP_SHARED);
+    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, total, MAP_SHARED, &pack_identity);
     [rs addAllocation:b];
     files.push_back(b);
   }
@@ -973,7 +974,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ple_gvn = share ? share->ple_gvn : C.buf(size_t(M) * W * 4);
   // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
-  if (ngram) ngram->fp16 = act_fp16;
+  if (ngram) { ngram->fp16 = act_fp16; pack_identity.mix(ngram->pack_identity.value); }
   // Optional DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-*.bin)
   {
     const char* dp_env = getenv("DANKATTN_DRAFTER");
@@ -982,6 +983,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
                         ? [NSData dataWithContentsOfFile:@((dir + "/dflash2_manifest.json").c_str())]
                         : nil;
     if (df2jd) {
+      pack_identity.manifest(df2jd.bytes, df2jd.length);
       NSDictionary* dman = [NSJSONSerialization JSONObjectWithData:df2jd options:0 error:nil];
       if (!dman || !dman[@"dflash2_config"]) mtl::die("dflash2_manifest.json: invalid JSON");
       NSDictionary* dc = dman[@"dflash2_config"];
@@ -1026,7 +1028,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         for (NSString* f in dman[@"files"]) {
           std::string fn = [f UTF8String];
           mtl::check_pack_filename(fn);
-          id<MTLBuffer> b = dankattn::mmap_file(C.dev, dir + "/" + fn, total, MAP_SHARED);
+          id<MTLBuffer> b = dankattn::mmap_file(C.dev, dir + "/" + fn, total, MAP_SHARED, &pack_identity);
           [rs addAllocation:b];
           df2_files.push_back(b);
         }
@@ -1192,10 +1194,15 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   fprintf(stderr, "dankattn: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
           files.size(), nL, cap, secs, kdir.c_str());
   mtl::check_wired_limit(total + C.allocated, C.dev);
+  if (share) pack_identity = share->pack_identity;
 }
 
 void Model::reset() {
-  sync_copies();  // the host memsets below must not race a checkpoint copy still reading the state
+  sync_copies();
+  reset_synced();
+}
+
+void Model::reset_synced() {
   for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
   ckpts.clear();
   pos = 0;

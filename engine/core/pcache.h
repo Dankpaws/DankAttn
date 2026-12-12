@@ -6,9 +6,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <cerrno>
 #include <mutex>
 #include <string>
 #include <sys/mount.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -22,30 +28,40 @@ inline size_t free_disk_bytes(const std::string& dir) {
   return statfs(dir.c_str(), &f) == 0 ? size_t(f.f_bavail) * f.f_bsize : 0;
 }
 
-// Scan `dir` for files ending in `ext` (unlinking stale `.tmp` files). Calls `load_fn(full_path, entry)`
-// which returns true if valid; invalid/mismatched files are unlinked. Returns entries sorted oldest-first.
+// Only names emitted by start_save belong to this cache.
+inline bool cache_name(const std::string& name, const std::string& ext) {
+  if (!name.ends_with(ext)) return false;
+  const auto base = name.substr(0, name.size() - ext.size());
+  return base.size() >= 18 && base.size() <= 27 && base[16] == '-' &&
+         base.find_first_not_of("0123456789abcdef") == 16 &&
+         base.find_first_not_of("0123456789", 17) == std::string::npos;
+}
+
+// Called with exclusive ownership of the cache child directory. Leave foreign files alone.
 template <typename Entry, typename LoadFn>
 inline bool scan_dir(const std::string& dir, const std::string& ext,
                      std::vector<Entry>& ents, uint64_t& clock, size_t& out_total, LoadFn&& load_fn) {
-  mkdir(dir.c_str(), 0700);
-  chmod(dir.c_str(), 0700);
   DIR* d = opendir(dir.c_str());
   if (!d) return false;
   std::vector<std::pair<double, Entry>> found;
   while (dirent* de = readdir(d)) {
     const std::string n = de->d_name;
-    if (n.size() <= ext.size() || n.substr(n.size() - ext.size()) != ext) {
-      if (n.size() > 4 && n.substr(n.size() - 4) == ".tmp") unlink((dir + "/" + n).c_str());
-      continue;
-    }
+    const bool stale = cache_name(n, ext + ".tmp");
+    if (!stale && !cache_name(n, ext)) continue;
     Entry en;
     en.path = dir + "/" + n;
     struct stat st{};
-    if (!load_fn(en.path, en) || stat(en.path.c_str(), &st) != 0) {
-      unlink(en.path.c_str());
-      continue;
-    }
-    found.push_back({double(st.st_mtimespec.tv_sec) + st.st_mtimespec.tv_nsec * 1e-9, std::move(en)});
+    if (lstat(en.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (stale) { if (unlink(en.path.c_str())) { closedir(d); return false; } continue; }
+    // Entries for other pack fingerprints consume the same budget but cannot match.
+    if (!load_fn(en.path, en)) en.toks.clear();
+    en.bytes = size_t(st.st_size);
+#ifdef __APPLE__
+    const auto t = st.st_mtimespec;
+#else
+    const auto t = st.st_mtim;
+#endif
+    found.push_back({double(t.tv_sec) + t.tv_nsec * 1e-9, std::move(en)});
   }
   closedir(d);
   std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -69,26 +85,27 @@ inline size_t total_bytes(const std::vector<Entry>& ents) {
 template <typename Entry>
 inline bool make_room(std::vector<Entry>& ents, const std::string& dir,
                       size_t need, size_t budget, size_t reserve, const std::string& protect) {
+  if (need > budget || reserve > SIZE_MAX - need) return false;
   auto drop_oldest = [&]() -> bool {
     long o = -1;
     for (size_t i = 0; i < ents.size(); i++)
       if (ents[i].path != protect && (o < 0 || ents[i].used < ents[size_t(o)].used)) o = long(i);
     if (o < 0) return false;
-    unlink(ents[size_t(o)].path.c_str());
+    if (unlink(ents[size_t(o)].path.c_str()) && errno != ENOENT) return false;
     ents.erase(ents.begin() + o);
     return true;
   };
-  while ((total_bytes(ents) + need > budget || free_disk_bytes(dir) < reserve + need) && drop_oldest()) {}
-  return total_bytes(ents) + need <= budget && free_disk_bytes(dir) >= reserve + need;
+  while ((total_bytes(ents) > budget - need || free_disk_bytes(dir) < reserve + need) && drop_oldest()) {}
+  return total_bytes(ents) <= budget - need && free_disk_bytes(dir) >= reserve + need;
 }
 
 // Unlink and erase any existing entry whose token sequence is a strict prefix of `newest.toks`.
 template <typename Entry>
 inline void prune_subprefixes(std::vector<Entry>& ents, const Entry& newest) {
   for (size_t i = 0; i < ents.size();) {
-    if (ents[i].path != newest.path && ents[i].toks.size() <= newest.toks.size() &&
-        proto::common_prefix(ents[i].toks, newest.toks, ents[i].toks.size()) == ents[i].toks.size()) {
-      unlink(ents[i].path.c_str());
+    if (!ents[i].toks.empty() && ents[i].path != newest.path && ents[i].toks.size() <= newest.toks.size() &&
+        proto::common_prefix(ents[i].toks, newest.toks, ents[i].toks.size()) == ents[i].toks.size() &&
+        (!unlink(ents[i].path.c_str()) || errno == ENOENT)) {
       ents.erase(ents.begin() + long(i));
     } else {
       i++;
@@ -112,6 +129,7 @@ struct AsyncCache {
   std::string ext = ".pcache";
   std::string dir;
   size_t budget = 0, reserve = 0;
+  uint64_t key_salt = 0;  // Separate pack keys within a single engine-wide LRU.
   uint32_t pc_min = 4096, pc_gain = 1024;
   bool on = false;
   uint64_t clock = 0;
@@ -124,9 +142,26 @@ struct AsyncCache {
   std::string load_path;
   uint32_t load_rid = 0, load_c0 = 0;
 
+  // A private child and a single writer protect fixed-name .tmp files and eviction.
+  // Other processes can still serve without SSD caching.
+  int dir_fd = -1;
+  bool acquire_dir() {
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return false;
+    struct stat root{};
+    if (lstat(dir.c_str(), &root) || !S_ISDIR(root.st_mode) ||
+        root.st_uid != geteuid() || (root.st_mode & 0022)) return false;
+    dir += "/dankattn" + ext;
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return false;
+    dir_fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st{};
+    return dir_fd >= 0 && fstat(dir_fd, &st) == 0 && st.st_uid == geteuid() &&
+           !(st.st_mode & 0077) && flock(dir_fd, LOCK_EX | LOCK_NB) == 0;
+  }
+
   ~AsyncCache() {
     wait_save();
     wait_load();
+    if (dir_fd >= 0) close(dir_fd);
   }
 
   void wait_save() {
@@ -150,9 +185,9 @@ struct AsyncCache {
     on = !dir.empty() && dir != "0";
     if (!on) return;
     size_t tot = 0;
-    if (!scan_dir(dir, ext, ents, clock, tot, std::forward<ScanFn>(scan_fn))) {
+    if (!acquire_dir() || !scan_dir(dir, ext, ents, clock, tot, std::forward<ScanFn>(scan_fn))) {
       on = false;
-      fprintf(stderr, "%s: pcache: cannot open %s, off\n", tag.c_str(), dir.c_str());
+      fprintf(stderr, "%s: pcache: directory busy or unavailable %s, off\n", tag.c_str(), dir.c_str());
       return;
     }
     fprintf(stderr, "%s: pcache %s: %zu files, %.2f GB, budget %.0f GB\n",
@@ -199,10 +234,13 @@ struct AsyncCache {
                 tag.c_str(), pos, free_disk_bytes(dir) / 1e9, reserve / 1e9);
         return false;
       }
-      const uint64_t h = proto::fnv1a_tokens(hist.data(), pos);
+      const uint64_t h = proto::fnv1a_tokens(hist.data(), pos) ^ key_salt;
       char nm[96];
       snprintf(nm, sizeof nm, "/%016llx-%u%s", (unsigned long long)h, pos, ext.c_str());
       path = dir + nm;
+      // Never follow an unexpected symlink or truncate an existing staging file.
+      struct stat st{};
+      if (!lstat((path + ".tmp").c_str(), &st) || errno != ENOENT) return false;
     }
     hist.resize(pos);
     auto do_write = [this, pos, hist = std::move(hist), path = std::move(path),
@@ -222,6 +260,8 @@ struct AsyncCache {
         {
           std::lock_guard<std::mutex> lg(pc_mu);
           en.used = ++clock;
+          // Atomic replacement may have superseded an unreadable entry.
+          std::erase_if(ents, [&](const Entry& e) { return e.path == en.path; });
           prune_subprefixes(ents, en);
           ents.push_back(std::move(en));
           nfiles = ents.size();
@@ -274,11 +314,18 @@ struct AsyncCache {
     wait_load();
     double ms = 0.0;
     const uint32_t got = apply_fn(&ms);
-    if (got) {
+    if (!got) {
+      // A failed restore must fall back to prefill, not retry forever
+      // while the slot request stays at the front of the pool queue.
+      std::lock_guard<std::mutex> lg(pc_mu);
+      for (auto& e : ents) if (e.path == load_path) e.toks.clear();
+    } else {
       std::lock_guard<std::mutex> lg(pc_mu);
       for (auto& e : ents) {
         if (e.path == load_path) {
           e.used = ++clock;
+          // Preserve recency across restarts and pack switches.
+          utimensat(AT_FDCWD, e.path.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
           break;
         }
       }

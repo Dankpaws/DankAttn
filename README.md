@@ -74,6 +74,8 @@ and prints what it picked. `dankattn models` shows what fits your Mac, and any p
 models may need macOS to allow more GPU memory. DankAttn prints the exact
 command when that happens.
 
+SSD prefix caches store private conversation data. See [storage, migration and cleanup](docs/install.md#ssd-prefix-cache-storage) before sharing an installation.
+
 To update later, run `dankattn update`.
 
 ## Fast edits (Predicted Outputs & Burst Editing)

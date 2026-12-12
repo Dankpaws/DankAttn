@@ -1891,6 +1891,21 @@ void Model::fork_from(const Model& src) {
   mtp_lane_origin = 0;
 }
 
+// Detect accidental corruption of the header, token IDs and model state, including
+// same-length damage. Accumulate during I/O so startup only needs the header and IDs.
+static uint32_t prefix_crc(uint32_t crc, const void* data, size_t n) {
+  auto p = static_cast<const uint8_t*>(data);
+  while (n >= 8) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    crc = __crc32cd(crc, v);
+    p += 8;
+    n -= 8;
+  }
+  while (n--) crc = __crc32cb(crc, *p++);
+  return crc;
+}
+
 struct Q4PrefixHdr {
   uint32_t magic;
   uint32_t version;
@@ -1903,13 +1918,19 @@ struct Q4PrefixHdr {
 static constexpr uint32_t Q4_PCACHE_MAGIC = 0x51345043u;  // "Q4PC"
 // v2 (2026-12-11): carries the DFlash2 drafter's context ring. v1 files restored the trunk but left the drafter
 // unsynced, so generate() with speculation (every normal slot request) discarded the restore and re-prefilled from
-// zero. v1 files fail the header check and the cache scan deletes them.
-static constexpr uint32_t Q4_PCACHE_VERSION = 2u;
+// zero. v3 binds the snapshot to the mapped pack, overlay, n-gram table and prefill settings.
+static constexpr uint32_t Q4_PCACHE_VERSION = 3u;
 static constexpr uint32_t Q4PC_DF2 = 1u;
 
 uint64_t Model::prefix_fingerprint() const {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+  mix(pack_identity.value); mix(MP); mix(act_fp16); mix(attn_skeys());
+  for (const char* key : {"DANKATTN_GDN_CHUNK", "DANKATTN_PF_FAST"}) {
+    const char* value = getenv(key);
+    mix(!value || atoi(value) != 0);
+  }
+  for (int tap : df2_tap_at_layer) mix(tap);
   mix(L.size()); mix(H); mix(HC); mix(nkv); mix(hd); mix(ihd); mix(ratio); mix(kv8 ? 1u : 0u); mix(vocab);
   for (const auto& l : L) {
     mix(l.attn ? 1u : 0u);
@@ -1925,7 +1946,7 @@ uint64_t Model::prefix_fingerprint() const {
 size_t Model::df2_ring_bytes() const { return size_t(df2_cap) * df2_nkv * df2_hd * 2u; }
 
 size_t Model::prefix_bytes(uint32_t p) const {
-  size_t tot = sizeof(Q4PrefixHdr) + size_t(p) * 4u + size_t(H) * HC * 4u;
+  size_t tot = sizeof(Q4PrefixHdr) + sizeof(uint32_t) + size_t(p) * 4u + size_t(H) * HC * 4u;
   if (has_df2) tot += 4u + size_t(df2_nL) * 2u * df2_ring_bytes();
   for (const auto& l : L) {
     if (l.attn && l.Kc) {
@@ -1940,36 +1961,50 @@ size_t Model::prefix_bytes(uint32_t p) const {
 }
 
 bool Model::read_prefix_header(const std::string& path, uint64_t expected_fp,
-                               std::vector<uint32_t>& out_toks, size_t* out_bytes) {
+                               std::vector<uint32_t>& out_toks, size_t* out_bytes) const {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
-      hdr.version != Q4_PCACHE_VERSION || hdr.fp != expected_fp || hdr.pos == 0) {
+      hdr.version != Q4_PCACHE_VERSION || hdr.fp != expected_fp || hdr.pos == 0 || hdr.pos > cap ||
+      hdr.conv_par > 1 || hdr.ple_par > 1 ||
+      (hdr.flags & ~Q4PC_DF2) || ((hdr.flags & Q4PC_DF2) && !has_df2)) {
+    fclose(f);
+    return false;
+  }
+  size_t expected = prefix_bytes(hdr.pos);
+  if (has_df2 && !(hdr.flags & Q4PC_DF2)) expected -= 4u + size_t(df2_nL) * 2u * df2_ring_bytes();
+  struct stat st{};
+  if (fstat(fileno(f), &st) || size_t(st.st_size) != expected) {
     fclose(f);
     return false;
   }
   out_toks.resize(hdr.pos);
   const bool ok = fread(out_toks.data(), 4, hdr.pos, f) == hdr.pos;
-  if (ok && out_bytes) {
-    fseek(f, 0, SEEK_END);
-    *out_bytes = size_t(ftell(f));
-  }
+  if (ok && out_bytes) *out_bytes = expected;
   fclose(f);
   return ok;
 }
 
 bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_bytes) {
   sync_copies();
+  return save_prefix_synced(path, out_ms, out_bytes);
+}
+
+bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* out_bytes) {
   if (pos == 0 || history.size() < pos || !vspans.empty()) return false;
   const auto t0 = std::chrono::steady_clock::now();
   const std::string tmp = path + ".tmp";
-  FILE* f = fopen(tmp.c_str(), "wb");
-  if (!f) return false;
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  FILE* f = fdopen(fd, "wb");
+  if (!f) { close(fd); unlink(tmp.c_str()); return false; }
+  uint32_t crc = ~0u;
   size_t written = 0;
   auto wr = [&](const void* p, size_t n) -> bool {
     if (n == 0) return true;
     if (fwrite(p, 1, n, f) != n) return false;
+    crc = prefix_crc(crc, p, n);
     written += n;
     return true;
   };
@@ -2003,6 +2038,8 @@ bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_byt
     ok = ok && wr(&df2_ctx_pos, 4u);
     for (const auto& dl : df2_L) ok = ok && wr(dl.k_cache.contents, df2_ring_bytes()) && wr(dl.v_cache.contents, df2_ring_bytes());
   }
+  ok = ok && fwrite(&crc, sizeof(crc), 1, f) == 1;
+  written += sizeof(crc);
   if (fclose(f) != 0) ok = false;
   if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
     unlink(tmp.c_str());
@@ -2015,13 +2052,18 @@ bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_byt
 
 bool Model::load_prefix(const std::string& path, double* out_ms) {
   sync_copies();
+  return load_prefix_synced(path, out_ms);
+}
+
+bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
   const auto t0 = std::chrono::steady_clock::now();
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
       hdr.version != Q4_PCACHE_VERSION || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap ||
-      ((hdr.flags & Q4PC_DF2) && !has_df2)) {
+      hdr.conv_par > 1 || hdr.ple_par > 1 ||
+      (hdr.flags & ~Q4PC_DF2) || ((hdr.flags & Q4PC_DF2) && !has_df2)) {
     fclose(f);
     return false;
   }
@@ -2030,8 +2072,13 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
     fclose(f);
     return false;
   }
+  uint32_t crc = prefix_crc(~0u, &hdr, sizeof(hdr));
+  crc = prefix_crc(crc, toks.data(), toks.size() * sizeof(uint32_t));
   auto rdb = [&](void* p, size_t n) -> bool {
-    return n == 0 || fread(p, 1, n, f) == n;
+    if (!n) return true;
+    if (fread(p, 1, n, f) != n) return false;
+    crc = prefix_crc(crc, p, n);
+    return true;
   };
   const size_t P = hdr.pos;
   bool ok = true;
@@ -2060,9 +2107,11 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
     ok = ok && rdb(&ring_pos, 4u);
     for (auto& dl : df2_L) ok = ok && rdb(dl.k_cache.contents, df2_ring_bytes()) && rdb(dl.v_cache.contents, df2_ring_bytes());
   }
+  uint32_t stored = 0;
+  ok = ok && fread(&stored, sizeof(stored), 1, f) == 1 && stored == crc && fgetc(f) == EOF && !ferror(f);
   fclose(f);
   if (!ok) {
-    reset();
+    reset_synced();
     return false;
   }
   // Checkpoints of the conversation this slot held stay valid up to where it and the loaded one agree (a recurrent

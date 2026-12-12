@@ -107,3 +107,24 @@ sh update.sh
 ### If the server answers HTTP 500 or fails to start
 
 Run `dankattn doctor`: its `Front end` line runs the self-check and names the failing package versions. `sh tools/setup_venv.sh --force` rebuilds `.venv` from the tested set (the previous environment stays in `.venv.prev`). On 2026-12-04, `opentelemetry-api` 1.46.0 made every FastAPI request return 500 on fresh installs; `requirements.lock` and `requirements.txt` now exclude it, and `dankattn update` repairs installs made that day.
+
+### SSD prefix cache storage
+
+Each engine creates a private directory inside its cache root. Only one process writes a directory
+at a time. A second server using the same directory skips SSD caching. Files directly in the root,
+including snapshots from earlier versions, stay untouched. They can be removed manually when no
+older server uses them. Qwen4 remains opt-in. All Qwen4 packs and prefill configurations using one root share
+its private `dankattn.q4p` directory, one writer and one least-recently-used budget. The
+default budget is 40 decimal GB (`DANKATTN_PCACHE_GB`). Before a save, the engine also checks
+for 15 GB of free space beyond that write (`DANKATTN_PCACHE_FREE_GB`). Older files in the
+root are outside this budget. Use a local root owned by your account without group or public write access.
+
+Qwen4 v3 snapshots match the manifest, mapped weights, n-gram shards, active DFlash2 overlay and
+prefill settings. File identity and timestamps are captured on open to avoid reading all the weights
+again. Copying or touching a shard can cause a cold start. Stop the server before modifying mapped
+files. The engine checks a CRC32C checksum on restore and falls back to prefill after a failed read.
+
+Snapshots contain token IDs and model state that can reveal conversation content. They are
+unencrypted. Set `DANKATTN_PCACHE=0` before starting the server to prevent SSD caching. This
+leaves existing data in place. To clear Qwen4 snapshots, stop servers using that root and
+remove only the `dankattn.q4p` subdirectory. Check separately for legacy files in the root.
