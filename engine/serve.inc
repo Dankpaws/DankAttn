@@ -1481,6 +1481,21 @@ int main(int argc, char** argv) {
     for (size_t i = 1; i < NS; i++) tot += S.slots[i]->C.allocated - S.slots[0]->C.allocated;
     for (auto& l : S.lanes) tot += l->C.allocated - S.slots[0]->C.allocated;
     fprintf(stderr, "dankattn: state buffers %.1f GiB in %u slot(s) and %u lane(s) of %u tokens\n", tot / 1073741824.0, NS, NL, lcap);
+    // A per-model check misses the aggregate state of side lanes. On small
+    // Metal 4 Macs an over-budget dispatch can abort after the ready record.
+    const auto& root = *S.slots[0];
+    const size_t need = root.mapped_bytes + tot;
+    const uint64_t limit = mtl::wired_limit_bytes(root.C.dev);
+    if (limit && need > limit) {
+      if (root.mtl4 && root.mtl4->enabled && NSProcessInfo.processInfo.physicalMemory <= (32ull << 30)) {
+        fprintf(stderr, "dankattn: refusing over-budget Metal 4 profile (%.2f GiB > %.2f GiB). "
+                        "Try 1 slot, 0 lanes, KV8 and a smaller context or pack. "
+                        "For W4 on 32 GB rebuild with DANKATTN_MP=1024.\n",
+                need / 1073741824.0, limit / 1073741824.0);
+        return 1;
+      }
+      if (NS > 1 || NL) mtl::check_wired_limit(need, root.C.dev);
+    }
   }
   if (env("DANKATTN_WARM", 1) != 0) {
     // first use of each pipeline and code path costs ~0.3 s: pay it now, not on the first request

@@ -452,6 +452,7 @@ struct Model {
   bool load_prefix(const std::string& path, double* out_ms = nullptr);
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
+  size_t mapped_bytes = 0;  // shared weights, overlay and optional vision tower
   uint32_t cap = 0;        // KV capacity (tokens)
   uint32_t pos = 0;        // tokens already in the cache
   uint32_t conv_par = 0, ple_par = 0;

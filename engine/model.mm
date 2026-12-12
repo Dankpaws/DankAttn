@@ -1153,7 +1153,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr, "dankattn: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
           files.size(), nL, cap, secs, kdir.c_str());
-  mtl::check_wired_limit(total + C.allocated, C.dev);
+  mapped_bytes = share ? share->mapped_bytes : total + (vision ? vision->mapped_bytes : 0);
+  if (!share) mtl::check_wired_limit(mapped_bytes + C.allocated, C.dev);
 }
 
 void Model::reset() {
