@@ -1893,6 +1893,8 @@ class Hy4StreamToolParser:
         so the concatenated `arguments` string matches `hy4_server.parse_tools()` identically.
     """
 
+    BLOCK_OPEN = "<tool_calls:opensource>"
+    BLOCK_CLOSE = "</tool_calls:opensource>"
     TC_OPEN = "<tool_call:opensource>"
     TC_CLOSE = "</tool_call:opensource>"
     AK_OPEN = "<arg_key:opensource>"
@@ -1905,6 +1907,9 @@ class Hy4StreamToolParser:
         self.buf = ""
         self.state = "outside"  # outside | name | args | key | val_wait | val
         self.call_idx = -1
+        self.in_block = False
+        self.closed_calls = 0
+        self.block_start = 0
         self.arg_count = 0
         self.val_mode = "decide"  # decide | stream_str
         self.val_buf = ""
@@ -1941,13 +1946,26 @@ class Hy4StreamToolParser:
         out: list[dict] = []
         while True:
             if self.state == "outside":
-                i = self.buf.find(self.TC_OPEN)
+                # Keep a partial delimiter across token boundaries. A tool name
+                # or an argument fragment alone never commits a call.
+                markers = (self.BLOCK_OPEN, self.BLOCK_CLOSE, self.TC_OPEN)
+                i, marker = min(((i, m) for m in markers if (i := self.buf.find(m)) >= 0),
+                                default=(-1, ""))
                 if i < 0:
-                    keep = len(self.TC_OPEN) - 1
-                    if len(self.buf) > keep:
-                        self.buf = self.buf[-keep:]
+                    self.buf = self.buf[-(max(map(len, markers)) - 1):]
                     break
-                self.buf = self.buf[i + len(self.TC_OPEN):]
+                self.buf = self.buf[i + len(marker):]
+                if marker == self.BLOCK_OPEN:
+                    if self.in_block:
+                        raise ToolCallError("malformed_tool_call", "nested Hy4 tool block")
+                    self.in_block = True
+                    self.block_start = self.closed_calls
+                    continue
+                if marker == self.BLOCK_CLOSE:
+                    if not self.in_block or self.closed_calls == self.block_start:
+                        raise ToolCallError("malformed_tool_call", "unexpected or empty Hy4 tool block")
+                    self.in_block = False
+                    continue
                 self.state = "name"
 
             elif self.state == "name":
@@ -1987,6 +2005,7 @@ class Hy4StreamToolParser:
                     self.buf = self.buf[i_tc + len(self.TC_CLOSE):]
                     self._emit_arg(out, "}")
                     self.open_obj = False
+                    self.closed_calls += 1
                     self.state = "outside"
                 else:
                     self.buf = self.buf[i_ak + len(self.AK_OPEN):]
@@ -2048,27 +2067,10 @@ class Hy4StreamToolParser:
         return out
 
     def finish(self) -> list[dict]:
-        out: list[dict] = []
-        if self.state == "val":
-            rem = self.val_buf + self.buf
-            self.val_buf = ""
-            self.buf = ""
-            if self.val_mode == "stream_str":
-                self._emit_arg(out, self._esc_inner(rem) + '"')
-            else:
-                try:
-                    parsed = json.loads(rem)
-                    self._emit_arg(out, json.dumps(parsed, ensure_ascii=False))
-                except Exception:
-                    self._emit_arg(out, json.dumps(rem, ensure_ascii=False))
-            self.state = "args"
-        elif self.state == "val_wait":
-            self._emit_arg(out, "null")
-            self.state = "args"
-        if self.open_obj:
-            self._emit_arg(out, "}")
-            self.open_obj = False
-        return out
+        # Never invent a value, quote or closing brace for an unfinished tool.
+        if self.in_block or self.state != "outside" or self.open_obj:
+            raise ToolCallError("incomplete_tool_call", "the model ended inside a Hy4 tool call")
+        return []
 
 
 def make_sse_chunk(rid: str, created: int, model_id: str, delta: dict, finish=None, usage=None, logprobs=None, index: int = 0) -> str:
