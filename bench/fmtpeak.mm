@@ -8,6 +8,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -54,6 +56,7 @@ kernel void fp(device const uchar* W [[buffer(0)]], device float* out [[buffer(1
 int main(int argc, char** argv) {
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { fprintf(stderr, "fmtpeak: no Metal device\n"); return 1; }
     printf("device %s, Apple10 %d, Apple11 %d, Metal4 %d\n", dev.name.UTF8String, [dev supportsFamily:MTLGPUFamilyApple10],
            [dev supportsFamily:MTLGPUFamilyApple11], [dev supportsFamily:MTLGPUFamilyMetal4]);
     struct Cfg { const char *nm, *lt, *rt, *rp, *ct; int tb; };
@@ -74,9 +77,11 @@ int main(int argc, char** argv) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     const size_t big = size_t(256) << 20;
     id<MTLBuffer> W = [dev newBufferWithLength:big + (4 << 20) options:MTLResourceStorageModeShared];
+    if (!q || !W) { fprintf(stderr, "fmtpeak: queue or weight allocation failed\n"); return 1; }
     memset(W.contents, 0x22, W.length);  // small normal values in every format
     const uint ntg = 1024, sgs = 4, nsg = ntg * sgs;
     id<MTLBuffer> out = [dev newBufferWithLength:size_t(nsg) * 32 * 4 options:MTLResourceStorageModeShared];
+    if (!out) { fprintf(stderr, "fmtpeak: output allocation failed\n"); return 1; }
     for (const Cfg& c : cfg) {
       MTLCompileOptions* o = [MTLCompileOptions new];
       o.languageVersion = MTLLanguageVersion4_1;
@@ -98,6 +103,7 @@ int main(int argc, char** argv) {
         for (int rep = 0; rep < 6; rep++) {
           id<MTLCommandBuffer> cb = [q commandBuffer];
           id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+          if (!en) { fprintf(stderr, "%s: no command encoder\n", c.nm); std::exit(1); }
           [en setComputePipelineState:p];
           [en setBuffer:W offset:0 atIndex:0];
           [en setBuffer:out offset:0 atIndex:1];
@@ -107,6 +113,11 @@ int main(int argc, char** argv) {
           [cb commit];
           [cb waitUntilCompleted];
           const double s = cb.GPUEndTime - cb.GPUStartTime;
+          if (cb.status != MTLCommandBufferStatusCompleted || !std::isfinite(s) || s <= 0) {
+            fprintf(stderr, "%s: invalid GPU run %d: %s\n", c.nm, rep,
+                    cb.error ? cb.error.localizedDescription.UTF8String : "no valid timing");
+            std::exit(1);
+          }
           if (rep > 0 && s < best) best = s;
         }
         return best;
