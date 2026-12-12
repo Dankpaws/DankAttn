@@ -5,6 +5,7 @@
 - Qwen4 now applies `min_p` in native sampling and honors `top_k` above 64 through the full sampler. Requesting logprobs alone reports the native sample. These fixes can change seeded replies compared with older versions.
 - Qwen4 pool and grouped requests can share a forward pass with grammar masks, logprobs and penalties. Forced grammar spans preserve outstanding rows.
 - Qwen4 bounds n-gram history, skips unused prefill projections and specializes the hyper-connection kernel for the loaded model. See the [Studio measurements](docs/benchmarks/qwen4-engine.md).
+- Qwen4 builds on Macs with up to 32 GiB now use 1,024 prefill rows by default. This saves about 1.7 GiB of state at 64K on W4 with DFlash2. Explicit build overrides still win. Rebuild existing binaries to pick up the change.
 
 ## v2026.12.10
 
