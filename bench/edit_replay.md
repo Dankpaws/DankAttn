@@ -11,6 +11,17 @@ of one to three tokens. The varying span must be internal, occupy the
 same positions in both examples and appear verbatim in each replacement.
 This rule requires both neighbors to match. It advances the source only
 after the last token of the pair. Copied arguments count as copies.
+After learning, the captured span can shrink or grow within the same
+one-to-three-token limit. Its surrounding literals must still match.
+
+For prediction buffers, a confirmed pair or two distinct confirmed
+substitutions can identify where the last right flank ended in the
+source. Before relying on ordinary lookup, the drafter can replay up
+to 32 tokens from that position, including the
+pending target token. Replay must match the entire intervening output
+and end at a source operation boundary. A fresh burst still needs a
+complete replacement and enough tokens for the ordinary verifier.
+`EDIT_RUN relocked` counts these proposals. The target decides acceptance.
 
 The first transformed probe uses up to 48 rows with a prediction buffer
 and 96 with history alone. The next probe can reach 256 rows when a full
@@ -124,3 +135,34 @@ The reporter requires matching raw token signatures, client responses,
 tool sequences, final files and diffs for every arm. This measures a
 bounded coding agent, without the UI, network or background tools of a
 full editor.
+
+## Multi-file sessions
+
+To compare a revision of the structural matcher against the earlier draft,
+use the same frontend and serial settings with these fresh server arms.
+
+| Arm | Engine | Transform |
+|---|---|---|
+| multistock, multistock2 | base | off |
+| multiprev, multiprev2 | earlier matcher at 8c1ad02 | on |
+| multiedit, multiedit2 | current matcher | on |
+| multiplain | base with --no-spec | off |
+
+Run stock, previous, current, current, previous, stock, plain. Use the
+same client on each arm. Save server logs as `$ARM.log`.
+
+```sh
+python3 bench/multifile.py "$URL" > "$RESULTS/$ARM.json"
+python3 bench/session_results.py "$RESULTS" --multi
+```
+
+Each project has two Python adapters, a shared policy module and a fixed
+test program. The agent migrates both adapters using full writes. In
+the same conversation the user asks for a policy change and one legacy
+exception per adapter. Only substring edits are available for this
+follow-up. The projects exercise nested calls, function and scale changes,
+and both natural and reversed output order. Both stages must start red
+and end with passing tests, expected file hashes and a final reply.
+All tool requests including repeats count toward latency. The agent has
+14 turns per stage and can only access the two adapters and policy module. The trusted-byte execution restriction above applies to both.
+The reporter compares every turn and both staged results to plain decode.
