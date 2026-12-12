@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix a Python 3.11 syntax error in `convert/pack.py` when formatting the Qwen4 precision description.
 - Qwen4 plain-text chat responses now preserve indentation and trailing whitespace in JSON, matching the streamed text.
 - `dankattn doctor` now reports missing or truncated model shards. Retry an interrupted download with `dankattn pull <model>`. The CLI checks the main manifest and declared tensor ranges before reporting a pack ready.
 - Release updates now keep downloaded models, protect local commits when switching branches and report Python setup failures. If an older updater stops after a model download, [rerun the installer from outside the checkout](docs/install.md#recovering-an-older-release-install).
