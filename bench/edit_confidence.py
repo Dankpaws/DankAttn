@@ -17,8 +17,8 @@ CASES = [
     ("first", ("clean",), "clean", ("seed", 0, 0)),
     ("steady", ("clean", "clean"), "clean", ("confirmed", 20, 0)),
     ("exception", ("clean", "partial"), "clean", ("confirmed", 19, 1)),
-    ("reversal", ("clean", "validate"), "clean", ("paused", 0, 20)),
-    ("switch", ("clean", "validate"), "validate", ("paused", 0, 20)),
+    ("reversal", ("clean", "validate"), "clean", ("split", 0, 20)),
+    ("switch", ("clean", "validate"), "validate", ("split", 0, 20)),
     ("recovery", ("clean", "validate", "validate"), "validate", ("confirmed", 20, 0)),
 ]
 
@@ -95,7 +95,7 @@ def compare(root):
             decisions = re.findall(r"^EDIT_CONFIDENCE state=(\w+) hits=(\d+) misses=(\d+)$", log, re.M)
             if [(s, int(h), int(m)) for s, h, m in decisions] != [c[3] for c in CASES]:
                 raise ValueError(f"{key} incorrect feedback")
-            expected = {i: 20 for i, c in enumerate(CASES, 600) if c[3][0] != "paused"}
+            expected = {i: 20 for i, c in enumerate(CASES, 600) if c[3][0] in ("seed", "confirmed")}
         elif arm.startswith("prev"):
             expected = {i: 20 for i, c in enumerate(CASES, 600) if c[0] != "exception"}
         if memory_hits(log) != expected:

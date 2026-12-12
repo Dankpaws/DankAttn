@@ -93,13 +93,26 @@ class Memory(unittest.TestCase):
         msgs += pair("d", "write", "Wrote file successfully.", filePath="second.py",
                      content=code(last, "value", 30))
         msgs += read("e", "third.py", code(OLD, "other", 90))
-        self.assertEqual(decision(msgs), Draft(code(OLD, "other", 90), 0, "paused", 0, 5))
+        self.assertEqual(decision(msgs)[:5], (code(OLD, "other", 90), 0, "split", 0, 5))
         recovered = chain(code(last, "value", 30), code(last, "other", 90))
         self.assertEqual(decision(recovered), Draft(code(last, "final", 100), 5, "confirmed", 5, 0))
         alternating = chain(code(last, "value", 30), code(NEW, "other", 90))
-        self.assertEqual(decision(alternating), Draft(code(OLD, "final", 100), 0, "paused", 0, 5))
+        self.assertEqual(decision(alternating)[:5], (code(OLD, "final", 100), 0, "split", 0, 5))
         msgs[-3]["content"] = "Write failed."
         self.assertEqual(draft(msgs), (code(OLD, "other", 90), 0))
+
+    def test_split_stops_before_disagreement(self):
+        from engine_frontend import _PRED_SENTINEL
+        last = "convert(row[{}], scale=100)"
+        split = decision(chain(code(last, "value", 30)))
+        a, b = split.alternatives
+        self.assertEqual(a, code(NEW, "other", 90))
+        self.assertEqual(b, code(last, "other", 90))
+        pos = a.index("validate")
+        tokens = split.tokens(lambda text: list(text.encode()))
+        self.assertEqual(tokens, [*a[:pos].encode(), _PRED_SENTINEL, *a[pos-2:].encode(),
+                                  _PRED_SENTINEL, *b[pos-2:].encode()])
+        self.assertEqual(split.tokens(lambda _: [1, 2]), [1, 2])
 
     def test_exceptions_and_reversal(self):
         output = code(NEW, "value", 30)
@@ -108,7 +121,7 @@ class Memory(unittest.TestCase):
         self.assertEqual(decision(chain(one)), Draft(code(NEW, "other", 90), 5, "confirmed", 4, 1))
         self.assertEqual(decision(chain(two)), Draft(code(OLD, "other", 90), 0, "paused", 3, 2))
         reverse = chain(output, code("other(row[{}])", "other", 90))
-        self.assertEqual(decision(reverse), Draft(code(OLD, "final", 100), 0, "paused", 0, 5))
+        self.assertEqual(decision(reverse)[:5], (code(OLD, "final", 100), 0, "split", 0, 5))
         self.assertEqual(decision(chain(SOURCE)).state, "paused")
         self.assertEqual(decision(chain(output + "extra\n")).state, "empty")
 

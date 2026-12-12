@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 import re
 from typing import NamedTuple
 
+from engine_frontend import _PRED_MAX_TOKS, _PRED_SENTINEL
 from qwen4_chat import numbered_read
 
 _TOKEN = re.compile(r"\w+|\s+|[^\w\s]")
@@ -154,6 +155,26 @@ class Draft(NamedTuple):
     state: str
     hits: int = 0
     misses: int = 0
+    alternatives: tuple = ()
+
+    def tokens(self, encode):
+        if not self.alternatives:
+            return encode(self.text)
+        left, right = map(encode, self.alternatives)
+        # End the shared draft before the first differing token. The
+        # engine indexes triples, so two overlap tokens let it match
+        # either continuation as soon as the target supplies that token.
+        for pos, (a, b) in enumerate(zip(left, right)):
+            if a != b:
+                start = max(0, pos - 2)
+                ids = left[:pos] + [_PRED_SENTINEL] if pos else []
+                ids.extend(left[start:])
+                ids.append(_PRED_SENTINEL)
+                ids.extend(right[start:])
+                if len(ids) <= _PRED_MAX_TOKS:
+                    return ids
+                break
+        return encode(self.text)
 
 
 def _feedback(rewrite, old, new):
@@ -169,10 +190,27 @@ def _feedback(rewrite, old, new):
     return hits, misses
 
 
+def _alternatives(source, previous, latest, limit):
+    """Only split when two rules compete for exactly the same lines."""
+    left, right = [], []
+    count = size = 0
+    for line in source.split("\n"):
+        a, b = previous(line), latest(line)
+        if (a != line) != (b != line):
+            return ()
+        count += a != b
+        size += len(a) + len(b) + 2
+        if size > limit + 2:
+            return ()
+        left.append(a)
+        right.append(b)
+    return ("\n".join(left), "\n".join(right)) if count >= 2 else ()
+
+
 def migration_draft(messages, source, budget):
     """Replay at most three files chronologically. No cross-request state."""
     limit = min(131072, 8 * budget)
-    rewrite = None
+    rewrite = alternate = None
     state = "empty"
     hits = misses = 0
     for before, after in reversed(list(_examples(messages, limit))):
@@ -189,9 +227,16 @@ def migration_draft(messages, source, budget):
         # A conflicting write may suggest a replacement. Keep it on
         # probation until another file confirms it. Unrelated templates
         # with zero overlap can start independently.
+        alternate = rewrite if not hits and misses >= 3 else None
         rewrite = _learn(old, new)
-        state = "paused" if hits + misses else "seed" if rewrite else "empty"
+        state = "seed" if rewrite else "empty"
+        if hits + misses:
+            state = "paused"
 
+    if state == "paused" and rewrite and alternate:
+        candidates = _alternatives(source, alternate, rewrite, limit)
+        if candidates:
+            return Draft(source, 0, "split", hits, misses, candidates)
     if not rewrite or state == "paused":
         return Draft(source, 0, state, hits, misses)
 
