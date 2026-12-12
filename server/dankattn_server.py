@@ -103,6 +103,7 @@ QWEN4_EFFORT = "Supported efforts are xhigh, high, low and off" in template_src
 QWEN4 = None
 if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
     from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt, draft_read
+    from edit_memory import migration_draft
     import qwen4_tools
     QWEN4 = Qwen4Prompt(os.path.join(args.pack, "tokenizer.json"))
     EFFORT_QWEN4 = EFFORT_ALIASES
@@ -307,6 +308,10 @@ async def chat(request: Request):
         # see this additional view, tokenized as data without control tokens.
         source = draft_read(body["messages"], eff_tools, max_new)
         if source:
+            if os.getenv("DANKATTN_TRANSFORM_MEMORY") == "1":
+                source, changed = await asyncio.to_thread(migration_draft, body["messages"], source, max_new)
+                if changed and os.getenv("DANKATTN_EDIT_STATS") == "1":
+                    print(f"EDIT_MEMORY lines={changed}", file=sys.stderr, flush=True)
             pred_ids = await asyncio.to_thread(QWEN4.tok.tokenize_segment, source)
     lanes = []
     cdrvs = []
