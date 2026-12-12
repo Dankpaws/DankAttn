@@ -1,5 +1,7 @@
 # ERNIE-5.5-Flash-Preview in DankAttn: Architecture & Performance
 
+> **Legacy pack.** ERNIE is outside routine release testing. Avoid `v2026.12.10` for ERNIE because it can return incorrect output. See [legacy packs](../docs/support.md#legacy-packs) for version guidance and the [split-K fix](https://github.com/Dankpaws/DankAttn/pull/54).
+
 This document covers the Metal 4 implementation, memory budget, measured M5 Ultra benchmarks, and key kernel/hardware lessons for `engine/ernie55/` (`ERNIE-5.5-Flash-Preview`, `ernie5_5_moe`).
 
 ## Architecture Overview

@@ -19,9 +19,10 @@ resolve_root() {
 
 ROOT="${DANKATTN_HOME:-$(resolve_root)}"
 
-# Supported models, in the order help and doctor list them
-MODELS="qwen4-35b qwen4-35b-w8 qwen4-35b-prime inkling2 hy4 ernie55"
-MODEL_ARGS="<qwen4-35b|qwen4-35b-w8|qwen4-35b-prime|inkling2|hy4|ernie55|pack dir>"
+# Keep legacy names available for downloads and single-pack auto-detection.
+ACTIVE_MODELS="qwen4-35b-prime qwen4-35b hy4"
+LEGACY_MODELS="qwen4-35b-w8 inkling2 ernie55"
+MODELS="$ACTIVE_MODELS $LEGACY_MODELS"
 
 say()  { printf '[dankattn] %s\n' "$*"; }
 warn() { printf '[dankattn] WARNING: %s\n' "$*" >&2; }
@@ -105,7 +106,7 @@ model_meta() {
       for cand in "$1" "$ROOT/models/$1"; do
         if [ -f "$cand/manifest.json" ]; then pack_meta "$cand"; return 0; fi
       done
-      die "Unknown model '$1'. Supported: $(echo $MODELS | sed 's/ /, /g'), or a pack directory. See: dankattn models"
+      die "Unknown model '$1'. Use a name from 'dankattn models' or a pack directory."
       ;;
   esac
 }
@@ -281,8 +282,19 @@ check_pack() {
   "$(pick_python)" "$ROOT/tools/check_pack.py" "$1"
 }
 
+legacy_notice() {
+  # For local directories we may only know the engine family.
+  for legacy in $LEGACY_MODELS; do
+    if [ "$M_NAME" = "$legacy" ] || [ "$M_FAMILY" = "$legacy" ]; then
+      warn "$legacy is a legacy pack. See 'dankattn models' for actively maintained packs."
+      break
+    fi
+  done
+}
+
 ensure_pack() {
   # $1 = pack path. Downloads it when --pull was given, else explains how.
+  legacy_notice
   if [ -f "$1/manifest.json" ]; then
     if problem="$(check_pack "$1" 2>&1)"; then return 0; fi
     # Never overwrite an existing custom directory to repair a named model.
@@ -300,12 +312,13 @@ ensure_pack() {
 }
 
 cmd_pull() {
-  [ $# -ge 1 ] || die "Usage: dankattn pull <qwen4-35b|qwen4-35b-w8|qwen4-35b-prime|inkling2|hy4|ernie55|org/repo> [--dir <path>]"
+  [ $# -ge 1 ] || die "Usage: dankattn pull <model|org/repo> [--dir <path>]. See 'dankattn models'."
   case "$1" in
     */*)  # any Hugging Face repo holding a DankAttn pack; run it afterwards with `dankattn run <repo name>`
       M_NAME="${1##*/}"; M_HF_REPO="$1"; M_PACK_DIRNAME="$M_NAME" ;;
     *) model_meta "$1"
-       [ -n "$M_HF_REPO" ] || die "'$1' is a local pack; nothing to download" ;;
+       [ -n "$M_HF_REPO" ] || die "'$1' is a local pack; nothing to download"
+       if [ "$cmd" = pull ]; then legacy_notice; fi ;;  # --pull already checked in ensure_pack
   esac
   shift
   dest="$ROOT/models/$M_PACK_DIRNAME"
@@ -371,7 +384,7 @@ parse_serve_opts() {
 }
 
 other_packs() {
-  # Pack directories under models/ that are not one of the supported models' (pulled from another repo, or converted)
+  # Additional pack directories under models/ (pulled from another repo, or converted)
   for d in "$ROOT"/models/*; do
     [ -f "$d/manifest.json" ] || continue
     known=0
@@ -397,7 +410,7 @@ pick_model_arg() {
   # $1 = the model argument, may be empty: then the only installed model, else a usage error
   if [ -n "${1:-}" ]; then echo "$1"; return 0; fi
   m="$(installed_model)"
-  [ -n "$m" ] || die "Name a model: $MODEL_ARGS  (installed and supported ones: dankattn models)"
+  [ -n "$m" ] || die "Choose a name from 'dankattn models' or pass a pack directory."
   echo "$m"
 }
 
@@ -547,12 +560,11 @@ cmd_serve() {
   esac
 }
 
-model_status() {
-  # One line per supported model: installed or not, and the auto-sized profile for this Mac
+model_group() {
+  # Show the download status and auto-sized profile for each named pack.
   ram="$(detect_ram_gb)"
-  incomplete=0
   OPT_CAP=""; OPT_LANES=""; OPT_SIDE_CAP=""
-  for m in $MODELS; do
+  for m in "$@"; do
     model_meta "$m"
     p="$(find_pack "")"
     if [ ! -f "$p/manifest.json" ]; then
@@ -574,9 +586,20 @@ model_status() {
     if [ "$M_FAMILY" = hy4 ] || [ "$M_FAMILY" = ernie55 ]; then
       if [ "$ram" -gt 0 ] && [ "$ram" -lt 96 ]; then P_TIER_NOTE="requires 96 GB+ unified memory (detected ${ram} GB)"; fi
     fi
+    if [ "$M_NAME" = qwen4-35b ]; then P_TIER_NOTE="W4, $P_TIER_NOTE"; fi
     echo "    -> $P_TIER_NOTE"
   done
-  for n in $(other_packs); do
+}
+
+model_status() {
+  incomplete=0
+  echo "Active packs"
+  model_group $ACTIVE_MODELS
+  echo "Legacy packs (no routine testing or promised fixes)"
+  model_group $LEGACY_MODELS
+  extra_packs="$(other_packs)"
+  if [ -n "$extra_packs" ]; then echo "Other local packs"; fi
+  for n in $extra_packs; do
     if problem="$(check_pack "$ROOT/models/$n" 2>&1)"; then
       printf '  %-15s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
     else
@@ -587,7 +610,7 @@ model_status() {
 }
 
 cmd_models() {
-  echo "Models (dankattn run <name>; a pack directory works too):"
+  echo "Use dankattn run <name> or pass a pack directory."
   model_status
 }
 
@@ -669,8 +692,16 @@ cmd_help() {
   cat <<'EOF'
 DankAttn — Native Metal 4 LLM inference engine for Apple Silicon
 
+Active packs
+  qwen4-35b-prime    Qwen4-35B-A3B Prime, recommended on 64 GB+ Macs
+  qwen4-35b          Qwen4-35B-A3B W4, fits 32 GB+ Macs
+  hy4                Hy4-flash, 96 GB+
+
+Legacy packs (no routine testing or promised fixes)
+  qwen4-35b-w8 (original W8), inkling2, ernie55
+
 Usage:
-  dankattn pull <qwen4-35b|qwen4-35b-w8|qwen4-35b-prime|inkling2|hy4|ernie55|org/repo> [--dir <path>]
+  dankattn pull <model|org/repo> [--dir <path>]
       Download pre-packed weights from Hugging Face (org/repo: any DankAttn pack repo, saved under models/).
 
   dankattn run [<model>|<pack dir>] [options]
@@ -681,7 +712,7 @@ Usage:
       Manage the OpenAI-compatible server in the background (default: start; no model: the one installed).
 
   dankattn models
-      List the supported models, which are installed, and the profile each gets on this Mac.
+      Show active, legacy and local packs, download status and profiles for this Mac.
 
   dankattn router [--port 8340] [--models-dir <dir>] [--idle-unload <sec>] [options]
       Run the single-port multi-model router (auto-switches RAM-exclusive packs on demand).
