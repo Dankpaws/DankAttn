@@ -1,5 +1,6 @@
 // DankAttn: Qwen3.8-Flash-Next (qwen4_exp) on a DankAttn pack, M <= 16 rows per step.
 #pragma once
+#include "core/pack_identity.h"
 #include "core/pack.h"
 #include "core/mtl4.h"
 #include "core/burst_edit.h"
@@ -173,6 +174,7 @@ inline bool kv8_default() {
 }
 
 struct Model {
+  dankattn::PackIdentity pack_identity;
   mtl::Ctx C;
   std::string dir;
   // config
@@ -455,8 +457,11 @@ struct Model {
   uint64_t prefix_fingerprint() const;
   size_t prefix_bytes(uint32_t p) const;
   size_t df2_ring_bytes() const;  // one DFlash2 context ring (K or V) of one drafter layer
-  static bool read_prefix_header(const std::string& path, uint64_t expected_fp,
-                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr);
+  bool read_prefix_header(const std::string& path, uint64_t expected_fp,
+                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr) const;
+  // The scheduler waits for shared Metal copies before dispatching file I/O.
+  bool save_prefix_synced(const std::string& path, double* ms, size_t* bytes);
+  bool load_prefix_synced(const std::string& path, double* ms);
   bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
   bool load_prefix(const std::string& path, double* out_ms = nullptr);
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
@@ -597,6 +602,7 @@ struct Model {
   // Encode before the first write to recurrent state (S, conv / PLE history, h_last_row) in a step: orders it after
   // any checkpoint / snapshot copy still reading that state on the GPU (Mtl4Runtime::fence_copies)
   void state_fence(Rec& rc);
+  void reset_synced();
   void sync_copies() { if (mtl4 && mtl4->enabled) mtl4->wait_copies(); }  // CPU: those copies have finished
   // checkpoint blob copies: q4 (ordered by state_fence) with MTL4, else the legacy queue as before
   void state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait);

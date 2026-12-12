@@ -20,7 +20,9 @@ static inline uint16_t f2bf(float f) {
 }
 
 NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
-  NSDictionary* j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@(p.c_str())] options:0 error:nil];
+  NSData* data = [NSData dataWithContentsOfFile:@(p.c_str())];
+  pack_identity.manifest(data.bytes, data.length);
+  NSDictionary* j = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
   if (!j) { fprintf(stderr, "fatal: ngram table %s\n", p.c_str()); exit(1); }
   ngram_size = [j[@"ngram_size"] unsignedIntValue];
   heads_per = [j[@"heads_per_ngram"] unsignedIntValue];
@@ -53,7 +55,8 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
     if (!maps.count(f)) {
       int fd = open(f.c_str(), O_RDONLY);
       struct stat st;
-      fstat(fd, &st);
+      if (fd < 0 || fstat(fd, &st)) { perror(f.c_str()); exit(1); }
+      pack_identity.shard(st);
       void* m = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
       close(fd);
       if (m == MAP_FAILED) { fprintf(stderr, "fatal: mmap %s\n", f.c_str()); exit(1); }
