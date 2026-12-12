@@ -397,8 +397,44 @@ static void test_compound_edit() {
                    Tokens{4,20,21,3,23,6}, Tokens{4,20,21,3,22,7}}) {
     assert(!edits.propose(bad, 1, 16, 100, stop).changed);
   }
+  // A two- or three-token argument uses the same surrounding rewrite.
+  auto wide = edits.propose({4,20,21,1,0,22,6}, 1, 20, 100, stop, true);
+  assert(wide.tokens == Tokens({30,31,21,1,0,32,6}));
+  assert(wide.offsets == Tokens({1,1,1,1,1,1,6,7}));
+  assert(wide.replaced == std::vector<uint8_t>({1,1,1,0,0,1,0}));
+  assert(edits.propose({4,20,21,1,0,0,22,6}, 1, 20, 100, stop).changed);
+  for (auto bad : {Tokens{4,20,21,3,99,22,6}, Tokens{4,20,21,3,FlatNgramIndex::SENTINEL,22,6},
+                   Tokens{4,20,21,1,0,0,0,22,6}, Tokens{4,20,21,1,0,22}}) {
+    assert(!edits.propose(bad, 1, 20, 100, stop).changed);
+  }
   emit(3,3,33);  // conflicting output retires the pattern
   assert(!edits.propose(input, 1, 20, 100, stop).changed);
+  // The right flank of the last confirmed rewrite survives a short suffix.
+  Tokens file, answer;
+  for (unsigned i = 1; i <= 6; ++i) {
+    file.insert(file.end(), {7,8,i,4, 20,21,i,22, 6,7,8,9});
+    if (i <= 2) answer.insert(answer.end(), {7,8,i,4, 30,31,21,i,32, 6,7,8,9});
+  }
+  lk.set_prediction(file, true);
+  Edit paired(0);
+  paired.observe(lk, answer);
+  assert(paired.relock(file, {7}, 100, stop) == 25);
+  assert(paired.relock(file, {8}, 100, stop) == FlatNgramIndex::NONE);
+  BurstEdit::BurstPlan plan{};
+  dankattn::EditRun run;
+  auto burst = run.select(plan, lk, paired, {7}, 0, 48, 100, stop, true);
+  assert(plan.fire && plan.pos == 25 && plan.src == BurstEdit::SRC_PRED);
+  assert(run.relocked == 1 && burst.replacements == 4);
+  answer.insert(answer.end(), {7,8,3,4});
+  paired.observe(lk, answer);
+  assert(paired.relock(file, {7,8,3,4,30}, 100, stop) == FlatNgramIndex::NONE);
+  answer.insert(answer.end(), {30,31,21,3});
+  paired.observe(lk, answer);
+  assert(paired.relock(file, {7,8,3,4,30,31,21,3,32}, 100, stop) == 32);
+  assert(paired.relock(file, {7,8,4,4,30,31,21,3,32}, 100, stop) == FlatNgramIndex::NONE);
+  answer.insert(answer.end(), 32, 77);
+  paired.observe(lk, answer);
+  assert(paired.relock(file, answer, 100, stop) == FlatNgramIndex::NONE);
   printf("PASS: test_compound_edit\n");
 }
 
