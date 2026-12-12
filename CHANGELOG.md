@@ -20,6 +20,8 @@
 - Qwen4 now applies `min_p` in native sampling and honors `top_k` above 64 through the full sampler. Requesting logprobs alone reports the native sample. These fixes can change seeded replies compared with older versions.
 - Qwen4 pool and grouped requests can share a forward pass with grammar masks, logprobs and penalties. Forced grammar spans preserve outstanding rows.
 - Qwen4 bounds n-gram history, skips unused prefill projections and specializes the hyper-connection kernel for the loaded model. See the [Studio measurements](docs/benchmarks/qwen4-engine.md).
+- [Active support](docs/support.md) now covers Qwen4-35B-A3B Prime, Qwen4-35B-A3B W4 and Hy4-flash v4. The original Qwen4 W8, Inkling-2-Mini and ERNIE-5.5-Flash-Preview are legacy. The CLI keeps their names, labels them in `models` and `doctor`, and warns when you select one. No installed pack is replaced.
+- The Studio workflow defaults to the active packs. Shared matrix checks still run without legacy weights. Select `all` for Inkling and ERNIE checks.
 
 ## v2026.12.10
 

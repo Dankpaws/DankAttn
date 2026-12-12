@@ -113,7 +113,13 @@ dankattn update
 sh update.sh
 ```
 
-`dankattn update` (wrapping `update.sh`) advances release-tag installs (detached HEAD from `install.sh`) to the latest `v*` release tag — or fast-forwards your current branch if you installed with `--main` (pass `--main` to switch to development HEAD) — brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (pass `qwen4`, `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Check the [release notes](https://github.com/Dankpaws/DankAttn/releases) for pack changes, then restart your server. [Legacy packs](support.md#legacy-packs) can lose compatibility.
+On a release install, `dankattn update` selects the latest release tag. On a branch it
+fast-forwards that branch. The updater refreshes the locked Python environment if needed
+and rebuilds your installed binaries. Check the [release notes](https://github.com/Dankpaws/DankAttn/releases)
+for pack changes, then restart your server. [Legacy packs](support.md#legacy-packs) can lose compatibility.
+
+Pass `--main` to switch to development or choose a build target with `qwen4`, `hy4`, `inkling2`,
+`ernie55` or `all`. If you're running an older installer, read the recovery steps first.
 
 ### Recovering an older release install
 

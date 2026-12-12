@@ -1,8 +1,13 @@
 name: New model or feature proposal
-description: Propose a new model architecture, quantization format, or major change before writing code
+description: Discuss a model, pack, quantization format or feature before writing code
 title: "[Proposal] "
 labels: [enhancement]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Read [how support changes](https://github.com/Dankpaws/DankAttn/blob/main/docs/support.md).
+        An experiment or contribution can be useful without adding a pack to routine testing.
   - type: textarea
     id: what
     attributes:
@@ -14,7 +19,7 @@ body:
     id: why
     attributes:
       label: Why is it useful?
-      description: For example, a smaller model for lower-memory Macs, or a faster kernel
+      description: Which workload or Mac benefits? For a model or pack, what could it replace or what would it add?
     validations:
       required: true
   - type: textarea
@@ -31,7 +36,7 @@ body:
     id: verify
     attributes:
       label: How will you verify it?
-      description: The Mac you'll build and test on, and the reference implementation you'll check outputs against
+      description: What small test would catch wrong output? Include any extra weights, hardware or recurring test time it needs.
       value: |
         - Mac:
         - Reference implementation:

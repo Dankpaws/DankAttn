@@ -1,5 +1,7 @@
 # Inkling 2 Mini paired global verification
 
+> Inkling is a [legacy pack](support.md#legacy-packs). These measurements describe the tested build.
+
 Global verification can share each key/value load across two positions. Each position retains its original causal limit, attention split boundaries and reduction order. This changes neither the local attention algorithm nor the speculative acceptance rule.
 
 - `INK_VERIFY_KV_ROWS=2` selects the paired path on a linear, unwrapped global cache when there are at least three query positions. It defaults to 2 on the M5 Ultra with KV8 and 1 elsewhere. Set 1 for the original behavior. A shared prefix fork, a short row group, or a mismatched cache type takes the original path.

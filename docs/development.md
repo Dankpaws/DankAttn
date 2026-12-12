@@ -1,8 +1,13 @@
 # Development
 
-Back to the [README](../README.md).
+See [active packs](../README.md#models) and [how support changes](support.md).
+The layout below includes legacy engines so existing users can find their source.
 
 ## Architecture Highlights
+
+Qwen4 is the starting point for most experiments. See [measured Prime changes](benchmarks/qwen4-engine.md)
+and [prefill and concurrent decode](qwen4-prefill-lanes.md). Hy4 exercises a separate model loader,
+Engram table and drafting implementation. The two engines share the Metal runtime and matrix kernels.
 
 - **Register-direct quantized matmuls (`engine/kernels/mm2.metal`)**: W4, W6, and W8 weights unpacked directly into `mpp::tensor_ops::matmul2d` cooperative tensors with two-level split-K (`mm2`), shared-weight prefill (`mmp`), and indirect-dispatch grouped MoE prefill (`mmpg`) with fused SwiGLU epilogues (`EPI=3`).
 - **Exact multi-lane batching & joint speculation (`engine/hy4/spec.inc`, `serve.inc`)**: Up to 16 rows per step across concurrent slots. Each lane proposes DFly2 + zero-allocation 3-gram context-lookup drafts (`engine/lookup.h`), `draft_lanes()` batches drafting while prefetching Engram anchors, and `step_lanes()` verifies all lanes in one forward pass. Sampling uses counter-hashed Gumbel-max keyed by `(seed, pos)`, keeping speculation exact at any temperature.
@@ -130,7 +135,29 @@ Conversion scripts for `tencent/Hy4-flash` live in `hy4/convert/`:
 
 ## Verification & Tests
 
-Qwen4: `tests/gate.sh` runs the standing exactness gate on a real pack (about 2 minutes): `vtest` at 4 and 16 rows,
+Start with `sh tests/ci_cpu.sh` for the CPU suite. On the Studio the maintainer runs
+[the on-demand workflow](../.github/workflows/studio-gate.yml) on the merge commit.
+The build target determines which weights it exercises.
+
+| Target | Checks |
+| --- | --- |
+| `qwen4` | W4 exactness suite, Prime 16-row verification against single-row logits, and shared quantized matrix multiplication against a CPU reference. |
+| `active` (default) | The Qwen4 checks plus two Hy4 v4 score runs on the same input to check repeatability. |
+| `all` | Also build Inkling and ERNIE and run their score checks when the packs are installed. Check ERNIE 16-row verification in exact mode when present. |
+
+The live chat and vision smoke test uses W4. The score golden belongs to W4 alone.
+For Prime, `DANKATTN_PRIME_PACK` defaults to `pack-w8mix-cp` beside `DANKATTN_PACK`.
+Set `HY4_PACK` to the CLI's `models/pack-v4-h128-w6` if it isn't under `DANKATTN_PACK_ROOT`.
+Actions requires the active inputs for the chosen target. Local runs report absent extra packs
+as skipped. The runner can stop a local server, so use the individual tests below for development.
+
+A short check covers only the operation it runs. For example, if a change affects Hy4 batching,
+compare batched and solo results with `ntest`. Run `sh build.sh all` to check compilation of
+the whole distribution, including legacy engines.
+
+### Qwen4
+
+`tests/gate.sh` runs the standing exactness gate on a real pack (about 2 minutes): `vtest` at 4 and 16 rows,
 the 8,192-token score hash against `tests/golden_ids8k_kv8.sha256` (recorded on the published W4 pack with int8 K/V
 caches), speculative vs plain decode (greedy and sampled) and `ctest` with and without speculation.
 
@@ -143,7 +170,7 @@ DANKATTN_PACK=models/pack-qwen4-35b-w4g64-cal sh tests/gate.sh
 from decode (`PTEST_STRICT=1` counts it). Speculative and plain decode stay identical. Another pack needs its own
 golden hash: `DANKATTN_GATE_GOLDEN=<file> sh tests/gate.sh --bless` once, on a build you trust.
 
-Speed: measure a change 1:1 against the build it replaces with `bench/ab_step.sh <engine A> <engine B> <pack> <ids>`
+Use Prime for first experiments unless the change targets another pack. Measure a change 1:1 against the build it replaces with `bench/ab_step.sh <engine A> <engine B> <pack> <ids>`
 (same pack, context and rows, interleaved runs), and, for a change aimed at one mechanism, `AB_SDUMP=1` to check the
 term it should move. The hardware constants, the stage-graph dump (`sdump`) and the step model are in
 [hardware.md](hardware.md).
@@ -154,7 +181,9 @@ which it read. Two names stay as they were because published packs and older eng
 manifest format `opus-pack-v0` / `opus-hy4-pack-v0`, and the `'OPUS'`/`'OPCX'` frame tags of the engine's binary
 protocol.
 
-Hy4 includes built-in bit-exactness and performance tests:
+### Hy4
+
+Set `PACK` to the Hy4 pack directory and provide token ID files for these checks.
 
 ```sh
 ./build/dankattn-hy4 "$PACK" vtest ids3k.bin             # 16-row verify == 1-row decode (0 diff logits)
@@ -164,4 +193,4 @@ Hy4 includes built-in bit-exactness and performance tests:
 ./build/dankattn-hy4 "$PACK" pprof ids12k.bin            # Per-op GPU timestamp breakdown
 ```
 
-`hy4/test_gate.sh` runs the full regression suite (`vtest`, `ntest 4`, `ctest`, `jtest`, `bench`, `spec`) and restarts `:8341` with a smoke check.
+`hy4/test_gate.sh` stops the server on port 8341, runs the full regression suite (`vtest`, `ntest 4`, `ctest`, `jtest`, `bench`, `spec`) and restarts `:8341` with a smoke check.
