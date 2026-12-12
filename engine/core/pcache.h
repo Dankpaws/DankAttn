@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <cerrno>
 #include <mutex>
 #include <string>
 #include <sys/mount.h>
@@ -22,29 +25,32 @@ inline size_t free_disk_bytes(const std::string& dir) {
   return statfs(dir.c_str(), &f) == 0 ? size_t(f.f_bavail) * f.f_bsize : 0;
 }
 
-// Scan `dir` for files ending in `ext` (unlinking stale `.tmp` files). Calls `load_fn(full_path, entry)`
-// which returns true if valid; invalid/mismatched files are unlinked. Returns entries sorted oldest-first.
+// Only names emitted by start_save belong to this cache.
+inline bool cache_name(const std::string& name, const std::string& ext) {
+  if (!name.ends_with(ext)) return false;
+  const auto base = name.substr(0, name.size() - ext.size());
+  return base.size() >= 18 && base.size() <= 27 && base[16] == '-' &&
+         base.find_first_not_of("0123456789abcdef") == 16 &&
+         base.find_first_not_of("0123456789", 17) == std::string::npos;
+}
+
+// Called with exclusive ownership of the cache child directory. Leave foreign files alone.
 template <typename Entry, typename LoadFn>
 inline bool scan_dir(const std::string& dir, const std::string& ext,
                      std::vector<Entry>& ents, uint64_t& clock, size_t& out_total, LoadFn&& load_fn) {
-  mkdir(dir.c_str(), 0700);
-  chmod(dir.c_str(), 0700);
   DIR* d = opendir(dir.c_str());
   if (!d) return false;
   std::vector<std::pair<double, Entry>> found;
   while (dirent* de = readdir(d)) {
     const std::string n = de->d_name;
-    if (n.size() <= ext.size() || n.substr(n.size() - ext.size()) != ext) {
-      if (n.size() > 4 && n.substr(n.size() - 4) == ".tmp") unlink((dir + "/" + n).c_str());
-      continue;
-    }
+    const bool stale = cache_name(n, ext + ".tmp");
+    if (!stale && !cache_name(n, ext)) continue;
     Entry en;
     en.path = dir + "/" + n;
     struct stat st{};
-    if (!load_fn(en.path, en) || stat(en.path.c_str(), &st) != 0) {
-      unlink(en.path.c_str());
-      continue;
-    }
+    if (lstat(en.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (stale) { unlink(en.path.c_str()); continue; }
+    if (!load_fn(en.path, en)) continue;
     found.push_back({double(st.st_mtimespec.tv_sec) + st.st_mtimespec.tv_nsec * 1e-9, std::move(en)});
   }
   closedir(d);
@@ -124,9 +130,23 @@ struct AsyncCache {
   std::string load_path;
   uint32_t load_rid = 0, load_c0 = 0;
 
+  // A private child and a single writer protect fixed-name .tmp files and eviction.
+  // Other processes can still serve without SSD caching.
+  int dir_fd = -1;
+  bool acquire_dir() {
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return false;
+    dir += "/dankattn" + ext;
+    if (mkdir(dir.c_str(), 0700) && errno != EEXIST) return false;
+    dir_fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st{};
+    return dir_fd >= 0 && fstat(dir_fd, &st) == 0 && st.st_uid == geteuid() &&
+           !(st.st_mode & 0077) && flock(dir_fd, LOCK_EX | LOCK_NB) == 0;
+  }
+
   ~AsyncCache() {
     wait_save();
     wait_load();
+    if (dir_fd >= 0) close(dir_fd);
   }
 
   void wait_save() {
@@ -150,9 +170,9 @@ struct AsyncCache {
     on = !dir.empty() && dir != "0";
     if (!on) return;
     size_t tot = 0;
-    if (!scan_dir(dir, ext, ents, clock, tot, std::forward<ScanFn>(scan_fn))) {
+    if (!acquire_dir() || !scan_dir(dir, ext, ents, clock, tot, std::forward<ScanFn>(scan_fn))) {
       on = false;
-      fprintf(stderr, "%s: pcache: cannot open %s, off\n", tag.c_str(), dir.c_str());
+      fprintf(stderr, "%s: pcache: directory busy or unavailable %s, off\n", tag.c_str(), dir.c_str());
       return;
     }
     fprintf(stderr, "%s: pcache %s: %zu files, %.2f GB, budget %.0f GB\n",
@@ -203,6 +223,9 @@ struct AsyncCache {
       char nm[96];
       snprintf(nm, sizeof nm, "/%016llx-%u%s", (unsigned long long)h, pos, ext.c_str());
       path = dir + nm;
+      // Never follow an unexpected symlink or truncate an existing staging file.
+      struct stat st{};
+      if (!lstat((path + ".tmp").c_str(), &st) || errno != ENOENT) return false;
     }
     hist.resize(pos);
     auto do_write = [this, pos, hist = std::move(hist), path = std::move(path),
