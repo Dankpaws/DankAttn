@@ -56,6 +56,7 @@ Only what has actually been checked is listed. Every merge to `main` passes the 
 ## Get started
 
 You need an Apple Silicon Mac with Metal 4, the Xcode Command Line Tools, and **Python 3.11+** (stock macOS Python is older; install via `brew install python@3.12` or python.org).
+For Qwen4, Metal 4 alone is not sufficient: the engine also checks that the GPU exposes its expected cooperative-matrix layout. It stops rather than returning invalid output if that layout is unavailable.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
