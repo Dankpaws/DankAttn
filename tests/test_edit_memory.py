@@ -7,7 +7,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
-from edit_memory import migration_draft
+from edit_memory import Draft, migration_draft
 from qwen4_chat import draft_read
 
 
@@ -36,9 +36,23 @@ def history(target=NEW):
     return [dict(role="user", content="Migrate both")] + a + b + read("c", "second.py", SOURCE)
 
 
+def decision(messages):
+    return migration_draft(messages, draft_read(messages, [], 1024), 1024)
+
+
 def draft(messages):
-    source = draft_read(messages, [], 1024)
-    return migration_draft(messages, source, 1024)
+    value = decision(messages)
+    return value.text, value.lines
+
+
+def chain(second, third=None):
+    msgs = history()
+    msgs += pair("d", "write", "File updated.", filePath="second.py", content=second)
+    msgs += read("e", "third.py", code(OLD, "other", 90))
+    if third is not None:
+        msgs += pair("f", "write", "File updated.", filePath="third.py", content=third)
+        msgs += read("g", "fourth.py", code(OLD, "final", 100))
+    return msgs
 
 
 class Memory(unittest.TestCase):
@@ -73,21 +87,56 @@ class Memory(unittest.TestCase):
         msgs[-2:-2] = sum((pair(str(i), "test", "Tests passed.") for i in range(6)), [])
         self.assertEqual(draft(msgs), (SOURCE, 0))
 
-    def test_chain_uses_latest_pair(self):
+    def test_conflict_pauses_until_confirmed(self):
         msgs = history()
         last = "convert(row[{}], scale=100)"
         msgs += pair("d", "write", "Wrote file successfully.", filePath="second.py",
                      content=code(last, "value", 30))
         msgs += read("e", "third.py", code(OLD, "other", 90))
-        self.assertEqual(draft(msgs), (code(last, "other", 90), 5))
+        self.assertEqual(decision(msgs), Draft(code(OLD, "other", 90), 0, "paused", 0, 5))
+        recovered = chain(code(last, "value", 30), code(last, "other", 90))
+        self.assertEqual(decision(recovered), Draft(code(last, "final", 100), 5, "confirmed", 5, 0))
+        alternating = chain(code(last, "value", 30), code(NEW, "other", 90))
+        self.assertEqual(decision(alternating), Draft(code(OLD, "final", 100), 0, "paused", 0, 5))
         msgs[-3]["content"] = "Write failed."
         self.assertEqual(draft(msgs), (code(OLD, "other", 90), 0))
+
+    def test_exceptions_and_reversal(self):
+        output = code(NEW, "value", 30)
+        one = output.replace(NEW.format(30), OLD.format(30))
+        two = one.replace(NEW.format(31), "special(row[31])")
+        self.assertEqual(decision(chain(one)), Draft(code(NEW, "other", 90), 5, "confirmed", 4, 1))
+        self.assertEqual(decision(chain(two)), Draft(code(OLD, "other", 90), 0, "paused", 3, 2))
+        reverse = chain(output, code("other(row[{}])", "other", 90))
+        self.assertEqual(decision(reverse), Draft(code(OLD, "final", 100), 0, "paused", 0, 5))
+        self.assertEqual(decision(chain(SOURCE)).state, "paused")
+        self.assertEqual(decision(chain(output + "extra\n")).state, "empty")
+
+    def test_only_predicted_changes_earn_credit(self):
+        for n, state in ((1, "paused"), (2, "confirmed")):
+            before = "# padding\n" * 100 + "".join(SOURCE.splitlines(True)[1:n+1])
+            after = before.replace(OLD.format(30), NEW.format(30)).replace(OLD.format(31), NEW.format(31))
+            msgs = chain(after)
+            msgs[5:7] = read("c", "second.py", before)
+            result = decision(msgs)
+            self.assertEqual((result.state, result.hits, result.misses), (state, n, 0))
+
+    def test_unrelated_rule_starts_independently(self):
+        msgs = chain(code("encode(x{})"))
+        msgs[5:7] = read("c", "second.py", code("decode(x{})"))
+        msgs[-2:] = read("e", "third.py", code("decode(x{})", "b"))
+        self.assertEqual(decision(msgs), Draft(code("encode(x{})", "b"), 5, "seed"))
+
+    def test_retry_counts_as_one_file(self):
+        msgs = chain(code(NEW, "value", 30))
+        msgs[7:7] = pair("retry", "write", "File updated.", filePath="second.py", content=SOURCE)
+        self.assertEqual(decision(msgs), Draft(code(NEW, "other", 90), 5, "confirmed", 5, 0))
 
     def test_budget_and_partial_reads(self):
         msgs = history("validate_and_normalize_with_an_extra_long_name(row[{}])")
         msgs[-2:] = read("c", "second.py", SOURCE * 4)
         self.assertEqual(draft_read(msgs, [], 120), SOURCE * 4)
-        self.assertEqual(migration_draft(msgs, SOURCE * 4, 120), (SOURCE * 4, 0))
+        self.assertEqual(migration_draft(msgs, SOURCE * 4, 120), Draft(SOURCE * 4, 0, "budget"))
         msgs = history()
         msgs[1]["tool_calls"][0]["function"]["arguments"]["offset"] = 10
         self.assertEqual(draft(msgs), (SOURCE, 0))

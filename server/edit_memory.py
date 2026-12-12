@@ -6,6 +6,7 @@ visible in its own prompt. A new user instruction ends the search.
 import json
 from pathlib import PurePosixPath
 import re
+from typing import NamedTuple
 
 from qwen4_chat import numbered_read
 
@@ -13,10 +14,11 @@ _TOKEN = re.compile(r"\w+|\s+|[^\w\s]")
 _SUCCESS = ("File updated.", "File written successfully.", "Wrote file successfully.")
 
 
-def _example(messages, limit):
-    """Match read(A), write(A), read(B) backwards, allowing retries."""
+def _examples(messages, limit):
+    """Yield completed read/write pairs newest first, within eight tool calls."""
     current = previous = content = None
     seen = set()
+    paths = set()
     for end in range(len(messages), max(1, len(messages) - 16), -2):
         assistant, result = messages[end-2:end]
         if not isinstance(assistant, dict) or not isinstance(result, dict):
@@ -52,13 +54,17 @@ def _example(messages, limit):
                     or "<content>\n1: " not in text.replace("\r\n", "\n")
                     or "</content>" not in text):
                 return
+            if path in paths:
+                return
+            paths.add(path)
             if current is None:
                 current = path
             elif path == previous:
                 before = numbered_read([result], limit=limit)
-                if before:
-                    return before, content
-                return
+                if not before:
+                    return
+                yield before, content
+                previous = content = None
             else:
                 return
         elif (current and name == "write" and path != current
@@ -83,21 +89,19 @@ def _tokens(line):
             return parts
 
 
-def _transfer(before, after, source, limit):
+def _learn(old, new):
     # Infer a single line template. Varying identifiers and numbers must
     # be copied from unambiguous input positions in every example.
-    old = before.removesuffix("\n").split("\n")
-    new = after.removesuffix("\n").split("\n")
     if len(old) != len(new):
-        return source, 0
+        return None
     examples = [(a, b) for a, b in zip(old, new) if a != b]
     if len(examples) < 3:
-        return source, 0
+        return None
     inputs, outputs = [], []
     for a, b in examples:
         x, y = _tokens(a), _tokens(b)
         if (not x or not y or (inputs and (len(x) != len(inputs[0]) or len(y) != len(outputs[0])))):
-            return source, 0
+            return None
         inputs.append(x)
         outputs.append(y)
 
@@ -109,22 +113,22 @@ def _transfer(before, after, source, limit):
             pattern.append(column[0])
         elif len(values) >= 3 and (all(v.isidentifier() for v in values) or all(v.isdecimal() for v in values)):
             if column in captures:
-                return source, 0
+                return None
             captures[column] = i
             pattern.append(str.isdecimal if column[0].isdecimal() else str.isidentifier)
         else:
-            return source, 0
+            return None
     if not captures or not any(isinstance(word, str) and word.isidentifier() for word in pattern):
-        return source, 0
+        return None
     for column in zip(*outputs):
         if column in captures:
             replacement.append(captures[column])
         elif len(set(column)) == 1:
             replacement.append(column[0])
         else:
-            return source, 0
+            return None
     if set(captures.values()) != {v for v in replacement if isinstance(v, int)}:
-        return source, 0
+        return None
 
     def rewrite(line):
         parts = _tokens(line)
@@ -140,20 +144,65 @@ def _transfer(before, after, source, limit):
 
     # Reject exceptions in the training file, including untouched matches.
     if any(a == b and rewrite(a) != a for a, b in zip(old, new)):
-        return source, 0
+        return None
+    return rewrite
+
+
+class Draft(NamedTuple):
+    text: str
+    lines: int
+    state: str
+    hits: int = 0
+    misses: int = 0
+
+
+def _feedback(rewrite, old, new):
+    """Score only predicted changes. Unchanged boilerplate earns no credit."""
+    hits = misses = 0
+    for line, actual in zip(old, new):
+        predicted = rewrite(line)
+        if predicted != line:
+            if predicted == actual:
+                hits += 1
+            else:
+                misses += 1
+    return hits, misses
+
+
+def migration_draft(messages, source, budget):
+    """Replay at most three files chronologically. No cross-request state."""
+    limit = min(131072, 8 * budget)
+    rewrite = None
+    state = "empty"
+    hits = misses = 0
+    for before, after in reversed(list(_examples(messages, limit))):
+        old = before.removesuffix("\n").split("\n")
+        new = after.removesuffix("\n").split("\n")
+        hits = misses = 0
+        if rewrite and len(old) == len(new):
+            hits, misses = _feedback(rewrite, old, new)
+            # Require at least two correct changes and 80% agreement on
+            # the latest file. A long winning streak cannot mask a reversal.
+            if hits >= 2 and hits >= 4 * misses:
+                state = "confirmed"
+                continue
+        # A conflicting write may suggest a replacement. Keep it on
+        # probation until another file confirms it. Unrelated templates
+        # with zero overlap can start independently.
+        rewrite = _learn(old, new)
+        state = "paused" if hits + misses else "seed" if rewrite else "empty"
+
+    if not rewrite or state == "paused":
+        return Draft(source, 0, state, hits, misses)
+
     lines, count, size = [], 0, 0
     for line in source.split("\n"):
         changed = rewrite(line)
         count += changed != line
         size += len(changed) + 1
         if size > limit + 1:
-            return source, 0
+            return Draft(source, 0, "budget", hits, misses)
         lines.append(changed)
-    return ("\n".join(lines), count) if count >= 2 else (source, 0)
-
-
-def migration_draft(messages, source, budget):
-    """Return a proposed copy and number of rewritten lines. Never edit messages."""
-    limit = min(131072, 8 * budget)
-    example = _example(messages, limit)
-    return _transfer(*example, source, limit) if example else (source, 0)
+    if count < 2:
+        return Draft(source, 0, "sparse", hits, misses)
+    return Draft("\n".join(lines), count, state, hits, misses)
