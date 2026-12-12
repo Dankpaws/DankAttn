@@ -14,14 +14,20 @@ after the last token of the pair. Copied arguments count as copies.
 After learning, the captured span can shrink or grow within the same
 one-to-three-token limit. Its surrounding literals must still match.
 
-For prediction buffers, a confirmed pair or two distinct confirmed
-substitutions can identify where the last right flank ended in the
-source. Before relying on ordinary lookup, the drafter can replay up
-to 32 tokens from that position, including the
+For prediction buffers, a confirmed pair identifies the source position
+at the end of the last right flank. Before relying on ordinary lookup,
+the drafter can replay up to 32 tokens from that position, including the
 pending target token. Replay must match the entire intervening output
 and end at a source operation boundary. A fresh burst still needs a
 complete replacement and enough tokens for the ordinary verifier.
 `EDIT_RUN relocked` counts these proposals. The target decides acceptance.
+
+If an earlier file in the conversation already contains the migrated
+code, ordinary lookup can be a better match than the latest read. With
+a prediction buffer present, a literal history burst still qualifies
+after learning when ordinary lookup selects it, at least 16 tokens match
+and the preview contains no changes. This path ends at the original
+prompt boundary. `literal_runs` counts these retained proposals.
 
 The first transformed probe uses up to 48 rows with a prediction buffer
 and 96 with history alone. The next probe can reach 256 rows when a full
