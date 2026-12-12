@@ -1,0 +1,27 @@
+vtest: 128 positions, 55 verify blocks: 128/128 bit-identical, max |diff| 0 (pos 0)
+vtest: 128 positions, 14 verify blocks: 128/128 bit-identical, max |diff| 0 (pos 0)
+qsatest ctx 4096 qmt_nb 0 blocks 1024 hash 264ae86fe0b5938b
+qsatest ctx 4096 qmt_nb 0 blocks 1024 hash 264ae86fe0b5938b
+spec == plain for 120/120 tokens (identical)
+spec == plain for 120/120 tokens (identical)
+walltest slot  1 row : wall   7.69 ms  GPU   7.48 ms  host  0.20 ms ( 2.6%)  ops/step 605
+walltest lanes  1 rows: wall   7.73 ms  GPU   7.51 ms  host  0.22 ms ( 2.8%)  ops/step 605  129.4 tok/s
+e5dafa5 KV8=1
+scored 8192 tokens, GPU 10009.7 ms, logits hash a4ad1e2625f7e6fc
+5ee32f1c6ea5d0b4e021f1e11c7b806cba38fc34929f177c66433883f334d23d  -
+a551a52 KV8=1
+scored 8192 tokens, GPU 10017.6 ms, logits hash a4ad1e2625f7e6fc
+5ee32f1c6ea5d0b4e021f1e11c7b806cba38fc34929f177c66433883f334d23d  -
+e5dafa5 KV8=0
+scored 8192 tokens, GPU 9704.4 ms, logits hash 8ed1952ea6264fcc
+a551a52 KV8=0
+scored 8192 tokens, GPU 9727.2 ms, logits hash 8ed1952ea6264fcc
+CPU CI PASSED
+ok    score hash: 8f4df0d30ccf6e0ab6d6ceb69b216df186a15223531b404fc553b655ae021000
+info  ptest 8000: ptest: 8000-token prompt, 16-row vs 4096-row prefill: logits DIFFER, continuation DIFFERS
+GATE PASSED
+LIVE SMOKE PASSED
+ok    hy4 score deterministic: e4816177f4b55134
+ok    inkling2 score deterministic: 6f62ed03ee770a49
+ok    ernie55 score deterministic: bad108089dee00c0
+STUDIO GATE PASSED in 187s — commit unknown

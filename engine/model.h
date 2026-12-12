@@ -249,6 +249,13 @@ struct Model {
   id<MTLBuffer> g_w, g_u, g_ks, g_qs, g_p, g_gc;
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
   id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2][2];  // epi3: [w8 experts][gs64]
+  // Match the original pipeline as well as its exact reduction tree.
+  struct RowKernel {
+    id<MTLComputePipelineState> original, specialized;
+    uint32_t k, slices, splits;
+  };
+  std::vector<RowKernel> row_kernels;
+  id<MTLComputePipelineState> k_hc_pre_residual = nil;
   id<MTLComputePipelineState> k_mm_w16 = nil, k_epi1_w16 = nil, k_epi2_w16 = nil;
   id<MTLComputePipelineState> k_mmp_w16[3] = {}, k_mmp_w16_nf2[3] = {}, k_mmp_w16_nf1f[3] = {};
   bool act_fp16 = false, has_w16 = false;
