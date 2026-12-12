@@ -52,6 +52,7 @@ check_sh() {
 }
 run_step "shell syntax (sh -n)" check_sh
 run_step "score gate fixture" sh tests/gate_score_fixture.sh
+run_step "Studio gate fixture" sh tests/gate_studio_fixture.sh
 run_step "release and branch upgrades" "$PY" tests/test_upgrade_edges.py
 
 # 2. Python syntax compile check
