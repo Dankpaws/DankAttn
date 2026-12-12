@@ -91,7 +91,8 @@ struct GpuSampler {
         use_mask ? 1u : 0u,
         want_lp ? 1u : 0u,
         want_lp ? std::min<uint32_t>(n_top, 20u) : 0u,
-        temp > 0.0f ? temp : 0.0f,
+        // Top-1 is already the deterministic first-pass argmax, including ties.
+        temp > 0.0f && top_k != 1u ? temp : 0.0f,
         (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f,
         top_k,
         min_p > 0.0f ? min_p : 0.0f,

@@ -99,6 +99,22 @@ int main() {
          V, cpu_lp_ms, gpu_lp_ms, cpu_lp_ms / std::max(gpu_lp_ms, 1e-6));
   printf("BENCH V=%u (OPMK masked greedy): CPU=%.3f ms  GPU=%.3f ms  (%.1fx faster)\n",
          V, cpu_mk_ms, gpu_mk_ms, cpu_mk_ms / std::max(gpu_mk_ms, 1e-6));
+  // Tied cutoffs must be stable across simdgroups, including >64 tied
+  // candidates and masks smaller than the requested number of logprobs.
+  std::vector<uint32_t> tied;
+  for (uint32_t i = 0; i < 128; ++i) {
+    tied.push_back(100 + 1500 * i);
+    lg[tied.back()] = 2.f;
+  }
+  for (uint32_t seed = 0; seed < 32; ++seed) {
+    check("top1_tie", &tied, 1, 1, 1, 0, seed, 11, true, 20);
+    check("top7_tie", &tied, 1, 1, 7, 0, seed, 11, true, 5);
+  }
+  lg[tied.back()] = 3.f;
+  check("top7_higher", &tied, 1, 1, 7, 0, 1234, 11, true, 3);
+  tied.resize(2);
+  check("sparse_mask", &tied, 1, 1, 20, 0, 1234, 11, true, 20);
+
   printf("SAMPLE_TEST_OK\n");
   return 0;
 }
