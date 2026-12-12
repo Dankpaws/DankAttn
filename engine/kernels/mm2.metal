@@ -721,7 +721,9 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     if (!Mloc[t]) continue;
     const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
     device float* Yt = Y + size_t(t) * 16 * a.N;
-    for (uint m = sl; m < Mloc[t]; m += a.sgs) {
+    // Without a parallel join only slice 0 survived the first reduction.
+    // It must finish every row, including odd rows when nft > 1 and sgs == 2.
+    for (uint m = sl; m < Mloc[t]; m += (par_join ? a.sgs : 1u)) {
       if (!((live >> m) & 1u)) continue;
       float s = 0.0f;
       for (uint c = 0; c < a.ksplit; c += 16) {  // 16 partials at a time: issue every load first, then sum in split order

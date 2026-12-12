@@ -134,6 +134,15 @@ MULTI_RC=0
 MULTI_ENGINE_GATE="${MULTI_ENGINE_GATE:-1}"
 if [ "$GATE_RC" -eq 0 ] && [ "$SMOKE_RC" -eq 0 ] && [ "$MULTI_ENGINE_GATE" -eq 1 ]; then
   echo "== [5/5] Multi-Engine GPU Exactness Smoke (Hy4 / Inkling2 / ERNIE-5.5) =="
+  # Repeatability alone misses a kernel that consistently skips output rows.
+  if "${CXX:-clang++}" -std=c++20 -fobjc-arc -O2 bench/quant_test.mm -framework Metal -framework Foundation -o build/quant_test &&
+     qout=$("$REPO_ROOT/build/quant_test" 2>&1); then
+    printf '%s\n' "$qout" | tee -a "$GATE_LOG"
+    echo "ok    quantized matmul vs CPU" | tee -a "$GATE_LOG"
+  else
+    printf 'FAIL  quantized matmul vs CPU\n%s\n' "${qout:-compile failed}" | tee -a "$GATE_LOG"
+    MULTI_RC=1
+  fi
   PACK_ROOT="${DANKATTN_PACK_ROOT:-/Volumes/StudioSSD/models/dankattn-packs}"
   HY4_PACK="${HY4_PACK:-$PACK_ROOT/pack-dfly2b6}"
   INK_PACK="${INK_PACK:-$PACK_ROOT/pack-inkling2-mini-w8}"
@@ -159,6 +168,16 @@ if [ "$GATE_RC" -eq 0 ] && [ "$SMOKE_RC" -eq 0 ] && [ "$MULTI_ENGINE_GATE" -eq 1
   check_engine_det "hy4"      "$REPO_ROOT/build/dankattn-hy4"      "$HY4_PACK"
   check_engine_det "inkling2" "$REPO_ROOT/build/dankattn-inkling2" "$INK_PACK"
   check_engine_det "ernie55"  "$REPO_ROOT/build/dankattn-ernie55"  "$E5_PACK"
+  # vtest is diagnostic and can exit 0 on differing logits. Require its affirmative result.
+  if [ -x "$REPO_ROOT/build/dankattn-ernie55" ] && [ -d "$E5_PACK" ]; then
+    if out=$(E5_CAP=8192 E5_EXACT=1 "$REPO_ROOT/build/dankattn-ernie55" "$E5_PACK" vtest "$SYN_IDS" 16 2>&1) &&
+       printf '%s\n' "$out" | grep -Eq '^vtest K=16 at pos 48: 0 differing logits .* 0 argmax flips of 16 rows$'; then
+      echo "ok    ernie55 exact 16-row vs single-row verification" | tee -a "$GATE_LOG"
+    else
+      printf 'FAIL  ernie55 exact 16-row verification\n%s\n' "$out" | tee -a "$GATE_LOG"
+      MULTI_RC=1
+    fi
+  fi
   rm -f "$SYN_IDS"
 fi
 
