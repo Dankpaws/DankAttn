@@ -74,7 +74,7 @@ and prints what it picked. `dankattn models` shows what fits your Mac, and any p
 models may need macOS to allow more GPU memory. DankAttn prints the exact
 command when that happens.
 
-SSD prefix caches store private conversation data. See [storage, migration and cleanup](docs/install.md#ssd-prefix-cache-storage) before sharing an installation.
+By default Qwen4 saves text conversation prefixes on disk in `pcache_q4/` with a shared 40 GB budget. Set `DANKATTN_PCACHE=0` before launch to disable SSD caching. The files contain unencrypted conversation data. See [storage, migration and cleanup](docs/install.md#ssd-prefix-cache-storage) before sharing an installation.
 
 To update later, run `dankattn update`.
 

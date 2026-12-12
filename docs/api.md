@@ -28,6 +28,20 @@ If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Beare
 | `GET /health` | All models | Server and engine readiness |
 | `GET /metrics` | All models | Prometheus metrics (`GET /v1/metrics` returns JSON) |
 
+## Prompt reuse in `usage`
+
+Prompt reuse is automatic: a request resumes from whatever the engine still holds of its conversation (a slot, a lane,
+or the SSD prefix cache), so there is nothing to mark. When present, the usage fields below report reuse from all three sources. A cache hit alone does not identify an SSD restore.
+
+| Field | Endpoint | Meaning |
+| :--- | :--- | :--- |
+| `usage.prompt_tokens_details.cached_tokens` | `/v1/chat/completions`, `/v1/completions` | prompt tokens resumed instead of prefilled |
+| `usage.cache_read_input_tokens` | `/v1/messages` | the same number; `cache_creation_input_tokens` is always 0 |
+| `usage.dankattn.reused_prompt_tokens`, `prefill_ms`, `wall_ms`, `spec_rounds`, `accepted_drafts` | OpenAI endpoints | engine-side detail |
+
+Anthropic `cache_control` markers do not control disk retention. Set `DANKATTN_PCACHE=0` before
+starting the server to disable SSD caching. See [storage and cleanup](install.md#ssd-prefix-cache-storage).
+
 ---
 
 ## Chat choices and usage

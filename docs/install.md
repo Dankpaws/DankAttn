@@ -64,7 +64,7 @@ Useful commands:
 - `dankattn doctor` — verify chip, RAM, `iogpu.wired_limit_mb`, toolchain, downloaded packs, and auto-sized profiles.
 - `dankattn models` — which models are installed and the profile each gets on this Mac.
 - `dankattn run ~/path/to/pack` — run any DankAttn pack directory; the engine comes from its `manifest.json`. `dankattn pull <org>/<repo>` downloads any pack repo into `models/<repo>`, after which `dankattn run <repo>` works.
-- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model; Qwen4 supports opt-in SSD prefix caching via `DANKATTN_PCACHE=<dir>`.
+- `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model. All engines enable SSD prefix caching by default. [Review storage and cleanup](#ssd-prefix-cache-storage) or set `DANKATTN_PCACHE=0` to disable it.
 - `dankattn update` — pull the latest release and rebuild installed binaries (~4 seconds).
 
 ## Requirements
@@ -113,7 +113,11 @@ Run `dankattn doctor`: its `Front end` line runs the self-check and names the fa
 Each engine creates a private directory inside its cache root. Only one process writes a directory
 at a time. A second server using the same directory skips SSD caching. Files directly in the root,
 including snapshots from earlier versions, stay untouched. They can be removed manually when no
-older server uses them. Qwen4 remains opt-in. All Qwen4 packs and prefill configurations using one root share
+older server uses them. Qwen4 now defaults to `pcache_q4/` in the engine tree. Set `DANKATTN_PCACHE=<dir>` to
+choose a different root. On a conversation switch or clean stop, slot 0 can save text
+prefixes with at least 4,096 processed tokens. Image conversations are skipped.
+
+All Qwen4 packs and prefill configurations using one root share
 its private `dankattn.q4p` directory, one writer and one least-recently-used budget. The
 default budget is 40 decimal GB (`DANKATTN_PCACHE_GB`). Before a save, the engine also checks
 for 15 GB of free space beyond that write (`DANKATTN_PCACHE_FREE_GB`). Older files in the

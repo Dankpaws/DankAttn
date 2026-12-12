@@ -4,5 +4,6 @@ server.log
 *-server.log
 .venv/
 pcache/
+pcache_*/
 __pycache__/
 *.pyc
