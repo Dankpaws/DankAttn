@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `dankattn doctor` now reports missing or truncated model shards. Retry an interrupted download with `dankattn pull <model>`. The CLI checks the main manifest and declared tensor ranges before reporting a pack ready.
 - Release updates now keep downloaded models, protect local commits when switching branches and report Python setup failures. If an older updater stops after a model download, [rerun the installer from outside the checkout](docs/install.md#recovering-an-older-release-install).
 - Fix missing output rows in the shared split-K Metal kernel. This corrects ERNIE-5.5 replies and also affects non-default Inkling configurations. ERNIE skips older disk snapshots on the first run and rebuilds them as needed.
 - Qwen4 enables SSD prefix caching by default for text conversations from 4,096 processed tokens. Set `DANKATTN_PCACHE=0` before launch to opt out. [Storage and cleanup](docs/install.md#ssd-prefix-cache-storage) covers the 40 GB budget and how to delete saved conversation data.

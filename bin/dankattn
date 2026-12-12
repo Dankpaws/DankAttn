@@ -277,9 +277,20 @@ ensure_binary() {
   fi
 }
 
+check_pack() {
+  "$(pick_python)" "$ROOT/tools/check_pack.py" "$1"
+}
+
 ensure_pack() {
   # $1 = pack path. Downloads it when --pull was given, else explains how.
-  [ -f "$1/manifest.json" ] && return 0
+  if [ -f "$1/manifest.json" ]; then
+    if problem="$(check_pack "$1" 2>&1)"; then return 0; fi
+    # Never overwrite an existing custom directory to repair a named model.
+    if [ -z "$M_HF_REPO" ] || [ "$1" != "$ROOT/models/$M_PACK_DIRNAME" ]; then
+      die "Incomplete local pack at $1 ($problem). Check your pack path and restore its missing files."
+    fi
+    [ "$OPT_PULL" -eq 1 ] || die "Incomplete pack at $1 ($problem). Retry: dankattn pull $M_NAME"
+  fi
   [ -n "$M_HF_REPO" ] || die "No model pack at $1"
   if [ "$OPT_PULL" -eq 1 ]; then
     cmd_pull "$M_NAME" --dir "$1"
@@ -320,7 +331,9 @@ repo, dest = sys.argv[1], sys.argv[2]
 snapshot_download(repo_id=repo, local_dir=dest)
 ' "$M_HF_REPO" "$dest"
   fi
-  [ -f "$dest/manifest.json" ] || warn "$dest has no manifest.json: $M_HF_REPO may not be a DankAttn pack"
+  if ! problem="$(check_pack "$dest" 2>&1)"; then
+    die "Incomplete pack at $dest ($problem). Check the repository and retry the download."
+  fi
   say "Ready: $dest"
 }
 
@@ -372,7 +385,8 @@ installed_model() {
   found=""
   for m in $MODELS; do
     model_meta "$m"
-    [ -f "$(find_pack "")/manifest.json" ] && found="$found $m"
+    p="$(find_pack "")"
+    if [ -f "$p/manifest.json" ] && check_pack "$p" >/dev/null 2>&1; then found="$found $m"; fi
   done
   set -- $found $(other_packs)
   [ $# -eq 1 ] && echo "$1"
@@ -536,11 +550,20 @@ cmd_serve() {
 model_status() {
   # One line per supported model: installed or not, and the auto-sized profile for this Mac
   ram="$(detect_ram_gb)"
+  incomplete=0
   OPT_CAP=""; OPT_LANES=""; OPT_SIDE_CAP=""
   for m in $MODELS; do
     model_meta "$m"
     p="$(find_pack "")"
-    if [ -f "$p/manifest.json" ]; then st="installed ($p)"; else st="not downloaded (run: dankattn pull $M_NAME)"; fi
+    if [ ! -f "$p/manifest.json" ]; then
+      st="not downloaded (run: dankattn pull $M_NAME)"
+    elif problem="$(check_pack "$p" 2>&1)"; then
+      st="installed ($p)"
+    else
+      st="incomplete ($p, $problem)"
+      if [ "$p" = "$ROOT/models/$M_PACK_DIRNAME" ]; then st="$st (retry: dankattn pull $M_NAME)"; fi
+      incomplete=1
+    fi
     printf '  %-15s: %s\n' "$M_NAME" "$st"
     case "$M_FAMILY" in
       qwen)     resolve_qwen4_profile ;;
@@ -554,7 +577,12 @@ model_status() {
     echo "    -> $P_TIER_NOTE"
   done
   for n in $(other_packs); do
-    printf '  %-15s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
+    if problem="$(check_pack "$ROOT/models/$n" 2>&1)"; then
+      printf '  %-15s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
+    else
+      printf '  %-15s: incomplete (%s, %s)\n' "$n" "$ROOT/models/$n" "$problem"
+      incomplete=1
+    fi
   done
 }
 
@@ -610,6 +638,7 @@ cmd_doctor() {
   echo ""
   echo "Model Packs & Auto-Sized Profiles:"
   model_status
+  [ "$incomplete" -eq 0 ]
 }
 
 cmd_router() {

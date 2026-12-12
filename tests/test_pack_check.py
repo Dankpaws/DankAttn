@@ -1,0 +1,124 @@
+"""Offline CLI regression tests for an interrupted download with its manifest already present."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SRC = Path(os.environ.get("SOURCE", Path(__file__).resolve().parent.parent))
+NAME = "pack-qwen4-35b-w4g64-cal"
+
+
+class PackCheck(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory(prefix="pack check ")
+        self.addCleanup(sandbox.cleanup)
+        self.root = Path(sandbox.name)
+        self.env = dict(
+            HOME=str(self.root), DANKATTN_HOME=str(self.root), PYTHON=sys.executable, PATH=os.environ["PATH"]
+        )
+        self.pack = self.root / "models" / NAME
+        self.pack.mkdir(parents=True)
+        self.manifest = self.pack / "manifest.json"
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "format": "opus-pack-v0",
+                    "files": ["shard.bin", "scale.bin"],
+                    "tensors": {"proj": dict(file=0, off=1, bytes=3, sfile=1, soff=0, sbytes=2)},
+                }
+            )
+        )
+        self.shard = self.pack / "shard.bin"
+        self.scale = self.pack / "scale.bin"
+        self.shard.write_bytes(b"abcd")
+        (self.root / "tools").mkdir()
+        if (SRC / "tools/check_pack.py").exists():
+            (self.root / "tools/check_pack.py").symlink_to(SRC / "tools/check_pack.py")
+        # The fake engine and downloader stay in this test's home and never make requests.
+        for filename, code in [
+            (
+                ".venv/bin/hf",
+                '#!/bin/sh\necho fetch >> "$HOME/calls"\n'
+                'if [ "$REPAIR" = 1 ]; then printf xy > "$4/scale.bin"; fi\n',
+            ),
+            ("build/dankattn", "#!/bin/sh\nexit 2\n"),
+            ("server/dankattn_server.py", 'print("simulated start")\n'),
+        ]:
+            p = self.root / filename
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(code)
+            p.chmod(0o700)
+
+    def cli(self, *args, repair="0"):
+        return subprocess.run(
+            ["sh", SRC / "bin/dankattn", *args],
+            cwd=self.root,
+            env={**self.env, "REPAIR": repair},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    def test_doctor_partial_and_complete(self):
+        p = self.cli("doctor")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("missing shard scale.bin", p.stdout)
+        self.assertIn("dankattn pull qwen4-35b", p.stdout)
+        self.assertNotIn(": installed (", self.cli("models").stdout)
+        self.scale.write_bytes(b"ab")
+        p = self.cli("doctor")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn(": installed (", p.stdout)
+
+    def test_detect_short_weight_and_scale(self):
+        self.scale.write_bytes(b"a")
+        self.assertIn("short shard scale.bin", self.cli("doctor").stdout)
+        self.scale.write_bytes(b"ab")
+        self.shard.write_bytes(b"abc")
+        self.assertIn("short shard shard.bin", self.cli("doctor").stdout)
+
+    def test_malformed_manifest(self):
+        for text in ["{", "[]", '{"files":["shard.bin"],"tensors":{"t":{"file":-1,"off":0,"bytes":4}}}']:
+            self.manifest.write_text(text)
+            self.assertIn("incomplete (", self.cli("models").stdout)
+
+    def test_pull_requires_complete_files(self):
+        p = self.cli("pull", "qwen4")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn("Ready:", p.stdout)
+        p = self.cli("pull", "qwen4", repair="1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Ready:", p.stdout)
+
+    def test_run_pull_repairs_once(self):
+        p = self.cli("run", "qwen4")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("dankattn pull", p.stderr)
+        for _ in range(2):
+            p = self.cli("run", "qwen4", "--pull", repair="1")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("simulated start", p.stdout)
+        self.assertEqual((self.root / "calls").read_text(), "fetch\n")
+
+    def test_local_pack_never_overwritten(self):
+        custom = self.root / "custom"
+        self.pack.rename(custom)
+        p = self.cli("run", "qwen4", "--pack", custom, "--pull", repair="1")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_symlink_pack(self):
+        target = self.root / "scale"
+        target.write_bytes(b"ab")
+        self.scale.symlink_to(target)
+        self.assertEqual(self.cli("doctor").returncode, 0)
+        target.unlink()
+        self.assertNotEqual(self.cli("doctor").returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
