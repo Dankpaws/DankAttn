@@ -79,6 +79,17 @@ class Choice:
     def finish(self, parse, truncate, limit, strip, rf, want_lp):
         truncated = self.stopped or self.stats.get("length") or self.stats["generated"] >= limit
         content, calls = parse(self.sp, bool(truncated)) if truncate else parse(self.sp)
+        if self.in_tool and self.parser:
+            try:
+                self.parser.finish()
+                if len(calls) != self.parser.closed_calls or not calls:
+                    raise ef.ToolCallError("malformed_tool_call", "inconsistent Hy4 tool calls")
+            except ef.ToolCallError:
+                if not truncated:
+                    raise
+                # A partial second call invalidates the whole tool block.
+                content = self.sp.content.split(self.parser.BLOCK_OPEN, 1)[0]
+                calls = []
         if rf:
             content, self.schema = check_schema(content, rf)
         msg = {"role": "assistant", "content": content or None}
@@ -91,10 +102,6 @@ class Choice:
         if want_lp:
             self.result["logprobs"] = {"content": self.lps}
         if self.in_tool and self.parser:
-            if tail := self.parser.finish():
-                yield self.delta(tool_calls=tail)
-            if self.parser.call_idx >= 0 and not self.stopped:
-                self.result["finish_reason"] = "tool_calls"
             return
         rest = self.held
         if self.in_tool and strip is not None:

@@ -360,6 +360,39 @@ class TestHy4StreamToolParser(unittest.TestCase):
         got = self._assemble(deltas)
         self.assertEqual(json.loads(got[0]["arguments"]), {"cmd": 'true && echo "ok"'})
 
+    def test_hy4_tool_eof_and_truncation(self):
+        opening = "<tool_calls:opensource>"
+        call = ("<tool_call:opensource>lookup\n<arg_key:opensource>city</arg_key:opensource>"
+                "<arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource>")
+        xml = opening + call + call + "</tool_calls:opensource>"
+        for cut in range(len(opening), len(xml)):
+            parser = ef.Hy4StreamToolParser()
+            parser.feed(xml[:cut])
+            with self.assertRaises(ef.ToolCallError, msg=cut):
+                parser.finish()
+        for n in (1, 2):
+            for cut in (len(opening) + 3, xml.index("Paris") + 3, xml.rindex("Paris") + 3, len(xml)-1):
+                text = "intro" + xml[:cut]
+                app, _ = _build_test_app(lambda *args: (text, 0))
+                client = TestClient(app)
+                body = dict(messages=[dict(role="user", content="go")], max_tokens=len(text), n=n,
+                            tools=[dict(type="function", function=dict(name="lookup", parameters={"type":"object"}))])
+                url = "/v1/chat/completions"
+                choices = client.post(url, json=body).json()["choices"]
+                self.assertEqual(len(choices), n)
+                for choice in choices:
+                    self.assertEqual(choice["finish_reason"], "length")
+                    self.assertEqual(choice["message"], {"role":"assistant", "content":"intro"})
+                stream = client.post(url, json=dict(body, stream=True)).text
+                chunks = [json.loads(line[6:])["choices"][0] for line in stream.splitlines()
+                          if line.startswith("data: ") and line != "data: [DONE]"]
+                self.assertEqual([c["finish_reason"] for c in chunks if c["finish_reason"]], ["length"]*n)
+                error = client.post(url, json=dict(body, max_tokens=len(text)+1))
+                self.assertEqual(error.json()["error"]["code"], "incomplete_tool_call")
+                failed = client.post(url, json=dict(body, stream=True, max_tokens=len(text)+1)).text
+                self.assertIn("incomplete_tool_call", failed)
+                self.assertNotIn("[DONE]", failed)
+
     def test_streaming_http_with_prefix_text_and_tool_calls(self):
         xml = (
             "Let me check that file."
