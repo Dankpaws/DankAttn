@@ -167,6 +167,20 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
                 text[c["index"]] += c["delta"].get("content", "")
             self.assertEqual(text, ["abc💡"] * n)
 
+    async def test_plain_content_preserves_indentation_and_line_endings(self):
+        for n in (1, 2, 8, 16):
+            with self.subTest(n=n):
+                wanted = (["    return 42\r\n", "\t", "1. Red\n", "  💡  "] * 4)[:n]
+                scripts = [tokens(t, length=True) for t in wanted]
+                out = await complete(Engine(), scripts, False)
+                parts = await collect(await complete(Engine(), scripts, True))
+                text = [""] * n
+                for event in parts[:-1]:
+                    for c in json.loads(event[6:])["choices"]:
+                        text[c["index"]] += c["delta"].get("content", "")
+                self.assertEqual(text, wanted)
+                self.assertEqual([c["message"]["content"] for c in out["choices"]], text)
+
     def test_zero_limit_does_not_expand(self):
         with self.assertRaises(ef.BadRequest):
             ef.parse_chat_params({"max_tokens": 0})
