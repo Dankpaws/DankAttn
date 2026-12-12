@@ -123,7 +123,7 @@ _gids = itertools.count(1)
 _HAS_VISION = os.path.exists(os.path.join(args.pack, "vision", "manifest.json")) or os.path.exists(os.path.join(args.pack, "vit.bin"))
 register_common_routes(
     app, eng, args.model_id, args.cap, _hy4_lanes, render, tok,
-    extra_model_fields={"capabilities": {"synchronized_start": _hy4_lanes() > 1, "max_group": _hy4_lanes(), "vision": _HAS_VISION, "parallel_2d": True}},
+    extra_model_fields={"capabilities": {"synchronized_start": _hy4_lanes() > 1, "max_group": _hy4_lanes(), "vision": _HAS_VISION, "parallel_2d": _hy4_lanes() >= 2}},
 )
 register_2d_routes(
     app, eng, tok, lambda body: (splicer.splice(render(body)), render(body).endswith(THINK_OPEN)),
@@ -212,6 +212,8 @@ async def chat(request: Request):
         budget = 0
     need_constrained = (tool_dfa is not None) or (rf is not None)
     masker = await get_vocab_masker_async(tok) if need_constrained else None
+    pred_ids = parse_prediction(body, tok)
+    pred_ws = is_prediction_workset(body)
     lanes = []
     cdrvs = []
     try:
@@ -223,7 +225,7 @@ async def chat(request: Request):
                     eng, tok, {} if tool_dfa is not None else rf,
                     tuple(eng.default_stops) + tuple(extra_stops), thinking, THINK_CLOSE,
                     allow_ff=(top_lp is None), masker=masker,
-                    dfa=tool_dfa.clone() if tool_dfa is not None else None,
+                    dfa=tool_dfa,
                 )
                 if need_constrained else None
             )
@@ -254,8 +256,6 @@ async def chat(request: Request):
 
             cb = eng.metered(_make_track(q, held_ids, cdrv))
             c_seed = (seed + i) & ((1 << 64) - 1)
-            pred_ids = parse_prediction(body, tok)
-            pred_ws = is_prediction_workset(body)
             eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
                                          think_budget=budget, min_p=min_p, extra_stops=extra_stops, vision_imgs=vision_imgs,
                                          constrained=(cdrv is not None), top_logprobs=top_lp, penalties=penalties,
@@ -265,6 +265,12 @@ async def chat(request: Request):
                 cdrv.start(eid)
             sp = Splitter(tok, thinking, THINK_CLOSE, (HY_END, THINK_OPEN))
             lanes.append((eid, q, sp))
+    except asyncio.CancelledError:
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
+        raise
     except Unavailable as e:
         for c in cdrvs:
             c.close()

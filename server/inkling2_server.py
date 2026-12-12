@@ -224,11 +224,7 @@ class InkSplitter:
                 r_parts.append(val)
             elif kind == "content":
                 c_parts.append(val)
-        if r_parts:
-            return "reasoning", "".join(r_parts)
-        if c_parts:
-            return "content", "".join(c_parts)
-        return None, ""
+        return "".join(r_parts), "".join(c_parts)
 
     def flush(self):
         return []
@@ -239,7 +235,7 @@ install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_k
 _gids = itertools.count(1)
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: args.lanes, render, tok,
-    extra_model_fields={"capabilities": {"synchronized_start": args.lanes > 1, "max_group": args.lanes, "vision": False, "parallel_2d": True}},
+    extra_model_fields={"capabilities": {"synchronized_start": args.lanes > 1, "max_group": args.lanes, "vision": False, "parallel_2d": args.lanes >= 2}},
 )
 register_2d_routes(
     app, eng, tok, lambda body: (splicer.splice(render(body)), False),
@@ -834,6 +830,12 @@ async def chat(request: Request):
                 cdrvs.append(cdrv)
                 cdrv.start(eid)
             lanes.append((eid, q, InkSplitter()))
+    except asyncio.CancelledError:
+        for c in cdrvs:
+            c.close()
+        for eid, _, _ in lanes:
+            eng.cancel(eid)
+        raise
     except Unavailable as e:
         for c in cdrvs:
             c.close()
