@@ -409,6 +409,22 @@ static void test_compound_edit() {
   }
   emit(3,3,33);  // conflicting output retires the pattern
   assert(!edits.propose(input, 1, 20, 100, stop).changed);
+  // Learn on two-token arguments, then shrink. The literal output suffix
+  // still follows the last copied token. An exception at this width retires it.
+  Tokens wide_file, wide_answer;
+  for (unsigned i : {1, 2}) {
+    wide_file.insert(wide_file.end(), {7,8,i,4, 20,21,i,i,22, 6,7,8,9});
+    wide_answer.insert(wide_answer.end(), {7,8,i,4, 30,31,21,i,i,32, 6,7,8,9});
+  }
+  wide_file.insert(wide_file.end(), {7,8,3,4, 20,21,3,22, 6,7,8,9});
+  lk.set_prediction(wide_file, true);
+  Edit shrink(0);
+  shrink.observe(lk, wide_answer);
+  assert(shrink.propose(input, 1, 20, 100, stop).tokens == d.tokens);
+  wide_answer.insert(wide_answer.end(), {7,8,3,4, 30,31,21,3,33, 6,7,8,9});
+  shrink.observe(lk, wide_answer);
+  assert(!shrink.propose(input, 1, 20, 100, stop).changed);
+
   // The right flank of the last confirmed rewrite survives a short suffix.
   Tokens file, answer;
   for (unsigned i = 1; i <= 6; ++i) {
@@ -435,6 +451,20 @@ static void test_compound_edit() {
   answer.insert(answer.end(), 32, 77);
   paired.observe(lk, answer);
   assert(paired.relock(file, answer, 100, stop) == FlatNgramIndex::NONE);
+  // Two separate substitutions with unchanged argument tokens between
+  // them also establish a position, even without a captured argument.
+  Tokens calls, migrated;
+  for (unsigned i : {1,2,3,4,5}) {
+    calls.insert(calls.end(), {7,8,i,4, 20, 6,i,8,9, 21, 2,3,4,5});
+    if (i <= 2) migrated.insert(migrated.end(), {7,8,i,4, 30, 6,i,8,9, 31, 2,3,4,5});
+  }
+  lk.set_prediction(calls, true);
+  Edit separate(0);
+  separate.observe(lk, migrated);
+  assert(separate.active && !separate.compound);
+  plan = {};
+  auto multi = run.select(plan, lk, separate, {7}, 0, 48, 100, stop, true);
+  assert(plan.fire && plan.pos == 29 && multi.replacements == 6);
   printf("PASS: test_compound_edit\n");
 }
 
