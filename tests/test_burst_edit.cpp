@@ -317,7 +317,38 @@ static void test_workset_ema_backoff() {
   printf("PASS: test_workset_ema_backoff\n");
 }
 
+static void test_prediction_across_reset() {
+  BurstEdit be;
+  std::vector<uint32_t> doc(128);
+  for (uint32_t i = 0; i < doc.size(); i++) doc[i] = i + 100;
+  for (bool apply : {true, false}) {
+    be.sync_history({7, 8, 9, 10});
+    be.set_prediction(doc, apply);
+    auto* storage = be.pred_idx.tok.data();
+    {
+      dankattn::PendingPrediction pending(be, true);
+      be.clear_all();
+    }
+    assert(be.hist_idx.tok.empty());
+    assert(be.pred_idx.tok.data() == storage && be.pred_idx.tok == doc);
+    assert(be.pred_apply == apply);
+    assert(be.cursor_src == (apply ? BurstEdit::SRC_PRED : BurstEdit::SRC_NONE));
+    if (!apply) be.good = be.hist_smin;
+    auto bp = be.plan_burst({100, 101, 102, 103, 104, 105, 106, 107}, 128, 128);
+    assert(bp.fire && bp.src == BurstEdit::SRC_PRED);
+    be.set_prediction({});
+    assert(!be.has_prediction());
+  }
+  be.set_prediction(doc);
+  {
+    dankattn::PendingPrediction pending(be, false);
+    be.clear_all();
+  }
+  assert(!be.has_prediction());
+}
+
 int main() {
+  test_prediction_across_reset();
   test_forward_cursor_relock();
   test_multi_hunk_edit_simulation();
   test_sentinel_isolation();
