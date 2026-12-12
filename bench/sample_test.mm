@@ -108,9 +108,11 @@ int main() {
   }
   for (uint32_t seed = 0; seed < 32; ++seed) {
     check("top1_tie", &tied, 1, 1, 1, 0, seed, 11, true, 20);
+    check("top7_p50", &tied, 1, .5f, 7, 0, seed, 11, true, 5);
     check("top7_tie", &tied, 1, 1, 7, 0, seed, 11, true, 5);
   }
   lg[tied.back()] = 3.f;
+  check("top7_p50_higher", &tied, 1, .5f, 7, 0, 1234, 11, true, 3);
   check("top7_higher", &tied, 1, 1, 7, 0, 1234, 11, true, 3);
   tied.resize(2);
   check("sparse_mask", &tied, 1, 1, 20, 0, 1234, 11, true, 20);
