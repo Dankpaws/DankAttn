@@ -26,14 +26,29 @@ class Choice:
     result: dict | None = None
     schema: dict | None = None
     lps: list = field(default_factory=list)
+    lp_starts: list = field(default_factory=list)
     sent_lp: int = 0
+    fenced: bool | None = None
+
+    def add_logprob(self, item):
+        if not self.stopped:
+            self.lp_starts.append(len(self.sp.content))
+            self.lps.append(ef.format_logprob_entry(self.sp.tok, *item[1:]))
 
     def delta(self, **fields):
-        probs = self.lps[self.sent_lp:]
-        self.sent_lp = len(self.lps)
+        # Keep records for buffered stop candidates until their text is visible.
+        end = self.sent_lp
+        visible = len(self.sp.content) - len(self.held)
+        if "content" in fields:
+            while end < len(self.lps) and self.lp_starts[end] < visible:
+                end += 1
+        else:
+            end = len(self.lps)
+        probs = self.lps[self.sent_lp:end]
+        self.sent_lp = end
         return fields, ({"content": probs} if probs else None)
 
-    def token(self, item, stops, keep, marker, eng):
+    def token(self, item, stops, keep, marker, eng, schema=False):
         if self.stopped:
             return
         reason, content = self.sp.push(item)
@@ -51,6 +66,10 @@ class Choice:
             # The decoder sees the whole token. Trim its suffix too, before parsing.
             self.sp.content = self.sp.content[:len(self.sp.content) - len(self.held) + cut]
             self.held = self.held[:cut]
+            # A token crossing the boundary still contributes visible text.
+            while len(self.lps) > self.sent_lp and self.lp_starts[-1] >= len(self.sp.content):
+                self.lp_starts.pop()
+                self.lps.pop()
             self.stopped = True
             eng.cancel(self.eid)
         if marker and not self.in_tool and marker in self.held:
@@ -65,6 +84,16 @@ class Choice:
                     yield self.delta(tool_calls=ds)
         if self.in_tool:
             return
+        if schema:
+            # Only fenced JSON needs whole-answer normalization. Keep normal
+            # grammar output streaming, including its original whitespace.
+            if self.fenced is None:
+                first = self.held.lstrip()
+                if not first:
+                    return
+                self.fenced = first.startswith("`")
+            if self.fenced:
+                return
         # Hold only a possible delimiter. A complete tool span is parsed at EOF.
         if marker:
             for n in range(min(len(self.held), len(marker) - 1), 0, -1):
@@ -103,7 +132,8 @@ class Choice:
             self.result["logprobs"] = {"content": self.lps}
         if self.in_tool and self.parser:
             return
-        rest = self.held
+        rest = content if self.fenced else self.held
+        self.held = ""
         if self.in_tool and strip is not None:
             rest = strip.sub("", rest)
         if rest:
@@ -113,9 +143,9 @@ class Choice:
 
 
 def check_schema(content, rf):
-    cleaned = (content or "").strip()
-    lines = cleaned.splitlines()
-    if cleaned.startswith("```") and len(lines) >= 3 and lines[-1].strip() == "```":
+    cleaned = content or ""
+    lines = cleaned.strip().split("\n")
+    if cleaned.lstrip().startswith("```") and len(lines) >= 3 and lines[-1].strip() == "```":
         cleaned = "\n".join(lines[1:-1]).strip()
     try:
         value = json.loads(cleaned)
@@ -197,7 +227,7 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
                 async for c, item in source:
                     if isinstance(item, tuple):
                         if item[0] == "logprob" and want_lp and not c.stopped:
-                            c.lps.append(ef.format_logprob_entry(c.sp.tok, *item[1:]))
+                            c.add_logprob(item)
                         continue
                     if isinstance(item, dict):
                         c.stats = item
@@ -206,7 +236,7 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
                         deltas = c.finish(parse_tools_for_sp, tools_take_truncated, max_new,
                                           tool_strip_re, rf, want_lp)
                     else:
-                        deltas = c.token(item, stop_strs, keep, marker, eng)
+                        deltas = c.token(item, stop_strs, keep, marker, eng, bool(rf))
                     # An accepted token can be buffered by the decoder, stop matcher
                     # or tool parser. Send the role without waiting for visible text.
                     if announce:
@@ -258,3 +288,87 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
         return ef.tool_call_error(exc)
     except ef.ClientGone:
         return Response(status_code=499)
+
+
+def text_logprobs(choice, start, end, echo_len):
+    entries = choice.lps[start:end]
+    if not entries:
+        return None
+    return dict(tokens=[e["token"] for e in entries],
+                token_logprobs=[e["logprob"] for e in entries],
+                top_logprobs=[{t["token"]: t["logprob"] for t in e["top_logprobs"]} for e in entries],
+                text_offset=[echo_len + pos for pos in choice.lp_starts[start:end]])
+
+
+async def complete_text(request, body, eng, lanes, tok, rid, created, model_id,
+                        max_new, stops, top_lp, echo, mode):
+    """Use the chat queue, stop matcher and accounting for legacy completions."""
+    choices = [Choice(i, eid, q, ef.Splitter(tok, False, "", ()), None)
+               for i, (eid, q) in enumerate(lanes)]
+    stream = body.get("stream", False)
+    keep = max((len(s) - 1 for s in stops), default=0)
+    meta = dict(id=rid, object="text_completion", created=created, model=model_id)
+
+    def chunk(choice, include_usage=False):
+        data = dict(meta, choices=[] if choice is None else [choice])
+        if include_usage:
+            data["usage"] = usage(choices)
+        return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
+
+    async def events():
+        remaining = len(choices)
+        try:
+            if stream and echo:
+                for c in choices:
+                    yield chunk(dict(index=c.index, text=echo, logprobs=None, finish_reason=None))
+            async with aclosing(records(request, choices)) as source:
+                async for c, item in source:
+                    if isinstance(item, tuple):
+                        if item[0] == "logprob" and top_lp is not None:
+                            c.add_logprob(item)
+                        continue
+                    start = c.sent_lp
+                    if isinstance(item, dict):
+                        c.stats = item
+                        if "error" in item:
+                            raise EngineFailure(item["error"])
+                        deltas = c.finish(lambda sp: (sp.content, []), False, max_new, None, None, False)
+                    else:
+                        deltas = c.token(item, stops, keep, None, eng)
+                    for delta, _ in deltas:
+                        if stream:
+                            lp = text_logprobs(c, start, c.sent_lp, len(echo))
+                            yield chunk(dict(index=c.index, text=delta["content"], logprobs=lp, finish_reason=None))
+                            start = c.sent_lp
+                    if c.stats is not None:
+                        remaining -= 1
+                        fr = c.result["finish_reason"]
+                        if stream:
+                            yield chunk(dict(index=c.index, text="", logprobs=None, finish_reason=fr),
+                                        remaining == 0 and mode == "inline")
+                        else:
+                            c.result = dict(index=c.index, text=echo + c.sp.content, finish_reason=fr,
+                                            logprobs=text_logprobs(c, 0, len(c.lps), len(echo)))
+            if stream:
+                if mode == "separate":
+                    yield chunk(None, True)
+                yield "data: [DONE]\n\n"
+        except EngineFailure as exc:
+            if not stream:
+                raise
+            yield "data: " + json.dumps({"error": ef.api_error(str(exc))[1]}) + "\n\n"
+        finally:
+            for c in choices:
+                if c.stats is None and not c.stopped:
+                    eng.cancel(c.eid)
+
+    if stream:
+        return StreamingResponse(events(), media_type="text/event-stream")
+    try:
+        async for _ in events():
+            pass
+    except EngineFailure as exc:
+        return ef.error_response(str(exc))
+    except ef.ClientGone:
+        return Response(status_code=499)
+    return dict(meta, choices=[c.result for c in choices], usage=usage(choices))

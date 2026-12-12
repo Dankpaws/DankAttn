@@ -592,6 +592,75 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         self.assertEqual(md["usage"]["cache_read_input_tokens"], 7)
 
 
+class TestCompletionEdges(unittest.TestCase):
+    def client(self, events):
+        app, eng = _build_test_app(None)
+        eng.cancelled = []
+        eng.cancel = eng.cancelled.append
+
+        def submit(ids, limit, spec, t, p, k, seed, cb, **kw):
+            eng._rid += 1
+            for event in events(eng._rid):
+                cb(event)
+            return eng._rid
+
+        eng.submit = submit
+        return TestClient(app), eng
+
+    @staticmethod
+    def tokens(text, cached=0):
+        for b in text.encode():
+            yield ("logprob", b, -1., [(b, -1.)])
+            yield b
+        yield dict(prompt=10, generated=len(text.encode()), reused=cached, rounds=1, accepted=0,
+                   length=False, prefill_ms=3, wall_ms=8)
+
+    @staticmethod
+    def events(res):
+        return [json.loads(s[6:]) for s in res.text.split("\n") if s.startswith("data: ") and s != "data: [DONE]"]
+
+    def test_cancel_silent_sibling_on_first_error(self):
+        for stream in [True, False]:
+            client, eng = self.client(lambda rid: [{"error": "engine exited"}] if rid == 1 else [])
+            req = client._call("POST", "/v1/completions", dict(prompt="hi", n=2, stream=stream))
+            res = asyncio.run(asyncio.wait_for(req, timeout=2))
+            self.assertIn("error", res.text)
+            self.assertEqual(eng.cancelled, [2])
+
+    def test_offsets_stop_buffer_and_usage(self):
+        for text in ("abc", "abcSTOPmore"):
+            for first in (1, 8):
+                for stream in (False, True):
+                    c, _ = self.client(lambda rid: self.tokens(text, first if rid == 1 else 9-first))
+                    res = c.post("/v1/completions", json=dict(prompt="1234567890", n=2, echo=True,
+                                 stream=stream, stop="STOP", logprobs=1, stream_options={"include_usage": True}))
+                    records = self.events(res) if stream else [res.json()]
+                    u = records[-1]["usage"]
+                    self.assertEqual((u["prompt_tokens_details"]["cached_tokens"], u["dankattn"]["prefill_ms"]), (1, 6))
+                    for i in (0, 1):
+                        parts = [ch for e in records for ch in e["choices"] if ch["index"] == i]
+                        self.assertEqual("".join(ch["text"] for ch in parts), "1234567890abc")
+                        probs = [ch["logprobs"] for ch in parts if ch.get("logprobs")]
+                        self.assertEqual([t for lp in probs for t in lp["tokens"]], list("abc"))
+                        self.assertEqual([x for lp in probs for x in lp["text_offset"]], [10, 11, 12])
+
+    def test_chat_stops_and_json_fences(self):
+        url = "/v1/chat/completions"
+        body = dict(messages=[dict(role="user", content="hi")])
+        c, _ = self.client(lambda _: self.tokens("aSTOP"))
+        for stream in (True, False):
+            res = c.post(url, json=dict(body, stop="STOP", logprobs=True, stream=stream))
+            rows = self.events(res) if stream else [res.json()]
+            entries = [lp for e in rows for ch in e["choices"] for lp in (ch.get("logprobs") or {}).get("content", [])]
+            self.assertEqual([e["token"] for e in entries], ["a"])
+        c, _ = self.client(lambda _: self.tokens('```json\n{"x":1}\n```'))
+        body["response_format"] = dict(type="json_object")
+        plain = c.post(url, json=body).json()["choices"][0]["message"]["content"]
+        events = self.events(c.post(url, json=dict(body, stream=True)))
+        self.assertEqual(plain, '{"x":1}')
+        self.assertEqual("".join(ch["delta"].get("content", "") for e in events for ch in e["choices"]), plain)
+
+
 class TestPenaltyBinaryPacking(unittest.TestCase):
     def test_pack_penalties_flag_256(self):
         # Construct an EngineProc without spawning a subprocess
