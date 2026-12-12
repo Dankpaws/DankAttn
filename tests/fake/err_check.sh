@@ -4,7 +4,7 @@ set -u
 S=$1
 PACK=${2:-${DANKATTN_PACK:?pass a pack dir (only its tokenizer and chat template are read)}}
 PY=${PYTHON:-python3}
-TMP="/tmp/hcb/fake.$$"
+TMP="${TMPDIR:-/tmp}/hcb/fake.$$"
 mkdir -p "$TMP/bin"
 cp "$(dirname "$0")/fake_engine.py" "$TMP/bin/dankattn" && chmod +x "$TMP/bin/dankattn"
 

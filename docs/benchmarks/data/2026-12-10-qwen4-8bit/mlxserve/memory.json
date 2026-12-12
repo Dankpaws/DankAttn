@@ -1,0 +1,3 @@
+[{"spec": "on", "wired_gb": 42.32, "wired_above_baseline_gb": 39.26}
+,{"spec": "on", "after": "spec-on phases", "wired_gb": 47.87}
+,{"spec": "off", "after": "ladder", "wired_gb": 64.61}]

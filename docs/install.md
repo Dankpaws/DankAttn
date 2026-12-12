@@ -24,6 +24,10 @@ dankattn serve qwen4-35b smoke
 dankattn pull qwen4-35b-w8
 dankattn run qwen4-35b-w8
 
+# Qwen4-35B-A3B Prime (64 GB+, closest to the original weights; ~63 GB download)
+dankattn pull qwen4-35b-prime
+dankattn run qwen4-35b-prime
+
 # Inkling-2-Mini (~19 GB, runs on 32 GB+ Apple Silicon)
 dankattn pull inkling2
 dankattn run inkling2            # foreground (Ctrl-C to stop)
@@ -42,7 +46,7 @@ dankattn run ernie55
 
 `dankattn` inspects your Mac's unified memory and prints the exact profile it selects at startup — it never throttles speed, and any explicit flag or `DANKATTN_*` (Qwen4) / `INK_*` / `HY4_*` / `E5_*` env var overrides it (the Qwen4 engine's older `OPUS_*` names still work):
 
-| Unified RAM | Auto-sized `qwen4-35b` (W4) | Auto-sized `qwen4-35b-w8` |
+| Unified RAM | Auto-sized `qwen4-35b` (W4) | Auto-sized `qwen4-35b-w8` and `qwen4-35b-prime` |
 | :--- | :--- | :--- |
 | **96 GB+** | `cap=1048576` (1M) | `cap=1048576` (1M) |
 | **64 GB** | `cap=262144` | `cap=131072` |

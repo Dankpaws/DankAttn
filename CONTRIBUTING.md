@@ -1,6 +1,13 @@
 # Contributing to DankAttn
 
-Contributions are welcome! DankAttn is a from-scratch Metal 4 inference engine for Apple Silicon built to stay **fast, lean, and bit-exact**. These guidelines exist to keep the codebase easy to work on as new models and optimizations are added.
+Contributions are welcome! DankAttn is a from-scratch Metal 4 inference engine for Apple Silicon built to stay **fast, lean, and bit-exact**. These guidelines exist to keep the codebase easy to work on as new models and optimizations are added. Every pull request is reviewed against the same checklist, the maintainer's own included: [docs/REVIEW.md](docs/REVIEW.md).
+
+## Non-negotiables
+
+- **Bit-exact on the gated machine.** Output doesn't change unless the change is about the output, and then it says so and is measured.
+- **No device-specific branches in shared hot paths**, unless the device is detected once at startup and the default path stays as it was.
+- **Each model architecture is self-contained.** It doesn't add branches to the other engines.
+- **Nothing in the inference path except Objective-C++ and Metal.**
 
 ## Before You Code
 
@@ -34,6 +41,8 @@ All PRs **must be built and verified on Apple Silicon** by the contributor, with
 Include your test environment in the PR:
 - Apple Silicon chip, unified memory, and macOS version
 - Exact commands run and their output
+
+Your numbers come from your Mac. Before merging, the maintainer also runs the exactness gate on the gated machine (an M5 Ultra) against your PR's merge commit, and the result is posted to the PR. If you're on other hardware, the gate is what checks that your change doesn't move anything there; your own runs are what show it works on yours. Code that only matters on other hardware has to be detected at startup or opt-in, and must refuse to run on hardware it doesn't recognize.
 
 ### Changes to existing engines (Qwen4, Inkling-2-Mini, Hy4, ERNIE-5.5)
 - **Correctness:** Pass the built-in bit-exactness checks (`vtest`, `ntest`, `ctest`, `jtest`, or `tests/gate.sh` for Qwen4 / `hy4/test_gate.sh` for Hy4, as applicable). A change that alters numerics on purpose re-blesses the golden hash and reports KL / top-1 against the reference.

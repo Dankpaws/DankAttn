@@ -5,6 +5,7 @@
 #include "model.h"
 #include "qvision.h"
 #include "core/cli.h"
+#include "core/runtime.h"
 #include <chrono>
 #include <memory>
 #include <cmath>
@@ -108,7 +109,7 @@ int main(int argc, char** argv) {
       const size_t i0 = (argc > 5 && atoi(argv[5]) > 0) ? size_t(atoi(argv[5])) : 0;
       std::vector<float> lg;
       const auto res = dankattn::cli::run_score(
-          argv[4], ids, size_t(m.vocab), i0, qwen::MAXM,
+          argv[4], ids, size_t(m.vocab), i0, qwen::VMAX,
           [&](size_t npre, double*) {
             for (size_t i = 0; i < npre; i += qwen::MP) {
               std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + std::min(npre, i + qwen::MP));
@@ -129,8 +130,8 @@ int main(int argc, char** argv) {
       const size_t NV = m.lm_head.N;
       double s = 0;
       size_t cnt = 0;
-      for (size_t i = 0; i + 1 < ids.size(); i += qwen::MAXM) {
-        const size_t e = std::min(ids.size() - 1, i + qwen::MAXM);
+      for (size_t i = 0; i + 1 < ids.size(); i += qwen::VMAX) {
+        const size_t e = std::min(ids.size() - 1, i + qwen::VMAX);
         std::vector<uint32_t> chunk(ids.begin() + i, ids.begin() + e);
         std::vector<float> lg;
         double ms;
@@ -206,6 +207,13 @@ int main(int argc, char** argv) {
              m.conf_rate[3], m.conf_rate[4], m.conf_rate[5]);
       for (int i = 0; i < std::min(n, 24); i++) printf("%u ", sp[i]);
       printf("\n");
+      {
+        uint64_t hs = 1469598103934665603ull, hp = hs;
+        for (auto t : sp) hs = (hs ^ t) * 1099511628211ull;
+        for (auto t : pl) hp = (hp ^ t) * 1099511628211ull;
+        printf("stream hash: spec %016llx plain %016llx (%zu / %zu tokens)\n", (unsigned long long)hs, (unsigned long long)hp,
+               sp.size(), pl.size());
+      }
       return same == pl.size() ? 0 : 1;
     } else if (mode == "ptest") {
       // prefill (one big chunk) vs decode-path chunks (16 rows): the next-token logits and the
@@ -235,7 +243,7 @@ int main(int argc, char** argv) {
         return out;
       };
       std::vector<float> a, b;
-      auto oa = run(qwen::MAXM, a), ob = run(qwen::MP, b);
+      auto oa = run(qwen::VMAX, a), ob = run(qwen::MP, b);
       bool same = memcmp(a.data(), b.data(), a.size() * 4) == 0 && oa == ob;
       if (const char* dp = getenv("DANKATTN_PTEST_DUMP")) {  // debug: <dp>.a / <dp>.b final logits, continuations on stderr
         FILE* fa = fopen((std::string(dp) + ".a").c_str(), "wb"); fwrite(a.data(), 4, a.size(), fa); fclose(fa);
@@ -249,9 +257,12 @@ int main(int argc, char** argv) {
       // serving-path prefill timing (feed(), with the background n-gram fetch):
       // dankattn <pack> pftest <ids.bin> <T> [reps] [spec 0|1]. Rep r prefills ids[r*T .. (r+1)*T) after a reset,
       // so each rep hashes fresh n-grams (cold row cache) unless the file is shorter (then it wraps to 0).
+      // [chunk C]: feed the T tokens as consecutive C-token feed() calls, as the lane scheduler does while
+      // other lanes decode (prefill_one_chunk), and report per-chunk GPU time by depth.
       const size_t T = argc > 4 ? size_t(atoi(argv[4])) : 8192;
       const int R = argc > 5 ? atoi(argv[5]) : 3;
       const bool sp = argc > 6 && atoi(argv[6]);
+      const size_t CH = argc > 7 ? size_t(atoi(argv[7])) : 0;
       if (ids.size() < T) { fprintf(stderr, "pftest: ids file has %zu tokens < T\n", ids.size()); return 2; }
       unsigned long long hsum = 0;
       for (int r = 0; r < R; r++) {
@@ -261,7 +272,26 @@ int main(int argc, char** argv) {
         m.t_host = m.t_encode = m.t_ngwait = 0;
         qwen::SpecStats st;
         const auto t0 = std::chrono::steady_clock::now();
-        const uint32_t x = m.feed(p, sp, &st);
+        uint32_t x = 0;
+        if (CH == 0 || CH >= T) {
+          x = m.feed(p, sp, &st);
+        } else {
+          std::vector<double> cms;
+          double gsum = 0;
+          for (size_t i = 0; i < T; i += CH) {
+            std::vector<uint32_t> c(p.begin() + long(i), p.begin() + long(std::min(T, i + CH)));
+            qwen::SpecStats cs;
+            x = m.feed(c, sp, &cs);
+            cms.push_back(cs.prefill_ms);
+            gsum += cs.prefill_ms;
+          }
+          st.prefill_ms = gsum;
+          const size_t n = cms.size(), q = std::max<size_t>(1, n / 4);
+          double a = 0, b = 0;
+          for (size_t i = 0; i < q; i++) { a += cms[i]; b += cms[n - 1 - i]; }
+          fprintf(stderr, "pftest chunk %zu: %zu chunks, GPU ms/chunk first-quarter %.2f last-quarter %.2f mean %.2f\n", CH, n,
+                  a / double(q), b / double(q), gsum / double(n));
+        }
         const double w = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         hsum = hsum * 1099511628211ull + x;
         fprintf(stderr, "pftest rep %d (offset %zu): %zu tokens, wall %.1f ms (%.0f tok/s), GPU %.1f ms (%.0f tok/s), host prep %.1f ms, encode %.1f ms, ngram wait %.1f ms, next token %u\n",
@@ -308,7 +338,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < s.size();) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); counts.push_back(atoi(s.substr(i, j - i).c_str())); i = j + 1; }
       }
       const uint32_t NMAX = *std::max_element(counts.begin(), counts.end());
-      if (NMAX > uint32_t(qwen::NSLOT) || NMAX > qwen::MAXM) mtl::die("btest: more lanes than NSLOT or MAXM");
+      if (NMAX > uint32_t(qwen::NSLOT) || NMAX > qwen::VMAX) mtl::die("btest: more lanes than NSLOT or VMAX");
       const size_t STR = (ids.size() - WARM - T - 1) / NMAX;
       std::vector<qwen::Model*> L{&m};
       for (uint32_t k = 1; k < NMAX; k++) L.push_back(new qwen::Model(argv[1], m.cap, &m));
@@ -583,7 +613,7 @@ int main(int argc, char** argv) {
       const uint32_t OFF = argc > 9 ? atoi(argv[9]) : 5;
       auto idsB = read_ids(argv[4]);
       if (NL < 2 || NL > uint32_t(qwen::NSLOT)) mtl::die("ntest: 2..NSLOT lanes");
-      if (uint64_t(NL) * RA > qwen::MAXM) mtl::die("ntest: NL * rows exceeds MAXM");
+      if (uint64_t(NL) * RA > qwen::VMAX) mtl::die("ntest: NL * rows exceeds VMAX");
       const uint32_t V = m.vocab;
       auto tok_of = [&](uint32_t k, size_t i) -> uint32_t {
         if (k == 0) return ids[i];
@@ -700,10 +730,10 @@ int main(int argc, char** argv) {
       for (auto* p : L) p->reset();
       for (uint32_t k = 1; k < uint32_t(qwen::NSLOT); k++)
         for (size_t i = 0; i < OFF; i++) L[k]->forward({tok_of(k, i)}, 0);
-      printf("laneprof: %u rows per lane, MAXM %u\n", R, qwen::MAXM);
+      printf("laneprof: %u rows per lane, VMAX %u\n", R, qwen::VMAX);
       double prev = 0;
       for (uint32_t N = 1; N <= uint32_t(qwen::NSLOT); N++) {
-        if (uint64_t(N) * R > qwen::MAXM) break;
+        if (uint64_t(N) * R > qwen::VMAX) break;
         std::vector<qwen::Model*> ln(L.begin(), L.begin() + N);
         auto batch = [&](uint32_t base) {
           std::vector<std::vector<uint32_t>> tk(N);
@@ -742,6 +772,7 @@ int main(int argc, char** argv) {
       // reference: each lane alone, spec or plain
       std::vector<std::vector<uint32_t>> ref(NL);
       double solo_wall = 0;
+      uint32_t solo_rounds = 0, solo_acc = 0;
       for (uint32_t k = 0; k < NL; k++) {
         qwen::SpecStats s1;
         L[k]->reset();
@@ -751,6 +782,8 @@ int main(int argc, char** argv) {
           L[k]->generate(prompts[k], ntok, false, [&](uint32_t t) { ref[k].push_back(t); return true; }, &s1);
         }
         solo_wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        solo_rounds += s1.rounds;
+        solo_acc += s1.accepted;
       }
       // joint decoding stops a lane at end-of-sequence; the reference runs on past it
       for (auto& r : ref)
@@ -785,6 +818,7 @@ int main(int argc, char** argv) {
       printf("jtest spec=%d %u lanes x %u tokens: %zu/%zu match | rounds %u, %.2f tok/round, %.2f drafts/round, %.2f accepted/round\n",
              int(sp), NL, ntok, ok, tot, sj.rounds, NL * ntok / double(std::max(1u, sj.rounds)),
              double(sj.drafted) / std::max(1u, sj.rounds), double(sj.accepted) / std::max(1u, sj.rounds));
+      printf("jtest solo (slot path): %.2f accepted/round per lane over %u rounds\n", double(solo_acc) / std::max(1u, solo_rounds), solo_rounds);
       printf("jtest GPU per round: drafts %.2f ms, verify %.2f ms (%.1f rows), commit %.2f ms\n", sj.draft_ms / std::max(1u, sj.rounds),
              sj.verify_ms / std::max(1u, sj.rounds), double(sj.rows) / std::max(1u, sj.rounds), sj.commit_ms / std::max(1u, sj.rounds));
       printf("jtest wall: solo %.0f ms (%.1f tok/s/lane), joint %.0f ms (%.1f tok/s/lane, %.1f aggregate)\n",
@@ -931,12 +965,56 @@ int main(int argc, char** argv) {
       std::sort(v.rbegin(), v.rend());
       printf("MTP draft call %.3f ms (unprofiled)  sum of ops %.3f ms (profiled)\n", plain / steps, tot);
       for (auto& [ms, k] : v) printf("  %-22s %8.3f ms  %5.1f%%\n", k.c_str(), ms, 100 * ms / tot);
+    } else if (mode == "sdump") {
+      // per-dispatch stage descriptors of one decode step: DANKATTN_AUDIT=1 dankattn <pack> sdump <ids.bin> [M] [ctx]
+      // CSV on stdout: one line per dispatch (op, function, barrier before it, grid, threads, declared weight bytes),
+      // plus the router's distinct experts per layer. Analysis only; the step itself is encoded as in production.
+      if (!dankattn::audit::on()) { fprintf(stderr, "sdump: set DANKATTN_AUDIT=1\n"); return 2; }
+      const uint32_t M = argc > 4 ? atoi(argv[4]) : 1;
+      const uint32_t ctx = uint32_t(std::min<size_t>(argc > 5 ? atoi(argv[5]) : 1024, ids.size() - M));
+      for (size_t i = 0; i < ctx; i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, ctx)));
+      m.dump_nslots = m.C.buf(size_t(m.nL) * 4);
+      if (m.mtl4) m.mtl4->add_buffers({m.dump_nslots});
+      memset(m.dump_nslots.contents, 0xff, size_t(m.nL) * 4);
+      const std::vector<uint32_t> t(ids.begin() + ctx, ids.begin() + ctx + M);
+      double plain = 0;
+      const int NT = 20;
+      for (int s = 0; s < NT + 3; s++) {  // timed steps at the same position (rolled back), the first 3 warm
+        double ms = 0;
+        m.step(t, &ms);
+        if (s >= 3) plain += ms;
+        m.pos -= M; m.history.resize(m.history.size() - M);
+      }
+      dankattn::audit::log().clear();
+      dankattn::audit::cur_bytes() = 0;
+      dankattn::audit::cur_grouped() = 0;
+      dankattn::audit::recording() = true;
+      m.step(t);
+      dankattn::audit::recording() = false;
+      m.pos -= M; m.history.resize(m.history.size() - M);
+      printf("# sdump M=%u ctx=%u step_ms=%.4f nL=%u topk=%u E=%u\n", M, ctx, plain / NT, m.nL, m.topk, m.E);
+      const uint32_t* ns = (const uint32_t*)m.dump_nslots.contents;
+      printf("# nslots");
+      for (uint32_t li = 0; li < m.nL; li++) printf(" %u", ns[li]);
+      printf("\n");
+      printf("idx,op,fn,barrier,forced,gx,gy,gz,tx,ty,tz,indirect,wbytes,grouped,nranges\n");
+      const auto& v = dankattn::audit::log();
+      for (size_t i = 0; i < v.size(); i++) {
+        const auto& d = v[i];
+        printf("%zu,%s,%s,%d,%d,%u,%u,%u,%u,%u,%u,%d,%.0f,%u,%zu\n", i, d.op.c_str(), d.fn.c_str(), int(d.barrier), int(d.forced),
+               d.g[0], d.g[1], d.g[2], d.t[0], d.t[1], d.t[2], int(d.ind), d.wbytes, d.grouped, d.r.size());
+      }
     } else if (mode == "prof") {
       // per-op GPU time of decode steps at M rows: dankattn <pack> prof <ids.bin> <M> <steps>
       uint32_t M = argc > 4 ? atoi(argv[4]) : 1, steps = argc > 5 ? atoi(argv[5]) : 20;
       const uint32_t warm = getenv("DANKATTN_PROF_CTX") ? atoi(getenv("DANKATTN_PROF_CTX")) : 256;
-      for (size_t i = 0; i < warm && i < ids.size(); i += qwen::MP)
-        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, warm)));
+      // warm context: min(warm, ids) tokens (a file shorter than warm used to be read past its end)
+      const size_t wn = std::min<size_t>(warm, ids.size());
+      if (ids.size() < M) { fprintf(stderr, "prof: ids file has %zu tokens < M\n", ids.size()); return 2; }
+      for (size_t i = 0; i < wn; i += qwen::MP)
+        m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min<size_t>(i + qwen::MP, wn)));
+      if (wn < warm) fprintf(stderr, "prof: context %zu tokens (ids file shorter than %u)\n", wn, warm);
       std::map<std::string, double> prof;
       double plain = 0;
       for (uint32_t s = 0; s < steps; s++) {
@@ -972,30 +1050,48 @@ int main(int argc, char** argv) {
       }
       printf("qsatest ctx %u qmt_nb %u blocks %u hash %016llx\n", N, m.qmt_nb, N / m.ratio, (unsigned long long)h);
     } else if (mode == "pcachetest") {
-      // Round-trip SSD prefix cache exactness: dankattn <pack> pcachetest <ids.bin> [n_prefill] [n_gen]
-      const uint32_t N = argc > 4 ? uint32_t(atoi(argv[4])) : std::min<uint32_t>(4096u, uint32_t(ids.size() - 1));
+      // SSD prefix cache as the server uses it: dankattn <pack> pcachetest <ids.bin> [n_prefill] [n_gen] [spec 0|1]
+      // Turn 1 of conversation A (generate), save; turn 2 of A run straight on (the reference); then another
+      // conversation takes the model, A's file is loaded and turn 2 runs again. Passes when turn 2 after the load
+      // resumes from the whole saved prefix and matches the reference token for token. Rounds and accepted drafts
+      // are printed for both: with the drafter state restored they match too.
+      const uint32_t N = argc > 4 ? uint32_t(atoi(argv[4])) : std::min<uint32_t>(4096u, uint32_t(ids.size() / 2));
       const uint32_t G = argc > 5 ? uint32_t(atoi(argv[5])) : 32u;
-      if (ids.size() <= N) { fprintf(stderr, "pcachetest: ids too short\n"); return 2; }
-      std::vector<uint32_t> pre(ids.begin(), ids.begin() + N);
-      for (size_t i = 0; i < pre.size(); i += qwen::MP)
-        m.step(std::vector<uint32_t>(pre.begin() + i, pre.begin() + std::min(pre.size(), i + qwen::MP)));
-      const std::string tmp = "/tmp/dankattn_pcachetest.q4p";
+      const bool sp = argc > 6 && atoi(argv[6]);
+      const uint32_t EXT = 64;  // turn 2 adds the reply and EXT more prompt tokens
+      if (ids.size() < size_t(N) * 2 + EXT + 1 || N < 2048) { fprintf(stderr, "pcachetest: ids too short (need 2*N+%u, N >= 2048)\n", EXT); return 2; }
+      auto run = [&](const std::vector<uint32_t>& p, qwen::SpecStats* st) {
+        std::vector<uint32_t> o;
+        m.lk.set_prediction({});  // per request, as set_sampling does in the server
+        m.generate(p, G, sp, [&](uint32_t t) { o.push_back(t); return true; }, st);
+        return o;
+      };
+      std::vector<uint32_t> A(ids.begin(), ids.begin() + N);
+      m.reset();
+      const auto r1 = run(A, nullptr);
+      std::vector<uint32_t> A2 = A;
+      A2.insert(A2.end(), r1.begin(), r1.end());
+      A2.insert(A2.end(), ids.begin() + N, ids.begin() + N + EXT);
+      const std::string tmp = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/dankattn_pcachetest.q4p";
       double sms = 0.0, lms = 0.0;
       size_t bytes = 0;
       if (!m.save_prefix(tmp, &sms, &bytes)) { fprintf(stderr, "pcachetest: save_prefix failed\n"); return 1; }
-      std::vector<uint32_t> ref;
-      uint32_t t = ids[N];
-      for (uint32_t i = 0; i < G; i++) { t = m.step({t}).back(); ref.push_back(t); }
-      m.reset();
+      const uint32_t saved = m.pos;
+      qwen::SpecStats s_ref, s_got;
+      const auto ref = run(A2, &s_ref);
+      // another conversation on the same first 1,024 tokens (a shared system prompt) takes the model
+      std::vector<uint32_t> B(ids.begin(), ids.begin() + 1024);
+      B.insert(B.end(), ids.begin() + N + EXT, ids.begin() + N + EXT + (N - 1024));
+      run(B, nullptr);
       if (!m.load_prefix(tmp, &lms)) { unlink(tmp.c_str()); fprintf(stderr, "pcachetest: load_prefix failed\n"); return 1; }
       unlink(tmp.c_str());
-      std::vector<uint32_t> got;
-      t = ids[N];
-      for (uint32_t i = 0; i < G; i++) { t = m.step({t}).back(); got.push_back(t); }
-      const bool eq = (ref == got);
-      printf("pcachetest N=%u G=%u: %.1f MB, save %.1f ms, load %.1f ms — %s\n",
-             N, G, bytes / 1e6, sms, lms, eq ? "BIT-IDENTICAL" : "MISMATCH");
-      return eq ? 0 : 1;
+      const auto got = run(A2, &s_got);
+      const bool eq = ref == got, full = s_got.reused == saved;
+      printf("pcachetest(spec=%d) N=%u G=%u: %.1f MB, save %.1f ms, load %.1f ms; turn 2 reused %u of %u saved "
+             "(reference %u), rounds %u/%u, accepted %u/%u — %s%s\n",
+             sp, N, G, bytes / 1e6, sms, lms, s_got.reused, saved, s_ref.reused, s_got.rounds, s_ref.rounds,
+             s_got.accepted, s_ref.accepted, eq ? "BIT-IDENTICAL" : "MISMATCH", full ? "" : " (PARTIAL REUSE)");
+      return eq && full ? 0 : 1;
     } else if (mode == "ctxprof") {
       // decode step time vs context, one prefill: dankattn <pack> ctxprof <ids.bin> <ctx,ctx,...> [steps]
       // At each checkpoint: unprofiled M=1 / M=4 step time, greedy and sampled (T=1, top_p .95, top_k 20),
@@ -1033,6 +1129,65 @@ int main(int argc, char** argv) {
         printf("\n");
         fflush(stdout);
       }
+    } else if (mode == "walltest") {
+      // host share of a decode step: dankattn <pack> walltest <ids.bin> [T=48] [warm=1024]
+      // Wall clock vs GPU time and ops encoded per step, for a one-row slot step (m.step) and for joint one-row
+      // lane steps (forward_lanes, WALLTEST_LANES, default 1,2,4,8). wall - GPU = encode + commit + wait + readback.
+      const uint32_t T = argc > 4 ? atoi(argv[4]) : 48, WARM = argc > 5 ? atoi(argv[5]) : 1024;
+      std::vector<uint32_t> counts;
+      {
+        std::string s = getenv("WALLTEST_LANES") ? getenv("WALLTEST_LANES") : "1,2,4,8";
+        for (size_t i = 0; i < s.size();) { size_t j = s.find(',', i); if (j == std::string::npos) j = s.size(); counts.push_back(atoi(s.substr(i, j - i).c_str())); i = j + 1; }
+      }
+      const uint32_t NMAX = *std::max_element(counts.begin(), counts.end());
+      if (NMAX > uint32_t(qwen::NSLOT) || NMAX > qwen::VMAX) mtl::die("walltest: more lanes than NSLOT or VMAX");
+      if (ids.size() < size_t(WARM) * NMAX + T + 2) mtl::die("walltest: ids file too short");
+      using clk = std::chrono::steady_clock;
+      auto& ops = dankattn::Rec::op_count();
+      {  // slot: one-row decode steps, the token fed back
+        m.reset();
+        m.feed(std::vector<uint32_t>(ids.begin(), ids.begin() + WARM), false, nullptr);
+        uint32_t x = ids[WARM];
+        for (int i = 0; i < 4; i++) x = m.step({x})[0];  // warm
+        double g = 0, w = 0; uint64_t o0 = ops;
+        for (uint32_t t = 0; t < T; t++) {
+          double ms = 0;
+          auto t0 = clk::now();
+          x = m.step({x}, &ms)[0];
+          w += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+          g += ms;
+        }
+        printf("walltest slot  1 row : wall %6.2f ms  GPU %6.2f ms  host %5.2f ms (%4.1f%%)  ops/step %llu\n", w / T, g / T,
+               (w - g) / T, 100 * (w - g) / w, (unsigned long long)((ops - o0) / T));
+      }
+      std::vector<qwen::Model*> L{&m};
+      for (uint32_t k = 1; k < NMAX; k++) L.push_back(new qwen::Model(argv[1], m.cap, &m));
+      const size_t STR = (ids.size() - WARM - T - 1) / NMAX;
+      for (uint32_t NL : counts) {
+        for (uint32_t k = 0; k < NL; k++) {
+          L[k]->reset();
+          L[k]->feed(std::vector<uint32_t>(ids.begin() + k * STR, ids.begin() + k * STR + WARM), false, nullptr);
+        }
+        std::vector<qwen::Model*> act(L.begin(), L.begin() + NL);
+        std::vector<std::vector<uint32_t>> tk(NL);
+        for (uint32_t k = 0; k < NL; k++) tk[k] = {ids[k * STR + WARM]};
+        for (int i = 0; i < 4; i++) {  // warm
+          auto o = m.forward_lanes(act, tk, 0);
+          for (uint32_t k = 0; k < NL; k++) tk[k] = {o[k].back()};
+        }
+        double g = 0, w = 0; uint64_t o0 = ops;
+        for (uint32_t t = 0; t < T; t++) {
+          double ms = 0;
+          auto t0 = clk::now();
+          auto o = m.forward_lanes(act, tk, 0, nullptr, &ms);
+          w += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+          g += ms;
+          for (uint32_t k = 0; k < NL; k++) tk[k] = {o[k].back()};
+        }
+        printf("walltest lanes %2u rows: wall %6.2f ms  GPU %6.2f ms  host %5.2f ms (%4.1f%%)  ops/step %llu  %5.1f tok/s\n", NL,
+               w / T, g / T, (w - g) / T, 100 * (w - g) / w, (unsigned long long)((ops - o0) / T), NL * 1000.0 * T / w);
+      }
+      return 0;
     } else if (mode == "idletest") {
       // first-step latency after an idle gap: dankattn <pack> idletest <ids.bin> <idle seconds>
       const int idle = argc > 4 ? atoi(argv[4]) : 20;

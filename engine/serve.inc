@@ -28,7 +28,10 @@
 // running, else to a slot. Lane requests join the running joint step between steps: the lane resumes
 // from what it holds (prefill_to), its last prompt token gives the first token, then it decodes one row
 // per step; each row samples with its own request's settings, so a reply equals the same request run
-// alone. A slot request runs whole while the lanes wait; a group waits until no lane is running.
+// alone. A slot request yields to the lanes between its rounds; while lanes run, it moves to an idle lane at a
+// round boundary when it fits one (DANKATTN_HANDOFF, default on): the lane becomes an exact copy of the slot
+// (fork_from), is fed the last emitted token and decodes on in the joint step, so the reply is the same tokens
+// and every stream shares one weight read per step instead of taking turns. A group waits until no lane runs.
 //
 // Thinking budget: the reply starts inside a thinking block; after `budget` thinking tokens without the
 // end-of-thinking token, the `force` tokens (the front end's closing text) are fed and emitted in place of
@@ -167,6 +170,8 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix) {
     // m holds a prefix of `prefix`
   } else if (!m.restore_ckpt(c)) {
     m.reset();
+  } else if (m.has_df2 && m.df2_synced && m.df2_ctx_pos >= m.pos) {
+    m.df2_ctx_pos = uint32_t(m.pos);  // the ring's positions below the checkpoint hold the same tokens (as generate())
   }
   return m.pos;
 }
@@ -258,7 +263,7 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
     if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
     return false;
   };
-  auto row_off = [&](size_t M) { return (M > qwen::MAXM ? 0 : M - 1) * size_t(m.vocab) * 4; };
+  auto row_off = [&](size_t M) { return (M > qwen::VMAX ? 0 : M - 1) * size_t(m.vocab) * 4; };
   auto feed_ff = [&](const std::vector<uint32_t>& f) -> size_t {  // forced span: one forward pass
     double ms = 0;
     for (size_t i = 0; i < f.size(); i += qwen::MP) {
@@ -303,9 +308,16 @@ struct Server {
   double slot_protect_s = 600;
   size_t lane_min_out = 2048;  // a lane takes a request only with this much room left for its reply
   bool share_prefix = true;    // DANKATTN_SHARE_PREFIX: a new lane request may fork from another model's checkpoint
-  bool lane_spec = true;       // DANKATTN_LANE_SPEC: joint MTP speculation on the lanes (at most MAXM/2 running)
+  bool lane_spec = true;       // DANKATTN_LANE_SPEC: joint MTP speculation on the lanes (at most VMAX/2 running)
   bool in_slot = false;        // true while lone() is active on a slot (enables cooperative yield to pool lanes)
-  uint32_t pf_dec_chunk = dankattn::CommonConfig::load(nullptr).pf_dec_chunk;  // prefill chunk cap when lanes decode (0 = off)
+  bool handoff = true;         // DANKATTN_HANDOFF: a slot request moves to an idle lane while lanes run
+  qwen::Model* slot_m = nullptr;  // the slot lone() runs on while it may hand off (first phase, plain request)
+  uint64_t handoffs = 0;
+  // Prefill chunk cap when lanes decode (0 = off); halved by adaptive_pf_chunk at 2+ decoding streams. 2048, not the
+  // shared 256: with top-8 of 256 experts a 128-row chunk already streams ~98% of the experts, so small chunks cost
+  // nearly as much as large ones and multiply the stalls. M5 Ultra, fp16d pack, ~20K prompt beside 3 decoding
+  // streams (2026-12-09): TTFT 16-18 s -> 4.1-4.7 s, streams lose 2.5-3.3x fewer tokens, longest pause 0.11 -> 0.22 s.
+  uint32_t pf_dec_chunk = dankattn::CommonConfig::load(nullptr, {.pf_dec_chunk = 2048}).pf_dec_chunk;
   uint32_t loop_guard_lim = dankattn::CommonConfig::load(nullptr).loop_guard;  // exact-period repetition guard (0 = off)
   uint64_t spec_rounds = 0;
   std::vector<std::chrono::steady_clock::time_point> slot_at;  // last use of each slot
@@ -394,8 +406,11 @@ struct Server {
   bool to_lane(const Req& q, bool crowded) const {
     if (!pool || lanes.empty() || !fits_lane(q)) return false;
     if (!q.imgs.empty()) return false;        // image rows prefill on a slot (forward), not in joint steps
-    if (!in_slot) for (auto& s : slots) if (extends(*s, q)) return false;
-    if (lane_of(q) >= 0 || !runs.empty() || crowded) return true;
+    const int ln = lane_of(q);
+    if (!in_slot)
+      for (auto& s : slots)
+        if (extends(*s, q) && !(ln >= 0 && common(lanes[size_t(ln)]->history, q.ids) > common_vis(*s, q))) return false;
+    if (ln >= 0 || !runs.empty() || crowded) return true;
     const auto now = std::chrono::steady_clock::now();
     for (size_t s = 0; s < slots.size(); s++) {
       const bool held = slots[s]->history.size() >= KEEP_MIN &&
@@ -422,6 +437,7 @@ struct Server {
     return !(stop || ++r.n >= r.max_new || r.q->cancel);
   }
   void finish_run(Run& r) {
+    lanes[r.lane]->lp_full = false;
     const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - r.t0).count() * 1e3f;
     lane_used[r.lane] = ++tick;
     fprintf(stderr, "dankattn: lane %u req prompt %zu (reused %u%s) gen %u in %u joint steps, prefill %.0f ms, %.1f tok/s wall%s%s\n",
@@ -554,6 +570,7 @@ struct Server {
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
     r->exact = (q->flags & EXACT_FLAGS) != 0u;
+    m.lp_full = r->exact;  // exact lanes sample from whole logits rows (lm_head pruning stays off for them)
     r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
     r->reused = resume_to(m, head);
@@ -617,7 +634,7 @@ struct Server {
       for (size_t i = 0; i < f.size(); i += qwen::MP) {
         std::vector<uint32_t> c(f.begin() + long(i), f.begin() + long(std::min(f.size(), i + qwen::MP)));
         m.step(c);
-        if (i + qwen::MP >= f.size()) return (c.size() > qwen::MAXM ? 0u : c.size() - 1u) * size_t(m.vocab) * 4u;
+        if (i + qwen::MP >= f.size()) return (c.size() > qwen::VMAX ? 0u : c.size() - 1u) * size_t(m.vocab) * 4u;
       }
       return 0u;
     };
@@ -665,7 +682,7 @@ struct Server {
       if (!r->spec || !r->force.empty()) all_spec = false;
     }
     if (n_dec > 0) {
-      if (lane_spec && all_spec && n_dec * 2 <= qwen::MAXM) spec_step();
+      if (lane_spec && all_spec && n_dec * 2 <= qwen::VMAX) spec_step();
       else pool_step();
     }
   }
@@ -761,7 +778,68 @@ struct Server {
     }
   }
 
-  void lone(Req& q) {
+  // Handoff: slot model m stopped at a round boundary holding q.ids + said minus the last emitted token. An idle lane
+  // becomes an exact copy (fork_from), is fed that token (one decode row, the bits the slot would compute) and the
+  // request goes on as a Run in the joint step, with its count, thinking budget and loop guard carried over.
+  bool move_to_lane(const ReqP& qp, qwen::Model& m, const std::vector<uint32_t>& said, const Think& th,
+                    const dankattn::sched::LoopGuard& guard, uint32_t n, uint32_t max_new, const qwen::SpecStats& st,
+                    std::chrono::steady_clock::time_point t0) {
+    if (!qp || said.empty() || qp->cancel) return false;
+    const Req& q = *qp;
+    const size_t P = q.ids.size() + said.size() - 1;
+    if (m.pos != P || m.history.size() != P || !std::equal(q.ids.begin(), q.ids.end(), m.history.begin()) ||
+        !std::equal(said.begin(), said.end() - 1, m.history.begin() + long(q.ids.size()))) {
+      fprintf(stderr, "dankattn: handoff skipped: slot holds %zu tokens at pos %u, expected %zu\n", m.history.size(), m.pos, P);
+      return false;
+    }
+    int k = -1;
+    for (uint32_t i = 0; i < lanes.size(); i++)
+      if (!lane_busy(i) && (k < 0 || lane_used[i] < lane_used[size_t(k)])) k = int(i);
+    if (k < 0 || P + 9 + lane_min_out > lanes[0]->cap) return false;
+    qwen::Model& L = *lanes[size_t(k)];
+    const auto tf = std::chrono::steady_clock::now();
+    L.fork_from(m);
+    L.set_vision({});
+    set_sampling(L, q);
+    L.lp_full = false;
+    auto r = std::make_unique<Run>(qp);
+    r->lane = uint32_t(k);
+    r->max_new = std::min<uint32_t>(max_new, uint32_t(L.cap - q.ids.size() - 8));
+    r->n = n;
+    r->th = th;
+    r->guard = guard;
+    r->reused = st.reused;
+    r->t0 = t0;
+    r->forked = uint32_t(P);
+    r->spec = lane_spec && L.has_mtp;
+    qwen::SpecStats st2;
+    if (r->spec) {
+      L.mtp_pos = L.pos;
+      r->x = L.feed({said.back()}, true, &st2);
+      memcpy(L.seed_h_lane[k].contents, L.seed_h.contents, L.seed_h.length);
+      L.spec_level = 0;
+    } else {
+      r->x = L.feed({said.back()}, false, &st2);
+    }
+    r->fork_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tf).count();
+    r->pre_ms = float(st.prefill_ms);
+    lane_used[size_t(k)] = ++tick;
+    handoffs++;
+    fprintf(stderr, "dankattn: handoff %llu: slot request at %zu tokens (%u emitted) -> lane %d in %.1f ms\n",
+            (unsigned long long)handoffs, P, n, k, double(r->fork_ms));
+    bool on;
+    {
+      std::lock_guard<std::mutex> g(out_mu);
+      on = emit(*r);
+      flush();
+    }
+    if (on) runs.push_back(std::move(r));
+    else finish_run(*r);
+    return true;
+  }
+
+  // true when the request moved to a lane (handoff): its Run finishes it, so the caller must not forget it
+  bool lone(Req& q, const ReqP& qp = nullptr) {
     const uint32_t NS = uint32_t(slots.size());
     // slot choice: a slot this request extends (at most LOSE_MAX of its tokens dropped) with
     // the longest shared prefix; otherwise the slot where prefill now plus the loss of the
@@ -795,13 +873,13 @@ struct Server {
       if (q.ids.size() + 9 > slots[0]->cap) {
         error(q, "prompt of " + std::to_string(q.ids.size()) + " tokens exceeds the context capacity of " +
                      std::to_string(slots[0]->cap));
-        return;
+        return false;
       }
       max_new = uint32_t(slots[0]->cap - q.ids.size() - 8);
     }
-    if (q.ids.empty() || !max_new) { error(q, "empty prompt or max_tokens 0"); return; }
+    if (q.ids.empty() || !max_new) { error(q, "empty prompt or max_tokens 0"); return false; }
     std::vector<qwen::Model::VisSpan> vsp;
-    if (const std::string verr = vision_spans(*slots[si], q, vsp); !verr.empty()) { error(q, verr); return; }
+    if (const std::string verr = vision_spans(*slots[si], q, vsp); !verr.empty()) { error(q, verr); return false; }
     used[si] = ++tick;
     if (si < slot_at.size()) slot_at[si] = std::chrono::steady_clock::now();
     qwen::Model& m = *slots[si];
@@ -825,6 +903,10 @@ struct Server {
     qwen::SpecStats st;
     const auto t0 = std::chrono::steady_clock::now();
     Think th(q);
+    // generate() cuts a round's acceptance where the reply ends (Model::cut_accept): the budget's state is read live
+    m.think_end_id = q.think_end;
+    m.think_left = [&th]() -> uint32_t { return th.on ? th.budget - th.n : 0xFFFFFFFFu; };
+    struct ThinkOff { qwen::Model& m; ~ThinkOff() { m.think_left = nullptr; m.think_end_id = 0xFFFFFFFFu; } } think_off{m};
     bool spent = false;
     std::vector<uint32_t> said;  // emitted tokens, for the second phase of a spent budget
     auto say = [&](uint32_t t) {
@@ -851,26 +933,45 @@ struct Server {
               si, q.flags & EXACT_FLAGS, q.ids.size(), st.reused, n, st.rounds, double(n) / std::max(1u, st.rounds), st.prefill_ms,
               n / std::max(1e-9, double(wall) * 1e-3), q.cancel ? " (cancelled)" : "", looped ? " [loop-guard]" : "");
       end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new || looped);
-      return;
+      return false;
     }
     if (q.flags & EXACT_FLAGS) {
       bool length = false;
+      m.lp_full = true;  // exact_run samples from whole logits rows
       const uint32_t n = exact_run(m, q, max_new, st, length);
+      m.lp_full = false;
       const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
       fprintf(stderr, "dankattn: slot %u exact req (flags %u) prompt %zu (reused %u) gen %u, prefill %.0f ms, %.1f tok/s wall%s\n",
               si, q.flags & EXACT_FLAGS, q.ids.size(), st.reused, n, st.prefill_ms, n / std::max(1e-9, double(wall) * 1e-3),
               q.cancel ? " (cancelled)" : "");
       end(q, st.reused, n, n, 0, float(st.prefill_ms), wall, length);
-      return;
+      return false;
     }
-    uint32_t n = m.generate(q.ids, max_new, q.flags & 1, [&](uint32_t t) {
+    auto cb1 = [&](uint32_t t) {
       say(t);
       said.push_back(t);
       if (th.spent(t)) { spent = true; return false; }
       if (q.cancel || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end()) return false;
       if (guard.push(t, loop_guard_lim)) { looped = true; return false; }
       return true;
-    }, &st);
+    };
+    // while lanes run, the yield hook may ask generate() to stop at a round boundary (handoff_now): the request then
+    // moves to a lane, or, when that is not possible after all, continues here from what the slot holds
+    slot_m = (qp && handoff && pool && !lanes.empty() && (q.flags & 1) && q.imgs.empty()) ? &m : nullptr;
+    struct SlotOff { Server& s; qwen::Model& m; ~SlotOff() { s.slot_m = nullptr; m.handoff_now = false; } } slot_off{*this, m};
+    uint32_t n = m.generate(q.ids, max_new, q.flags & 1, cb1, &st);
+    while (m.handoff_now) {
+      m.handoff_now = false;
+      slot_m = nullptr;
+      if (move_to_lane(qp, m, said, th, guard, n, max_new, st, t0)) return true;
+      std::vector<uint32_t> p2 = q.ids;
+      p2.insert(p2.end(), said.begin(), said.end());
+      qwen::SpecStats st2;
+      n += m.generate(p2, max_new - n, q.flags & 1, cb1, &st2);
+      st.rounds += st2.rounds; st.accepted += st2.accepted; st.verify_ms += st2.verify_ms; st.draft_ms += st2.draft_ms;
+      st.wall_ms += st2.wall_ms;
+    }
+    slot_m = nullptr;
     // budget spent: emit the closing tokens and continue the same conversation with them (it extends
     // what the slot holds, so nothing is prefilled again). generate does not count the token its
     // callback refused, so count what was emitted.
@@ -910,10 +1011,12 @@ struct Server {
     end(q, st.reused, n, st.rounds, st.accepted, float(st.prefill_ms), wall, n >= max_new || looped);
     } catch (const std::runtime_error& e) {
       m.exact_hook = nullptr;
+      m.lp_full = false;
       m.reset();
       m.vspans.clear();
       error(q, e.what());
     }
+    return false;
   }
 
   void group(std::vector<ReqP> g) {
@@ -948,7 +1051,7 @@ struct Server {
     drv.set_vision({});
     set_sampling(drv, *g[0]);  // one setting for every row of a joint step
     static const bool group_spec_env = !(getenv("DANKATTN_GROUP_SPEC") && atoi(getenv("DANKATTN_GROUP_SPEC")) == 0);
-    const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::MAXM) &&
+    const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::VMAX) &&
                           std::all_of(g.begin(), g.end(), [](const ReqP& q) { return (q->flags & 1) != 0; });
     qwen::SpecStats pst;
     const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst, use_spec);
@@ -1188,6 +1291,10 @@ struct Server {
               admit(rq, uint32_t(k));
             }
             step_pool_lanes();
+            // lanes are running and one is idle: the slot request joins them at this round boundary
+            if (slot_m && !runs.empty() && slot_m->pos + 9 + lane_min_out <= lanes[0]->cap)
+              for (uint32_t k = 0; k < lanes.size(); k++)
+                if (!lane_busy(k)) { slot_m->handoff_now = true; break; }
           };
           struct YieldGuard {
             Server& s;
@@ -1198,8 +1305,7 @@ struct Server {
           } yg{*this};
           in_slot = true;
           for (auto& sl : slots) { sl->has_yield_work = has_work; sl->on_round_yield = yield_step; }
-          lone(*q);
-          forget(q->rid);
+          if (!lone(*q, q)) forget(q->rid);
         }
         continue;
       }
@@ -1227,9 +1333,8 @@ struct Server {
     in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr});
     if (pool) {
       run_pool();
-      pcache().wait_save();
-      pcache().wait_load();
       in.join();
+      save_on_stop();
       return;
     }
     std::deque<ReqP> lone_q;
@@ -1285,6 +1390,15 @@ struct Server {
       }
     }
     in.join();
+    save_on_stop();
+  }
+  // A clean stop (stdin closed: qwen4_serve.sh stop, the front end's --idle-unload sleep) keeps slot 0's
+  // conversation in the SSD prefix cache for the next start, as the Hy4 and ERNIE servers do. No-op without
+  // DANKATTN_PCACHE, under PC_MIN tokens, or with images in the conversation.
+  void save_on_stop() {
+    pcache().wait_save();
+    pcache().wait_load();
+    if (!slots.empty()) pcache().save(*slots[0]);  // synchronous; logs "pcache: saved ..."
   }
 };
 
@@ -1303,6 +1417,7 @@ int main(int argc, char** argv) {
   S.lane_min_out = size_t(env("DANKATTN_LANE_MIN_OUT", 2048));
   S.share_prefix = env("DANKATTN_SHARE_PREFIX", 1) != 0;
   S.lane_spec = env("DANKATTN_LANE_SPEC", 1) != 0;
+  S.handoff = env("DANKATTN_HANDOFF", 1) != 0;
   S.slots.emplace_back(new qwen::Model(argv[1], cap));
   // extra slots hold shorter conversations by default (DANKATTN_SLOT_CAP tokens, default cap / 2)
   const uint32_t cap2 = getenv("DANKATTN_SLOT_CAP") ? std::min<uint32_t>(cap, atoi(getenv("DANKATTN_SLOT_CAP"))) : cap / 2;

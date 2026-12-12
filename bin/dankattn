@@ -20,8 +20,8 @@ resolve_root() {
 ROOT="${DANKATTN_HOME:-$(resolve_root)}"
 
 # Supported models, in the order help and doctor list them
-MODELS="qwen4-35b qwen4-35b-w8 inkling2 hy4 ernie55"
-MODEL_ARGS="<qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55|pack dir>"
+MODELS="qwen4-35b qwen4-35b-w8 qwen4-35b-prime inkling2 hy4 ernie55"
+MODEL_ARGS="<qwen4-35b|qwen4-35b-w8|qwen4-35b-prime|inkling2|hy4|ernie55|pack dir>"
 
 say()  { printf '[dankattn] %s\n' "$*"; }
 warn() { printf '[dankattn] WARNING: %s\n' "$*" >&2; }
@@ -85,6 +85,9 @@ model_meta() {
     qwen4-w8|qwen4-35b-w8|qwen4-35b-a3b-w8)
       M_NAME="qwen4-35b-w8"; M_HF_REPO="Dankpaws/Qwen4-35B-A3B-DankAttn-w8"
       M_PACK_DIRNAME="pack-qwen4-35b-e8m8-dh64"; M_MODEL_ID="qwen4-35b-a3b"; family_meta qwen ;;
+    qwen4-prime|qwen4-35b-prime|qwen4-35b-a3b-prime|prime)
+      M_NAME="qwen4-35b-prime"; M_HF_REPO="Dankpaws/Qwen4-35B-A3B-DankAttn-Prime"
+      M_PACK_DIRNAME="pack-qwen4-35b-prime"; M_MODEL_ID="qwen4-35b-a3b"; family_meta qwen ;;
     inkling2|inkling|inkling-2-mini|ink)
       M_NAME="inkling2"; M_HF_REPO="Dankpaws/Inkling-2-Mini-DankAttn-w8"
       M_PACK_DIRNAME="pack-inkling2-mini-w8"; family_meta inkling2 ;;
@@ -197,7 +200,21 @@ resolve_ernie55_profile() {
 resolve_qwen4_profile() {
   # Sets: P_CAP, P_LANES, P_LANE_CAP, P_TIER_NOTE. Lanes (concurrent requests beside the main slot) are opt-in.
   ram="$(detect_ram_gb)"
-  if [ "$M_NAME" = "qwen4-35b-w8" ]; then
+  if [ "$M_NAME" = "qwen4-35b-prime" ]; then
+    if [ "$ram" -gt 0 ] && [ "$ram" -lt 64 ]; then
+      warn "Qwen4-35B-A3B Prime requires ~39.2 GB mapped weights (64 GB+ unified memory recommended; detected ${ram} GB). Consider 'qwen4-35b' (W4) for 32 GB Macs."
+    fi
+    if [ "$ram" -ge 96 ]; then
+      def_cap=1048576
+      P_TIER_NOTE="96 GB+ Prime profile (1M ctx, ~39.2 GB mapped weights + 21.5 GiB SSD n-gram, DFlash2 + MTP speculation ON)"
+    elif [ "$ram" -ge 64 ]; then
+      def_cap=131072
+      P_TIER_NOTE="64 GB Prime profile (128k ctx, ~39.2 GB mapped weights + 21.5 GiB SSD n-gram, DFlash2 + MTP speculation ON)"
+    else
+      def_cap=65536
+      P_TIER_NOTE="compact Prime profile (64k ctx; 64 GB+ unified memory recommended)"
+    fi
+  elif [ "$M_NAME" = "qwen4-35b-w8" ]; then
     if [ "$ram" -gt 0 ] && [ "$ram" -lt 64 ]; then
       warn "Qwen4-35B-A3B W8 requires ~37.8 GB mapped weights (64 GB+ unified memory recommended; detected ${ram} GB). Consider 'qwen4-35b' (W4) for 32 GB Macs."
     fi
@@ -272,7 +289,7 @@ ensure_pack() {
 }
 
 cmd_pull() {
-  [ $# -ge 1 ] || die "Usage: dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55|org/repo> [--dir <path>]"
+  [ $# -ge 1 ] || die "Usage: dankattn pull <qwen4-35b|qwen4-35b-w8|qwen4-35b-prime|inkling2|hy4|ernie55|org/repo> [--dir <path>]"
   case "$1" in
     */*)  # any Hugging Face repo holding a DankAttn pack; run it afterwards with `dankattn run <repo name>`
       M_NAME="${1##*/}"; M_HF_REPO="$1"; M_PACK_DIRNAME="$M_NAME" ;;
@@ -524,7 +541,7 @@ model_status() {
     model_meta "$m"
     p="$(find_pack "")"
     if [ -f "$p/manifest.json" ]; then st="installed ($p)"; else st="not downloaded (run: dankattn pull $M_NAME)"; fi
-    printf '  %-13s: %s\n' "$M_NAME" "$st"
+    printf '  %-15s: %s\n' "$M_NAME" "$st"
     case "$M_FAMILY" in
       qwen)     resolve_qwen4_profile ;;
       inkling2) resolve_inkling2_profile ;;
@@ -537,7 +554,7 @@ model_status() {
     echo "    -> $P_TIER_NOTE"
   done
   for n in $(other_packs); do
-    printf '  %-13s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
+    printf '  %-15s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
   done
 }
 
@@ -624,7 +641,7 @@ cmd_help() {
 DankAttn — Native Metal 4 LLM inference engine for Apple Silicon
 
 Usage:
-  dankattn pull <qwen4-35b|qwen4-35b-w8|inkling2|hy4|ernie55|org/repo> [--dir <path>]
+  dankattn pull <qwen4-35b|qwen4-35b-w8|qwen4-35b-prime|inkling2|hy4|ernie55|org/repo> [--dir <path>]
       Download pre-packed weights from Hugging Face (org/repo: any DankAttn pack repo, saved under models/).
 
   dankattn run [<model>|<pack dir>] [options]

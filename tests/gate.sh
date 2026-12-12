@@ -11,8 +11,10 @@
 #   score   logits of 8,192 tokens in 16-row steps, hashed: block selection runs from 2k on; compared to golden
 #   ptest   2,048-row prefill vs 16-row steps at 8,000 tokens: logits and continuation. Informational: the fast
 #           prefill (default since 2026-12-03) sums in another order than decode; PTEST_STRICT=1 counts it
-#   spec    speculative vs plain decode at 8k context, greedy and sampled
+#   spec    speculative vs plain decode at 8k context, greedy and sampled; 256 tokens from 300 (lookup bursts)
 #   ctest   resume from a checkpoint vs a fresh run, without and with speculation
+#   pcache  SSD prefix cache: save, another conversation, load; the next turn resumes from the whole file and
+#           matches the run that never left the slot, without and with speculation (DFlash2 ring restored)
 #   ntest   4-lane joint decode & 4-row verify vs solo reference (bit-identical)
 #   jtest   4-lane joint speculation vs solo reference (exact token match)
 #   vtower  (when DANKATTN_VISION_GOLDEN is set and <pack>/vision exists) 3-run determinism + still_frame kernel
@@ -27,16 +29,37 @@ fail=0
 check() {  # check <name> <pattern that must appear> <command...>
   name=$1; pat=$2; shift 2
   all=$("$@" 2>&1); rc=$?
-  out=$(echo "$all" | grep -E "^(vtest|ptest|ctest|spec ==|ntest verify|jtest spec=|vtower:)" | tail -1)
+  out=$(echo "$all" | grep -E "^(vtest|ptest|ctest|pcachetest|spec ==|ntest verify|jtest spec=|vtower:)" | tail -1)
   if [ "$rc" -eq 0 ] && echo "$out" | grep -q "$pat" && ! echo "$out" | grep -Eq "DIFFER|MISMATCH"; then echo "ok    $name: $out"
   else echo "FAIL  $name (rc=$rc): ${out:-$(echo "$all" | tail -1 | cut -c1-160)}"; fail=1; fi
 }
 DANKATTN_CLI_CAP=8192 check "vtest 4 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 4
 DANKATTN_CLI_CAP=8192 check "vtest 16 rows" "64/64 bit-identical" $B $P vtest $D/ids300.bin 64 16
-h=$(DANKATTN_CLI_CAP=32768 $B $P score $D/ids8k.bin /dev/stdout 2>/tmp/dankattn_gate_score.err | shasum -a 256 | cut -d' ' -f1)
-grep -q "^scored 8192 tokens" /tmp/dankattn_gate_score.err || { echo "FAIL  score run: $(tail -1 /tmp/dankattn_gate_score.err | cut -c1-160)"; fail=1; }
-if [ "$1" = "--bless" ]; then echo "$h" > $G; echo "blessed score hash $h"; fi
-if [ -f $G ] && [ "$h" = "$(cat $G)" ]; then echo "ok    score hash: $h"; else echo "FAIL  score hash: $h (golden $(cat $G 2>/dev/null || echo none))"; fail=1; fi
+score_tmp=$(mktemp -d "${TMPDIR:-/tmp}/dankattn-gate-score.XXXXXX") || exit 2
+trap 'rm -rf "$score_tmp"' EXIT
+# Stream the logits without storing the multi-GB output. POSIX sh has no
+# pipefail, so explicitly record the producer's exit status.
+digest=$(
+  {
+    score_rc=0
+    DANKATTN_CLI_CAP=32768 "$B" "$P" score "$D/ids8k.bin" /dev/stdout 2>"$score_tmp/stderr" || score_rc=$?
+    printf '%s\n' "$score_rc" > "$score_tmp/status"
+  } | shasum -a 256
+)
+digest_rc=$?
+h=${digest%% *}
+if [ "$digest_rc" -ne 0 ] || [ "$(cat "$score_tmp/status" 2>/dev/null)" != 0 ] ||
+   [ "${#h}" -ne 64 ] || ! grep -q '^scored 8192 tokens,' "$score_tmp/stderr"; then
+  echo "FAIL  score run: $(tail -1 "$score_tmp/stderr" | cut -c1-160)"
+  fail=1
+else
+  if [ "$1" = "--bless" ]; then
+    if printf '%s\n' "$h" > "$G"; then echo "blessed score hash $h"
+    else echo "FAIL  cannot write score golden: $G"; fail=1; fi
+  fi
+  if [ -f "$G" ] && [ "$h" = "$(cat "$G")" ]; then echo "ok    score hash: $h"
+  else echo "FAIL  score hash: $h (golden $(cat "$G" 2>/dev/null || echo none))"; fail=1; fi
+fi
 # the fast prefill (default since 2026-12-03) sums in another order than decode, so ptest reports its difference
 # and does not count; PTEST_STRICT=1 makes it count again
 if [ "${PTEST_STRICT:-0}" = 1 ]; then
@@ -46,8 +69,13 @@ else
 fi
 DANKATTN_CLI_CAP=32768 check "spec greedy" "(identical)" $B $P spec $D/ids8k.bin 120
 DANKATTN_CLI_CAP=32768 check "spec sampled" "(identical)" $B $P spec $D/ids8k.bin 120 1.0
+# 256 tokens from a short prompt: lookup bursts fire (and roll back) here; before 2026-12-10 a burst verified its rows
+# through the prefill kernels and this differed from plain at token 219 on the W4 pack
+DANKATTN_CLI_CAP=32768 check "spec greedy 256 (bursts)" "(identical)" $B $P spec $D/ids300.bin 256
 DANKATTN_CLI_CAP=32768 check "ctest plain" "continuation identical" $B $P ctest $D/ids8k.bin 0
 DANKATTN_CLI_CAP=32768 check "ctest spec" "continuation identical" $B $P ctest $D/ids8k.bin 1
+DANKATTN_CLI_CAP=32768 check "pcache plain" "BIT-IDENTICAL" $B $P pcachetest $D/ids8k.bin 3072 48 0
+DANKATTN_CLI_CAP=32768 check "pcache spec" "BIT-IDENTICAL" $B $P pcachetest $D/ids8k.bin 3072 48 1
 if [ "${GATE_SKIP_BATCH:-0}" != 1 ]; then
   DANKATTN_CLI_CAP=8192 check "ntest 4 lanes x 4" "bit-identical" $B $P ntest $D/ids300.bin $D/ids300.bin 4 32 4
   DANKATTN_CLI_CAP=8192 check "jtest 4 lanes spec" "match" $B $P jtest $D/ids300.bin 48 4 1
