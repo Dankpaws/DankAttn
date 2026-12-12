@@ -1160,7 +1160,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
 }
 
 void Model::reset() {
-  sync_copies();  // the host memsets below must not race a checkpoint copy still reading the state
+  sync_copies();
+  reset_synced();
+}
+
+void Model::reset_synced() {
   for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
   ckpts.clear();
   pos = 0;

@@ -1928,6 +1928,10 @@ bool Model::read_prefix_header(const std::string& path, uint64_t expected_fp,
 
 bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_bytes) {
   sync_copies();
+  return save_prefix_synced(path, out_ms, out_bytes);
+}
+
+bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* out_bytes) {
   if (pos == 0 || history.size() < pos || !vspans.empty()) return false;
   const auto t0 = std::chrono::steady_clock::now();
   const std::string tmp = path + ".tmp";
@@ -1982,6 +1986,10 @@ bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_byt
 
 bool Model::load_prefix(const std::string& path, double* out_ms) {
   sync_copies();
+  return load_prefix_synced(path, out_ms);
+}
+
+bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
   const auto t0 = std::chrono::steady_clock::now();
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
@@ -2029,7 +2037,7 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
   }
   fclose(f);
   if (!ok) {
-    reset();
+    reset_synced();
     return false;
   }
   // Checkpoints of the conversation this slot held stay valid up to where it and the loaded one agree (a recurrent

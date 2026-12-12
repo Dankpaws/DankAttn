@@ -93,7 +93,7 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
         m.pos, m.history, m.prefix_bytes(m.pos), protect, async, notify_inbox,
         [&m](const std::string& p, double* ms, size_t* bytes, uint32_t* floor) {
           if (floor) *floor = m.pos;
-          return m.save_prefix(p, ms, bytes);
+          return m.save_prefix_synced(p, ms, bytes);
         });
   }
 
@@ -105,7 +105,7 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
     return AsyncCache::start_load(
         path, rid, c0, async, notify_inbox,
         [this, &m](const std::string& p) {
-          if (m.load_prefix(p, &last_load_ms)) last_load_pos = m.pos;
+          if (m.load_prefix_synced(p, &last_load_ms)) last_load_pos = m.pos;
         },
         [this](double* ms) -> uint32_t {
           if (ms) *ms = last_load_ms;
@@ -1256,6 +1256,15 @@ struct Server {
     Pending pending;
     auto drop = [](const ReqP& q) { end(*q, 0, 0, 0, 0, 0, 0); forget(q->rid); };
     for (;;) {
+      // Restore mutates slot 0 in place. Only advance existing lanes until
+      // we join, before any routing, group admission or prefix donation.
+      if (pcache().load_th.joinable()) {
+        if (pcache().loading.load() && !runs.empty()) {
+          step_pool_lanes();
+          continue;
+        }
+        pcache().finish_load();
+      }
       std::vector<ReqP> fresh;
       Refused refused;
       {
@@ -1303,7 +1312,6 @@ struct Server {
       }
       // poll background slot-0 SSD prefix cache I/O so lanes never stall
       if (!pcache().saving.load() && pcache().save_th.joinable()) pcache().wait_save();
-      if (!pcache().loading.load() && pcache().load_th.joinable()) pcache().finish_load();
       // a slot request runs on slot 0 while cooperatively yielding between rounds to admit/step pool lanes
       if (!slot_q.empty() && !pcache().saving.load() && !pcache().loading.load()) {
         auto q = slot_q.front();

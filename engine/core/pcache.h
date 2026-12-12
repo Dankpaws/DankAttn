@@ -297,7 +297,12 @@ struct AsyncCache {
     wait_load();
     double ms = 0.0;
     const uint32_t got = apply_fn(&ms);
-    if (got) {
+    if (!got) {
+      // A failed restore must fall back to prefill, not retry forever
+      // while the slot request stays at the front of the pool queue.
+      std::lock_guard<std::mutex> lg(pc_mu);
+      std::erase_if(ents, [&](const Entry& e) { return e.path == load_path; });
+    } else {
       std::lock_guard<std::mutex> lg(pc_mu);
       for (auto& e : ents) {
         if (e.path == load_path) {

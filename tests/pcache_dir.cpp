@@ -39,5 +39,13 @@ int main() {
   struct stat st{};
   assert(!stat(root, &st) && (st.st_mode & 0777) == 0755);
   assert(!stat(restart.dir.c_str(), &st) && (st.st_mode & 0777) == 0700);
+  // A failed worker must not cause the pool to load the same entry forever.
+  restart.ents.push_back({"broken", {1,2,3}, 12, 0, 3});
+  uint32_t keep;
+  assert(restart.best({1,2,3,4}, &keep) == 0 && keep == 3);
+  auto fail = [](double*) -> uint32_t { return 0; };
+  assert(restart.start_load("broken", 1, 0, true, [] {}, [](auto&) {}, fail));
+  assert(!restart.finish_load(fail));
+  assert(restart.best({1,2,3,4}, &keep) == -1);
   fs::remove_all(root);
 }
