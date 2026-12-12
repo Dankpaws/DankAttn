@@ -61,14 +61,28 @@ case "$BENCHMARK" in
   off) ;;
   quick|full)
     BUILD_TARGET=qwen4
-    for base in "$(dirname "$DANKATTN_PACK")" "$HOME/qwen4-35b" "${DANKATTN_PACK_ROOT:-/Volumes/StudioSSD/models/dankattn-packs}" "$HOME"; do
-      if [ -z "${PRIME_PACK:-}" ] && [ -f "$base/pack-w8mix-cp/manifest.json" ]; then
-        PRIME_PACK="$base/pack-w8mix-cp"
-      fi
-    done
-    if [ -z "${PRIME_PACK:-}" ] || [ ! -f "$PRIME_PACK/manifest.json" ]; then
-      echo "Prime pack not found. Set PRIME_PACK to pack-w8mix-cp." >&2
-      exit 2
+    # The runner can have a separate home from the production service.
+    physical=$(cd -P "$DANKATTN_PACK" && pwd -P)
+    if [ -z "${PRIME_PACK:-}" ]; then
+      for base in "$(dirname "$DANKATTN_PACK")" "$(dirname "$physical")" "$HOME/qwen4-35b" \
+          "${DANKATTN_PACK_ROOT:-/Volumes/StudioSSD/models/dankattn-packs}" \
+          "${QWEN4_DIR:-/Volumes/StudioSSD/models/Qwen4-35B-A3B}" /Users/dank-mac/qwen4-35b "$HOME"; do
+        if [ -r "$base/pack-w8mix-cp/manifest.json" ]; then
+          PRIME_PACK="$base/pack-w8mix-cp"
+          break
+        fi
+      done
+    fi
+    if [ -z "${PRIME_PACK:-}" ] || [ ! -r "$PRIME_PACK/manifest.json" ]; then
+      echo "::warning::Prime unavailable. Set PRIME_PACK to a readable pack-w8mix-cp directory."
+      "$PY" - <<'PYTHON'
+from pathlib import Path
+try:
+    Path("/Users/dank-mac/qwen4-35b/pack-w8mix-cp/manifest.json").stat()
+except OSError as e:
+    print("Production pack check:", e.strerror)
+PYTHON
+      PRIME_PACK=""
     fi
     # Build only the measured engine. No model is loaded here.
     echo "Building Qwen4 for the $BENCHMARK run"
@@ -109,7 +123,10 @@ echo "================================================================"
 if [ "$BENCHMARK" != off ]; then
   set --
   if [ "$BENCHMARK" = full ]; then set -- --full; fi
-  "$PY" bench/pack_compare.py "$DANKATTN_PACK" "$PRIME_PACK" "$@"
+  if [ -n "$PRIME_PACK" ]; then
+    set -- "$PRIME_PACK" "$@"
+  fi
+  "$PY" bench/pack_compare.py "$DANKATTN_PACK" "$@"
   echo "Benchmark completed in $(( $(date +%s) - T0 ))s including build"
   exit 0
 fi

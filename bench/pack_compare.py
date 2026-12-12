@@ -151,18 +151,24 @@ def prime_checks(engine, pack):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("w4", type=Path)
-    parser.add_argument("prime", type=Path)
+    parser.add_argument("prime", type=Path, nargs="?")
     parser.add_argument("--engine", type=Path, default=ROOT / "build/dankattn")
     parser.add_argument("--full", action="store_true", help="six 320-token requests per mode and Prime generic control")
     args = parser.parse_args()
-    if args.w4.samefile(args.prime):
+    if args.prime and args.w4.samefile(args.prime):
         parser.error("expected two different pack directories")
     start = time.perf_counter()
     for name, pack in [("W4", args.w4), ("Prime", args.prime)]:
+        if not pack:
+            continue
         manifest = (pack / "manifest.json").read_bytes()
         emit("manifest", pack=name, directory=pack.name, sha256=hashlib.sha256(manifest).hexdigest(),
              df2=(pack / "dflash2_manifest.json").is_file())
     rows = measure(args.engine, args.w4, "W4", args.full)
+    if not args.prime:
+        for result in summarize(rows):
+            emit("summary", **result)
+        raise SystemExit("Incomplete benchmark: missing Prime pack")
     if args.full:
         rows += measure(args.engine, args.prime, "Prime-generic", True, generic=True)
     rows += measure(args.engine, args.prime, "Prime", args.full)
