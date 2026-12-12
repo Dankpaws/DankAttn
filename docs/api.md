@@ -84,6 +84,24 @@ budgets, disproportionately large reads and tools limited to substring
 replacement skip the extra copy. This feature does
 not write files, execute tools or repair formatting mistakes.
 
+With transforms on, set `DANKATTN_TRANSFORM_MEMORY=1` to draft the next
+file from a migration in this conversation. This second switch defaults
+off. The server reconstructs one rule from the last eight tool exchanges
+within the current user turn. It needs numbered `read` results from
+line 1, an acknowledged full `write` to the first path and a read of
+another path with the same extension. It accepts the success messages
+`File updated.`, `File written successfully.` and `Wrote file successfully.`
+and can look past retries and passing `test` calls.
+
+The learner needs at least three aligned examples of the same line
+change and two matching lines in the new file. It can copy varying
+identifiers and numbers into new positions. Ambiguous changes, unmatched
+calls or an intervening user instruction leave the ordinary read draft
+in place. History is supplied by the client and may be wrong. The
+server keeps no shared migration cache. Only the proposed tokens change
+and the target still verifies them. Aggregate edit statistics include
+`EDIT_MEMORY lines=N` when the server proposes a migration.
+
 Qwen4 text replies without tool calls preserve leading and trailing
 whitespace in both streaming and non-streaming mode, independent of the
 experiment. For tool strings the newline before `</parameter>` is a
