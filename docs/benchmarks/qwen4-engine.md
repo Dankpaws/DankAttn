@@ -83,3 +83,18 @@ The [local Studio gate](data/2026-12-11-qwen4-engine/gate.txt) passed on the can
 The published W4 score digest matched. Greedy and sampled speculation, checkpoint and SSD cache recovery, batched verification, joint speculation, vision determinism and live chat and vision passed. Hy4, Inkling-2 and ERNIE-5.5 each reproduced their own score twice. The separate informational `ptest` reported different logits and continuations when changing the prefill tile size from 16 to 4,096. The fast prefill path sums in a different order. These results do not establish equivalence across prefill tile sizes.
 
 The optional mini-model suite lacked its Transformers reference files. An early run also showed inconsistent dense checkpoint results, including a failure on main. Both dense variants passed on the subsequent development build. Use the real-pack gate above for the verified checkpoint results.
+
+## Short W4 and Prime comparison
+
+From a checkout with both local packs and a built Qwen engine, run either command.
+
+```sh
+python3 bench/pack_compare.py "$W4_PACK" "$PRIME_PACK"
+python3 bench/pack_compare.py "$W4_PACK" "$PRIME_PACK" --full
+```
+
+The quick run measures one greedy and one seeded 128-token reply per pack and speculation setting. Use it for iteration. The full run measures three 320-token replies per cell, repeats Prime plain decode with the single-row specialization disabled, and checks Prime's 4-row and 16-row verification and 8K KV8 logit digest against the [recorded Prime control](data/2026-12-11-qwen4-engine/prime-checks.txt). Each pack stays loaded across greedy, sampled and speculative requests. Independent prompt slices prevent cache hits. Both runs fail on unexpected lengths, reused prefixes or a token digest mismatch across paired modes within a pack.
+
+The Studio workflow accepts `benchmark=quick` or `benchmark=full` for a branch dispatch without a PR number. The benchmark only builds Qwen4. The default remains a full release gate. The Studio runner pauses production for each job, including a short run. Keep jobs serial and wait until a pending job starts before queuing another.
+
+Read `BENCH_JSON` rows in the log or the Actions summary. Decode speed divides all intervals by their combined time, excluding prefill. Time to first token (TTFT) starts at the binary request write. Engine prefill timing is reported separately. The fixture uses 1,024 prompt tokens, greedy or T=1 with seed 42, top-k 20, top-p 0.95, one slot, 8,192 capacity, int8 KV and no SSD prefix cache. Each setting gets a 64-token warm-up. These short measurements do not establish long-context speed, HTTP latency or sustained performance.
