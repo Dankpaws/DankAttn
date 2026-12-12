@@ -3576,8 +3576,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   (void)stopped;
   if (pending) settle();
   if (MEASURE && TRANSFORM)
-    fprintf(stderr, "EDIT_RUN relocked=%u extended=%u resumed=%u fallback=%u prediction=%zu delay=%zu compound=%u\n",
-            run.relocked, run.extended, run.resumed, unsigned(run.fallback), lk.pred_idx.tok.size(), learn_after, edits.compound);
+    fprintf(stderr, "EDIT_RUN relocked=%u literal_runs=%u extended=%u resumed=%u fallback=%u prediction=%zu delay=%zu compound=%u\n",
+            run.relocked, run.literal_runs, run.extended, run.resumed, unsigned(run.fallback), lk.pred_idx.tok.size(), learn_after, edits.compound);
   if (MEASURE) stats.report(st ? st->draft_ms : -1);
   return n;
 }

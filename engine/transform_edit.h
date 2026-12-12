@@ -84,8 +84,7 @@ class TransformEdit {
   size_t aligned_at = 0;
   uint32_t aligned_pos = Index::NONE;
 
-  // A paired rewrite or two independent substitutions can establish a
-  // source position. Avoid relocking on a lone punctuation change.
+  // True only for confirmed paired rewrites with a captured argument.
   bool record(const uint32_t* a, size_t na, const uint32_t* b, size_t nb, bool anchored = false) {
     for (size_t i = 0; i < count; ++i) {
       auto& r = rules[i];
@@ -99,11 +98,7 @@ class TransformEdit {
       for (size_t k = 0; r.hits && k < nb; ++k)
         if (r.emit(a, k, na) != b[k]) r.hits = 0;
       if (r.hits == 1) { r.hits = 2; active = true; }
-      if (r.hits != 2 || anchored) return false;
-      if (r.len) return true;
-      for (size_t j = 0; j < count; ++j)
-        if (j != i && !rules[j].anchored && rules[j].hits == 2) return true;
-      return false;
+      return r.len && r.hits == 2;
     }
     if (!anchored) {
       for (size_t i = 0; i < count; ++i) {

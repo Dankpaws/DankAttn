@@ -16,7 +16,7 @@ struct EditRun {
     else if (accepted * 2 < size) ++failures;
   }
 
-  unsigned resumed = 0, extended = 0, backoff = 0, relocked = 0;
+  unsigned resumed = 0, extended = 0, backoff = 0, relocked = 0, literal_runs = 0;
 
   template<class Stop>
   Draft select(Plan& plan, const BurstEdit& lk, const TransformEdit& edits,
@@ -31,7 +31,7 @@ struct EditRun {
       return {};
     }
     const unsigned rows = std::min(budget, continuing ? 256u : lk.has_prediction() ? 48u : 96u);
-    if (!continuing && !lk.cooldown && lk.has_prediction()) {
+    if (!continuing && !lk.cooldown && lk.has_prediction() && edits.compound) {
       const auto& file = lk.pred_idx.tok;
       const auto pos = edits.relock(file, tail, vocab, stop);
       if (pos != BurstEdit::NONE) {
@@ -58,8 +58,16 @@ struct EditRun {
     auto draft = edits.propose(source, plan.pos, rows, vocab, stop, measure, end);
     const unsigned minimum = lk.has_prediction() ? 16u : 24u;
     if (draft.tokens.size() < minimum - 1 || (!continuing && !draft.replacements)) {
-      // Explicit files also benefit from ordinary literal copy runs.
-      plan.fire = regular && !history && !continuing && !draft.changed;
+      // Another file in the same prompt may already contain the migrated
+      // code. Preserve a strong literal burst, bounded by the prompt, even
+      // when the current read also provided an explicit prediction.
+      plan.fire = regular && !continuing && !draft.changed;
+      if (plan.fire && history) {
+        const size_t available = plan.pos < end ? end - plan.pos : 0;
+        plan.rows = unsigned(std::min<size_t>(plan.rows, available + 1));
+        plan.fire = lk.has_prediction() && plan.len >= 16 && plan.rows >= minimum;
+        if (plan.fire) ++literal_runs;
+      }
       return {};
     }
     plan.fire = true;
