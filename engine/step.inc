@@ -2652,6 +2652,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       (!spec || (has_df2 ? df2_synced : mtp_synced))) {
     reuse = history.size();
   } else {
+    dankattn::PendingPrediction prediction(lk, spec);
     // longest common prefix; resume from the last recurrent-state checkpoint inside it
     size_t common = 0;
     while (common < history.size() && common < prompt.size() - 1 && common < vcap && history[common] == prompt[common]) common++;
