@@ -71,6 +71,12 @@ class TestParse(unittest.TestCase):
         txt = f"{O}\n<function=read>\n<parameter=path>\na.txt\n</function>\n{C}"
         self.assertEqual(args(parse_content(txt, TOOLS)[1]), {"path": "a.txt"})
 
+    def test_whitespace_is_data(self):
+        for value in ("    line", "\tline\n", "  ", "x\n\n", "\n    x  "):
+            for enabled in (False, True):
+                self.assertEqual(parse_content(value, TOOLS, enabled=enabled), (value, []))
+            self.assertEqual(args(parse_content(call(("path", value)), TOOLS)[1])["path"], value)
+
     def test_quoted_tags_are_text(self):
         text = "Qwen writes <tool_call> then <function=x> as plain text."
         self.assertEqual(parse_content(text, TOOLS), (text, []))
@@ -120,7 +126,9 @@ class TestEndToEnd(unittest.TestCase):
         quoted = dt("ok") + sp("</think>") + dt("Use <tool_call> tags </think> like this.") + end
         unclosed = (dt("hm") + sp("</think>") + dt("Calling.") + sp("<tool_call>")
                     + dt("\n<function=read>\n<parameter=path>\nx") + end)
-        cls.replies = [good, good, quoted, unclosed, unclosed, unclosed, good]
+        cls.code = "    x = 1  \n    y = 2\n"
+        code = sp("</think>") + dt(cls.code) + end
+        cls.replies = [good, good, quoted, unclosed, unclosed, unclosed, good, code, code]
         cls.tmp = tempfile.mkdtemp(prefix="q4fe-")
         pack = os.path.join(cls.tmp, "pack")
         os.mkdir(pack)
@@ -208,6 +216,12 @@ class TestEndToEnd(unittest.TestCase):
         st, r = self.post(self.body(max_tokens=200, tool_choice="none"))
         self.assertIn("<tool_call>", r["choices"][0]["message"]["content"])
         self.assertNotIn("tool_calls", r["choices"][0]["message"])
+        # 8/9. The same code must survive both transports byte for byte.
+        st, r = self.post(self.body(max_tokens=200, tool_choice="none"))
+        self.assertEqual((st, r["choices"][0]["message"]["content"]), (200, self.code))
+        st, ev = self.post(self.body(max_tokens=200, stream=True))
+        text = "".join((c["delta"].get("content") or "") for e in ev for c in e["choices"])
+        self.assertEqual((st, text), (200, self.code))
 
 
 if __name__ == "__main__":
