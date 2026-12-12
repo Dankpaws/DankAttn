@@ -9,6 +9,7 @@ from edit_replay import cases, response, stream_events, suite, valid
 from edit_results import report
 from edit_sessions import Repo, git
 import session_results
+from multifile import Project
 
 
 class Replay(unittest.TestCase):
@@ -57,6 +58,30 @@ class Replay(unittest.TestCase):
                 bad[key] += "!"
                 changed = dict(call, arguments=json.dumps(bad))
                 self.assertFalse(valid(case, "", [changed], "tool_calls"))
+
+    def test_multifile(self):
+        for task in ("contacts", "ledger"):
+            with self.subTest(task=task), tempfile.TemporaryDirectory() as tmp:
+                repo = Project(Path(tmp), task)
+                for stage, target in enumerate(repo.targets):
+                    repo.stage = stage
+                    self.assertFalse(repo.check())
+                    for path, text in zip(repo.files, target, strict=True):
+                        if not stage and path == "policy.py":
+                            continue
+                        args = dict(filePath=path)
+                        if stage:
+                            args.update(oldString=(repo.root / path).read_text(), newString=text)
+                        else:
+                            args.update(content=text.removesuffix("\n"), finalNewline=True)
+                        name = "edit" if stage else "write"
+                        self.assertEqual(repo.invoke(name, dict(args, filePath="../outside")), "Unknown file or tool.")
+                        self.assertEqual(repo.invoke(name, args), "File updated.")
+                    self.assertEqual(repo.invoke("test", {}), "Tests passed.")
+                    self.assertTrue(repo.tested)
+                repo.invoke("edit", dict(filePath="policy.py", oldString="PREFIX =", newString="OTHER ="))
+                self.assertFalse(repo.tested)
+                self.assertFalse(repo.check())
 
     def test_session_parity(self):
         with tempfile.TemporaryDirectory() as tmp:

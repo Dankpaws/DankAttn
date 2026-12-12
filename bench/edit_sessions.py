@@ -116,25 +116,30 @@ class Repo:
             return "Unknown tool."
         if not isinstance(args, dict) or args.get("filePath") != self.path:
             return "Invalid tool or file path."
-        source = self.file.read_bytes().decode()
-        if name == "read" and set(args) == {"filePath"}:
-            lines = "".join(f"{i}: {line}" for i, line in enumerate(source.splitlines(True), 1))
-            return "<content>\n" + lines + "</content>"
-        if (name == "edit" and set(args) == {"filePath", "oldString", "newString"}
-                and all(isinstance(v, str) for v in args.values())):
-            before = args["oldString"]
-            if not before or source.count(before) != 1:
-                return "No unique match. Read and retry."
-            result = source.replace(before, args["newString"])
-        elif (name == "write" and set(args) == {"filePath", "content", "finalNewline"}
-              and isinstance(args["content"], str) and type(args["finalNewline"]) is bool):
-            result = args["content"] + ("\n" if args["finalNewline"] else "")
-        else:
-            return "Invalid arguments."
-        self.file.write_bytes(result.encode())
-        self.tested = False
-        self.writes += 1
-        return "File updated."
+        return file_tool(self, self.file, name, args)
+
+
+def file_tool(repo, path, name, args):
+    """The caller selects an allowlisted path before dispatch."""
+    source = path.read_bytes().decode()
+    if name == "read" and set(args) == {"filePath"}:
+        lines = "".join(f"{i}: {line}" for i, line in enumerate(source.splitlines(True), 1))
+        return "<content>\n" + lines + "</content>"
+    if (name == "edit" and set(args) == {"filePath", "oldString", "newString"}
+            and all(isinstance(v, str) for v in args.values())):
+        before = args["oldString"]
+        if not before or source.count(before) != 1:
+            return "No unique match. Read and retry."
+        result = source.replace(before, args["newString"])
+    elif (name == "write" and set(args) == {"filePath", "content", "finalNewline"}
+          and isinstance(args["content"], str) and type(args["finalNewline"]) is bool):
+        result = args["content"] + ("\n" if args["finalNewline"] else "")
+    else:
+        return "Invalid arguments."
+    path.write_bytes(result.encode())
+    repo.tested = False
+    repo.writes += 1
+    return "File updated."
 
 
 def completion(url, messages, tools, seed, stream):
@@ -153,18 +158,29 @@ def session(root, task, seed, url):
     tools = [READ, EDIT if task == "parser" else WRITE, TEST]
     prompt = (f"Read {repo.path} first. {repo.instruction} Then use test, fix failures if necessary "
               "and summarize the result in one sentence. Issue one tool call per turn.")
-    messages = [dict(role="user", content=prompt)]
+    turns, actions, seconds, done = play(repo, [], prompt, tools, seed, url)
+    diff = git(root, "diff", "--no-color", "--", repo.path)
+    passed = (repo.tested and repo.writes and actions[0] == "read" and actions[-1] == "test"
+              and done and bool(diff) and repo.file.read_bytes() == repo.target.encode() and repo.check())
+    return dict(task=task, turns=turns, seconds=seconds, writes=repo.writes, tests=repo.tested,
+                passed=bool(passed), diff=diff.decode(), file_sha256=digest(repo.file.read_bytes()))
+
+
+def play(repo, messages, prompt, tools, seed, url, *, limit=8):
+    messages.append(dict(role="user", content=prompt))
     turns, actions = [], []
     start = time.monotonic()
-    for i in range(8):
+    base = len(messages) - 1
+    for i in range(limit):
         t0 = time.monotonic()
         text, reason, calls, finish, usage = completion(url, messages, tools, seed+i, i % 2 == 1)
         payload = json.dumps([text, reason, calls, finish], sort_keys=True).encode()
         turns.append(dict(seed=seed+i, seconds=time.monotonic()-t0, tokens=usage["completion_tokens"],
                           finish=finish, sha256=digest(payload), calls=[f["name"] for f in calls]))
         if not calls or finish != "tool_calls":
+            messages.append(dict(role="assistant", content=text))
             break
-        specs = [dict(id=f"call_{i}_{j}", type="function", function=fn) for j, fn in enumerate(calls)]
+        specs = [dict(id=f"call_{base+i}_{j}", type="function", function=fn) for j, fn in enumerate(calls)]
         messages.append(dict(role="assistant", content=text, tool_calls=specs))
         for spec in specs:
             fn = spec["function"]
@@ -172,13 +188,8 @@ def session(root, task, seed, url):
             actions.append(name)
             result = repo.invoke(name, json.loads(fn["arguments"]))
             messages.append(dict(role="tool", tool_call_id=spec["id"], content=result))
-    seconds = time.monotonic() - start
-    diff = git(root, "diff", "--no-color", "--", repo.path)
-    passed = (repo.tested and repo.writes and actions[0] == "read" and actions[-1] == "test"
-              and finish == "stop" and not calls and bool(text.strip()) and bool(diff)
-              and repo.file.read_bytes() == repo.target.encode() and repo.check())
-    return dict(task=task, turns=turns, seconds=seconds, writes=repo.writes, tests=repo.tested,
-                passed=bool(passed), diff=diff.decode(), file_sha256=digest(repo.file.read_bytes()))
+    done = finish == "stop" and not calls and bool(text.strip())
+    return turns, actions, time.monotonic() - start, done
 
 
 if __name__ == "__main__":
