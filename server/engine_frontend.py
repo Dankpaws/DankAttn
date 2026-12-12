@@ -1,5 +1,5 @@
 """Shared engine supervision, binary framing, prefix splicing, and OpenAI HTTP helpers for DankAttn front ends."""
-import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
+import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, math, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
 import jinja2
 import jinja2.ext
@@ -1140,9 +1140,9 @@ def num(body, key, kind, default, lo=None, hi=None):
         if isinstance(v, bool) or (kind is int and isinstance(v, float) and not v.is_integer()):
             raise ValueError
         v = kind(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise BadRequest(f"{key} must be a{'n integer' if kind is int else ' number'}")
-    if v != v or (lo is not None and v < lo) or (hi is not None and v > hi):
+    if (isinstance(v, float) and not math.isfinite(v)) or (lo is not None and v < lo) or (hi is not None and v > hi):
         raise BadRequest(f"{key} {v} is out of range" + (f" [{lo}, {hi}]" if lo is not None and hi is not None else ""))
     return v
 
