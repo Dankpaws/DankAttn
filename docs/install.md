@@ -4,7 +4,7 @@ Back to the [README](../README.md).
 
 ## Quick Install (Apple Silicon)
 
-Install the `dankattn` CLI, Python front-end environment, and Metal 4 engine binaries (~4 seconds to compile locally with Xcode Command Line Tools):
+Install the `dankattn` CLI, Python front-end environment, and Metal 4 engine binaries (compile time depends on the chip and targets):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
@@ -65,7 +65,7 @@ Useful commands:
 - `dankattn models` — which models are installed and the profile each gets on this Mac.
 - `dankattn run ~/path/to/pack` — run any DankAttn pack directory; the engine comes from its `manifest.json`. `dankattn pull <org>/<repo>` downloads any pack repo into `models/<repo>`, after which `dankattn run <repo>` works.
 - `dankattn run inkling2 --power auto --idle-unload 300` — on MacBooks, `--power auto` (default) uses full performance on AC and battery-saving eco DSpark on battery/Low Power Mode; `--idle-unload <sec>` unloads the GPU after inactivity and wakes transparently from the SSD prefix cache on the next request. `--idle-unload` works for every model. All engines enable SSD prefix caching by default. [Review storage and cleanup](#ssd-prefix-cache-storage) or set `DANKATTN_PCACHE=0` to disable it.
-- `dankattn update` — pull the latest release and rebuild installed binaries (~4 seconds).
+- `dankattn update` — pull the latest release and rebuild the installed binaries.
 
 ## Requirements
 
@@ -102,7 +102,23 @@ dankattn update
 sh update.sh
 ```
 
-`dankattn update` (wrapping `update.sh`) advances release-tag installs (detached HEAD from `install.sh`) to the latest `v*` release tag — or fast-forwards your current branch if you installed with `--main` (pass `--main` to switch to development HEAD) — brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (~4 seconds on Apple Silicon; pass `qwen4`, `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
+`dankattn update` (wrapping `update.sh`) advances release-tag installs (detached HEAD from `install.sh`) to the latest `v*` release tag — or fast-forwards your current branch if you installed with `--main` (pass `--main` to switch to development HEAD) — brings `.venv` to the tested versions in `requirements.lock` (a no-op when it already matches and passes its self-check; a rebuilt environment replaces the old one only if it passes, otherwise the old one is kept), and rebuilds whichever engine binaries you already have in `build/` (pass `qwen4`, `inkling2`, `hy4`, `ernie55`, or `all` to choose explicitly). Existing model packs stay compatible across updates unless a GitHub Release notes otherwise — just restart your running server after updating.
+
+### Recovering an older release install
+
+If the old updater reports local changes after a model download or stays on an old tag,
+run the [installer](#quick-install-apple-silicon) again from **outside the checkout**.
+For a custom location set `DANKATTN_HOME` to the existing install directory.
+The installer recognizes downloaded packs, cache directories and the previous virtual
+environment even when an older tag did not ignore them. Leave those files in place.
+Check `dankattn version` and `dankattn doctor` before restarting.
+
+If Git reports other local changes, inspect them with `git status` in the install directory.
+Save your edits first. When switching to a branch, the installer stops if it cannot
+fast-forward an existing local branch. A failed tag lookup stops the update.
+
+If setup or compilation fails, the checkout can already show the new version.
+Fix the reported problem and rerun the installer before restarting the server.
 
 ### If the server answers HTTP 500 or fails to start
 

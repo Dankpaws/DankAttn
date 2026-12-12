@@ -76,7 +76,7 @@ command when that happens.
 
 By default Qwen4 saves text conversation prefixes on disk in `pcache_q4/` with a shared 40 GB budget. Set `DANKATTN_PCACHE=0` before launch to disable SSD caching. The files contain unencrypted conversation data. See [storage, migration and cleanup](docs/install.md#ssd-prefix-cache-storage) before sharing an installation.
 
-To update later, run `dankattn update`.
+To update later, run `dankattn update`. If an older install reports local changes after a download or stays on the same version, [recover the installation](docs/install.md#recovering-an-older-release-install) without removing your models.
 
 ## Fast edits (Predicted Outputs & Burst Editing)
 

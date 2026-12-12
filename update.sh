@@ -30,36 +30,8 @@ main() {
   before="$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   req_before="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
 
-  branch="$(git symbolic-ref --short -q HEAD 2>/dev/null || true)"
-  dirty="$(git status --porcelain 2>/dev/null || true)"
-
-  if [ -n "$ref" ]; then
-    [ -z "$dirty" ] || { echo "error: working tree has local changes; commit or stash them before switching to $ref" >&2; exit 1; }
-    if git ls-remote --exit-code --tags origin "refs/tags/$ref" >/dev/null 2>&1; then
-      git fetch --force origin "refs/tags/$ref:refs/tags/$ref"
-      git checkout --detach "$ref"
-    else
-      git fetch origin "refs/heads/$ref:refs/remotes/origin/$ref"
-      if [ "$branch" = "$ref" ]; then
-        git merge --ff-only "origin/$ref"
-      else
-        git checkout -B "$ref" "origin/$ref"
-      fi
-    fi
-  elif [ -n "$branch" ]; then
-    git pull --ff-only
-  else
-    # Detached HEAD (default install.sh release-tag clone): advance to the latest v* release tag.
-    [ -z "$dirty" ] || { echo "error: working tree has local changes; commit or stash them before updating" >&2; exit 1; }
-    latest="$(git ls-remote --tags --refs --sort=-v:refname origin 'v*' 2>/dev/null | head -n 1 | sed 's|.*refs/tags/||' || true)"
-    if [ -n "$latest" ]; then
-      git fetch --force origin "refs/tags/$latest:refs/tags/$latest"
-      git checkout --detach "$latest"
-    else
-      git fetch origin "refs/heads/main:refs/remotes/origin/main"
-      git checkout --detach "origin/main"
-    fi
-  fi
+  # Use the same checkout and recovery logic as a new installer.
+  sh install.sh --sync-checkout "$ref"
 
   after="$(git describe --tags --exact-match 2>/dev/null || git describe --tags --always 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   req_after="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
@@ -67,7 +39,10 @@ main() {
   # Every update: make sure the Python environment matches requirements.lock and passes its self-check (a no-op
   # taking about a second when it does; otherwise rebuilt, with the old environment kept on failure)
   if [ -d .venv ] || [ "$req_before" != "$req_after" ]; then
-    sh tools/setup_venv.sh || echo "warning: the Python environment could not be updated; the previous one is unchanged"
+    sh tools/setup_venv.sh || {
+      echo "error: source is at $after but Python setup failed. Repair it and rerun the update before restarting." >&2
+      exit 1
+    }
   fi
 
   [ -f bin/dankattn ] && chmod +x bin/dankattn
