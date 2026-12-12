@@ -111,6 +111,37 @@ class PackCheck(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertFalse((self.root / "calls").exists())
 
+    def assert_hy4_download(self, variant, *command):
+        # Capture the actual downloader arguments, then stop before any transfer or server launch.
+        hf = self.root / ".venv/bin/hf"
+        hf.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\nexit 73\n')
+        args = self.root / "args"
+        args.unlink(missing_ok=True)
+        result = self.cli(*command)
+        self.assertEqual(result.returncode, 73, result.stderr)
+        dest = self.root / "models" / ("pack-" + variant)
+        expected = ["download", "Dankpaws/Hy4-flash-DankAttn-" + variant, "--local-dir", str(dest)]
+        self.assertEqual(args.read_text().splitlines(), expected)
+
+    def test_hy4_download_keeps_requested_version(self):
+        for name, variant in (("hy4-v3", "g64-gptq-v3"), ("hy4", "v4-h128-w6"), ("hy4-v4", "v4-h128-w6")):
+            for command in (("pull", name), ("run", name, "--pull"), ("serve", name, "start", "--pull")):
+                with self.subTest(command=command):
+                    self.assert_hy4_download(variant, *command)
+
+    def test_incomplete_hy4_v3_retries_v3(self):
+        dest = self.root / "models/pack-g64-gptq-v3"
+        dest.mkdir()
+        manifest = json.loads(self.manifest.read_text())
+        manifest["format"] = "opus-hy4-pack-v0"
+        (dest / "manifest.json").write_text(json.dumps(manifest))
+        for verb in ("run", "serve"):
+            with self.subTest(verb=verb):
+                result = self.cli(verb, "hy4-v3")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("dankattn pull hy4-v3", result.stderr)
+                self.assert_hy4_download("g64-gptq-v3", verb, "hy4-v3", "--pull")
+
     def test_symlink_pack(self):
         target = self.root / "scale"
         target.write_bytes(b"ab")

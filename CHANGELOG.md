@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `dankattn run hy4-v3 --pull` and `serve hy4-v3 --pull` now download and repair v3 in the v3 directory. `hy4` still selects v4.
 - Fix a Python 3.11 syntax error in `convert/pack.py` when formatting the Qwen4 precision description.
 - Qwen4 plain-text chat responses now preserve indentation and trailing whitespace in JSON, matching the streamed text.
 - `dankattn doctor` now reports missing or truncated model shards. Retry an interrupted download with `dankattn pull <model>`. The CLI checks the main manifest and declared tensor ranges before reporting a pack ready.
