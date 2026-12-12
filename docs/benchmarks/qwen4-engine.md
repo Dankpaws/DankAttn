@@ -1,8 +1,34 @@
 # Qwen4 engine measurements
 
-On 2026-12-11, four simultaneous requests on Prime went from **69.0 to 114.7 tokens/s** with identical output. A one-row GPU step improved by about 1% in the kernel experiment. These tests exercise different parts of the engine.
+On 2026-12-11, four simultaneous requests on Prime went from **69.0 to 114.7 tokens/s** with identical output. The initial kernel experiment improved a one-row GPU step by about 1%. A later single-row implementation reached **131.64 tokens/s greedy** and **130.08 tokens/s sampled** with speculation off. These tests exercise different parts of the engine.
 
 All measurements used the same M5 Ultra (64 GPU cores, 96 GB, macOS 27.0.1), Prime `pack-w8mix-cp` and the default build with 4,096 prefill rows. The production server was paused. The [run log](data/2026-12-11-qwen4-engine/runs.txt) includes cold runs, timing spread, buffer sizes and token hashes.
+
+## Prime single-stream decode with speculation off
+
+The [six timed requests](data/2026-12-11-qwen4-engine/prime-decode.txt) used one slot, zero lanes, int8 KV and no prefix cache. The baseline was the engine at `e5dafa5` (unchanged in `01d7c13`). The candidate was `a551a52`. The benchmark runs the baseline first and then the candidate, with a 64-token warm-up per process. Both produced identical token IDs for every request, including the warm-up.
+
+| Sampling | Baseline tok/s | Candidate tok/s | Candidate range | Gain |
+|---|---:|---:|---:|---:|
+| Greedy | 110.47 | 131.64 | 131.61–131.71 | 19.2% |
+| T=1, top-k 20, top-p 0.95, seed 42 | 109.47 | 130.08 | 130.01–130.16 | 18.8% |
+
+Each request starts with a different 1,024-token slice of `tests/data/ids8k.bin` and generates 320 tokens. The client times the 319 intervals between the first and last streamed tokens on the binary protocol. Each result divides 957 intervals by total elapsed time for three requests. This excludes prefill and HTTP overhead. The sampled result is close to the target and can move below 130 with normal run variation. The test covers short contexts on this Studio. The published 110-prompt comparison and long-context results remain separate.
+
+For these shapes, the Metal matmul specializes K, slice and split counts. Only four lanes own values for row zero. Reducing this row uses 32 shared floats per simdgroup instead of 256. Split partials for each fragment sit together in memory. The slice order, split order and paired hyperconnection products stay intact. A prototype that regrouped the products changed the output sequence and was discarded. The residual-only pipeline also skips the expert sort. Set `DANKATTN_MM_ONE=0` to use the generic paths.
+
+Run from the repository root after building Qwen4. Omitting `--baseline` compares the same binary with the optimizations disabled and enabled.
+
+```sh
+python3 bench/prime_decode.py "$PACK" --baseline "$BASELINE_ENGINE"
+```
+
+The [Prime checks](data/2026-12-11-qwen4-engine/prime-checks.txt) exercise the fast path separately from the 16-row score pass.
+
+* `vtest` compared full logits at 128 positions against both 4-row and 16-row verify blocks. Both were bit-identical. `qsatest` mixed 1-, 4- and 16-row calls after 4,096 tokens and matched the original binary. Greedy and seeded T=1 controls matched plain decode for 120/120 tokens each.
+* `score` on 8,192 tokens matched the original binary with int8 KV enabled and disabled. KV8 changes the hash. The earlier `8ed1952ea6264fcc` result corresponds to KV8 off. With KV8 on, both builds returned `a4ad1e2625f7e6fc` and identical SHA-256 digests of the emitted logits.
+* In a separate `walltest` over 512 steps after 1,024 tokens, the slot averaged 7.69 ms per token. The one-lane scheduler path measured 129.4 tokens/s.
+* The Studio gate passed on the exported source of `a551a52`, including the published W4 golden hash, chat, vision, Hy4, Inkling2 and ERNIE-5.5. The existing informational 8,000-token prefill check still reported different logits and continuations between 16-row and 4,096-row chunks.
 
 ## Four full-logit requests
 

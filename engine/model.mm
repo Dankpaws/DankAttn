@@ -624,6 +624,29 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_grp_ga[b8][gi] = mm2pipe(d);
     }
   }
+  // Prime on large GPUs. Only specialize the measured decode shapes, leaving
+  // different split tables, activation formats and diagnostic paths alone.
+  if (big_gpu && act_fp16 && has_w16 && has_e8 && H == 2048 && HC == 4 && topk == 8 &&
+      !pf_mm && !red2 && dankattn::env_b("DANKATTN_MM_ONE", true)) {
+    auto add = [&](id<MTLComputePipelineState> original, int bits, int gs, int ep,
+                   uint32_t k, uint32_t slices, uint32_t splits, bool grouped = false) {
+      auto d = with(b16, {{"WBITS", std::to_string(bits)}, {"GS", std::to_string(gs)},
+                          {"EPI", std::to_string(ep)}, {"ONE_K", std::to_string(k)},
+                          {"ONE_SG", std::to_string(slices)}, {"ONE_SP", std::to_string(splits)}});
+      if (grouped) d["GROUPED"] = "1";
+      if (bits == 8 && slices <= 2 && !d.count("PF")) d["PF"] = "2";
+      row_kernels.push_back({original, mm2pipe(d), k, slices, splits});
+    };
+    add(k_epi1_w16, 16, 32, 1, 8192, 4, 16);
+    add(k_epi2_w16, 16, 32, 2, 256, 2, 1);
+    add(k_mm_w16, 16, 32, 0, 4096, 8, 1);
+    add(k_mm_w16, 16, 32, 0, 2048, 4, 4);
+    add(k_mm_w16, 16, 32, 0, 512, 8, 1);
+    add(k_mm_w8g128, 8, 128, 0, 2048, 2, 1);
+    add(k_epi3[1][1], 8, 64, 3, 2048, 1, 1, true);
+    add(k_mm_w8g64_grp, 8, 64, 0, 512, 1, 1, true);
+    add(k_mm_w8g128, 8, 128, 0, 2048, 4, 1);
+  }
   k_mm_w4g128_grp_x2 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}, {"XMODE", "2"}}));
   k_mm_w8g64_x1 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"XMODE", "1"}}));
   hct = getenv("DANKATTN_HCT") ? atoi(getenv("DANKATTN_HCT")) : 1024;
@@ -639,6 +662,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     hd_["HC_WIDTH"] = std::to_string(H);
     if (topk) hd_["HC_EXPERTS"] = std::to_string(topk);
     k_hc_pre = C.pipe(ops, "hc_pre", hd_);
+    if (!row_kernels.empty())
+      k_hc_pre_residual = C.pipe(ops, "hc_pre", with(hd_, {{"HC_RESIDUAL", "1"}}));
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
     if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
     k_hc_pre_pf = C.pipe(ops, "hc_pre_pf", hd_pf);
@@ -1325,7 +1350,16 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   };
   uint32_t nft = 1;
   while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
-  const size_t red_rows = (T == 1 && M <= 8) ? 8u : 16u;
+  size_t red_rows = (T == 1 && M <= 8) ? 8u : 16u;
+  if (M == 1 && !gather_mode && !two && !pf_mm && !mm_ind) {
+    for (const auto& row : row_kernels) {
+      if (p == row.original && w.K == row.k && w.sgs == row.slices && w.ksplit == row.splits) {
+        p = row.specialized;
+        red_rows = 1;
+        break;
+      }
+    }
+  }
   [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * red_rows * 4 : 16) atIndex:0];
   uint32_t pz = 0;
   const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
@@ -1370,7 +1404,11 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
                         threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
     return;
   }
-  [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz)
+  // Consecutive groups work on adjacent K ranges of one fragment.
+  const bool split_row = red_rows == 1 && w.ksplit > 1;
+  const auto grid = split_row ? MTLSizeMake(w.ksplit, w.N / 32 / nft, NZ)
+                              : MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz);
+  [e dispatchThreadgroups:grid
      threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
   if (two) {
     a.red = 2;
@@ -1393,7 +1431,9 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
   const uint32_t nt = pf_hct ? 256u : hct;
   HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
   id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
-  [e setComputePipelineState:(fuse_q8 ? k_hc_pre_pf_q8 : pf_hct ? k_hc_pre_pf : k_hc_pre)];
+  auto pipeline = fuse_q8 ? k_hc_pre_pf_q8 : pf_hct ? k_hc_pre_pf : k_hc_pre;
+  if (M == 1 && inject == 1 && k_hc_pre_residual) pipeline = k_hc_pre_residual;
+  [e setComputePipelineState:pipeline];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:(o ? o : h) offset:0 atIndex:1];
   [e setBuffer:ydn offset:0 atIndex:2];
