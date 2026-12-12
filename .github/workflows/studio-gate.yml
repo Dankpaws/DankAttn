@@ -6,9 +6,16 @@
 #   - Without one, it gates the branch picked in "Use workflow from".
 # The workflow definition always comes from the branch you run it from, never from the PR.
 name: studio-gate
+run-name: ${{ (inputs.benchmark == 'quick' || inputs.benchmark == 'full') && format('Studio W4 + Prime benchmark ({0})', inputs.benchmark) || 'studio-gate' }}
 on:
   workflow_dispatch:
     inputs:
+      benchmark:
+        description: "Branch only. quick/full run W4 and Prime timings instead of the release gate"
+        required: false
+        default: "off"
+        type: choice
+        options: ["off", quick, full]
       pr:
         description: "Pull request number to gate (empty: gate the branch picked above)"
         required: false
@@ -60,12 +67,14 @@ jobs:
       - name: Resolve the PR's merge commit
         id: pr
         env:
+          BENCHMARK: ${{ inputs.benchmark || 'off' }}
           PR: ${{ inputs.pr }}
           DIFF_READ: ${{ inputs.diff_read }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           if [ -z "$PR" ]; then echo "ref=" >> "$GITHUB_OUTPUT"; exit 0; fi
+          [ "$BENCHMARK" = off ] || { echo "::error::benchmarks cannot replace PR gates"; exit 1; }
           case "$PR" in *[!0-9]*) echo "::error::pr must be a number"; exit 1 ;; esac
           [ "$DIFF_READ" = true ] || { echo "::error::Read PR #$PR's full diff first (docs/REVIEW.md step 1), then tick the box"; exit 1; }
           for i in 1 2 3 4 5 6; do
@@ -95,7 +104,13 @@ jobs:
           WANT: ${{ needs.preflight.outputs.merge_sha }}
         run: |
           [ "$(git rev-parse HEAD)" = "$WANT" ] || { echo "::error::the PR changed after this run started; run it again"; exit 1; }
+      - name: Run W4 and Prime benchmark
+        if: inputs.benchmark == 'quick' || inputs.benchmark == 'full'
+        env:
+          BENCHMARK: ${{ inputs.benchmark }}
+        run: sh tests/gate_studio.sh "$BENCHMARK"
       - name: Run Studio Gate
+        if: inputs.benchmark != 'quick' && inputs.benchmark != 'full'
         env:
           BUILD_TARGET: ${{ inputs.build_target || 'all' }}
           PTEST_STRICT: ${{ inputs.strict_ptest && '1' || '0' }}

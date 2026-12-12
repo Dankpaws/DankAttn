@@ -55,6 +55,28 @@ CHIP=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)
 RAM_GB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))
 MACOS=$(sw_vers -productVersion 2>/dev/null || uname -r)
 
+# Optional branch-only benchmark. The Studio runner also handles production via job hooks.
+BENCHMARK=${1:-off}
+case "$BENCHMARK" in
+  off) ;;
+  quick|full)
+    BUILD_TARGET=qwen4
+    for base in "$(dirname "$DANKATTN_PACK")" "$HOME/qwen4-35b" "${DANKATTN_PACK_ROOT:-/Volumes/StudioSSD/models/dankattn-packs}" "$HOME"; do
+      if [ -z "${PRIME_PACK:-}" ] && [ -f "$base/pack-w8mix-cp/manifest.json" ]; then
+        PRIME_PACK="$base/pack-w8mix-cp"
+      fi
+    done
+    if [ -z "${PRIME_PACK:-}" ] || [ ! -f "$PRIME_PACK/manifest.json" ]; then
+      echo "Prime pack not found. Set PRIME_PACK to pack-w8mix-cp." >&2
+      exit 2
+    fi
+    # Build only the measured engine. No model is loaded here.
+    echo "Building Qwen4 for the $BENCHMARK run"
+    sh build.sh qwen4
+    ;;
+  *) echo "Expected off, quick or full" >&2; exit 2 ;;
+esac
+
 WAS_RUNNING=0
 restore_prod() {
   rc=$?
@@ -76,12 +98,21 @@ if [ "$RESTORE_PROD" -eq 1 ] && [ -x "$PROD_DIR/server/qwen4_serve.sh" ]; then
 fi
 
 echo "================================================================"
-echo "DankAttn Studio Gate"
+if [ "$BENCHMARK" = off ]; then echo "DankAttn Studio Gate"
+else echo "DankAttn W4 and Prime benchmark ($BENCHMARK), no release gate"; fi
 echo "  Commit : $COMMIT ($BRANCH)"
 echo "  Host   : $CHIP (${RAM_GB} GB) / macOS $MACOS"
 echo "  Pack   : $DANKATTN_PACK"
 echo "  Target : $BUILD_TARGET"
 echo "================================================================"
+
+if [ "$BENCHMARK" != off ]; then
+  set --
+  if [ "$BENCHMARK" = full ]; then set -- --full; fi
+  "$PY" bench/pack_compare.py "$DANKATTN_PACK" "$PRIME_PACK" "$@"
+  echo "Benchmark completed in $(( $(date +%s) - T0 ))s including build"
+  exit 0
+fi
 
 echo "== [1/4] Build ($BUILD_TARGET) =="
 sh build.sh "$BUILD_TARGET"
