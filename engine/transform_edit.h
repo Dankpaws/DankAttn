@@ -19,17 +19,30 @@ class TransformEdit {
     bool anchored = false;
     size_t arg = 0, out = 0, len = 0;
 
-    bool accepts(const uint32_t* at) const {
-      for (size_t k = 0; k < old_n; ++k) {
-        if (at[k] == Index::SENTINEL) return false;
-        if ((k < arg || k >= arg + len) && from[k] != at[k]) return false;
+    // Match literal prefix and suffix around a bounded copied argument.
+    // A tokenizer may encode successive IDs with different numbers of tokens.
+    size_t match_size(const uint32_t* at, size_t available) const {
+      if (!len)
+        return available > old_n && std::equal(from.begin(), from.begin() + old_n, at) ? old_n : 0;
+      if (available <= arg || at[-1] != left || !std::equal(from.begin(), from.begin() + arg, at)) return 0;
+      const size_t fixed = old_n - len;
+      for (size_t n = 1; n <= 3 && fixed + n < available; ++n) {
+        if (at[arg + n - 1] == Index::SENTINEL) break;
+        if (at[fixed + n] == right &&
+            std::equal(from.begin() + arg + len, from.begin() + old_n, at + arg + n))
+          return fixed + n;
       }
-      return true;
+      return 0;
     }
 
-    bool copies(size_t k) const { return k >= out && k < out + len; }
-    uint32_t emit(const uint32_t* at, size_t k) const {
-      return copies(k) ? at[arg + (k - out)] : to[k];
+    size_t output_size(size_t consumed) const { return new_n + consumed - old_n; }
+    bool copies(size_t k, size_t consumed) const {
+      return len && k >= out && k < out + (consumed - (old_n - len));
+    }
+    uint32_t emit(const uint32_t* at, size_t k, size_t consumed) const {
+      if (!len || k < out) return to[k];
+      if (copies(k, consumed)) return at[arg + (k - out)];
+      return to[k + old_n - consumed];
     }
 
     // Infer one short variable inside two otherwise identical rewrites.
@@ -54,9 +67,9 @@ class TransformEdit {
       return false;
     }
 
-    bool matches(const uint32_t* at, bool have_two) const {
+    bool context_matches(const uint32_t* at, bool have_two) const {
+      if (len) return true;  // match_size() checks the variable-length context
       const bool same_left = at[-1] == left, same_right = at[old_n] == right;
-      if (len) return same_left && same_right;
       if (!anchored) return same_left || same_right;
       // A deletion can follow a changing row ID (payload_1, payload_2).
       // Require the whole deleted span, its anchor and the next token,
@@ -68,20 +81,24 @@ class TransformEdit {
   size_t count = 0, seen;
   const size_t start;
 
-  void record(const uint32_t* a, size_t na, const uint32_t* b, size_t nb, bool anchored = false) {
+  size_t aligned_at = 0;
+  uint32_t aligned_pos = Index::NONE;
+
+  // True only for confirmed paired rewrites with a captured argument.
+  bool record(const uint32_t* a, size_t na, const uint32_t* b, size_t nb, bool anchored = false) {
     for (size_t i = 0; i < count; ++i) {
       auto& r = rules[i];
-      if (r.old_n != na || !r.accepts(a)) continue;
+      if (r.match_size(a, na + 1) != na) continue;
       // A one-sided edit consumes a shared anchor. Distinguish different
       // insertion contexts even when they share the same punctuation.
       if (r.anchored != anchored) continue;
-      if ((anchored || r.len) && !r.matches(a, true)) continue;
+      if ((anchored || r.len) && !r.context_matches(a, true)) continue;
       // Ambiguous substitutions stay disabled for the rest of this reply.
-      if (r.new_n != nb) r.hits = 0;
+      if (r.output_size(na) != nb) r.hits = 0;
       for (size_t k = 0; r.hits && k < nb; ++k)
-        if (r.emit(a, k) != b[k]) r.hits = 0;
+        if (r.emit(a, k, na) != b[k]) r.hits = 0;
       if (r.hits == 1) { r.hits = 2; active = true; }
-      return;
+      return r.len && r.hits == 2;
     }
     if (!anchored) {
       for (size_t i = 0; i < count; ++i) {
@@ -90,10 +107,10 @@ class TransformEdit {
         r.hits = 2;
         ++compound;
         active = true;
-        return;
+        return true;
       }
     }
-    if (count == rules.size()) return;
+    if (count == rules.size()) return false;
     auto& r = rules[count++];
     r.anchored = anchored;
     r.old_n = na;
@@ -104,9 +121,10 @@ class TransformEdit {
     r.left = a[-1];
     r.right = a[na];
     r.hits = 1;
+    return false;
   }
 
-  bool learn(const Index& idx, size_t limit, const Tokens& h, size_t end) {
+  bool learn(const Index& idx, size_t limit, const Tokens& h, size_t end, bool prediction) {
     if (idx.head.empty()) return false;
     const auto& s = idx.tok;
     const auto* b = h.data() + end - flank;
@@ -147,7 +165,10 @@ class TransformEdit {
     }
     if (!best) return false;
     const bool anchor = !old_n || !new_n;
-    record(best, old_n + anchor, b - new_n, new_n + anchor, anchor);
+    if (record(best, old_n + anchor, b - new_n, new_n + anchor, anchor) && prediction) {
+      aligned_at = end;
+      aligned_pos = uint32_t(best - s.data() + old_n + flank);
+    }
     return true;
   }
 
@@ -166,8 +187,8 @@ class TransformEdit {
     while (seen < h.size()) {
       ++seen;
       if (seen - start < 2 * flank) continue;
-      if (lk.has_prediction() && learn(lk.pred_idx, lk.pred_idx.tok.size(), h, seen)) continue;
-      learn(lk.hist_idx, std::min(start, lk.hist_idx.tok.size()), h, seen);
+      if (lk.has_prediction() && learn(lk.pred_idx, lk.pred_idx.tok.size(), h, seen, true)) continue;
+      learn(lk.hist_idx, std::min(start, lk.hist_idx.tok.size()), h, seen, false);
     }
   }
 
@@ -196,23 +217,24 @@ class TransformEdit {
     d.offsets.push_back(uint32_t(pos));
     while (pos < end && d.tokens.size() < cap && s[pos] < vocab) {
       const Rule* best = nullptr;
+      size_t consumed = 1;
       for (size_t i = 0; i < count; ++i) {
         const auto& r = rules[i];
-        if (r.hits < 2 || !pos || r.old_n >= end - pos || s[pos] != r.from[0]) continue;
-        if (!r.matches(s.data() + pos, pos >= 2)) continue;
-        if (!r.accepts(s.data() + pos)) continue;
-        if (std::any_of(s.begin() + pos, s.begin() + pos + r.old_n, stop)) continue;
-        if (!best || r.old_n > best->old_n) best = &r;
+        if (r.hits < 2 || !pos || s[pos] != r.from[0]) continue;
+        const auto size = r.match_size(s.data() + pos, end - pos);
+        if (!size || !r.context_matches(s.data() + pos, pos >= 2)) continue;
+        if (std::any_of(s.begin() + pos, s.begin() + pos + size, stop)) continue;
+        if (!best || size > consumed) { best = &r; consumed = size; }
       }
-      const size_t n = best ? best->new_n : 1;
+      const size_t n = best ? best->output_size(consumed) : 1;
       for (size_t k = 0; k < n && d.tokens.size() < cap; ++k) {
-        const auto t = best ? best->emit(s.data() + pos, k) : s[pos];
+        const auto t = best ? best->emit(s.data() + pos, k, consumed) : s[pos];
         if (t >= vocab) return d;
         d.changed |= best != nullptr;
         d.tokens.push_back(t);
-        if (measure) d.replaced.push_back(best && !best->copies(k));
+        if (measure) d.replaced.push_back(best && !best->copies(k, consumed));
         if (k + 1 == n) {
-          pos += best ? best->old_n : 1;
+          pos += consumed;
           if (best) ++d.replacements;
         }
         d.offsets.push_back(uint32_t(pos));
@@ -220,6 +242,20 @@ class TransformEdit {
       }
     }
     return d;
+  }
+
+  // The last learned right flank is a known source position. Replay from
+  // there through the confirmed tail (including the pending target token).
+  // Never enter halfway through a substitution, or cross a file separator.
+  template<class Stop>
+  uint32_t relock(const Tokens& source, const Tokens& tail, uint32_t vocab, Stop stop) const {
+    if (aligned_pos == Index::NONE || seen - aligned_at >= 32) return Index::NONE;
+    const size_t gap = seen - aligned_at + 1;
+    if (gap > tail.size()) return Index::NONE;
+    auto d = propose(source, aligned_pos, gap, vocab, stop);
+    if (d.tokens.size() != gap || d.offsets[gap] == d.offsets[gap - 1] ||
+        !std::equal(d.tokens.begin(), d.tokens.end(), tail.end() - gap)) return Index::NONE;
+    return d.offsets.back();
   }
 };
 }  // namespace dankattn

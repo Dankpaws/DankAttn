@@ -16,7 +16,7 @@ struct EditRun {
     else if (accepted * 2 < size) ++failures;
   }
 
-  unsigned resumed = 0, extended = 0, backoff = 0;
+  unsigned resumed = 0, extended = 0, backoff = 0, relocked = 0;
 
   template<class Stop>
   Draft select(Plan& plan, const BurstEdit& lk, const TransformEdit& edits,
@@ -30,6 +30,19 @@ struct EditRun {
       plan.fire = false;
       return {};
     }
+    const unsigned rows = std::min(budget, continuing ? 256u : lk.has_prediction() ? 48u : 96u);
+    if (!continuing && !lk.cooldown && lk.has_prediction() && edits.compound) {
+      const auto& file = lk.pred_idx.tok;
+      const auto pos = edits.relock(file, tail, vocab, stop);
+      if (pos != BurstEdit::NONE) {
+        auto d = edits.propose(file, pos, rows, vocab, stop, measure);
+        if (d.replacements && d.tokens.size() >= 15) {
+          plan = {true, BurstEdit::SRC_PRED, pos, 4, std::min(rows, unsigned(d.tokens.size() + 1))};
+          ++relocked;
+          return d;
+        }
+      }
+    }
     const bool regular = plan.fire;
     if (!regular) {
       if (lk.cooldown || lk.good < 6) return {};
@@ -42,7 +55,6 @@ struct EditRun {
     // After learning starts, avoid spending a wide verify on an earlier
     // generated line which resembles the source but contains different IDs.
     const size_t end = history ? prompt_size : source.size();
-    const unsigned rows = std::min(budget, continuing ? 256u : lk.has_prediction() ? 48u : 96u);
     auto draft = edits.propose(source, plan.pos, rows, vocab, stop, measure, end);
     const unsigned minimum = lk.has_prediction() ? 16u : 24u;
     if (draft.tokens.size() < minimum - 1 || (!continuing && !draft.replacements)) {
