@@ -469,20 +469,21 @@ static void test_compound_edit() {
   answer.insert(answer.end(), 32, 77);
   paired.observe(lk, answer);
   assert(paired.relock(file, answer, 100, stop) == FlatNgramIndex::NONE);
-  // Two separate substitutions with unchanged argument tokens between
-  // them also establish a position, even without a captured argument.
-  Tokens calls, migrated;
-  for (unsigned i : {1,2,3,4,5}) {
-    calls.insert(calls.end(), {7,8,i,4, 20, 6,i,8,9, 21, 2,3,4,5});
-    if (i <= 2) migrated.insert(migrated.end(), {7,8,i,4, 30, 6,i,8,9, 31, 2,3,4,5});
+  // A long exact match in a prior tool result must still be able to
+  // burst after learning a rule. Never use this path for a short suffix
+  // or copy past the original prompt into this generation.
+  Tokens previous(100, 17);
+  lk.sync_history(previous);
+  for (auto length : {8u, 16u}) {
+    plan = {true, BurstEdit::SRC_HIST, 35, length, 48};
+    auto literal = run.select(plan, lk, paired, {}, 60, 48, 100, stop, true);
+    assert(literal.tokens.empty());
+    assert(plan.fire == (length == 16));
+    if (plan.fire) assert(plan.rows == 26);
   }
-  lk.set_prediction(calls, true);
-  Edit separate(0);
-  separate.observe(lk, migrated);
-  assert(separate.active && !separate.compound);
-  plan = {};
-  auto multi = run.select(plan, lk, separate, {7}, 0, 48, 100, stop, true);
-  assert(plan.fire && plan.pos == 29 && multi.replacements == 6);
+  plan = {true, BurstEdit::SRC_HIST, 55, 32, 48};
+  run.select(plan, lk, paired, {}, 60, 48, 100, stop, false);
+  assert(!plan.fire);
   printf("PASS: test_compound_edit\n");
 }
 
