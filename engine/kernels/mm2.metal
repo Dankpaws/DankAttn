@@ -12,6 +12,19 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 
+#ifndef DANKATTN_ACT_T
+#define DANKATTN_ACT_T
+#ifdef ACT_FP16
+typedef half act_t;
+typedef half2 act2_t;
+typedef half4 act4_t;
+#else
+typedef bfloat act_t;
+typedef bfloat2 act2_t;
+typedef bfloat4 act4_t;
+#endif
+#endif
+
 #ifndef WBITS
 #define WBITS 4
 #endif
@@ -64,13 +77,13 @@ static inline float decode_fp8_e4m3(uint b) {
 #endif
 
 #if WBITS == 2 || WBITS == 20
-#define W2_BF_LO ((WBITS == 2) ? bfloat(0.2998046875f) : bfloat(0.33333334f))
-#define W2_BF_V(c) ((c) == 0 ? bfloat(-1.0f) : (c) == 1 ? -W2_BF_LO : (c) == 2 ? W2_BF_LO : bfloat(1.0f))
-#define W2_BF_E(b) bfloat4(W2_BF_V((b)&3), W2_BF_V(((b)>>2)&3), W2_BF_V(((b)>>4)&3), W2_BF_V(((b)>>6)&3))
+#define W2_BF_LO ((WBITS == 2) ? act_t(0.2998046875f) : act_t(0.33333334f))
+#define W2_BF_V(c) ((c) == 0 ? act_t(-1.0f) : (c) == 1 ? -W2_BF_LO : (c) == 2 ? W2_BF_LO : act_t(1.0f))
+#define W2_BF_E(b) act4_t(W2_BF_V((b)&3), W2_BF_V(((b)>>2)&3), W2_BF_V(((b)>>4)&3), W2_BF_V(((b)>>6)&3))
 #define W2_BF_R4(b) W2_BF_E(b), W2_BF_E((b)+1), W2_BF_E((b)+2), W2_BF_E((b)+3)
 #define W2_BF_R16(b) W2_BF_R4(b), W2_BF_R4((b)+4), W2_BF_R4((b)+8), W2_BF_R4((b)+12)
 #define W2_BF_R64(b) W2_BF_R16(b), W2_BF_R16((b)+16), W2_BF_R16((b)+32), W2_BF_R16((b)+48)
-constant bfloat4 W2_LUT256_BF[256] = { W2_BF_R64(0), W2_BF_R64(64), W2_BF_R64(128), W2_BF_R64(192) };
+constant act4_t W2_LUT256_BF[256] = { W2_BF_R64(0), W2_BF_R64(64), W2_BF_R64(128), W2_BF_R64(192) };
 #undef W2_BF_R64
 #undef W2_BF_R16
 #undef W2_BF_R4
@@ -78,11 +91,11 @@ constant bfloat4 W2_LUT256_BF[256] = { W2_BF_R64(0), W2_BF_R64(64), W2_BF_R64(12
 #undef W2_BF_V
 #undef W2_BF_LO
 #elif WBITS == 4
-#define W4_BF_E(b) bfloat2(bfloat(int((b)&15) - 8), bfloat(int(((b)>>4)&15) - 8))
+#define W4_BF_E(b) act2_t(act_t(int((b)&15) - 8), act_t(int(((b)>>4)&15) - 8))
 #define W4_BF_R4(b) W4_BF_E(b), W4_BF_E((b)+1), W4_BF_E((b)+2), W4_BF_E((b)+3)
 #define W4_BF_R16(b) W4_BF_R4(b), W4_BF_R4((b)+4), W4_BF_R4((b)+8), W4_BF_R4((b)+12)
 #define W4_BF_R64(b) W4_BF_R16(b), W4_BF_R16((b)+16), W4_BF_R16((b)+32), W4_BF_R16((b)+48)
-constant bfloat2 W4_LUT256_BF[256] = { W4_BF_R64(0), W4_BF_R64(64), W4_BF_R64(128), W4_BF_R64(192) };
+constant act2_t W4_LUT256_BF[256] = { W4_BF_R64(0), W4_BF_R64(64), W4_BF_R64(128), W4_BF_R64(192) };
 #undef W4_BF_R64
 #undef W4_BF_R16
 #undef W4_BF_R4
@@ -101,10 +114,10 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
 #pragma clang loop unroll(full)
   for (int j = 0; j < 2; j++) {
     const uint x = w2[j];
-    const bfloat4 b0 = W2_LUT256_BF[x & 255u];
-    const bfloat4 b1 = W2_LUT256_BF[(x >> 8) & 255u];
-    const bfloat4 b2 = W2_LUT256_BF[(x >> 16) & 255u];
-    const bfloat4 b3 = W2_LUT256_BF[x >> 24];
+    const act4_t b0 = W2_LUT256_BF[x & 255u];
+    const act4_t b1 = W2_LUT256_BF[(x >> 8) & 255u];
+    const act4_t b2 = W2_LUT256_BF[(x >> 16) & 255u];
+    const act4_t b3 = W2_LUT256_BF[x >> 24];
     out[16 * j + 0] = b0.x; out[16 * j + 1] = b0.y; out[16 * j + 2] = b0.z; out[16 * j + 3] = b0.w;
     out[16 * j + 4] = b1.x; out[16 * j + 5] = b1.y; out[16 * j + 6] = b1.z; out[16 * j + 7] = b1.w;
     out[16 * j + 8] = b2.x; out[16 * j + 9] = b2.y; out[16 * j + 10] = b2.z; out[16 * j + 11] = b2.w;
@@ -119,7 +132,7 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
     const uint hw = hi1 >> (16 * j);
 #pragma clang loop unroll(full)
     for (int i = 0; i < 16; i++) {
-      out[16 * j + i] = bfloat(float(int(((lw >> (2 * i)) & 3u) | (((hw >> i) & 1u) << 2)) - 4));
+      out[16 * j + i] = act_t(float(int(((lw >> (2 * i)) & 3u) | (((hw >> i) & 1u) << 2)) - 4));
     }
   }
 #elif WBITS == 4
@@ -127,10 +140,10 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
 #pragma clang loop unroll(full)
   for (int j = 0; j < 4; j++) {
     const uint x = w4[j];
-    const bfloat2 b0 = W4_LUT256_BF[x & 255u];
-    const bfloat2 b1 = W4_LUT256_BF[(x >> 8) & 255u];
-    const bfloat2 b2 = W4_LUT256_BF[(x >> 16) & 255u];
-    const bfloat2 b3 = W4_LUT256_BF[x >> 24];
+    const act2_t b0 = W4_LUT256_BF[x & 255u];
+    const act2_t b1 = W4_LUT256_BF[(x >> 8) & 255u];
+    const act2_t b2 = W4_LUT256_BF[(x >> 16) & 255u];
+    const act2_t b3 = W4_LUT256_BF[x >> 24];
     out[8 * j + 0] = b0.x; out[8 * j + 4] = b0.y;
     out[8 * j + 1] = b1.x; out[8 * j + 5] = b1.y;
     out[8 * j + 2] = b2.x; out[8 * j + 6] = b2.y;
@@ -142,8 +155,8 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
   for (int j = 0; j < 4; j++)
 #pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
-      out[8 * j + i] = bfloat(E2M1_LUT[(w4[j] >> (8 * i)) & 15u]);
-      out[8 * j + 4 + i] = bfloat(E2M1_LUT[(w4[j] >> (8 * i + 4)) & 15u]);
+      out[8 * j + i] = act_t(E2M1_LUT[(w4[j] >> (8 * i)) & 15u]);
+      out[8 * j + 4 + i] = act_t(E2M1_LUT[(w4[j] >> (8 * i + 4)) & 15u]);
     }
 #elif WBITS == 40
   const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
@@ -157,8 +170,8 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
     const float s_lo = sc[kh][g0], s_hi = sc[kh][g0 + 1];
 #pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
-      out[8 * j + i] = bfloat(E2M1_LUT[(w4[j] >> (8 * i)) & 15u] * s_lo);
-      out[8 * j + 4 + i] = bfloat(E2M1_LUT[(w4[j] >> (8 * i + 4)) & 15u] * s_hi);
+      out[8 * j + i] = act_t(E2M1_LUT[(w4[j] >> (8 * i)) & 15u] * s_lo);
+      out[8 * j + 4 + i] = act_t(E2M1_LUT[(w4[j] >> (8 * i + 4)) & 15u] * s_hi);
     }
   }
 #elif WBITS == 6
@@ -169,23 +182,32 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
     const uint hw = h2[j >> 1] >> (16 * (j & 1));
 #pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
-      out[8 * j + i] = bfloat(float(int(((w4[j] >> (8 * i)) & 15u) | (((hw >> (2 * i)) & 3u) << 4)) - 32));
-      out[8 * j + 4 + i] = bfloat(float(int(((w4[j] >> (8 * i + 4)) & 15u) | (((hw >> (2 * i + 8)) & 3u) << 4)) - 32));
+      out[8 * j + i] = act_t(float(int(((w4[j] >> (8 * i)) & 15u) | (((hw >> (2 * i)) & 3u) << 4)) - 32));
+      out[8 * j + 4 + i] = act_t(float(int(((w4[j] >> (8 * i + 4)) & 15u) | (((hw >> (2 * i + 8)) & 3u) << 4)) - 32));
     }
+  }
+#elif WBITS == 16
+#pragma clang loop unroll(full)
+  for (int j = 0; j < 4; j++) {
+    const half4 h0 = as_type<half4>(v[j].xy), h1 = as_type<half4>(v[j].zw);
+    out[8 * j + 0] = act_t(h0.x); out[8 * j + 1] = act_t(h0.y);
+    out[8 * j + 2] = act_t(h0.z); out[8 * j + 3] = act_t(h0.w);
+    out[8 * j + 4] = act_t(h1.x); out[8 * j + 5] = act_t(h1.y);
+    out[8 * j + 6] = act_t(h1.z); out[8 * j + 7] = act_t(h1.w);
   }
 #elif WBITS == 80
   const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma clang loop unroll(full)
   for (int j = 0; j < 8; j++)
 #pragma clang loop unroll(full)
-    for (int i = 0; i < 4; i++) out[4 * j + i] = bfloat(decode_fp8_e4m3((w8[j] >> (8 * i)) & 255u));
+    for (int i = 0; i < 4; i++) out[4 * j + i] = act_t(decode_fp8_e4m3((w8[j] >> (8 * i)) & 255u));
 #else
   const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma clang loop unroll(full)
   for (int j = 0; j < 8; j++) {
     const float4 f4 = float4(as_type<char4>(w8[j]));
-    out[4 * j + 0] = bfloat(f4.x); out[4 * j + 1] = bfloat(f4.y);
-    out[4 * j + 2] = bfloat(f4.z); out[4 * j + 3] = bfloat(f4.w);
+    out[4 * j + 0] = act_t(f4.x); out[4 * j + 1] = act_t(f4.y);
+    out[4 * j + 2] = act_t(f4.z); out[4 * j + 3] = act_t(f4.w);
   }
 #endif
 }
@@ -232,7 +254,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
                 device float* Y [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
                 device const uint* slots [[buffer(6)]], device const uint* nslots [[buffer(7)]],
                 device atomic_uint* cnt [[buffer(8)]],
-                device bfloat* E0 [[buffer(9)]], device const float* E1 [[buffer(10)]], device float* E2 [[buffer(11)]],
+                device act_t* E0 [[buffer(9)]], device const float* E1 [[buffer(10)]], device float* E2 [[buffer(11)]],
                 threadgroup float* red [[threadgroup(0)]],  // [TILES][simdgroups][16][32], sized by the host
                 uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                 ushort nsg [[simdgroups_per_threadgroup]], ushort l [[thread_index_in_simdgroup]],
@@ -316,8 +338,8 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
-  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa = op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
   auto c0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
 #if TILES > 1
   auto c1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
@@ -327,8 +349,8 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   auto c3 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
 #endif
 
-#if WBITS == 40
-  const uint KS = a.K / 32, G = a.K / 16;
+#if WBITS == 40 || WBITS == 16
+  const uint KS = a.K / 32, G = a.K / (WBITS == 40 ? 16 : 32);
   const uint ksper = KS / (a.ksplit * a.sgs);
   const uint ks0 = (split * a.sgs + sl) * ksper, nks = ksper;
 #else
@@ -366,8 +388,8 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       for (int h = 0; h < 2; h++)                                                                          \
         for (int r = 0; r < 2; r++) {                                                                      \
           const uint src = grow[r];                                                                        \
-          const uint2 w = src == 0xFFFFFFFFu ? uint2(0) : *(const device uint2*)((const device bfloat*)X + goff[h][r] + ks * 512); \
-          const bfloat4 b4 = as_type<bfloat4>(w);                                                          \
+          const uint2 w = src == 0xFFFFFFFFu ? uint2(0) : *(const device uint2*)((const device act_t*)X + goff[h][r] + ks * 512); \
+          const act4_t b4 = as_type<act4_t>(w);                                                          \
           for (int e = 0; e < 4; e++) xa[h * 8 + r * 4 + e] = b4[e];                                       \
         }
 #elif XMODE == 0 && defined(XMASK) && TILES == 1
@@ -382,8 +404,8 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #define LOAD_X(tt)                                                                                         \
       {                                                                                                    \
         const device uint2* xp2 = (const device uint2*)(X + size_t(tt) * KF + (ks * 32 + l) * 2);          \
-        const bfloat4 q0 = as_type<bfloat4>(xl0 ? xp2[0] : uint2(0)), q1 = as_type<bfloat4>(xl1 ? xp2[1] : uint2(0)); \
-        const bfloat4 q2 = as_type<bfloat4>(xl0 ? xp2[2] : uint2(0)), q3 = as_type<bfloat4>(xl1 ? xp2[3] : uint2(0)); \
+        const act4_t q0 = as_type<act4_t>(xl0 ? xp2[0] : uint2(0)), q1 = as_type<act4_t>(xl1 ? xp2[1] : uint2(0)); \
+        const act4_t q2 = as_type<act4_t>(xl0 ? xp2[2] : uint2(0)), q3 = as_type<act4_t>(xl1 ? xp2[3] : uint2(0)); \
         for (int e = 0; e < 4; e++) { xa[e] = q0[e]; xa[4 + e] = q1[e]; xa[8 + e] = q2[e]; xa[12 + e] = q3[e]; } \
       }
 #elif XMODE == 0
@@ -391,23 +413,23 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       {                                                                                                    \
         const device uint4* xp4 = X + size_t(tt) * KF + (ks * 32 + l) * 2;                                 \
         const uint4 v0 = xp4[0], v1 = xp4[1];                                                              \
-        const bfloat4 q0 = as_type<bfloat4>(v0.xy), q1 = as_type<bfloat4>(v0.zw);                          \
-        const bfloat4 q2 = as_type<bfloat4>(v1.xy), q3 = as_type<bfloat4>(v1.zw);                          \
+        const act4_t q0 = as_type<act4_t>(v0.xy), q1 = as_type<act4_t>(v0.zw);                          \
+        const act4_t q2 = as_type<act4_t>(v1.xy), q3 = as_type<act4_t>(v1.zw);                          \
         for (int e = 0; e < 4; e++) { xa[e] = q0[e]; xa[4 + e] = q1[e]; xa[8 + e] = q2[e]; xa[12 + e] = q3[e]; } \
       }
 #else
       // f32 rows, transformed exactly as the standalone kernels did before fusion
 #if XMODE == 1
-#define XVAL(m, k) bfloat(xsilu(xr[(m) * a.ldx + (k)] / a.xdiv))
+#define XVAL(m, k) act_t(xsilu(xr[(m) * a.ldx + (k)] / a.xdiv))
 #else
-#define XVAL(m, k) bfloat(xsilu(xr[(m) * a.ldx + (k)]) * xr[(m) * a.ldx + a.K + (k)])
+#define XVAL(m, k) act_t(xsilu(xr[(m) * a.ldx + (k)]) * xr[(m) * a.ldx + a.K + (k)])
 #endif
 #define LOAD_X(tt)                                                                                         \
       {                                                                                                    \
         const device float* xr = (const device float*)X;                                                   \
         for (int i = 0; i < 16; i++) {                                                                     \
           const uint m = 16 * (tt) + m0 + 8 * ((i >> 2) & 1), k = ks * 32 + n0 + (i & 3) + 16 * (i >> 3); \
-          xa[i] = m < a.M ? XVAL(m, k) : bfloat(0.0f);                                                     \
+          xa[i] = m < a.M ? XVAL(m, k) : act_t(0.0f);                                                     \
         }                                                                                                  \
       }
 #endif
@@ -427,7 +449,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       // XFIRST: issue this k-step's left operand (and its group's scales) before the weight refill, so waiting on
       // them never waits on the refill
       LOAD_X(0)
-#if WBITS != 40
+#if WBITS != 40 && WBITS != 16
       float s8x[8];
       if ((ks + 1) % KPG == 0) {
         const device half* sp = Sp + (ks / KPG) * 32;
@@ -455,7 +477,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       if (Mloc[3]) { LOAD_X(3) op.run(xa, wb, c3); }
 #endif
 #undef LOAD_X
-#if WBITS != 40
+#if WBITS != 40 && WBITS != 16
       if ((ks + 1) % KPG == 0) {
 #ifdef XFIRST
         const thread float* s8 = s8x;
@@ -479,7 +501,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
     }
   }
-#if WBITS == 40
+#if WBITS == 40 || WBITS == 16
   for (int i = 0; i < 16; i++) {
     acc[0][i] = c0[i];
 #if TILES > 1
@@ -492,6 +514,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   }
 #endif
   // level 1: simdgroups of this threadgroup, in order (each tile on its own)
+  const bool par_join = (a.sgs > 1 && a.ksplit > 1 && a.red == 0 && nft == 1);
   if (a.sgs > 1) {
 #if TILES == 1
     if (Mloc[0] <= 8u) {
@@ -501,27 +524,29 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           red[(sg * 8 + h * 4 + e) * 32 + l] = acc[0][i];
         }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sl != 0) return;
-      for (int h = 0; h < 2; h++)
-        for (int e = 0; e < 4; e++) {
-          const int i = h * 8 + e;
-          float s = 0.0f;
-          for (ushort k = 0; k < a.sgs; k++) s += red[((sg + k) * 8 + h * 4 + e) * 32 + l];
-          acc[0][i] = s;
-        }
+      if (sl == 0) {
+        for (int h = 0; h < 2; h++)
+          for (int e = 0; e < 4; e++) {
+            const int i = h * 8 + e;
+            float s = 0.0f;
+            for (ushort k = 0; k < a.sgs; k++) s += red[((sg + k) * 8 + h * 4 + e) * 32 + l];
+            acc[0][i] = s;
+          }
+      } else if (!par_join) return;
     } else
 #endif
     {
       for (int t = 0; t < TILES; t++)
         for (int i = 0; i < 16; i++) red[((t * nsg + sg) * 16 + i) * 32 + l] = acc[t][i];  // [.][i][lane]: lanes on distinct banks
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (sl != 0) return;
-      for (int t = 0; t < TILES; t++)
-        for (int i = 0; i < 16; i++) {
-          float s = 0.0f;
-          for (ushort k = 0; k < a.sgs; k++) s += red[((t * nsg + sg + k) * 16 + i) * 32 + l];
-          acc[t][i] = s;
-        }
+      if (sl == 0) {
+        for (int t = 0; t < TILES; t++)
+          for (int i = 0; i < 16; i++) {
+            float s = 0.0f;
+            for (ushort k = 0; k < a.sgs; k++) s += red[((t * nsg + sg + k) * 16 + i) * 32 + l];
+            acc[t][i] = s;
+          }
+      } else if (!par_join) return;
     }
   }
   // level 2: threadgroups across ksplit, in split order, by the last arrival
@@ -552,7 +577,7 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         if (m < Mloc[t] && ((live >> m) & 1u)) {
           const uint col = tg.z * a.N + n;
           const float gv = E1[size_t(row0 + 16 * t + m) * a.H + a.HC + col];
-          E0[frag_off(row0 + 16 * t + m, col, a.R)] = bfloat(acc[t][i] * esigm(gv));
+          E0[frag_off(row0 + 16 * t + m, col, a.R)] = act_t(acc[t][i] * esigm(gv));
         }
       }
 #else
@@ -579,31 +604,39 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     return;
   }
   device atomic_float* Pa = (device atomic_float*)P;
-  for (uint t = 0; t < TILES; t++) {
-    const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
-    for (int i = 0; i < 16; i++) {
-      const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
-      if (m < Mloc[t] && ((live >> m) & 1u))
-        atomic_store_explicit(&Pa[size_t(split) * a.psplit + (16 * t + m) * a.N + n], acc[t][i], memory_order_relaxed);
-    }
-  }
-  // Order all 32 lanes' partial stores within the simdgroup, then release with a single lane-0 atomic
-  // (16 arrivals per fragment instead of 512 — 32x less cache-line contention on cnt[nf]).
-  simdgroup_barrier(mem_flags::mem_device);
   bool last = false;
-  if (l == 0) {
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-    last = (atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == a.ksplit - 1u);
-    if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+  if (sl == 0) {
+    for (uint t = 0; t < TILES; t++) {
+      const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
+      for (int i = 0; i < 16; i++) {
+        const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
+        if (m < Mloc[t] && ((live >> m) & 1u))
+          atomic_store_explicit(&Pa[size_t(split) * a.psplit + (16 * t + m) * a.N + n], acc[t][i], memory_order_relaxed);
+      }
+    }
+    // Order all 32 lanes' partial stores within the simdgroup, then release with a single lane-0 atomic
+    // (16 arrivals per fragment instead of 512 — 32x less cache-line contention on cnt[nf]).
+    simdgroup_barrier(mem_flags::mem_device);
+    if (l == 0) {
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      last = (atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == a.ksplit - 1u);
+      if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+    last = simd_any(last);
+    if (par_join && l == 0) red[fl] = last ? 1.0f : 0.0f;
   }
-  if (!simd_any(last)) return;
+  if (par_join) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    last = (red[fl] != 0.0f);
+  }
+  if (!last) return;
   simdgroup_barrier(mem_flags::mem_device);
+  const uint n = nb + l;
   for (uint t = 0; t < TILES; t++) {
     if (!Mloc[t]) continue;
     const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
     device float* Yt = Y + size_t(t) * 16 * a.N;
-    for (uint idx = l; idx < Mloc[t] * 32; idx += 32) {
-      const uint m = idx >> 5, n = nb + (idx & 31);
+    for (uint m = sl; m < Mloc[t]; m += a.sgs) {
       if (!((live >> m) & 1u)) continue;
       float s = 0.0f;
       for (uint c = 0; c < a.ksplit; c += 16) {  // 16 partials at a time: issue every load first, then sum in split order
@@ -615,26 +648,29 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         for (uint p = 0; p < 16; p++) if (c + p < a.ksplit) s += v[p];
       }
 #if EPI == 1
-      if (n < a.R) E0[frag_off(row0 + 16 * t + m, n, a.R)] = bfloat(xsilu(s / a.xdiv));
+      if (n < a.R) E0[frag_off(row0 + 16 * t + m, n, a.R)] = act_t(xsilu(s / a.xdiv));
       else Yt[m * a.N + n] = s;
 #else
       Yt[m * a.N + n] = s;
 #endif
     }
   }
-  if (l == 0) atomic_store_explicit(&cnt[nf], 0u, memory_order_relaxed);
+  if (sl == 0 && l == 0) atomic_store_explicit(&cnt[nf], 0u, memory_order_relaxed);
 #if EPI != 0 && EPI != 1
-  for (uint t = 0; t < TILES; t++)
-    if (Mloc[t]) {
-      const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
+  if (par_join) threadgroup_barrier(mem_flags::mem_device);
+  if (sl == 0) {
+    for (uint t = 0; t < TILES; t++)
+      if (Mloc[t]) {
+        const uint live = a.rm ? rmask[tg.z * 4 + t] : 0xFFFFu;
 #if EPI == 4
-      epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, e3_buf, e4_buf, e5_buf);
+        epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, e3_buf, e4_buf, e5_buf);
 #elif EPI == 5
-      epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, tg.z);
+        epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live, tg.z);
 #else
-      epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live);
+        epilogue(Y + size_t(t) * 16 * a.N, a.N, nb, Mloc[t], row0 + 16 * t, l, E0, E1, E2, a, live);
 #endif
-    }
+      }
+  }
 #endif
 }
 
@@ -651,7 +687,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
                 device float* Y [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
                 device const uint* slots [[buffer(6)]], device const uint* nslots [[buffer(7)]],
                 device atomic_uint* cnt [[buffer(8)]],
-                device bfloat* E0 [[buffer(9)]], device const float* E1 [[buffer(10)]], device float* E2 [[buffer(11)]],
+                device act_t* E0 [[buffer(9)]], device const float* E1 [[buffer(10)]], device float* E2 [[buffer(11)]],
                 uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                 ushort l [[thread_index_in_simdgroup]]) {
 #ifndef MMP_CH
@@ -671,7 +707,10 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   // W8 loads straight into 8 KB char4 Wt with zero unpack ALU; W4 unpacks directly to char4;
   // X8 (from frag_q8) is 1 uint4/lane/k-step (half of bf16 X), with per-(row, group) scales in P.
   constexpr uint CH = 8;
-  constexpr uint KC = 4;
+#ifndef MMP_KC
+#define MMP_KC 4
+#endif
+  constexpr uint KC = MMP_KC;
   threadgroup char4 Wt[2][KC][8][32];
   const uint N32 = a.N / 32;
   const uint nf0 = tg.x * 2;
@@ -702,22 +741,24 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   for (uint kc = 0; kc < KS; kc += KC) {
     const uint nch = min(KC, KS - kc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (uk < nch && (uf == 0 || has1)) {
-      WLOAD v[WV];
-      for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
+    if (uf == 0 || has1) {
+      for (uint ku = uk; ku < nch; ku += 4u) {
+        WLOAD v[WV];
+        for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + ku) * 32 * WV + q];
 #if WBITS == 8
-      const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
+        const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma clang loop unroll(full)
-      for (int q = 0; q < 8; q++) Wt[uf][uk][q][l] = as_type<char4>(w8[q]);
+        for (int q = 0; q < 8; q++) Wt[uf][ku][q][l] = as_type<char4>(w8[q]);
 #elif WBITS == 4
-      const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
+        const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
 #pragma clang loop unroll(full)
-      for (int j = 0; j < 4; j++) {
-        const uint x = w4[j];
-        Wt[uf][uk][2 * j + 0][l] = char4(int(x & 15u) - 8, int((x >> 8) & 15u) - 8, int((x >> 16) & 15u) - 8, int((x >> 24) & 15u) - 8);
-        Wt[uf][uk][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
-      }
+        for (int j = 0; j < 4; j++) {
+          const uint x = w4[j];
+          Wt[uf][ku][2 * j + 0][l] = char4(int(x & 15u) - 8, int((x >> 8) & 15u) - 8, int((x >> 16) & 15u) - 8, int((x >> 24) & 15u) - 8);
+          Wt[uf][ku][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
+        }
 #endif
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) continue;
@@ -749,19 +790,22 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         const float xs0 = (m0 < Mloc) ? Xs[size_t(row0 + m0) * G + gi] : 0.0f;
         const float xs1 = (m0 + 8 < Mloc) ? Xs[size_t(row0 + m0 + 8) * G + gi] : 0.0f;
         const device half* sp0 = Sp0 + gi * 32;
-        float s8[8];
-        for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp0[n0 + q4]); s8[4 + q4] = float(sp0[n0 + 16 + q4]); }
+        const float4 s0a = float4(*(const device half4*)(sp0 + n0));
+        const float4 s0b = float4(*(const device half4*)(sp0 + n0 + 16));
+        const float s8_0[8] = {s0a.x, s0a.y, s0a.z, s0a.w, s0b.x, s0b.y, s0b.z, s0b.w};
         for (int i = 0; i < 16; i++) {
           const float xs = (i & 4) ? xs1 : xs0;
-          acc0[i] = fma(float(c0[i]), xs * s8[(i & 3) + 4 * (i >> 3)], acc0[i]);
+          acc0[i] = fma(float(c0[i]), xs * s8_0[(i & 3) + 4 * (i >> 3)], acc0[i]);
           c0[i] = 0;
         }
         if (has1) {
           const device half* sp1 = Sp1 + gi * 32;
-          for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp1[n0 + q4]); s8[4 + q4] = float(sp1[n0 + 16 + q4]); }
+          const float4 s1a = float4(*(const device half4*)(sp1 + n0));
+          const float4 s1b = float4(*(const device half4*)(sp1 + n0 + 16));
+          const float s8_1[8] = {s1a.x, s1a.y, s1a.z, s1a.w, s1b.x, s1b.y, s1b.z, s1b.w};
           for (int i = 0; i < 16; i++) {
             const float xs = (i & 4) ? xs1 : xs0;
-            acc1[i] = fma(float(c1[i]), xs * s8[(i & 3) + 4 * (i >> 3)], acc1[i]);
+            acc1[i] = fma(float(c1[i]), xs * s8_1[(i & 3) + 4 * (i >> 3)], acc1[i]);
             c1[i] = 0;
           }
         }
@@ -804,7 +848,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   // (4 k-steps x 2 fragments unpacked in parallel by sg 0..3 and sg 4..7), halving X device loads.
   constexpr uint CH = 8;
   constexpr uint KC = 4;
-  threadgroup bfloat4 Wt[2][KC][8][32];
+  threadgroup act4_t Wt[2][KC][8][32];
   const uint N32 = a.N / 32;
   const uint nf0 = tg.x * 2;
   const bool has1 = (nf0 + 1) < N32;
@@ -819,8 +863,8 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
-  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa = op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
   auto c0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   auto c1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
@@ -836,7 +880,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     if (uk < nch && (uf == 0 || has1)) {
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
-      bfloat e[32];
+      act_t e[32];
 #if WBITS == 40
       device const half* Spu = uf ? Sp1 : Sp0;
       const uint ks_u = kc + uk;
@@ -845,30 +889,30 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       unpack_w(v, e);
 #endif
       for (int q = 0; q < 8; q++)
-        Wt[uf][uk][q][l] = bfloat4(e[4 * q], e[4 * q + 1], e[4 * q + 2], e[4 * q + 3]);
+        Wt[uf][uk][q][l] = act4_t(e[4 * q], e[4 * q + 1], e[4 * q + 2], e[4 * q + 3]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) continue;
     for (uint u = 0; u < nch; u++) {
       const uint ks = kc + u;
-      const device bfloat4* xp4 = (const device bfloat4*)(X + (ks * 32 + l) * 2);
+      const device act4_t* xp4 = (const device act4_t*)(X + (ks * 32 + l) * 2);
       for (int q = 0; q < 4; q++) {
-        const bfloat4 xv = xp4[q];
+        const act4_t xv = xp4[q];
         xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
       }
       for (int q = 0; q < 8; q++) {
-        const bfloat4 wv = Wt[0][u][q][l];
+        const act4_t wv = Wt[0][u][q][l];
         wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
       }
       op.run(xa, wb, c0);
       if (has1) {
         for (int q = 0; q < 8; q++) {
-          const bfloat4 wv = Wt[1][u][q][l];
+          const act4_t wv = Wt[1][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
         op.run(xa, wb, c1);
       }
-#if WBITS != 40
+#if WBITS != 40 && WBITS != 16
       if ((ks + 1) % KPG == 0) {
         const uint gi = ks / KPG;
         const device half* sp0 = Sp0 + gi * 32;
@@ -885,7 +929,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     }
   }
   if (!live) return;
-#if WBITS == 40
+#if WBITS == 40 || WBITS == 16
   for (int i = 0; i < 16; i++) { acc0[i] = c0[i]; if (has1) acc1[i] = c1[i]; }
 #endif
   const uint nb0 = nf0 * 32;
@@ -912,7 +956,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       if (m < Mloc) {
         const uint col = z * a.N + n;
         const float gv = E1[size_t(m_base + m) * a.H + a.HC + col];
-        E0[frag_off(m_base + m, col, a.R)] = bfloat(acc0[i] * esigm(gv));
+        E0[frag_off(m_base + m, col, a.R)] = act_t(acc0[i] * esigm(gv));
       }
     }
     if (has1) {
@@ -922,7 +966,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         if (m < Mloc) {
           const uint col = z * a.N + n;
           const float gv = E1[size_t(m_base + m) * a.H + a.HC + col];
-          E0[frag_off(m_base + m, col, a.R)] = bfloat(acc1[i] * esigm(gv));
+          E0[frag_off(m_base + m, col, a.R)] = act_t(acc1[i] * esigm(gv));
         }
       }
     }
@@ -944,7 +988,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   }
 #else
   constexpr uint CH = MMP_CH;               // k-steps per chunk = simdgroups per threadgroup
-  threadgroup bfloat Wt[CH][4][32][8];      // [k-step][8-element quarter][lane][8]
+  threadgroup act_t Wt[CH][4][32][8];      // [k-step][8-element quarter][lane][8]
   const uint nf = tg.x, rb = tg.y * CH + sg;
   const uint KS = a.K / 32, G = a.K / (WBITS == 40 ? 16 : GS);
   const uint KPG = (WBITS == 40) ? 1u : (GS / 32u);
@@ -959,8 +1003,8 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
-  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa = op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
   auto c = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
   device const WLOAD* Wp = W + (size_t(nf) * KS * 32 + l) * WV;
@@ -978,7 +1022,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     if (sg < nch) {
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wp[size_t(kc + sg) * 32 * WV + q];
-      bfloat e[32];
+      act_t e[32];
       unpack_w(v, e);
       for (int q = 0; q < 4; q++)
         for (int i = 0; i < 8; i++) Wt[sg][q][l][i] = e[q * 8 + i];
@@ -987,17 +1031,25 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     if (!live) continue;
     for (uint u = 0; u < nch; u++) {
       const uint ks = kc + u;
-      const device bfloat* xp = (const device bfloat*)(X + (ks * 32 + l) * 2);
+      const device act_t* xp = (const device act_t*)(X + (ks * 32 + l) * 2);
       for (int i = 0; i < 16; i++) xa[i] = xp[i];
       for (int q = 0; q < 4; q++)
         for (int i = 0; i < 8; i++) wb[q * 8 + i] = Wt[u][q][l][i];
       op.run(xa, wb, c);
+#if WBITS == 16
+#if MMP_FAST == 0
+      if ((ks + 1) % sks == 0) {
+        for (int i = 0; i < 16; i++) { acc[i] = c[i]; c[i] = 0.0f; }
+      }
+#endif
+#else
       if ((ks + 1) % KPG == 0) {
         const device half* sp = Sp + (ks / KPG) * 32;
         float s8[8];
         for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp[n0 + q4]); s8[4 + q4] = float(sp[n0 + 16 + q4]); }
         for (int i = 0; i < 16; i++) { acc[i] = fma(c[i], s8[(i & 3) + 4 * (i >> 3)], acc[i]); c[i] = 0.0f; }
       }
+#endif
 #if MMP_FAST == 0
       if ((ks + 1) % sks == 0) {  // end of mm2 slice q = (split, sl)
         const uint q = ks / sks, sl = q % a.sgs, split = q / a.sgs;
@@ -1021,6 +1073,9 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     }
   }
   if (!live) return;
+#if WBITS == 16 && MMP_FAST == 1
+  for (int i = 0; i < 16; i++) acc[i] = c[i];
+#endif
   const uint nb = nf * 32;
 #if MMP_FAST == 1
 #define MMP_OUT acc
@@ -1052,7 +1107,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
                  device float* Y [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
                  device const uint* slots [[buffer(6)]], device const uint* nslots [[buffer(7)]],
                  device atomic_uint* cnt [[buffer(8)]],
-                 device bfloat* E0 [[buffer(9)]], device const float* E1 [[buffer(10)]], device float* E2 [[buffer(11)]],
+                 device act_t* E0 [[buffer(9)]], device const float* E1 [[buffer(10)]], device float* E2 [[buffer(11)]],
                  device const uint* roff [[buffer(12)]], device const uint* rcnt [[buffer(13)]],
                  device const uint* rlist [[buffer(14)]], device const uint* wtile [[buffer(15)]],
                  uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -1071,7 +1126,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   // All 4 simdgroups share the same 16 rows and each owns one 32-col N-fragment!
   // Zero Wt shared mem, zero W barriers; X (4 k-steps = 4 KB) is loaded cooperatively once
   // and shared across all 4 N-fragments (4x fewer scattered X gathers, 100% SG utilization).
-  threadgroup bfloat4 Xt[4][32][4];
+  threadgroup act4_t Xt[4][32][4];
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
   if (z >= nslots[0]) return;
@@ -1090,8 +1145,8 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
-  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa = op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
   auto c = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
 #ifdef CONTIG_X
@@ -1122,13 +1177,13 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     if (sg < nch) {
       const uint ks_x = kc + sg;
 #ifdef CONTIG_X
-      const device bfloat4* xp4 = (const device bfloat4*)(X + (ks_x * 32 + l) * 2);
+      const device act4_t* xp4 = (const device act4_t*)(X + (ks_x * 32 + l) * 2);
       for (int q = 0; q < 4; q++) Xt[sg][l][q] = xp4[q];
 #else
       for (int hh = 0; hh < 2; hh++)
         for (int r = 0; r < 2; r++) {
-          const uint2 w = gok[r] ? *(const device uint2*)((const device bfloat*)X + goff[hh][r] + ks_x * 512) : uint2(0);
-          Xt[sg][l][hh * 2 + r] = as_type<bfloat4>(w);
+          const uint2 w = gok[r] ? *(const device uint2*)((const device act_t*)X + goff[hh][r] + ks_x * 512) : uint2(0);
+          Xt[sg][l][hh * 2 + r] = as_type<act4_t>(w);
         }
 #endif
     }
@@ -1142,7 +1197,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         unpack_w(vp[u], wb);
 #endif
         for (int q = 0; q < 4; q++) {
-          const bfloat4 xv = Xt[u][l][q];
+          const act4_t xv = Xt[u][l][q];
           xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
         }
         op.run(xa, wb, c);
@@ -1178,7 +1233,10 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   // INT8-activation grouped MoE prefill (2x NAX throughput on M5, half X gather bandwidth,
   // zero W8->bf16 unpack): X holds int8 frags from frag_q8, P holds per-(row,group) float scales.
   constexpr uint CH = MMP_CH;
-  constexpr uint KC = CH / 2;
+#ifndef MMPG_KC
+#define MMPG_KC (CH / 2)
+#endif
+  constexpr uint KC = MMPG_KC;
   threadgroup char4 Wt[2][KC][8][32];
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
@@ -1213,7 +1271,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     gsrc[r] = src;
     for (int hh = 0; hh < 2; hh++) goff[hh][r] = frag_off(src, n0 + 16 * hh, a.K);
   }
-  const uint uf = sg / KC, uk = sg % KC;
+  const uint uf = sg / (CH / 2), uk = sg % (CH / 2);
   device const WLOAD* Wpu = W + (size_t(nf0 + (uf && has1 ? 1u : 0u)) * KS * 32 + l) * WV;
   device const half* Sp0 = S + size_t(nf0) * G * 32;
   device const half* Sp1 = has1 ? S + size_t(nf0 + 1) * G * 32 : Sp0;
@@ -1222,22 +1280,24 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   for (uint kc = 0; kc < KS; kc += KC) {
     const uint nch = min(KC, KS - kc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (uk < nch && (uf == 0 || has1)) {
-      WLOAD v[WV];
-      for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
+    if (uf == 0 || has1) {
+      for (uint ku = uk; ku < nch; ku += (CH / 2)) {
+        WLOAD v[WV];
+        for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + ku) * 32 * WV + q];
 #if WBITS == 8
-      const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
+        const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma clang loop unroll(full)
-      for (int q = 0; q < 8; q++) Wt[uf][uk][q][l] = as_type<char4>(w8[q]);
+        for (int q = 0; q < 8; q++) Wt[uf][ku][q][l] = as_type<char4>(w8[q]);
 #elif WBITS == 4
-      const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
+        const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
 #pragma clang loop unroll(full)
-      for (int j = 0; j < 4; j++) {
-        const uint x = w4[j];
-        Wt[uf][uk][2 * j + 0][l] = char4(int(x & 15u) - 8, int((x >> 8) & 15u) - 8, int((x >> 16) & 15u) - 8, int((x >> 24) & 15u) - 8);
-        Wt[uf][uk][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
-      }
+        for (int j = 0; j < 4; j++) {
+          const uint x = w4[j];
+          Wt[uf][ku][2 * j + 0][l] = char4(int(x & 15u) - 8, int((x >> 8) & 15u) - 8, int((x >> 16) & 15u) - 8, int((x >> 24) & 15u) - 8);
+          Wt[uf][ku][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
+        }
 #endif
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) continue;
@@ -1269,19 +1329,22 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         const float xs0 = gok[0] ? Xs[size_t(gsrc[0]) * G + gi] : 0.0f;
         const float xs1 = gok[1] ? Xs[size_t(gsrc[1]) * G + gi] : 0.0f;
         const device half* sp0 = Sp0 + gi * 32;
-        float s8[8];
-        for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp0[n0 + q4]); s8[4 + q4] = float(sp0[n0 + 16 + q4]); }
+        const float4 s0a = float4(*(const device half4*)(sp0 + n0));
+        const float4 s0b = float4(*(const device half4*)(sp0 + n0 + 16));
+        const float s8_0[8] = {s0a.x, s0a.y, s0a.z, s0a.w, s0b.x, s0b.y, s0b.z, s0b.w};
         for (int i = 0; i < 16; i++) {
           const float xs = (i & 4) ? xs1 : xs0;
-          acc0[i] = fma(float(c0[i]), xs * s8[(i & 3) + 4 * (i >> 3)], acc0[i]);
+          acc0[i] = fma(float(c0[i]), xs * s8_0[(i & 3) + 4 * (i >> 3)], acc0[i]);
           c0[i] = 0;
         }
         if (has1) {
           const device half* sp1 = Sp1 + gi * 32;
-          for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp1[n0 + q4]); s8[4 + q4] = float(sp1[n0 + 16 + q4]); }
+          const float4 s1a = float4(*(const device half4*)(sp1 + n0));
+          const float4 s1b = float4(*(const device half4*)(sp1 + n0 + 16));
+          const float s8_1[8] = {s1a.x, s1a.y, s1a.z, s1a.w, s1b.x, s1b.y, s1b.z, s1b.w};
           for (int i = 0; i < 16; i++) {
             const float xs = (i & 4) ? xs1 : xs0;
-            acc1[i] = fma(float(c1[i]), xs * s8[(i & 3) + 4 * (i >> 3)], acc1[i]);
+            acc1[i] = fma(float(c1[i]), xs * s8_1[(i & 3) + 4 * (i >> 3)], acc1[i]);
             c1[i] = 0;
           }
         }
@@ -1295,6 +1358,20 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   if (has1) epi3_regs(acc1, nb0 + 32, Mloc, row0, n0, m0, E0, a);
   return;
 #endif
+#if defined(YD_BF16) && YD_BF16 == 1
+  device bfloat* Yb = (device bfloat*)Y + size_t(row0) * a.N;
+  for (int i = 0; i < 16; i++) {
+    const uint m = m0 + 8 * ((i >> 2) & 1), n = nb0 + n0 + (i & 3) + 16 * (i >> 3);
+    if (m < Mloc) Yb[m * a.N + n] = bfloat(acc0[i]);
+  }
+  if (has1) {
+    const uint nb1 = nb0 + 32;
+    for (int i = 0; i < 16; i++) {
+      const uint m = m0 + 8 * ((i >> 2) & 1), n = nb1 + n0 + (i & 3) + 16 * (i >> 3);
+      if (m < Mloc) Yb[m * a.N + n] = bfloat(acc1[i]);
+    }
+  }
+#else
   device float* Yb = Y + size_t(row0) * a.N;
   for (int i = 0; i < 16; i++) {
     const uint m = m0 + 8 * ((i >> 2) & 1), n = nb0 + n0 + (i & 3) + 16 * (i >> 3);
@@ -1309,13 +1386,14 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     }
     epilogue(Yb, a.N, nb1, Mloc, row0, l, E0 - 0, E1, E2, a);
   }
+#endif
 #elif MMP_NF == 2 && MMP_FAST == 1
   // 2x N-fragments per threadgroup (CH*16 rows x 64 cols, CH simdgroups) without split-K replay:
   // KC = CH/2 k-steps x 2 fragments unpacked in parallel into Wt[2][KC][8][32] (8 KB at CH=4),
   // halving scattered X gathers and TG launch overhead for MoE prefill (moe_gu / moe_dn).
   constexpr uint CH = MMP_CH;
   constexpr uint KC = CH / 2;
-  threadgroup bfloat4 Wt[2][KC][8][32];
+  threadgroup act4_t Wt[2][KC][8][32];
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
   if (z >= nslots[0]) return;
@@ -1335,8 +1413,8 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
-  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa = op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
   auto c0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   auto c1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
@@ -1364,7 +1442,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     if (uk < nch && (uf == 0 || has1)) {
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
-      bfloat e[32];
+      act_t e[32];
 #if WBITS == 40
       device const half* Spu = uf ? Sp1 : Sp0;
       const uint ks_u = kc + uk;
@@ -1373,39 +1451,39 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
       unpack_w(v, e);
 #endif
       for (int q = 0; q < 8; q++)
-        Wt[uf][uk][q][l] = bfloat4(e[4 * q], e[4 * q + 1], e[4 * q + 2], e[4 * q + 3]);
+        Wt[uf][uk][q][l] = act4_t(e[4 * q], e[4 * q + 1], e[4 * q + 2], e[4 * q + 3]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) continue;
     for (uint u = 0; u < nch; u++) {
       const uint ks = kc + u;
 #ifdef CONTIG_X
-      const device bfloat4* xp4 = (const device bfloat4*)(X + (ks * 32 + l) * 2);
+      const device act4_t* xp4 = (const device act4_t*)(X + (ks * 32 + l) * 2);
       for (int q = 0; q < 4; q++) {
-        const bfloat4 xv = xp4[q];
+        const act4_t xv = xp4[q];
         xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
       }
 #else
       for (int hh = 0; hh < 2; hh++)
         for (int r = 0; r < 2; r++) {
-          const uint2 w = gok[r] ? *(const device uint2*)((const device bfloat*)X + goff[hh][r] + ks * 512) : uint2(0);
-          const bfloat4 b4 = as_type<bfloat4>(w);
+          const uint2 w = gok[r] ? *(const device uint2*)((const device act_t*)X + goff[hh][r] + ks * 512) : uint2(0);
+          const act4_t b4 = as_type<act4_t>(w);
           for (int e = 0; e < 4; e++) xa[hh * 8 + r * 4 + e] = b4[e];
         }
 #endif
       for (int q = 0; q < 8; q++) {
-        const bfloat4 wv = Wt[0][u][q][l];
+        const act4_t wv = Wt[0][u][q][l];
         wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
       }
       op.run(xa, wb, c0);
       if (has1) {
         for (int q = 0; q < 8; q++) {
-          const bfloat4 wv = Wt[1][u][q][l];
+          const act4_t wv = Wt[1][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
         op.run(xa, wb, c1);
       }
-#if WBITS != 40
+#if WBITS != 40 && WBITS != 16
       if ((ks + 1) % KPG == 0) {
         const uint gi = ks / KPG;
         const device half* sp0 = Sp0 + gi * 32;
@@ -1422,7 +1500,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     }
   }
   if (!live) return;
-#if WBITS == 40
+#if WBITS == 40 || WBITS == 16
   for (int i = 0; i < 16; i++) { acc0[i] = c0[i]; if (has1) acc1[i] = c1[i]; }
 #endif
   const uint nb0 = nf0 * 32, row0 = off + rb * 16;
@@ -1439,7 +1517,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
       if (m < Mloc) {
         const uint col = z * a.N + n;
         const float gv = E1[size_t(m_base + m) * a.H + a.HC + col];
-        E0[frag_off(m_base + m, col, a.R)] = bfloat(acc0[i] * esigm(gv));
+        E0[frag_off(m_base + m, col, a.R)] = act_t(acc0[i] * esigm(gv));
       }
     }
     if (has1) {
@@ -1449,13 +1527,27 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         if (m < Mloc) {
           const uint col = z * a.N + n;
           const float gv = E1[size_t(m_base + m) * a.H + a.HC + col];
-          E0[frag_off(m_base + m, col, a.R)] = bfloat(acc1[i] * esigm(gv));
+          E0[frag_off(m_base + m, col, a.R)] = act_t(acc1[i] * esigm(gv));
         }
       }
     }
   }
   return;
 #endif
+#if defined(YD_BF16) && YD_BF16 == 1
+  device bfloat* Yb = (device bfloat*)Y + size_t(row0) * a.N;
+  for (int i = 0; i < 16; i++) {
+    const uint m = m0 + 8 * ((i >> 2) & 1), n = nb0 + n0 + (i & 3) + 16 * (i >> 3);
+    if (m < Mloc) Yb[m * a.N + n] = bfloat(acc0[i]);
+  }
+  if (has1) {
+    const uint nb1 = nb0 + 32;
+    for (int i = 0; i < 16; i++) {
+      const uint m = m0 + 8 * ((i >> 2) & 1), n = nb1 + n0 + (i & 3) + 16 * (i >> 3);
+      if (m < Mloc) Yb[m * a.N + n] = bfloat(acc1[i]);
+    }
+  }
+#else
   device float* Yb = Y + size_t(row0) * a.N;
   for (int i = 0; i < 16; i++) {
     const uint m = m0 + 8 * ((i >> 2) & 1), n = nb0 + n0 + (i & 3) + 16 * (i >> 3);
@@ -1470,9 +1562,10 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     }
     epilogue(Yb, a.N, nb1, Mloc, row0, l, E0 - 0, E1, E2, a);
   }
+#endif
 #else
   constexpr uint CH = MMP_CH;
-  threadgroup bfloat Wt[CH][4][32][8];
+  threadgroup act_t Wt[CH][4][32][8];
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
   if (z >= nslots[0]) return;
@@ -1495,8 +1588,8 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
-  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto xa = op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
   auto c = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
   // this lane's two source rows (m0, m0 + 8 of the block) and their frag offsets at k-step 0
@@ -1523,7 +1616,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     if (sg < nch) {
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wp[size_t(kc + sg) * 32 * WV + q];
-      bfloat e[32];
+      act_t e[32];
       unpack_w(v, e);
       for (int q = 0; q < 4; q++)
         for (int i = 0; i < 8; i++) Wt[sg][q][l][i] = e[q * 8 + i];
@@ -1534,19 +1627,27 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
       const uint ks = kc + u;
       for (int hh = 0; hh < 2; hh++)
         for (int r = 0; r < 2; r++) {
-          const uint2 w = gok[r] ? *(const device uint2*)((const device bfloat*)X + goff[hh][r] + ks * 512) : uint2(0);
-          const bfloat4 b4 = as_type<bfloat4>(w);
+          const uint2 w = gok[r] ? *(const device uint2*)((const device act_t*)X + goff[hh][r] + ks * 512) : uint2(0);
+          const act4_t b4 = as_type<act4_t>(w);
           for (int e = 0; e < 4; e++) xa[hh * 8 + r * 4 + e] = b4[e];
         }
       for (int q = 0; q < 4; q++)
         for (int i = 0; i < 8; i++) wb[q * 8 + i] = Wt[u][q][l][i];
       op.run(xa, wb, c);
+#if WBITS == 16
+#if MMP_FAST == 0
+      if ((ks + 1) % sks == 0) {
+        for (int i = 0; i < 16; i++) { acc[i] = c[i]; c[i] = 0.0f; }
+      }
+#endif
+#else
       if ((ks + 1) % KPG == 0) {
         const device half* sp = Sp + (ks / KPG) * 32;
         float s8[8];
         for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp[n0 + q4]); s8[4 + q4] = float(sp[n0 + 16 + q4]); }
         for (int i = 0; i < 16; i++) { acc[i] = fma(c[i], s8[(i & 3) + 4 * (i >> 3)], acc[i]); c[i] = 0.0f; }
       }
+#endif
 #if MMP_FAST == 0
       if ((ks + 1) % sks == 0) {
         const uint q = ks / sks, sl = q % a.sgs, split = q / a.sgs;
@@ -1678,7 +1779,7 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   const ushort l_x = (l & 1u) | (l & 8u);
   device const WLOAD* Wp = W + (size_t(nf) * KS * 32u + l) * WV;
   device const half* Sp = S + size_t(nf) * G * 32u;
-  device const bfloat* Xbf = (device const bfloat*)X;
+  device const act_t* Xbf = (device const act_t*)X;
 
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -1690,9 +1791,9 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     for (uint g = 0u; g < gper; g += 2u) {
       const uint ks_b = ks0 + g;
       const uint2 nv0 = (g + 2u < gper) ? Wp[size_t(ks_b + 2u) * 32u] : uint2(0);
-      device const bfloat* xp0 = Xbf + size_t(ks_b) * 512u + l_x * 16u;
-      const half4 x0h = half4(float4(*(device const bfloat4*)(xp0)));
-      const half4 x1h = half4(float4(*(device const bfloat4*)(xp0 + 8u)));
+      device const act_t* xp0 = Xbf + size_t(ks_b) * 512u + l_x * 16u;
+      const half4 x0h = half4(float4(*(device const act4_t*)(xp0)));
+      const half4 x1h = half4(float4(*(device const act4_t*)(xp0 + 8u)));
       device const half* sp0 = Sp + (g0 + g) * 32u;
       const float s00 = float(sp0[n_base + 0u]), s01 = float(sp0[n_base + 8u]);
       const float s02 = float(sp0[n_base + 16u]), s03 = float(sp0[n_base + 24u]);
@@ -1703,9 +1804,9 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       vw0 = nv0;
       if (g + 1u < gper) {
         const uint2 nv1 = (g + 3u < gper) ? Wp[size_t(ks_b + 3u) * 32u] : uint2(0);
-        device const bfloat* xp1 = Xbf + size_t(ks_b + 1u) * 512u + l_x * 16u;
-        const half4 y0h = half4(float4(*(device const bfloat4*)(xp1)));
-        const half4 y1h = half4(float4(*(device const bfloat4*)(xp1 + 8u)));
+        device const act_t* xp1 = Xbf + size_t(ks_b + 1u) * 512u + l_x * 16u;
+        const half4 y0h = half4(float4(*(device const act4_t*)(xp1)));
+        const half4 y1h = half4(float4(*(device const act4_t*)(xp1 + 8u)));
         device const half* sp1 = sp0 + 32u;
         const float s10 = float(sp1[n_base + 0u]), s11 = float(sp1[n_base + 8u]);
         const float s12 = float(sp1[n_base + 16u]), s13 = float(sp1[n_base + 24u]);
@@ -1742,9 +1843,9 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           s2 = float(sp[n_base + 16u]);
           s3 = float(sp[n_base + 24u]);
         }
-        device const bfloat* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
-        const float4 x0 = float4(*(device const bfloat4*)(xp));
-        const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+        device const act_t* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
+        const float4 x0 = float4(*(device const act4_t*)(xp));
+        const float4 x1 = float4(*(device const act4_t*)(xp + 8u));
         c0 += dot(float4(as_type<char4>(v0.x)), x0) + dot(float4(as_type<char4>(v1.x)), x1);
         c1 += dot(float4(as_type<char4>(v0.y)), x0) + dot(float4(as_type<char4>(v1.y)), x1);
         c2 += dot(float4(as_type<char4>(v0.z)), x0) + dot(float4(as_type<char4>(v1.z)), x1);
@@ -1782,9 +1883,9 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           s0 = float(sp[n_base + 0u]); s1 = float(sp[n_base + 8u]);
           s2 = float(sp[n_base + 16u]); s3 = float(sp[n_base + 24u]);
         }
-        device const bfloat* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
-        const float4 x0 = float4(*(device const bfloat4*)(xp));
-        const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+        device const act_t* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
+        const float4 x0 = float4(*(device const act4_t*)(xp));
+        const float4 x1 = float4(*(device const act4_t*)(xp + 8u));
         c0 += dot(dec4_lo(v0.x), x0) + dot(dec4_lo(v0.z), x1);
         c1 += dot(dec4_hi(v0.x), x0) + dot(dec4_hi(v0.z), x1);
         c2 += dot(dec4_lo(v0.y), x0) + dot(dec4_lo(v0.w), x1);
@@ -1820,9 +1921,9 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           s0 = float(sp[n_base + 0u]); s1 = float(sp[n_base + 8u]);
           s2 = float(sp[n_base + 16u]); s3 = float(sp[n_base + 24u]);
         }
-        device const bfloat* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
-        const float4 x0 = float4(*(device const bfloat4*)(xp));
-        const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+        device const act_t* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
+        const float4 x0 = float4(*(device const act4_t*)(xp));
+        const float4 x1 = float4(*(device const act4_t*)(xp + 8u));
         c0 += dot(dec_e2m1_lo(v0.x), x0) + dot(dec_e2m1_lo(v0.z), x1);
         c1 += dot(dec_e2m1_hi(v0.x), x0) + dot(dec_e2m1_hi(v0.z), x1);
         c2 += dot(dec_e2m1_lo(v0.y), x0) + dot(dec_e2m1_lo(v0.w), x1);
@@ -1844,9 +1945,9 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       const uint ks = ks_g + u;
       device const uint* wp = Wp + size_t(ks) * 32u * 3u;
       const uint lo0 = wp[0], lo1 = wp[1], hi = wp[2];
-      device const bfloat* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
-      const float4 x0 = float4(*(device const bfloat4*)(xp));
-      const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+      device const act_t* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
+      const float4 x0 = float4(*(device const act4_t*)(xp));
+      const float4 x1 = float4(*(device const act4_t*)(xp + 8u));
       auto dec3 = [](uint lw, uint hw, uint off) -> float4 {
         return float4(
           float(int(((lw >> (2 * (off + 0))) & 3u) | (((hw >> (off + 0)) & 1u) << 2)) - 4),
@@ -1871,9 +1972,9 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #pragma clang loop unroll(full)
     for (uint u = 0; u < KPG; u++) {
       const uint ks = ks_g + u;
-      device const bfloat* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
-      const float4 x0 = float4(*(device const bfloat4*)(xp));
-      const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+      device const act_t* xp = Xbf + size_t(ks) * 512u + l_x * 16u;
+      const float4 x0 = float4(*(device const act4_t*)(xp));
+      const float4 x1 = float4(*(device const act4_t*)(xp + 8u));
 
 #if WBITS == 4
       const uint4 v0 = Wp[size_t(ks) * 32u];
@@ -1992,15 +2093,15 @@ kernel void frag_q8(device const uint4* X [[buffer(0)]], device uint4* X8 [[buff
   constexpr uint KPG = GS / 32u;
   const uint gi = tg.x, rb = tg.y, KS = a.K / 32u, G = a.K / GS;
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
-  bfloat4 xv[KPG][4];
+  act4_t xv[KPG][4];
   float amax0 = 0.0f, amax1 = 0.0f;
 #pragma clang loop unroll(full)
   for (uint u = 0; u < KPG; u++) {
     const uint ks = gi * KPG + u;
-    const device bfloat4* xp4 = (const device bfloat4*)(X + ((size_t(rb) * KS + ks) * 32 + l) * 2);
+    const device act4_t* xp4 = (const device act4_t*)(X + ((size_t(rb) * KS + ks) * 32 + l) * 2);
 #pragma clang loop unroll(full)
     for (int q = 0; q < 4; q++) {
-      const bfloat4 b = xp4[q];
+      const act4_t b = xp4[q];
       xv[u][q] = b;
       const float m = max(max(fabs(float(b.x)), fabs(float(b.y))), max(fabs(float(b.z)), fabs(float(b.w))));
       if (q & 1) amax1 = max(amax1, m); else amax0 = max(amax0, m);
@@ -2024,7 +2125,7 @@ kernel void frag_q8(device const uint4* X [[buffer(0)]], device uint4* X8 [[buff
 #pragma clang loop unroll(full)
     for (int q = 0; q < 4; q++) {
       const float inv = (q & 1) ? inv1 : inv0;
-      const bfloat4 b = xv[u][q];
+      const act4_t b = xv[u][q];
       const char4 c4 = char4(
           int8_t(clamp(rint(float(b.x) * inv), -127.0f, 127.0f)),
           int8_t(clamp(rint(float(b.y) * inv), -127.0f, 127.0f)),
@@ -2055,7 +2156,7 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
                   device const uint4* X [[buffer(2)]], device float* part [[buffer(3)]],
                   device float* Y [[buffer(4)]], constant MmArgs& a [[buffer(5)]],
                   device atomic_uint* counters [[buffer(8)]],
-                  device bfloat* e0 [[buffer(9)]], device const float* e1 [[buffer(10)]],
+                  device act_t* e0 [[buffer(9)]], device const float* e1 [[buffer(10)]],
                   device float* e2 [[buffer(11)]],
                   uint3 tg [[threadgroup_position_in_grid]],
                   ushort sg [[simdgroup_index_in_threadgroup]],
@@ -2080,7 +2181,7 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
   const ushort i_m = ((r >> 3) & 1u) << 2;
   device const WLOAD* Wp = W + (size_t(nf) * KS * 32u + l) * WV;
   device const half* Sp = S + size_t(nf) * G * 32u;
-  device const bfloat* Xbf = (device const bfloat*)X + size_t(r >> 4) * KS * 512u + lx_m * 16u + i_m;
+  device const act_t* Xbf = (device const act_t*)X + size_t(r >> 4) * KS * 512u + lx_m * 16u + i_m;
 
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -2108,9 +2209,9 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
           s2 = float(sp[n_base + 16u]);
           s3 = float(sp[n_base + 24u]);
         }
-        device const bfloat* xp = Xbf + size_t(ks) * 512u;
-        const float4 x0 = float4(*(device const bfloat4*)(xp));
-        const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+        device const act_t* xp = Xbf + size_t(ks) * 512u;
+        const float4 x0 = float4(*(device const act4_t*)(xp));
+        const float4 x1 = float4(*(device const act4_t*)(xp + 8u));
         c0 += dot(float4(as_type<char4>(v0.x)), x0) + dot(float4(as_type<char4>(v1.x)), x1);
         c1 += dot(float4(as_type<char4>(v0.y)), x0) + dot(float4(as_type<char4>(v1.y)), x1);
         c2 += dot(float4(as_type<char4>(v0.z)), x0) + dot(float4(as_type<char4>(v1.z)), x1);
@@ -2149,9 +2250,9 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
           s2 = float(sp[n_base + 16u]);
           s3 = float(sp[n_base + 24u]);
         }
-        device const bfloat* xp = Xbf + size_t(ks) * 512u;
-        const float4 x0 = float4(*(device const bfloat4*)(xp));
-        const float4 x1 = float4(*(device const bfloat4*)(xp + 8u));
+        device const act_t* xp = Xbf + size_t(ks) * 512u;
+        const float4 x0 = float4(*(device const act4_t*)(xp));
+        const float4 x1 = float4(*(device const act4_t*)(xp + 8u));
         c0 += dot(dec4_lo(v0.x), x0) + dot(dec4_lo(v0.z), x1);
         c1 += dot(dec4_hi(v0.x), x0) + dot(dec4_hi(v0.z), x1);
         c2 += dot(dec4_lo(v0.y), x0) + dot(dec4_lo(v0.w), x1);
@@ -2213,7 +2314,7 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
   if (eff_epi == 0) {
     Y[size_t(r) * a.N + col] = val;
   } else if (eff_epi == 1) {
-    if (col < a.R) e0[frag_off(r, col, a.R)] = bfloat(xsilu(val / a.xdiv));
+    if (col < a.R) e0[frag_off(r, col, a.R)] = act_t(xsilu(val / a.xdiv));
     else Y[size_t(r) * a.N + col] = val;
   } else if (eff_epi == 2) {
     const uint s_idx = l >> 3, j_idx = l & 7u, c_out = nf * 8u + j_idx, W_hc = a.H * a.HC;
@@ -2223,7 +2324,7 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
     if (s_idx == 0u) {
       const float out = term * 0.25f;
       e2[size_t(r) * a.H + c_out] = out;
-      e0[frag_off(r, c_out, a.H)] = bfloat(out);
+      e0[frag_off(r, c_out, a.H)] = act_t(out);
     }
   }
 }

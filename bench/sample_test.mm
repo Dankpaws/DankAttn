@@ -1,6 +1,7 @@
 // GPU unit test & latency benchmark for engine/core/gpu_sample.h (dank_sample_masked_lp)
 // vs CPU reference engine/core/sample.h across V = 200,704 logits (greedy, masked OPMK,
 // temperature+top_k+min_p, and logprobs + top-20 logprobs).
+#define DANKATTN_MTL4_IMPL  // this program uses the Metal 4 runtime without engine/model.mm, which otherwise defines it
 #include "../engine/core/gpu_sample.h"
 #include "../engine/core/pack.h"
 #include "../engine/core/sample.h"

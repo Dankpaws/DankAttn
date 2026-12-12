@@ -199,7 +199,7 @@ echo "     Or run in the background:"
 echo "       dankattn serve qwen4-35b start"
 echo "       dankattn serve qwen4-35b smoke"
 if [ "$RAM_GB" -ge 64 ]; then
-  echo "     With ${RAM_GB} GB you can also run the W8 pack (closer to BF16, a little slower): qwen4-35b-w8"
+  echo "     With ${RAM_GB} GB you can also run the Prime pack (closest to the original weights): qwen4-35b-prime"
 fi
 echo "  All models and what fits this Mac:  dankattn models"
 if [ "$RAM_GB" -ge 96 ]; then

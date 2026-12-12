@@ -63,14 +63,17 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
   threadgroup float T_s[C][C];       // 4 KB
   threadgroup float beta_s[C];
   threadgroup float gcum_s[C];
-  threadgroup float red2[2][4];      // [token parity][2 SGs x {nq, nk2}]
+  threadgroup float eg_s[C];
+  threadgroup float ek_s[C];
 
   // Load beta and exact log-decay g = -exp(A_log[hv]) * softplus(aa + dt_bias[hv])
   if (t < C) {
     if (t < L) {
       const uint rr = r0 + t;
-      const float bb = psum(y, a.split, a.M, a.N, rr, CC + a.nv * a.dv + hv);
-      const float aa = psum(y, a.split, a.M, a.N, rr, CC + a.nv * a.dv + a.nv + hv);
+      const float bb = (a.split == 1u) ? y[size_t(rr) * a.N + CC + a.nv * a.dv + hv]
+                                       : psum(y, a.split, a.M, a.N, rr, CC + a.nv * a.dv + hv);
+      const float aa = (a.split == 1u) ? y[size_t(rr) * a.N + CC + a.nv * a.dv + a.nv + hv]
+                                       : psum(y, a.split, a.M, a.N, rr, CC + a.nv * a.dv + a.nv + hv);
       beta_s[t] = gsigm(bb);
       gcum_s[t] = -exp(A_log[hv]) * gsoftplus(aa + dt_bias[hv]);
     } else {
@@ -79,59 +82,64 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
     }
   }
 
-  // Fused sliding-window conv + silu + L2 norm for Q and K (64 threads x 2 dims/thread = 128 dims)
-  const uint d0_t = uint(t) * 2u;
+  // Fused sliding-window conv + silu + L2 norm for Q (sg 0) and K (sg 1) in parallel!
+  // Each simdgroup owns all 128 dims (32 lanes x float4 = 128 dims) -> ZERO threadgroup barriers
+  // inside the 32-token loop (down from 32 barriers!) and 2x wider float4 coalesced loads.
+  const uint d4_l = uint(l) * 4u;
   const float inv_sqrt_dk = rsqrt(float(a.dk));
-  const float4 cw_q0 = *(device const float4*)(convw + (chq + d0_t + 0u) * 4u);
-  const float4 cw_q1 = *(device const float4*)(convw + (chq + d0_t + 1u) * 4u);
-  const float4 cw_k0 = *(device const float4*)(convw + (chk + d0_t + 0u) * 4u);
-  const float4 cw_k1 = *(device const float4*)(convw + (chk + d0_t + 1u) * 4u);
-  auto read_y2 = [&](int src, uint ch_base) -> float2 {
-    if (src < 0) return *(device const float2*)(hin + size_t(3 + src) * CC + ch_base + d0_t);
-    if (a.split == 1u) return *(device const float2*)(y + size_t(src) * a.N + ch_base + d0_t);
-    return float2(psum(y, a.split, a.M, a.N, uint(src), ch_base + d0_t + 0u),
-                  psum(y, a.split, a.M, a.N, uint(src), ch_base + d0_t + 1u));
+  auto read_y4 = [&](int src, uint ch_base) -> float4 {
+    if (src < 0) return *(device const float4*)(hin + size_t(3 + src) * CC + ch_base + d4_l);
+    if (a.split == 1u) return *(device const float4*)(y + size_t(src) * a.N + ch_base + d4_l);
+    return float4(psum(y, a.split, a.M, a.N, uint(src), ch_base + d4_l + 0u),
+                  psum(y, a.split, a.M, a.N, uint(src), ch_base + d4_l + 1u),
+                  psum(y, a.split, a.M, a.N, uint(src), ch_base + d4_l + 2u),
+                  psum(y, a.split, a.M, a.N, uint(src), ch_base + d4_l + 3u));
   };
-  float2 qh0 = read_y2(int(r0) - 3, chq), qh1 = read_y2(int(r0) - 2, chq), qh2 = read_y2(int(r0) - 1, chq);
-  float2 kh0 = read_y2(int(r0) - 3, chk), kh1 = read_y2(int(r0) - 2, chk), kh2 = read_y2(int(r0) - 1, chk);
-  for (uint i = 0u; i < C; i++) {
-    if (i < L) {
-      const float2 qcur = read_y2(int(r0 + i), chq);
-      const float2 kcur = read_y2(int(r0 + i), chk);
-      const float qr0 = gsilu(fma(cw_q0.w, qcur.x, fma(cw_q0.z, qh2.x, fma(cw_q0.y, qh1.x, cw_q0.x * qh0.x))));
-      const float qr1 = gsilu(fma(cw_q1.w, qcur.y, fma(cw_q1.z, qh2.y, fma(cw_q1.y, qh1.y, cw_q1.x * qh0.y))));
-      const float kr0 = gsilu(fma(cw_k0.w, kcur.x, fma(cw_k0.z, kh2.x, fma(cw_k0.y, kh1.x, cw_k0.x * kh0.x))));
-      const float kr1 = gsilu(fma(cw_k1.w, kcur.y, fma(cw_k1.z, kh2.y, fma(cw_k1.y, kh1.y, cw_k1.x * kh0.y))));
-      qh0 = qh1; qh1 = qh2; qh2 = qcur;
-      kh0 = kh1; kh1 = kh2; kh2 = kcur;
-      const float pq = simd_sum(fma(qr0, qr0, qr1 * qr1));
-      const float pk = simd_sum(fma(kr0, kr0, kr1 * kr1));
-      // One barrier per token, so the partial sums alternate between two buffers: with a single buffer, a
-      // simdgroup that ran ahead overwrote token i's sums with token i+1's before the other simdgroup had read
-      // them (the second race fixed 2026-12-04). Buffer i & 1 is next written at token i + 2, which neither
-      // simdgroup reaches before both have passed token i + 1's barrier.
-      threadgroup float* rb = red2[i & 1u];
-      if (l == 0u) { rb[sg] = pq; rb[2u + sg] = pk; }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float iq = rsqrt((rb[0] + rb[1]) + 1e-6f) * inv_sqrt_dk;
-      const float ik = rsqrt((rb[2] + rb[3]) + 1e-6f);
-      Q_s[i][d0_t + 0u] = bfloat(qr0 * iq); Q_s[i][d0_t + 1u] = bfloat(qr1 * iq);
-      K_s[i][d0_t + 0u] = bfloat(kr0 * ik); K_s[i][d0_t + 1u] = bfloat(kr1 * ik);
-    } else {
-      Q_s[i][d0_t + 0u] = bfloat(0.0f); Q_s[i][d0_t + 1u] = bfloat(0.0f);
-      K_s[i][d0_t + 0u] = bfloat(0.0f); K_s[i][d0_t + 1u] = bfloat(0.0f);
+  {
+    const uint ch_qk = (sg == 0u) ? chq : chk;
+    const float4 cw0 = *(device const float4*)(convw + (ch_qk + d4_l + 0u) * 4u);
+    const float4 cw1 = *(device const float4*)(convw + (ch_qk + d4_l + 1u) * 4u);
+    const float4 cw2 = *(device const float4*)(convw + (ch_qk + d4_l + 2u) * 4u);
+    const float4 cw3 = *(device const float4*)(convw + (ch_qk + d4_l + 3u) * 4u);
+    float4 h0 = read_y4(int(r0) - 3, ch_qk);
+    float4 h1 = read_y4(int(r0) - 2, ch_qk);
+    float4 h2 = read_y4(int(r0) - 1, ch_qk);
+    for (uint i = 0u; i < C; i++) {
+      if (i < L) {
+        const float4 cur = read_y4(int(r0 + i), ch_qk);
+        const float r_0 = gsilu(fma(cw0.w, cur.x, fma(cw0.z, h2.x, fma(cw0.y, h1.x, cw0.x * h0.x))));
+        const float r_1 = gsilu(fma(cw1.w, cur.y, fma(cw1.z, h2.y, fma(cw1.y, h1.y, cw1.x * h0.y))));
+        const float r_2 = gsilu(fma(cw2.w, cur.z, fma(cw2.z, h2.z, fma(cw2.y, h1.z, cw2.x * h0.z))));
+        const float r_3 = gsilu(fma(cw3.w, cur.w, fma(cw3.z, h2.w, fma(cw3.y, h1.w, cw3.x * h0.w))));
+        h0 = h1; h1 = h2; h2 = cur;
+        const float ss = simd_sum(fma(r_0, r_0, fma(r_1, r_1, fma(r_2, r_2, r_3 * r_3))));
+        const float inv = (sg == 0u) ? (rsqrt(ss + 1e-6f) * inv_sqrt_dk) : rsqrt(ss + 1e-6f);
+        const bfloat4 out4 = bfloat4(bfloat(r_0 * inv), bfloat(r_1 * inv), bfloat(r_2 * inv), bfloat(r_3 * inv));
+        if (sg == 0u) *(threadgroup bfloat4*)(&Q_s[i][d4_l]) = out4;
+        else          *(threadgroup bfloat4*)(&K_s[i][d4_l]) = out4;
+      } else {
+        if (sg == 0u) *(threadgroup bfloat4*)(&Q_s[i][d4_l]) = bfloat4(bfloat(0.0f));
+        else          *(threadgroup bfloat4*)(&K_s[i][d4_l]) = bfloat4(bfloat(0.0f));
+      }
     }
+  }
+  // Prefix sum of gcum_s + precompute eg_s/ek_s (sg 0 lane 0 already finished beta/gcum above;
+  // barrier ensures gcum_s, Q_s, K_s are all visible)
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0u) {
+    // Prefix sum in registers across 32 lanes via simd_prefix_inclusive_sum!
+    float g_val = gcum_s[l];
+    float g_cum = simd_prefix_inclusive_sum(g_val);
+    const float g_end = simd_shuffle(g_cum, L - 1u);
+    if (l >= L) g_cum = g_end;
+    gcum_s[l] = g_cum;
+    eg_s[l] = (l < L) ? exp(g_cum) : 0.0f;
+    ek_s[l] = (l < L) ? exp(g_end - g_cum) : 0.0f;
+    if (l == 0u) g_gc[size_t(hv) * nchunks + ch] = exp(g_end);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Prefix sum of gcum_s (32 elements)
-  if (t == 0u) {
-    float acc = 0.0f;
-    for (uint i = 0u; i < L; i++) { acc += gcum_s[i]; gcum_s[i] = acc; }
-    for (uint i = L; i < C; i++) gcum_s[i] = acc;
-    g_gc[size_t(hv) * nchunks + ch] = exp(acc);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint d0_t = uint(t) * 2u;
 
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
   constexpr auto desc =
@@ -187,53 +195,63 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
     g_p[p_base + rr * C + jj] = (jj <= rr && rr < L) ? bfloat(gdiff * c_qk[i]) : bfloat(0.0f);
   }
 
-  // Emit Q_scaled and K_scaled (transposed [D][C]) while we still have Q_s and K_s
+  // Emit Q_scaled (coalesced bfloat2) and K_scaled (transposed [D][C], coalesced in i!)
+  // Uses precomputed eg_s/ek_s (32 exp calls total instead of 3,072).
   const size_t hc_base = (size_t(hv) * nchunks + ch) * C * D;
-  const float g_end = gcum_s[L - 1u];
   for (uint i = 0u; i < C; i++) {
-    const float eg = (i < L) ? exp(gcum_s[i]) : 0.0f;
-    const float ek = (i < L) ? exp(g_end - gcum_s[i]) : 0.0f;
-    g_qs[hc_base + i * D + d0_t + 0u] = bfloat(eg * float(Q_s[i][d0_t + 0u]));
-    g_qs[hc_base + i * D + d0_t + 1u] = bfloat(eg * float(Q_s[i][d0_t + 1u]));
-    g_ks[hc_base + (d0_t + 0u) * C + i] = bfloat(ek * float(K_s[i][d0_t + 0u]));
-    g_ks[hc_base + (d0_t + 1u) * C + i] = bfloat(ek * float(K_s[i][d0_t + 1u]));
+    const float eg = eg_s[i];
+    const bfloat2 q2 = *(threadgroup const bfloat2*)(&Q_s[i][d0_t]);
+    *(device bfloat2*)(g_qs + hc_base + i * D + d0_t) = bfloat2(bfloat(eg * float(q2.x)), bfloat(eg * float(q2.y)));
+  }
+  // Coalesced K_scaled transpose: each SG writes 64 dims, 32 lanes = 32 contiguous tokens i = l!
+  const float ek_l = ek_s[l];
+  for (uint d = sg; d < D; d += 2u) {
+    g_ks[hc_base + d * C + l] = bfloat(ek_l * float(K_s[l][d]));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 2. Forward substitution: T = (I + M)^-1 (unit lower triangular, 32 lanes parallel in j)
-  for (uint i = 1u; i < L; i++) {
-    if (t < i) {
-      float s = 0.0f;
-      for (uint m = t; m < i; m++) s = fma(M_s[i][m], T_s[m][t], s);
-      T_s[i][t] = -s;
+  // 2. Overlap! sg 0 runs forward substitution T = (I + M)^-1 with simdgroup_barrier (0 TG barriers!),
+  //    while sg 1 concurrently runs the V sliding-window conv + silu (float4 loads) into Q_s!
+  if (sg == 0u) {
+    for (uint i = 1u; i < L; i++) {
+      if (l < i) {
+        float s = 0.0f;
+        for (uint m = l; m < i; m++) s = fma(M_s[i][m], T_s[m][l], s);
+        T_s[i][l] = -s;
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    const float4 cw_v0 = *(device const float4*)(convw + (chv + d4_l + 0u) * 4u);
+    const float4 cw_v1 = *(device const float4*)(convw + (chv + d4_l + 1u) * 4u);
+    const float4 cw_v2 = *(device const float4*)(convw + (chv + d4_l + 2u) * 4u);
+    const float4 cw_v3 = *(device const float4*)(convw + (chv + d4_l + 3u) * 4u);
+    float4 vh0 = read_y4(int(r0) - 3, chv);
+    float4 vh1 = read_y4(int(r0) - 2, chv);
+    float4 vh2 = read_y4(int(r0) - 1, chv);
+    for (uint i = 0u; i < C; i++) {
+      if (i < L) {
+        const float4 vcur = read_y4(int(r0 + i), chv);
+        const float vr0 = gsilu(fma(cw_v0.w, vcur.x, fma(cw_v0.z, vh2.x, fma(cw_v0.y, vh1.x, cw_v0.x * vh0.x))));
+        const float vr1 = gsilu(fma(cw_v1.w, vcur.y, fma(cw_v1.z, vh2.y, fma(cw_v1.y, vh1.y, cw_v1.x * vh0.y))));
+        const float vr2 = gsilu(fma(cw_v2.w, vcur.z, fma(cw_v2.z, vh2.z, fma(cw_v2.y, vh1.z, cw_v2.x * vh0.z))));
+        const float vr3 = gsilu(fma(cw_v3.w, vcur.w, fma(cw_v3.z, vh2.w, fma(cw_v3.y, vh1.w, cw_v3.x * vh0.w))));
+        vh0 = vh1; vh1 = vh2; vh2 = vcur;
+        *(threadgroup bfloat4*)(&Q_s[i][d4_l]) = bfloat4(bfloat(vr0), bfloat(vr1), bfloat(vr2), bfloat(vr3));
+      } else {
+        *(threadgroup bfloat4*)(&Q_s[i][d4_l]) = bfloat4(bfloat(0.0f));
+      }
+    }
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Scale T_s columns: Tb[i][j] = T_s[i][j] * beta[j], and Tbg[i][j] = Tb[i][j] * exp(G_j)
-  // Reuse M_s for Tbg and T_s for Tb!
+  // Reuse M_s for Tbg and T_s for Tb! (Uses precomputed eg_s[j] — zero exp calls!)
   for (uint idx = t; idx < C * C; idx += 64u) {
     const uint i = idx >> 5, j = idx & 31u;
     const float tb = (j <= i && i < L) ? (T_s[i][j] * beta_s[j]) : 0.0f;
     T_s[i][j] = tb;
-    M_s[i][j] = tb * exp(gcum_s[j]);
-  }
-  // Fused sliding-window conv + silu for V into Q_s (reusing Q_s[C][D]!)
-  {
-    const float4 cw_v0 = *(device const float4*)(convw + (chv + d0_t + 0u) * 4u);
-    const float4 cw_v1 = *(device const float4*)(convw + (chv + d0_t + 1u) * 4u);
-    float2 vh0 = read_y2(int(r0) - 3, chv), vh1 = read_y2(int(r0) - 2, chv), vh2 = read_y2(int(r0) - 1, chv);
-    for (uint i = 0u; i < C; i++) {
-      if (i < L) {
-        const float2 vcur = read_y2(int(r0 + i), chv);
-        const float vr0 = gsilu(fma(cw_v0.w, vcur.x, fma(cw_v0.z, vh2.x, fma(cw_v0.y, vh1.x, cw_v0.x * vh0.x))));
-        const float vr1 = gsilu(fma(cw_v1.w, vcur.y, fma(cw_v1.z, vh2.y, fma(cw_v1.y, vh1.y, cw_v1.x * vh0.y))));
-        vh0 = vh1; vh1 = vh2; vh2 = vcur;
-        Q_s[i][d0_t + 0u] = bfloat(vr0); Q_s[i][d0_t + 1u] = bfloat(vr1);
-      } else {
-        Q_s[i][d0_t + 0u] = bfloat(0.0f); Q_s[i][d0_t + 1u] = bfloat(0.0f);
-      }
-    }
+    M_s[i][j] = tb * eg_s[j];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

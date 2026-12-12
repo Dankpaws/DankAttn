@@ -36,10 +36,17 @@ struct Disp {
   bool forced = false;   // first dispatch of an encoder (command buffer boundary): always ordered
   bool all = false;
   std::vector<Range> r;
+  // stage descriptor (sdump): grid, threads per threadgroup, indirect dispatch, weight bytes the encoding op declared
+  uint32_t g[3] = {0, 0, 0}, t[3] = {0, 0, 0};
+  bool ind = false;
+  double wbytes = 0;
+  uint32_t grouped = 0;  // > 0: grouped expert matmul; wbytes is one expert's bytes, slots_max in this field
 };
 inline std::vector<Disp>& log() { static std::vector<Disp> v; return v; }
 inline std::string& cur_op() { static std::string s; return s; }
 inline bool& recording() { static bool b = false; return b; }
+inline double& cur_bytes() { static double b = 0; return b; }     // set by Model::mm for its next dispatch
+inline uint32_t& cur_grouped() { static uint32_t g = 0; return g; }
 
 inline bool conflict(const Disp& x, const Disp& y) {
   if (x.all || y.all) return true;

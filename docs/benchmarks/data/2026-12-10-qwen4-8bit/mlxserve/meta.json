@@ -1,0 +1,19 @@
+{
+"protocol": "0.3",
+"model": "Qwen4-35B-A3B (Qwen/Qwen4-35B-A3B)",
+"drafter": "native MTP head (1207 weights, 8-bit) + prompt lookup decoding, mlx-serve defaults",
+"started": "2026-12-10T12:42:43Z",
+"engine_commit": "mlx-serve 26.12.2 (release tarball, sha256 1a512669)", "engine_repo": "outside engine",
+"engine_sha256": "8d3d621fd48dface0b9bf6bf24294f6f55269eda12b53149362ad2ccc8213346",
+"macos": "27.0.1 (26A434)",
+"chip": "Apple M5 Ultra", "model_id": "Mac17,15",
+"ram_gb": 96, "wired_limit_mb": 90112,
+"pack": "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit @dd86340", "pack_bytes": 60815500873,
+"prompts_sha256": "7a81f3833c0c90151554a5791e014d3401efc472a489f245555b72995dce201b",
+"dataset": "nvidia/SPEED-Bench v1.1, prepared with specdec_bench (Model-Optimizer d6b941e) incl. cais/hle",
+"server_env": "engine defaults except: none (spec off = --no-mtp --no-pld)",
+"deviations": "Outside engine on :8346 with DankAttn :8344 paused. Client run_bench_ext.py (adds stream_options.include_usage; reads a 'reasoning' delta too). Memory: one wired reading after warmup at the engine's default context.",
+"power_start": "AC Power, lowpowermode 0",
+"sampling": "temperature 1.0, top_p 1.0, top_k off where settable; temperature 0 for exactness",
+"run_mode": "live server, client on loopback"
+}

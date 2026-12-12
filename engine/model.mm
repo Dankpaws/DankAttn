@@ -17,6 +17,12 @@ using dankattn::new_sample_buffer;
 
 struct Args4 { uint32_t N, K, M, ksplit, wstride, sstride, xstride, ystride, yfstride; };
 struct HcArgs { uint32_t M, H, HC, inject, Nd, R, topk; };
+// Decode attention split sizing (attn.metal nsplits): 0 = adaptive (default), 128 = v2026.12.10 (DANKATTN_ATTN_SPLIT=0).
+static uint32_t attn_skeys() {
+  static const uint32_t v = (getenv("DANKATTN_ATTN_SPLIT") && atoi(getenv("DANKATTN_ATTN_SPLIT")) == 0) ? 128u : 0u;
+  return v;
+}
+
 struct MidArgs { uint32_t M, split, N, R, HC, combine; };
 struct MixArgs { uint32_t M, split, H, HC; };
 struct EmbArgs { uint32_t M, H, HC; };
@@ -25,7 +31,8 @@ struct RouteArgs { uint32_t M, split, N, E, I, topk; };
 struct PlanArgs { uint32_t M, topk, E; };
 struct ActArgs { uint32_t M, split, N, I; };
 struct CombArgs { uint32_t M, split, H, topk, ssplit; };
-struct AttnArgs { uint32_t M, split, N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, row0 = 0, kv8 = 0; };
+struct AttnArgs { uint32_t M, split, N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, row0 = 0, kv8 = 0,
+                  skeys = attn_skeys(); };
 struct PleArgs { uint32_t M, split, N, H, HC, par, hist, dil, ksz, mode; };
 
 constexpr size_t PROF_OPS = dankattn::Rec::PROF_OPS;
@@ -63,13 +70,24 @@ static const uint32_t split_tab[][6] = {
     {8192, 256, 64, 2, 1, 0},      // hc up: 6.7/6.7/6.8 us
     {12352, 2048, 128, 2, 1, 0},   // GDN in: 28.3/28.2/28.5 us
     {9856, 2048, 128, 2, 1, 0},    // attention in: 24.6/24.6/24.8 us
-    {2048, 4096, 128, 1, 16, 0},   // attention / GDN out: 12.9/15.1/18.9 us
-    {1312, 2048, 128, 1, 16, 0},   // moe.in: 7.7/10.0/13.5 us
+    {2048, 4096, 128, 8, 1, 0},    // attention / GDN out: zero-atomic ksplit=1 (-16% M8, -32% M16)
+    {1312, 2048, 128, 8, 1, 0},    // moe.in: zero-atomic ksplit=1 (-46% M8, -54% M16 vs mm_sm)
     {2048, 512, 128, 4, 1, 0},     // moe.sdown: 7.6/7.5/7.6 us
     {256, 8192, 128, 4, 16, 0},    // mixer down: 10.2/12.6/15.5 us
-    {2048, 2048, 128, 1, 8, 0},    // MTP fc: 9.6/11.0/13.4 us
+    {2048, 2048, 128, 8, 1, 0},    // MTP fc: zero-atomic ksplit=1
     {248320, 2048, 128, 4, 1, 0},  // lm_head: 457/462/468 us
     {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
+    // Qwen4-35B-A3B FP16 dense (WBITS=16; packs record gs=32, so the gs=128/64 rows above never matched and
+    // every dense shape took the generic pick). Swept in-chain on pack-fp16d-w8g64, M5 Ultra, 2026-12-09:
+    // step deltas vs the generic pick at 1/4 rows. The W8 optima don't carry over (GDN in, moe.in).
+    // Attention in (9856x2048) and lm_head were flat across splits and keep the generic pick (4:1, 1:1).
+    {288, 8192, 32, 4, 16, 0},     // hc down: -0.10/-0.07 ms (generic 8:16)
+    {256, 8192, 32, 4, 16, 0},     // mixer down: same shape class as hc down
+    {8192, 256, 32, 2, 1, 0},      // hc up: -0.04/-0.02 (generic 4:1)
+    {12352, 2048, 32, 1, 1, 0},    // GDN in: -0.05/-0.05 (generic 4:1; the W8 2:1 is +0.08 here)
+    {2048, 4096, 32, 8, 1, 0},     // attention / GDN out, zero-atomic: -0.06/-0.09 (generic 8:2)
+    {1312, 2048, 32, 4, 4, 0},     // moe.in: -0.05/-0.04 (generic 8:4)
+    {2048, 512, 32, 8, 1, 0},      // moe.sdown, zero-atomic: -0.05/-0.07 (generic 8:2)
 };
 
 // Base / Pro Apple Silicon (!big_gpu, 10-20 GPU cores): prefer sgs=1/ksplit=1 (zero threadgroup
@@ -88,6 +106,126 @@ static const uint32_t split_tab_small[][6] = {
     {1024, 2048, 64, 1, 1, 1},     // routed expert gate|up
     {2048, 512, 64, 1, 1, 1},      // routed expert down
 };
+
+static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit);
+
+// Exact lm_head pruning: from the 16-bit head (register-direct fragments, element i of lane l of k-step ks of
+// fragment f is row 32 f + RN(l, i), column 32 ks + RK(l, i); convert/layout.py), build in the same element order
+// a symmetric W8 g128 shadow (code = rint(w / s), s = absmax / 127 in fp16, scales [N/32][G][32]) and per row
+// c_n = ||w_n - wq_n||_2 + 2^-10 ||w_n||_2 (rounding margin of both fp32-accumulated dot products, far above
+// 2 K 2^-24), rounded up. Lanes share the driver's.
+void Model::lp_build(const Model* share, bool big_gpu) {
+  const uint32_t N = lm_head.N, K = lm_head.K, KS = K / 32, G = K / 128, NF = N / 32;
+  if (share) {
+    lmq = share->lmq;
+    lp_c = share->lp_c;
+  } else {
+    const auto t0 = std::chrono::steady_clock::now();
+    lmq = lm_head;
+    lmq.bits = 8;
+    lmq.gs = 128;
+    lmq.w = C.buf(size_t(N) * K);
+    lmq.s = C.buf(size_t(N) * G * 2);
+    lmq.woff = lmq.soff = 0;
+    pick_split(N, K, 128, 1, big_gpu, lmq.sgs, lmq.ksplit);
+    lp_c = C.buf(size_t(N) * 4);
+    const __fp16* src = (const __fp16*)((const uint8_t*)lm_head.w.contents + lm_head.woff);
+    int8_t* q = (int8_t*)lmq.w.contents;
+    __fp16* sc = (__fp16*)lmq.s.contents;
+    float* cs = (float*)lp_c.contents;
+    auto rn = [](uint32_t l, uint32_t i) { return ((l >> 1) & 3u) + 4u * (l >> 4) + 8u * ((i >> 2) & 3u); };
+    dispatch_apply(NF, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t f) {
+      const __fp16* fs = src + f * size_t(KS) * 1024;
+      int8_t* fq = q + f * size_t(KS) * 1024;
+      float amax[32][16] = {};
+      for (uint32_t ks = 0; ks < KS; ks++)
+        for (uint32_t l = 0; l < 32; l++)
+          for (uint32_t i = 0; i < 32; i++) {
+            const float v = std::fabs(float(fs[(ks * 32 + l) * 32 + i]));
+            float& a = amax[rn(l, i)][ks / 4];
+            if (v > a) a = v;
+          }
+      float s[32][16];
+      for (uint32_t c = 0; c < 32; c++)
+        for (uint32_t g = 0; g < G; g++) {
+          __fp16 h = __fp16(amax[c][g] / 127.0f);
+          if (float(h) <= 0.0f) h = __fp16(1.0f);
+          sc[(f * G + g) * 32 + c] = h;
+          s[c][g] = float(h);
+        }
+      double d2[32] = {}, w2[32] = {};
+      for (uint32_t ks = 0; ks < KS; ks++)
+        for (uint32_t l = 0; l < 32; l++)
+          for (uint32_t i = 0; i < 32; i++) {
+            const size_t o = (ks * 32 + l) * 32 + i;
+            const uint32_t c = rn(l, i);
+            const float w = float(fs[o]), sg = s[c][ks / 4];
+            const float code = std::fmin(127.0f, std::fmax(-127.0f, std::rint(w / sg)));
+            fq[o] = int8_t(code);
+            const double d = double(w) - double(code) * double(sg);
+            d2[c] += d * d;
+            w2[c] += double(w) * double(w);
+          }
+      for (uint32_t c = 0; c < 32; c++)
+        cs[f * 32 + c] = std::nextafter(float(std::sqrt(d2[c]) + std::sqrt(w2[c]) / 1024.0), INFINITY);
+    });
+    static const Model* rep = nullptr;  // the driver model reports at exit (CLI modes)
+    if (!rep) {
+      rep = this;
+      atexit([] { rep->lp_report(); });
+    }
+    fprintf(stderr, "dankattn: lm_head pruning: W8 shadow %.0f MB built in %.0f ms (sgs %u, ksplit %u)\n",
+            (lmq.w.length + lmq.s.length + lp_c.length) / 1048576.0,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), lmq.sgs, lmq.ksplit);
+  }
+  lpw = lm_head;
+  lpw.N = LP_CAP * 32;
+  lpw.woff = lpw.soff = 0;
+  const uint32_t nch = (N + 8191) / 8192;
+  if (share && share->lp_yh) {  // lanes share the driver's scratch, as they share logits (steps never overlap)
+    lpw.w = lpw.s = share->lpw.w;
+    lp_yh = share->lp_yh;
+    lp_tk = share->lp_tk;
+    lp_bits = share->lp_bits;
+    lp_slot = share->lp_slot;
+    lp_ctl = share->lp_ctl;
+    lp_y = share->lp_y;
+    lp_xn = share->lp_xn;
+    lp_ref = share->lp_ref;
+    lp_refi = share->lp_refi;
+    lp_st = share->lp_st;
+    return;
+  }
+  lpw.w = lpw.s = C.buf(size_t(lpw.N) * K * 2);
+  lp_yh = C.buf(size_t(MAXM) * N * 4);
+  lp_tk = C.buf(size_t(MAXM) * nch * 64 * 4);  // per row: 32 segments per chunk x {lo, hi} keys
+  lp_bits = C.buf(size_t((N + 31) / 32) * 4);
+  memset(lp_bits.contents, 0, lp_bits.length);
+  lp_slot = C.buf(size_t(LP_CAP) * 32 * 4);
+  lp_ctl = C.buf(64 * 4);
+  memset(lp_ctl.contents, 0, lp_ctl.length);
+  lp_y = C.buf(size_t(MAXM) * lpw.N * 4);
+  lp_xn = C.buf(size_t(MAXM) * 4);
+  if (lp_mode == 2) {
+    lp_ref = C.buf(size_t(MAXM) * N * 4);
+    lp_refi = C.buf(size_t(MAXM) * 3 * 4);
+    lp_st = C.buf(16 * 4);
+    memset(lp_st.contents, 0, lp_st.length);
+  }
+}
+
+void Model::lp_report() const {
+  if (!lp_mode || !lp_ctl) return;
+  const uint32_t* c = (const uint32_t*)lp_ctl.contents;
+  fprintf(stderr, "lm_prune: %u pruned heads, candidates mean %.1f max %u, largest bucket %u, overflow %u\n", c[8],
+          c[8] ? double(c[9]) / c[8] : 0.0, c[10], c[12], c[11]);
+  if (lp_mode == 2 && lp_st) {
+    const uint32_t* s = (const uint32_t*)lp_st.contents;
+    fprintf(stderr, "lm_prune check: rows %u, bound violations %u (max |y-yh|/bound %.4f), candidate logits differ %u, "
+            "token differs %u, amax_m differs %u, amax_v differs %u -> %s\n", s[4], s[0], s[6] / 1e6, s[1], s[2], s[3], s[5],
+            (s[0] | s[1] | s[2] | s[3] | s[5]) ? "FAIL" : "exact");
+  }
+}
 
 static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit) {
   const uint32_t G = K / gs, nf = N / 32 * slots;
@@ -234,6 +372,15 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
 
   NSDictionary* T = man[@"tensors"];
   fused_layout = man[@"layout"] != nil;
+  // Pack features this engine implements; a pack that declares anything else is refused at load.
+  for (NSString* r in man[@"requires"]) {
+    static NSSet* known = [NSSet setWithArray:@[@"w16", @"act_fp16"]];
+    if (![known containsObject:r]) mtl::die(("pack requires '" + std::string([r UTF8String]) + "', which this engine lacks (update DankAttn)").c_str());
+  }
+  if (man[@"act_dtype"] && ![man[@"act_dtype"] isEqual:@"fp16"] && ![man[@"act_dtype"] isEqual:@"bf16"])
+    mtl::die(("pack act_dtype '" + std::string([man[@"act_dtype"] UTF8String]) + "' unsupported").c_str());
+  act_fp16 = [man[@"act_dtype"] isEqual:@"fp16"];
+  if (act_fp16) fprintf(stderr, "dankattn: ACT_FP16=1 (fp16 matmul2d activations)\n");
   if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
   NSString* dname = C.dev.name;
   big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
@@ -243,13 +390,20 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     Lin l;
     l.woff = [t[@"off"] unsignedLongLongValue];
     l.w = mtl::checked_file(files, [t[@"file"] unsignedIntValue], l.woff, 0, name);
-    l.soff = [t[@"soff"] unsignedLongLongValue];
-    l.s = mtl::checked_file(files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
     l.N = [t[@"N"] unsignedIntValue];
     l.K = [t[@"K"] unsignedIntValue];
     l.bits = [t[@"bits"] unsignedIntValue];
     l.gs = [t[@"gs"] unsignedIntValue];
     l.experts = [t[@"experts"] unsignedIntValue];
+    if (l.bits == 16) {
+      l.s = l.w;
+      l.soff = 0;
+      if (l.gs == 0) l.gs = 32;
+      has_w16 = true;
+    } else {
+      l.soff = [t[@"soff"] unsignedLongLongValue];
+      l.s = mtl::checked_file(files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
+    }
     NSDictionary* rows = t[@"rows"];
     for (NSString* k in rows) l.rows[[k UTF8String]] = {[rows[k][0] unsignedIntValue], [rows[k][1] unsignedIntValue]};
     pick_split(l.N, l.K, l.gs, slots, big_gpu, l.sgs, l.ksplit);
@@ -387,6 +541,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   std::string mm = mtl::slurp(kdir + "mm2.metal");
   std::string ops = mtl::slurp(kdir + "ops.metal");
   std::string at = mtl::slurp(kdir + "attn.metal");
+  if (act_fp16) {
+    mm = "#define ACT_FP16 1\n" + mm;
+    ops = "#define ACT_FP16 1\n" + ops;
+    at = "#define ACT_FP16 1\n" + at;
+  }
   std::map<std::string, std::string> b16 = {{"XMASK", "1"}};
   if (getenv("DANKATTN_PF")) b16["PF"] = getenv("DANKATTN_PF");
   if (getenv("DANKATTN_XMASK") && atoi(getenv("DANKATTN_XMASK")) == 0) b16.erase("XMASK");
@@ -398,7 +557,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   // an mm2 pipeline, plus its TILES 2 / 4 twins when steps can exceed 16 rows (not for gathered tiles)
   auto mm2pipe = [&](std::map<std::string, std::string> d) {
     id<MTLComputePipelineState> p = C.pipe(mm, "mm2", d);
-    if (MAXM > 16 && !d.count("GATHER"))
+    if (false && !d.count("GATHER"))  // TILES 2 / 4 twins: unused (wide steps run TILES 1 blocks)
       mm2_tiled[(__bridge void*)p] = {C.pipe(mm, "mm2", with(d, {{"TILES", "2"}})), C.pipe(mm, "mm2", with(d, {{"TILES", "4"}}))};
     return p;
   };
@@ -445,15 +604,35 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   for (int gi = 0; gi < 2; gi++)
     for (int ep = 0; ep < 3; ep++)
       k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}}), {{0u, ep}});
+  const bool hc_q8_on = !act_fp16 && !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
+  const bool hn_bf16 = !act_fp16 && hc_q8_on && !(getenv("DANKATTN_HN_BF16") && atoi(getenv("DANKATTN_HN_BF16")) == 0) &&
+                       attn_mma && (H % 128u) == 0u && fused_layout && !L.empty() && L[0].ahc_dn.gs == 128 &&
+                       mix_dn.gs == 128;
+  const bool yd_bf16 = !act_fp16 && !(getenv("DANKATTN_YD_BF16") && atoi(getenv("DANKATTN_YD_BF16")) == 0);
   for (int b4 = 0; b4 < 2; b4++)
     for (int gi = 0; gi < 2; gi++)
       for (int ep = 0; ep < 3; ep++) {
         k_mmp[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
         k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
         k_mmp_nf1f[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
-        if (attn_mma)
-          k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+        if (attn_mma) {
+          static const int mmp_kc = getenv("DANKATTN_MMP_KC") ? atoi(getenv("DANKATTN_MMP_KC")) : 16;
+          auto d_i8 = with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMP_KC", std::to_string(mmp_kc)}});
+          if (ep == 2 && hn_bf16) d_i8["HN_BF16"] = "1";
+          k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", d_i8);
+        }
       }
+  if (has_w16) {
+    const auto d16 = with(b16, {{"WBITS", "16"}, {"GS", "32"}});
+    k_mm_w16 = mm2pipe(d16);
+    k_epi1_w16 = mm2pipe(with(d16, {{"EPI", "1"}}));
+    k_epi2_w16 = mm2pipe(with(d16, {{"EPI", "2"}}));
+    for (int ep = 0; ep < 3; ep++) {
+      k_mmp_w16[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
+      k_mmp_w16_nf2[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      k_mmp_w16_nf1f[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
+    }
+  }
 
   for (int b8 = 0; b8 < (has_e8 ? 2 : 1); b8++) {
     const char* wb = b8 ? "8" : "4";
@@ -480,6 +659,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
     if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
     k_hc_pre_pf = C.pipe(ops, "hc_pre_pf", hd_pf);
+    if (attn_mma && (H % 128u) == 0u) {
+      auto hd_q8 = hd_pf;
+      if (hn_bf16) hd_q8["HN_BF16"] = "1";
+      k_hc_pre_pf_q8 = C.pipe(ops, "hc_pre_pf_q8", hd_q8);
+    }
   }
   k_hc_mid = C.pipe(ops, "hc_mid");
   k_hc_mix = C.pipe(ops, "hc_mix");
@@ -494,6 +678,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   if (vision) k_embed_vis = C.pipe(ops, "embed_vis");
   k_argmax = C.pipe(ops, "argmax_rows");
   k_route = C.pipe(ops, "moe_route");
+  k_route1 = C.pipe(ops, "moe_route1");
   k_plan = C.pipe(ops, "moe_plan");
   if (!dense) {
     k_plan_lists = C.pipe(ops, "moe_plan_lists");
@@ -505,8 +690,12 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_mmpg_dn[b8][gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
       k_mmpg_dn[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
       if (attn_mma) {
-        k_mmpg_gu_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
-        k_mmpg_dn_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+        static const int mmpg_kc = getenv("DANKATTN_MMPG_KC") ? atoi(getenv("DANKATTN_MMPG_KC")) : 8;
+        const std::string mkc = std::to_string(mmpg_kc);
+        k_mmpg_gu_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMPG_KC", mkc}}));
+        auto d_dn = with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMPG_KC", mkc}});
+        if (yd_bf16) d_dn["YD_BF16"] = "1";
+        k_mmpg_dn_i8[b8][gi] = C.pipe(mm, "mmpg", d_dn);
       }
     }
   }
@@ -526,6 +715,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     k_attn_prefill = C.pipe(at, "attn_prefill_mma");
     k_attn_rows_pf = C.pipe(at, "attn_rows_pf_mma");
     k_attn_rows_pf2 = C.pipe(at, "attn_rows_pf2_mma");
+    k_attn_rows_pf4_tg = C.pipe(at, "attn_rows_pf4_tg_mma");
   }
   lane_batch = !(getenv("DANKATTN_LANE_BATCH") && atoi(getenv("DANKATTN_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {
@@ -596,7 +786,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_map_ids = C.pipe(ops, "map_ids");
 
   // scratch
-  const uint32_t W = H * HC, M = MP, SL = MAXM * topk;
+  const uint32_t W = H * HC, M = MP, SL = VMAX * topk;  // grouped decode steps: <= VMAX rows (wide steps gather tiles)
   maxtiles = MP * topk / 16 + E;
   auto maxsplitN = [&](std::initializer_list<const Lin*> ls) {
     size_t m = 0;
@@ -618,8 +808,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     part_n = std::max(part_n, maxsplitN({&l.in, &l.moe_in, &l.ahc_dn, &l.mhc_dn, &l.ahc_up, &l.mhc_up, &l.out, &l.moe_sdown}));
     if (dense) part_n = std::max(part_n, maxsplitN({&l.ffn_gu, &l.ffn_dn}));
     // grouped partials hold one decode step: at most min(SL, E) expert slots of MAXM rows each
-    gpart = std::max({gpart, std::min<size_t>(SL, E) * MAXM * l.moe_gu.ksplit * l.moe_gu.N,
-                      std::min<size_t>(SL, E) * MAXM * l.moe_dn.ksplit * l.moe_dn.N});
+    gpart = std::max({gpart, std::min<size_t>(SL, E) * VMAX * l.moe_gu.ksplit * l.moe_gu.N,
+                      std::min<size_t>(SL, E) * VMAX * l.moe_dn.ksplit * l.moe_dn.N});
     if (l.ple) part_n = std::max(part_n, maxsplitN({&l.ple_kv}));
   }
   ydn_n = std::max(ydn_n, maxN({&mix_dn}));
@@ -659,7 +849,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   wtile = C.buf(std::max<size_t>(maxtiles, 1) * 4);
   mmpg_ind = C.buf(64);
   // a step's expert slots are distinct experts: at most min(MAXM * topk, E), each MAXM rows
-  const size_t ex_rows = std::max<size_t>(std::min<size_t>(SL, E) * MAXM, size_t(maxtiles) * 16);
+  const size_t ex_rows = std::max<size_t>(std::min<size_t>(SL, E) * VMAX, size_t(maxtiles) * 16);
   // dense: one gate|up output row per step row (prefill MP rows), af its silu(gate) * up fragment
   ygu = share ? share->ygu : C.buf(dense ? size_t(M) * L[0].ffn_gu.N * 4 : ex_rows * L[0].moe_gu.N * 4);
   af = share ? share->af : C.buf(dense ? size_t(M) * If * 2 : ex_rows * I * 2);
@@ -715,6 +905,23 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     samp_rows = std::max<uint32_t>(MAXM, 32);
     samp_cand = share ? share->samp_cand : C.buf(size_t(samp_rows) * ((std::max<uint32_t>(vocab, lm_head.N) + 8191) / 8192) * 64 * 4);
   }
+  {
+    const char* lpe = getenv("DANKATTN_LM_PRUNE");  // default on (16-bit heads); 0 = off, 2 = also check every head
+    lp_mode = lpe ? atoi(lpe) : 1;
+    // TOL acceptance and the DLOG_TGT dump read whole verify rows: no pruning in such a process
+    const bool full_env = (getenv("DANKATTN_TOL") && atof(getenv("DANKATTN_TOL")) > 0) || getenv("DANKATTN_DLOG_TGT");
+    if (lp_mode && (lm_head.bits != 16 || lm_head.N % 32 || lm_head.K % 128 || VMAX > 16 || !k_sample_merge || full_env))
+      lp_mode = 0;
+    if (lp_mode) {
+      k_lp_chunk = C.pipe(ops, "lp_chunk");
+      k_lp_mark = C.pipe(ops, "lp_mark");
+      k_lp_bucket = C.pipe(ops, "lp_bucket");
+      k_lp_gather = C.pipe(ops, "lp_gather");
+      k_lp_scatter = C.pipe(ops, "lp_scatter");
+      k_lp_check = C.pipe(ops, "lp_check");
+      lp_build(share, big_gpu);
+    }
+  }
   nsel_trunk = C.buf(M * 4);
   nsel_mtp = C.buf(M * 4);
   nsel = nsel_trunk;
@@ -732,6 +939,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ple_gvn = share ? share->ple_gvn : C.buf(size_t(M) * W * 4);
   // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
+  if (ngram) ngram->fp16 = act_fp16;
   // Optional DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-*.bin)
   {
     const char* dp_env = getenv("DANKATTN_DRAFTER");
@@ -850,7 +1058,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         dl.k_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
         dl.v_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
       }
-      const std::string df2s = mtl::slurp(kdir + "df2.metal");
+      std::string df2s = mtl::slurp(kdir + "df2.metal");
+      if (act_fp16) df2s = "#define ACT_FP16 1\n" + df2s;
       k_df2_gpu_accept = C.pipe(df2s, "df2_gpu_accept");
       k_df2_tap_mean = C.pipe(df2s, "df2_tap_mean");
       k_df2_cat_taps = C.pipe(df2s, "df2_cat_taps");
@@ -964,19 +1173,27 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
                uint32_t slots_max, uint32_t xstride, uint32_t ystride, id<MTLComputePipelineState> pipe,
                uint32_t ldx, float xdiv, bool barrier, int epi, id<MTLBuffer> e0, id<MTLBuffer> e1, id<MTLBuffer> e2,
                uint32_t epiR) {
+  if (dankattn::audit::on()) {
+    dankattn::audit::cur_bytes() = w.bits == 16 ? double(w.N) * w.K * 2
+                                                : (double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2);
+    dankattn::audit::cur_grouped() = slots_max;
+  }
   if (count_bytes && !slots_max) {
-    const double b = double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2;
+    const double b = w.bits == 16 ? double(w.N) * w.K * 2 : (double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2);
     dense_bytes += b;
     bytes_by_tag[tag] += b;
   }
-  if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
+  if (use_mmp && !slots_max && !dec(M) && M >= mmp_min && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
     static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
-    const bool use_i8 = pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
-    if (use_i8) {
+    const bool use_i8 = !act_fp16 && pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
+    const bool skip_q8 = use_i8 && hnf_q8_ready && (X == hnf) && (w.gs == 128);
+    hnf_q8_ready = false;
+    xf_q8_gs = (use_i8 && X == xf) ? w.gs : 0u;
+    if (use_i8 && !skip_q8) {
       struct { uint32_t M, K; } qa{M, w.K};
       id<MTLComputeCommandEncoder> qe = rc.op("frag_q8", barrier);
       [qe setComputePipelineState:k_frag_q8[w.gs == 64]];
@@ -986,9 +1203,11 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
       [qe setBytes:&qa length:sizeof qa atIndex:3];
       [qe dispatchThreadgroups:MTLSizeMake(w.K / w.gs, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
-    id<MTLComputeCommandEncoder> e = rc.op(tag, use_i8 ? true : barrier);
+    id<MTLComputeCommandEncoder> e = rc.op(tag, (use_i8 && !skip_q8) ? true : barrier);
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
-    id<MTLComputePipelineState> mp = (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
+    id<MTLComputePipelineState> mp = (w.bits == 16)
+        ? (nf2 ? k_mmp_w16_nf2[epi] : fast_ok ? k_mmp_w16_nf1f[epi] : k_mmp_w16[epi])
+        : (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
     [e setComputePipelineState:mp];
     [e setBuffer:w.w offset:w.woff atIndex:0];
     [e setBuffer:w.s offset:w.soff atIndex:1];
@@ -1006,22 +1225,15 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     return;
   }
   static const int sm_mode = getenv("DANKATTN_MM_SM") ? atoi(getenv("DANKATTN_MM_SM")) : 1;
-  // Shapes measured faster on mm_sm than mm2 in the decode chain (M5 Ultra, 2026-12-05, steps of 1-4 rows, kv8):
-  // Qwen4-35B-A3B HC down (EPI 1, 288 x 8192) at ksplit 4 x 8 simdgroups and moe.in (1312 x 2048) at mm_sm's
-  // narrow pick (ksplit 1). Big GPUs only (not measured on the MacBook). DANKATTN_SM_TAB=0 turns the table off.
+  // Shapes routed to mm_sm when DANKATTN_SM_TAB=1. Both hc.dn (288x8192, via parallel-sgs ksplit join)
+  // and moe.in (1312x2048, via zero-atomic 8:1) now beat mm_sm on mm2 at M>=4..16.
   static const bool sm_tab_on = !(getenv("DANKATTN_SM_TAB") && atoi(getenv("DANKATTN_SM_TAB")) == 0);
-  static const uint32_t sm_tab[][5] = {  // {N, K, epi, ksplit, sgs}
-      {288, 8192, 1, 4, 8},
-      {1312, 2048, 0, 1, 16},
-  };
   const uint32_t* sm_row = nullptr;
-  if (sm_tab_on && big_gpu)
-    for (auto& t : sm_tab)
-      if (t[0] == w.N && t[1] == w.K && t[2] == uint32_t(epi)) sm_row = t;
-  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N <= 2048 && w.K <= 512))) ||
+  (void)sm_tab_on;
+  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N < 2048 && w.K <= 512))) ||
                         (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
-  if (sm_mode > 0 && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
+  if (sm_mode > 0 && sm_shape && !slots_max && dec(M) && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
       !pipe && epi <= 2 && (epi != 2 || HC == 4) && !do_pf_chk) {
     uint32_t s_sgs = w.sgs, s_ks = w.ksplit;
     const uint32_t G = w.K / w.gs;
@@ -1077,18 +1289,23 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   if (epi) {
     const int gi = w.gs == 64 ? 1 : 0;
-    pipe = epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[w.bits == 8][gi] : k_epi3[w.bits == 8][gi];
+    pipe = (w.bits == 16) ? (epi == 1 ? k_epi1_w16 : k_epi2_w16)
+         : epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[w.bits == 8][gi] : k_epi3[w.bits == 8][gi];
   } else if (gather_mode && slots_max && !pipe) {
     pipe = k_grp_ga[w.bits == 8][w.gs == 64];
   }
   id<MTLComputePipelineState> p =
       pipe ? pipe
       : slots_max ? (w.bits == 8 ? (w.gs == 64 ? k_mm_w8g64_grp : k_mm_w8g128_grp) : (w.gs == 64 ? k_mm_w4g64_grp : k_mm_w4g128_grp))
+      : w.bits == 16 ? k_mm_w16
       : w.bits == 4 ? (w.gs == 64 ? k_mm_w4g64 : k_mm_w4g128)
                     : (w.gs == 64 ? k_mm_w8g64 : k_mm_w8g128);
   const uint32_t RB = slots_max ? 1 : (M + 15) / 16;
   // a decode/verify step past 16 rows: tiles of 16 rows share each weight read (TILES variants)
-  const uint32_t T = (M > 16 && M <= MAXM && !(red2 && w.ksplit > 1 && !slots_max)) ? tiles_for(M) : 1;
+  // wide steps (17..MAXM rows) run as parallel 16-row blocks of the <= 16-row kernel (TILES 1): the same per-row
+  // arithmetic, and measured faster than the TILES 2 / 4 variants (M5 Ultra, 2026-12-10: 64 rows of GDN in 70.6 vs
+  // 153.7 us). Grouped wide steps gather each expert's rows into 16-row tiles (encode_layer).
+  const uint32_t T = 1;
   if (T > 1) {
     auto it = mm2_tiled.find((__bridge void*)p);
     if (it == mm2_tiled.end()) mtl::die("mm: no TILES variant of this mm2 pipeline");
@@ -1125,7 +1342,8 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   };
   uint32_t nft = 1;
   while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
-  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * 16 * 4 : 16) atIndex:0];
+  const size_t red_rows = (T == 1 && M <= 8) ? 8u : 16u;
+  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * red_rows * 4 : 16) atIndex:0];
   uint32_t pz = 0;
   const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
   if (do_pf) {
@@ -1163,6 +1381,12 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
       [e setBuffer:pf_sink offset:0 atIndex:13];
     }
   }
+  if (mm_ind) {  // grid (w.N / 32 / nft, w.ksplit, NZ) or empty, written on the GPU (lm_head pruning fallback)
+    if (two || pz) mtl::die("mm: indirect dispatch needs a one-dispatch, prefetch-free matmul");
+    [e dispatchThreadgroupsWithIndirectBuffer:mm_ind indirectBufferOffset:mm_ind_off
+                        threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
+    return;
+  }
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz)
      threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
   if (two) {
@@ -1176,24 +1400,33 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
 }
 
 void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes) {
-  const bool pf_hct = (M > MAXM);
+  static const bool hc_q8_on = !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
+  static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
+  static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
+  const bool pf_hct = !dec(M);
+  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && M >= mmp_min && pf_fast && pf_i8 &&
+                       fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
+                       mix_dn.gs == 128;
   const uint32_t nt = pf_hct ? 256u : hct;
   HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
   id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
-  [e setComputePipelineState:(pf_hct ? k_hc_pre_pf : k_hc_pre)];
+  [e setComputePipelineState:(fuse_q8 ? k_hc_pre_pf_q8 : pf_hct ? k_hc_pre_pf : k_hc_pre)];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:(o ? o : h) offset:0 atIndex:1];
   [e setBuffer:ydn offset:0 atIndex:2];
   [e setBuffer:norm.b offset:norm.off atIndex:3];
   [e setBuffer:hn offset:0 atIndex:4];
-  [e setBuffer:hnf offset:0 atIndex:5];
+  [e setBuffer:(fuse_q8 ? x_i8 : hnf) offset:0 atIndex:5];
   [e setBytes:&ha length:sizeof ha atIndex:6];
   [e setBuffer:yd offset:0 atIndex:7];
   [e setBuffer:ysh offset:0 atIndex:8];
   [e setBuffer:topi offset:0 atIndex:9];
   [e setBuffer:topw offset:0 atIndex:10];
-  [e setBuffer:(inject == 3 ? assign_pos : slot_of) offset:0 atIndex:11];
+  [e setBuffer:(inject >= 3 ? assign_pos : slot_of) offset:0 atIndex:11];
   [e setBuffer:sgate offset:0 atIndex:12];
+  if (fuse_q8) [e setBuffer:x_sc offset:0 atIndex:13];
+  hnf_q8_ready = fuse_q8;
+  if (fuse_q8) xf_q8_gs = 0u;
   if (pf_hct) {
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
   } else {

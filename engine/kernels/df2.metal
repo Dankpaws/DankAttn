@@ -5,7 +5,10 @@ using namespace metal;
 
 // 0. GPU-side exact acceptance + next-draft anchor setup (1 TG, 32 threads).
 // gpu_acc layout: [0]=a, [1]=j=a+1, [2]=nt=amax_i[a], [3]=new_df2_ctx_pos, [4..19]=g[0..MV-1].
-struct Df2AccArgs { uint E, B, df2_ctx_pos, df2_mask_id; };
+// left: tokens the reply may still emit; think_left: thinking tokens until the budget is spent (0xFFFFFFFF: none);
+// stops: the request's stop ids. Acceptance ends at the accepted token that ends the reply (it becomes nt, unfed),
+// as Model::cut_accept does on the host.
+struct Df2AccArgs { uint E, B, df2_ctx_pos, df2_mask_id, left, think_left, think_end, nstop; uint stops[8]; };
 kernel void df2_gpu_accept(device const uint* v_ids [[buffer(0)]],
                            device const uint* amax_i [[buffer(1)]],
                            device uint* gpu_acc [[buffer(2)]],
@@ -16,7 +19,19 @@ kernel void df2_gpu_accept(device const uint* v_ids [[buffer(0)]],
     const uint MV = a.E + 1u;
     for (uint r = 0u; r < MV; r++) gpu_acc[4u + r] = amax_i[r];
     uint acc = 0u;
-    while (acc < a.E && v_ids[acc + 1u] == amax_i[acc]) acc++;
+    bool on = a.think_left != 0xFFFFFFFFu;
+    uint tl = a.think_left;
+    while (acc < a.E && v_ids[acc + 1u] == amax_i[acc]) {
+      const uint t = amax_i[acc];
+      bool end = acc + 1u >= a.left;
+      for (uint s = 0u; s < a.nstop; s++) end = end || t == a.stops[s];
+      if (!end && on) {
+        if (t == a.think_end) on = false;
+        else if (--tl == 0u) end = true;
+      }
+      if (end) break;
+      acc++;
+    }
     const uint j = acc + 1u;
     const uint nt = amax_i[acc];
     gpu_acc[0] = acc;
@@ -52,7 +67,7 @@ kernel void df2_tap_mean(device const float* h [[buffer(0)]],
 // Grid: (n_commit, 1, 1), TG: 256 threads.
 struct Df2CatArgs { uint H, MP, n_taps, row0, use_acc; };
 kernel void df2_cat_taps(device const float* taps [[buffer(0)]],
-                         device bfloat* out_frag [[buffer(1)]],
+                         device act_t* out_frag [[buffer(1)]],
                          constant Df2CatArgs& a [[buffer(2)]],
                          device const uint* gpu_acc [[buffer(3)]],
                          uint r [[threadgroup_position_in_grid]],
@@ -65,7 +80,7 @@ kernel void df2_cat_taps(device const float* taps [[buffer(0)]],
     device const float* src = taps + (size_t(t) * a.MP + src_r) * a.H;
     const uint k0 = t * a.H;
     for (uint c = tid; c < a.H; c += tpg) {
-      out_frag[frag_off(r, k0 + c, K)] = bfloat(src[c]);
+      out_frag[frag_off(r, k0 + c, K)] = act_t(src[c]);
     }
   }
 }
@@ -93,7 +108,7 @@ kernel void df2_embed_rms(device const bfloat* emb [[buffer(0)]],
                           device const float* norm_w [[buffer(2)]],
                           device float* out_h [[buffer(3)]],
                           device float* out_f32 [[buffer(4)]],
-                          device bfloat* out_frag [[buffer(5)]],
+                          device act_t* out_frag [[buffer(5)]],
                           constant Df2EmbRmsArgs& a [[buffer(6)]],
                           uint r [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]],
@@ -121,7 +136,7 @@ kernel void df2_embed_rms(device const bfloat* emb [[buffer(0)]],
   for (uint c = tid; c < a.H; c += tpg) {
     const float v = float(bfloat(dst[c] * inv * norm_w[c]));
     yr[c] = v;
-    out_frag[frag_off(r, c, a.H)] = bfloat(v);
+    out_frag[frag_off(r, c, a.H)] = act_t(v);
   }
 }
 
@@ -131,7 +146,7 @@ struct Df2RmsArgs { uint H, row_off, write_f32, write_frag; float eps; uint use_
 kernel void df2_rms(device const float* x [[buffer(0)]],
                     device const float* w [[buffer(1)]],
                     device float* y_f32 [[buffer(2)]],
-                    device bfloat* y_frag [[buffer(3)]],
+                    device act_t* y_frag [[buffer(3)]],
                     constant Df2RmsArgs& a [[buffer(4)]],
                     device const uint* gpu_acc [[buffer(5)]],
                     uint r [[threadgroup_position_in_grid]],
@@ -156,7 +171,7 @@ kernel void df2_rms(device const float* x [[buffer(0)]],
   for (uint c = tid; c < a.H; c += tpg) {
     const float v = float(bfloat(xr[c] * inv * w[c]));
     if (a.write_f32) yr[c] = v;
-    if (a.write_frag) y_frag[frag_off(r, c, a.H)] = bfloat(v);
+    if (a.write_frag) y_frag[frag_off(r, c, a.H)] = act_t(v);
   }
 }
 
@@ -168,7 +183,7 @@ kernel void df2_conv(device const float* x [[buffer(0)]],
                      device const float* base [[buffer(2)]],
                      device const float* res [[buffer(3)]],
                      device float* out_f32 [[buffer(4)]],
-                     device bfloat* out_frag [[buffer(5)]],
+                     device act_t* out_frag [[buffer(5)]],
                      constant Df2ConvArgs& a [[buffer(6)]],
                      uint r [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]],
@@ -188,7 +203,7 @@ kernel void df2_conv(device const float* x [[buffer(0)]],
     const float v0 = x0[c];
     const float v1 = (r_blk > 0u) ? x1[c] : 0.0f;
     const float y = (b0[c] + dr[g]) * v0 + (b1[c] + dr[G + g]) * v1;
-    if (a.stage == 0u) out_frag[frag_off(r, c, a.H)] = bfloat(y);
+    if (a.stage == 0u) out_frag[frag_off(r, c, a.H)] = act_t(y);
     else yr[c] = rr[c] + y;
   }
 }
@@ -203,7 +218,7 @@ kernel void df2_conv1_rms(device const float* x [[buffer(0)]],
                           device float* h_io [[buffer(3)]],
                           device const float* norm_w [[buffer(4)]],
                           device float* y_f32 [[buffer(5)]],
-                          device bfloat* y_frag [[buffer(6)]],
+                          device act_t* y_frag [[buffer(6)]],
                           constant Df2Conv1RmsArgs& a [[buffer(7)]],
                           uint r [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]],
@@ -245,7 +260,7 @@ kernel void df2_conv1_rms(device const float* x [[buffer(0)]],
   for (uint c = tid; c < a.H; c += tpg) {
     const float v = float(bfloat(hr[c] * inv * norm_w[c]));
     if (a.write_f32) yr[c] = v;
-    if (a.write_frag) y_frag[frag_off(out_r, c, a.H)] = bfloat(v);
+    if (a.write_frag) y_frag[frag_off(out_r, c, a.H)] = act_t(v);
   }
 }
 
@@ -345,7 +360,7 @@ kernel void df2_attn(device const float4* Q [[buffer(0)]],
                      device const bfloat4* V_ctx [[buffer(2)]],
                      device const bfloat4* K_blk [[buffer(3)]],
                      device const bfloat4* V_blk [[buffer(4)]],
-                     device bfloat* out_frag [[buffer(5)]],
+                     device act_t* out_frag [[buffer(5)]],
                      constant Df2AttnArgs& a [[buffer(6)]],
                      device const uint* gpu_acc [[buffer(7)]],
                      uint2 tg [[threadgroup_position_in_grid]],
@@ -415,10 +430,10 @@ kernel void df2_attn(device const float4* Q [[buffer(0)]],
   const float4 out4 = oo / max(ll, 1e-30f);
   const uint K_tot = a.nh * a.hd;
   const uint k0 = qh * a.hd + lane * 4u;
-  out_frag[frag_off(row, k0 + 0u, K_tot)] = bfloat(out4.x);
-  out_frag[frag_off(row, k0 + 1u, K_tot)] = bfloat(out4.y);
-  out_frag[frag_off(row, k0 + 2u, K_tot)] = bfloat(out4.z);
-  out_frag[frag_off(row, k0 + 3u, K_tot)] = bfloat(out4.w);
+  out_frag[frag_off(row, k0 + 0u, K_tot)] = act_t(out4.x);
+  out_frag[frag_off(row, k0 + 1u, K_tot)] = act_t(out4.y);
+  out_frag[frag_off(row, k0 + 2u, K_tot)] = act_t(out4.z);
+  out_frag[frag_off(row, k0 + 3u, K_tot)] = act_t(out4.w);
 }
 
 // 8b. Split-K SWA-2048 Block Attention for ctx_len > 128. Grid: (B, nh / 4, n_splits), TG: 128 threads.
@@ -511,7 +526,7 @@ kernel void df2_attn_split(device const float4* Q [[buffer(0)]],
 
 // 8c. Reduce n_splits partials -> out_frag [B, nh * hd]. Grid: (B, nh, 1), TG: 32 threads.
 kernel void df2_attn_reduce(device const float* part_out [[buffer(0)]],
-                            device bfloat* out_frag [[buffer(1)]],
+                            device act_t* out_frag [[buffer(1)]],
                             constant Df2AttnArgs& a [[buffer(2)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_threadgroup]]) {
@@ -535,10 +550,10 @@ kernel void df2_attn_reduce(device const float* part_out [[buffer(0)]],
   const float4 out4 = oo / max(ll, 1e-30f);
   const uint K_tot = a.nh * a.hd;
   const uint k0 = qh * a.hd + lane * 4u;
-  out_frag[frag_off(row, k0 + 0u, K_tot)] = bfloat(out4.x);
-  out_frag[frag_off(row, k0 + 1u, K_tot)] = bfloat(out4.y);
-  out_frag[frag_off(row, k0 + 2u, K_tot)] = bfloat(out4.z);
-  out_frag[frag_off(row, k0 + 3u, K_tot)] = bfloat(out4.w);
+  out_frag[frag_off(row, k0 + 0u, K_tot)] = act_t(out4.x);
+  out_frag[frag_off(row, k0 + 1u, K_tot)] = act_t(out4.y);
+  out_frag[frag_off(row, k0 + 2u, K_tot)] = act_t(out4.z);
+  out_frag[frag_off(row, k0 + 3u, K_tot)] = act_t(out4.w);
 }
 
 // 9a. Exact Top-16 over V_valid logits (Stage 1: Grid (rows, n_blk, 1), TG 256).

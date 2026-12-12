@@ -29,10 +29,17 @@ namespace qwen {
 #define DANKATTN_MP OPUS_MP
 #endif
 #ifndef DANKATTN_MAXM
-#define DANKATTN_MAXM 16
+#define DANKATTN_MAXM 64
 #endif
-constexpr uint32_t MAXM = DANKATTN_MAXM;   // decode / verify rows per step
-constexpr uint32_t ASPLIT = 16; // attention key splits per row (SMAX in attn.metal)
+constexpr uint32_t MAXM = DANKATTN_MAXM;   // most rows of a step on the decode kernels (capacity; wide exact steps)
+#ifndef DANKATTN_VMAX
+#define DANKATTN_VMAX 16
+#endif
+// decode / verify / lane rows per step: every scheduling decision, and the decode-vs-prefill threshold of any forward
+// that does not ask for a wide exact step (Model::wide)
+constexpr uint32_t VMAX = DANKATTN_VMAX;
+static_assert(VMAX <= MAXM && VMAX <= 16, "VMAX: at most 16 rows and at most MAXM");
+constexpr uint32_t ASPLIT = 32; // attention key splits per row, max (SMAX in attn.metal)
 #ifndef DANKATTN_MP
 #define DANKATTN_MP 2048
 #endif
@@ -185,7 +192,7 @@ struct Model {
   Raw mix_norm, embed;
   NgramTable* ngram = nullptr;
   // kernels
-  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_mid, k_hc_mix, k_gdn, k_gdn_acc = nil,
+  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_pre_pf_q8 = nil, k_hc_mid, k_hc_mix, k_gdn, k_gdn_acc = nil,
       k_embed, k_argmax, k_route, k_plan, k_act, k_comb, k_attn_prep, k_attn_blocks, k_qsa, k_attn_rows,
       k_ple_gate, k_ple_conv, k_ple_conv_acc = nil;
   // scratch
@@ -205,7 +212,8 @@ struct Model {
   id<MTLBuffer> roff, rcnt, rlist, wtile, mmpg_ind;
   id<MTLBuffer> nsel_trunk, nsel_mtp;
   id<MTLSharedEvent> ple_event;
-  uint64_t ple_wait = 0, ple_counter = 0;  // > 0: wait for ple_event >= ple_wait before PLE
+  uint64_t ple_wait = 0, ple_counter = 0;
+  dispatch_group_t plain_rows_grp = nil;  // forward(): this step's async n-gram rows (nil: none in flight)  // > 0: wait for ple_event >= ple_wait before PLE
   id<MTLComputePipelineState> k_qsa_scores;
   // long-context block select (attn.metal qsa_mt): decode/verify rows with >= qmt_nb blocks
   // (DANKATTN_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row
@@ -215,6 +223,21 @@ struct Model {
   id<MTLComputePipelineState> k_sample_chunk = nil, k_sample_merge = nil;
   id<MTLBuffer> samp_cand = nil;
   uint32_t samp_rows = 0;
+  // exact lm_head pruning (DANKATTN_LM_PRUNE=1, 2 = also run the full head and check; ops.metal lp_*): a W8
+  // shadow head and per-row bounds built at load from a 16-bit head; candidates recomputed with the head's mm2
+  static constexpr uint32_t LP_CAP = 64;  // gathered fragments (2,048 rows); more falls back to the full head
+  int lp_mode = 0;
+  bool lp_full = false;  // a caller reads the whole logits row (logprobs, exact lanes, grammar, TOL, debug)
+  Lin lmq, lpw;
+  id<MTLBuffer> lp_c = nil, lp_yh = nil, lp_tk = nil, lp_bits = nil, lp_slot = nil, lp_ctl = nil, lp_y = nil, lp_xn = nil;
+  id<MTLBuffer> lp_ref = nil, lp_refi = nil, lp_st = nil;
+  id<MTLComputePipelineState> k_lp_chunk = nil, k_lp_mark = nil, k_lp_bucket = nil, k_lp_gather = nil, k_lp_scatter = nil,
+                              k_lp_check = nil;
+  id<MTLBuffer> mm_ind = nil;  // mm(): dispatch the main grid indirectly from mm_ind at mm_ind_off
+  size_t mm_ind_off = 0;
+  void lp_build(const Model* share, bool big_gpu);
+  bool encode_lm_pruned(Rec& rc, uint32_t M, const void* rs, size_t rs_len, bool per_row, float temp, uint32_t top_k);
+  void lp_report() const;
   void encode_sample(Rec& rc, const char* name, id<MTLBuffer> lg, id<MTLBuffer> out, const void* sa, size_t sa_len,
                      id<MTLBuffer> idmap, size_t idmap_off, const void* rs, size_t rs_len, uint32_t M, uint32_t N);
   id<MTLBuffer> qmt_h = nil, qmt_c = nil;
@@ -225,6 +248,9 @@ struct Model {
   id<MTLBuffer> g_w, g_u, g_ks, g_qs, g_p, g_gc;
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
   id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2][2];  // epi3: [w8 experts][gs64]
+  id<MTLComputePipelineState> k_mm_w16 = nil, k_epi1_w16 = nil, k_epi2_w16 = nil;
+  id<MTLComputePipelineState> k_mmp_w16[3] = {}, k_mmp_w16_nf2[3] = {}, k_mmp_w16_nf1f[3] = {};
+  bool act_fp16 = false, has_w16 = false;
   id<MTLComputePipelineState> k_mm_sm[2][3];  // [gs64][epi]: small-M W8 SIMD matvec (M <= MAXM)
   bool commit_overlap = false, gdn_commit_started = false;  // encode_commit / encode_df2_commit: independent layers without barriers
   std::vector<id<MTLBuffer>> df2_kv_ctx_l;  // drafter commit K/V scratch per layer (commit_overlap, <= MAXM rows)
@@ -236,6 +262,8 @@ struct Model {
   id<MTLBuffer> x_i8, x_sc;
   uint32_t mmp_min = 512;
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
+  bool hnf_q8_ready = false;  // true when hc_pre_pf_q8 already populated x_i8/x_sc for the next mm.dn
+  uint32_t xf_q8_gs = 0;      // non-zero when x_i8/x_sc already hold frag_q8(xf, M, K, gs)
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read
   // pf (the weights of an upcoming bandwidth-bound op), pf_mb bytes each (0 disables)
   struct Pf { id<MTLBuffer> b = nil; size_t off = 0, bytes = 0; } pf;
@@ -249,7 +277,7 @@ struct Model {
   std::vector<uint16_t> pre_frag;  // n-gram rows of the next prefill chunk, fetched in the background
   uint32_t pre_frag_M = 0;
   bool pf_mm = false;
-  // mm2 TILES 2 / 4 variants of each decode pipeline (builds with MAXM > 16): steps of 17..64 rows
+  // mm2 TILES 2 / 4 variants of each decode pipeline: not built (wide steps run TILES 1 blocks; kept for experiments)
   std::map<void*, std::array<id<MTLComputePipelineState>, 2>> mm2_tiled;
   static uint32_t tiles_for(uint32_t M) { return M <= 16 ? 1 : M <= 32 ? 2 : 4; }
   bool rmask_on = false;  // decode MoE: moe_route wrote rmask for this step's slots (DANKATTN_RMASK=0 disables)
@@ -287,6 +315,10 @@ struct Model {
   }   // rows from which the prefill matmul twin (mmp) beats mm2 row blocks
   static constexpr uint32_t SROWS = 256;  // most rows of one streak chunk (per-row logits)
   bool want_all = false;    // prefill-path forward: logits / argmax for every row, not just the last
+  // forward(): rows in (VMAX, MAXM] run on the decode kernels, with per-row arithmetic equal to one-row decode (exact
+  // lookup bursts); otherwise more than VMAX rows take the prefill kernels
+  bool wide = false;
+  bool dec(uint32_t M) const { return M <= VMAX || (wide && M <= MAXM); }
   std::vector<uint32_t> stop_ids;  // draft chains end at these (plus eos); drafts only
   Checkpoint snapshot();                 // recurrent state now (not kept in ckpts)
   void rollback(const Checkpoint& c);
@@ -303,7 +335,7 @@ struct Model {
   bool has_e8 = false;  // some layer has 8-bit routed experts (W8 grouped pipelines compiled)
   id<MTLBuffer> attn_part, rope_slot[NSLOT], rope_blk_slot[NSLOT], draft_out, mtp_ids[NSLOT], h_last_row, amax_m, draft_m;
   id<MTLBuffer> seed_h_lane[NSLOT];  // joint speculation: each lane's draft seed
-  id<MTLComputePipelineState> k_attn_merge, k_attn_prefill, k_attn_rows_pf, k_attn_rows_pf2;
+  id<MTLComputePipelineState> k_attn_merge, k_attn_prefill, k_attn_rows_pf, k_attn_rows_pf2, k_attn_rows_pf4_tg;
   id<MTLBuffer> tile_exp, ntiles, tile_rows, assign_pos, xg;
   uint32_t maxtiles = 0;
   // MTP head
@@ -342,6 +374,17 @@ struct Model {
   void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc = nil,
                         uint32_t pos_off = 0);
   void df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms = nullptr);
+  // DFlash2 on pool lanes (joint speculation). Called on the driver after a joint verify: its taps hold every lane's
+  // rows; the context projections run once over all rows, then each lane's accepted rows go into that lane's own ring.
+  void encode_df2_commit_lanes(Rec& rc, const std::vector<Model*>& L, const std::vector<uint32_t>& row0,
+                               const std::vector<uint32_t>& n);
+  // A lane drafts with DFlash2 while its ring holds every committed position (df2_ctx_pos == pos); the drafts below
+  // were made for anchor df2_lane_anchor at position df2_lane_pos (a lane whose drafts don't match drafts again).
+  bool df2_lane_ok() const { return has_df2 && df2_synced && df2_ctx_pos == pos; }
+  std::vector<uint32_t> df2_lane_d;
+  uint32_t df2_lane_pos = 0xFFFFFFFFu, df2_lane_anchor = 0;
+  float df2_lane_p[16] = {};  // the drafts' selector probabilities (df2_sched picks the chain length from them)
+  void df2_lane_take(uint32_t anchor, uint32_t gamma);  // after a draft: keep its tokens and probabilities
   Layer mtp;
   Lin mtp_mix_dn, mtp_mix_up, mtp_fc_emb, mtp_fc_hid, mtp_head;  // mtp_head: draft-only 4-bit lm_head
   bool has_draft_head = false, has_sub_head = false;
@@ -360,6 +403,7 @@ struct Model {
   double dense_bytes = 0;
   std::map<std::string, double> bytes_by_tag;  // btest: dense weight bytes per op tag
   id<MTLBuffer> dump_nslots = nil;
+  id<MTLComputePipelineState> k_route1 = nil;  // moe_route at M = 1 (plain decode)
   id<MTLComputePipelineState> k_copy_u32;  // dtest: every layer's streams and pending MoE output    // joint speculation: driver h_tgt row of this lane's first pending accept pair
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;
@@ -386,6 +430,7 @@ struct Model {
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
   uint64_t prefix_fingerprint() const;
   size_t prefix_bytes(uint32_t p) const;
+  size_t df2_ring_bytes() const;  // one DFlash2 context ring (K or V) of one drafter layer
   static bool read_prefix_header(const std::string& path, uint64_t expected_fp,
                                  std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr);
   bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
@@ -486,6 +531,30 @@ struct Model {
   // allowing Server::run_pool() to admit and step concurrent pool lanes without waiting for slot 0.
   std::function<bool()> has_yield_work = nullptr;
   std::function<void()> on_round_yield = nullptr;
+  // Set by on_round_yield (the pool hands this request to a lane): generate() returns at this round boundary,
+  // with everything but the last emitted token committed (pos == history.size()), as at a stop token.
+  bool handoff_now = false;
+  // Where a reply ends, for cutting a speculation round's acceptance there (serve sets them per request): the accepted
+  // token that ends the reply (a request stop, the last token max_new allows, the one that spends the thinking budget)
+  // becomes the round's final, unfed token, so the slot ends a reply holding the emitted tokens minus the last, as a lane
+  // does. Without the cut a round could commit the rows of accepted drafts past the end, which the conversation never had.
+  uint32_t think_end_id = 0xFFFFFFFFu;
+  std::function<uint32_t()> think_left;  // thinking tokens until the budget is spent; UINT32_MAX (or unset): none
+  // accepted drafts c[0..a) of a round, n tokens emitted before it: how many of them to accept
+  uint32_t cut_accept(const uint32_t* c, uint32_t a, uint32_t n, uint32_t max_new) const {
+    const uint32_t tl0 = think_left ? think_left() : 0xFFFFFFFFu;
+    bool on = tl0 != 0xFFFFFFFFu;
+    uint32_t tl = tl0;
+    for (uint32_t k = 0; k < a; k++) {
+      const uint32_t t = c[k];
+      if (n + k + 1 >= max_new || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end()) return k;
+      if (on) {
+        if (t == think_end_id) on = false;
+        else if (--tl == 0) return k;
+      }
+    }
+    return a;
+  }
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                     const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);

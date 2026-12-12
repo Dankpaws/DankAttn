@@ -225,7 +225,18 @@ struct Ctx {
         NSError* le = nil;
         rl = [dev newLibraryWithSource:@(src.c_str()) options:o error:&le];
       }
-      id<MTLFunction> rf = rl ? [rl newFunctionWithName:@(fn.c_str())] : nil;
+      id<MTLFunction> rf = nil;
+      if (rl && fconsts.empty()) {
+        rf = [rl newFunctionWithName:@(fn.c_str())];
+      } else if (rl) {  // specialized kernels (mm_sm, ...) need the same constant values as the real pipeline
+        MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+        for (auto& [idx, val] : fconsts) {
+          int32_t v = val;
+          [fcv setConstantValue:&v type:MTLDataTypeInt atIndex:idx];
+        }
+        NSError* fe = nil;
+        rf = [rl newFunctionWithName:@(fn.c_str()) constantValues:fcv error:&fe];
+      }
       MTLComputePipelineReflection* refl = nil;
       NSError* rerr = nil;
       if (rf) (void)[dev newComputePipelineStateWithFunction:rf options:MTLPipelineOptionBindingInfo reflection:&refl error:&rerr];

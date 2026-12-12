@@ -180,7 +180,8 @@ void enc_mm2(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipe,
     [enc setBuffer:dummy offset:0 atIndex:14];
     [enc setBuffer:(grouped ? rmask : dummy) offset:0 atIndex:15];
   }
-  [enc setThreadgroupMemoryLength:size_t(nsg) * 16u * 32u * sizeof(float) atIndex:0];
+  const size_t red_rows = (M <= 8u) ? 8u : 16u;
+  [enc setThreadgroupMemoryLength:(a.sgs > 1u ? size_t(nsg) * red_rows * 32u * sizeof(float) : 16u) atIndex:0];
   [enc dispatchThreadgroups:MTLSizeMake(gx, ks, gz) threadsPerThreadgroup:MTLSizeMake(nsg * 32u, 1, 1)];
 }
 
@@ -2019,7 +2020,8 @@ std::vector<uint32_t> Model::step_core(const std::vector<uint32_t>& ids, const s
       [enc setBuffer:sl.attn_hist offset:0 atIndex:13];
       [enc setBuffer:sl.attn_conv_next offset:0 atIndex:14];
       [enc setBuffer:b_dummy offset:0 atIndex:15];
-      [enc setThreadgroupMemoryLength:size_t(nsg) * 16u * 32u * sizeof(float) atIndex:0];
+      const size_t red_rows = (M <= 8u) ? 8u : 16u;
+      [enc setThreadgroupMemoryLength:(a.sgs > 1u ? size_t(nsg) * red_rows * 32u * sizeof(float) : 16u) atIndex:0];
       [enc dispatchThreadgroups:MTLSizeMake(gx, a.ksplit, 1) threadsPerThreadgroup:MTLSizeMake(nsg * 32u, 1, 1)];
       std::swap(sl.attn_conv, sl.attn_conv_next);
     } else {

@@ -719,7 +719,8 @@ void Model::dispatch_mm(id<MTLComputeCommandEncoder> e, const Lin& w, id<MTLBuff
   }
   uint32_t nft = 1u;
   while (w.sgs * nft < 4u && (w.N / 32u) % (nft * 2u) == 0) nft *= 2u;
-  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * 16 * 4 : 16) atIndex:0];
+  const size_t red_rows = (M <= 8u) ? 8u : 16u;
+  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * red_rows * 4 : 16) atIndex:0];
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32u / nft, w.ksplit, grouped ? nz : 1)
     threadsPerThreadgroup:MTLSizeMake(32u * w.sgs * nft, 1, 1)];
 }

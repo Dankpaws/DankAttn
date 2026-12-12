@@ -1119,7 +1119,8 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   }();
   if (grouped) for (auto& r : tgsg_bg) if (r[0] == w.bits && r[1] == w.gs) tgsg = r[2];
   while (w.sgs * nft < tgsg && (w.N / 32) % (nft * 2) == 0) nft *= 2;
-  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * 16 * 4 : 16) atIndex:0];
+  const size_t red_rows = (M <= 8u) ? 8u : 16u;
+  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * red_rows * 4 : 16) atIndex:0];
   [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ) threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
 }
 

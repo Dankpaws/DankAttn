@@ -39,6 +39,7 @@ OPEN_TEXT, CLOSE_TEXT = "<tool_call>", "</tool_call>"
 
 _FUNC_RE = re.compile(r"\s*<function=(?P<name>[^>\n]*)>\r?\n(?P<body>.*?)(?:\r?\n)?</function>\s*\Z", re.S)
 _PARAM_OPEN_RE = re.compile(r"<parameter=(?P<key>[^>\n]*)>\r?\n")
+_PARAM_EMPTY_CLOSE_RE = re.compile(r"</parameter[0-9]*>(?:\r?\n|\Z)")
 _PARAM_CLOSE_RE = re.compile(r"\r?\n</parameter[0-9]*>(?:\r?\n|\Z)")
 _PARAM_NEXT_RE = re.compile(r"\r?\n(?=<parameter=)|\Z")
 # complete calls, and (for streamed content) a trailing call that never closed
@@ -127,6 +128,15 @@ def _parse_params(body: str) -> list[tuple[str, str]] | None:
         if m is None:
             return None
         start = m.end()
+        empty_close = _PARAM_EMPTY_CLOSE_RE.match(body, start)
+        if empty_close is not None:
+            out.append((m.group("key").strip(), ""))
+            pos = empty_close.end()
+            continue
+        if body.startswith("<parameter=", start):
+            out.append((m.group("key").strip(), ""))
+            pos = start
+            continue
         close = _PARAM_CLOSE_RE.search(body, start)
         nxt = _PARAM_NEXT_RE.search(body, start)
         # the value ends at its close tag, unless another parameter starts first (a missing close)

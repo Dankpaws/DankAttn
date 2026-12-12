@@ -1,0 +1,55 @@
+name: Bug report
+description: A build failure, wrong output, crash, or performance regression
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: chip
+    attributes:
+      label: Mac
+      description: Chip and memory
+      placeholder: M4 Max, 64 GB
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: macOS 26.2
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and pack
+      placeholder: qwen4-35b (W4)
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`dankattn doctor` output"
+      description: Includes the DankAttn version. If you build from a checkout instead, add the commit.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Exact commands, request body, and any DANKATTN_* settings
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or logs
+      description: Compiler or Metal errors, test output, server log lines
+      render: text

@@ -33,6 +33,7 @@ struct AttnArgs {
   uint budget;           // indexer token budget (2048)
   uint row0;             // lanes: output-frag row of this dispatch's row 0 (attn_merge only)
   uint kv8;              // K/V caches hold int8 + a half scale per 32 dims (Q8_0); see kv8_scales
+  uint skeys;            // decode attention split sizing: 0 = 32 splits of >= 32 keys, 128 = the v2026.12.10 sizing
 };
 
 // kv8 layout: Kc/Vc are [cap][nkv][hd] int8, then [cap][nkv][hd/32] half scales (absmax / 127).
@@ -416,8 +417,16 @@ kernel void qsa_mt(device const float* scores [[buffer(0)]], device atomic_uint*
 // row's position alone), each walked in 16-token tiles staged once in threadgroup memory
 // and shared by the G heads. Partial (max, sum, acc) per split; attn_merge combines them in
 // split order.
-constant uint SMAX = 16;
-static inline uint nsplits(uint ntok) { return min(SMAX, (ntok + 127) / 128); }
+constant uint SMAX = 32;  // part stride per (row, head); model.h ASPLIT
+// Key splits of one row (attn_rows*, attn_merge). A function of the row's own key count only, so decode, verify and
+// lanes split a row identically (spec == plain). Default: 32 splits of >= 32 keys = 2 kv heads x 32 = 64 threadgroups
+// per decode row, one per core on a 64-core M5 Ultra; the old sizing (<= 16 splits of 128 keys) left most cores idle at
+// decode (2026-12-10: -0.17 to -0.21 ms per M=1 step at 256..32K context, KL vs f32 unchanged within CI).
+// skeys == 128 (DANKATTN_ATTN_SPLIT=0) restores the old sizing bit for bit.
+static inline uint nsplits(uint ntok, uint skeys) {
+  if (skeys == 0u) { const uint k = max(32u, (ntok + 31u) / 32u); return min(32u, (ntok + k - 1u) / k); }
+  return min(16u, (ntok + 127u) / 128u);
+}
 
 kernel void attn_rows(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                       device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
@@ -437,7 +446,7 @@ kernel void attn_rows(device const float* q [[buffer(0)]], device const float* g
   const uint nb_sel = all ? 0 : nsel[row];
   const uint tail0 = ((pos + 1) / a.ratio) * a.ratio;
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
-  const uint S = nsplits(ntok);
+  const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
   const float scale = rsqrt(float(a.hd));
@@ -506,7 +515,7 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
   const uint nb_sel = all ? 0 : nsel[row];
   const uint tail0 = ((pos + 1) / a.ratio) * a.ratio;
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
-  const uint S = nsplits(ntok);
+  const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
   const float scale = rsqrt(float(HD));
@@ -690,7 +699,7 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
 
 // Merge a row's splits in split order, apply the output gate -> frag. (row, head) per TG.
 kernel void attn_merge(device const float* part [[buffer(0)]], device const float* gate [[buffer(1)]],
-                       device const uint* nsel [[buffer(2)]], device bfloat* of [[buffer(3)]],
+                       device const uint* nsel [[buffer(2)]], device act_t* of [[buffer(3)]],
                        constant AttnArgs& a [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                        ushort t [[thread_index_in_threadgroup]] LANE_PARAMS) {
   const uint row = g.x, h = g.y, pos = ROW_POS(row);
@@ -698,7 +707,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
   const uint nb_sel = all ? 0 : nsel[row];
   const uint tail0 = ((pos + 1) / a.ratio) * a.ratio;
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
-  const uint S = nsplits(ntok);
+  const uint S = nsplits(ntok, a.skeys);
   device const float* pp = part + (size_t(row) * a.nh + h) * SMAX * (a.hd + 2);
   float M_ = -INFINITY;
   for (uint s = 0; s < S; s++) M_ = max(M_, pp[s * (a.hd + 2)]);
@@ -709,7 +718,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
     o += pp[s * (a.hd + 2) + 2 + t] * c;
   }
   o = o / L * sigm(gate[row * a.nh * a.hd + h * a.hd + t]);
-  of[frag_off(a.row0 + row, h * a.hd + t, a.nh * a.hd)] = bfloat(o);
+  of[frag_off(a.row0 + row, h * a.hd + t, a.nh * a.hd)] = act_t(o);
 }
 
 // Tiled FlashAttention prefill for dense causal chunks (!sparse, M > MAXM, hd == 256).
@@ -717,7 +726,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
 // single-bf16 Q/P (no hi+lo double op), and fused gate + frag_off write-out (no attn_merge).
 kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
-                             device bfloat* of [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
+                             device act_t* of [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -855,8 +864,8 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint d0 = sg * 64 + dn, d1 = d0 + 32;
     const size_t gb = (size_t(row) * a.nh + h) * HD;
-    of[frag_off(row, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
-    of[frag_off(row, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+    of[frag_off(row, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(row, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }
 
@@ -866,7 +875,7 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
 kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                              device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
-                             device bfloat* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                             device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1037,8 +1046,8 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint d0 = sg * 64 + dn, d1 = d0 + 32;
     const size_t gb = (size_t(row) * a.nh + h) * HD;
-    of[frag_off(a.row0 + row, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
-    of[frag_off(a.row0 + row, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+    of[frag_off(a.row0 + row, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(a.row0 + row, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }
 
@@ -1048,7 +1057,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
 kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                               device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                               device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
-                              device bfloat* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                              device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
                               uint2 g [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1277,7 +1286,277 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
     const uint dn = n0 + (i & 3) + 16 * (i >> 3);
     const uint d0 = sg * 64 + dn, d1 = d0 + 32;
     const size_t gb = (size_t(row_i) * a.nh + h) * HD;
-    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = bfloat(o0[i] * invL[r] * sigm(gate[gb + d0]));
-    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = bfloat(o1[i] * invL[r] * sigm(gate[gb + d1]));
+    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
+  }
+}
+
+// 4-row TG-shared sparse prefill attention (256 threads = 2 quads x 4 simdgroups, kv8 only).
+// Quad 0 handles (row0, row1) and Quad 1 handles (row2, row3) with identical per-thread register count
+// to attn_rows_pf2_mma (zero register spilling), while all 256 threads cooperatively load K8/V8 tiles
+// via coalesced 128-bit uint4 reads into shared KV_tg[32][256] (8 KB), halving KV DRAM bandwidth.
+// TG memory: KV_tg (8 KB) + KVsc_tg (0.5 KB) + Sp[2] (16 KB) + ublk_id/msk (5 KB) = ~29.8 KB (< 32 KB).
+kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
+                                 device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
+                                 device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
+                                 device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                                 uint2 g [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  constexpr uint TT = 32, HD = 256;
+  threadgroup char KV_tg[32][272];
+  threadgroup half KVsc_tg[32][8];
+  threadgroup float Sp[2][4][16][32];
+  threadgroup ushort ublk_id[2048];
+  threadgroup uchar ublk_msk[1024];
+  threadgroup uint utail_tok[8];
+  threadgroup ushort utail_msk[8];
+  threadgroup ushort tok_msk[32];
+  threadgroup uint sh_meta[2];  // [0] = nu, [1] = n_utail
+  const uint tid = sg * 32u + l;
+  const uint q_id = sg >> 2;
+  const uint sg4 = sg & 3u;
+  const uint row0 = g.x * 4u;
+  const bool has[4] = {true, (row0 + 1u) < a.M, (row0 + 2u) < a.M, (row0 + 3u) < a.M};
+  const uint kvh = g.y, G = a.nh / a.nkv;
+  const uint pos[4] = {
+    a.p0 + row0,
+    has[1] ? (a.p0 + row0 + 1u) : (a.p0 + row0),
+    has[2] ? (a.p0 + row0 + 2u) : (a.p0 + row0),
+    has[3] ? (a.p0 + row0 + 3u) : (a.p0 + row0)
+  };
+  const uint pos_max = pos[has[3] ? 3 : (has[2] ? 2 : (has[1] ? 1 : 0))];
+  const uint k = a.budget >> 2;
+  const bool all_r[4] = {
+    (((pos[0] + 1u) >> 2) <= k) || (nsel[row0] == 0xFFFFFFFFu),
+    !has[1] || (((pos[1] + 1u) >> 2) <= k) || (nsel[row0 + 1u] == 0xFFFFFFFFu),
+    !has[2] || (((pos[2] + 1u) >> 2) <= k) || (nsel[row0 + 2u] == 0xFFFFFFFFu),
+    !has[3] || (((pos[3] + 1u) >> 2) <= k) || (nsel[row0 + 3u] == 0xFFFFFFFFu)
+  };
+  const bool all4 = all_r[0] && all_r[1] && all_r[2] && all_r[3];
+  uint nu = 0u, n_utail = 0u;
+  if (!all4) {
+    if (tid == 0u) {
+      uint nb[4], idx[4] = {0u, 0u, 0u, 0u};
+      size_t sr[4];
+      for (int r = 0; r < 4; r++) {
+        nb[r] = !has[r] ? 0u : (all_r[r] ? ((pos[r] + 1u) >> 2) : nsel[row0 + r]);
+        sr[r] = size_t(row0 + r) * k;
+      }
+      uint u = 0u;
+      for (;;) {
+        uint mn = 0xFFFFFFFFu;
+        uint bv[4];
+        for (int r = 0; r < 4; r++) {
+          bv[r] = (idx[r] < nb[r]) ? (all_r[r] ? idx[r] : sel[sr[r] + idx[r]]) : 0xFFFFFFFFu;
+          if (bv[r] < mn) mn = bv[r];
+        }
+        if (mn == 0xFFFFFFFFu) break;
+        uint msk = 0u;
+        for (int r = 0; r < 4; r++) {
+          if (bv[r] == mn) { msk |= (1u << r); idx[r]++; }
+        }
+        ublk_id[u] = ushort(mn);
+        if ((u & 1u) == 0u) ublk_msk[u >> 1] = uchar(msk);
+        else ublk_msk[u >> 1] |= uchar(msk << 4);
+        u++;
+      }
+      const uint tail0_0 = (pos[0] + 1u) & ~3u;
+      const uint b_start = tail0_0 >> 2;
+      uint b_msk = 0u;
+      if (u > 0u && uint(ublk_id[u - 1u]) == b_start) {
+        u--;
+        b_msk = (uint(ublk_msk[u >> 1]) >> ((u & 1u) << 2)) & 0xFu;
+      }
+      uint nt = 0u;
+      for (uint t = tail0_0; t <= pos_max; t++) {
+        uint tm_val = 0u;
+        for (int r = 0; r < 4; r++) {
+          if (!has[r]) continue;
+          const uint tail0_r = (pos[r] + 1u) & ~3u;
+          if (t < tail0_r) {
+            if ((b_msk >> r) & 1u) tm_val |= (1u << r);
+          } else if (t <= pos[r]) {
+            tm_val |= (1u << r);
+          }
+        }
+        if (tm_val != 0u) {
+          utail_tok[nt] = t;
+          utail_msk[nt] = ushort(tm_val);
+          nt++;
+        }
+      }
+      sh_meta[0] = u;
+      sh_meta[1] = nt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    nu = sh_meta[0];
+    n_utail = sh_meta[1];
+  }
+  const uint nb_tok = nu << 2;
+  const uint ntok = all4 ? (pos_max + 1u) : (nb_tok + n_utail);
+  const float scale = rsqrt(float(HD));
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+#define LEFT op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>()
+  auto q0h = LEFT; auto q1h = LEFT; auto xa = LEFT;
+#undef LEFT
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto cs = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto o0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  auto o1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  const uint my_r0 = row0 + q_id * 2u, my_r1 = my_r0 + 1u;
+  const bool my_has0 = my_r0 < a.M, my_has1 = my_r1 < a.M;
+  const uint my_msk_shift = q_id * 2u;
+  const int my_nr = my_has1 ? 2 : (my_has0 ? 1 : 0);
+  for (int ks = 0; ks < 2; ks++)
+    for (int i = 0; i < 16; i++) {
+      const uint r = (i >> 2) & 1;
+      const uint row_i = r ? my_r1 : my_r0;
+      const bool ok_r = r ? my_has1 : my_has0;
+      const uint d = sg4 * 64 + ks * 32 + n0 + (i & 3) + 16 * (i >> 3);
+      const bfloat v = (ok_r && m0 < G) ? bfloat(q[(size_t(row_i) * a.nh + kvh * G + m0) * HD + d]) : bfloat(0.0f);
+      if (ks == 0) q0h[i] = v; else q1h[i] = v;
+    }
+  for (int i = 0; i < 16; i++) { o0[i] = 0.0f; o1[i] = 0.0f; }
+  float m[2] = {-INFINITY, -INFINITY}, lsum[2] = {0.0f, 0.0f};
+  const size_t tstride = size_t(a.nkv) * HD;
+  device const char* K8 = (device const char*)Kc + kvh * HD;
+  device const char* V8 = (device const char*)Vc + kvh * HD;
+  device const half* Ksc = kv8_scales(Kc, a);
+  device const half* Vsc = kv8_scales(Vc, a);
+  const uint t_idx = tid >> 3;
+  const uint g_idx = tid & 7u;
+  const uint d_off = g_idx * 32u;
+  for (uint j0 = 0; j0 < ntok; j0 += TT) {
+    // Cooperative coalesced K8 + Ksc load for 32 tokens x 256 B (2 x uint4 per thread)
+    const uint j = j0 + t_idx;
+    uint tt = 0xFFFFFFFFu;
+    ushort mk = 0u;
+    if (j < ntok) {
+      if (all4) {
+        tt = j;
+        mk = (j <= pos[0] ? 1u : 0u) | (has[1] && j <= pos[1] ? 2u : 0u) |
+             (has[2] && j <= pos[2] ? 4u : 0u) | (has[3] && j <= pos[3] ? 8u : 0u);
+      } else if (j < nb_tok) {
+        const uint bi = j >> 2;
+        tt = (uint(ublk_id[bi]) << 2) | (j & 3u);
+        mk = ushort((uint(ublk_msk[bi >> 1]) >> ((bi & 1u) << 2)) & 0xFu);
+      } else {
+        const uint ti = j - nb_tok;
+        tt = utail_tok[ti];
+        mk = utail_msk[ti];
+      }
+    }
+    if (g_idx == 0u) tok_msk[t_idx] = mk;
+    {
+      threadgroup uint4* dst = (threadgroup uint4*)(&KV_tg[t_idx][d_off]);
+      if (tt != 0xFFFFFFFFu) {
+        const device uint4* src = (const device uint4*)(K8 + size_t(tt) * tstride + d_off);
+        dst[0] = src[0];
+        dst[1] = src[1];
+        KVsc_tg[t_idx][g_idx] = Ksc[(size_t(tt) * a.nkv + kvh) * (HD / 32) + g_idx];
+      } else {
+        dst[0] = uint4(0u);
+        dst[1] = uint4(0u);
+        KVsc_tg[t_idx][g_idx] = half(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Q * K^T from shared KV_tg
+    for (int i = 0; i < 16; i++) cs[i] = 0.0f;
+    for (int ks = 0; ks < 2; ks++) {
+      const uint d = sg4 * 64 + ks * 32 + n0, grp = sg4 * 2 + ks;
+      for (int qq = 0; qq < 4; qq++) {
+        const uint tj = m0 + 8 * qq;
+        const float sc = float(KVsc_tg[tj][grp]);
+        for (int hh = 0; hh < 2; hh++) {
+          const uint w = *(threadgroup const uint*)(&KV_tg[tj][d + 16 * hh]);
+          const char4 c4 = as_type<char4>(w);
+          for (int e = 0; e < 4; e++) wb[hh * 16 + qq * 4 + e] = bfloat(float(c4[e]) * sc);
+        }
+      }
+      if (ks == 0) op.run(q0h, wb, cs); else op.run(q1h, wb, cs);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Write Sp AND cooperatively load V8 + Vsc into KV_tg in parallel before a single barrier!
+    for (int i = 0; i < 16; i++) Sp[q_id][sg4][i][l] = cs[i];
+    {
+      threadgroup uint4* dst = (threadgroup uint4*)(&KV_tg[t_idx][d_off]);
+      if (tt != 0xFFFFFFFFu) {
+        const device uint4* src = (const device uint4*)(V8 + size_t(tt) * tstride + d_off);
+        dst[0] = src[0];
+        dst[1] = src[1];
+        KVsc_tg[t_idx][g_idx] = Vsc[(size_t(tt) * a.nkv + kvh) * (HD / 32) + g_idx];
+      } else {
+        dst[0] = uint4(0u);
+        dst[1] = uint4(0u);
+        KVsc_tg[t_idx][g_idx] = half(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Softmax for this quad's 2 rows
+    float s[16];
+    for (int i = 0; i < 16; i++) {
+      const uint r = (i >> 2) & 1;
+      const uint tj = n0 + (i & 3) + 16 * (i >> 3);
+      const bool ok = ((tok_msk[tj] >> (my_msk_shift + r)) & 1u) != 0u;
+      s[i] = ok ? (((Sp[q_id][0][i][l] + Sp[q_id][1][i][l]) + Sp[q_id][2][i][l]) + Sp[q_id][3][i][l]) * scale : -INFINITY;
+    }
+    float c[2] = {0.0f, 0.0f};
+    for (int r = 0; r < my_nr; r++) {
+      float mb = -INFINITY;
+      for (int i = 0; i < 16; i++) if (((i >> 2) & 1) == r) mb = max(mb, s[i]);
+      mb = max(mb, simd_shuffle_xor(mb, 1));
+      mb = max(mb, simd_shuffle_xor(mb, 8));
+      const float mn = max(m[r], mb);
+      c[r] = (mn == -INFINITY) ? 1.0f : exp(m[r] - mn);
+      float bs = 0.0f;
+      for (int i = 0; i < 16; i++)
+        if (((i >> 2) & 1) == r) {
+          s[i] = (mn == -INFINITY) ? 0.0f : exp(s[i] - mn);
+          bs += s[i];
+        }
+      bs += simd_shuffle_xor(bs, 1);
+      bs += simd_shuffle_xor(bs, 8);
+      lsum[r] = lsum[r] * c[r] + bs;
+      m[r] = mn;
+    }
+    for (int i = 0; i < 16; i++) {
+      const float cc = c[(i >> 2) & 1];
+      o0[i] *= cc;
+      o1[i] *= cc;
+    }
+    // P * V from shared KV_tg
+    for (int nc = 0; nc < 2; nc++) {
+      const uint d = sg4 * 64 + nc * 32 + m0 * 4, grp = sg4 * 2 + nc;
+      float vsc[8];
+      for (int hh = 0; hh < 2; hh++)
+        for (int e = 0; e < 4; e++)
+          vsc[hh * 4 + e] = float(KVsc_tg[n0 + e + 16 * hh][grp]);
+      for (int i = 0; i < 16; i++) xa[i] = bfloat(s[i] * vsc[(i >> 3) * 4 + (i & 3)]);
+      for (int hh = 0; hh < 2; hh++)
+        for (int e = 0; e < 4; e++) {
+          const uint tj = n0 + e + 16 * hh;
+          const uint w = *(threadgroup const uint*)(&KV_tg[tj][d]);
+          const char4 c4 = as_type<char4>(w);
+          for (int jq = 0; jq < 4; jq++) wb[hh * 16 + jq * 4 + e] = bfloat(float(c4[jq]));
+        }
+      if (nc == 0) op.run(xa, wb, o0); else op.run(xa, wb, o1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float invL[2] = {my_has0 ? 1.0f / lsum[0] : 0.0f, my_has1 ? 1.0f / lsum[1] : 0.0f};
+  for (int i = 0; i < 16; i++) {
+    const uint r = (i >> 2) & 1;
+    if ((r == 0u ? !my_has0 : !my_has1) || m0 >= G) continue;
+    const uint row_i = r ? my_r1 : my_r0;
+    const uint h = kvh * G + m0;
+    const uint dn = n0 + (i & 3) + 16 * (i >> 3);
+    const uint d0 = sg4 * 64 + dn, d1 = d0 + 32;
+    const size_t gb = (size_t(row_i) * a.nh + h) * HD;
+    of[frag_off(a.row0 + row_i, h * HD + d0, a.nh * HD)] = act_t(o0[i] * invL[r] * sigm(gate[gb + d0]));
+    of[frag_off(a.row0 + row_i, h * HD + d1, a.nh * HD)] = act_t(o1[i] * invL[r] * sigm(gate[gb + d1]));
   }
 }
