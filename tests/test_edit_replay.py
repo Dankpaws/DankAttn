@@ -129,7 +129,7 @@ class Replay(unittest.TestCase):
                     state, hits, misses = decision
                     if arm.startswith("edit"):
                         log.append(f"EDIT_CONFIDENCE state={state} hits={hits} misses={misses}")
-                        if state != "paused":
+                        if state in ("seed", "confirmed"):
                             log.append("EDIT_MEMORY lines=20")
                     if arm.startswith("prev") and name != "exception":
                         log.append("EDIT_MEMORY lines=20")
