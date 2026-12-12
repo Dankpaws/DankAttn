@@ -309,9 +309,13 @@ async def chat(request: Request):
         source = draft_read(body["messages"], eff_tools, max_new)
         if source:
             if os.getenv("DANKATTN_TRANSFORM_MEMORY") == "1":
-                source, changed = await asyncio.to_thread(migration_draft, body["messages"], source, max_new)
-                if changed and os.getenv("DANKATTN_EDIT_STATS") == "1":
-                    print(f"EDIT_MEMORY lines={changed}", file=sys.stderr, flush=True)
+                draft = await asyncio.to_thread(migration_draft, body["messages"], source, max_new)
+                source = draft.text
+                if draft.state != "empty" and os.getenv("DANKATTN_EDIT_STATS") == "1":
+                    print(f"EDIT_CONFIDENCE state={draft.state} hits={draft.hits} misses={draft.misses}",
+                          file=sys.stderr, flush=True)
+                    if draft.lines:
+                        print(f"EDIT_MEMORY lines={draft.lines}", file=sys.stderr, flush=True)
             pred_ids = await asyncio.to_thread(QWEN4.tok.tokenize_segment, source)
     lanes = []
     cdrvs = []
