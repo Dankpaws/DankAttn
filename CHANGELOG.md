@@ -6,6 +6,10 @@
 - Qwen4 pool and grouped requests can share a forward pass with grammar masks, logprobs and penalties. Forced grammar spans preserve outstanding rows.
 - Qwen4 bounds n-gram history, skips unused prefill projections and specializes the hyper-connection kernel for the loaded model. See the [Studio measurements](docs/benchmarks/qwen4-engine.md).
 - Qwen4 builds on Macs with up to 32 GiB now use 1,024 prefill rows by default. This saves about 1.7 GiB of state at 64K on W4 with DFlash2. Explicit build overrides still win. Rebuild existing binaries to pick up the change.
+- On small Metal 4 Macs the server checks the combined weight, slot and lane allocation before reporting readiness. An over-budget profile exits with sizing guidance.
+- Masked GPU sampling breaks top-k ties by token ID and handles sparse masks correctly. For top-k up to 64 the nucleus cutoff now uses the ranked candidates directly.
+- Qwen4 SSD snapshots now depend on the loaded pack and numerical settings. Active lanes can continue decoding while new requests wait for a restore. All engines use private cache directories and leave existing root files and permissions untouched. Previous snapshots stay on disk and will no longer be reused.
+- Hy4 tool calls require complete delimiters. Text and chat completions now share stop handling and multi-choice accounting. Streaming adapters preserve Unicode line separators in model output.
 
 ## v2026.12.10
 

@@ -1,6 +1,14 @@
 """Run from a built DankAttn checkout. Supply two same-shape Qwen4 packs with different weights."""
-import io, os, struct, subprocess, sys, tempfile
+import io
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+
 
 def run(label, pack, cache, count, warm=False):
     def packet(rid, n):
@@ -8,40 +16,49 @@ def run(label, pack, cache, count, warm=False):
         return (struct.pack("<III", 0x5355504F, rid, n) + prompt
                 + struct.pack("<IIIffIQI", 1, 136, 0, 0., 1., 0, 42, 3))
     data = (packet(2, 4096) if warm else b"") + packet(1, count)
-    env = {k:v for k,v in os.environ.items() if not k.startswith(("DANKATTN_", "OPUS_"))}
-    env.update(DANKATTN_PCACHE=cache,DANKATTN_WARM="0",DANKATTN_KV8="1",DANKATTN_CKPT_KEEP="0")
-    p = subprocess.run([os.getenv("REVIEW_ENGINE","build/dankattn"),pack,"serve","8192"],input=data,env=env,capture_output=True,timeout=240)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DANKATTN_", "OPUS_"))}
+    env.update(DANKATTN_PCACHE=cache, DANKATTN_WARM="0", DANKATTN_KV8="1", DANKATTN_CKPT_KEEP="0")
+    engine = os.getenv("REVIEW_ENGINE", "build/dankattn")
+    p = subprocess.run([engine, pack, "serve", "8192"], input=data, env=env,
+                       capture_output=True, timeout=240)
     if p.returncode:
         raise RuntimeError(p.stderr.decode(errors="replace")[-1000:])
     for line in p.stderr.decode(errors="replace").splitlines():
-        if "pcache" in line: print(line)
+        if "pcache" in line:
+            print(line)
     f = io.BytesIO(p.stdout)
-    def read(fmt): return struct.unpack(fmt,f.read(struct.calcsize(fmt)))
-    assert read("<II") == (0,0xFFFFFFFD)
+
+    def read(fmt):
+        return struct.unpack(fmt, f.read(struct.calcsize(fmt)))
+
+    assert read("<II") == (0, 0xFFFFFFFD)
     lp = []
     tokens = []
     while True:
-        rid,tag = read("<II")
+        rid, tag = read("<II")
         assert rid == 1 or (warm and rid == 2)
-        if tag==0xffffffff:
-            reused,n,gen,*_ = read("<6I2f")
+        if tag == 0xffffffff:
+            reused, n, gen, *_ = read("<6I2f")
             if rid == 2:
                 lp.clear()
                 tokens.clear()
                 continue
             assert n == count and tokens and lp
-            print(label, "prompt", n, "reused", reused, "output", tokens, "scores", lp,flush=True)
-            return reused,lp
-        elif tag==0xfffffffb:
-            t,l,m=read("<IfI")
-            lp.append((t,l,[read("<If") for _ in range(m)]))
-        elif tag==0xfffffff8: read("<III")
-        elif tag==0xfffffffe: raise RuntimeError(f.read(read("<I")[0]))
-        else: tokens.append(tag)
+            print(label, "prompt", n, "reused", reused, "output", tokens, "scores", lp, flush=True)
+            return reused, lp
+        elif tag == 0xfffffffb:
+            t, logp, m = read("<IfI")
+            lp.append((t, logp, [read("<If") for _ in range(m)]))
+        elif tag == 0xfffffff8:
+            read("<III")
+        elif tag == 0xfffffffe:
+            raise RuntimeError(f.read(read("<I")[0]))
+        else:
+            tokens.append(tag)
+
 
 if __name__ == "__main__":
     # python tests/qwen_cache.py W4_PACK E8_PACK (same model dimensions)
-    import json
     a, b = map(Path, sys.argv[1:])
     with tempfile.TemporaryDirectory() as root:
         cache = os.path.join(root, "shared")
@@ -61,7 +78,6 @@ if __name__ == "__main__":
         assert reused == 4096
         same = os.path.join(root, "same")
         run("E8 save", alias, same, 4096)
-        import shutil
         replacement = os.path.join(root, "replacement")
         shutil.copytree(same, replacement)  # keep a 4096-token candidate before LRU pruning
         reused, lp = run("same weights", alias, same, 4097)
