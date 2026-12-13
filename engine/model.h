@@ -600,7 +600,7 @@ struct Model {
     return a;
   }
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
-                    const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
+                    const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr, bool refill_df2 = false);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
 
  private:

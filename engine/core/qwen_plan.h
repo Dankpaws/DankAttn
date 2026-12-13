@@ -21,6 +21,13 @@ inline Plan make(const proto::Request& q, uint32_t cap) {
   return {std::min(q.max_new, room)};
 }
 
+// A checkpoint has no draft ring. Leave enough rows to refill it from
+// scratch and always leave at least the final prompt token to sample.
+constexpr size_t vision_checkpoint_limit(size_t shared_text, size_t prompt, size_t window) {
+  const size_t tail = std::max<size_t>(window, 1);
+  return prompt > tail ? std::min(shared_text, prompt - tail) : 0;
+}
+
 // A main slot can lend the unused end of each cache to up to three lanes.
 // Keep the full stride (the int8 scales still live at the end of the slot).
 // A borrower needs 16 bytes of values and 1 byte of scales per 16
