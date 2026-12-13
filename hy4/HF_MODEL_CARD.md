@@ -22,7 +22,9 @@ Pre-packed weights for [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-
 
 Includes the main 42-layer model, the 5-layer DFly2 speculative drafter (`pack-11.bin`), the SigLIP2 vision encoder (`pack-12.bin`), the 4-bit `u4_g32` Engram n-gram table (`engram.bin`, **36.9 GiB** vs 59.0 GiB FP8 — saving ~22 GB on SSD), the pack index (`manifest.json`), `tokenizer.json`, and `chat_template.jinja`. The weights are re-quantized and re-packed into DankAttn's own format (`pack-*.bin`), so they do not load in Transformers, MLX, or llama.cpp.
 
-*(The legacy FP8-Engram `pack-g64-gptq-v3` pack remains available at [`Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3`](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3), with an optional `u4-engram` revision.)*
+> This is the [actively maintained Hy4 pack](https://github.com/Dankpaws/DankAttn#models) selected by
+> `dankattn pull hy4`. The older [FP8-Engram v3 pack](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3)
+> is outside routine release testing.
 
 ## Quantization & Pack Layout
 
@@ -57,18 +59,18 @@ Evaluated end-to-end against the unquantized bf16 `tencent/Hy4-flash` checkpoint
 
 ## Quickstart
 
+Hy4 can save unencrypted conversation prefixes to disk. Set `DANKATTN_PCACHE=0` before launch
+to disable [SSD caching](https://github.com/Dankpaws/DankAttn/blob/main/docs/install.md#ssd-prefix-cache-storage).
+
 ```sh
-# 1. Install or update DankAttn (v2026.11.25+)
+# 1. Install DankAttn (v2026.11.25+)
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
 
 # 2. Download this pack (~119 GB)
 dankattn pull hy4
 
-# 3. Serve OpenAI-compatible API on :8341
-dankattn run hy4
-# or background daemon:
-dankattn serve hy4 start
-dankattn serve hy4 smoke
+# 3. Serve on :8341 with a smaller context for a 96 GB Mac
+dankattn run hy4 --cap 32768 --lanes 0
 ```
 
 ## Benchmarks (M5 Ultra, `pack-v4-h128-w6`)
@@ -85,4 +87,4 @@ dankattn serve hy4 smoke
 
 ## Attribution & License
 
-Derived from [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (commit `d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959`). These are modified (quantized and re-packed) weights. Use is subject to the upstream `tencent/Hy4-flash` license, included here as [`LICENSE`](LICENSE). The DankAttn engine itself is MIT-licensed.
+Derived from [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) (commit `d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959`). These are modified (quantized and re-packed) weights. Use is subject to the upstream `tencent/Hy4-flash` license, included as `LICENSE` in the [Hugging Face pack](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-v4-h128-w6). The DankAttn engine itself is MIT-licensed.

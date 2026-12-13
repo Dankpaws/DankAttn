@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [Active support](docs/support.md) now covers Qwen4-35B-A3B Prime, Qwen4-35B-A3B W4 and Hy4-flash v4. The original Qwen4 W8, Inkling-2-Mini and ERNIE-5.5-Flash-Preview are legacy. The CLI keeps their names, labels them in `models` and `doctor`, and warns when you select one. No installed pack is replaced.
+- The Studio workflow defaults to the active packs. Shared matrix checks still run without legacy weights. Select `all` for Inkling and ERNIE checks.
+
 ## v2026.12.13
 
 - Qwen4 overlaps independent decode work, batches DFlash2 verification and lane updates, and reuses pooled prefixes. The release keeps the original pack precision.

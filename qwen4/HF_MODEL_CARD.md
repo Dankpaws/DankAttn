@@ -23,7 +23,10 @@ Pre-packed weights for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-
 
 Includes the full 40-layer hybrid text decoder (30 Gated DeltaNet linear-attention layers + 10 Qwen Sparse Attention `kv8` layers, 4-stream Hyper-Connections, 256-expert top-8 MoE + shared expert), the native **MTP** drafter (`pack-mtp-00.bin`), the **32K-token W4 sub draft head** (`pack-dh-00.bin`), the standalone **`RadixArk/Qwen4-35B-A3B-Dflash2`** overlay drafter (`pack-df2-00.bin` + `dflash2_manifest.json`, drafts up to 8 tokens in one 5-layer pass), the SSD-resident 4-bit PLE n-gram table (`ngram.bin` + `ngram.json`), `manifest.json`, `tokenizer.json`, and `chat_template.jinja`.
 
-> **Have 64 GB or 96 GB unified memory?** See [`Dankpaws/Qwen4-35B-A3B-DankAttn-Prime`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-Prime), the closest to the original weights (KL `0.0171` / top-1 `95.2%` on the served path), or [`Dankpaws/Qwen4-35B-A3B-DankAttn-w8`](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-w8) (`37.8 GB` mapped, W8 experts + W8 MTP + DFlash2, **2.6× lower KL** at `0.0254` / `93.4%` top-1).
+> DankAttn [actively maintains](https://github.com/Dankpaws/DankAttn#models) this W4 pack for
+> 32 GB Macs and [Prime](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-Prime) for 64 GB+ Macs.
+> Prime is the main development target. The original [W8 pack](https://huggingface.co/Dankpaws/Qwen4-35B-A3B-DankAttn-w8)
+> is a separate [legacy download](https://github.com/Dankpaws/DankAttn/blob/main/docs/support.md#legacy-packs).
 
 ## Quantization & Pack Layout
 
@@ -55,8 +58,12 @@ Measured on 5 × 512-token held-out docs + code sequences against the PyTorch f3
 
 ## Quickstart
 
+Check the [hardware notes](https://github.com/Dankpaws/DankAttn#hardware) first. M4 Max has a known
+Qwen4 correctness issue. See [SSD cache settings](https://github.com/Dankpaws/DankAttn/blob/main/docs/install.md#ssd-prefix-cache-storage)
+to control retention of unencrypted conversation prefixes.
+
 ```sh
-# 1. Install or update DankAttn (v2026.12.06+)
+# 1. Install DankAttn (v2026.12.06+)
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
 
 # 2. Download this pack (~33.0 GB, includes vision/)
@@ -64,8 +71,6 @@ dankattn pull qwen4-35b
 
 # 3. Run OpenAI-compatible server (auto-sizes context for 32 GB vs 64 GB+ Macs)
 dankattn run qwen4-35b
-# or 1M context on 96 GB Mac Studio:
-QWEN4_PACK=~/dankattn/models/pack-qwen4-35b-w4g64-cal sh ~/dankattn/server/qwen4_serve.sh start
 ```
 
 ## Benchmarks (`v2026.12.05`, M5 Ultra 96 GB, protocol v0.3)

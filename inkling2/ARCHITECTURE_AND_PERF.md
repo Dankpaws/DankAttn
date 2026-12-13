@@ -1,5 +1,7 @@
 # DankAttn (Inkling-2-Mini) Architecture, Benchmarks & Engineering Log
 
+> **Legacy pack.** These measurements describe the builds tested here. Inkling is outside routine release testing. See [legacy packs](../docs/support.md#legacy-packs) for version guidance.
+
 > Last updated: 2026-11-26 (DFlash2 drafter overlay + Metal 4 engine support on top of `inkling2-decode-fusion` and `inkling2-lanes-fpr`; benchmarked on Apple M5 Ultra Mac Studio 96 GB and Base M5 MacBook Pro 32 GB).
 
 ## 1. Model & Pack Architecture (`pack-inkling2-mini-w8`)

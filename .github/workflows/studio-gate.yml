@@ -20,13 +20,14 @@ on:
         default: false
         type: boolean
       build_target:
-        description: "Engine build target (all or qwen4)"
+        description: "Build and check active packs, Qwen4 only, or all including legacy engines"
         required: false
-        default: "all"
+        default: "active"
         type: choice
         options:
-          - all
+          - active
           - qwen4
+          - all
       strict_ptest:
         description: "Fail if fast prefill (ptest) differs from decode"
         required: false
@@ -97,7 +98,7 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$WANT" ] || { echo "::error::the PR changed after this run started; run it again"; exit 1; }
       - name: Run Studio Gate
         env:
-          BUILD_TARGET: ${{ inputs.build_target || 'all' }}
+          BUILD_TARGET: ${{ inputs.build_target || 'active' }}
           PTEST_STRICT: ${{ inputs.strict_ptest && '1' || '0' }}
           LIVE_SMOKE: ${{ inputs.live_smoke && '1' || '0' }}
         run: sh tests/gate_studio.sh
@@ -119,7 +120,7 @@ jobs:
           MERGE_SHA: ${{ needs.preflight.outputs.merge_sha }}
           HEAD_SHA: ${{ needs.preflight.outputs.head_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TARGET: ${{ inputs.build_target || 'all' }}
+          TARGET: ${{ inputs.build_target || 'active' }}
         run: |
           case "$RESULT" in success) s="passed" ;; failure) s="failed" ;; *) s="did not finish ($RESULT)" ;; esac
           body="Studio gate **$s** on the M5 Ultra (build target \`$TARGET\`) for this PR's merge commit \`${MERGE_SHA:0:12}\` (PR head \`${HEAD_SHA:0:12}\`). [Run log]($RUN_URL)

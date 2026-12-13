@@ -16,11 +16,17 @@ tags:
 
 # ERNIE-5.5-Flash-Preview (DankAttn Pack: `pack-ernie55-w2-g32-w8attn`)
 
+> **Legacy pack.** DankAttn no longer tests ERNIE on each release. Avoid `v2026.12.10` for ERNIE
+> because it can return incorrect output. [PR #54](https://github.com/Dankpaws/DankAttn/pull/54)
+> fixed missing output rows and invalidated affected snapshots on `main`.
+> See [version guidance](https://github.com/Dankpaws/DankAttn/blob/main/docs/support.md#legacy-packs)
+> before using the historical results below.
+
 Pre-packed weights for `ERNIE-5.5-Flash-Preview` (`ernie5_5_moe`) formatted for the [DankAttn](https://github.com/Dankpaws/DankAttn) Metal 4 inference engine on Apple Silicon.
 
 Includes the 43-layer hybrid architecture (37 HCA sliding-window + C128 compressed-KV attention layers + 6 sparse DSA `kv8` latent attention layers, 4-stream Sinkhorn mHC residual mixing, dense L0 MLP + 42 layers of 512-expert top-10 MoE with shared expert, MultiMax output head), the pack index (`manifest.json`), `tokenizer.json`, `encoding_ernie.py`, and `decoding_ernie.py`. The weights are repacked into DankAttn's own format (`pack-*.bin` / `p1_pack-*.bin`), so they do not load in Transformers, MLX, or llama.cpp.
 
-![DankAttn ERNIE-5.5-Flash-Preview M5 Ultra Overview](assets/dankattn-ernie55-overview.png)
+![DankAttn ERNIE-5.5-Flash-Preview M5 Ultra Overview](https://raw.githubusercontent.com/Dankpaws/DankAttn/main/assets/dankattn-ernie55-overview.png)
 
 ## Quantization & Pack Layout
 
@@ -39,8 +45,7 @@ Mixed-precision quantization tailored to fit the full 43-layer 512-expert MoE + 
 ### Quality & Determinism
 
 - **`eval_144` held-out NLL / PPL**: **1.4795 / 4.3907**
-- **Determinism**: `0.000000` max abs diff across repeated runs (`run1 vs run2`)
-- **Speculative decoding (3-gram PLD, ON by default in live serving)**: exact speculative rejection sampling (`k_draft = 7`) for both greedy (`T=0`) and sampled (`T>0`) generation
+- The repeated evaluation above showed `0.000000` maximum absolute difference. Speculation with 3-gram prompt lookup (`k_draft = 7`) can still change generated tokens relative to plain decode.
 
 ## Hardware & Memory Requirements
 
@@ -52,19 +57,13 @@ Mixed-precision quantization tailored to fit the full 43-layer 512-expert MoE + 
   ```
 - **Storage**: ~86 GiB on local SSD (`pack-00.bin`..`pack-06.bin` + `p1_pack-00.bin`..`p1_pack-05.bin`).
 
-## Quickstart
+## Legacy CLI reference
+
+On an existing installation that includes the [split-K fix](https://github.com/Dankpaws/DankAttn/pull/54),
+the original commands for this pack use port 8343.
 
 ```sh
-# 1. Install DankAttn (compiles Metal 4 binaries in ~4s)
-curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
-
-# 2. Raise wired GPU memory limit (96 GB Mac Studio)
-sudo sysctl iogpu.wired_limit_mb=90112
-
-# 3. Download this pack (~86 GiB)
 dankattn pull ernie55
-
-# 4. Serve OpenAI-compatible API on :8343 (256k context, 3-gram PLD speculation ON)
 dankattn serve ernie55 start
 dankattn serve ernie55 smoke
 ```
