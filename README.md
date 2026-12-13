@@ -62,6 +62,8 @@ output and should stay disabled.
 
 ## Qwen4 prefill and concurrent drafting
 
+On an M5 Ultra, a Qwen4 Prime pool can keep a lead chat and up to three long workers in memory together. The CLI still defaults to a single conversation. See [long conversations](docs/qwen4-prefill-lanes.md#long-conversations) for the tested configuration, limits and rollback.
+
 For long Qwen4 prompts, `DANKATTN_QSA_COMPACT_NB` sets the block threshold and `DANKATTN_QSA_SLAB_ROWS` can bound score storage. The M5 Ultra can batch draft projections and sparse indexing across lanes. See [prefill and lane controls](docs/qwen4-prefill-lanes.md) for model shapes, comparison flags, diagnostics and rollback.
 
 ## Get started

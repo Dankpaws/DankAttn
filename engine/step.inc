@@ -957,7 +957,7 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: 1..512 rows (verify: 16)");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
-  if (pos + M > cap) mtl::die("forward: KV capacity exceeded");
+  if (!cache_fits(pos + M)) mtl::die("forward: KV capacity exceeded");
   memcpy(ids.contents, toks.data(), M * 4);
   const uint32_t p0 = pos;
   nsel = nsel_trunk;
@@ -1207,13 +1207,16 @@ void Model::encode_gdn_lanes(Rec& rc, Layer& l, size_t li, int mode) {
 }
 
 void Model::encode_attn_lanes(Rec& rc, Layer& l, size_t li) {
+  size_t score_offset = 0;
   for (auto& ln : jl) {
     Layer& ll = &l == &mtp ? ln.m->mtp : ln.m->L[li];  // the MTP layer is not in L
     const uint32_t M = ln.M, p0 = ln.p0;
     const size_t r0 = ln.row0;
     const size_t o_y = r0 * l.in.N * 4, o_q = r0 * nh * hd * 4, o_iq = r0 * inh * ihd * 4,
-                 o_sc = r0 * (cap / ratio) * 4, o_sel = r0 * (budget / ratio) * 4, o_n = r0 * 4,
+                 o_sc = score_offset, o_sel = r0 * (budget / ratio) * 4, o_n = r0 * 4,
                  o_part = r0 * nh * ASPLIT * (hd + 2) * 4;
+    const uint32_t cap = ln.m->cap;  // K/V scale offset and score stride belong to this lane
+    score_offset += size_t(M) * (cap / ratio) * 4;
     id<MTLBuffer> rp = rope_slot[ln.slot], rb = rope_blk_slot[ln.slot];
     AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, ln.row0, kv8};
     id<MTLComputeCommandEncoder> e = rc.op("attn_prep");
@@ -1357,6 +1360,11 @@ void Model::encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode) {
 }
 
 void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
+  // A batched dispatch shares one K/V scale offset. Keep the trunk batched
+  // but use the per-lane attention dispatches when the strides differ.
+  const uint32_t cap = jl.front().m->cap;
+  for (const auto& ln : jl)
+    if (ln.m->cap != cap) return encode_attn_lanes(rc, l, li);
   const bool is_mtp = &l == &mtp;
   const size_t slot = is_mtp ? nL : li;
   LaneAttnH* tab = (LaneAttnH*)lane_attn_tab.contents + slot * NSLOT;
@@ -1498,7 +1506,8 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
   for (size_t k = 0; k < lanes.size(); k++) {
     Model* m = lanes[k];
     const uint32_t Ml = uint32_t(toks[k].size());
-    if (Ml == 0 || m->cap != cap || m->pos + Ml > m->cap) mtl::die("forward_lanes: empty lane, capacity mismatch or full");
+    if (Ml == 0 || m->pos + Ml > m->cap || size_t(VMAX) * (m->cap / ratio) * 4 > scores.length)
+      mtl::die("forward_lanes: empty lane, insufficient scratch or full");
     jl.push_back({m, M, Ml, m->pos, int(k)});
     M += Ml;
   }
@@ -1631,7 +1640,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
 void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
                        int out_slot, uint32_t sample_base) {
   if (M == 0 || M * HC > MP) mtl::die("mtp: too many rows");
-  if (mtp_pos + M > cap) mtl::die("mtp: draft-head KV capacity exceeded");
+  if (!cache_fits(mtp_pos + M)) mtl::die("mtp: draft-head KV capacity exceeded");
   nsel = nsel_mtp;
   id<MTLBuffer> idsb = mtp_ids[slot];
   if (host_toks) memcpy(idsb.contents, host_toks, M * 4);
@@ -2062,6 +2071,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
       hdr.version != Q4_PCACHE_VERSION || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap ||
+      hdr.pos > loan_limit ||
       hdr.conv_par > 1 || hdr.ple_par > 1 ||
       (hdr.flags & ~Q4PC_DF2) || ((hdr.flags & Q4PC_DF2) && !has_df2)) {
     fclose(f);
@@ -3287,7 +3297,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     tC += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tq1).count();
     if (getenv("DANKATTN_HOSTT") && ++tn % 50 == 0) fprintf(stderr, "host/round: chain %.3f ms, rope %.3f ms, ngram %.3f ms\n", tA / tn, tB / tn, tC / tn);
     t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
-    if (pos + MV > cap) mtl::die("verify: KV capacity exceeded");
+    if (!cache_fits(pos + MV)) mtl::die("verify: KV capacity exceeded");
     static const float TOL_ENV = getenv("DANKATTN_TOL") ? float(atof(getenv("DANKATTN_TOL"))) : 0.0f;
     const float TOL = (tol_off || xh) ? 0.0f : TOL_ENV;
     static FILE* dlog = getenv("DANKATTN_DLOG") ? fopen(getenv("DANKATTN_DLOG"), "a") : nullptr;
@@ -3642,7 +3652,8 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   for (size_t k = 0; k < lanes.size(); k++) {
     Model* m = lanes[k];
     const uint32_t Ml = uint32_t(toks[k].size());
-    if (Ml == 0 || m->cap != cap || m->mtp_pos + Ml > m->cap) mtl::die("mtp_lanes: empty lane, capacity mismatch or full");
+    if (Ml == 0 || m->mtp_pos + Ml > m->cap || size_t(VMAX) * (m->cap / ratio) * 4 > scores.length)
+      mtl::die("mtp_lanes: empty lane, insufficient scratch or full");
     jl.push_back({m, M, Ml, m->mtp_pos, int(k)});
     M += Ml;
   }

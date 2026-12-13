@@ -498,7 +498,19 @@ struct Model {
 
   // share: another Model on the same pack whose device, pipelines and (read-only) weight buffers
   // this one reuses; it then only owns its own conversation state
-  Model(const std::string& pack_dir, uint32_t capacity, const Model* share = nullptr);
+  Model(const std::string& pack_dir, uint32_t capacity, const Model* share = nullptr, bool pool_storage = false);
+  // Only the main pool slot can own placement heaps. Loaned views keep the
+  // original K/V scale stride in this slot, so cap itself never shrinks.
+  bool heap_kv = false;
+  uint32_t loan_limit = UINT32_MAX;
+  bool cache_fits(size_t end) const { return end <= cap && end <= size_t(loan_limit) + MAXM; }
+  struct CacheView {
+    id<MTLBuffer> Kc, Vc, rawk, bk;
+  };
+  std::vector<CacheView> alternate;
+  uint32_t alternate_cap = 0;
+  bool prepare_loan(const Model& owner, uint32_t width, uint32_t index);
+  void swap_cache();
   // Feed M tokens at positions pos..pos+M-1; returns greedy next token per row.
   std::vector<uint32_t> step(const std::vector<uint32_t>& toks, double* gpu_ms = nullptr,
                              std::vector<float>* logits_out = nullptr,
