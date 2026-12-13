@@ -2214,6 +2214,11 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   lk.clear_all();
   mtp_synced = false;
   mtp_pos = 0;
+  // This checkpoint holds trunk state only. The destination's old draft
+  // ring and pending proposals belong to an unrelated conversation.
+  df2_synced = false;
+  df2_ctx_pos = 0;
+  df2_lane_pos = UINT32_MAX;
   return P;
 }
 
