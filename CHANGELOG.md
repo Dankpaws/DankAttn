@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v2026.12.13
+
+- Qwen4 overlaps independent decode work, batches DFlash2 verification and lane updates, and reuses pooled prefixes. The release keeps the original pack precision.
+
 - On M5 Ultra, Qwen4 Prime pools can reuse spare space in the main cache for up to three long worker conversations. Larger prompts can still use the full context after the workers finish. [Limits and rollback](docs/qwen4-prefill-lanes.md#long-conversations)
 - `dankattn run hy4-v3 --pull` and `serve hy4-v3 --pull` now download and repair v3 in the v3 directory. `hy4` still selects v4.
 - Fix a Python 3.11 syntax error in `convert/pack.py` when formatting the Qwen4 precision description.

@@ -21,7 +21,7 @@ from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, is_prediction_workset, parse_chat_params, parse_prediction, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, payload_too_large,
-    register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
+    queue_callback, register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from parallel_2d import register_2d_routes
 
@@ -307,6 +307,8 @@ async def chat(request: Request):
                                      allow_ff=(top_lp is None), masker=Q4MASKER, dfa=dfa) if dfa is not None else None
 
             def _make_track(q_ref, c_ref):
+                deliver = queue_callback(loop, q_ref)
+
                 def track(item):
                     if c_ref is not None:
                         if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
@@ -316,7 +318,7 @@ async def chat(request: Request):
                             c_ref.on_token(item)
                         elif isinstance(item, dict):
                             c_ref.close()
-                    loop.call_soon_threadsafe(q_ref.put_nowait, item)
+                    deliver(item)
                 return track
 
             cb = eng.metered(_make_track(q, cdrv))

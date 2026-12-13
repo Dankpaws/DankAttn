@@ -767,7 +767,7 @@ int main(int argc, char** argv) {
       }
       return 0;
     } else if (mode == "jtest") {
-      // joint speculation: dankattn <pack> jtest <ids.bin> <n> [NL] [spec 0|1]
+      // joint speculation: dankattn <pack> jtest <ids.bin> <n> [NL] [spec 0|1] [temperature]
       // NL lanes each generate n tokens from a distinct slice of ids: first alone through generate()
       // (the reference), then together through generate_spec_lanes. Token streams must be identical.
       const uint32_t ntok = argc > 4 ? atoi(argv[4]) : 48;
@@ -779,6 +779,15 @@ int main(int argc, char** argv) {
       for (uint32_t k = 0; k < NL; k++) prompts[k].assign(ids.begin() + k * SL, ids.begin() + k * SL + SL);
       std::vector<qwen::Model*> L;
       for (uint32_t k = 0; k < NL; k++) L.push_back(k ? new qwen::Model(argv[1], m.cap, &m) : &m);
+      // Match the spec test sampler, with a distinct reproducible seed per lane.
+      if (argc > 7) {
+        for (uint32_t k = 0; k < NL; k++) {
+          L[k]->temp = atof(argv[7]);
+          L[k]->top_p = 0.95f;
+          L[k]->top_k = 20;
+          L[k]->sample_seed = 0x1234ABCDull + k;
+        }
+      }
       // reference: each lane alone, spec or plain
       std::vector<std::vector<uint32_t>> ref(NL);
       double solo_wall = 0;
@@ -1228,13 +1237,9 @@ int main(int argc, char** argv) {
       auto t1 = std::chrono::steady_clock::now();
       uint32_t tok = last.back();
       std::vector<uint32_t> out{tok};
-      double dec_ms = 0;
-      for (int i = 1; i < n; i++) {
-        double ms;
-        tok = m.step({tok}, &ms)[0];
-        dec_ms += ms;
-        out.push_back(tok);
-      }
+      qwen::SpecStats stats;
+      if (n > 1) m.plain_decode(tok, uint32_t(n - 1), [&](uint32_t t) { out.push_back(t); return true; }, &stats);
+      const double dec_ms = stats.verify_ms;
       auto t2 = std::chrono::steady_clock::now();
       for (auto t : out) printf("%u ", t);
       printf("\n");

@@ -172,12 +172,11 @@ void set_sampling(qwen::Model& m, const Req& q) {
   m.sample_seed = q.seed;
   m.stop_ids = q.stops;
   m.tol_off = q.flags & 8;
-  m.lk.set_prediction(q.prediction, (q.flags & 1024u) == 0);
 }
 
 // Bring m to a start of `prefix` without feeding: keep what it holds when that is a prefix, else resume
 // from a checkpoint, else start over. Returns the tokens kept (m.pos).
-uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix) {
+uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix, size_t df2_total = 0) {
   const size_t vcap = m.vis_reuse_cap;  // set_vision: keep nothing at or past an image that changed
   m.vis_reuse_cap = SIZE_MAX;
   size_t c = 0;
@@ -186,15 +185,21 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix) {
     // m holds a prefix of `prefix`
   } else if (!m.restore_ckpt(c)) {
     m.reset();
-  } else if (m.has_df2 && m.df2_synced && m.df2_ctx_pos >= m.pos) {
-    m.df2_ctx_pos = uint32_t(m.pos);  // the ring's positions below the checkpoint hold the same tokens (as generate())
+  } else if (m.has_df2) {
+    // A wrapped ring cannot be truncated like a positional target cache.
+    m.df2_synced &= m.df2_ctx_pos >= m.pos && (m.df2_ctx_pos == m.pos || m.df2_ctx_pos <= m.df2_cap);
+    m.df2_ctx_pos = m.pos;
+  }
+  if (df2_total && m.has_df2 && !m.df2_lane_ok()) {
+    if (!dankattn::qwen_pf::overwrite_ring(df2_total - m.pos, m.df2_window) && m.pos) m.reset();
+    m.df2_ctx_pos = m.pos;
   }
   return m.pos;
 }
 
 // Bring m to exactly `prefix` (optionally with MTP pass). Returns the tokens reused.
 uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st, bool with_mtp = false) {
-  const uint32_t reused = resume_to(m, prefix);
+  const uint32_t reused = resume_to(m, prefix, with_mtp ? prefix.size() : 0);
   if (with_mtp) m.mtp_pos = m.pos;
   if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), with_mtp, st);
   return reused;
@@ -261,12 +266,13 @@ static size_t row_stride(const qwen::Model& m) { return size_t(m.vocab) * sizeof
 // End a prefill with full logits for a slot, an admitted lane or the last interleaved chunk.
 // Logprobs alone must preserve the native prefill arithmetic. A mask or penalty instead
 // consumes an anchor row, matching the first verify row of the speculative path.
-static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint32_t>& suffix, qwen::SpecStats& st) {
+static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint32_t>& suffix, qwen::SpecStats& st,
+                           qwen::PleSlice* ple = nullptr) {
   if (observe_only(q)) {
-    m.feed(suffix, false, &st);
+    m.feed(suffix, false, &st, 0, ple);
     return m.last_feed_row * row_stride(m);
   }
-  if (suffix.size() > 1) m.feed({suffix.begin(), suffix.end() - 1}, false, &st);
+  if (suffix.size() > 1) m.feed({suffix.begin(), suffix.end() - 1}, false, &st, 0, ple);
   m.mtp_synced = m.df2_synced = false;
   double ms = 0;
   m.step({suffix.back()}, &ms);
@@ -398,6 +404,8 @@ struct Server {
     bool spec = false;  // admitted with the MTP pass: may run joint speculation rounds
     bool exact = false; // constrained / logprobs / penalties (EXACT_FLAGS)
     bool looped = false;
+    qwen::PleSlice ple;
+    bool skipped_df2 = false;
     size_t pf_next = SIZE_MAX;  // cursor into the immutable request prompt
     bool prefilling() const { return pf_next < q->ids.size(); }
     std::vector<uint32_t> acc;  // joint speculation: pairs awaiting the next accept call
@@ -664,6 +672,12 @@ struct Server {
     set_sampling(m, *q);
     qwen::SpecStats st;
     const std::vector<uint32_t> head(q->ids.begin(), q->ids.end() - 1);
+    r->exact = needs_full_sampler(*q);
+    m.lp_full = r->exact;  // exact lanes sample from whole logits rows (lm_head pruning stays off for them)
+    r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
+    const bool draft_ring = r->spec && m.has_df2;
+    const size_t limit = draft_ring ? dankattn::qwen_pf::fork_limit(uint32_t(q->ids.size()), true, true,
+                                                                   m.df2_window, qwen::Model::CKPT) : head.size();
     // what this lane can resume by itself: an exact extension, else its newest checkpoint inside the prefix
     const size_t c_own = common(m.history, head);
     const size_t own = c_own == m.history.size() ? c_own : m.ckpt_below(c_own);
@@ -674,24 +688,21 @@ struct Server {
     if (share_prefix) {
       auto consider = [&](qwen::Model& d) {
         if (&d == &m) return;
-        const size_t p = d.ckpt_below(std::min(head.size(), common_vis(d, *q)));
+        const size_t p = d.ckpt_below(std::min(limit, common_vis(d, *q)));
         if (p > dp) { dp = p; donor = &d; }
       };
       for (auto& l : lanes) consider(*l);
       for (auto& s : slots) consider(*s);
     }
-    if (donor && dp >= own + 1024) {
+    if (donor && dp >= own + qwen::Model::CKPT) {
       const auto tf = std::chrono::steady_clock::now();
-      m.fork_prefix(*donor, dp);
-      r->forked = uint32_t(dp);
+      r->forked = uint32_t(m.fork_prefix(*donor, dp));
       r->fork_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tf).count();
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
-    r->exact = needs_full_sampler(*q);
-    m.lp_full = r->exact;  // exact lanes sample from whole logits rows (lm_head pruning stays off for them)
-    r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
-    r->reused = resume_to(m, head);
+    r->reused = resume_to(m, head, draft_ring ? q->ids.size() : 0);
+    r->skipped_df2 = draft_ring && m.pos && !m.df2_lane_ok();
     const size_t rem = q->ids.size() - m.pos;
     // A cold long worker must also yield to newly arriving slot work.
     if (pf_dec_chunk > 0 && (any_decoding || (lending && m.cap > base_cap)) && rem > pf_dec_chunk) {
@@ -777,6 +788,40 @@ struct Server {
     pool_step(speculate);
     if (speculate) spec_step();
   }
+  // Several workers can be admitted together before any sibling has
+  // produced a checkpoint. Look again once, before launching PLE or
+  // encoding the first slice. Slots may be restoring asynchronously.
+  void refresh_lane_prefix(Run& r, qwen::Model& m) {
+    const size_t limit = dankattn::qwen_pf::fork_limit(uint32_t(r.q->ids.size()), r.spec,
+                                                        m.has_df2, m.df2_window, qwen::MP);
+    const size_t minimum = r.pf_next + qwen::Model::CKPT;
+    if (limit < minimum) return;
+    qwen::Model* donor = nullptr;
+    size_t best = 0;
+    for (auto& lane : lanes) {
+      if (lane.get() == &m || lane->pos < minimum) continue;
+      const size_t shared = std::min(limit, common_vis(*lane, *r.q));
+      for (const auto& ck : lane->ckpts) {
+        if (ck.pos >= minimum && ck.pos > best && ck.pos <= shared && ck.pos <= lane->pos &&
+            ck.pos % qwen::MP == 0) {
+          best = ck.pos;
+          donor = lane.get();
+        }
+      }
+    }
+    if (!donor) return;
+    const auto start = std::chrono::steady_clock::now();
+    const size_t copied = m.fork_prefix(*donor, best);
+    if (!copied) return;
+    r.fork_ms += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
+    r.pf_next = r.reused = r.forked = uint32_t(copied);
+    if (r.spec) {
+      // fork_prefix copies target state only for DF2. As with PF_TRIM,
+      // cancellation before completion must invalidate this partial ring.
+      m.mtp_pos = m.pos;
+      r.skipped_df2 = true;
+    }
+  }
   // Avoid a long prefill dispatch between every pair of foreground tokens.
   // Give a cold worker a bounded share even during an unbroken reply.
   uint32_t decode_turns = 0;
@@ -786,6 +831,8 @@ struct Server {
       if (!(*p)->prefilling()) continue;
       // Don't make a cancelled worker wait for another long prefill.
       if ((*p)->q->cancel) {
+        // A later short continuation could expose holes in the draft ring.
+        if ((*p)->skipped_df2) lanes[(*p)->lane]->reset();
         finish_run(**p);
         runs.erase(p);
         return;
@@ -802,6 +849,9 @@ struct Server {
       lim = std::min(lim, in_slot ? 512u : 1024u);
     }
     decode_turns = 0;
+    qwen::Model& m = *lanes[r.lane];
+    static const bool refresh = dankattn::env_b("DANKATTN_PF_REFORK", false);
+    if (refresh && share_prefix && r.pf_next == r.reused) refresh_lane_prefix(r, m);
     // The exact masked sampler consumes its last anchor as a single, separate step.
     const bool anchor = r.exact && !observe_only(*r.q);
     const uint32_t total = uint32_t(r.q->ids.size()) - uint32_t(anchor);
@@ -811,15 +861,16 @@ struct Server {
     if (match && anchor && end == total) end++;
     std::vector<uint32_t> chunk(r.q->ids.begin() + r.pf_next, r.q->ids.begin() + end);
     r.pf_next = end;
-    qwen::Model& m = *lanes[r.lane];
     // Preserve the canonical dense kernel on every slice of the tile.
     // This hint belongs only to this prefill, including all early returns.
     m.unsplit_rows = match ? slice.full_rows : 0;
     struct Restore { qwen::Model& m; ~Restore() { m.unsplit_rows = 0; } } restore{m};
     set_sampling(m, *r.q);
     qwen::SpecStats st;
+    static const bool ahead = dankattn::env_b("DANKATTN_PF_AHEAD", false);
+    auto* ple = ahead && match && m.ngram ? &r.ple : nullptr;
     if (r.exact && !r.prefilling()) {
-      const size_t off = prefill_full(m, *r.q, chunk, st);
+      const size_t off = prefill_full(m, *r.q, chunk, st, ple);
       r.pre_ms += float(st.prefill_ms);
       if (!exact_sample_and_emit(r, off)) {
         finish_run(r);
@@ -827,7 +878,18 @@ struct Server {
       }
       return;
     }
-    const uint32_t last = m.feed(chunk, r.spec, &st);
+    static const bool trim = dankattn::env_b("DANKATTN_PF_TRIM", false);
+    const size_t remaining = trim ? r.q->ids.size() - end : 0;
+    if (r.spec && m.has_df2 && dankattn::qwen_pf::overwrite_ring(remaining, m.df2_window))
+      r.skipped_df2 = true;
+    std::span<const uint32_t> next;
+    if (ple && end < total) {
+      const auto prediction = dankattn::qwen_pf::slice(uint32_t(end), total, lim, qwen::MP, r.reused);
+      if (prediction.rows >= 64 && chunk.size() >= 64)
+        next = {r.q->ids.data() + end, prediction.rows};
+    }
+    const uint32_t last = m.feed(chunk, r.spec, &st, remaining, ple, next);
+    if (r.skipped_df2 && r.prefilling()) m.df2_synced = false;
     r.pre_ms += float(st.prefill_ms);
     if (!r.prefilling()) {
       r.x = last;
@@ -1020,6 +1082,9 @@ struct Server {
     // pixels and embeddings live for this request only (positions stay with the conversation)
     struct VisDone { qwen::Model& m; ~VisDone() { if (m.vis_ms > 0) fprintf(stderr, "dankattn: vision tower %.1f ms\n", m.vis_ms); m.vis_release(); } } vis_done{m};
     set_sampling(m, q);
+    // Only slot generation probes the lookup index. Lane prefill can
+    // reapply sampling settings dozens of times for the same request.
+    m.lk.reset_request();
     qwen::SpecStats st;
     const auto t0 = std::chrono::steady_clock::now();
     Think th(q);
@@ -1040,6 +1105,8 @@ struct Server {
     try {
     // Closing a thinking block is a committed token sequence, outside the draft.
     if (needs_full_sampler(q) && !(q.flags & 4u) && exact_spec && (q.flags & 1) && m.has_df2) {
+      // Masked speculation can probe before the first output callback.
+      if (!q.prediction.empty()) m.lk.set_prediction(q.prediction, (q.flags & 1024u) == 0);
       ServeHook hook(inbox_state(), q, m);
       m.exact_hook = &hook;
       const uint32_t n = m.generate(q.ids, max_new, true, [&](uint32_t t) {
@@ -1068,12 +1135,20 @@ struct Server {
       end(q, st.reused, n, n, 0, float(st.prefill_ms), wall, length);
       return false;
     }
+    // generate() can clear the lookup on reset or checkpoint restore.
+    // Its first ordinary output precedes draft selection. Install the
+    // prediction there, retaining the learned cursor across continuations.
+    auto ensure_prediction = [&]() {
+      if (!q.prediction.empty() && (q.flags & 1) && !m.lk.has_prediction())
+        m.lk.set_prediction(q.prediction, (q.flags & 1024u) == 0);
+    };
     auto cb1 = [&](uint32_t t) {
       say(t);
       said.push_back(t);
       if (q.cancel || dankattn::sched::is_stop_token(m.eos, q, t)) return false;
       if (th.spent(t)) { spent = true; return false; }
       if (guard.push(t, loop_guard_lim)) { looped = true; return false; }
+      ensure_prediction();
       return true;
     };
     // while lanes run, the yield hook may ask generate() to stop at a round boundary (handoff_now): the request then
@@ -1114,6 +1189,7 @@ struct Server {
         say(t);
         if (q.cancel || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end()) return false;
         if (guard.push(t, loop_guard_lim)) { looped = true; return false; }
+        ensure_prediction();
         return true;
       }, &st2);
       st.rounds += st2.rounds;

@@ -852,17 +852,24 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
       }
     }
   }
-  // partials: [row][h][split] -> (m, l, acc[hd])
+  // Same SMAX * (HD + 2) floats per head in either layout.
   for (int r = 0; r < 2; r++) {
     const uint hh = m0 + 8 * r;
     if (hh >= G) continue;
+#ifdef ATTN_PLANAR
+    device float* meta = part + (size_t(row) * a.nh + kvh * G + hh) * SMAX * (HD + 2);
+    if (sg == 0 && n0 == 0) { meta[sp] = m[r]; meta[SMAX + sp] = lsum[r]; }
+    device float* values = meta + 2 * SMAX + sp * HD;
+#else
     device float* pp = part + ((size_t(row) * a.nh + kvh * G + hh) * SMAX + sp) * (HD + 2);
     if (sg == 0 && n0 == 0) { pp[0] = m[r]; pp[1] = lsum[r]; }
+    device float* values = pp + 2;
+#endif
     for (int i = 0; i < 16; i++) {
       if (((i >> 2) & 1) != r) continue;
       const uint dn = n0 + (i & 3) + 16 * (i >> 3);
-      pp[2 + sg * 64 + dn] = o0[i];
-      pp[2 + sg * 64 + 32 + dn] = o1[i];
+      values[sg * 64 + dn] = o0[i];
+      values[sg * 64 + 32 + dn] = o1[i];
     }
   }
 }
@@ -879,6 +886,23 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
   const uint S = nsplits(ntok, a.skeys);
   device const float* pp = part + (size_t(row) * a.nh + h) * SMAX * (a.hd + 2);
+#ifdef ATTN_PLANAR
+  // One split per lane (S <= 32). Each SIMD group reads two contiguous
+  // headers, then broadcasts each scale and denominator in split order.
+  const ushort lane = t & 31;
+  const float mx = lane < S ? pp[lane] : -INFINITY;
+  const float den = lane < S ? pp[SMAX + lane] : 0.0f;
+  const float c = exp(mx - simd_max(mx));
+  device const float* values = pp + 2 * SMAX + t;
+  float L = 0.0f, o = 0.0f;
+#pragma clang loop unroll_count(4)
+  for (uint s = 0; s < S; s++) {
+    const float v = values[s * 256];
+    const float scale = simd_shuffle(c, ushort(s));
+    L += simd_shuffle(den, ushort(s)) * scale;
+    o += v * scale;
+  }
+#else
   float M_ = -INFINITY;
   for (uint s = 0; s < S; s++) M_ = max(M_, pp[s * (a.hd + 2)]);
   float L = 0.0f, o = 0.0f;
@@ -887,6 +911,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
     L += pp[s * (a.hd + 2) + 1] * c;
     o += pp[s * (a.hd + 2) + 2 + t] * c;
   }
+#endif
   o = o / L * sigm(gate[row * a.nh * a.hd + h * a.hd + t]);
   of[frag_off(a.row0 + row, h * a.hd + t, a.nh * a.hd)] = act_t(o);
 }
@@ -897,6 +922,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
 kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                              device act_t* of [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
+                             constant uint& pf_fast [[buffer(6)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -968,7 +994,11 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
     for (int i = 0; i < 16; i++) Sp[sg][i][l] = cs[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s[16];
-    for (int i = 0; i < 16; i++) {
+    // The first query can see the entire tile. Unaligned p0 can leave two boundary tiles.
+    if (pf_fast && j0 + TT <= a.p0 + q0 + 1u) {
+      for (int i = 0; i < 16; i++)
+        s[i] = (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale;
+    } else for (int i = 0; i < 16; i++) {
       const uint r = (i >> 2) & 1;
       const uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
       s[i] = (j <= row_pos[r] && j < j_end) ? (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale : -INFINITY;
@@ -1046,6 +1076,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                              device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
                              device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                             constant uint& pf_fast [[buffer(8)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1096,7 +1127,13 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
   for (uint j0 = 0; j0 < ntok; j0 += TT) {
     for (int i = 0; i < 16; i++) cs[i] = 0.0f;
     uint tv[8];
-    for (int hh = 0; hh < 2; hh++)
+    // n0 and j0 are multiples of four. One selected block supplies four V addresses.
+    if (pf_fast && r4 && !all && j0 + TT <= nb_tok) {
+      for (int hh = 0; hh < 2; hh++) {
+        const uint base = sel[sel_row + ((j0 + n0 + 16 * hh) >> 2)] << 2;
+        for (int e = 0; e < 4; e++) tv[hh * 4 + e] = base + e;
+      }
+    } else for (int hh = 0; hh < 2; hh++)
       for (int e = 0; e < 4; e++) {
         const uint j = j0 + n0 + e + 16 * hh;
         tv[hh * 4 + e] = j < ntok ? tokof(j) : 0xFFFFFFFFu;
@@ -1221,6 +1258,49 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
   }
 }
 
+// Partition the sorted QSA lists at sampled keys from row zero. Each lane merges
+// a disjoint key interval, so equal keys stay together. The sum of input ranks
+// reserves enough space even without duplicates. Compact in lane order to keep
+// exactly the serial tile boundaries and FP32 softmax order. SG 0 borrows the
+// unused score buffer for two Rows*512 uint arrays until the metadata barrier.
+template <int Rows>
+static inline uint pf_merge_blocks(device const uint* sel, device const uint* nsel,
+                                   uint row, uint stride, ushort lane, threadgroup uint* scratch) {
+  uint idx[Rows], end[Rows];
+  const uint pivot = sel[size_t(row) * stride + (uint(lane) * nsel[row] / 32u)];
+  uint start = 0;
+  for (int r = 0; r < Rows; r++) {
+    uint lo = 0, hi = nsel[row + r];
+    while (lo < hi) {
+      const uint mid = (lo + hi) >> 1;
+      if (sel[size_t(row + r) * stride + mid] < pivot) lo = mid + 1;
+      else hi = mid;
+    }
+    idx[r] = lane == 0 ? 0u : lo;
+    const uint next = simd_shuffle_down(idx[r], 1);
+    end[r] = lane == 31 ? nsel[row + r] : next;
+    start += idx[r];
+  }
+  uint count = 0;
+  for (;;) {
+    uint key = 0xFFFFFFFFu, v[Rows];
+    for (int r = 0; r < Rows; r++) {
+      v[r] = idx[r] < end[r] ? sel[size_t(row + r) * stride + idx[r]] : 0xFFFFFFFFu;
+      key = min(key, v[r]);
+    }
+    if (key == 0xFFFFFFFFu) break;
+    uint mask = 0;
+    for (int r = 0; r < Rows; r++) {
+      if (v[r] == key) { mask |= 1u << r; idx[r]++; }
+    }
+    scratch[start + count++] = (key << Rows) | mask;
+  }
+  const uint offset = simd_prefix_exclusive_sum(count);
+  for (uint i = 0; i < count; i++) scratch[Rows * 512 + offset + i] = scratch[start + i];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  return simd_sum(count);
+}
+
 // 2-row batched sparse prefill attention for M > MAXM, G <= 8, hd == 256, ratio == 4, budget/ratio <= 512.
 // Packs 2 adjacent query rows (2 x G <= 16 heads) into one 16x32 NAX tile so tiles are 100% full,
 // merging their sorted QSA block lists into a union with a 2-bit per-token validity mask.
@@ -1228,6 +1308,7 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
                               device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                               device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
                               device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                              constant uint& pf_fast [[buffer(8)]],
                               uint2 g [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1247,20 +1328,32 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
   const bool both_all = all0 && all1;
   uint nu = 0u, n_utail = 0u;
   if (!both_all) {
+    uint u = 0u;
+    // Mixed dense/sparse groups and short final groups retain the serial merge.
+    const bool parallel = pf_fast && !all0 && !all1 && nsel[row0] > 0u;
+    if (sg == 0 && parallel) {
+      threadgroup uint* scratch = (threadgroup uint*)Sp;
+      u = pf_merge_blocks<2>(sel, nsel, row0, k, l, scratch);
+      threadgroup const uint* blocks = scratch + 1024;
+      for (uint i = l; i < u; i += 32u) ublk[i] = blocks[i];
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (sg == 0 && l == 0) {
-      const uint nb0 = all0 ? ((pos0 + 1u) >> 2) : nsel[row0];
-      const uint nb1 = !has1 ? 0u : (all1 ? ((pos1 + 1u) >> 2) : nsel[row1]);
-      const size_t sr0 = size_t(row0) * k, sr1 = size_t(row1) * k;
-      uint i0 = 0u, i1 = 0u, u = 0u;
-      while (i0 < nb0 && i1 < nb1) {
-        const uint b0 = all0 ? i0 : sel[sr0 + i0];
-        const uint b1 = all1 ? i1 : sel[sr1 + i1];
-        if (b0 < b1) { ublk[u++] = (b0 << 2) | 1u; i0++; }
-        else if (b1 < b0) { ublk[u++] = (b1 << 2) | 2u; i1++; }
-        else { ublk[u++] = (b0 << 2) | 3u; i0++; i1++; }
+      if (!parallel) {
+        const uint nb0 = all0 ? ((pos0 + 1u) >> 2) : nsel[row0];
+        const uint nb1 = !has1 ? 0u : (all1 ? ((pos1 + 1u) >> 2) : nsel[row1]);
+        const size_t sr0 = size_t(row0) * k, sr1 = size_t(row1) * k;
+        uint i0 = 0u, i1 = 0u;
+        while (i0 < nb0 && i1 < nb1) {
+          const uint b0 = all0 ? i0 : sel[sr0 + i0];
+          const uint b1 = all1 ? i1 : sel[sr1 + i1];
+          if (b0 < b1) { ublk[u++] = (b0 << 2) | 1u; i0++; }
+          else if (b1 < b0) { ublk[u++] = (b1 << 2) | 2u; i1++; }
+          else { ublk[u++] = (b0 << 2) | 3u; i0++; i1++; }
+        }
+        while (i0 < nb0) { const uint b0 = all0 ? i0 : sel[sr0 + i0]; ublk[u++] = (b0 << 2) | 1u; i0++; }
+        while (i1 < nb1) { const uint b1 = all1 ? i1 : sel[sr1 + i1]; ublk[u++] = (b1 << 2) | 2u; i1++; }
       }
-      while (i0 < nb0) { const uint b0 = all0 ? i0 : sel[sr0 + i0]; ublk[u++] = (b0 << 2) | 1u; i0++; }
-      while (i1 < nb1) { const uint b1 = all1 ? i1 : sel[sr1 + i1]; ublk[u++] = (b1 << 2) | 2u; i1++; }
       const uint tail0_0 = (pos0 + 1u) & ~3u;
       const uint tail0_1 = (pos1 + 1u) & ~3u;
       uint nt = 0u;
@@ -1470,6 +1563,7 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
                                  device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                                  device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
                                  device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                                 constant uint& pf_fast [[buffer(8)]],
                                  uint2 g [[threadgroup_position_in_grid]],
                                  ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1505,30 +1599,45 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
   const bool all4 = all_r[0] && all_r[1] && all_r[2] && all_r[3];
   uint nu = 0u, n_utail = 0u;
   if (!all4) {
-    if (tid == 0u) {
-      uint nb[4], idx[4] = {0u, 0u, 0u, 0u};
-      size_t sr[4];
-      for (int r = 0; r < 4; r++) {
-        nb[r] = !has[r] ? 0u : (all_r[r] ? ((pos[r] + 1u) >> 2) : nsel[row0 + r]);
-        sr[r] = size_t(row0 + r) * k;
+    uint u = 0u;
+    // Mixed dense/sparse groups and short final groups retain the serial merge.
+    const bool parallel = pf_fast && !all_r[0] && !all_r[1] && !all_r[2] && !all_r[3] && nsel[row0] > 0u;
+    if (sg == 0 && parallel) {
+      threadgroup uint* scratch = (threadgroup uint*)Sp;
+      u = pf_merge_blocks<4>(sel, nsel, row0, k, l, scratch);
+      threadgroup const uint* blocks = scratch + 2048;
+      for (uint i = l; i < u; i += 32u) ublk_id[i] = ushort(blocks[i] >> 4);
+      for (uint i = 2u * l; i < u; i += 64u) {
+        const uint high = i + 1u < u ? blocks[i + 1u] << 4 : 0u;
+        ublk_msk[i >> 1] = uchar((blocks[i] & 15u) | high);
       }
-      uint u = 0u;
-      for (;;) {
-        uint mn = 0xFFFFFFFFu;
-        uint bv[4];
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg == 0 && l == 0) {
+      if (!parallel) {
+        uint nb[4], idx[4] = {0u, 0u, 0u, 0u};
+        size_t sr[4];
         for (int r = 0; r < 4; r++) {
-          bv[r] = (idx[r] < nb[r]) ? (all_r[r] ? idx[r] : sel[sr[r] + idx[r]]) : 0xFFFFFFFFu;
-          if (bv[r] < mn) mn = bv[r];
+          nb[r] = !has[r] ? 0u : (all_r[r] ? ((pos[r] + 1u) >> 2) : nsel[row0 + r]);
+          sr[r] = size_t(row0 + r) * k;
         }
-        if (mn == 0xFFFFFFFFu) break;
-        uint msk = 0u;
-        for (int r = 0; r < 4; r++) {
-          if (bv[r] == mn) { msk |= (1u << r); idx[r]++; }
+        for (;;) {
+          uint mn = 0xFFFFFFFFu;
+          uint bv[4];
+          for (int r = 0; r < 4; r++) {
+            bv[r] = (idx[r] < nb[r]) ? (all_r[r] ? idx[r] : sel[sr[r] + idx[r]]) : 0xFFFFFFFFu;
+            if (bv[r] < mn) mn = bv[r];
+          }
+          if (mn == 0xFFFFFFFFu) break;
+          uint msk = 0u;
+          for (int r = 0; r < 4; r++) {
+            if (bv[r] == mn) { msk |= (1u << r); idx[r]++; }
+          }
+          ublk_id[u] = ushort(mn);
+          if ((u & 1u) == 0u) ublk_msk[u >> 1] = uchar(msk);
+          else ublk_msk[u >> 1] |= uchar(msk << 4);
+          u++;
         }
-        ublk_id[u] = ushort(mn);
-        if ((u & 1u) == 0u) ublk_msk[u >> 1] = uchar(msk);
-        else ublk_msk[u >> 1] |= uchar(msk << 4);
-        u++;
       }
       const uint tail0_0 = (pos[0] + 1u) & ~3u;
       const uint b_start = tail0_0 >> 2;
