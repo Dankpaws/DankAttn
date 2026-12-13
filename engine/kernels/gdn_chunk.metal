@@ -42,6 +42,7 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
                          device bfloat* g_p [[buffer(9)]],
                          device float* g_gc [[buffer(10)]],
                          constant GdnArgs& a [[buffer(11)]],
+                         constant uint& pf_fast [[buffer(12)]],
                          uint2 g [[threadgroup_position_in_grid]],
                          ushort t [[thread_index_in_threadgroup]],
                          ushort sg [[simdgroup_index_in_threadgroup]],
@@ -213,7 +214,36 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
   // 2. Overlap! sg 0 runs forward substitution T = (I + M)^-1 with simdgroup_barrier (0 TG barriers!),
   //    while sg 1 concurrently runs the V sliding-window conv + silu (float4 loads) into Q_s!
   if (sg == 0u) {
-    for (uint i = 1u; i < L; i++) {
+    if (pf_fast) {
+      // Lane l owns column l throughout the solve. Four rows share the same
+      // T[m][l] load. Finish the diagonal block in registers, in the original
+      // increasing-m FMA order. Padded rows of M are zero and C is a multiple of four.
+      for (uint i = 0; i < L; i += 4u) {
+        if (l >= i + 4u) continue;
+        float4 sums = float4(0.0f);
+        for (uint m = l; m < i; m++) {
+          const float4 coeff = float4(M_s[i][m], M_s[i+1][m], M_s[i+2][m], M_s[i+3][m]);
+          sums = fma(coeff, float4(T_s[m][l]), sums);
+        }
+        const float t0 = l < i ? -sums.x : float(l == i);
+        if (l <= i) {
+          sums.y = fma(M_s[i+1][i], t0, sums.y);
+          sums.z = fma(M_s[i+2][i], t0, sums.z);
+          sums.w = fma(M_s[i+3][i], t0, sums.w);
+        }
+        const float t1 = l < i+1 ? -sums.y : float(l == i+1);
+        if (l <= i+1) {
+          sums.z = fma(M_s[i+2][i+1], t1, sums.z);
+          sums.w = fma(M_s[i+3][i+1], t1, sums.w);
+        }
+        const float t2 = l < i+2 ? -sums.z : float(l == i+2);
+        if (l <= i+2) sums.w = fma(M_s[i+3][i+2], t2, sums.w);
+        T_s[i][l] = t0;
+        T_s[i+1][l] = t1;
+        T_s[i+2][l] = t2;
+        T_s[i+3][l] = l < i+3 ? -sums.w : 1.0f;
+      }
+    } else for (uint i = 1u; i < L; i++) {
       if (l < i) {
         float s = 0.0f;
         for (uint m = l; m < i; m++) s = fma(M_s[i][m], T_s[m][l], s);
@@ -245,25 +275,33 @@ kernel void gdn_chunk_wy(device const float* y [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Scale T_s columns: Tb[i][j] = T_s[i][j] * beta[j], and Tbg[i][j] = Tb[i][j] * exp(G_j)
-  // Reuse M_s for Tbg and T_s for Tb! (Uses precomputed eg_s[j] — zero exp calls!)
-  for (uint idx = t; idx < C * C; idx += 64u) {
-    const uint i = idx >> 5, j = idx & 31u;
-    const float tb = (j <= i && i < L) ? (T_s[i][j] * beta_s[j]) : 0.0f;
-    T_s[i][j] = tb;
-    M_s[i][j] = tb * eg_s[j];
+  if (!pf_fast) {
+    // Scale T_s columns: Tb[i][j] = T_s[i][j] * beta[j], and Tbg[i][j] = Tb[i][j] * exp(G_j)
+    // Reuse M_s for Tbg and T_s for Tb! (Uses precomputed eg_s[j] — zero exp calls!)
+    for (uint idx = t; idx < C * C; idx += 64u) {
+      const uint i = idx >> 5, j = idx & 31u;
+      const float tb = (j <= i && i < L) ? (T_s[i][j] * beta_s[j]) : 0.0f;
+      T_s[i][j] = tb;
+      M_s[i][j] = tb * eg_s[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // 3. NAX matmul2d: W = M_s @ K_s and U = T_s @ V_s (each SG handles 16 rows x 128 dims = 4 tiles of 32 dims)
-  // Load xa_w = M_s[sg_row0..+16][0..31] and xa_u = T_s[sg_row0..+16][0..31] once!
+  // Scale directly into the operands on the fast path, avoiding two shared writes and a barrier.
   auto xa_w = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto xa_u = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   for (int i = 0; i < 16; i++) {
     const uint rr = sg_row0 + m0 + 8u * ((i >> 2) & 1);
     const uint kk = n0 + (i & 3) + 16u * (i >> 3);
-    xa_w[i] = bfloat(M_s[rr][kk]);
-    xa_u[i] = bfloat(T_s[rr][kk]);
+    if (pf_fast) {
+      const float tb = (kk <= rr && rr < L) ? T_s[rr][kk] * beta_s[kk] : 0.0f;
+      xa_w[i] = bfloat(tb * eg_s[kk]);
+      xa_u[i] = bfloat(tb);
+    } else {
+      xa_w[i] = bfloat(M_s[rr][kk]);
+      xa_u[i] = bfloat(T_s[rr][kk]);
+    }
   }
   for (uint db = 0u; db < 4u; db++) {
     const uint dk0 = db * 32u;

@@ -1,9 +1,65 @@
+#include "core/prefill_rope.h"
+#include <cstring>
 #include "core/qwen_prefill.h"
+#include "prompt_window.h"
 #include <cassert>
 #include <cstdio>
 
 int main() {
   using namespace dankattn::qwen_pf;
+  // Reverse worker order so a cross-range dependency cannot pass by accident.
+  for (uint32_t p0 : {0u, 3u, 131071u}) for (uint32_t ratio : {1u, 4u, 64u}) {
+    constexpr uint32_t rows = 137, rot = 64;
+    constexpr double theta = 1e7;
+    auto inv = rope_freq(theta, rot);
+    std::vector<float> tok(2 * rows * rot), blk(tok.size());
+    for (int b = 128; b >= 0; b -= 32)
+      rope_range(inv.data(), rot, ratio, p0, rows, b, std::min(rows, uint32_t(b + 32)), tok.data(), blk.data());
+    for (uint32_t r = 0; r < rows; ++r) for (uint32_t j = 0; j < rot; ++j) {
+      const double f = 1.0 / std::pow(theta, double(2 * (j % (rot / 2))) / double(rot));
+      auto check = [](float a, float b) { assert(std::memcmp(&a, &b, sizeof(float)) == 0); };
+      const double a = double(p0 + r) * f, b = double((p0 + r) / ratio * ratio) * f;
+      check(tok[r * rot + j], float(std::cos(a)));
+      check(tok[(rows + r) * rot + j], float(std::sin(a)));
+      check(blk[2 * r * rot + j], float(std::cos(b)));
+      check(blk[(2 * r + 1) * rot + j], float(std::sin(b)));
+    }
+  }
+  static_assert(need_last(0, true, true) && need_last(1, true, false));
+  static_assert(!need_last(1, true, true) && !need_last(1, false, false));
+  static_assert(!overwrite_ring(2047, 2048) && overwrite_ring(2048, 2048));
+  // Admission uses checkpoint spacing, including a final one-token anchor.
+  static_assert(fork_limit(3071, true, true, 2048, 1024) == 0);
+  static_assert(fork_limit(3072, true, true, 2048, 1024) == 1024);
+  static_assert(fork_limit(4095, true, true, 2048, 1024) == 1024);
+  static_assert(fork_limit(4096, false, false, 0, 2048) == 2048);
+  static_assert(fork_limit(4097, false, false, 0, 2048) == 4096);
+  static_assert(fork_limit(8192, true, false, 2048, 2048) == 0);
+  static_assert(fork_limit(8192, true, true, 0, 2048) == 0);
+  static_assert(fork_limit(4095, true, true, 2048, 2048) == 0);
+  static_assert(fork_limit(4096, true, true, 2048, 2048) == 2048);
+  for (unsigned n = 1; n < 500; ++n) {
+    unsigned full[73] = {}, trimmed[73] = {};
+    for (unsigned i = 0; i < n;) {
+      unsigned end = std::min(n, i + 1 + (i + n) % 111);
+      bool skip = overwrite_ring(n - end, 73);
+      for (; i < end; ++i) {
+        full[(i + 57) % 73] = i + 1;
+        if (!skip) trimmed[(i + 57) % 73] = i + 1;
+      }
+    }
+    assert(std::equal(full, full + 73, trimmed));
+  }
+  // A private slice fetch must hash the same tokens as the synchronous
+  // gather after the current slice has been appended, including EOS.
+  std::vector<uint32_t> history{13, 17, 19}, current(64, 42), next(129, 7);
+  current[62] = 0;
+  history.insert(history.end(), current.begin(), current.end());
+  for (unsigned order = 2; order <= 8; ++order) {
+    auto staged = dankattn::prompt_window(current, next.data(), next.size(), order);
+    assert(staged == dankattn::prompt_window(history, next.data(), next.size(), order));
+    assert(staged.size() == next.size() + order - 1);
+  }
   // Two actual failures: a five-token decode tail, and a 293-row prefill
   // that incorrectly dropped below the dense matmul cutoff of 512.
   static_assert(slice(1024, 2053, 1024, 4096).rows >= 64);

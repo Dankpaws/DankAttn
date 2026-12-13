@@ -91,7 +91,7 @@ check_cpp() {
   trap - EXIT
   return "$rc"
 }
-for t in tests/pcache_dir.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp; do
+for t in tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp; do
   run_step "$t" check_cpp "$t"
 done
 
