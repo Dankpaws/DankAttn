@@ -36,5 +36,33 @@ int main() {
     if (a.fits_lane(q.ids.size(), cap, 0))
       assert(plan::make(q, cap).output >= a.output);
   }
+  auto loan = plan::loan(1048576, 32768, 8);
+  assert(loan.count == 3 && loan.limit == 249856);
+  assert(!plan::loan(131072, 32768, 8).count);
+  assert(!plan::loan(1048576, 16384, 8).count);
+  assert(!plan::loan(1048576, 262144, 8).count);
+  assert(!plan::loan(1048576, 32768, 0).count);
+  assert(!plan::loan(1048575, 32768, 8).count);
+  assert(plan::loan(262144, 32768, 2).count == 2);
+  q.ids.resize(16000);
+  q.max_new = 32768;
+  assert(!plan::make(q, 1048576).fits_lane(q.ids.size(), 32768, 2048));
+  assert(plan::make(q, 1048576).fits_lane(q.ids.size(), loan.limit, 2048));
+  assert(loan.fits_slot(q));
+  q.ids.resize(216099);
+  assert(loan.fits_slot(q));
+  assert(plan::make(q, 1048576).fits_lane(q.ids.size(), loan.limit, 2048));
+  q.ids.resize(loan.limit - q.max_new - plan::reserve);
+  assert(loan.fits_slot(q));
+  ++q.max_new;
+  assert(!loan.fits_slot(q));
+  q.max_new = UINT32_MAX;
+  assert(!loan.fits_slot(q));
+  for (uint32_t cap = 262144; cap <= 1048576; cap += 4096) {
+    auto a = plan::loan(cap, 32768, 8);
+    assert(a.count == 3 && a.limit % 4096 == 0);
+    assert(a.limit + 64 + a.count * a.limit * 17 / 16 <= cap);
+    assert(a.limit + 64 + (a.limit + 512) * a.count <= cap);
+  }
   puts("ALL QWEN PLAN TESTS PASSED");
 }

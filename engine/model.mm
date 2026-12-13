@@ -265,7 +265,7 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool
   }
 }
 
-Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share) : dir(pack_dir), cap(capacity) {
+Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share, bool pool_storage) : dir(pack_dir), cap(capacity) {
   if (share) C = share->C;
   C.made.clear();
   const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
@@ -400,6 +400,26 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     r.b = mtl::checked_file(files, [t[@"file"] unsignedIntValue], r.off, r.bytes, name);
     return r;
   };
+  const bool ultra = [dname isEqualToString:@"Apple M5 Ultra"];
+  const bool qsa_shape = ratio == 4 && budget == 2048 && inh == 4 && ihd == 128;
+  const bool prime_layout = ultra && qsa_shape && act_fp16 && H == 2048 && HC == 4 && VMAX == 16;
+  heap_kv = pool_storage && !share && mtl4 && mtl4->enabled && !want_state_rs &&
+            kv8 && fused_layout && prime_layout && nkv == 2 && hd == 256;
+  auto cache_buffer = [&](size_t bytes) -> id<MTLBuffer> {
+    if (!heap_kv) return C.buf(bytes);
+    auto heap = C.heap(bytes);
+    auto b = [heap newBufferWithLength:bytes options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked)
+                                  offset:0];
+    if (!b) mtl::die("pool cache placement");
+    mtl4->add_heap(heap);
+    return b;
+  };
+  auto attention_cache = [&](Layer& l) {
+    l.Kc = cache_buffer(kv_bytes(cap));
+    l.Vc = cache_buffer(kv_bytes(cap));
+    l.rawk = cache_buffer(size_t(cap) * ihd * 2);
+    l.bk = cache_buffer(size_t(cap / ratio + 128) * ihd * 4);  // score tiles read whole groups
+  };
   NSArray* lt = cfg[@"layer_types"];
   L.resize(nL);
   for (uint32_t i = 0; i < nL; i++) {
@@ -419,10 +439,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       l.k_norm = raw(d + ".attn.k_norm");
       l.iq_norm = raw(d + ".attn.indexer.q_layernorm");
       l.ik_norm = raw(d + ".attn.indexer.k_layernorm");
-      l.Kc = C.buf(kv_bytes(cap));
-      l.Vc = C.buf(kv_bytes(cap));
-      l.rawk = C.buf(size_t(cap) * ihd * 2);
-      l.bk = C.buf(size_t(cap / ratio + 128) * ihd * 4);  // +128: score tiles read whole 32-block groups
+      attention_cache(l);
     } else {
       l.in = lin(d + ".gdn.in");
       l.out = lin(d + ".gdn.out");
@@ -476,10 +493,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     l.k_norm = raw("MTP.attn.k_norm");
     l.iq_norm = raw("MTP.attn.indexer.q_layernorm");
     l.ik_norm = raw("MTP.attn.indexer.k_layernorm");
-    l.Kc = C.buf(kv_bytes(cap));
-    l.Vc = C.buf(kv_bytes(cap));
-    l.rawk = C.buf(size_t(cap) * ihd * 2);
-    l.bk = C.buf(size_t(cap / ratio + 128) * ihd * 4);  // +128: score tiles read whole 32-block groups
+    attention_cache(l);
     l.moe_in = lin("MTP.moe.in");
     l.moe_sdown = lin("MTP.moe.sdown");
     l.moe_gu = lin("MTP.moe.gu", topk);
@@ -719,8 +733,6 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_qsa = C.pipe(at, "qsa_select");
   k_qsa_scores = C.pipe(at, "qsa_scores");
   // Only default on for measured devices. All policy is fixed at load time.
-  const bool ultra = [dname isEqualToString:@"Apple M5 Ultra"];
-  const bool qsa_shape = ratio == 4 && budget == 2048 && inh == 4 && ihd == 128;
   if (qsa_shape) {
     const int threshold = (ultra || [dname isEqualToString:@"Apple M5"]) ? dankattn::qsa::min_blocks : 0;
     qsa_compact_nb = uint32_t(std::max(0, dankattn::env_i("DANKATTN_QSA_COMPACT_NB", threshold)));
@@ -1004,8 +1016,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         df2_softcap = [dc[@"final_logit_softcapping"] floatValue];
       df2_has_sel = dc[@"has_selector"] && [dc[@"has_selector"] boolValue] &&
                     !(getenv("DANKATTN_DF2_NO_SEL") && atoi(getenv("DANKATTN_DF2_NO_SEL")) != 0);
-      const bool lane_defaults = ultra && qsa_shape && act_fp16 && H == 2048 && HC == 4 &&
-                                 df2_has_sel && df2_block == 8 && df2_nL == 5 && VMAX == 16;
+      const bool lane_defaults = prime_layout && df2_has_sel && df2_block == 8 && df2_nL == 5;
       lane_df2_batch = dankattn::env_b("DANKATTN_LANE_DF2_BATCH", lane_defaults);
       lane_mtp_cold = dankattn::env_b("DANKATTN_LANE_MTP_COLD", lane_defaults);
       lane_df2_keep = uint32_t(std::max(0, dankattn::env_i("DANKATTN_LANE_DF2_KEEP", lane_defaults ? 64 : 0)));
@@ -1195,6 +1206,53 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
           files.size(), nL, cap, secs, kdir.c_str());
   mtl::check_wired_limit(total + C.allocated, C.dev);
   if (share) pack_identity = share->pack_identity;
+}
+
+// Each view lies entirely between the owner's live prefix and its scales.
+// No blit, repacking, or allocation of another model's worth of KV storage.
+bool Model::prepare_loan(const Model& owner, uint32_t width, uint32_t index) {
+  if (!owner.heap_kv || !kv8 || !has_df2 || !owner.has_df2 ||
+      !df2_has_sel || df2_block != 8 || df2_nL != 5) return false;
+  auto view = [&](id<MTLBuffer> b, size_t start, size_t end, size_t bytes) -> id<MTLBuffer> {
+    if (!b || !b.heap || end > b.length || start > end || bytes > (end - start) / (index + 1)) return nil;
+    const size_t off = end - (index + 1) * bytes;
+    const auto options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked;
+    const auto req = [C.dev heapBufferSizeAndAlignWithLength:bytes options:options];
+    if (off % req.align || req.size > bytes) return nil;
+    return [b.heap newBufferWithLength:bytes options:options offset:off];
+  };
+  const size_t guard = size_t(width) + MAXM;
+  alternate.resize(L.size() + 1);
+  for (size_t i = 0; i <= L.size(); ++i) {
+    const Layer& src = i == L.size() ? owner.mtp : owner.L[i];
+    if (!src.attn) continue;
+    auto& v = alternate[i];
+    const size_t row = size_t(nkv) * hd;
+    v.Kc = view(src.Kc, guard * row, owner.cap * row, kv_bytes(width));
+    v.Vc = view(src.Vc, guard * row, owner.cap * row, kv_bytes(width));
+    v.rawk = view(src.rawk, guard * ihd * 2, src.rawk.length, size_t(width) * ihd * 2);
+    v.bk = view(src.bk, (guard / ratio + 128) * ihd * 4, src.bk.length, size_t(width / ratio + 128) * ihd * 4);
+    if (!v.Kc || !v.Vc || !v.rawk || !v.bk) return false;
+  }
+  alternate_cap = width;
+  return true;
+}
+
+void Model::swap_cache() {
+  reset();
+  branch_pts.clear();
+  for (size_t i = 0; i <= L.size(); ++i) {
+    Layer& dst = i == L.size() ? mtp : L[i];
+    if (!dst.attn) continue;
+    auto& v = alternate[i];
+    std::swap(dst.Kc, v.Kc);
+    std::swap(dst.Vc, v.Vc);
+    std::swap(dst.rawk, v.rawk);
+    std::swap(dst.bk, v.bk);
+  }
+  std::swap(cap, alternate_cap);
+  const size_t words = scores.length / sizeof(float);
+  qsa_slab_words = words < size_t(MP) * (cap / ratio) ? words : 0;
 }
 
 void Model::reset() {

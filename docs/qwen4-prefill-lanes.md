@@ -24,7 +24,33 @@ These settings affect simultaneous requests. Automatic grouping uses the M5 Ultr
 
 The zero overrides are for comparison and rollback. Once other chips are qualified, expand startup detection by shape and retire the temporary performance toggles. Remove the legacy slice path after validating more workloads. Keep the explicit memory budget and the opt-in diagnostics independent of any throughput policy.
 
+## Long conversations
+
+A client asking for 32,768 output tokens cannot use a 32,768-token lane. The prompt, the requested reply and eight reserved tokens all need to fit. A group of such requests used to queue on the main slot, each evicting the previous conversation.
+
+On a 96 GB M5 Ultra the following Prime configuration keeps one long foreground conversation and up to three long workers warm.
+
+```sh
+dankattn serve qwen4-35b-prime --cap 1048576 --lanes 8 --side-cap 32768
+```
+
+While the slot lends space, each of those four conversations has room for 249,856 tokens. That leaves 217,080 prompt tokens with a 32,768-token reply. The other five lanes stay at 32,768. Short requests prefer the smaller lanes. Explicit fanout groups retain their configured lane limit. Image prompts still go to the main slot.
+
+The slot keeps its original buffers. The engine places the workers' keys, values, scales and indexer state in unused ranges before the slot's scales. Each worker keeps its own recurrent state and history. Checkpoint memory can grow as conversations get longer. The pool checks alignment and byte bounds before enabling reuse. Joint steps with different buffer strides run attention separately for each lane.
+
+A new chat may start on a wide lane while an older chat still holds the slot. If a worker would evict the most recent solo conversation, the pool can copy that history into the idle slot first. This requires an up-to-date DFlash2 cache. The scheduler keeps running other lanes during an SSD save.
+
+A request that needs more space waits for earlier lane work to drain. New arrivals cannot keep it waiting. The slot reclaims its full capacity, discarding the borrowed histories. It can lend again once the live prefix fits. This does not change the configured context limit, shorten the reply budget or require SSD caching. Retained replies follow the same history as an uninterrupted chat. Replaying a previously evicted reply through prefill can produce different samples.
+
+This path requires one pooled slot, Metal 4, KV8, the Prime FP16 layout and the five-layer DFlash2 selector on M5 Ultra. The slot capacity must be at least 262,144 and a multiple of 4,096. The base lane size must be at least 32,768 and smaller than the computed share. An explicit state residency set disables it. Check for `pool lending slot tail` at startup. Set `DANKATTN_LANE_BORROW=0` before starting the server to use fixed lanes.
+
 ## Checks
+
+With the server stopped, compare two stamped Qwen4 builds on the same pack. The test checks mixed capacities, cancellation, full-slot reclamation, an eight-way group and cache reuse. It compares generated token hashes against the baseline running each chat uninterrupted and reports differences from the evicted history separately.
+
+```sh
+python3 tests/qwen_pool_long.py --pack "$PACK" --base "$BASE/build/dankattn" --cap 262144 --tokens 128 --edges --stale
+```
 
 ```sh
 sh build.sh bench
