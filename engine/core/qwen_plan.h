@@ -1,0 +1,55 @@
+#pragma once
+#include "proto.h"
+
+// Scheduling can change cost, never the requested sampling rule or the output limit.
+// Pure host policy, also exercised without Metal by tests/test_qwen_plan.cpp.
+namespace dankattn::plan {
+constexpr uint32_t reserve = 8;
+
+struct Plan {
+  uint32_t output;
+  bool fits_lane(size_t prompt, uint32_t cap, size_t min_out) const {
+    if (!output || cap <= reserve || prompt >= cap - reserve) return false;
+    const size_t room = cap - reserve - prompt;
+    return room >= output && room > min_out;
+  }
+};
+
+inline Plan make(const proto::Request& q, uint32_t cap) {
+  const size_t n = q.ids.size();
+  const uint32_t room = cap > reserve && n < cap - reserve ? uint32_t(cap - reserve - n) : 0;
+  return {std::min(q.max_new, room)};
+}
+
+// A main slot can lend the unused end of each cache to up to three lanes.
+// Keep the full stride (the int8 scales still live at the end of the slot).
+// A borrower needs 16 bytes of values and 1 byte of scales per 16
+// owner values. Give all four conversations the same admission limit.
+// Leave lookahead and align down to 4K tokens. Check the actual byte
+// bounds of every Metal view, including block-key padding, at startup.
+struct Loan {
+  uint32_t limit = 0, count = 0;
+  bool fits_slot(const proto::Request& q) const {
+    return q.ids.size() < limit && uint64_t(q.max_new) + reserve <= limit - q.ids.size();
+  }
+};
+
+constexpr Loan loan(uint32_t cap, uint32_t base, uint32_t lanes) {
+  if (!lanes || cap < 262144 || cap % 4096 || base < 32768) return {};
+  const uint32_t width = uint32_t(uint64_t(cap - 64) * 16 / (16 + 3 * 17)) / 4096 * 4096;
+  if (base >= width) return {};
+  return {width, std::min(lanes, 3u)};
+}
+
+template<class Groups>
+auto oldest_ready(Groups& groups) {
+  auto best = groups.end();
+  for (auto it = groups.begin(); it != groups.end(); ++it) {
+    const auto& g = it->second;
+    if (g.empty() || g.size() < g.front()->grp1) continue;
+    if (best == groups.end() || g.back()->arrived < best->second.back()->arrived) best = it;
+  }
+  return best;
+}
+
+}  // namespace dankattn::plan

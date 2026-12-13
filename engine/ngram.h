@@ -1,5 +1,6 @@
 // PLE n-gram embedding rows, gathered on the CPU from an SSD-resident table.
 #pragma once
+#include "core/pack_identity.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -8,6 +9,7 @@
 namespace qwen {
 
 struct NgramTable {
+  dankattn::PackIdentity pack_identity;
   struct Shard { const uint8_t *w, *s, *b; uint64_t rows; };
   std::vector<Shard> shards;
   std::vector<int64_t> head_size, head_off, mult;
@@ -25,11 +27,11 @@ struct NgramTable {
   NgramTable(const std::string& json_path, uint32_t hidden);
   // Embedding rows for the last M tokens of `hist`, written as bf16 in the matmul
   // left-operand fragment layout (K = heads * dim).
-  void rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* frag) const;
+  void rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* frag, bool exclusive = false) const;
   // Same rows written at rows row0.. of a frag the caller has zeroed (row0 + M <= 16).
   void rows_frag_at(const std::vector<uint32_t>& hist, uint32_t M, uint32_t row0, uint16_t* frag) const;
   // Plain [M][heads * dim] bf16 rows (what the f32 and frag forms are built from).
-  void rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* out) const;
+  void rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* out, bool exclusive = false) const;
   // Plain [M][heads * dim] f32 rows (tests).
   void rows_f32(const std::vector<uint32_t>& hist, uint32_t M, float* out) const;
 };

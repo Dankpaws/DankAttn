@@ -1,0 +1,25 @@
+CPU CI PASSED
+ok    vtest 4 rows: vtest: 64 positions, 29 verify blocks: 64/64 bit-identical, max |diff| 0 (pos 0)
+ok    vtest 16 rows: vtest: 64 positions, 10 verify blocks: 64/64 bit-identical, max |diff| 0 (pos 0)
+ok    score hash: 8f4df0d30ccf6e0ab6d6ceb69b216df186a15223531b404fc553b655ae021000
+info  ptest 8000: ptest: 8000-token prompt, 16-row vs 4096-row prefill: logits DIFFER, continuation DIFFERS
+ok    spec greedy: spec == plain for 120/120 tokens (identical)
+ok    spec sampled: spec == plain for 120/120 tokens (identical)
+ok    spec greedy 256 (bursts): spec == plain for 256/256 tokens (identical)
+ok    ctest plain: ctest(spec=0): resumed from 4096 of 4500 shared tokens; continuation identical
+ok    ctest spec: ctest(spec=1): resumed from 4096 of 4500 shared tokens; continuation identical
+ok    pcache plain: pcachetest(spec=0) N=3072 G=48: 115.4 MB, save 9.4 ms, load 6.0 ms; turn 2 reused 3119 of 3119 saved (reference 3119), rounds 47/47, accepted 0/0 — BIT-IDENTICAL
+ok    pcache spec: pcachetest(spec=1) N=3072 G=48: 125.8 MB, save 9.9 ms, load 6.2 ms; turn 2 reused 3119 of 3119 saved (reference 3119), rounds 10/10, accepted 37/37 — BIT-IDENTICAL
+ok    ntest 4 lanes x 4: ntest verify  4 lanes x 4 rows: 175/175 bit-identical | joint  13.13 ms/step  (14 joint steps)
+ok    jtest 4 lanes spec: jtest spec=1 4 lanes x 48 tokens: 196/196 match | rounds 28, 6.86 tok/round, 6.43 drafts/round, 3.39 accepted/round
+ok    vtower determinism: vtower: grid 1x28x40 -> 280 tokens, 27.87 ms GPU (best of 3), deterministic over 3 runs
+GATE PASSED
+ok    /health: state=up
+ok    /v1/models: id=qwen4-gate-smoke vision=True
+ok    chat smoke: '323'
+ok    vision smoke: 'red'
+LIVE SMOKE PASSED
+ok    hy4 score deterministic: e4816177f4b55134
+ok    inkling2 score deterministic: 6f62ed03ee770a49
+ok    ernie55 score deterministic: bad108089dee00c0
+STUDIO GATE PASSED in 183s — commit unknown

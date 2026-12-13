@@ -341,8 +341,9 @@ def main(src, out):
     source = dict(repo=_env("SOURCE_REPO") or guess_repo(src), revision=_env("SOURCE_REV") or guess_rev(src))
     if "mini" in cfg:  # tools/mini_qwen4.py fixture
         source = dict(repo="mini_qwen4", revision=json.dumps(cfg["mini"], sort_keys=True))
+    overrides = (" with " + ", ".join(f"{g} W{b}" for g, b in sorted(bmap.items()))) if bmap else ""
     default_prec = (f"ffn W{ffn_bits}g128 clip-RTN; other dense W{dbits}g{dgs} (hc.up g64); embed bf16; vectors f32; activations {act_dtype}" if dense
-                    else f"experts W{_env('EXPERT_BITS', '4')}g{_env('EXPERT_GS', '128')} clip-RTN (W8: {_env('EXPERT_W8', 'none')}); dense W{dbits}g{dgs}{(" with " + ", ".join(f"{g} W{b}" for g, b in sorted(bmap.items()))) if bmap else ""} (hc.up g64, lm_head W{lm_bits}); embed bf16; vectors f32; activations {act_dtype}")
+                    else f"experts W{_env('EXPERT_BITS', '4')}g{_env('EXPERT_GS', '128')} clip-RTN (W8: {_env('EXPERT_W8', 'none')}); dense W{dbits}g{dgs}{overrides} (hc.up g64, lm_head W{lm_bits}); embed bf16; vectors f32; activations {act_dtype}")
     layout = {"hc_up": "streams_interleaved_8"}
     if dense:
         layout["ffn_gu"] = "gate_then_up"

@@ -10,11 +10,13 @@ with the tools below.
 
 | Tool | What it measures |
 |---|---|
+| `build/fmtpeak` (`bench/fmtpeak.mm`) | Matrix-unit throughput per weight format (hot and streamed) and the GPU family |
 | `build/hwprobe <test>` (`bench/hwprobe.mm`) | Dispatch and barrier costs, memory latency per level, bandwidth vs threads and transfer size, atomics, threadgroup barriers and reduces, split-K joins, two-queue overlap, access patterns, CPU↔GPU memory interference |
 | `build/mmlad` (`bench/mmlad.mm`) | The real `mm2` kernel on real shapes, cold and hot, with pieces removed by source substitution, and swept over PF and (sgs, ksplit). `MMLAD_M` rows, `MMLAD_SPAN_GB` spreads the weight copies over a larger virtual span, `MMLAD_SHAPES` filters, `MMLAD_QUICK=1` runs the engine split only, `MMLAD_XW` adds a writer dispatch before each call (1 = its input, 2 = a dummy), `MMLAD_EPI` runs a fused epilogue |
 | `build/cpuload <threads> read\|trickle\|spin <s>` | Background CPU memory traffic, to price CPU work that runs during inference |
 | `DANKATTN_AUDIT=1 build/dankattn <pack> sdump <ids> [M] [ctx]` | One decode step's stage graph: every dispatch's op, kernel, barrier, grid, threads and declared weight bytes (CSV) |
 | `build/mmexp` (`bench/mmexp.mm`) | The routed-expert pair (gate\|up grouped with SwiGLU, down grouped) on cold random experts, against the same path without the epilogue, a dense matmul of the same bytes, and slots written on the GPU just before |
+| `python3 tools/decode_report.py build/dankattn <pack> <new-output-dir>` | Wall time, GPU time, per-operation profile and stage model in one JSON report with raw logs. [Example and limitations](benchmarks/qwen4-engine.md) |
 | `tools/stage_model.py <sdump.csv>` | The step predicted from the constants below, per mechanism, next to the measured step |
 | `bench/ab_step.sh <engine A> <engine B> <pack> <ids>` | 1:1 A/B of two builds: same pack, context and rows, runs interleaved, mean and delta per row count; `AB_SDUMP=1` adds both stage graphs through the model |
 
@@ -48,6 +50,29 @@ this machine: lab chains miss the in-engine neighbourhood (see "What's not expla
 | Two command queues at once | no concurrency: two latency chains take the sum of their times (η = 0.00) | `hwprobe ovl2` |
 | CPU read bandwidth | ~86 GB/s per core, ~368 GB/s at 30 cores | `hwprobe cpuint` |
 | CPU memory traffic during decode | one full-speed stream +0.7% step time, four +4.4%; compute-only CPU work ~0 | `cpuload` + A/B |
+
+## Weight formats on the matrix unit (`fmtpeak`, 2026-12-11)
+
+`bench/fmtpeak.mm`: 16×32×32 `matmul2d` with the right (weight) operand read as a device tensor of each format the
+macOS 27.0.1 SDK lists, 4 accumulators, 1,024 threadgroups × 4 simdgroups; two runs agree within 1%. The M5 Ultra
+reports GPU family **Apple10** (not Apple11) and Metal4.
+
+| Left × right | Hot (64 tiles per simdgroup), TFLOPS | Streamed once from 256 MB |
+|---|---:|---:|
+| half × half / bf16 × bf16 | 76 | 1.05 TB/s |
+| half × int8 | 83 | 1.07 TB/s |
+| int8 × int8 | **126** | 1.08 TB/s |
+| half × fp8 (e4m3, e5m2) | 89 | 1.08 TB/s |
+| half × int4b / int8 × int4b | 84 / 106 | 0.79 / 0.81 TB/s |
+| half × fp4 (e2m1) | 75 | 0.76 TB/s |
+| half × int2b / int8 × int2b | 86 / 109 | 0.45 / 0.49 TB/s |
+
+- The fast lane is int8 × int8 (1.65× half). fp8 runs at 8-bit speed and fp4 at half speed: neither is a compute lever.
+- The native 4- and 2-bit paths decode slower than DRAM delivers (0.76–0.81 and 0.45–0.49 TB/s against 1.08 for
+  8-bit), below the engine's own W4 dequant in `mm2` (cold stream at 1.19 TB/s). A native fp4/int4b weight path would
+  be slower per byte than what ships; an fp8 one only matches W8.
+- Family Apple10 is base M5's family, where persistent / forward-progress pipelines fail to build (scratchy #118), so
+  megakernel-style fusion has no hardware path here either.
 
 ## What they rule in and out
 

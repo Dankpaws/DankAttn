@@ -3,6 +3,9 @@ src
 server.log
 *-server.log
 .venv/
+/.venv.prev/
+/models/
 pcache/
+pcache_*/
 __pycache__/
 *.pyc

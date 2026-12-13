@@ -1,6 +1,7 @@
 # Contributing to DankAttn
 
-Contributions are welcome! DankAttn is a from-scratch Metal 4 inference engine for Apple Silicon built to stay **fast, lean, and bit-exact**. These guidelines exist to keep the codebase easy to work on as new models and optimizations are added. Every pull request is reviewed against the same checklist, the maintainer's own included: [docs/REVIEW.md](docs/REVIEW.md).
+DankAttn develops a [small set of packs](README.md#models) on one Mac Studio.
+The [review checklist](docs/REVIEW.md) applies to every pull request, including my own.
 
 ## Non-negotiables
 
@@ -12,7 +13,8 @@ Contributions are welcome! DankAttn is a from-scratch Metal 4 inference engine f
 ## Before You Code
 
 - **Bug fixes, docs, and small cleanups:** Go straight to a Pull Request.
-- **New model architectures, quantization formats, or major refactors:** Open an Issue first using the **New Model / Feature Proposal** template so we can agree on scope and layout before you spend time implementing it.
+- For a new architecture, pack, quantization format or major refactor, [open a proposal](https://github.com/Dankpaws/DankAttn/issues/new?template=new-model-or-feature.yml) first. Explain what it replaces or which workload or Mac it makes possible. Include a small, repeatable correctness check.
+- [Legacy pack](docs/support.md#legacy-packs) fixes are welcome with a reproducer and results. If you find a shared bug, try to demonstrate it without needing the old weights. A merge doesn't commit anyone to ongoing support.
 
 ## AI-Assisted Contributions
 
@@ -26,7 +28,7 @@ Using AI tools to write, port, or optimize code is **welcome and encouraged** he
 
 DankAttn avoids a heavy "universal framework" layer so each engine stays fast, readable, and easy to tune. Follow the existing separation between shared primitives and per-architecture code:
 
-- **Shared core** (`engine/mtl.h`, `engine/mm_args.h`, `engine/lookup.h`, `engine/kernels/mm2.metal`, `server/engine_frontend.py`): Keep this layer minimal. Changes here must preserve compatibility with existing architectures and must not regress their speed or memory footprint.
+- **Shared core** (`engine/mtl.h`, `engine/mm_args.h`, `engine/lookup.h`, `engine/kernels/mm2.metal`, `server/engine_frontend.py`): Keep this layer minimal. Check the active paths the change can affect. Keep unrelated engines isolated and call out any compatibility, speed or memory impact.
 - **Per-architecture modules:** New model architectures should be self-contained rather than adding branches throughout existing engines:
   - `engine/<arch>/` — model loader, forward pass, CLI driver, config
   - `engine/kernels/<arch>.metal` — architecture-specific Metal kernels (reuse `mm2.metal` where it fits)
@@ -36,24 +38,36 @@ DankAttn avoids a heavy "universal framework" layer so each engine stays fast, r
 
 ## Hardware & Verification Requirements
 
-All PRs **must be built and verified on Apple Silicon** by the contributor, with actual command output and results included in the PR description. Untested PRs or unverified draft ports will not be merged.
+Build and test engine changes on Apple Silicon before requesting a merge. For documentation,
+check the examples and links. For CPU-only changes, run the relevant tests and explain what
+they cover. Mark inapplicable checks as such.
 
-Include your test environment in the PR:
+Document the test setup and results in your PR.
+
+- Tested commit SHA, model and pack revision, and any known limitations
 - Apple Silicon chip, unified memory, and macOS version
 - Exact commands run and their output
 
-Your numbers come from your Mac. Before merging, the maintainer also runs the exactness gate on the gated machine (an M5 Ultra) against your PR's merge commit, and the result is posted to the PR. If you're on other hardware, the gate is what checks that your change doesn't move anything there; your own runs are what show it works on yours. Code that only matters on other hardware has to be detected at startup or opt-in, and must refuse to run on hardware it doesn't recognize.
+**Ongoing testing is voluntary.** Contributing a patch or test results creates no obligation to maintain
+a hardware port, track `main`, or benchmark future releases. For hardware outside the Studio gate, we
+agree on a release tag as a baseline and record the exact commit you tested. You can decline follow-up
+requests. Anyone with the relevant hardware can supply the results.
 
-### Changes to existing engines (Qwen4, Inkling-2-Mini, Hy4, ERNIE-5.5)
-- **Correctness:** Pass the built-in bit-exactness checks (`vtest`, `ntest`, `ctest`, `jtest`, or `tests/gate.sh` for Qwen4 / `hy4/test_gate.sh` for Hy4, as applicable). A change that alters numerics on purpose re-blesses the golden hash and reports KL / top-1 against the reference.
-- **Performance & memory:** If you touch kernels, scheduling, or GPU state/scratch buffers, include before/after benchmark numbers (`bench`, `spec`, or `pprof`) and confirm wired GPU memory did not silently grow.
+The maintainer handles integration, release decisions and the M5 Ultra checks on the merge commit.
+The workflow posts the result on the PR. [Other hardware](docs/REVIEW.md#7-hardware-the-gate-doesnt-cover)
+needs its own results. Detect device-specific paths at startup or make them opt-in. Always reject
+unrecognized layouts. The same numerical correctness requirements apply on every device.
+
+### Changes to existing engines
+- **Correctness:** Pass the built-in bit-exactness checks (`vtest`, `ntest`, `ctest`, `jtest`, or [the pack-specific checks](docs/development.md#verification--tests), as applicable). A change that alters numerics on purpose re-blesses the golden hash and reports KL / top-1 against the reference.
+- **Performance & memory:** If you touch kernels, scheduling, or GPU state/scratch buffers, include before/after benchmark numbers (`bench`, `spec`, or `pprof`) and explain any change in wired GPU memory. Compare like for like on the affected workload. A full public benchmark run is rarely needed for review.
 
 ### Adding a new model architecture
-New architectures (including smaller models that make DankAttn easier to test on lower-RAM Macs) are welcome as long as they are cleanly isolated and verified:
+Once the scope is agreed, keep the new engine isolated and include the following evidence.
 - **Reference verification:** Validate output numerically against a known-good reference (e.g., PyTorch, HuggingFace, or llama.cpp)—greedy token match or logit/KL comparison, not just "it generates text."
 - **Self-contained tooling:** Include a build script, checkpoint conversion/packing script (or clear instructions), and at least one repeatable correctness/smoke test.
 - **Baseline numbers:** Include prefill/decode tok/s and memory usage on your Apple Silicon machine.
-- **No hot-path impact:** Existing binaries (`dankattn`, `dankattn-inkling2`, `dankattn-hy4`, `dankattn-ernie55`; `sh build.sh all`) must still build cleanly with zero regressions.
+- **No hot-path impact:** Verify the active engines still build and run without regressions. Describe any effect on the cost of future tests.
 
 ## Repo Hygiene & Licensing
 

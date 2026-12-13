@@ -42,13 +42,14 @@ trap 'rm -rf "$score_tmp"' EXIT
 digest=$(
   {
     score_rc=0
-    DANKATTN_CLI_CAP=32768 "$B" "$P" score "$D/ids8k.bin" /dev/stdout 2>"$score_tmp/stderr" || score_rc=$?
+    DANKATTN_CLI_CAP=32768 "$B" "$P" score "$D/ids8k.bin" - 2>"$score_tmp/stderr" || score_rc=$?
     printf '%s\n' "$score_rc" > "$score_tmp/status"
   } | shasum -a 256
 )
 digest_rc=$?
 h=${digest%% *}
 if [ "$digest_rc" -ne 0 ] || [ "$(cat "$score_tmp/status" 2>/dev/null)" != 0 ] ||
+   [ "$h" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] ||
    [ "${#h}" -ne 64 ] || ! grep -q '^scored 8192 tokens,' "$score_tmp/stderr"; then
   echo "FAIL  score run: $(tail -1 "$score_tmp/stderr" | cut -c1-160)"
   fail=1
@@ -72,6 +73,7 @@ DANKATTN_CLI_CAP=32768 check "spec sampled" "(identical)" $B $P spec $D/ids8k.bi
 # 256 tokens from a short prompt: lookup bursts fire (and roll back) here; before 2026-12-10 a burst verified its rows
 # through the prefill kernels and this differed from plain at token 219 on the W4 pack
 DANKATTN_CLI_CAP=32768 check "spec greedy 256 (bursts)" "(identical)" $B $P spec $D/ids300.bin 256
+DANKATTN_CLI_CAP=32768 check "spec sampled 256 (bursts)" "(identical)" $B $P spec $D/ids300.bin 256 1.0
 DANKATTN_CLI_CAP=32768 check "ctest plain" "continuation identical" $B $P ctest $D/ids8k.bin 0
 DANKATTN_CLI_CAP=32768 check "ctest spec" "continuation identical" $B $P ctest $D/ids8k.bin 1
 DANKATTN_CLI_CAP=32768 check "pcache plain" "BIT-IDENTICAL" $B $P pcachetest $D/ids8k.bin 3072 48 0
@@ -79,6 +81,8 @@ DANKATTN_CLI_CAP=32768 check "pcache spec" "BIT-IDENTICAL" $B $P pcachetest $D/i
 if [ "${GATE_SKIP_BATCH:-0}" != 1 ]; then
   DANKATTN_CLI_CAP=8192 check "ntest 4 lanes x 4" "bit-identical" $B $P ntest $D/ids300.bin $D/ids300.bin 4 32 4
   DANKATTN_CLI_CAP=8192 check "jtest 4 lanes spec" "match" $B $P jtest $D/ids300.bin 48 4 1
+  DANKATTN_CLI_CAP=8192 check "jtest greedy vs plain" "match" $B $P jtest $D/ids300.bin 48 4 0
+  DANKATTN_CLI_CAP=8192 check "jtest sampled vs plain" "match" $B $P jtest $D/ids300.bin 48 4 0 1.0
 fi
 if [ -n "${DANKATTN_VISION_GOLDEN:-}" ] && [ -f "$DANKATTN_VISION_GOLDEN" ] && [ -d "$P/vision" ]; then
   check "vtower determinism" "deterministic over 3 runs" $B "$P/vision" vtower "$DANKATTN_VISION_GOLDEN" 3

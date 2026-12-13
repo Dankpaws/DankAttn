@@ -1,14 +1,21 @@
 #define DANKATTN_MTL4_IMPL
 #include "model.h"
+#include "core/df2_width.h"
+#include "prompt_window.h"
 #include "core/runtime.h"
 #include "mm_args.h"
 #include "ngram.h"
+#include "core/qsa_plan.h"
+#include "core/qwen_prefill.h"
+#include "core/prefill_rope.h"
 #include <cmath>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <chrono>
+#include <arm_acle.h>
 
 namespace qwen {
 
@@ -282,7 +289,7 @@ static void require_fragment_layout(mtl::Ctx& C) {
       mtl::die("Qwen4: incompatible Metal cooperative tensor layout; this GPU needs a layout-aware kernel");
 }
 
-Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share) : dir(pack_dir), cap(capacity) {
+Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share, bool pool_storage) : dir(pack_dir), cap(capacity) {
   if (share) C = share->C;
   else require_fragment_layout(C);
   C.made.clear();
@@ -296,7 +303,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   const bool want_state_rs = getenv("DANKATTN_RESIDENCY_STATE") &&
                              (!getenv("DANKATTN_RESIDENCY_MS") || atoll(getenv("DANKATTN_RESIDENCY_MS")) > 0);
   C.track = want_state_rs || (mtl4 && mtl4->enabled);
-  NSDictionary* man = jload(dir + "/manifest.json");
+  NSDictionary* man = jload(dir + "/manifest.json", &pack_identity);
   NSDictionary* cfg = man[@"config"];
   H = [cfg[@"hidden_size"] unsignedIntValue];
   HC = [cfg[@"hc_count"] unsignedIntValue];
@@ -357,7 +364,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::string fn = [f UTF8String];
     mtl::check_pack_filename(fn);
     std::string p = dir + "/" + fn;
-    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, total, MAP_SHARED);
+    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, total, MAP_SHARED, &pack_identity);
     [rs addAllocation:b];
     files.push_back(b);
   }
@@ -418,6 +425,26 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     r.b = mtl::checked_file(files, [t[@"file"] unsignedIntValue], r.off, r.bytes, name);
     return r;
   };
+  const bool ultra = [dname isEqualToString:@"Apple M5 Ultra"];
+  const bool qsa_shape = ratio == 4 && budget == 2048 && inh == 4 && ihd == 128;
+  const bool prime_layout = ultra && qsa_shape && act_fp16 && H == 2048 && HC == 4 && VMAX == 16;
+  heap_kv = pool_storage && !share && mtl4 && mtl4->enabled && !want_state_rs &&
+            kv8 && fused_layout && prime_layout && nkv == 2 && hd == 256;
+  auto cache_buffer = [&](size_t bytes) -> id<MTLBuffer> {
+    if (!heap_kv) return C.buf(bytes);
+    auto heap = C.heap(bytes);
+    auto b = [heap newBufferWithLength:bytes options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked)
+                                  offset:0];
+    if (!b) mtl::die("pool cache placement");
+    mtl4->add_heap(heap);
+    return b;
+  };
+  auto attention_cache = [&](Layer& l) {
+    l.Kc = cache_buffer(kv_bytes(cap));
+    l.Vc = cache_buffer(kv_bytes(cap));
+    l.rawk = cache_buffer(size_t(cap) * ihd * 2);
+    l.bk = cache_buffer(size_t(cap / ratio + 128) * ihd * 4);  // score tiles read whole groups
+  };
   NSArray* lt = cfg[@"layer_types"];
   L.resize(nL);
   for (uint32_t i = 0; i < nL; i++) {
@@ -437,10 +464,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       l.k_norm = raw(d + ".attn.k_norm");
       l.iq_norm = raw(d + ".attn.indexer.q_layernorm");
       l.ik_norm = raw(d + ".attn.indexer.k_layernorm");
-      l.Kc = C.buf(kv_bytes(cap));
-      l.Vc = C.buf(kv_bytes(cap));
-      l.rawk = C.buf(size_t(cap) * ihd * 2);
-      l.bk = C.buf(size_t(cap / ratio + 128) * ihd * 4);  // +128: score tiles read whole 32-block groups
+      attention_cache(l);
     } else {
       l.in = lin(d + ".gdn.in");
       l.out = lin(d + ".gdn.out");
@@ -494,10 +518,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     l.k_norm = raw("MTP.attn.k_norm");
     l.iq_norm = raw("MTP.attn.indexer.q_layernorm");
     l.ik_norm = raw("MTP.attn.indexer.k_layernorm");
-    l.Kc = C.buf(kv_bytes(cap));
-    l.Vc = C.buf(kv_bytes(cap));
-    l.rawk = C.buf(size_t(cap) * ihd * 2);
-    l.bk = C.buf(size_t(cap / ratio + 128) * ihd * 4);  // +128: score tiles read whole 32-block groups
+    attention_cache(l);
     l.moe_in = lin("MTP.moe.in");
     l.moe_sdown = lin("MTP.moe.sdown");
     l.moe_gu = lin("MTP.moe.gu", topk);
@@ -540,6 +561,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   const std::string kdir = mtl::tree_root() + "/engine/kernels/";
   std::string mm = mtl::slurp(kdir + "mm2.metal");
   std::string ops = mtl::slurp(kdir + "ops.metal");
+  if (dankattn::env_b("DANKATTN_LP_TOP2", true)) ops = "#define LP_TOP2 1\n" + ops;
   std::string at = mtl::slurp(kdir + "attn.metal");
   if (act_fp16) {
     mm = "#define ACT_FP16 1\n" + mm;
@@ -644,6 +666,70 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_grp_ga[b8][gi] = mm2pipe(d);
     }
   }
+  // Fixed K loops for routed decode. Both row widths use the same MMA,
+  // group scales and ordered slice join, independent of expert occupancy.
+  if (big_gpu && H == 2048 && I == 512 && topk == 8 && !pf_mm && !red2 &&
+      b16.count("XMASK") && dankattn::env_b("DANKATTN_MM_EXPERT", true)) {
+    auto add = [&](const Lin& w, bool gu) {
+      if ((w.bits != 4 && w.bits != 8) || (w.gs != 64 && w.gs != 128) ||
+          w.ksplit != 1 || (w.sgs != 1 && w.sgs != 4)) return;
+      auto original = gu ? k_epi3[w.bits == 8][w.gs == 64]
+                    : w.bits == 8 ? (w.gs == 64 ? k_mm_w8g64_grp : k_mm_w8g128_grp)
+                                  : (w.gs == 64 ? k_mm_w4g64_grp : k_mm_w4g128_grp);
+      for (const auto& r : expert_kernels[0])
+        if (r.original == original && r.k == w.K && r.slices == w.sgs) return;
+      for (int wide_tile = 0; wide_tile < 2; wide_tile++) {
+        auto d = with(b16, {{"WBITS", std::to_string(w.bits)}, {"GS", std::to_string(w.gs)},
+                            {"GROUPED", "1"}, {"EPI", gu ? "3" : "0"}, {"ONE_K", std::to_string(w.K)},
+                            {"ONE_SG", std::to_string(w.sgs)}, {"ONE_SP", "1"},
+                            {"EXPERT_ROWS", wide_tile ? "16" : "8"}});
+        if (!d.count("PF")) d["PF"] = std::to_string(w.gs / 32);
+        expert_kernels[wide_tile].push_back({original, mm2pipe(d), w.K, w.sgs, 1});
+      }
+    };
+    for (const auto& l : L) {
+      add(l.moe_gu, true);
+      add(l.moe_dn, false);
+    }
+  }
+  // Prime on large GPUs. Only specialize the measured decode shapes, leaving
+  // different split tables, activation formats and diagnostic paths alone.
+  if (big_gpu && act_fp16 && has_w16 && has_e8 && H == 2048 && HC == 4 && topk == 8 &&
+      !pf_mm && !red2 && dankattn::env_b("DANKATTN_MM_ONE", true)) {
+    auto add = [&](id<MTLComputePipelineState> original, int bits, int gs, int ep,
+                   uint32_t k, uint32_t slices, uint32_t splits, bool grouped = false) {
+      auto d = with(b16, {{"WBITS", std::to_string(bits)}, {"GS", std::to_string(gs)},
+                          {"EPI", std::to_string(ep)}, {"ONE_K", std::to_string(k)},
+                          {"ONE_SG", std::to_string(slices)}, {"ONE_SP", std::to_string(splits)}});
+      if (grouped) d["GROUPED"] = "1";
+      if (bits == 8 && slices <= 2 && !d.count("PF")) d["PF"] = "2";
+      row_kernels.push_back({original, mm2pipe(d), k, slices, splits});
+    };
+    add(k_epi1_w16, 16, 32, 1, 8192, 4, 16);
+    add(k_epi2_w16, 16, 32, 2, 256, 2, 1);
+    add(k_mm_w16, 16, 32, 0, 4096, 8, 1);
+    add(k_mm_w16, 16, 32, 0, 2048, 4, 4);
+    add(k_mm_w16, 16, 32, 0, 512, 8, 1);
+    add(k_mm_w8g128, 8, 128, 0, 2048, 2, 1);
+    add(k_epi3[1][1], 8, 64, 3, 2048, 1, 1, true);
+    add(k_mm_w8g64_grp, 8, 64, 0, 512, 1, 1, true);
+    add(k_mm_w8g128, 8, 128, 0, 2048, 4, 1);
+  }
+  // Same K partition as plain decode. A single tile with M shared rows per slice.
+  if (big_gpu && act_fp16 && has_w16 && H == 2048 && HC == 4 && !pf_mm && !red2 &&
+      dankattn::env_b("DANKATTN_MM_VERIFY", true)) {
+    auto add = [&](id<MTLComputePipelineState> original, int ep, uint32_t k, uint32_t slices, uint32_t splits) {
+      auto d = with(b16, {{"WBITS", "16"}, {"GS", "32"}, {"EPI", std::to_string(ep)},
+                          {"ONE_K", std::to_string(k)}, {"ONE_SG", std::to_string(slices)},
+                          {"ONE_SP", std::to_string(splits)}, {"VERIFY_ROWS", "1"}});
+      verify_kernels.push_back({original, mm2pipe(d), k, slices, splits});
+    };
+    add(k_epi1_w16, 1, 8192, 4, 16);
+    add(k_epi2_w16, 2, 256, 2, 1);
+    add(k_mm_w16, 0, 4096, 8, 1);
+    add(k_mm_w16, 0, 2048, 4, 4);
+    add(k_mm_w16, 0, 512, 8, 1);
+  }
   k_mm_w4g128_grp_x2 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}, {"XMODE", "2"}}));
   k_mm_w8g64_x1 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"XMODE", "1"}}));
   hct = getenv("DANKATTN_HCT") ? atoi(getenv("DANKATTN_HCT")) : 1024;
@@ -655,7 +741,14 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     std::map<std::string, std::string> hd_ = {{"HCT", std::to_string(hct)}};
     if (getenv("DANKATTN_HC_SORT1")) hd_["HC_SORT1"] = "1";  // the old single-thread routing sort in hc_pre (A/B)
     if (H > 2560) hd_["HC_HMAX"] = std::to_string(H);
+    // These dimensions are fixed for the lifetime of the pipeline.
+    hd_["HC_WIDTH"] = std::to_string(H);
+    if (topk) hd_["HC_EXPERTS"] = std::to_string(topk);
+    if (H == 2048 && hct == 1024 && dankattn::env_b("DANKATTN_HC_DEC_PAIR", true))
+      hd_["HC_DEC_PAIR"] = "1";
     k_hc_pre = C.pipe(ops, "hc_pre", hd_);
+    if (!row_kernels.empty())
+      k_hc_pre_residual = C.pipe(ops, "hc_pre", with(hd_, {{"HC_RESIDUAL", "1"}}));
     std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
     if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
     k_hc_pre_pf = C.pipe(ops, "hc_pre_pf", hd_pf);
@@ -671,14 +764,20 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   // exactly the library they did before (same source, no extra define)
   const std::map<std::string, std::string> gdn_defs =
       gdn_silu ? std::map<std::string, std::string>{{"GDN_GATE_SILU", "1"}} : std::map<std::string, std::string>{};
-  k_gdn = C.pipe(ops, "gdn_step", gdn_defs);
-  k_gdn_acc = C.pipe(ops, "gdn_step_acc", gdn_defs);
+  auto step_defs = gdn_defs;
+  if (dankattn::env_b("DANKATTN_GDN_OVERLAP", true)) step_defs["GDN_OVERLAP"] = "1";
+  k_gdn = C.pipe(ops, "gdn_step", step_defs);
+  if (dankattn::env_b("DANKATTN_GDN_VERIFY_FAST", true))
+    k_gdn_verify = C.pipe(ops, "gdn_step", with(step_defs, {{"GDN_VERIFY_FAST", "1"}}));
+  k_gdn_acc = C.pipe(ops, "gdn_step_acc", step_defs);
   if (dense) k_ffn_act = C.pipe(ops, "ffn_act");
   k_embed = C.pipe(ops, "embed");
   if (vision) k_embed_vis = C.pipe(ops, "embed_vis");
   k_argmax = C.pipe(ops, "argmax_rows");
   k_route = C.pipe(ops, "moe_route");
   k_route1 = C.pipe(ops, "moe_route1");
+  if (E == 256 && I == 512 && topk == 8 && dankattn::env_b("DANKATTN_ROUTE16", true))
+    k_route16 = C.pipe(ops, "moe_route16");
   k_plan = C.pipe(ops, "moe_plan");
   if (!dense) {
     k_plan_lists = C.pipe(ops, "moe_plan_lists");
@@ -708,7 +807,20 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   k_attn_blocks = C.pipe(at, "attn_blocks");
   k_qsa = C.pipe(at, "qsa_select");
   k_qsa_scores = C.pipe(at, "qsa_scores");
+  // Only default on for measured devices. All policy is fixed at load time.
+  if (qsa_shape) {
+    const int threshold = (ultra || [dname isEqualToString:@"Apple M5"]) ? dankattn::qsa::min_blocks : 0;
+    qsa_compact_nb = uint32_t(std::max(0, dankattn::env_i("DANKATTN_QSA_COMPACT_NB", threshold)));
+    if (qsa_compact_nb && cap / ratio >= qsa_compact_nb) {
+      auto compact = C.pipe(at, "qsa_compact");
+      if (compact.threadExecutionWidth == 32 && compact.maxTotalThreadsPerThreadgroup >= 1024)
+        k_qsa_compact = compact;
+    }
+  }
   if (kv8 && !attn_mma) mtl::die("DANKATTN_KV8 needs the matrix-unit attention (hd 256, no DANKATTN_ATTN_SCALAR)");
+  // Keep the partial layout paired for both ordinary and lane-batched attention.
+  if (big_gpu && attn_mma && dankattn::env_b("DANKATTN_ATTN_PLANAR", true))
+    at = "#define ATTN_PLANAR 1\n" + at;
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");
   if (attn_mma) {
@@ -719,10 +831,14 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   }
   lane_batch = !(getenv("DANKATTN_LANE_BATCH") && atoi(getenv("DANKATTN_LANE_BATCH")) == 0) && attn_mma;
   if (lane_batch) {
-    k_gdn_lanes = C.pipe(ops, "gdn_lanes", gdn_defs);
+    k_gdn_lanes = C.pipe(ops, "gdn_lanes", step_defs);
     const std::map<std::string, std::string> ld = {{"LANES", "1"}};
     k_attn_prep_l = C.pipe(at, "attn_prep", ld);
     k_attn_blocks_l = C.pipe(at, "attn_blocks", ld);
+    if (dankattn::env_b("DANKATTN_LANE_QSA", ultra && qsa_shape)) {
+      k_qsa_scores_l = C.pipe(at, "qsa_scores", ld);
+      k_qsa_l = C.pipe(at, "qsa_select", ld);
+    }
     k_attn_rows_l = C.pipe(at, "attn_rows_mma", ld);
     k_attn_merge_l = C.pipe(at, "attn_merge", ld);
     lane_attn_tab = C.buf(size_t(nL + 1) * NSLOT * 48);  // per attention layer (the MTP layer last), per lane
@@ -886,7 +1002,16 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   attn_part = share ? share->attn_part : C.buf(size_t(M) * nh * ASPLIT * (hd + 2) * 4);
   gate = share ? share->gate : C.buf(size_t(M) * nh * hd * 4);
   iq = share ? share->iq : C.buf(size_t(M) * inh * ihd * 4);
-  scores = share ? share->scores : C.buf(size_t(M) * (cap / ratio + 1) * 4);
+  // Preserve a full-width row for each possible decode/verify row. Prefill
+  // reuses the same storage with a stride based on the last live block.
+  const uint32_t requested = uint32_t(std::max(0, dankattn::env_i("DANKATTN_QSA_SLAB_ROWS", 0)));
+  const uint32_t sr = requested ? std::min(M, std::max({MAXM, 16u, requested})) : M;
+  const size_t words = size_t(sr) * (cap / ratio + 1);
+  scores = share ? share->scores : C.buf(words * sizeof(float));
+  if (scores.length / sizeof(float) < size_t(std::min(M, std::max(MAXM, 16u))) * (cap / ratio))
+    mtl::die("QSA score buffer too small for shared decode");
+  if (scores.length / sizeof(float) < size_t(M) * (cap / ratio))
+    qsa_slab_words = scores.length / sizeof(float);
   sel = C.buf(size_t(M) * (budget / ratio) * 4);
   {
     const char* e = getenv("DANKATTN_QSA_MT_NB");
@@ -918,6 +1043,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_lp_bucket = C.pipe(ops, "lp_bucket");
       k_lp_gather = C.pipe(ops, "lp_gather");
       k_lp_scatter = C.pipe(ops, "lp_scatter");
+      if (dankattn::env_b("DANKATTN_LP_SCATTER_MAX", true))
+        k_lp_scatter_max = C.pipe(ops, "lp_scatter_max");
       k_lp_check = C.pipe(ops, "lp_check");
       lp_build(share, big_gpu);
     }
@@ -939,7 +1066,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
   ple_gvn = share ? share->ple_gvn : C.buf(size_t(M) * W * 4);
   // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
   ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
-  if (ngram) ngram->fp16 = act_fp16;
+  if (ngram) { ngram->fp16 = act_fp16; pack_identity.mix(ngram->pack_identity.value); }
   // Optional DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-*.bin)
   {
     const char* dp_env = getenv("DANKATTN_DRAFTER");
@@ -948,6 +1075,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
                         ? [NSData dataWithContentsOfFile:@((dir + "/dflash2_manifest.json").c_str())]
                         : nil;
     if (df2jd) {
+      pack_identity.manifest(df2jd.bytes, df2jd.length);
       NSDictionary* dman = [NSJSONSerialization JSONObjectWithData:df2jd options:0 error:nil];
       if (!dman || !dman[@"dflash2_config"]) mtl::die("dflash2_manifest.json: invalid JSON");
       NSDictionary* dc = dman[@"dflash2_config"];
@@ -968,6 +1096,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         df2_softcap = [dc[@"final_logit_softcapping"] floatValue];
       df2_has_sel = dc[@"has_selector"] && [dc[@"has_selector"] boolValue] &&
                     !(getenv("DANKATTN_DF2_NO_SEL") && atoi(getenv("DANKATTN_DF2_NO_SEL")) != 0);
+      const bool lane_defaults = prime_layout && df2_has_sel && df2_block == 8 && df2_nL == 5;
+      lane_df2_batch = dankattn::env_b("DANKATTN_LANE_DF2_BATCH", lane_defaults);
+      lane_mtp_cold = dankattn::env_b("DANKATTN_LANE_MTP_COLD", lane_defaults);
+      lane_df2_keep = uint32_t(std::max(0, dankattn::env_i("DANKATTN_LANE_DF2_KEEP", lane_defaults ? 64 : 0)));
       df2_target_layers.clear();
       for (NSNumber* tl in dc[@"target_layer_ids"]) df2_target_layers.push_back([tl unsignedIntValue]);
       const int tap_off = getenv("DANKATTN_DF2_TAP_OFF") ? atoi(getenv("DANKATTN_DF2_TAP_OFF")) : 0;
@@ -987,7 +1119,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         for (NSString* f in dman[@"files"]) {
           std::string fn = [f UTF8String];
           mtl::check_pack_filename(fn);
-          id<MTLBuffer> b = dankattn::mmap_file(C.dev, dir + "/" + fn, total, MAP_SHARED);
+          id<MTLBuffer> b = dankattn::mmap_file(C.dev, dir + "/" + fn, total, MAP_SHARED, &pack_identity);
           [rs addAllocation:b];
           df2_files.push_back(b);
         }
@@ -1058,8 +1190,46 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
         dl.k_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
         dl.v_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
       }
+      // Specialize only DF2's dense, single-tile projections. VERIFY_ROWS
+      // writes plain floats, so the fused gate/up keeps its EPI=3 pipeline.
+      if (big_gpu && !pf_mm && !red2 && b16.count("XMASK") && dankattn::env_b("DANKATTN_DF2_MM", true)) {
+        auto add = [&](const Lin& w) {
+          // VERIFY_ROWS needs shared reduction storage and one fragment per
+          // threadgroup for split K (no fragment packing at >= 4 slices).
+          if ((w.bits != 4 && w.bits != 8) || (w.gs != 64 && w.gs != 128) ||
+              w.sgs < 2 || w.sgs > 8 || !w.ksplit || w.ksplit > 16 || (w.ksplit > 1 && w.sgs < 4) ||
+              w.K % (w.gs * w.sgs * w.ksplit)) return;
+          auto original = w.bits == 8 ? (w.gs == 64 ? k_mm_w8g64 : k_mm_w8g128)
+                                      : (w.gs == 64 ? k_mm_w4g64 : k_mm_w4g128);
+          for (const auto& r : df2_kernels)
+            if (r.original == original && r.k == w.K && r.slices == w.sgs && r.splits == w.ksplit) return;
+          auto d = with(b16, {{"WBITS", std::to_string(w.bits)}, {"GS", std::to_string(w.gs)},
+                              {"ONE_K", std::to_string(w.K)}, {"ONE_SG", std::to_string(w.sgs)},
+                              {"ONE_SP", std::to_string(w.ksplit)}, {"VERIFY_ROWS", "1"}});
+          if (!d.count("PF")) d["PF"] = std::to_string(w.gs / 32);
+          df2_kernels.push_back({original, mm2pipe(d), w.K, w.sgs, w.ksplit});
+        };
+        add(df2_fc);
+        if (df2_has_sel) add(df2_sel_hproj);
+        if (has_draft_head) add(mtp_head);
+        for (const auto& dl : df2_L) {
+          add(dl.kv);
+          add(dl.attn_conv_kproj);
+          add(dl.qkv);
+          add(dl.o);
+          add(dl.mlp_conv_kproj);
+          add(dl.mlp_dn);
+        }
+      }
       std::string df2s = mtl::slurp(kdir + "df2.metal");
       if (act_fp16) df2s = "#define ACT_FP16 1\n" + df2s;
+      if (dankattn::env_i("DANKATTN_DF2_SIMD_TOPK", 1)) {
+        df2s = "#define DF2_SIMD_TOPK 1\n" + df2s;
+        df2_sub_merge = df2_has_sel && has_sub_head && mtp_head.N >= 16 && mtp_head.N <= 32768 &&
+                        df2_block <= 16 && dankattn::env_b("DANKATTN_DF2_SUB_MERGE", true);
+        if (df2_sub_merge) df2s = "#define DF2_SUB_MERGE 1\n" + df2s;
+      }
+      if (df2_block <= 16u && dankattn::env_i("DANKATTN_DF2_SIMD_SEL", 1)) df2s = "#define DF2_SIMD_SEL 1\n" + df2s;
       k_df2_gpu_accept = C.pipe(df2s, "df2_gpu_accept");
       k_df2_tap_mean = C.pipe(df2s, "df2_tap_mean");
       k_df2_cat_taps = C.pipe(df2s, "df2_cat_taps");
@@ -1067,8 +1237,16 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_df2_embed_rms = C.pipe(df2s, "df2_embed_rms");
       k_df2_rms = C.pipe(df2s, "df2_rms");
       k_df2_conv = C.pipe(df2s, "df2_conv");
-      k_df2_conv1_rms = C.pipe(df2s, "df2_conv1_rms");
+      if (big_gpu && H == 2048 && df2_conv_gs && df2_conv_gs % 4 == 0 && 64 % df2_conv_gs == 0 &&
+          dankattn::env_b("DANKATTN_DF2_PROJECT_CONV", true) && dankattn::env_i("DANKATTN_MM_SM", 1) < 2)
+        k_df2_project_conv = C.pipe(df2s, "df2_project_conv", {{"DF2_PROJECT_CONV", "1"}});
+      if (H == 2048 && df2_conv_gs && H % df2_conv_gs == 0 && dankattn::env_b("DANKATTN_DF2_FUSE_MLP", true))
+        k_df2_conv1_rms = C.pipe(df2s, "df2_conv1_rms", {{"DF2_RMS_GS", std::to_string(df2_conv_gs)}});
+      else
+        k_df2_conv1_rms = C.pipe(df2s, "df2_conv1_rms");
       k_df2_kv_ctx = C.pipe(df2s, "df2_kv_ctx");
+      if (dankattn::env_b("DANKATTN_LANE_DF2_KV4", true))
+        k_df2_kv_ctx4 = C.pipe(df2s, "df2_kv_ctx4", {{"DF2_KV4", "1"}});
       k_df2_qkv_rope = C.pipe(df2s, "df2_qkv_rope");
       k_df2_attn = C.pipe(df2s, "df2_attn");
       k_df2_attn_split = C.pipe(df2s, "df2_attn_split");
@@ -1083,7 +1261,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_mm_w8g64_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"EPI", "3"}}));
       k_mm_w8g128_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"EPI", "3"}}));
       const size_t n_taps = df2_target_layers.size();
-      const size_t B = df2_block;
+      // DANKATTN_DF2_WIDTH bits: 1 trims sustained short drafts, 2 tries
+      // both blocks in one causal pass. Keep the manifest and lane width intact.
+      if (df2_has_sel && df2_block == 8 && df2_nL == 5 && VMAX == 16)
+        df2_width_mode = unsigned(dankattn::env_i("DANKATTN_DF2_WIDTH", 3)) & 3u;
+      const size_t B = (df2_width_mode & Df2Width::LONG) ? VMAX : df2_block;
       df2_gpu_acc = C.buf(std::max<size_t>(128, size_t(4u + MAXM) * 4u));
       df2_acc_ev = [C.dev newSharedEvent];
       df2_taps = C.buf(n_taps * size_t(MP) * H * 4);
@@ -1092,31 +1274,60 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       df2_frag = C.buf(size_t((MP + 15) / 16 * 16) * H * 2);
       df2_kv_ctx = C.buf(size_t(MP) * 2u * df2_nkv * df2_hd * 4);
       for (uint32_t l = 0; l < df2_nL; l++) df2_kv_ctx_l.push_back(C.buf(size_t(MAXM) * 2u * df2_nkv * df2_hd * 4));  // per layer, for overlapped commits
-      df2_ids = C.buf(B * 4);
-      df2_h = C.buf(B * H * 4);
-      df2_h_norm = C.buf(B * H * 4);
-      df2_dyn = C.buf(B * (4u * (H / df2_conv_gs)) * 4);
-      df2_qkv = C.buf(B * (df2_nh + 2u * df2_nkv) * df2_hd * 4);
+      // A group of causal draft prefixes, anchors included, fits one verify tile.
+      // Q/K/V, split partials and per-lane selector outputs still hold one block.
+      const size_t rows = lane_df2_batch && df2_has_sel ? std::max<size_t>(B, VMAX) : B;
+      df2_ids = C.buf(rows * 4);
+      df2_h = C.buf(rows * H * 4);
+      df2_h_norm = C.buf(rows * H * 4);
+      df2_dyn = C.buf(rows * (4u * (H / df2_conv_gs)) * 4);
+      df2_qkv = C.buf(rows * (df2_nh + 2u * df2_nkv) * df2_hd * 4);
       df2_Q = C.buf(B * df2_nh * df2_hd * 4);
       df2_K_blk = C.buf(B * df2_nkv * df2_hd * 2);
       df2_V_blk = C.buf(B * df2_nkv * df2_hd * 2);
       df2_o_frag = C.buf(16u * df2_nh * df2_hd * 2);
-      df2_o_out = C.buf(B * H * 4);
+      df2_o_out = C.buf(rows * H * 4);
       df2_gu_frag = C.buf(16u * df2_I * 2);
-      df2_dn_out = C.buf(B * H * 4);
+      df2_dn_out = C.buf(rows * H * 4);
       df2_apart = C.buf(B * df2_nh * 8u * 130u * 4);
-      df2_tmp = C.buf(B * 2u * df2_I * 4);
+      df2_tmp = C.buf(rows * 2u * df2_I * 4);
       if (df2_has_sel) {
-        df2_hsel = C.buf(B * 256u * 4);
-        df2_pv = C.buf(B * 64u * 16u * 4);
-        df2_pi = C.buf(B * 64u * 16u * 4);
-        df2_tv = C.buf(B * 16u * 4);
-        df2_ti = C.buf(B * 16u * 4);
+        df2_hsel = C.buf(rows * 256u * 4);
+        df2_pv = C.buf(rows * 64u * 16u * 4);
+        df2_pi = C.buf(rows * 64u * 16u * 4);
+        df2_tv = C.buf(rows * 16u * 4);
+        df2_ti = C.buf(rows * 16u * 4);
         df2_sel_dbg = C.buf(B * 17u * 4);
       }
       fprintf(stderr, "dankattn: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
               df2_nL, df2_block, df2_window, n_taps, int(df2_has_sel), has_sub_head ? "sub" : (has_draft_head ? "w4" : "lm_head"));
     }
+  }
+  // Quantized dense decode retains the pack's K partition and specializes only the single-tile, no-atomic join.
+  if (big_gpu && H == 2048 && VMAX == 16 && !pf_mm && !red2 && b16.count("XMASK") &&
+      dankattn::env_b("DANKATTN_MM_DENSE", true)) {
+    auto add = [&](const Lin& w) {
+      if ((w.bits != 4 && w.bits != 8) || (w.gs != 64 && w.gs != 128) ||
+          w.ksplit != 1 || (w.sgs != 2 && w.sgs != 4 && w.sgs != 8) || w.K % (w.gs * w.sgs)) return;
+      auto base = w.bits == 8 ? (w.gs == 64 ? k_mm_w8g64 : k_mm_w8g128)
+                              : (w.gs == 64 ? k_mm_w4g64 : k_mm_w4g128);
+      for (const auto& r : dense_kernels[0])
+        if (r.original == base && r.k == w.K && r.slices == w.sgs) return;
+      for (unsigned i = 0; i < 2; ++i) {
+        auto d = with(b16, {{"WBITS", std::to_string(w.bits)}, {"GS", std::to_string(w.gs)},
+                            {"ONE_K", std::to_string(w.K)}, {"ONE_SG", std::to_string(w.sgs)},
+                            {"ONE_SP", "1"}, {"VERIFY_ROWS", i ? "16" : "8"}});
+        if (!d.count("PF")) d["PF"] = "2";
+        dense_kernels[i].push_back({base, mm2pipe(d), w.K, w.sgs, 1});
+      }
+    };
+    for (const Layer& l : L) {
+      add(l.in);
+      add(l.out);
+      add(l.moe_in);
+      add(l.moe_sdown);
+    }
+    add(lmq);
   }
   if (C.track) {
     if (mtl4 && mtl4->enabled) {
@@ -1141,21 +1352,79 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
     C.track = false;
     C.made.clear();
   }
+  if (dankattn::env_b("DANKATTN_LANE_TRACE", false))
+    fprintf(stderr, "lane_plan cap=%u df2_batch=%d cold=%d keep=%u grouped=%d compact_nb=%u score_bytes=%zu\n",
+            cap, int(lane_df2_batch), int(lane_mtp_cold), lane_df2_keep, int(k_qsa_scores_l != nil),
+            k_qsa_compact ? qsa_compact_nb : 0u, size_t(scores.length));
   reset();
   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr, "dankattn: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
           files.size(), nL, cap, secs, kdir.c_str());
   mtl::check_wired_limit(total + C.allocated, C.dev);
+  if (share) pack_identity = share->pack_identity;
+}
+
+// Each view lies entirely between the owner's live prefix and its scales.
+// No blit, repacking, or allocation of another model's worth of KV storage.
+bool Model::prepare_loan(const Model& owner, uint32_t width, uint32_t index) {
+  if (!owner.heap_kv || !kv8 || !has_df2 || !owner.has_df2 ||
+      !df2_has_sel || df2_block != 8 || df2_nL != 5) return false;
+  auto view = [&](id<MTLBuffer> b, size_t start, size_t end, size_t bytes) -> id<MTLBuffer> {
+    if (!b || !b.heap || end > b.length || start > end || bytes > (end - start) / (index + 1)) return nil;
+    const size_t off = end - (index + 1) * bytes;
+    const auto options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked;
+    const auto req = [C.dev heapBufferSizeAndAlignWithLength:bytes options:options];
+    if (off % req.align || req.size > bytes) return nil;
+    return [b.heap newBufferWithLength:bytes options:options offset:off];
+  };
+  const size_t guard = size_t(width) + MAXM;
+  alternate.resize(L.size() + 1);
+  for (size_t i = 0; i <= L.size(); ++i) {
+    const Layer& src = i == L.size() ? owner.mtp : owner.L[i];
+    if (!src.attn) continue;
+    auto& v = alternate[i];
+    const size_t row = size_t(nkv) * hd;
+    v.Kc = view(src.Kc, guard * row, owner.cap * row, kv_bytes(width));
+    v.Vc = view(src.Vc, guard * row, owner.cap * row, kv_bytes(width));
+    v.rawk = view(src.rawk, guard * ihd * 2, src.rawk.length, size_t(width) * ihd * 2);
+    v.bk = view(src.bk, (guard / ratio + 128) * ihd * 4, src.bk.length, size_t(width / ratio + 128) * ihd * 4);
+    if (!v.Kc || !v.Vc || !v.rawk || !v.bk) return false;
+  }
+  alternate_cap = width;
+  return true;
+}
+
+void Model::swap_cache() {
+  reset();
+  branch_pts.clear();
+  for (size_t i = 0; i <= L.size(); ++i) {
+    Layer& dst = i == L.size() ? mtp : L[i];
+    if (!dst.attn) continue;
+    auto& v = alternate[i];
+    std::swap(dst.Kc, v.Kc);
+    std::swap(dst.Vc, v.Vc);
+    std::swap(dst.rawk, v.rawk);
+    std::swap(dst.bk, v.bk);
+  }
+  std::swap(cap, alternate_cap);
+  const size_t words = scores.length / sizeof(float);
+  qsa_slab_words = words < size_t(MP) * (cap / ratio) ? words : 0;
 }
 
 void Model::reset() {
-  sync_copies();  // the host memsets below must not race a checkpoint copy still reading the state
+  sync_copies();
+  reset_synced();
+}
+
+void Model::reset_synced() {
   for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
   ckpts.clear();
   pos = 0;
   mtp_pos = 0;
+  mtp_lane_origin = 0;
   mtp_synced = false;
   df2_ctx_pos = 0;
+  df2_lane_pos = UINT32_MAX;
   df2_synced = false;
   conv_par = ple_par = 0;
   history.clear();
@@ -1183,7 +1452,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     dense_bytes += b;
     bytes_by_tag[tag] += b;
   }
-  if (use_mmp && !slots_max && !dec(M) && M >= mmp_min && (!pipe || epi) && epi <= 2) {
+  if (use_mmp && !slots_max && !dec(M) && mmp_eligible(M) && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
     static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
@@ -1342,7 +1611,34 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   };
   uint32_t nft = 1;
   while (w.sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0) nft *= 2;
-  const size_t red_rows = (T == 1 && M <= 8) ? 8u : 16u;
+  size_t red_rows = (T == 1 && M <= 8) ? 8u : 16u;
+  bool split_row = false;
+  if (M <= VMAX && a.rm && !mm_ind && !expert_kernels[M > 8].empty()) {
+    for (const auto& row : expert_kernels[M > 8]) {
+      if (p == row.original && w.K == row.k && w.sgs == row.slices && w.ksplit == row.splits) {
+        p = row.specialized;
+        red_rows = M;
+        break;
+      }
+    }
+  } else if (M <= VMAX && (M == 1 || !slots_max) && !gather_mode && !two && !pf_mm && !mm_ind) {
+    const bool df2_mm = !df2_kernels.empty() && !pipe && !std::strncmp(tag, "df2.", 4);
+    const bool dense_mm = !slots_max && !pipe && !epi && !dense_kernels[0].empty() &&
+                          (w.bits == 4 || w.bits == 8) && w.ksplit == 1 && w.sgs > 1 &&
+                          (!std::strcmp(tag, "mm.in") || !std::strcmp(tag, "mm.out") ||
+                           !std::strcmp(tag, "mm.moe.in") || !std::strcmp(tag, "mm.moe.sdown") ||
+                           !std::strcmp(tag, "mm.lm.shadow"));
+    const auto& kernels = df2_mm ? df2_kernels : dense_mm ? dense_kernels[M > 8]
+                               : M == 1 ? row_kernels : verify_kernels;
+    for (const auto& row : kernels) {
+      if (p == row.original && w.K == row.k && w.sgs == row.slices && w.ksplit == row.splits) {
+        p = row.specialized;
+        red_rows = M;
+        split_row = w.ksplit > 1;
+        break;
+      }
+    }
+  }
   [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * red_rows * 4 : 16) atIndex:0];
   uint32_t pz = 0;
   const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
@@ -1387,7 +1683,10 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
                         threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
     return;
   }
-  [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz)
+  // Consecutive groups work on adjacent K ranges of one fragment.
+  const auto grid = split_row ? MTLSizeMake(w.ksplit, w.N / 32 / nft, NZ)
+                              : MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz);
+  [e dispatchThreadgroups:grid
      threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
   if (two) {
     a.red = 2;
@@ -1404,13 +1703,15 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
   static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
   static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
   const bool pf_hct = !dec(M);
-  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && M >= mmp_min && pf_fast && pf_i8 &&
+  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && mmp_eligible(M) && pf_fast && pf_i8 &&
                        fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
                        mix_dn.gs == 128;
   const uint32_t nt = pf_hct ? 256u : hct;
   HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
   id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
-  [e setComputePipelineState:(fuse_q8 ? k_hc_pre_pf_q8 : pf_hct ? k_hc_pre_pf : k_hc_pre)];
+  auto pipeline = fuse_q8 ? k_hc_pre_pf_q8 : pf_hct ? k_hc_pre_pf : k_hc_pre;
+  if (M == 1 && inject == 1 && k_hc_pre_residual) pipeline = k_hc_pre_residual;
+  [e setComputePipelineState:pipeline];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:(o ? o : h) offset:0 atIndex:1];
   [e setBuffer:ydn offset:0 atIndex:2];

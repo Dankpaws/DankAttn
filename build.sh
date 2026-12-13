@@ -76,6 +76,7 @@ case "$target" in
     build_one "build/kv_pager_test" "$@" bench/kv_pager_test.mm $FRAMEWORKS
     build_one "build/mtl4_floor"    "$@" bench/mtl4_floor.mm $FRAMEWORKS
     build_one "build/sample_test"   "$@" bench/sample_test.mm $FRAMEWORKS
+    build_one "build/qsa_select_test" "$@" bench/qsa_select_test.mm $FRAMEWORKS
     build_one "build/moe_bw"        "$@" bench/moe_bw.mm $FRAMEWORKS
     build_one "build/ngfetch"       "$@" bench/ngfetch.mm engine/ngram.mm -Iengine $FRAMEWORKS
     build_one "build/evict"         "$@" bench/evict.mm $FRAMEWORKS
@@ -83,6 +84,7 @@ case "$target" in
     build_one "build/hwprobe"       "$@" bench/hwprobe.mm $FRAMEWORKS
     build_one "build/mmlad"         "$@" bench/mmlad.mm $FRAMEWORKS
     build_one "build/mmexp"         "$@" bench/mmexp.mm $FRAMEWORKS
+    build_one "build/fmtpeak"       "$@" bench/fmtpeak.mm $FRAMEWORKS
     mkdir -p build && $CXX -std=c++20 -O2 bench/cpuload.cpp -o build/cpuload.new && mv build/cpuload.new build/cpuload && echo "built build/cpuload"
     ;;
   *)

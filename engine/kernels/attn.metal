@@ -49,7 +49,7 @@ static inline device const half* kv8_scales(device const void* c, constant AttnA
 // scratch is laid out by row); each row finds its lane's cache and position in the lane table. The
 // rope tables hold every row (M = the step's rows). Per row, the arithmetic is the per-lane dispatch's.
 #ifdef LANES
-struct LaneAttn { device bfloat* Kc; device bfloat* Vc; device bfloat* rawk; device float* bk; uint p0, row0, pad0, pad1; };
+struct LaneAttn { device bfloat* Kc; device bfloat* Vc; device bfloat* rawk; device float* bk; uint p0, row0, rows, pad; };
 #define LANE_PARAMS , device const LaneAttn* lt [[buffer(20)]], device const uchar* rowlane [[buffer(21)]]
 #define ROW_POS(row) (lt[rowlane[row]].p0 + (row) - lt[rowlane[row]].row0)
 #else
@@ -177,18 +177,26 @@ kernel void attn_blocks(device const bfloat* rawk [[buffer(0)]], device const fl
 // (Flash-Next 4, dense Qwen4 16: one query row per tile), ihd a multiple of 8.
 kernel void qsa_scores(device const float* iq [[buffer(0)]], device const float* bk [[buffer(1)]],
                        device float* scores [[buffer(2)]], constant AttnArgs& a [[buffer(3)]],
-                       uint2 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                       ushort lane [[thread_index_in_simdgroup]]) {
+                       uint3 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]] LANE_PARAMS) {
   threadgroup float ct[4][16][32];
   const uint rpt = 16 / a.inh;                 // query rows per tile
   const uint r0 = g.y * rpt, b0 = (g.x * 4 + sg) * 32;
   const uint k = a.budget / a.ratio;
-  const uint maxnb = (a.p0 + min(a.M, r0 + rpt)) / a.ratio;
+#ifdef LANES
+  // A tile shares one block-key matrix. Never form a tile across two lanes.
+  const uint rows = lt[g.z].rows, p0 = lt[g.z].p0, base = lt[g.z].row0;
+  if (r0 >= rows) return;
+  bk = lt[g.z].bk;
+#else
+  const uint rows = a.M, p0 = a.p0, base = 0;
+#endif
+  const uint maxnb = (p0 + min(rows, r0 + rpt)) / a.ratio;
   if (b0 >= maxnb || maxnb <= k) return;
   simdgroup_float8x8 acc[2][4];
   for (int i = 0; i < 2; i++)
     for (int j = 0; j < 4; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  device const float* A = iq + size_t(r0) * a.inh * a.ihd;
+  device const float* A = iq + size_t(base + r0) * a.inh * a.ihd;
   device const float* B = bk + size_t(b0) * a.ihd;
   for (uint kk = 0; kk < a.ihd; kk += 8) {
     simdgroup_float8x8 xa[2], xb[4];
@@ -203,89 +211,251 @@ kernel void qsa_scores(device const float* iq [[buffer(0)]], device const float*
   const uint b = b0 + lane;
   for (uint rr = 0; rr < rpt; rr++) {
     const uint row = r0 + rr;
-    if (row >= a.M) break;
-    const uint nb = (a.p0 + row + 1) / a.ratio;
+    if (row >= rows) break;
+    const uint nb = (p0 + row + 1) / a.ratio;
     if (nb <= k || b >= nb) continue;
     float s = 0.0f;
     for (uint h = 0; h < a.inh; h++) s += max(ct[sg][rr * a.inh + h][lane], 0.0f);
-    scores[size_t(row) * (a.cap / a.ratio) + b] = s / sqrt(float(a.ihd));
+    scores[size_t(base + row) * (a.cap / a.ratio) + b] = s / sqrt(float(a.ihd));
   }
 }
 
-// Pick the top budget/ratio blocks per row: exact k-th largest score by a 4-pass 8-bit radix
-// select (threadgroup histograms), then ascending compaction keeping ties lowest index first.
-// sel[row][0..n) ascending; nsel = 0xFFFFFFFF means "all tokens" (few enough blocks).
-// Threadgroup per row, 1024 threads.
-kernel void qsa_select(device const float* iq [[buffer(0)]], device const float* bk [[buffer(1)]],
-                       device float* scores [[buffer(2)]], device uint* sel [[buffer(3)]],
-                       device uint* nsel [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
-                       uint row [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
-                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup atomic_uint hist[256];
-  threadgroup uint lo_hi[2];
-  threadgroup uint sgc[2][32];
-  const uint pos = a.p0 + row;
-  const uint nb = (pos + 1) / a.ratio, k = a.budget / a.ratio;
-  if (nb <= k) { if (t == 0) nsel[row] = 0xFFFFFFFFu; return; }
-  device const float* sc = scores + size_t(row) * (a.cap / a.ratio);
-  uint prefix = 0, mask = 0, need = k;
-  for (int shift = 24; shift >= 0; shift -= 8) {
+// Exact top budget/ratio per row, one 1024-thread group. Output indices are
+// ascending and nsel = 0xFFFFFFFF means all complete blocks fit the budget.
+//
+// Find the digit containing the remaining rank. The count also bounds the
+// number of candidates in the cutoff bucket for the prefill fast path.
+static inline void qsa_digit(threadgroup atomic_uint* hist, threadgroup uint* pick,
+                             uint need, ushort sg, ushort lane) {
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    uint cnt[8], owned = 0;
+    for (uint j = 0; j < 8; j++) {
+      cnt[j] = atomic_load_explicit(&hist[8 * lane + j], memory_order_relaxed);
+      owned += cnt[j];
+    }
+    uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
+    if (above < need && need <= above + owned) {
+      for (int j = 7; j >= 0; j--) {
+        if (above + cnt[j] >= need) {
+          pick[0] = 8 * lane + uint(j);
+          pick[1] = need - above;
+          pick[2] = cnt[j];
+          break;
+        }
+        above += cnt[j];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Both paths use the same exact radix finish. The packed list is in original
+// index order. Its entries include every score above or equal to the cutoff.
+template<bool Packed>
+static inline void qsa_finish(device const float* sc, device uint* dst, threadgroup const uint2* pairs,
+                              threadgroup atomic_uint* hist, threadgroup uint* pick, threadgroup uint* sgc,
+                              ushort t, ushort sg, ushort lane, uint nb, uint k,
+                              int shift, uint prefix, uint mask, uint need) {
+  for (; shift >= 0; shift -= 8) {
     if (t < 256) atomic_store_explicit(&hist[t], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint b = t; b < nb; b += 1024) {
-      const uint v = as_type<uint>(sc[b]);
+      const uint v = Packed ? pairs[b].x : as_type<uint>(sc[b]);
       if ((v & mask) == prefix) atomic_fetch_add_explicit(&hist[(v >> shift) & 255u], 1u, memory_order_relaxed);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-      // lane l owns digits 8l..8l+7: the digit where the count of larger keys first reaches need
-      uint cnt[8], owned = 0;
-      for (uint j = 0; j < 8; j++) {
-        cnt[j] = atomic_load_explicit(&hist[8 * lane + j], memory_order_relaxed);
-        owned += cnt[j];
-      }
-      const uint above = simd_sum(owned) - simd_prefix_inclusive_sum(owned);
-      if (above < need && need <= above + owned) {
-        uint cum = above;
-        for (int j = 7; j >= 0; j--) {
-          if (cum + cnt[j] >= need) { lo_hi[0] = 8 * lane + uint(j); lo_hi[1] = need - cum; break; }
-          cum += cnt[j];
-        }
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    prefix |= lo_hi[0] << shift;
+    qsa_digit(hist, pick, need, sg, lane);
+    prefix |= pick[0] << shift;
     mask |= 255u << shift;
-    need = lo_hi[1];
+    need = pick[1];
   }
   const uint thr = prefix;
-  // Parallel, ascending compaction: thread tt owns blocks [tt*R, (tt+1)*R). Everything above
-  // thr is kept; ties at thr are kept lowest index first until k are selected. The counts of
-  // the threads before tt: whole simdgroups from threadgroup memory, lanes by a prefix sum.
+  // Ascending compaction, with ties at the threshold taken lowest index first.
   const uint tt = uint(sg) * 32 + lane;
   const uint R = (nb + 1023) / 1024, b0 = tt * R, b1 = min(nb, b0 + R);
   uint na = 0, nt = 0;
   for (uint b = b0; b < b1; b++) {
-    const uint v = as_type<uint>(sc[b]);
+    const uint v = Packed ? pairs[b].x : as_type<uint>(sc[b]);
     na += v > thr ? 1u : 0u;
     nt += v == thr ? 1u : 0u;
   }
   const uint sga = simd_sum(na), sgt = simd_sum(nt);
-  if (lane == 0) { sgc[0][sg] = sga; sgc[1][sg] = sgt; }
+  if (lane == 0) { sgc[sg] = sga; sgc[32 + sg] = sgt; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint va = sgc[0][lane], vt = sgc[1][lane];
+  const uint va = sgc[lane], vt = sgc[32 + lane];
   const uint above_before = simd_shuffle(simd_prefix_exclusive_sum(va), sg) + simd_prefix_exclusive_sum(na);
   uint tie_before = simd_shuffle(simd_prefix_exclusive_sum(vt), sg) + simd_prefix_exclusive_sum(nt);
   const uint ties_needed = k - simd_sum(va);
   uint out = above_before + min(tie_before, ties_needed);
   for (uint b = b0; b < b1; b++) {
-    const uint v = as_type<uint>(sc[b]);
+    const uint v = Packed ? pairs[b].x : as_type<uint>(sc[b]);
     if (v > thr || (v == thr && tie_before < ties_needed)) {
       if (v == thr) tie_before++;
-      sel[size_t(row) * k + out++] = b;
+      dst[out++] = Packed ? pairs[b].y : b;
     }
   }
-  if (t == 0) nsel[row] = k;
+}
+
+// Short rows keep their own PSO, without the large histogram and candidate list.
+kernel void qsa_select(device const float* iq [[buffer(0)]], device const float* bk [[buffer(1)]],
+                       device float* scores [[buffer(2)]], device uint* sel [[buffer(3)]],
+                       device uint* nsel [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
+                       uint row [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]] LANE_PARAMS) {
+  threadgroup atomic_uint hist[256];
+  threadgroup uint pick[3], sgc[64];
+  const uint pos = ROW_POS(row);
+  const uint nb = (pos + 1) / a.ratio, k = a.budget / a.ratio;
+  if (t == 0) nsel[row] = nb <= k ? 0xFFFFFFFFu : k;
+  if (nb <= k) return;
+  device const float* sc = scores + size_t(row) * (a.cap / a.ratio);
+  qsa_finish<false>(sc, sel + size_t(row) * k, nullptr, hist, pick, sgc, t, sg, lane, nb, k, 24, 0, 0, k);
+}
+
+// Distance below the maximum of a crowded bucket, measured on the
+// positive float bit pattern. The first eight distances have exact bins.
+// Beyond those, each doubling is represented by four contiguous bins.
+static inline uint qsa_bucket(uint v, uint vmax) {
+  const uint dist = max(vmax, v) - v;
+  const uint sh = 29u - min(29u, clz(dist));
+  return 127u - ((sh << 2) + (dist >> sh));
+}
+
+template<bool Adaptive>
+static inline void qsa_coarse(device const float* sc, threadgroup atomic_uint* bins, threadgroup atomic_uint* hist,
+                              threadgroup uint* pick, ushort t, ushort sg, ushort lane, uint lo, uint hi,
+                              uint k, uint base, uint vmax) {
+  const uint half_shift = 16u * (sg & 1u);
+  for (uint i = t; i < 2048; i += 1024)
+    atomic_store_explicit(&bins[i], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint b = lo + lane; b < hi; b += 32) {
+    const uint d = Adaptive ? qsa_bucket(as_type<uint>(sc[b]), vmax)
+                            : clamp(as_type<uint>(sc[b]) >> 18, base, base + 127u) - base;
+    if (d) atomic_fetch_add_explicit(&bins[(sg >> 1) * 128u + d], 1u << half_shift, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < 256) {
+    // Only the count *above* bin zero affects the kth rank. Give the
+    // lowest bin a sentinel count of k instead of contending on its counter.
+    // A zero-bin cutoff always goes through the refinement path below.
+    // The distance histogram never maps a uint to bucket zero.
+    uint value = t == 0 ? k : 0;
+    if (t && t < 128) {
+      for (uint g = 0; g < 16; g++) {
+        const uint w = atomic_load_explicit(&bins[g * 128u + t], memory_order_relaxed);
+        value += (w & 65535u) + (w >> 16);
+      }
+    }
+    atomic_store_explicit(&hist[t], value, memory_order_relaxed);
+  }
+  qsa_digit(hist, pick, k, sg, lane);
+}
+
+// Long prefill. Nonnegative FP32 scores sort as unsigned integers. Count
+// 128 contiguous bins in the high bits, 32 per power of two. Only a
+// clipped or crowded cutoff needs a second histogram. No score is rounded.
+kernel void qsa_compact(device const float* iq [[buffer(0)]], device const float* bk [[buffer(1)]],
+                        device float* scores [[buffer(2)]], device uint* sel [[buffer(3)]],
+                        device uint* nsel [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
+                        uint row [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint hist[256], bins[2048];
+  threadgroup uint pick[3], sgc[64];
+  threadgroup uint2 pairs[1024];
+  const uint pos = a.p0 + row;
+  const uint nb = (pos + 1) / a.ratio, k = a.budget / a.ratio;
+  if (t == 0) nsel[row] = nb <= k ? 0xFFFFFFFFu : k;
+  if (nb <= k) return;
+  device const float* sc = scores + size_t(row) * (a.cap / a.ratio);
+  device uint* dst = sel + size_t(row) * k;
+
+  // One contiguous range per SIMD group. Neighboring groups share the low
+  // and high 16-bit halves of an atomic counter. Bound even an all-tied row.
+  const uint per = ((nb + 1023u) / 1024u) * 32u;
+  const uint lo = uint(sg) * per, hi = min(nb, lo + per);
+  const uint half_shift = 16u * (sg & 1u);
+  const uint base = 4096u;
+  if (per > 65535u) {
+    qsa_finish<false>(sc, dst, nullptr, hist, pick, sgc, t, sg, lane, nb, k, 24, 0, 0, k);
+    return;
+  }
+  qsa_coarse<false>(sc, bins, hist, pick, t, sg, lane, lo, hi, k, base, 0u);
+  uint digit = pick[0], need = pick[1], n = k - need + pick[2];
+  uint prefix = (base + digit) << 18, mask = 0xfffc0000u, lower = prefix;
+  const bool clipped = digit == 0 || digit == 127;
+  if (clipped || n > 1024) {
+    // If a wide cutoff bin is a single tied value (possibly with zero),
+    // determine the exact threshold without any more histogram passes.
+    // Count positives separately so an all-zero bucket is also a cheap case.
+    uint mn = 0xffffffffu, mx = 0u, nz = 0u;
+    for (uint i = t; i < nb; i += 1024) {
+      const uint v = as_type<uint>(sc[i]);
+      const bool take = v && (clamp(v >> 18, base, base + 127u) - base == digit);
+      mn = min(mn, take ? v : 0xffffffffu);
+      mx = max(mx, take ? v : 0u);
+      nz += uint(take);
+    }
+    mn = simd_min(mn); mx = simd_max(mx); nz = simd_sum(nz);
+    if (lane == 0) {
+      sgc[sg] = mn;
+      sgc[sg + 32] = mx;
+      atomic_store_explicit(hist + sg, nz, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint npos = simd_sum(atomic_load_explicit(hist + lane, memory_order_relaxed));
+    const uint vmin = simd_min(sgc[lane]), vmax = simd_max(sgc[lane + 32]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (npos < need || vmin == vmax) {
+      qsa_finish<false>(sc, dst, nullptr, hist, pick, sgc, t, sg, lane, nb, k,
+                        -1, npos < need ? 0u : vmax, 0, 0);
+      return;
+    }
+    // A clipped or crowded histogram can still be compacted. Recenter
+    // a single count pass on the maximum of the chosen bucket. Every
+    // score above this maximum goes into the top bin, so rank is k.
+    qsa_coarse<true>(sc, bins, hist, pick, t, sg, lane, lo, hi, k, base, vmax);
+    const uint code = 127u - pick[0], sh = (max(code, 4u) >> 2) - 1u;
+    const uint dist_lo = (code - 4u * sh) << sh;
+    if (!sh) {
+      qsa_finish<false>(sc, dst, nullptr, hist, pick, sgc, t, sg, lane, nb, k,
+                        -1, vmax - dist_lo, 0, 0);
+      return;
+    }
+    n = k - pick[1] + pick[2];
+    if (n > 1024u) {
+      // Fall back to a radix finish. The candidate array stays untouched.
+      qsa_finish<false>(sc, dst, nullptr, hist, pick, sgc, t, sg, lane, nb, k,
+                        clipped ? 24 : 16, clipped ? 0 : prefix, clipped ? 0 : mask, clipped ? k : need);
+      return;
+    }
+    const uint dist_hi = dist_lo + (1u << sh) - 1u;
+    lower = vmax - min(vmax, dist_hi);
+    digit = pick[0];
+    prefix = 0; mask = 0; need = k;
+  }
+  // Reuse per-group counts instead of reading every score just to count
+  // candidates again. Append consecutive 32-wide stripes in stable order.
+  uint count = 0;
+  for (uint i = digit + lane; i < 128; i += 32) {
+    const uint w = atomic_load_explicit(&bins[(sg >> 1) * 128u + i], memory_order_relaxed);
+    count += (w >> half_shift) & 65535u;
+  }
+  const uint total = simd_sum(count);
+  if (lane == 0) sgc[sg] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint offset = simd_shuffle(simd_prefix_exclusive_sum(sgc[lane]), sg);
+  for (uint start = lo; start < hi; start += 32) {
+    const uint i = start + lane;
+    const uint v = i < hi ? as_type<uint>(sc[i]) : 0u;
+    const uint take = uint(i < hi && v >= lower);
+    if (!simd_any(take != 0)) continue;
+    const uint index = offset + simd_prefix_exclusive_sum(take);
+    if (take) pairs[index] = uint2(v, i);
+    offset += simd_sum(take);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  qsa_finish<true>(sc, dst, pairs, hist, pick, sgc, t, sg, lane, n, k, mask ? 16 : 24, prefix, mask, need);
 }
 
 // Long-context qsa_select (decode / verify rows, many blocks): the same exact selection -- k-th largest
@@ -682,17 +852,24 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
       }
     }
   }
-  // partials: [row][h][split] -> (m, l, acc[hd])
+  // Same SMAX * (HD + 2) floats per head in either layout.
   for (int r = 0; r < 2; r++) {
     const uint hh = m0 + 8 * r;
     if (hh >= G) continue;
+#ifdef ATTN_PLANAR
+    device float* meta = part + (size_t(row) * a.nh + kvh * G + hh) * SMAX * (HD + 2);
+    if (sg == 0 && n0 == 0) { meta[sp] = m[r]; meta[SMAX + sp] = lsum[r]; }
+    device float* values = meta + 2 * SMAX + sp * HD;
+#else
     device float* pp = part + ((size_t(row) * a.nh + kvh * G + hh) * SMAX + sp) * (HD + 2);
     if (sg == 0 && n0 == 0) { pp[0] = m[r]; pp[1] = lsum[r]; }
+    device float* values = pp + 2;
+#endif
     for (int i = 0; i < 16; i++) {
       if (((i >> 2) & 1) != r) continue;
       const uint dn = n0 + (i & 3) + 16 * (i >> 3);
-      pp[2 + sg * 64 + dn] = o0[i];
-      pp[2 + sg * 64 + 32 + dn] = o1[i];
+      values[sg * 64 + dn] = o0[i];
+      values[sg * 64 + 32 + dn] = o1[i];
     }
   }
 }
@@ -709,6 +886,23 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
   const uint S = nsplits(ntok, a.skeys);
   device const float* pp = part + (size_t(row) * a.nh + h) * SMAX * (a.hd + 2);
+#ifdef ATTN_PLANAR
+  // One split per lane (S <= 32). Each SIMD group reads two contiguous
+  // headers, then broadcasts each scale and denominator in split order.
+  const ushort lane = t & 31;
+  const float mx = lane < S ? pp[lane] : -INFINITY;
+  const float den = lane < S ? pp[SMAX + lane] : 0.0f;
+  const float c = exp(mx - simd_max(mx));
+  device const float* values = pp + 2 * SMAX + t;
+  float L = 0.0f, o = 0.0f;
+#pragma clang loop unroll_count(4)
+  for (uint s = 0; s < S; s++) {
+    const float v = values[s * 256];
+    const float scale = simd_shuffle(c, ushort(s));
+    L += simd_shuffle(den, ushort(s)) * scale;
+    o += v * scale;
+  }
+#else
   float M_ = -INFINITY;
   for (uint s = 0; s < S; s++) M_ = max(M_, pp[s * (a.hd + 2)]);
   float L = 0.0f, o = 0.0f;
@@ -717,6 +911,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
     L += pp[s * (a.hd + 2) + 1] * c;
     o += pp[s * (a.hd + 2) + 2 + t] * c;
   }
+#endif
   o = o / L * sigm(gate[row * a.nh * a.hd + h * a.hd + t]);
   of[frag_off(a.row0 + row, h * a.hd + t, a.nh * a.hd)] = act_t(o);
 }
@@ -727,6 +922,7 @@ kernel void attn_merge(device const float* part [[buffer(0)]], device const floa
 kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                              device act_t* of [[buffer(4)]], constant AttnArgs& a [[buffer(5)]],
+                             constant uint& pf_fast [[buffer(6)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -798,7 +994,11 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
     for (int i = 0; i < 16; i++) Sp[sg][i][l] = cs[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s[16];
-    for (int i = 0; i < 16; i++) {
+    // The first query can see the entire tile. Unaligned p0 can leave two boundary tiles.
+    if (pf_fast && j0 + TT <= a.p0 + q0 + 1u) {
+      for (int i = 0; i < 16; i++)
+        s[i] = (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale;
+    } else for (int i = 0; i < 16; i++) {
       const uint r = (i >> 2) & 1;
       const uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
       s[i] = (j <= row_pos[r] && j < j_end) ? (((Sp[0][i][l] + Sp[1][i][l]) + Sp[2][i][l]) + Sp[3][i][l]) * scale : -INFINITY;
@@ -876,6 +1076,7 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
                              device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                              device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
                              device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                             constant uint& pf_fast [[buffer(8)]],
                              uint2 g [[threadgroup_position_in_grid]],
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -926,7 +1127,13 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
   for (uint j0 = 0; j0 < ntok; j0 += TT) {
     for (int i = 0; i < 16; i++) cs[i] = 0.0f;
     uint tv[8];
-    for (int hh = 0; hh < 2; hh++)
+    // n0 and j0 are multiples of four. One selected block supplies four V addresses.
+    if (pf_fast && r4 && !all && j0 + TT <= nb_tok) {
+      for (int hh = 0; hh < 2; hh++) {
+        const uint base = sel[sel_row + ((j0 + n0 + 16 * hh) >> 2)] << 2;
+        for (int e = 0; e < 4; e++) tv[hh * 4 + e] = base + e;
+      }
+    } else for (int hh = 0; hh < 2; hh++)
       for (int e = 0; e < 4; e++) {
         const uint j = j0 + n0 + e + 16 * hh;
         tv[hh * 4 + e] = j < ntok ? tokof(j) : 0xFFFFFFFFu;
@@ -1051,6 +1258,49 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
   }
 }
 
+// Partition the sorted QSA lists at sampled keys from row zero. Each lane merges
+// a disjoint key interval, so equal keys stay together. The sum of input ranks
+// reserves enough space even without duplicates. Compact in lane order to keep
+// exactly the serial tile boundaries and FP32 softmax order. SG 0 borrows the
+// unused score buffer for two Rows*512 uint arrays until the metadata barrier.
+template <int Rows>
+static inline uint pf_merge_blocks(device const uint* sel, device const uint* nsel,
+                                   uint row, uint stride, ushort lane, threadgroup uint* scratch) {
+  uint idx[Rows], end[Rows];
+  const uint pivot = sel[size_t(row) * stride + (uint(lane) * nsel[row] / 32u)];
+  uint start = 0;
+  for (int r = 0; r < Rows; r++) {
+    uint lo = 0, hi = nsel[row + r];
+    while (lo < hi) {
+      const uint mid = (lo + hi) >> 1;
+      if (sel[size_t(row + r) * stride + mid] < pivot) lo = mid + 1;
+      else hi = mid;
+    }
+    idx[r] = lane == 0 ? 0u : lo;
+    const uint next = simd_shuffle_down(idx[r], 1);
+    end[r] = lane == 31 ? nsel[row + r] : next;
+    start += idx[r];
+  }
+  uint count = 0;
+  for (;;) {
+    uint key = 0xFFFFFFFFu, v[Rows];
+    for (int r = 0; r < Rows; r++) {
+      v[r] = idx[r] < end[r] ? sel[size_t(row + r) * stride + idx[r]] : 0xFFFFFFFFu;
+      key = min(key, v[r]);
+    }
+    if (key == 0xFFFFFFFFu) break;
+    uint mask = 0;
+    for (int r = 0; r < Rows; r++) {
+      if (v[r] == key) { mask |= 1u << r; idx[r]++; }
+    }
+    scratch[start + count++] = (key << Rows) | mask;
+  }
+  const uint offset = simd_prefix_exclusive_sum(count);
+  for (uint i = 0; i < count; i++) scratch[Rows * 512 + offset + i] = scratch[start + i];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  return simd_sum(count);
+}
+
 // 2-row batched sparse prefill attention for M > MAXM, G <= 8, hd == 256, ratio == 4, budget/ratio <= 512.
 // Packs 2 adjacent query rows (2 x G <= 16 heads) into one 16x32 NAX tile so tiles are 100% full,
 // merging their sorted QSA block lists into a union with a 2-bit per-token validity mask.
@@ -1058,6 +1308,7 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
                               device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                               device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
                               device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                              constant uint& pf_fast [[buffer(8)]],
                               uint2 g [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1077,20 +1328,32 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
   const bool both_all = all0 && all1;
   uint nu = 0u, n_utail = 0u;
   if (!both_all) {
+    uint u = 0u;
+    // Mixed dense/sparse groups and short final groups retain the serial merge.
+    const bool parallel = pf_fast && !all0 && !all1 && nsel[row0] > 0u;
+    if (sg == 0 && parallel) {
+      threadgroup uint* scratch = (threadgroup uint*)Sp;
+      u = pf_merge_blocks<2>(sel, nsel, row0, k, l, scratch);
+      threadgroup const uint* blocks = scratch + 1024;
+      for (uint i = l; i < u; i += 32u) ublk[i] = blocks[i];
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (sg == 0 && l == 0) {
-      const uint nb0 = all0 ? ((pos0 + 1u) >> 2) : nsel[row0];
-      const uint nb1 = !has1 ? 0u : (all1 ? ((pos1 + 1u) >> 2) : nsel[row1]);
-      const size_t sr0 = size_t(row0) * k, sr1 = size_t(row1) * k;
-      uint i0 = 0u, i1 = 0u, u = 0u;
-      while (i0 < nb0 && i1 < nb1) {
-        const uint b0 = all0 ? i0 : sel[sr0 + i0];
-        const uint b1 = all1 ? i1 : sel[sr1 + i1];
-        if (b0 < b1) { ublk[u++] = (b0 << 2) | 1u; i0++; }
-        else if (b1 < b0) { ublk[u++] = (b1 << 2) | 2u; i1++; }
-        else { ublk[u++] = (b0 << 2) | 3u; i0++; i1++; }
+      if (!parallel) {
+        const uint nb0 = all0 ? ((pos0 + 1u) >> 2) : nsel[row0];
+        const uint nb1 = !has1 ? 0u : (all1 ? ((pos1 + 1u) >> 2) : nsel[row1]);
+        const size_t sr0 = size_t(row0) * k, sr1 = size_t(row1) * k;
+        uint i0 = 0u, i1 = 0u;
+        while (i0 < nb0 && i1 < nb1) {
+          const uint b0 = all0 ? i0 : sel[sr0 + i0];
+          const uint b1 = all1 ? i1 : sel[sr1 + i1];
+          if (b0 < b1) { ublk[u++] = (b0 << 2) | 1u; i0++; }
+          else if (b1 < b0) { ublk[u++] = (b1 << 2) | 2u; i1++; }
+          else { ublk[u++] = (b0 << 2) | 3u; i0++; i1++; }
+        }
+        while (i0 < nb0) { const uint b0 = all0 ? i0 : sel[sr0 + i0]; ublk[u++] = (b0 << 2) | 1u; i0++; }
+        while (i1 < nb1) { const uint b1 = all1 ? i1 : sel[sr1 + i1]; ublk[u++] = (b1 << 2) | 2u; i1++; }
       }
-      while (i0 < nb0) { const uint b0 = all0 ? i0 : sel[sr0 + i0]; ublk[u++] = (b0 << 2) | 1u; i0++; }
-      while (i1 < nb1) { const uint b1 = all1 ? i1 : sel[sr1 + i1]; ublk[u++] = (b1 << 2) | 2u; i1++; }
       const uint tail0_0 = (pos0 + 1u) & ~3u;
       const uint tail0_1 = (pos1 + 1u) & ~3u;
       uint nt = 0u;
@@ -1300,6 +1563,7 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
                                  device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                                  device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
                                  device act_t* of [[buffer(6)]], constant AttnArgs& a [[buffer(7)]],
+                                 constant uint& pf_fast [[buffer(8)]],
                                  uint2 g [[threadgroup_position_in_grid]],
                                  ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
@@ -1335,30 +1599,45 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
   const bool all4 = all_r[0] && all_r[1] && all_r[2] && all_r[3];
   uint nu = 0u, n_utail = 0u;
   if (!all4) {
-    if (tid == 0u) {
-      uint nb[4], idx[4] = {0u, 0u, 0u, 0u};
-      size_t sr[4];
-      for (int r = 0; r < 4; r++) {
-        nb[r] = !has[r] ? 0u : (all_r[r] ? ((pos[r] + 1u) >> 2) : nsel[row0 + r]);
-        sr[r] = size_t(row0 + r) * k;
+    uint u = 0u;
+    // Mixed dense/sparse groups and short final groups retain the serial merge.
+    const bool parallel = pf_fast && !all_r[0] && !all_r[1] && !all_r[2] && !all_r[3] && nsel[row0] > 0u;
+    if (sg == 0 && parallel) {
+      threadgroup uint* scratch = (threadgroup uint*)Sp;
+      u = pf_merge_blocks<4>(sel, nsel, row0, k, l, scratch);
+      threadgroup const uint* blocks = scratch + 2048;
+      for (uint i = l; i < u; i += 32u) ublk_id[i] = ushort(blocks[i] >> 4);
+      for (uint i = 2u * l; i < u; i += 64u) {
+        const uint high = i + 1u < u ? blocks[i + 1u] << 4 : 0u;
+        ublk_msk[i >> 1] = uchar((blocks[i] & 15u) | high);
       }
-      uint u = 0u;
-      for (;;) {
-        uint mn = 0xFFFFFFFFu;
-        uint bv[4];
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg == 0 && l == 0) {
+      if (!parallel) {
+        uint nb[4], idx[4] = {0u, 0u, 0u, 0u};
+        size_t sr[4];
         for (int r = 0; r < 4; r++) {
-          bv[r] = (idx[r] < nb[r]) ? (all_r[r] ? idx[r] : sel[sr[r] + idx[r]]) : 0xFFFFFFFFu;
-          if (bv[r] < mn) mn = bv[r];
+          nb[r] = !has[r] ? 0u : (all_r[r] ? ((pos[r] + 1u) >> 2) : nsel[row0 + r]);
+          sr[r] = size_t(row0 + r) * k;
         }
-        if (mn == 0xFFFFFFFFu) break;
-        uint msk = 0u;
-        for (int r = 0; r < 4; r++) {
-          if (bv[r] == mn) { msk |= (1u << r); idx[r]++; }
+        for (;;) {
+          uint mn = 0xFFFFFFFFu;
+          uint bv[4];
+          for (int r = 0; r < 4; r++) {
+            bv[r] = (idx[r] < nb[r]) ? (all_r[r] ? idx[r] : sel[sr[r] + idx[r]]) : 0xFFFFFFFFu;
+            if (bv[r] < mn) mn = bv[r];
+          }
+          if (mn == 0xFFFFFFFFu) break;
+          uint msk = 0u;
+          for (int r = 0; r < 4; r++) {
+            if (bv[r] == mn) { msk |= (1u << r); idx[r]++; }
+          }
+          ublk_id[u] = ushort(mn);
+          if ((u & 1u) == 0u) ublk_msk[u >> 1] = uchar(msk);
+          else ublk_msk[u >> 1] |= uchar(msk << 4);
+          u++;
         }
-        ublk_id[u] = ushort(mn);
-        if ((u & 1u) == 0u) ublk_msk[u >> 1] = uchar(msk);
-        else ublk_msk[u >> 1] |= uchar(msk << 4);
-        u++;
       }
       const uint tail0_0 = (pos[0] + 1u) & ~3u;
       const uint b_start = tail0_0 >> 2;

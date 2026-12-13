@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- Qwen4 root-model startup refuses GPUs that report incompatible BF16 or INT8 cooperative matrix layouts instead of continuing to inference.
+- [Active support](docs/support.md) now covers Qwen4-35B-A3B Prime, Qwen4-35B-A3B W4 and Hy4-flash v4. The original Qwen4 W8, Inkling-2-Mini and ERNIE-5.5-Flash-Preview are legacy. The CLI keeps their names, labels them in `models` and `doctor`, and warns when you select one. No installed pack is replaced.
+- The Studio workflow defaults to the active packs. Shared matrix checks still run without legacy weights. Select `all` for Inkling and ERNIE checks.
+
+## v2026.12.13
+
+- Qwen4 overlaps independent decode work, batches DFlash2 verification and lane updates, and reuses pooled prefixes. The release keeps the original pack precision.
+
+- On M5 Ultra, Qwen4 Prime pools can reuse spare space in the main cache for up to three long worker conversations. Larger prompts can still use the full context after the workers finish. [Limits and rollback](docs/qwen4-prefill-lanes.md#long-conversations)
+- `dankattn run hy4-v3 --pull` and `serve hy4-v3 --pull` now download and repair v3 in the v3 directory. `hy4` still selects v4.
+- Fix a Python 3.11 syntax error in `convert/pack.py` when formatting the Qwen4 precision description.
+- Qwen4 plain-text chat responses now preserve indentation and trailing whitespace in JSON, matching the streamed text.
+- `dankattn doctor` now reports missing or truncated model shards. Retry an interrupted download with `dankattn pull <model>`. The CLI checks the main manifest and declared tensor ranges before reporting a pack ready.
+- Release updates now keep downloaded models, protect local commits when switching branches and report Python setup failures. If an older updater stops after a model download, [rerun the installer from outside the checkout](docs/install.md#recovering-an-older-release-install).
+- Fix missing output rows in the shared split-K Metal kernel. This corrects ERNIE-5.5 replies and also affects non-default Inkling configurations. ERNIE skips older disk snapshots on the first run and rebuilds them as needed.
+- Qwen4 enables SSD prefix caching by default for text conversations from 4,096 processed tokens. Set `DANKATTN_PCACHE=0` before launch to opt out. [Storage and cleanup](docs/install.md#ssd-prefix-cache-storage) covers the 40 GB budget and how to delete saved conversation data.
+- SSD caches use private, single-writer directories. Qwen4 v3 validates the pack and configuration, checks snapshot integrity and shares a disk budget across packs. Existing snapshots stay on disk and start cold. See [migration and cleanup](docs/install.md#ssd-prefix-cache-storage).
+- Inkling 2 Mini shares global KV reads across eligible verification rows on M5 Ultra with KV8 at 65,536 tokens and above. See [paired verification](docs/inkling-verify.md).
+- Qwen4 batches eligible DFlash2 drafts and sparse lane indexing on M5 Ultra, and compacts long-prompt selection on M5 and M5 Ultra. Interleaved prompts preserve the natural prefill tile arithmetic, which can correct replies that differed from solo. See [controls and tests](docs/qwen4-prefill-lanes.md).
+- Qwen4 now applies `min_p` in native sampling and honors `top_k` above 64 through the full sampler. Requesting logprobs alone reports the native sample. These fixes can change seeded replies compared with older versions.
+- Qwen4 pool and grouped requests can share a forward pass with grammar masks, logprobs and penalties. Forced grammar spans preserve outstanding rows.
+- Qwen4 bounds n-gram history, skips unused prefill projections and specializes the hyper-connection kernel for the loaded model. See the [Studio measurements](docs/benchmarks/qwen4-engine.md).
+
 ## v2026.12.10
 
 ### Prime: a new Qwen4-35B-A3B pack (`qwen4-35b-prime`, #19, #26, #27, #28)

@@ -1,0 +1,81 @@
+{
+  "engine_sha256": "b54590c1d58e46d3a22ad16488ae2e90592ed551d7758649cb4b22ef4514ecf8",
+  "ids_sha256": "c677766ec4a60d16844d16263081d79f36e33953d5b94b538f03e703b8f61f46",
+  "pack": "pack-w8mix-cp",
+  "context": 1024,
+  "steps": 64,
+  "walltest": {
+    "slot_1": {
+      "wall_ms": 8.9,
+      "gpu_ms": 8.72,
+      "outside_gpu_ms": 0.18
+    },
+    "lanes_1": {
+      "wall_ms": 8.99,
+      "gpu_ms": 8.78,
+      "outside_gpu_ms": 0.21
+    },
+    "lanes_2": {
+      "wall_ms": 10.29,
+      "gpu_ms": 9.94,
+      "outside_gpu_ms": 0.35
+    },
+    "lanes_4": {
+      "wall_ms": 12.69,
+      "gpu_ms": 12.26,
+      "outside_gpu_ms": 0.43
+    }
+  },
+  "profiled_ms_includes_instrumentation": {
+    "mm.dn": 1.284,
+    "mm.up": 1.137,
+    "mm.in": 1.133,
+    "mm.moe.gu": 1.025,
+    "mm.out": 0.913,
+    "hc_pre": 0.854,
+    "mm.moe.dn": 0.745,
+    "mm.moe.in": 0.603,
+    "mm.lm.shadow": 0.46,
+    "mm.moe.sdown": 0.424,
+    "gdn": 0.408,
+    "route": 0.376,
+    "attn_rows": 0.338,
+    "attn_merge": 0.203,
+    "argmax": 0.072,
+    "attn_prep": 0.063,
+    "ple_gate": 0.053,
+    "mm.ple.kv": 0.047,
+    "lm.select": 0.042,
+    "mm.lm.exact": 0.036,
+    "df2.tap": 0.031,
+    "ple_conv": 0.008,
+    "lm.gather": 0.007,
+    "embed": 0.006,
+    "lm.scatter": 0.004,
+    "copy": 0.003,
+    "mm.lm.head": 0.0
+  },
+  "unprofiled_step_ms": 8.776,
+  "stage_model": {
+    "barrier_stages": 563,
+    "weights_bytes": 4272050176.0,
+    "predicted_ms": 8.282725618957993,
+    "measured_adjusted_ms": 8.772499999999999,
+    "residual_ms": 0.48977438104200566,
+    "terms_us": {
+      "dependency (barriers)": 996.509999999993,
+      "issue (no barrier)": 6.400000000000003,
+      "first touch": 226.80000000000075,
+      "bytes at 1.19 TB/s": 3589.9581310924514,
+      "sub-streams": 215.39748786554588,
+      "scales + epilogue": 728.9999999999968,
+      "threadgroup reduce": 646.7500000000049,
+      "split-K join": 173.15000000000006,
+      "other ops (measured, beyond floor)": 1770.4500000000019,
+      "fused epilogues": 122.31000000000016,
+      "ride-along prefetch (measured)": -194.0,
+      "row-dependent (measured)": 0.0
+    },
+    "unknown": {}
+  }
+}

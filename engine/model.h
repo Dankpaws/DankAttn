@@ -1,5 +1,6 @@
 // DankAttn: Qwen3.8-Flash-Next (qwen4_exp) on a DankAttn pack, M <= 16 rows per step.
 #pragma once
+#include "core/pack_identity.h"
 #include "core/pack.h"
 #include "core/mtl4.h"
 #include "core/burst_edit.h"
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <span>
 #include <vector>
 #include <functional>
 #include <chrono>
@@ -75,6 +77,7 @@ struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of C
 // drafts as usual, but every verify row is re-sampled by the caller's exact sampler under the request's
 // token mask, and drafts are kept while they equal those samples. Implemented by serve.inc.
 struct ExactHook {
+  bool observe = false;  // report logprobs without changing the native sample
   bool constrained = false;  // masks come from the front end (OPMK / OPFF / OPSM)
   virtual ~ExactHook() = default;
   // the control message for the token after the current anchor: a mask (empty: any token) or, is_ff,
@@ -160,6 +163,15 @@ struct Df2Sched {
 
 struct GdnArgs { uint32_t M, split, N, nk, nv, dk, dv, conv_par, mode, row0 = 0; };
 struct NgramTable;
+
+// Owned by one serving request. Workers write only private CPU storage.
+// Join on cancellation before the table or request can go away.
+struct PleSlice {
+  dispatch_group_t group = nil;
+  std::shared_ptr<std::vector<uint16_t>> data;
+  uint32_t start = 0, rows = 0;
+  ~PleSlice() { if (group) dispatch_group_wait(group, DISPATCH_TIME_FOREVER); }
+};
 struct Rec;  // CPU-side PLE n-gram rows (engine/ngram.mm)
 
 // kv8 for Models built from now on: -1 = from DANKATTN_KV8, else 0/1 (kvtest builds one of each)
@@ -171,6 +183,7 @@ inline bool kv8_default() {
 }
 
 struct Model {
+  dankattn::PackIdentity pack_identity;
   mtl::Ctx C;
   std::string dir;
   // config
@@ -192,7 +205,7 @@ struct Model {
   Raw mix_norm, embed;
   NgramTable* ngram = nullptr;
   // kernels
-  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_pre_pf_q8 = nil, k_hc_mid, k_hc_mix, k_gdn, k_gdn_acc = nil,
+  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_pre_pf_q8 = nil, k_hc_mid, k_hc_mix, k_gdn, k_gdn_verify = nil, k_gdn_acc = nil,
       k_embed, k_argmax, k_route, k_plan, k_act, k_comb, k_attn_prep, k_attn_blocks, k_qsa, k_attn_rows,
       k_ple_gate, k_ple_conv, k_ple_conv_acc = nil;
   // scratch
@@ -214,7 +227,9 @@ struct Model {
   id<MTLSharedEvent> ple_event;
   uint64_t ple_wait = 0, ple_counter = 0;
   dispatch_group_t plain_rows_grp = nil;  // forward(): this step's async n-gram rows (nil: none in flight)  // > 0: wait for ple_event >= ple_wait before PLE
-  id<MTLComputePipelineState> k_qsa_scores;
+  id<MTLComputePipelineState> k_qsa_scores, k_qsa_compact = nil;
+  size_t qsa_slab_words = 0;  // score scratch available for sub-batching, or zero for the original layout
+  uint32_t qsa_compact_nb = 0;  // minimum complete blocks at the first prefill row
   // long-context block select (attn.metal qsa_mt): decode/verify rows with >= qmt_nb blocks
   // (DANKATTN_QSA_MT_NB, 0 = off) take six chunked dispatches instead of one threadgroup per row
   static constexpr uint32_t QMT_CH = 4096;
@@ -232,7 +247,7 @@ struct Model {
   id<MTLBuffer> lp_c = nil, lp_yh = nil, lp_tk = nil, lp_bits = nil, lp_slot = nil, lp_ctl = nil, lp_y = nil, lp_xn = nil;
   id<MTLBuffer> lp_ref = nil, lp_refi = nil, lp_st = nil;
   id<MTLComputePipelineState> k_lp_chunk = nil, k_lp_mark = nil, k_lp_bucket = nil, k_lp_gather = nil, k_lp_scatter = nil,
-                              k_lp_check = nil;
+                              k_lp_check = nil, k_lp_scatter_max = nil;
   id<MTLBuffer> mm_ind = nil;  // mm(): dispatch the main grid indirectly from mm_ind at mm_ind_off
   size_t mm_ind_off = 0;
   void lp_build(const Model* share, bool big_gpu);
@@ -248,6 +263,13 @@ struct Model {
   id<MTLBuffer> g_w, g_u, g_ks, g_qs, g_p, g_gc;
   void encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, uint32_t M);
   id<MTLComputePipelineState> k_epi1[2][2], k_epi2[2][2], k_epi3[2][2];  // epi3: [w8 experts][gs64]
+  // Match the original pipeline as well as its exact reduction tree.
+  struct RowKernel {
+    id<MTLComputePipelineState> original, specialized;
+    uint32_t k, slices, splits;
+  };
+  std::vector<RowKernel> row_kernels, verify_kernels, expert_kernels[2], dense_kernels[2];
+  id<MTLComputePipelineState> k_hc_pre_residual = nil;
   id<MTLComputePipelineState> k_mm_w16 = nil, k_epi1_w16 = nil, k_epi2_w16 = nil;
   id<MTLComputePipelineState> k_mmp_w16[3] = {}, k_mmp_w16_nf2[3] = {}, k_mmp_w16_nf1f[3] = {};
   bool act_fp16 = false, has_w16 = false;
@@ -261,6 +283,8 @@ struct Model {
   id<MTLComputePipelineState> k_frag_q8[2];        // [gs64]: bf16 frag -> int8 frag + per-(row,group) scale
   id<MTLBuffer> x_i8, x_sc;
   uint32_t mmp_min = 512;
+  uint32_t unsplit_rows = 0;  // preserve the dense matmul algorithm on partial prefill slices
+  bool mmp_eligible(uint32_t rows) const { return std::max(rows, unsplit_rows) >= mmp_min; }
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
   bool hnf_q8_ready = false;  // true when hc_pre_pf_q8 already populated x_i8/x_sc for the next mm.dn
   uint32_t xf_q8_gs = 0;      // non-zero when x_i8/x_sc already hold frag_q8(xf, M, K, gs)
@@ -347,18 +371,23 @@ struct Model {
     id<MTLBuffer> k_cache = nil, v_cache = nil;
   };
   bool has_df2 = false, df2_synced = false, df2_has_sel = false;
+  bool lane_df2_batch = false, lane_mtp_cold = false;
+  uint32_t lane_df2_keep = 0;
   uint32_t df2_nL = 0, df2_nh = 0, df2_nkv = 0, df2_hd = 0, df2_I = 0;
+  unsigned df2_width_mode = 0;
+  bool df2_sub_merge = false;
   uint32_t df2_block = 8, df2_mask_id = 0, df2_window = 2048, df2_conv_gs = 16;
   uint32_t df2_cap = 2048, df2_ctx_pos = 0;
   float df2_eps = 1e-6f, df2_rope_theta = 1e7f, df2_softcap = 0.0f;
   std::vector<uint32_t> df2_target_layers;
   std::vector<int> df2_tap_at_layer;  // size nL: tap index to capture at start of layer li (-1 if none)
+  std::vector<RowKernel> df2_kernels;
   Lin df2_fc, df2_sel_hproj;
   Raw df2_hidden_norm, df2_norm, df2_sel_pred_cb, df2_sel_succ_cb;
   std::vector<Df2Layer> df2_L;
   std::vector<id<MTLBuffer>> df2_files;
   id<MTLComputePipelineState> k_df2_gpu_accept = nil, k_df2_tap_mean = nil, k_df2_cat_taps = nil, k_df2_embed = nil, k_df2_embed_rms = nil,
-      k_df2_rms = nil, k_df2_conv = nil, k_df2_conv1_rms = nil, k_df2_kv_ctx = nil, k_df2_qkv_rope = nil,
+      k_df2_project_conv = nil, k_df2_rms = nil, k_df2_conv = nil, k_df2_conv1_rms = nil, k_df2_kv_ctx = nil, k_df2_kv_ctx4 = nil, k_df2_qkv_rope = nil,
       k_df2_attn = nil, k_df2_attn_split = nil, k_df2_attn_reduce = nil, k_df2_topk16_p1 = nil,
       k_df2_topk16_p2 = nil, k_df2_select = nil,
       k_mm_w4g64_epi3 = nil, k_mm_w4g128_epi3 = nil, k_mm_w8g64_epi3 = nil, k_mm_w8g128_epi3 = nil;
@@ -371,8 +400,9 @@ struct Model {
   uint64_t df2_acc_val = 0;
   Df2Sched df2_sched;
   void encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0, id<MTLBuffer> gpu_acc = nil);
+  struct Df2Lane { Model* model; uint32_t anchor; };
   void encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc = nil,
-                        uint32_t pos_off = 0);
+                        uint32_t pos_off = 0, std::span<const Df2Lane> batch = {});
   void df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms = nullptr);
   // DFlash2 on pool lanes (joint speculation). Called on the driver after a joint verify: its taps hold every lane's
   // rows; the context projections run once over all rows, then each lane's accepted rows go into that lane's own ring.
@@ -394,6 +424,7 @@ struct Model {
   std::chrono::steady_clock::time_point enc_t0;  // cumulative CPU ms: encoding, host-side prep (rope, n-grams)
   Raw mtp_mix_norm, mtp_norm_emb, mtp_norm_hid;
   uint32_t mtp_pos = 0, seed = 0, prev_dn_N = 0;
+  uint32_t mtp_lane_origin = 0;  // first target position represented by a newly seeded MTP lane suffix
   uint32_t spec_level = 0;  // joint speculation: log2 of this lane's chain depth
   uint32_t acc_src0 = 0;
   id<MTLBuffer> dump_h = nil, dump_moe = nil;
@@ -403,19 +434,27 @@ struct Model {
   double dense_bytes = 0;
   std::map<std::string, double> bytes_by_tag;  // btest: dense weight bytes per op tag
   id<MTLBuffer> dump_nslots = nil;
+  id<MTLComputePipelineState> k_route16 = nil;
   id<MTLComputePipelineState> k_route1 = nil;  // moe_route at M = 1 (plain decode)
   id<MTLComputePipelineState> k_copy_u32;  // dtest: every layer's streams and pending MoE output    // joint speculation: driver h_tgt row of this lane's first pending accept pair
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;
   // sampling (temp <= 0: greedy)
-  float temp = 0.0f, top_p = 1.0f;
+  float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
   bool tol_off = false;  // this request asked for exact acceptance (request flags & 8): DANKATTN_TOL does not apply
   uint32_t top_k = 20;
   uint64_t sample_seed = 0;
   // joint steps: each row sampled with its own lane's settings and position (forward_lanes fills this
   // while it encodes, and only when some lane samples; layout matches RowSamp in ops.metal)
-  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; };
+  struct SampleArgs {
+    uint32_t M, N;
+    float temp, top_p;
+    uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row;
+    float min_p;
+  };
+  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; float min_p; };
   std::vector<RowSamp> row_samp;
+  void prepare_sampling_rows(uint32_t ahead);
   bool lane_rows = false;  // a forward_lanes step is being encoded: sampling comes from row_samp only
   id<MTLComputePipelineState> k_sample;
   bool mtp_synced = false;
@@ -431,8 +470,11 @@ struct Model {
   uint64_t prefix_fingerprint() const;
   size_t prefix_bytes(uint32_t p) const;
   size_t df2_ring_bytes() const;  // one DFlash2 context ring (K or V) of one drafter layer
-  static bool read_prefix_header(const std::string& path, uint64_t expected_fp,
-                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr);
+  bool read_prefix_header(const std::string& path, uint64_t expected_fp,
+                                 std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr) const;
+  // The scheduler waits for shared Metal copies before dispatching file I/O.
+  bool save_prefix_synced(const std::string& path, double* ms, size_t* bytes);
+  bool load_prefix_synced(const std::string& path, double* ms);
   bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
   bool load_prefix(const std::string& path, double* out_ms = nullptr);
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
@@ -469,16 +511,29 @@ struct Model {
 
   // share: another Model on the same pack whose device, pipelines and (read-only) weight buffers
   // this one reuses; it then only owns its own conversation state
-  Model(const std::string& pack_dir, uint32_t capacity, const Model* share = nullptr);
+  Model(const std::string& pack_dir, uint32_t capacity, const Model* share = nullptr, bool pool_storage = false);
+  // Only the main pool slot can own placement heaps. Loaned views keep the
+  // original K/V scale stride in this slot, so cap itself never shrinks.
+  bool heap_kv = false;
+  uint32_t loan_limit = UINT32_MAX;
+  bool cache_fits(size_t end) const { return end <= cap && end <= size_t(loan_limit) + MAXM; }
+  struct CacheView {
+    id<MTLBuffer> Kc, Vc, rawk, bk;
+  };
+  std::vector<CacheView> alternate;
+  uint32_t alternate_cap = 0;
+  bool prepare_loan(const Model& owner, uint32_t width, uint32_t index);
+  void swap_cache();
   // Feed M tokens at positions pos..pos+M-1; returns greedy next token per row.
   std::vector<uint32_t> step(const std::vector<uint32_t>& toks, double* gpu_ms = nullptr,
                              std::vector<float>* logits_out = nullptr,
                              std::map<std::string, double>* profile = nullptr);  // per-op GPU ms
   void reset();
   // mode 0: feed and commit; mode 1: verify (commit later with commit(j))
+  enum class Output { Tokens, PrefillLast, PrefillState };
   std::vector<uint32_t> forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms = nullptr,
                                 std::vector<float>* logits_out = nullptr,
-                                std::map<std::string, double>* profile = nullptr);
+                                std::map<std::string, double>* profile = nullptr, Output output = Output::Tokens);
   void commit(uint32_t j);
   // Lanes: several conversations (Models on the same pack, built with `share`) advance in ONE step.
   // The rows of all lanes are concatenated (at most MAXM in total); every stateless op runs once over
@@ -518,6 +573,7 @@ struct Model {
   // Lane-batched stateful ops (DANKATTN_LANE_BATCH, default on): one dispatch per layer for every lane of a
   // joint step; each lane's state is found through a table of buffer addresses, each row's lane in rowlane
   bool lane_batch = true;
+  id<MTLComputePipelineState> k_qsa_scores_l = nil, k_qsa_l = nil;
   id<MTLComputePipelineState> k_gdn_lanes, k_attn_prep_l, k_attn_blocks_l, k_attn_rows_l, k_attn_merge_l;
   id<MTLBuffer> lane_attn_tab, lane_gdn_tab, rowlane, rope_lanes, rope_blk_lanes;
   void lanes_tables();  // rowlane and the step's rope tables, from jl
@@ -525,7 +581,11 @@ struct Model {
   void encode_attn_lanes_b(Rec& rc, Layer& l, size_t li);
   std::vector<uint32_t> mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
                                     double* gpu_ms = nullptr);
-  uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr);
+  uint32_t last_feed_row = 0;  // final logits row before any native MTP pass
+  // A nonzero remaining count promises more prompt rows before any sampling.
+  // The caller must discard an incomplete DF2 ring on cancellation.
+  uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr, size_t remaining = 0,
+                PleSlice* ple = nullptr, std::span<const uint32_t> next = {});
   ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
   // Optional cooperative yield hooks called between generate() rounds when the GPU is idle,
   // allowing Server::run_pool() to admit and step concurrent pool lanes without waiting for slot 0.
@@ -555,6 +615,7 @@ struct Model {
     }
     return a;
   }
+  uint32_t plain_decode(uint32_t x, uint32_t count, const std::function<bool(uint32_t)>& cb, SpecStats* st);
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                     const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
@@ -570,12 +631,17 @@ struct Model {
   // Encode before the first write to recurrent state (S, conv / PLE history, h_last_row) in a step: orders it after
   // any checkpoint / snapshot copy still reading that state on the GPU (Mtl4Runtime::fence_copies)
   void state_fence(Rec& rc);
+  void reset_synced();
   void sync_copies() { if (mtl4 && mtl4->enabled) mtl4->wait_copies(); }  // CPU: those copies have finished
   // checkpoint blob copies: q4 (ordered by state_fence) with MTL4, else the legacy queue as before
   void state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait);
-  uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0);
+  void start_plain_rows(const uint32_t* toks, uint32_t M);
+  void finish_plain_rows();
+  void encode_embed(Rec& rc, uint32_t M);
+  uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output = Output::Tokens,
+                        uint32_t first_layer = 0);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
-                  int out_slot);
+                  int out_slot, uint32_t sample_base = 0);
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,
             bool barrier = true);
   void copy_enc(id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst,

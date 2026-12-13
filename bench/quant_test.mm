@@ -124,10 +124,12 @@ static int run_tier(mtl::Ctx& C, const std::string& mm2_src, int wbits, uint32_t
   id<MTLBuffer> dum = C.buf(64);
   memset(cnt.contents, 0, NF * 4);
 
-  auto run_mm2 = [&](uint32_t M, std::vector<float>& out) {
-    memset(ybuf.contents, 0, M * N * 4);
+  auto run_mm2 = [&](uint32_t M, std::vector<float>& out,
+                     uint32_t slices = 4, uint32_t splits = 1, uint32_t nft = 1) {
+    // Poison every output so an omitted row cannot match the preceding dispatch.
+    memset(ybuf.contents, 0xff, M * N * 4);
     MmArgs a{};
-    a.N = N; a.K = K; a.M = M; a.ksplit = 1; a.sgs = 4; a.psplit = M * N;
+    a.N = N; a.K = K; a.M = M; a.ksplit = splits; a.sgs = slices; a.psplit = 16 * N;
     id<MTLCommandBuffer> cb = [C.q commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e setComputePipelineState:p_mm2];
@@ -139,10 +141,12 @@ static int run_tier(mtl::Ctx& C, const std::string& mm2_src, int wbits, uint32_t
     [e setBytes:&a length:sizeof(a) atIndex:5];
     for (int i = 6; i <= 15; i++) [e setBuffer:(i == 8 ? cnt : dum) offset:0 atIndex:i];
     [e setThreadgroupMemoryLength:4 * 16 * 32 * 4 atIndex:0];
-    [e dispatchThreadgroups:MTLSizeMake(NF, 1, 1) threadsPerThreadgroup:MTLSizeMake(4 * 32, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(NF / nft, splits, 1)
+      threadsPerThreadgroup:MTLSizeMake(slices * nft * 32, 1, 1)];
     [e endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) mtl::die("quant_test: mm2 dispatch failed");
     out.assign((float*)ybuf.contents, (float*)ybuf.contents + M * N);
   };
 
@@ -158,7 +162,31 @@ static int run_tier(mtl::Ctx& C, const std::string& mm2_src, int wbits, uint32_t
     if (memcmp(&y1[n], &y4[n], 4) != 0 || memcmp(&y1[n], &y16[n], 4) != 0) bit_diffs++;
     max_err_mm2 = std::max(max_err_mm2, std::fabs(y16[n] - ref[n]));
   }
-  for (uint32_t i = 0; i < 16 * N; i++) max_err_mm2 = std::max(max_err_mm2, std::fabs(y16[i] - ref[i]));
+  for (uint32_t i = 0; i < 16 * N; i++) {
+    if (!std::isfinite(y16[i])) return 1;
+    max_err_mm2 = std::max(max_err_mm2, std::fabs(y16[i] - ref[i]));
+  }
+
+  // Same split-K arithmetic with one or two fragments per threadgroup. When
+  // nft == 2 only one simdgroup per fragment remains to finish the reduction.
+  uint32_t mismatched_rows = 0, checked_rows = 0;
+  for (uint32_t rows : {1u, 2u, 3u, 4u, 7u, 8u, 9u, 15u, 16u}) {
+    std::vector<float> one, two;
+    run_mm2(rows, one, 2, 2, 1);
+    run_mm2(rows, two, 2, 2, 2);
+    for (uint32_t row = 0; row < rows; row++) {
+      bool ok = true;
+      for (uint32_t i = row * N; i < (row + 1) * N; i++) {
+        if (!std::isfinite(two[i]) || std::fabs(two[i] - ref[i]) >= 1e-3f ||
+            memcmp(&one[i], &two[i], sizeof(float)) != 0) ok = false;
+      }
+      mismatched_rows += !ok;
+      checked_rows++;
+    }
+  }
+  printf("%s split-K: %u/%u mismatched rows (nft=1 vs 2 and CPU reference)\n",
+         name, mismatched_rows, checked_rows);
+  if (mismatched_rows) return 1;
 
   // Check mm1 (M=1)
   memset(ybuf.contents, 0, N * 4);

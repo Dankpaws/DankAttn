@@ -1838,7 +1838,8 @@ uint32_t Model::resumable(const std::vector<uint32_t>& prompt) const {
 // DSA latents [pos] x 672 B + indexer keys [pos] x 136 B.
 struct PrefixHdr {
   uint32_t magic = 0x43503545;  // "E5PC"
-  uint32_t version = 1;
+  // v1 can contain state built from missing split-K output rows. Start cold.
+  uint32_t version = 2;
   uint64_t fingerprint = 0;
   uint32_t pos = 0, nL = 0, H = 0, vocab = 0;
   uint64_t ckpt_bytes = 0, body_bytes = 0;

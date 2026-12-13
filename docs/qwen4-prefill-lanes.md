@@ -1,0 +1,71 @@
+# Qwen4 prefill and lane controls
+
+The Qwen4 indexer scores complete blocks of four tokens and keeps 512 blocks on the tested model. The GPU must return the original indices in increasing order, breaking a tie at the cutoff in favor of the lower index. All optimizations below retain this contract. Set environment values before starting the engine.
+
+## Prefill
+
+The regular selector uses 1,296 bytes of threadgroup storage on the M5. The compact pipeline uses 17,680. The host keeps the regular one for short prompts. At 2,304 tokens there are at most 576 complete blocks for 512 winners. At 1,048,576 tokens there are 262,144 blocks. On the latter, in 320 captured Prime rows, the coarse histogram retained a median of 613.5 candidates. Keep the short pipeline separate even if the compact one would fall back.
+
+- `DANKATTN_QSA_COMPACT_NB` counts complete blocks in the **first** query row. Default 8192 for Apple M5 and M5 Ultra with a four-head, 128-dimensional indexer, ratio 4 and budget 2048. Other devices default to 0. Selection also requires a compatible 32-wide, 1,024-thread pipeline and at least 128 prefill rows. Zero disables compaction. Decode and verify retain their own paths.
+- Compact selection counts 128 ordered bins. Cutoff ties are exact. Crowded bins can get a second histogram centered on their maximum. More than 1,024 candidates after refinement falls back to full radix selection. The per-group counter limit also falls back. No approximate top-k.
+- `DANKATTN_QSA_SLAB_ROWS` defaults to 0 for full storage. Positive values cap the score allocation subject to the full-width verify/decode minimum. A live stride can fit more rows at shorter lengths. With capacity 1,049,600 and a 4,096-row tile, 256 rows reduced the requested buffer from 4,299,177,984 to 268,698,624 bytes. The trade-off on one 1M prompt was 4.65 s more time to first token versus the compact selector with full storage.
+- `DANKATTN_PF_MATCH=1` is the default for interleaved prefill. It preserves the natural tile's dense projection path and avoids new tiny GDN or decode tails. This can change replies that differed from solo solely because of interleaving. Zero re-enables the legacy slicing control. A sub-128-row natural tile can finish in a single slice even if the nominal chunk is smaller.
+
+## Concurrent decode
+
+These settings affect simultaneous requests. Automatic grouping uses the M5 Ultra and the above indexer shape. The drafter defaults also require FP16 activations, H=2048, HC=4, a five-layer DFlash2 overlay with selector and block size 8, and the 16-row verify tile.
+
+- `DANKATTN_LANE_QSA=1` groups block scoring and selection when multiple lanes are sparse. Zero runs the per-lane comparison. Each matrix tile uses one lane's block keys.
+- `DANKATTN_LANE_DF2_BATCH=1` packs the verifiable prefixes and projection rows when at least two drafters share the fused selector. Zero restores the independent draft path and the original scratch size. Eight additional draft rows on the Prime shape request 828,448 extra bytes per enabled model instance before allocation alignment.
+- `DANKATTN_LANE_DF2_MAX` defaults to 4. At 8 streams a 16-row verify can accommodate only one proposal per anchor. Raising the cutoff to 5 helped steady throughput at exactly 5 streams but increased p95 token gaps.
+- `DANKATTN_LANE_MTP_COLD=1` verifies an anchor before starting a fresh MTP suffix if the lane has no valid pending MTP inputs. `DANKATTN_LANE_DF2_KEEP=64` keeps a recently active draft ring current through short interruptions. The limit is evaluated before the round, in committed tokens since the last draft. Zero disables each feature.
+- `DANKATTN_LANE_TRACE=1` prints the startup plan and per-round timings. The trace includes active lanes, verify rows, DF2 lanes, committed DF2 tokens, and GPU milliseconds for draft, verify and commit. Commit includes the next draft.
+- `DANKATTN_LANE_DF2_CHECK=1` recomputes grouped drafts serially on the same rings and compares proposal IDs and the 17-word selector diagnostics. This changes performance. Both diagnostic flags default off.
+
+The zero overrides are for comparison and rollback. Once other chips are qualified, expand startup detection by shape and retire the temporary performance toggles. Remove the legacy slice path after validating more workloads. Keep the explicit memory budget and the opt-in diagnostics independent of any throughput policy.
+
+## Long conversations
+
+A client asking for 32,768 output tokens cannot use a 32,768-token lane. The prompt, the requested reply and eight reserved tokens all need to fit. A group of such requests used to queue on the main slot, each evicting the previous conversation.
+
+On a 96 GB M5 Ultra the following Prime configuration keeps one long foreground conversation and up to three long workers warm.
+
+```sh
+dankattn serve qwen4-35b-prime --cap 1048576 --lanes 8 --side-cap 32768
+```
+
+While the slot lends space, each of those four conversations has room for 249,856 tokens. That leaves 217,080 prompt tokens with a 32,768-token reply. The other five lanes stay at 32,768. Short requests prefer the smaller lanes. Explicit fanout groups retain their configured lane limit. Image prompts still go to the main slot.
+
+The slot keeps its original buffers. The engine places the workers' keys, values, scales and indexer state in unused ranges before the slot's scales. Each worker keeps its own recurrent state and history. Checkpoint memory can grow as conversations get longer. The pool checks alignment and byte bounds before enabling reuse. Joint steps with different buffer strides run attention separately for each lane.
+
+A new chat may start on a wide lane while an older chat still holds the slot. If a worker would evict the most recent solo conversation, the pool can copy that history into the idle slot first. This requires an up-to-date DFlash2 cache. The scheduler keeps running other lanes during an SSD save.
+
+A request that needs more space waits for earlier lane work to drain. New arrivals cannot keep it waiting. The slot reclaims its full capacity, discarding the borrowed histories. It can lend again once the live prefix fits. This does not change the configured context limit, shorten the reply budget or require SSD caching. Retained replies follow the same history as an uninterrupted chat. Replaying a previously evicted reply through prefill can produce different samples.
+
+This path requires one pooled slot, Metal 4, KV8, the Prime FP16 layout and the five-layer DFlash2 selector on M5 Ultra. The slot capacity must be at least 262,144 and a multiple of 4,096. The base lane size must be at least 32,768 and smaller than the computed share. An explicit state residency set disables it. Check for `pool lending slot tail` at startup. Set `DANKATTN_LANE_BORROW=0` before starting the server to use fixed lanes.
+
+## Checks
+
+With the server stopped, compare two stamped Qwen4 builds on the same pack. The test checks mixed capacities, cancellation, full-slot reclamation, an eight-way group and cache reuse. It compares generated token hashes against the baseline running each chat uninterrupted and reports differences from the evicted history separately.
+
+```sh
+python3 tests/qwen_pool_long.py --pack "$PACK" --base "$BASE/build/dankattn" --cap 262144 --tokens 128 --edges --stale
+```
+
+```sh
+sh build.sh bench
+DANKATTN_ROOT="$PWD" build/qsa_select_test
+sh build.sh qwen4
+DANKATTN_ROOT="$PWD" DANKATTN_PACK="$W4_PACK" sh tests/gate.sh
+```
+
+The first test requires only a Metal 4 Mac. It checks regular and compact outputs against CPU, including ties, clipped ranges, tails, oversized rows and grouped scoring. The gate uses the W4 golden pack. The standalone `bench/qwen_slices.mm` checks the full last-row logits and 12 subsequent tokens on 27 schedules. Compile it using the same prefill tile size as the server. The Studio used the following commands.
+
+```sh
+xcrun clang++ -std=c++20 -fobjc-arc -O2 -Wno-deprecated-declarations -DDANKATTN_MP=4096 \
+  bench/qwen_slices.mm engine/model.mm engine/ngram.mm engine/qvision.mm \
+  -framework Foundation -framework Metal -o build/qwen_slices
+DANKATTN_ROOT="$PWD" DANKATTN_KV8=1 build/qwen_slices "$PACK" "$IDS"
+```
+
+Use at least 8,197 raw uint32 prompt IDs. The optional `--legacy` argument exposes the old slicing discrepancies.

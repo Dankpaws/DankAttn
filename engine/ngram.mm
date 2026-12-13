@@ -1,4 +1,5 @@
 #include "ngram.h"
+#include "core/env.h"
 #import <Foundation/Foundation.h>
 #include <algorithm>
 #include <atomic>
@@ -20,7 +21,9 @@ static inline uint16_t f2bf(float f) {
 }
 
 NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
-  NSDictionary* j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@(p.c_str())] options:0 error:nil];
+  NSData* data = [NSData dataWithContentsOfFile:@(p.c_str())];
+  pack_identity.manifest(data.bytes, data.length);
+  NSDictionary* j = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
   if (!j) { fprintf(stderr, "fatal: ngram table %s\n", p.c_str()); exit(1); }
   ngram_size = [j[@"ngram_size"] unsignedIntValue];
   heads_per = [j[@"heads_per_ngram"] unsignedIntValue];
@@ -53,7 +56,8 @@ NgramTable::NgramTable(const std::string& p, uint32_t hidden) : H(hidden) {
     if (!maps.count(f)) {
       int fd = open(f.c_str(), O_RDONLY);
       struct stat st;
-      fstat(fd, &st);
+      if (fd < 0 || fstat(fd, &st)) { perror(f.c_str()); exit(1); }
+      pack_identity.shard(st);
       void* m = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
       close(fd);
       if (m == MAP_FAILED) { fprintf(stderr, "fatal: mmap %s\n", f.c_str()); exit(1); }
@@ -92,7 +96,20 @@ static inline size_t ng_bucket(uint64_t row, size_t mask) {
 
 bool NgramTable::cache_get(uint64_t row, uint16_t* dst) const {
   if (!cache_mask) return false;
-  const uint8_t* slot = cache_buf.get() + ng_bucket(row, cache_mask) * cache_stride;
+  uint8_t* slot = cache_buf.get() + ng_bucket(row, cache_mask) * cache_stride;
+  // Background slices can fill a colliding bucket while decode copies it.
+  // Claim it with the writer's busy bit. Contention is an ordinary cache miss.
+  static const bool ahead = dankattn::env_b("DANKATTN_PF_AHEAD", false);
+  if (ahead) {
+    auto* lock = reinterpret_cast<std::atomic<uint32_t>*>(slot);
+    uint32_t s = lock->load(std::memory_order_relaxed);
+    if (!s || (s & 1u) || !lock->compare_exchange_strong(s, s + 1u, std::memory_order_acquire)) return false;
+    uint64_t tag;
+    memcpy(&tag, slot + 8, 8);
+    if (tag == row) memcpy(dst, slot + 16, size_t(dim) * 2u);
+    lock->store(s, std::memory_order_release);
+    return tag == row;
+  }
   auto* seq = reinterpret_cast<const std::atomic<uint32_t>*>(slot);
   const uint32_t s1 = seq->load(std::memory_order_acquire);
   if ((s1 & 1u) || s1 == 0u) return false;
@@ -118,7 +135,7 @@ void NgramTable::cache_put(uint64_t row, const uint16_t* src) const {
   seq->store(next, std::memory_order_release);
 }
 
-void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* out) const {
+void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* out, bool exclusive) const {
   const uint32_t heads = (ngram_size - 1) * heads_per, words = dim / 8, groups = dim / group;
   const size_t n = hist.size();
   // hash every (row, head) first, then fetch the rows concurrently: each fetch is a random
@@ -276,7 +293,8 @@ void NgramTable::rows_bf16(const std::vector<uint32_t>& hist, uint32_t M, uint16
     // and the cap only slows the copy (W4 warm 8K: 48 ms uncapped vs 58 capped). DANKATTN_NG_THREADS=n overrides.
     static const unsigned env_t = getenv("DANKATTN_NG_THREADS") ? unsigned(atoi(getenv("DANKATTN_NG_THREADS"))) : 0u;
     static const unsigned ncpu = std::max(1u, std::thread::hardware_concurrency());
-    const unsigned nt = env_t ? env_t : 8u * std::max(1u, files);
+    // A fetch with no competing tile can use the whole fault budget.
+    const unsigned nt = env_t ? env_t : (exclusive ? 16u : 8u) * std::max(1u, files);
     const size_t NMf = misses.size();
     if (nt < ncpu && NMf >= 1024 && (env_t || !warm())) {
       std::atomic<size_t> next{0};
@@ -324,10 +342,10 @@ static void scatter_frag(const uint16_t* rows, uint32_t M, uint32_t K, uint32_t 
   });
 }
 
-void NgramTable::rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* frag) const {
+void NgramTable::rows_frag(const std::vector<uint32_t>& hist, uint32_t M, uint16_t* frag, bool exclusive) const {
   const uint32_t K = (ngram_size - 1) * heads_per * dim;
   std::vector<uint16_t> rows(size_t(M) * K);
-  rows_bf16(hist, M, rows.data());
+  rows_bf16(hist, M, rows.data(), exclusive);
   // the padding rows of the last 16-row tile stay zero
   if (M % 16) memset(frag + size_t(M / 16) * 16 * K, 0, size_t(16) * K * 2);
   scatter_frag(rows.data(), M, K, 0, frag, fp16);

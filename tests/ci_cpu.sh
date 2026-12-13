@@ -5,6 +5,7 @@
 #   PYTHON=.venv/bin/python sh tests/ci_cpu.sh
 # Optional:
 #   QWEN4_DIR=<dir with tokenizer-compat/tokenizer.json>  runs the full tokenizer/grammar/tools suite
+#   INKLING_REPLAY_PACK=<Inkling pack>                   checks SSE with real tokenizer and fake replies
 #   QWEN4_SKIP_REF=1                                      skips HF transformers reference comparison
 set -eu
 cd "$(dirname "$0")/.."
@@ -51,6 +52,8 @@ check_sh() {
 }
 run_step "shell syntax (sh -n)" check_sh
 run_step "score gate fixture" sh tests/gate_score_fixture.sh
+run_step "Studio gate fixture" sh tests/gate_studio_fixture.sh
+run_step "release and branch upgrades" "$PY" tests/test_upgrade_edges.py
 
 # 2. Python syntax compile check
 check_py_compile() {
@@ -63,7 +66,11 @@ run_step "server/selfcheck.py" "$PY" server/selfcheck.py
 
 # 4. Python unit tests (chat, grammar, tools, vision, parallel_2d, API parity)
 export QWEN4_SKIP_REF="${QWEN4_SKIP_REF:-1}"
-for t in tests/test_qwen4_chat.py \
+run_step "serve packet fixture" "$PY" tests/served_exact.py --fixture
+if [ -n "${INKLING_REPLAY_PACK:-}" ]; then
+  run_step "Inkling SSE replay" "$PY" tests/inkling_replay.py "$INKLING_REPLAY_PACK"
+fi
+for t in tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_qwen4_chat.py \
          tests/test_qwen4_grammar.py \
          tests/test_qwen4_tools.py \
          tests/test_qwen4_vision.py \
@@ -76,17 +83,18 @@ for t in tests/test_qwen4_chat.py \
 done
 
 # 5. C++ unit tests (no Metal required)
-check_burst_cpp() {
-  tmpbin="${TMPDIR:-/tmp}/dankattn_test_burst_edit.$$"
+check_cpp() {
+  tmpbin=$(mktemp "${TMPDIR:-/tmp}/dankattn_test.XXXXXX") || return 1
   trap 'rm -f "$tmpbin"' EXIT
-  "$CXX" -std=c++20 -O2 -Iengine tests/test_burst_edit.cpp -o "$tmpbin"
-  "$tmpbin"
+  rc=0
+  "$CXX" -std=c++20 -O2 -Iengine "$1" -o "$tmpbin" && "$tmpbin" || rc=$?
   rm -f "$tmpbin"
   trap - EXIT
+  return "$rc"
 }
-if [ -f tests/test_burst_edit.cpp ]; then
-  run_step "tests/test_burst_edit.cpp" check_burst_cpp
-fi
+for t in tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp; do
+  run_step "$t" check_cpp "$t"
+done
 
 # 6. Fake-engine HTTP/SSE error & crash-recovery suite (runs when a pack dir is provided)
 if [ -n "${DANKATTN_PACK:-}" ] && [ -f "$DANKATTN_PACK/tokenizer.json" ] && [ -f tests/fake/err_check.sh ]; then
