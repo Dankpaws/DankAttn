@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Qwen4 can [continue a reasoning-only chat turn](docs/api.md#a-qwen4-turn-that-ends-during-reasoning) once within its original token limit. A repeated empty stop reports `empty_response` in JSON and streaming clients.
 - On M5 Ultra, Qwen4 Prime pools can reuse spare space in the main cache for up to three long worker conversations. Larger prompts can still use the full context after the workers finish. [Limits and rollback](docs/qwen4-prefill-lanes.md#long-conversations)
 - `dankattn run hy4-v3 --pull` and `serve hy4-v3 --pull` now download and repair v3 in the v3 directory. `hy4` still selects v4.
 - Fix a Python 3.11 syntax error in `convert/pack.py` when formatting the Qwen4 precision description.

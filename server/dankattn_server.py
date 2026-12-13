@@ -18,7 +18,8 @@ from fastapi import FastAPI, Request
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, ConstrainedDriver, EngineProc, is_prediction_workset, parse_chat_params, parse_prediction, PayloadTooLarge, Splitter, Unavailable,
+    BadRequest, ClientGone, ConstrainedDriver, EngineProc, ModelOutputError, is_prediction_workset,
+    parse_chat_params, parse_prediction, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
     json_body, make_jinja_env, normalize_messages, payload_too_large,
     register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
@@ -102,7 +103,7 @@ QWEN4_EFFORT = "Supported efforts are xhigh, high, low and off" in template_src
 # message text can't become a control token; DANKATTN_QWEN4_ENCODER=0 falls back to the Jinja template
 QWEN4 = None
 if QWEN4_EFFORT and os.environ.get("DANKATTN_QWEN4_ENCODER", "1") != "0":
-    from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt
+    from qwen4_chat import EFFORT_ALIASES, Qwen4Prompt, Qwen4Reply
     import qwen4_tools
     QWEN4 = Qwen4Prompt(os.path.join(args.pack, "tokenizer.json"))
     EFFORT_QWEN4 = EFFORT_ALIASES
@@ -298,6 +299,10 @@ async def chat(request: Request):
         return bad_request("start_group does not support images")
     pred_ids = await asyncio.to_thread(parse_prediction, body, tok)
     pred_ws = is_prediction_workset(body)
+    strict = body.get("dankattn_strict", body.get("opus_strict")) is True
+    fp, pp, rp, lb = penalties
+    can_continue = not (grp or n_choices > 1 or dfa is not None or strict or top_lp is not None
+                        or fp or pp or rp != 1.0 or lb or pred_ids)
     lanes = []
     cdrvs = []
     try:
@@ -322,15 +327,14 @@ async def chat(request: Request):
             cb = eng.metered(_make_track(q, cdrv))
             c_seed = (seed + i) & ((1 << 64) - 1)
             eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
-                                         group=grp, think_budget=budget, strict=(body.get("dankattn_strict", body.get("opus_strict")) is True),
+                                         group=grp, think_budget=budget, strict=strict,
                                          min_p=min_p, extra_stops=extra_stops, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
                                          vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws)
             if cdrv is not None:
                 cdrvs.append(cdrv)
                 cdrv.start(eid)
             if QWEN4 is not None:
-                sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"),
-                              think_close_id=THINK_END, markers=TOOL_MARKERS if use_tools else None)
+                sp = Qwen4Reply(tok, thinking, THINK_END, STOPS, TOOL_MARKERS if use_tools else None)
             else:
                 sp = Splitter(tok, thinking, "</think>", ("<|im_end|>", "<|endoftext|>"))
             lanes.append((eid, q, sp))
@@ -353,6 +357,20 @@ async def chat(request: Request):
             eng.cancel(eid)
         return bad_request(f"request does not fit the engine protocol: {e}")
     if QWEN4 is not None:
+        async def on_end(choice, stats):
+            async def submit(prefix, left):
+                if await request.is_disconnected():
+                    raise ClientGone
+                cb = eng.metered(_make_track(choice.queue, None))
+                try:
+                    return await eng.submit_async(prefix, left, spec, temp, top_p, top_k, seed, cb,
+                                                  min_p=min_p, vision_imgs=vision_imgs, extra_stops=extra_stops)
+                except Unavailable as exc:
+                    raise ModelOutputError("engine_unavailable", str(exc)) from exc
+
+            limit = min(max_new, args.cap - len(ids) - 8)
+            return await choice.sp.end(choice, stats, ids, limit, submit if can_continue else None, extra_stops)
+
         return await run_chat_completion_n(
             request, body, eng, lanes,
             rid=rid, created=created, model_id=args.model_id, max_new=max_new, stop_strs=stop_strs,
@@ -360,6 +378,7 @@ async def chat(request: Request):
                 sp_i.content, eff_tools, enabled=use_tools, truncated=truncated),
             use_tools=use_tools, tool_start=qwen4_tools.CALL_OPEN, tool_strip_re=qwen4_tools.STRIP_RE,
             tool_lookback=0, stream_usage_mode=stream_usage_mode, tools_take_truncated=True,
+            on_end=on_end if thinking else None,
         )
     return await run_chat_completion_n(
         request, body, eng, lanes,
