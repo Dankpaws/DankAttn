@@ -130,19 +130,37 @@ static inline void epi2_regs(thread const float* r2, uint nb, uint Mloc, uint ro
   const uint j_base = 4 * (l & 1), s_bit = (l >> 3) & 1;
   for (int r = 0; r < 2; r++) {
     const uint m = m0 + 8 * r;
+#ifdef MMP_HNF
+    float4 lo = float4(0.0f), hi = float4(0.0f);
+    if (a.R && m < Mloc) {
+      // Four adjacent channels share a fragment lane. Two streams span
+      // 2*H/32 complete tiles of 512 elements each (H is a multiple of 32).
+      const device act4_t* frag = (const device act4_t*)e1;
+      const uint off4 = frag_off(row0 + m, s_bit * a.H + c0 + j_base, a.R) / 4;
+      lo = float4(frag[off4]);
+      hi = float4(frag[off4 + 8u * a.H]);
+    }
+#endif
     for (int e = 0; e < 4; e++) {
       const uint c = c0 + j_base + e;
       float p = 0.0f;
       if (m < Mloc) {
-        const size_t base = size_t(row0 + m) * W + c;
-#if defined(HN_BF16) && HN_BF16 == 1
-        const device bfloat* hn16 = (const device bfloat*)e1;
-        p = esigm(r2[r * 4 + e]) * float(hn16[base + s_bit * a.H]) +
-            esigm(r2[8 + r * 4 + e]) * float(hn16[base + (2 + s_bit) * a.H]);
-#else
-        p = esigm(r2[r * 4 + e]) * e1[base + s_bit * a.H] +
-            esigm(r2[8 + r * 4 + e]) * e1[base + (2 + s_bit) * a.H];
+#ifdef MMP_HNF
+        if (a.R) {
+          p = esigm(r2[r * 4 + e]) * lo[e] + esigm(r2[8 + r * 4 + e]) * hi[e];
+        } else
 #endif
+        {
+          const size_t base = size_t(row0 + m) * W + c;
+#if defined(HN_BF16) && HN_BF16 == 1
+          const device bfloat* hn16 = (const device bfloat*)e1;
+          p = esigm(r2[r * 4 + e]) * float(hn16[base + s_bit * a.H]) +
+              esigm(r2[8 + r * 4 + e]) * float(hn16[base + (2 + s_bit) * a.H]);
+#else
+          p = esigm(r2[r * 4 + e]) * e1[base + s_bit * a.H] +
+              esigm(r2[8 + r * 4 + e]) * e1[base + (2 + s_bit) * a.H];
+#endif
+        }
       }
       const float p_other = simd_shuffle_xor(p, 8);
       if (m < Mloc && s_bit == 0) {

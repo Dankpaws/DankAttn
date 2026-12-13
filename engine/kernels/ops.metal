@@ -277,7 +277,9 @@ kernel void hc_pre_pf(device float* h [[buffer(0)]], device const float* o [[buf
       const uint c = tid + NT * j, e = s * a.H + c;
       if (c >= a.H) break;
       const float y = v[j] * inv * (1.0f + w[e]);
+#ifndef HC_PF_NO_HN
       hn[size_t(row) * W + e] = y;
+#endif
       hnf[frag_off(row, e, W)] = act_t(y);
     }
   }

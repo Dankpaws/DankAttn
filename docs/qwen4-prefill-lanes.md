@@ -11,6 +11,12 @@ The regular selector uses 1,296 bytes of threadgroup storage on the M5. The comp
 - `DANKATTN_QSA_SLAB_ROWS` defaults to 0 for full storage. Positive values cap the score allocation subject to the full-width verify/decode minimum. A live stride can fit more rows at shorter lengths. With capacity 1,049,600 and a 4,096-row tile, 256 rows reduced the requested buffer from 4,299,177,984 to 268,698,624 bytes. The trade-off on one 1M prompt was 4.65 s more time to first token versus the compact selector with full storage.
 - `DANKATTN_PF_MATCH=1` is the default for interleaved prefill. It preserves the natural tile's dense projection path and avoids new tiny GDN or decode tails. This can change replies that differed from solo solely because of interleaving. Zero re-enables the legacy slicing control. A sub-128-row natural tile can finish in a single slice even if the nominal chunk is smaller.
 
+### Prime int8 experiment
+
+`DANKATTN_PRIME_I8` defaults to 0. On the M5 Ultra Prime layout, add 1 for routed gate/up, 2 for routed down and 4 for attention and GDN input projections. Try 3 first, then 7. The existing `DANKATTN_PF_I8=0` also disables the experiment. Each eligible projection quantizes the FP16 fragment per row and per 64 or 128 channels to match the weight groups. Expert outputs remain FP32. W16 projections and decode/verify retain their original arithmetic.
+
+Check pf256 KL, Top-1 and EAR against the same reference for every candidate. The default dense cutoff is 512, so also run both control and candidate with `DANKATTN_MMP_MIN=256` for pf256 when testing bit 4. Repeat the decode, speculation and lane gates before enabling a mask in serving. Different masks use different SSD prefix fingerprints.
+
 ## Concurrent decode
 
 These settings affect simultaneous requests. Automatic grouping uses the M5 Ultra and the above indexer shape. The drafter defaults also require FP16 activations, H=2048, HC=4, a five-layer DFlash2 overlay with selector and block size 8, and the 16-row verify tile.
