@@ -2159,6 +2159,23 @@ size_t Model::ckpt_below(size_t common) const {
   return p;
 }
 
+// Both fork paths clear the destination's checkpoints. Keep the last
+// matching one for edits that cannot borrow again (e.g. logprob requests).
+// The two conversations can recycle their checkpoint buffers independently.
+void Model::keep_fork_checkpoint(Model& src) {
+  if (!ckpts.empty() || &src == this) return;
+  for (auto it = src.ckpts.rbegin(); it != src.ckpts.rend(); ++it) {
+    if (it->pos > pos) continue;
+    src.sync_copies();
+    Checkpoint c = *it;
+    c.pinned = 0;
+    c.blob = ckpt_blob(*this);
+    state_copy({{it->blob, 0, c.blob, 0, ckpt_bytes()}}, true);
+    ckpts.push_back(c);
+    break;
+  }
+}
+
 size_t Model::fork_prefix(Model& src, size_t common) {
   sync_copies();
   if (&src == this || src.L.size() != L.size()) return 0;

@@ -63,6 +63,8 @@ def main():
                       "prefill_ms": u["dankattn"]["prefill_ms"], "answer": text.strip().lower()}
         print(name, rows[name], flush=True)
         assert choice["finish_reason"] == "stop" and text.strip().lower() == expected
+        if opts.get("logprobs"):
+            assert choice["logprobs"]["content"][0]["top_logprobs"]
         return {"role": "assistant", "content": text}
 
     # Hold the slot with a distinct conversation. Start the long text on
@@ -84,6 +86,9 @@ def main():
     answer = ask("first", red, "red")
     ask("follow", red + [answer, user("What was the solid color? One lowercase word.")], "red")
     ask("changed", blue, "blue")
+    # The next request cannot borrow from a lane. The slot still needs
+    # its own checkpoint below the image after either kind of fork.
+    ask("live-exact", red, "red", logprobs=True, top_logprobs=1)
     # Displace the slot so only the original text lane can help the edit.
     ask("unrelated", [swatch("green")], "green")
     edited = [user(prefix + " leaf" * 4300 + question), history[1], swatch("blue")]
@@ -95,6 +100,8 @@ def main():
     assert rows["follow"]["cached"] >= rows["first"]["prompt"]
     assert rows["changed"]["prompt"] == rows["first"]["prompt"]
     assert rows["changed"]["cached"] <= offset
+    assert 32768 <= rows["live-exact"]["cached"] <= offset
+    assert rows["exact"]["cached"] == 32768
     assert not rows["unrelated"]["cached"]
     if args.control:
         assert rows["first"]["cached"] == rows["edited"]["cached"] == 0

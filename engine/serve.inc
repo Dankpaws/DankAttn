@@ -989,6 +989,7 @@ struct Server {
       dst.df2_ctx_pos = 0;
       dst.df2_lane_pos = UINT32_MAX;
     }
+    dst.keep_fork_checkpoint(src);
     fprintf(stderr, "dankattn: vision text from lane %d (%u tokens, %s)\n",
             donor, dst.pos, whole ? "live" : "checkpoint");
     return spec && !whole;

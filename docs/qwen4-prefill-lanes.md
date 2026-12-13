@@ -48,7 +48,7 @@ This path requires one pooled slot, Metal 4, KV8, the Prime FP16 layout and the 
 
 With the borrowed layout active, a first image can reuse matching text from an idle lane. Image processing still runs on the main slot. The server validates the image spans and compares the prompt only up to the first changed image. An exact continuation can copy the lane's live state, including the synchronized draft window. An edit can use an earlier checkpoint if the remaining prefill can replace every draft row.
 
-The server keeps the existing slot when the gain would be less than 1,024 tokens. Busy lanes, lanes with image history, whole-row sampling and requests needing the full slot keep their previous behavior. Set `DANKATTN_SHARE_PREFIX=0` to disable sharing across conversations. No client changes are required.
+The server keeps the existing slot when the gain would be less than 1,024 tokens. It retains a private copy of the latest matching checkpoint for later edits. This uses one ordinary checkpoint buffer from the slot's pool. Busy lanes, lanes with image history, whole-row sampling and requests needing the full slot keep their previous behavior. Set `DANKATTN_SHARE_PREFIX=0` to disable sharing across conversations. No client changes are required.
 
 Run `python3 tests/qwen_vision_reuse.py --port "$PORT"` against a fresh, isolated Prime server in the configuration above with disk caching disabled. The test requires Pillow. It checks the cached length, identical image token IDs with changed pixels, a follow-up, an edited prefix, unrelated text and logprob sampling. Use `--control` on a fresh server with sharing disabled to verify the cold path.
 
