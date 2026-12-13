@@ -9,6 +9,7 @@ import io
 import json
 import random
 import urllib.request
+from itertools import groupby
 from pathlib import Path
 
 from PIL import Image
@@ -32,7 +33,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--control", action="store_true", help="report an older build without requiring donation")
+    parser.add_argument("--control", action="store_true", help="require a cold first image and edited prefix")
     args = parser.parse_args()
     url = f"http://127.0.0.1:{args.port}/v1"
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -41,6 +42,13 @@ def main():
     with http.open(url + "/metrics", timeout=20) as r:
         assert json.load(r)["requests_total"] == 0, "use a fresh test server"
     rows = {}
+
+    def tokenize(messages):
+        body = {"messages": messages, "enable_thinking": False}
+        req = urllib.request.Request(url.removesuffix("/v1") + "/tokenize", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        with http.open(req, timeout=20) as response:
+            return json.load(response)["tokens"]
 
     def ask(name, messages, expected, **opts):
         body = {"model": model, "messages": messages, "max_tokens": 24,
@@ -67,9 +75,15 @@ def main():
     start = [user(prefix + suffix + question)]
     history = start + [ask("text", start, "323")]
     red = history + [swatch("red")]
+    blue = history + [swatch("blue")]
+    ids = tokenize(red)
+    assert ids == tokenize(blue), "only the pixels should change"
+    # One run of 256 placeholders for the 512 by 512 swatch.
+    (pad,) = [token for token, group in groupby(ids) if sum(1 for _ in group) == 256]
+    offset = ids.index(pad)
     answer = ask("first", red, "red")
     ask("follow", red + [answer, user("What was the solid color? One lowercase word.")], "red")
-    ask("changed", history + [swatch("blue")], "blue")
+    ask("changed", blue, "blue")
     # Displace the slot so only the original text lane can help the edit.
     ask("unrelated", [swatch("green")], "green")
     edited = [user(prefix + " leaf" * 4300 + question), history[1], swatch("blue")]
@@ -80,11 +94,12 @@ def main():
         args.out.write_text(json.dumps(rows, indent=2) + "\n")
     assert rows["follow"]["cached"] >= rows["first"]["prompt"]
     assert rows["changed"]["prompt"] == rows["first"]["prompt"]
-    # The 512x512 grid contributes 256 image rows. None may survive a pixel change.
-    assert rows["changed"]["cached"] <= rows["changed"]["prompt"] - 256
+    assert rows["changed"]["cached"] <= offset
     assert not rows["unrelated"]["cached"]
-    if not args.control:
-        assert rows["first"]["cached"] >= rows["text"]["prompt"]
+    if args.control:
+        assert rows["first"]["cached"] == rows["edited"]["cached"] == 0
+    else:
+        assert rows["text"]["prompt"] <= rows["first"]["cached"] <= offset
         assert 32768 <= rows["edited"]["cached"] < rows["text"]["prompt"] - 2048
     print("QWEN VISION REUSE PASSED", flush=True)
 
