@@ -29,7 +29,9 @@ def run(binary, args, case):
         # Occupy slot 0, then fork a lead from a different lane's checkpoint.
         shared = prompt(1, 32768)
         lead = shared + prompt(2, 2795)
-        stale = prompt(3, 3600)
+        # A short slot request can hand off to a spare narrow lane as
+        # soon as the other conversation returns. Keep the slot busy.
+        stale = prompt(3, 33001 if case.startswith("suffix") else 3600)
         e.send(1, stale, 16)
         e.drain()
         e.send(2, shared + prompt(4, 2315), 16)
@@ -88,7 +90,8 @@ def main():
         actual = tests["candidate"]
         rows = actual["requests"]
         assert rows[7]["reused"] >= rows[3]["prompt"], (case, "discarded lead")
-        assert actual["active_at_first"], (case, "missed concurrency")
+        want_active = [4, 5, 6] if case == "overlap" else [8]
+        assert actual["active_at_first"] == want_active, (case, "missed concurrency")
         for rid in (1, 2, 3, 7):
             assert rows[rid]["sha256"] == tests["control"]["requests"][rid]["sha256"], (case, rid)
         for rid in set(rows) - {7}:

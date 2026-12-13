@@ -703,9 +703,13 @@ struct Server {
     m.lp_full = r->exact;  // exact lanes sample from whole logits rows (lm_head pruning stays off for them)
     r->spec = !r->exact && lane_spec && m.has_mtp && (q->flags & 1);
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
+    const size_t before_resume = m.pos;
     r->reused = resume_to(m, head);
     const size_t rem = q->ids.size() - m.pos;
-    if (lending && m.cap > base_cap && r->spec && m.has_df2 && m.pos && !m.df2_lane_ok()) {
+    // A rewind can also have overwritten the start of the draft window.
+    if (lending && m.cap > base_cap && r->spec && m.has_df2 && m.pos &&
+        (m.pos < before_resume || !m.df2_lane_ok())) {
+      m.df2_synced = false;
       m.df2_ctx_pos = m.pos;  // absolute positions for the rows we are about to commit
       r->df2_ready = size_t(m.pos) + m.df2_window;
     }

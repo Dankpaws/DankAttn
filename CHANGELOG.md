@@ -3,6 +3,7 @@
 ## Unreleased
 
 - On M5 Ultra, Qwen4 Prime pools can reuse spare space in the main cache for up to three long worker conversations. Larger prompts can still use the full context after the workers finish. [Limits and rollback](docs/qwen4-prefill-lanes.md#long-conversations)
+- Prime can keep a long chat warm when workers arrive during a reply, including chats that started from a shared prefix. Returning turns get earlier prefill time while other clients decode.
 - `dankattn run hy4-v3 --pull` and `serve hy4-v3 --pull` now download and repair v3 in the v3 directory. `hy4` still selects v4.
 - Fix a Python 3.11 syntax error in `convert/pack.py` when formatting the Qwen4 precision description.
 - Qwen4 plain-text chat responses now preserve indentation and trailing whitespace in JSON, matching the streamed text.
