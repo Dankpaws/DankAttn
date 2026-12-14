@@ -14,7 +14,7 @@ _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(_ROOT, "server"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from qwen4_grammar import ToolGrammar, wants_tool_grammar  # noqa: E402
+from qwen4_grammar import MARKERS, ToolGrammar, wants_tool_grammar  # noqa: E402
 from qwen4_tools import CALL_CLOSE as C, CALL_OPEN as O, parse_content  # noqa: E402
 from test_qwen4_chat import COMPAT  # noqa: E402
 
@@ -66,6 +66,30 @@ class TestGrammar(unittest.TestCase):
         self.assertEqual(ToolGrammar([W, R], required=True).forced_prefix(), O + "\n<function=")
         self.assertEqual(ToolGrammar([W], required=False).forced_prefix(), "")
 
+    def test_free_parameter_name_classes(self):
+        # model-free: on a toy vocabulary, the precomputed name classes allow exactly what a full scan allows
+        from qwen4_grammar import REJECT, THINK_END, Q4Masker
+        pieces = ["pa", "th", "path", "a b", "é", " ", "=", ">", ">\n", ">\nx", "p>", "x>\n", "\n", "<", "</", "a<b",
+                  "<parameter=", O, C, THINK_END, REJECT]
+
+        class View:
+            def get_vocab(self):
+                return {f"t{i}": i for i in range(len(pieces))}
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(pieces[i] for i in ids)
+
+        m = Q4Masker(View())
+        extend, close = m.name_classes()
+        self.assertEqual(sorted(pieces[t] for t in extend), sorted(["pa", "th", "path", "a b", "é", " ", "="]))
+        self.assertEqual(sorted(s for _, s in close), sorted([">", ">\n", ">\nx", "p>", "x>\n"]))
+        head = O + "\n<function=read>\n<parameter="
+        for text in ("", "pa", "path", "a b", "path>\nx\n</parameter>\n<parameter=", "path>\nx\n</parameter>\n<parameter=path"):
+            g = ToolGrammar([R], required=True)
+            self.assertTrue(g.feed(head + text), text)
+            scan = [t for t in m.scan(g) if m.id_to_str[t] not in MARKERS]
+            self.assertEqual(sorted(m.allowed_ids(g, (), {})), sorted(scan), text)
+
     def test_wants(self):
         self.assertFalse(wants_tool_grammar({}, [R], "auto"))
         self.assertTrue(wants_tool_grammar({}, [R], "required"))
@@ -100,14 +124,23 @@ class TestMasks(unittest.TestCase):
         self.assertEqual(self.v.encode(O + "\n<function=").ids[0], self.st.full.token_to_id("<tool_call>"))
 
     def test_masks_are_fast(self):
-        g = ToolGrammar([W, P], required=True)
+        g = ToolGrammar([W, P, R], required=True)
         for text in ("", O + "\n<function=get_weather>\n<parameter=city>\nNew", O + "\n<function=get_weather>\n<parameter=days>\n",
-                     O + "\n<function=get_weather>\n"):
+                     O + "\n<function=get_weather>\n", O + "\n<function=read>\n<parameter=pa"):
             s = g.clone()
             s.feed(text)
             t0 = time.time()
             self.m.allowed_ids(s, self.eos, {})
             self.assertLess(time.time() - t0, 0.25, text)
+
+    def test_free_parameter_names_match_full_scan(self):
+        # non-strict tools: the precomputed name classes allow exactly what a scan of the whole vocabulary allows
+        head = O + "\n<function=read>\n<parameter="
+        for text in ("", "pa", "path", "a b", "path>\nx\n</parameter>\n<parameter=", "path>\nx\n</parameter>\n<parameter=path"):
+            g = ToolGrammar([R], required=True)
+            self.assertTrue(g.feed(head + text), text)
+            scan = [t for t in self.m.scan(g) if self.m.id_to_str[t] not in MARKERS]
+            self.assertEqual(sorted(self.m.allowed_ids(g, self.eos, {})), sorted(scan), text)
 
 
 class _StubEng:
