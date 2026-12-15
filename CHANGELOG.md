@@ -8,6 +8,7 @@
 - Qwen4 constrained tool calls no longer scan the whole vocabulary for each parameter-name token of a non-strict tool. The grammar mask now takes about 1 ms instead of about 0.4 s and allows the same tokens.
 - Qwen4 tool calls return a boolean parameter written as Python `True` or `False` as a JSON boolean instead of the string `"True"` or `"False"`. Only parameters whose schema type is boolean change.
 - `tools/w4_sweep.py` measures what W4 costs per dense group of a Qwen4 pack. It writes a copy with one group requantized from W8 to W4 g64, runs the engine's `nll` on it and reports the delta against the unchanged pack. The source pack is not modified.
+- Constrained JSON and tool-call grammars now cache compiled programs, token classes and allowed-token masks across requests by default. Set `DANKATTN_GRAMMAR_CACHE=0` to disable caching. Allowed token sets are unchanged.
 
 ## v2026.12.13
 

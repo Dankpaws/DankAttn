@@ -77,6 +77,7 @@ for t in tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.p
          tests/test_parallel_2d.py \
          tests/test_api_parity.py \
          tests/test_tool_grammar.py \
+         tests/test_grammar_cache.py \
          tests/test_streaming_tools_and_schema_qa.py \
          tests/test_metrics.py \
          tests/test_w4_sweep.py; do
