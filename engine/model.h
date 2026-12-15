@@ -79,6 +79,7 @@ struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of C
 struct ExactHook {
   bool observe = false;  // report logprobs without changing the native sample
   bool constrained = false;  // masks come from the front end (OPMK / OPFF / OPSM)
+  bool fuse_unrestricted = false;  // unrestricted (empty-mask) rounds can run fused native DFlash2
   virtual ~ExactHook() = default;
   // the control message for the token after the current anchor: a mask (empty: any token) or, is_ff,
   // a forced span. false: cancelled / closed.

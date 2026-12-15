@@ -249,7 +249,8 @@ inline bool sample_or_jump_forward_gpu(
     Inbox& inbox, const Req& req, GpuSampler& gs, mtl::Ctx& C,
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     float default_min_p, uint32_t& pos_ref, uint32_t& out_tok,
-    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
+    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX,
+    const uint32_t* native_amax = nullptr) {
   const bool constrained = (req.flags & 64u) != 0u;
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
@@ -274,6 +275,10 @@ inline bool sample_or_jump_forward_gpu(
         if (req.cancel.load()) return false;
         continue;
       }
+    }
+    if (selected == UINT32_MAX && native_amax != nullptr && constrained && ctrl_ids.empty() && !want_lp && !has_pen) {
+      out_tok = native_amax[logits_byte_off / (size_t(vocab) * sizeof(float))];
+      return true;
     }
     float lp_val = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
