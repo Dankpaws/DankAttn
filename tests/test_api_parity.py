@@ -323,6 +323,21 @@ class TestToolChoice(unittest.TestCase):
         with self.assertRaises(ef.BadRequest):
             ef.effective_tools({"tool_choice": "required"})
 
+    def test_anthropic_tools_forward_strict(self):
+        schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+        body = {"max_tokens": 16, "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "weather", "input_schema": schema, "strict": True},
+                          {"name": "search", "input_schema": schema},
+                          {"name": "lookup", "input_schema": schema, "strict": False}]}
+        oai = ac.anthropic_to_openai(body, "qwen4-35b")
+        fns = [t["function"] for t in oai["tools"]]
+        self.assertEqual(fns[0], {"name": "weather", "description": "", "parameters": schema, "strict": True})
+        self.assertNotIn("strict", fns[1])  # absent or false: the tool stays non-strict, as before
+        self.assertNotIn("strict", fns[2])
+        from qwen4_grammar import wants_tool_grammar  # tool_choice auto: only the strict tool turns the grammar on
+        self.assertTrue(wants_tool_grammar(oai, oai["tools"], "auto"))
+        self.assertFalse(wants_tool_grammar(oai, oai["tools"][1:], "auto"))
+
     def test_normalize_messages_injects_tool_choice_hint(self):
         msgs = ef.normalize_messages({
             "messages": [{"role": "user", "content": "hi"}],
