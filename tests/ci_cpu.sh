@@ -57,7 +57,7 @@ run_step "release and branch upgrades" "$PY" tests/test_upgrade_edges.py
 
 # 2. Python syntax compile check
 check_py_compile() {
-  "$PY" -m py_compile server/*.py server/ernie_chat/*.py convert/*.py tests/*.py tests/fake/*.py
+  "$PY" -m py_compile server/*.py server/ernie_chat/*.py convert/*.py tests/*.py tests/fake/*.py tools/w4_sweep.py
 }
 run_step "python syntax (py_compile)" check_py_compile
 
@@ -78,7 +78,8 @@ for t in tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.p
          tests/test_api_parity.py \
          tests/test_tool_grammar.py \
          tests/test_streaming_tools_and_schema_qa.py \
-         tests/test_metrics.py; do
+         tests/test_metrics.py \
+         tests/test_w4_sweep.py; do
   [ -f "$t" ] && run_step "$t" "$PY" "$t"
 done
 
