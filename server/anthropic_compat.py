@@ -158,6 +158,7 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
                     "name": t.get("name", ""),
                     "description": t.get("description", ""),
                     "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                    **({"strict": True} if t.get("strict") is True else {}),
                 },
             }
             for t in body["tools"]

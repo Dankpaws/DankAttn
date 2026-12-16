@@ -68,6 +68,26 @@ An independent request uses a lane only if it can retain the output allowance av
 
 The tokens that close a thinking block count against the output limit. Requests combining a thinking budget and full logits use single-step sampling so that forced tokens receive matching logprobs and penalty counts. An explicit positive thinking budget cannot force closing tokens inside a grammar.
 
+### A Qwen4 turn that ends during reasoning
+
+If Qwen4's token-space chat encoder is active and a thinking turn ends without text or a tool call, the server can continue the answer once. It closes the thinking block with the control token. If the model already closed the block and stopped, the continuation uses an empty thinking block. The original reasoning stays in `reasoning_content`. The client sees one assistant turn.
+
+The continuation shares the original output and context limits. When there is no room for an answer, the finish reason is `length`. The server respects caller stops and never continues a truncated reply. Usage counts the original prompt once, includes a forced closing token if needed and reports `usage.dankattn.answer_continuations=1`. Engine metrics count both submissions.
+
+There is no continuation for explicit groups, multiple choices, strict mode, constrained decoding, logprobs, penalties, logit bias or predicted output. If continuation is unavailable or the model stops empty again, JSON returns HTTP 422 with code `empty_response`. A stream sends the same terminal error without a success marker. Try reducing `reasoning_effort` or setting a smaller `thinking_budget` to leave room for the answer.
+
+### Qwen4 tool validity
+
+Only tool control tokens after the thinking block start or end a call. A closing tool tag in reasoning stays in `reasoning_content`. The terminal control token stays out of both the reasoning and the continuation prompt.
+
+Qwen4 checks function names and rejects duplicate parameters with `malformed_tool_call`. It preserves raw string parameters and decodes typed values as JSON. Both JSON and SSE apply these checks before releasing calls.
+
+Set `"strict": true` inside the Chat Completions function or on the tool itself in Messages and flat Responses requests. Qwen4 uses the flag for constrained decoding and checks generated arguments against that tool’s schema before delivery. A mismatch returns `invalid_tool_arguments`. The flag stays out of the model prompt.
+
+With `strict` omitted or false, the client receives parsed arguments even when they fail the schema. Validate them before executing the tool and return any error to the model for correction. Set `DANKATTN_STRICT_TOOL_VALIDATION=1` on the server to enforce schema checks for all tools at delivery.
+
+Historical tool arguments must be JSON objects or strings encoding objects. Invalid history and invalid schemas return HTTP 400. Use local schema references.
+
 ## Predicted Outputs & Burst Speculative Editing
 
 Qwen4 and Hy4 use a shared prediction index (`engine/core/burst_edit.h`). Pass either field to `/v1/chat/completions`.

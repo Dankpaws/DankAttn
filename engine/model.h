@@ -79,7 +79,8 @@ struct BranchSlot {
 
 struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of CKPT)
   uint32_t pos = 0, conv_par = 0, ple_par = 0;
-  id<MTLBuffer> blob;                      // per layer S, convh, plehist, then the last-row hidden
+  id<MTLBuffer> blob = nil;               // per layer S, convh, plehist, then the last-row hidden
+  id<MTLBuffer> df2_blob = nil;           // optional complete draft K/V ring
   uint64_t pinned = 0;                     // > 0: a later request branched from here (kept; larger = more recent)
 };
 
@@ -225,6 +226,7 @@ struct Model {
   id<MTLComputePipelineState> k_copy, k_rms_frag, k_mtp_fuse, k_route_rows, k_plan_tiles, k_gather, k_comb_tiles;
   bool fused_layout = false, attn_mma = false;
   bool kv8 = kv8_default();  // K/V caches as int8 + half scale per 32 dims (attn.metal kv8_scales)
+  size_t kv_data(size_t rows) const { return rows * nkv * hd; }
   size_t kv_bytes(size_t ntok) const { return kv8 ? ntok * nkv * hd + ntok * nkv * (hd / 32) * 2 : ntok * nkv * hd * 2; }
   // blit src's K/V cache rows [0, P) into dst (caps may differ: kv8 scales sit after cap rows)
   void kv_copy(id<MTLBlitCommandEncoder> bl, const struct Layer& s, uint32_t scap, struct Layer& d, size_t P) const;
@@ -252,6 +254,8 @@ struct Model {
   // shadow head and per-row bounds built at load from a 16-bit head; candidates recomputed with the head's mm2
   static constexpr uint32_t LP_CAP = 64;  // gathered fragments (2,048 rows); more falls back to the full head
   int lp_mode = 0;
+  bool lp_report_owner = false;
+  uint32_t lp_n = 0;
   bool lp_full = false;  // a caller reads the whole logits row (logprobs, exact lanes, grammar, TOL, debug)
   Lin lmq, lpw;
   id<MTLBuffer> lp_c = nil, lp_yh = nil, lp_tk = nil, lp_bits = nil, lp_slot = nil, lp_ctl = nil, lp_y = nil, lp_xn = nil;
@@ -362,7 +366,10 @@ struct Model {
   void fork_from(const Model& src);
   // start from src's history[0:p], where p is src's newest checkpoint at or below `common` (src keeps
   // running: its cache rows below p are final). Returns p, 0 when src has no such checkpoint.
-  size_t fork_prefix(Model& src, size_t common);
+  size_t fork_prefix(Model& src, size_t common, bool copy_df2 = true);
+  size_t fork_draft_checkpoint(size_t common, size_t limit, size_t feed_end) const;
+  size_t draft_checkpoint(size_t common, size_t feed_end) const;
+  void keep_fork_checkpoint(Model& src);
   size_t ckpt_below(size_t common) const;  // newest checkpoint position <= common, 0 if none    // back to a snapshot taken earlier in this conversation
   bool use_mmp = true, gather_mode = false;  // gather_mode: grouped matmul reads tile rows via tile_rows
   id<MTLComputePipelineState> k_epi3_ga[2][2] = {}, k_grp_ga[2][2] = {};  // [w8 experts][gs64]
@@ -388,6 +395,7 @@ struct Model {
   bool df2_sub_merge = false;
   uint32_t df2_block = 8, df2_mask_id = 0, df2_window = 2048, df2_conv_gs = 16;
   uint32_t df2_cap = 2048, df2_ctx_pos = 0;
+  uint32_t df2_valid_len = 0;  // contiguous committed rows ending at df2_ctx_pos
   float df2_eps = 1e-6f, df2_rope_theta = 1e7f, df2_softcap = 0.0f;
   std::vector<uint32_t> df2_target_layers;
   std::vector<int> df2_tap_at_layer;  // size nL: tap index to capture at start of layer li (-1 if none)
@@ -474,7 +482,14 @@ struct Model {
   std::vector<size_t> branch_pts;  // where recent requests left this conversation's history (pin the checkpoint below)  // checkpoint retention (fewer when several slots share the RAM)
   std::vector<Checkpoint> ckpts;
   std::vector<id<MTLBuffer>> ckpt_pool;
+  static constexpr size_t DF2_CKPT_POOL_MAX = 1;
+  std::vector<id<MTLBuffer>> df2_ckpt_pool;
+  std::vector<id<MTLBuffer>> df2_ckpt_drop;  // excess recycled DF2 blobs awaiting scheduler-thread sync & release
   size_t ckpt_bytes() const;
+  size_t df2_ckpt_bytes() const;
+  void recycle_ckpt(Checkpoint& c);
+  void drain_df2_ckpt_drop();
+  void wait_state_copies() { sync_copies(); }
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
   uint64_t prefix_fingerprint() const;
@@ -484,12 +499,20 @@ struct Model {
                                  std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr) const;
   // The scheduler waits for shared Metal copies before dispatching file I/O.
   bool save_prefix_synced(const std::string& path, double* ms, size_t* bytes);
-  bool load_prefix_synced(const std::string& path, double* ms);
+  bool load_prefix_synced(const std::string& path, double* ms, bool allow_growth = true);
   bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
   bool load_prefix(const std::string& path, double* out_ms = nullptr);
+  id<MTLResidencySet> kv_rs = nil;
+  dankattn::ResidencyKeeper kv_residency;
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
-  uint32_t cap = 0;        // KV capacity (tokens)
+  uint32_t cap = 0;        // logical context limit
+  uint32_t kv_cap = 0;     // allocated rows and K/V scale stride
+  bool lazy_kv = false;
+  void ensure_kv_cap(size_t needed_end, size_t live_hint = 0);
+  void allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live = 0);
+  void attach_kv(id<MTLResidencySet> rs);
+  void detach_kv();
   uint32_t pos = 0;        // tokens already in the cache
   uint32_t conv_par = 0, ple_par = 0;
   std::vector<uint32_t> history;  // all tokens fed so far (for PLE n-grams)
@@ -522,6 +545,9 @@ struct Model {
   // share: another Model on the same pack whose device, pipelines and (read-only) weight buffers
   // this one reuses; it then only owns its own conversation state
   Model(const std::string& pack_dir, uint32_t capacity, const Model* share = nullptr, bool pool_storage = false);
+  ~Model();
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
   // Only the main pool slot can own placement heaps. Loaned views keep the
   // original K/V scale stride in this slot, so cap itself never shrinks.
   bool heap_kv = false;
@@ -554,7 +580,7 @@ struct Model {
     Model* m; uint32_t row0, M, p0; int slot;
     // Branch lanes use the driver for positions and their own state below.
     Layer* layers = m->L.data();
-    uint32_t cap = m->cap, conv_par = m->conv_par, ple_par = m->ple_par;
+    uint32_t cap = m->kv_cap, conv_par = m->conv_par, ple_par = m->ple_par;
   };
   std::vector<LaneRef> jl;  // non-empty while a joint step is being encoded
   std::vector<std::vector<uint32_t>> forward_lanes(const std::vector<Model*>& lanes,
@@ -635,7 +661,7 @@ struct Model {
   }
   uint32_t plain_decode(uint32_t x, uint32_t count, const std::function<bool(uint32_t)>& cb, SpecStats* st);
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
-                    const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
+                    const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr, bool refill_df2 = false);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
 
  private:
@@ -654,7 +680,11 @@ struct Model {
   // any checkpoint / snapshot copy still reading that state on the GPU (Mtl4Runtime::fence_copies)
   void state_fence(Rec& rc);
   void reset_synced();
-  void sync_copies() { if (mtl4 && mtl4->enabled) mtl4->wait_copies(); }  // CPU: those copies have finished
+  id<MTLCommandBuffer> legacy_copy_cb = nil;
+  void sync_copies() {
+    if (mtl4 && mtl4->enabled) mtl4->wait_copies();
+    if (legacy_copy_cb) { [legacy_copy_cb waitUntilCompleted]; legacy_copy_cb = nil; }
+  }  // CPU: those copies have finished
   // checkpoint blob copies: q4 (ordered by state_fence) with MTL4, else the legacy queue as before
   void state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait);
   void start_plain_rows(const uint32_t* toks, uint32_t M);
