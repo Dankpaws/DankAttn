@@ -91,6 +91,9 @@ def parse_tool_choice(body):
     """
     tc = body.get("tool_choice")
     tools = body.get("tools") or []
+    if not isinstance(tools, list) or any(
+            not isinstance(t, dict) or not isinstance(t.get("function", {}), dict) for t in tools):
+        raise BadRequest("tools must be a list of tool definitions")
     if tc is None or tc == "auto":
         return "auto", None
     if tc == "none":
@@ -274,7 +277,7 @@ def parse_logit_bias(body):
     return tuple(out)
 
 
-def normalize_messages(body, keep_vision=False):
+def normalize_messages(body, keep_vision=False, *, object_arguments=False):
     msgs = []
     rf = parse_response_format(body)
     hints = []
@@ -306,13 +309,27 @@ def normalize_messages(body, keep_vision=False):
         tcs = m.get("tool_calls") or []
         if not isinstance(tcs, list) or not all(isinstance(tc, dict) and isinstance(tc.get("function", {}), dict) for tc in tcs):
             raise BadRequest("tool_calls must be a list of {function: {...}} objects")
+        if tcs:
+            m["tool_calls"] = []
         for tc in tcs:
-            f = tc.get("function", {})
-            if isinstance(f.get("arguments"), str):
+            f = dict(tc.get("function", tc))
+            args = f.get("arguments", {})
+            if isinstance(args, str):
                 try:
-                    f["arguments"] = json.loads(f["arguments"])
-                except Exception:
-                    f["arguments"] = {}
+                    args = json.loads(args)
+                except (ValueError, RecursionError):
+                    if object_arguments:
+                        raise BadRequest("tool call arguments must be a valid JSON object")
+                    args = {}
+                f["arguments"] = args
+            if object_arguments:
+                if not isinstance(args, dict):
+                    raise BadRequest("tool call arguments must be a JSON object")
+                try:
+                    json.dumps(args, allow_nan=False, ensure_ascii=False).encode("utf-8")
+                except (ValueError, RecursionError) as exc:
+                    raise BadRequest("tool call arguments must be valid UTF-8 JSON") from exc
+            m["tool_calls"].append(dict(tc, function=f) if "function" in tc else f)
         msgs.append(m)
     if hint:
         if msgs and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
