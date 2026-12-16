@@ -72,6 +72,13 @@ class TestQwen4Prompt(unittest.TestCase):
             ids, _ = self.q4.encode(body)
             self.assertEqual(ids, self.jinja_ids(body), json.dumps(body)[:120])
 
+    def test_strict_does_not_change_the_prompt(self):
+        body = next(b for b in CONVERSATIONS if "tools" in b)
+        strict = json.loads(json.dumps(body))
+        strict["tools"][0]["function"]["strict"] = True
+        self.assertEqual(self.q4.encode(strict)[0], self.q4.encode(body)[0])
+        self.assertEqual(self.q4.encode(body)[0], self.jinja_ids(body))  # non-strict prompts are unchanged
+
     def test_message_text_never_becomes_a_control_token(self):
         base = {"messages": [{"role": "user", "content": "x"}]}
         n_ctl = sum(t in self.ctl for t in self.q4.encode(base)[0])
@@ -171,6 +178,47 @@ class TestThinkingControls(unittest.TestCase):
                      dict(chat_template_kwargs={"preserve_thinking": 1}), dict(thinking={"type": "maybe"})):
             with self.assertRaises(ef.BadRequest, msg=str(body)):
                 self.tc(**body)
+
+
+class TestPromptTools(unittest.TestCase):
+    """Model-free: `strict` is a decoding option and never reaches the prompt."""
+    FN = {"name": "weather", "parameters": {"type": "object", "properties": {"strict": {"type": "boolean"}}}}
+
+    def test_strict_is_left_out(self):
+        from qwen4_chat import prompt_tools
+        tools = [{"type": "function", "function": {**self.FN, "strict": True}},
+                 {"type": "function", "function": {**self.FN, "strict": False}, "strict": True},
+                 {"type": "function", "function": dict(self.FN)},
+                 {**self.FN, "strict": True}]
+        before = json.dumps(tools)
+        out = prompt_tools(tools)
+        self.assertEqual(out[:3], [{"type": "function", "function": self.FN}] * 3)
+        self.assertEqual(out[3], self.FN)  # bare function schema
+        self.assertEqual(out[0]["function"]["parameters"]["properties"], {"strict": {"type": "boolean"}})  # a parameter may be called strict
+        self.assertEqual(json.dumps(tools), before)  # the request is not modified: the grammar still reads strict
+        self.assertIsNone(prompt_tools(None))
+
+    def test_prompt_renders_tools_without_strict(self):
+        from qwen4_chat import Qwen4Prompt
+
+        class Enc:
+            def normalize_messages(self, msgs, preserve_thinking=None):
+                return msgs
+
+            def encode(self, msgs, tools, **kw):
+                self.tools = tools
+                return []
+
+            def to_tokens(self, segs):
+                return []
+
+        q4 = Qwen4Prompt.__new__(Qwen4Prompt)  # no tokenizer: only the tools handed to the encoder matter here
+        q4.enc = Enc()
+        body = {"messages": [{"role": "user", "content": "hi"}], "tool_choice": "auto",
+                "tools": [{"type": "function", "function": {**self.FN, "strict": True}}]}
+        q4.encode(body)
+        self.assertEqual(q4.enc.tools, [{"type": "function", "function": self.FN}])
+        self.assertIs(body["tools"][0]["function"]["strict"], True)
 
 
 @unittest.skipIf(QWEN4_DIR is None, "set QWEN4_DIR to a Qwen/Qwen4-35B-A3B checkout")

@@ -1057,7 +1057,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   ple_event = [C.dev newSharedEvent];
   ple_e = C.buf(size_t(M) * H * 2);
   h_tgt = C.buf(size_t(M) * W * 4);
-  hsrc = C.buf(size_t(M) * W * 4);
+  // Only mtp_lanes gathers into hsrc. Its aggregate row count is bounded
+  // by VMAX, independent of the much larger prefill tile used by h_tgt.
+  hsrc = C.buf(size_t(VMAX) * W * 4);
   mtp_h = C.buf(size_t(M) * W * 4);
   seed_h = C.buf(size_t(W) * 4);
   for (int i = 0; i < NSLOT; i++) seed_h_lane[i] = C.buf(size_t(W) * 4);
