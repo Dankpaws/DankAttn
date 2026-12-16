@@ -5,6 +5,13 @@
 #include <cstdio>
 using namespace dankattn;
 int main() {
+  static_assert(plan::warm_turn(54978, 45056, false, 2048));
+  static_assert(!plan::warm_turn(54978, 45056, true, 2048));
+  static_assert(!plan::warm_turn(19366, 4096, false, 2048));
+  static_assert(!plan::warm_turn(2048, 2047, false, 2048));
+  static_assert(!plan::warm_turn(4096, 2048, false, 2048));
+  static_assert(plan::warm_turn(65536, 49152, false, 2048));
+  static_assert(!plan::warm_turn(65537, 49152, false, 2048));
   std::map<int, std::vector<std::shared_ptr<proto::Request>>> pending;
   auto add = [&](int id, int time) {
     auto m = std::make_shared<proto::Request>();

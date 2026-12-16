@@ -38,7 +38,11 @@ While the slot lends space, each of those four conversations has room for 249,85
 
 The slot keeps its original buffers. The engine places the workers' keys, values, scales and indexer state in unused ranges before the slot's scales. Each worker keeps its own recurrent state and history. Checkpoint memory can grow as conversations get longer. The pool checks alignment and byte bounds before enabling reuse. Joint steps with different buffer strides run attention separately for each lane.
 
-A new chat may start on a wide lane while an older chat still holds the slot. If a worker would evict the most recent solo conversation, the pool can copy that history into the idle slot first. This requires an up-to-date DFlash2 cache. The scheduler keeps running other lanes during an SSD save.
+A new chat may start on a wide lane while an older chat still holds the slot. If a worker would evict the most recent chat that started decoding alone, the pool can copy that history into the idle slot first. This also works when the workers arrive before the end of a tool call. The scheduler checks whether a waiting continuation can use the new slot. It keeps running other lanes during an SSD save.
+
+Retention requires an up-to-date DFlash2 cache. A lane starting from a shared checkpoint rebuilds its own draft cache as it reads the remaining prompt. It can draft with DFlash2 after it has filled the entire window. A shorter suffix or an interrupted refill cannot expose draft rows from the previous conversation.
+
+When a wide lane can reuse most of its own prompt and has up to 16,384 new tokens, the scheduler gives it a slice every two decode rounds. It can pass an older prefill for one slice at a time. This can lengthen gaps between tokens for other clients. Shared system prompts copied from a different lane do not receive this priority. No client identifiers or agent labels are required.
 
 A request that needs more space waits for earlier lane work to drain. New arrivals cannot keep it waiting. The slot reclaims its full capacity, discarding the borrowed histories. It can lend again once the live prefix fits. This does not change the configured context limit, shorten the reply budget or require SSD caching. Retained replies follow the same history as an uninterrupted chat. Replaying a previously evicted reply through prefill can produce different samples.
 
@@ -50,6 +54,7 @@ With the server stopped, compare two stamped Qwen4 builds on the same pack. The 
 
 ```sh
 python3 tests/qwen_pool_long.py --pack "$PACK" --base "$BASE/build/dankattn" --cap 262144 --tokens 128 --edges --stale
+python3 tests/qwen_pool_turns.py --pack "$PACK" --base "$BASE/build/dankattn"
 ```
 
 ```sh
