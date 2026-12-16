@@ -4,12 +4,17 @@
 
 ## Base URLs and Default Ports
 
-| Model | Default Base URL | CLI command |
+The CLI name selects a pack when you launch the server. Use the ID from `GET /v1/models` in
+your client. Both [active Qwen4 packs](../README.md#models) report the same ID.
+
+| CLI command | Default base URL | API model ID |
 | :--- | :--- | :--- |
-| `qwen4-35b` / `qwen4-35b-w8` / `qwen4-35b-prime` | `http://127.0.0.1:8344/v1` | `dankattn run qwen4-35b` |
-| `inkling2` | `http://127.0.0.1:8342/v1` | `dankattn run inkling2` |
-| `hy4` | `http://127.0.0.1:8341/v1` | `dankattn run hy4` |
-| `ernie55` | `http://127.0.0.1:8343/v1` | `dankattn run ernie55` |
+| `dankattn run qwen4-35b-prime` | `http://127.0.0.1:8344/v1` | `qwen4-35b-a3b` |
+| `dankattn run qwen4-35b` | `http://127.0.0.1:8344/v1` | `qwen4-35b-a3b` |
+| `dankattn run hy4` | `http://127.0.0.1:8341/v1` | `hy4-flash` |
+
+For [legacy packs](support.md#legacy-packs), the original `qwen4-35b-w8` also uses port 8344,
+`inkling2` uses 8342 and `ernie55` uses 8343. The endpoint descriptions below cover Prime, W4 and Hy4.
 
 If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Bearer <key>` on every request except `/health`.
 
@@ -17,21 +22,20 @@ If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Beare
 
 | Method & Path | Availability | Purpose |
 | :--- | :--- | :--- |
-| `POST /v1/chat/completions` | All models | OpenAI Chat Completions (streaming, tool calls, JSON schema, `prediction`, `speculate_buffers`, vision on Qwen4) |
-| `POST /v1/completions` | All models | OpenAI legacy text completions |
-| `POST /v1/responses` | All models | OpenAI Responses API compatibility |
-| `POST /v1/messages` | All models | Anthropic Messages API compatibility (including vision on Qwen4) |
-| `POST /v1/infill` | Qwen4 (`DANKATTN_LANES >= 1`) | Parallel multi-hole in-place code editing over 2D SSE |
-| `POST /v1/parallel` | Qwen4 (`DANKATTN_LANES >= 2`) | Parallel multi-region / multi-file generation (explicit `regions` or Auto-Skeleton) |
-| `GET /v1/models` | All models | Loaded model metadata and capabilities (`vision`, `parallel_2d`) |
-| `POST /tokenize` | All models | Token count / IDs (includes expanded image token count on Qwen4) |
-| `GET /health` | All models | Server and engine readiness |
-| `GET /metrics` | All models | Prometheus metrics (`GET /v1/metrics` returns JSON) |
+| `POST /v1/chat/completions` | Qwen4 and Hy4 | OpenAI Chat Completions (streaming, tool calls, JSON schema, `prediction`, `speculate_buffers`, vision on Qwen4) |
+| `POST /v1/completions` | Qwen4 and Hy4 | OpenAI legacy text completions |
+| `POST /v1/responses` | Qwen4 and Hy4 | OpenAI Responses API compatibility |
+| `POST /v1/messages` | Qwen4 and Hy4 | Anthropic Messages API compatibility (including vision on Qwen4) |
+| `POST /v1/infill` | Qwen4 and Hy4, one lane per hole | Parallel multi-hole in-place code editing over 2D SSE |
+| `POST /v1/parallel` | Qwen4 and Hy4, at least two lanes | Parallel multi-region / multi-file generation (explicit `regions` or Auto-Skeleton) |
+| `GET /v1/models` | Qwen4 and Hy4 | Loaded model metadata and capabilities (`vision`, `parallel_2d`) |
+| `POST /tokenize` | Qwen4 and Hy4 | Token count / IDs (includes expanded image token count on Qwen4) |
+| `GET /health` | Qwen4 and Hy4 | Server and engine readiness |
+| `GET /metrics` | Qwen4 and Hy4 | Prometheus metrics (`GET /v1/metrics` returns JSON) |
 
 ## Prompt reuse in `usage`
 
-Prompt reuse is automatic: a request resumes from whatever the engine still holds of its conversation (a slot, a lane,
-or the SSD prefix cache), so there is nothing to mark. When present, the usage fields below report reuse from all three sources. A cache hit alone does not identify an SSD restore.
+The engine automatically reuses prompt prefixes held in a slot, a lane or the SSD prefix cache. When present, the usage fields below report reuse from all three sources. A cache hit alone does not identify an SSD restore.
 
 | Field | Endpoint | Meaning |
 | :--- | :--- | :--- |
@@ -64,20 +68,40 @@ An independent request uses a lane only if it can retain the output allowance av
 
 The tokens that close a thinking block count against the output limit. Requests combining a thinking budget and full logits use single-step sampling so that forced tokens receive matching logprobs and penalty counts. An explicit positive thinking budget cannot force closing tokens inside a grammar.
 
+### A Qwen4 turn that ends during reasoning
+
+If Qwen4's token-space chat encoder is active and a thinking turn ends without text or a tool call, the server can continue the answer once. It closes the thinking block with the control token. If the model already closed the block and stopped, the continuation uses an empty thinking block. The original reasoning stays in `reasoning_content`. The client sees one assistant turn.
+
+The continuation shares the original output and context limits. When there is no room for an answer, the finish reason is `length`. The server respects caller stops and never continues a truncated reply. Usage counts the original prompt once, includes a forced closing token if needed and reports `usage.dankattn.answer_continuations=1`. Engine metrics count both submissions.
+
+There is no continuation for explicit groups, multiple choices, strict mode, constrained decoding, logprobs, penalties, logit bias or predicted output. If continuation is unavailable or the model stops empty again, JSON returns HTTP 422 with code `empty_response`. A stream sends the same terminal error without a success marker. Try reducing `reasoning_effort` or setting a smaller `thinking_budget` to leave room for the answer.
+
+### Qwen4 tool validity
+
+Only tool control tokens after the thinking block start or end a call. A closing tool tag in reasoning stays in `reasoning_content`. The terminal control token stays out of both the reasoning and the continuation prompt.
+
+Qwen4 checks function names and rejects duplicate parameters with `malformed_tool_call`. It preserves raw string parameters and decodes typed values as JSON. Both JSON and SSE apply these checks before releasing calls.
+
+Set `"strict": true` inside the Chat Completions function or on the tool itself in Messages and flat Responses requests. Qwen4 uses the flag for constrained decoding and checks generated arguments against that tool’s schema before delivery. A mismatch returns `invalid_tool_arguments`. The flag stays out of the model prompt.
+
+With `strict` omitted or false, the client receives parsed arguments even when they fail the schema. Validate them before executing the tool and return any error to the model for correction. Set `DANKATTN_STRICT_TOOL_VALIDATION=1` on the server to enforce schema checks for all tools at delivery.
+
+Historical tool arguments must be JSON objects or strings encoding objects. Invalid history and invalid schemas return HTTP 400. Use local schema references.
+
 ## Predicted Outputs & Burst Speculative Editing
 
-All four engines wire DankAttn's shared prediction index (`engine/core/burst_edit.h`) into `/v1/chat/completions`:
+Qwen4 and Hy4 use a shared prediction index (`engine/core/burst_edit.h`). Pass either field to `/v1/chat/completions`.
 
-- **OpenAI standard (`prediction`)**: single-file fast-apply mode.
+- Pass the current file in `prediction` for a single-file edit.
   ```json
-  "prediction": {"type": "content", "content": "<existing file text>"}
+  {"prediction": {"type": "content", "content": "<existing file text>"}}
   ```
-- **Multi-file working set (`speculate_buffers`)**: pass a list of open buffers/files; the engine indexes all of them without biasing away from conversation history.
+- For a multi-file edit, pass a list of buffers in `speculate_buffers`.
   ```json
-  "speculate_buffers": ["<file 1>", "<file 2>"]
+  {"speculate_buffers": ["<file 1>", "<file 2>"]}
   ```
 
-On **Qwen4**, matched spans escalate to a 32–256-row prefill-path burst verifier (and conversation history / `<think>` blocks are indexed automatically even without `prediction`). On **Inkling-2, Hy4, and ERNIE-5.5**, matched prediction spans are proposed directly into each engine's speculative verifier up to its per-round draft cap. Plain chat and novel generation run at normal speed with no penalty.
+On **Qwen4**, matched spans escalate to a 32–256-row prefill-path burst verifier (and conversation history / `<think>` blocks are indexed automatically even without `prediction`). Hy4 sends matched spans to its speculative verifier up to the draft limit for that round.
 
 ### Example: `prediction` buffer request
 
@@ -85,7 +109,7 @@ On **Qwen4**, matched spans escalate to a 32–256-row prefill-path burst verifi
 curl http://127.0.0.1:8344/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen4-35b",
+    "model": "qwen4-35b-a3b",
     "temperature": 0,
     "messages": [
       {
@@ -104,7 +128,7 @@ curl http://127.0.0.1:8344/v1/chat/completions \
 
 ## Multi-Hole Infill (`POST /v1/infill`)
 
-Available on Qwen4 when serving with lanes (`DANKATTN_LANES >= 1`). Place `[[EDIT:id]]` or `[[MASK:id]]` markers in `code`; the server prefills the shared file once on Lane 0, forks the KV + GDN state across lanes, decodes all holes simultaneously, and stitches the result back into `code`.
+Start Qwen4 with `--lanes 2` for the two-hole example below. Hy4 counts its main slot plus the enabled side lanes. Place `[[EDIT:id]]` or `[[MASK:id]]` markers in `code`. The server fills the holes across lanes and stitches the result back into `code`.
 
 For both edit endpoints, treat deltas as previews. Apply changes only after `done`. Discard previews on a region error, length limit or disconnect. Repeated markers share a replacement. Explicit hole IDs must be unique and refer to original markers. Omitted markers remain untouched, and generated text is never scanned for new markers.
 
@@ -136,7 +160,7 @@ curl -N http://127.0.0.1:8344/v1/infill \
 
 ```text
 event: init
-data: {"id": "infill-a1b2c3d4e5f6", "model": "qwen4-35b", "code": "...", "holes": [{"id": "validate", "marker": "[[EDIT:validate]]", "instruction": "...", "index": 0}, {"id": "format", "marker": "[[EDIT:format]]", "instruction": "...", "index": 1}]}
+data: {"id": "infill-a1b2c3d4e5f6", "model": "qwen4-35b-a3b", "code": "...", "holes": [{"id": "validate", "marker": "[[EDIT:validate]]", "instruction": "...", "index": 0}, {"id": "format", "marker": "[[EDIT:format]]", "instruction": "...", "index": 1}]}
 
 event: region_delta
 data: {"id": "validate", "index": 0, "delta": "port = int(raw)\n"}
@@ -160,7 +184,7 @@ When `"stream": false`, the endpoint returns a single JSON object with `id`, `mo
 
 ## Parallel Generation (`POST /v1/parallel`)
 
-Generates multiple independent regions or files concurrently across Qwen4's forked lanes using the same 2D SSE event format (`init`, `region_delta`, `region_done`, `done`).
+Qwen4 and Hy4 can generate independent regions or files concurrently using the same 2D SSE event format (`init`, `region_delta`, `region_done`, `done`).
 
 - **Explicit regions:** pass `prompt` plus `regions: [{"id": "parser.py", "spec": "..."}, ...]`.
 - **Auto-Skeleton mode:** omit `regions` and pass `prompt` (plus optional `lanes`, default `min(4, max_lanes)`); Lane 0 plans a shared interface contract and splits the task into `lanes` parallel writers automatically.

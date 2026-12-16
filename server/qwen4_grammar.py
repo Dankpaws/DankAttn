@@ -9,8 +9,8 @@ two Qwen4-specific pieces:
   met by the control token, never by `<` `tool` `_call` `>` in ordinary tokens, which the parser would not
   read as a call. Its encode() turns markers back into control token ids, so jump-forward spans can carry them.
 - Q4Masker: allowed token ids for a grammar state. Free-text states (content before a call under
-  tool_choice auto, raw string parameter values) are computed from precomputed token classes instead of
-  simulating the 248K-token vocabulary, and cached across requests.
+  tool_choice auto, raw string parameter values, parameter names of non-strict tools) are computed from
+  precomputed token classes instead of simulating the 248K-token vocabulary, and cached across requests.
 
 ToolGrammar is the call grammar after the reasoning block:
 
@@ -149,6 +149,7 @@ class Q4Masker:
             for tid, s in items:
                 g.setdefault(s[1] if len(s) > 1 else "", []).append((tid, s))
         self._vstr: dict[int, tuple[list[int], list[tuple[int, str]]]] = {}
+        self._names: tuple[list[int], list[tuple[int, str]]] | None = None
 
     def vstr_classes(self, j: int):
         """From string-value state j: (ids that stay inside the value, [(id, text after the value ended)])."""
@@ -173,6 +174,21 @@ class Q4Masker:
                     stay.append(tid)
             got = self._vstr[j] = (stay, ends)
         return got
+
+    def name_classes(self):
+        """Free parameter names (non-strict tools): (ids that only extend the name, [(id, text)] whose first stop
+        character is the ">" that may close it). Every other token is refused in any such state."""
+        if self._names is None:
+            extend, close = [], []
+            for items in self.by_first.values():
+                for tid, s in items:
+                    stop = next((ch for ch in s if ch in _NAME_STOP), None)
+                    if stop is None:
+                        extend.append(tid)
+                    elif stop == ">":
+                        close.append((tid, s))
+            self._names = extend, close
+        return self._names
 
     def scan(self, dfa, chars=None) -> list[int]:
         """Generic: every token whose text the state accepts (only the buckets of `chars` when given)."""
@@ -500,6 +516,10 @@ class ToolGrammar:
         nx = self.next_chars()
         if nx is not None:
             out = m.scan(self, nx)
+        elif mode == "key":
+            # a full-vocabulary scan here cost 0.4 s per mask, several times per tool call
+            extend, close = m.name_classes()
+            out = extend + [t for t, s in close if self.accepts_token(s)]
         elif mode == "vjson":
             out = m.json_allowed(self.sub, outer=self)
         else:

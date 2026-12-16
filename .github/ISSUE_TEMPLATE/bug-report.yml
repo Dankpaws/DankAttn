@@ -3,6 +3,12 @@ description: A build failure, wrong output, crash, or performance regression
 title: "[Bug] "
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [active packs and hardware](https://github.com/Dankpaws/DankAttn#models).
+        For a legacy pack, include the last working version if known. Shared regressions are especially useful.
+        Remove private prompts, local paths and credentials from logs.
   - type: textarea
     id: summary
     attributes:
@@ -28,7 +34,7 @@ body:
     id: model
     attributes:
       label: Model and pack
-      placeholder: qwen4-35b (W4)
+      placeholder: qwen4-35b-prime (include the pack revision if known)
     validations:
       required: true
   - type: textarea

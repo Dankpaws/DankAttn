@@ -220,7 +220,48 @@ def _build_test_app(script_fn):
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 
+class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_burst_shares_wakeup_and_rearms(self):
+        class Loop:
+            def __init__(self):
+                self.ready = []
+
+            def call_soon_threadsafe(self, fn):
+                self.ready.append(fn)
+
+        loop = Loop()
+        q = asyncio.Queue()
+        send = ef.queue_callback(loop, q)
+        watch = ef.Watch(q, None)
+        for batch in ([("logprob", 1, -1, []), 1, 2, 3, 4, 5], [6], [{"error": "done"}]):
+            for item in batch:
+                send(item)
+                self.assertEqual(len(loop.ready), 1)
+            loop.ready.pop()()
+            self.assertEqual([await watch.get() for _ in batch], batch)
+            self.assertTrue(q.empty())
+
+    async def test_disconnect_before_buffered_token(self):
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        q = asyncio.Queue()
+        q.put_nowait(42)
+        watch = ef.Watch(q, Request())
+        watch.at -= 2
+        with self.assertRaises(ef.ClientGone):
+            await watch.get()
+
+
 class TestUsageAndStreamOptions(unittest.TestCase):
+    def test_sse_text_matches_full_encoder(self):
+        for field in ("content", "reasoning_content"):
+            for index in (0, 7):
+                for text in ("", "  ", 'a"b', "世界🌲", "\r\n\t\x00", "data: [DONE]\n\n"):
+                    args = ('id""', 123, 'model"\n', {field: text}, None, None, None, index)
+                    self.assertEqual(ef.make_sse_chunk(*args), ef._encode_chunk(*args))
+
     def test_make_usage_has_cached_tokens(self):
         u = ef.make_usage(
             dict(prompt=1000, reused=850, generated=42, rounds=10, accepted=30, prefill_ms=12.34, wall_ms=99.9),
@@ -261,6 +302,21 @@ class TestToolChoice(unittest.TestCase):
         {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}},
     ]
 
+    def test_responses_tools_forward_strict(self):
+        from qwen4_grammar import wants_tool_grammar
+        schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+        flat = {"type": "function", "name": "weather", "parameters": schema, "strict": True}
+        nested = {"type": "function", "function": {"name": "legacy", "strict": True, "parameters": schema}}
+        body = {"input": "hi", "tools": [flat, {"type": "function", "name": "search"},
+                                         {"type": "function", "name": "lookup", "strict": False}, nested]}
+        oai = rc.responses_to_chat(body, "qwen4-35b")
+        tools = oai["tools"]
+        self.assertEqual(tools[0]["function"], {"name": "weather", "description": "",
+                                                 "parameters": schema, "strict": True})
+        self.assertEqual(tools[3], nested)
+        self.assertTrue(wants_tool_grammar(oai, tools[:1], "auto"))
+        self.assertFalse(wants_tool_grammar(oai, tools[1:3], "auto"))
+
     def test_effective_tools_modes(self):
         t, u, m, fn = ef.effective_tools({"tools": self.TOOLS, "tool_choice": "none"})
         self.assertIsNone(t)
@@ -281,6 +337,21 @@ class TestToolChoice(unittest.TestCase):
 
         with self.assertRaises(ef.BadRequest):
             ef.effective_tools({"tool_choice": "required"})
+
+    def test_anthropic_tools_forward_strict(self):
+        schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+        body = {"max_tokens": 16, "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "weather", "input_schema": schema, "strict": True},
+                          {"name": "search", "input_schema": schema},
+                          {"name": "lookup", "input_schema": schema, "strict": False}]}
+        oai = ac.anthropic_to_openai(body, "qwen4-35b")
+        fns = [t["function"] for t in oai["tools"]]
+        self.assertEqual(fns[0], {"name": "weather", "description": "", "parameters": schema, "strict": True})
+        self.assertNotIn("strict", fns[1])  # absent or false: the tool stays non-strict, as before
+        self.assertNotIn("strict", fns[2])
+        from qwen4_grammar import wants_tool_grammar  # tool_choice auto: only the strict tool turns the grammar on
+        self.assertTrue(wants_tool_grammar(oai, oai["tools"], "auto"))
+        self.assertFalse(wants_tool_grammar(oai, oai["tools"][1:], "auto"))
 
     def test_normalize_messages_injects_tool_choice_hint(self):
         msgs = ef.normalize_messages({
