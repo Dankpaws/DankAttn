@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 import engine_frontend as ef
 import parallel_2d as edits
 import qwen4_tools as qt
+from qwen4_chat import Qwen4Reply
 
 
 class Tok:
@@ -73,6 +74,60 @@ async def collect(response):
 
 
 class Contracts(unittest.IsolatedAsyncioTestCase):
+    async def test_answer_continuation(self):
+        # A whole prompt isn't required to check ownership, room and exact ids.
+        for closed in (False, True):
+            eng, q = Engine(), asyncio.Queue()
+            sp = Qwen4Reply(Tok(), True, 2, [0, 1], {})
+            ids = [82, 83] + ([2] if closed else [])
+            first = tokens("", generated=len(ids), reused=8)[0]
+            for item in [*ids, 0, first]:
+                q.put_nowait(item)
+
+            async def submit(prefix, left):
+                self.assertEqual((prefix, left), (([97, 2] if closed else [97, 82, 83, 2]), 2))
+                for item in tokens("OK", length=True, prompt=len(prefix), reused=0):
+                    q.put_nowait(item)
+                return 7
+
+            async def on_end(c, stats):
+                return await sp.end(c, stats, [97], 5, submit)
+
+            out = await ef.run_chat_completion_n(
+                Request(), {}, eng, [(1, q, sp)], rid="id", created=1, model_id="q",
+                max_new=5, stop_strs=[], use_tools=False, on_end=on_end,
+                parse_tools_for_sp=lambda s: (s.content, []))
+            self.assertEqual(out["choices"][0]["finish_reason"], "length")
+            self.assertEqual(out["choices"][0]["message"],
+                             {"role": "assistant", "content": "OK", "reasoning_content": "RS"})
+            self.assertEqual(out["usage"]["completion_tokens"], 5)
+            self.assertEqual(out["usage"]["total_tokens"], 17)
+            self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], 8)
+            self.assertEqual(eng.cancelled, [])
+
+    async def test_cancel_during_continuation(self):
+        eng, q = Engine(), asyncio.Queue()
+        sp = Qwen4Reply(Tok(), True, 2, [0], {})
+        for item in [82, 0, tokens("", generated=1)[0]]:
+            q.put_nowait(item)
+
+        async def submit(prefix, left):
+            q.put_nowait(65)
+            return 7
+
+        async def on_end(c, stats):
+            return await sp.end(c, stats, [97], 5, submit)
+
+        res = await ef.run_chat_completion_n(
+            Request(), {"stream": True}, eng, [(1, q, sp)], rid="id", created=1, model_id="q",
+            max_new=5, stop_strs=[], use_tools=False, on_end=on_end,
+            parse_tools_for_sp=lambda s: (s.content, []))
+        await anext(res.body_iterator)  # role
+        await anext(res.body_iterator)  # reasoning
+        self.assertIn('"A"', await anext(res.body_iterator))
+        await res.body_iterator.aclose()
+        self.assertEqual(eng.cancelled, [7])
+
     def test_grammar_ownership(self):
         template = ef.JsonSchemaDFA({"type": "object"})
         a, b = [ef.ConstrainedDriver(None, None, {}, (), masker=object(), dfa=template)
