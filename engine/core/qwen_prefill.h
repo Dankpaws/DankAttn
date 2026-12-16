@@ -13,6 +13,25 @@ constexpr bool overwrite_ring(uint64_t remaining, uint32_t window) {
 constexpr bool ring_survives(uint32_t written, uint32_t target, uint32_t cap) {
   return written == target || (target < written && written <= cap);
 }
+constexpr bool ring_complete(uint32_t pos, uint32_t ctx_pos, uint32_t valid_len, uint32_t window) {
+  const uint32_t need = pos < window ? pos : window;
+  return ctx_pos == pos && valid_len >= need;
+}
+constexpr uint32_t advance_valid(uint32_t valid_len, uint32_t committed, uint32_t cap) {
+  const uint64_t next = uint64_t(valid_len) + uint64_t(committed);
+  return next >= cap ? cap : uint32_t(next);
+}
+constexpr bool ckpt_df2_usable(uint32_t ckpt_pos, bool ckpt_has_df2, uint32_t feed_end, uint32_t window,
+                               bool synced, uint32_t written, uint32_t cap) {
+  if (ckpt_pos > feed_end) return false;
+  if (ckpt_has_df2) return true;
+  if (synced && ring_survives(written, ckpt_pos, cap)) return true;
+  return overwrite_ring(uint64_t(feed_end) - ckpt_pos, window);
+}
+constexpr bool fork_ckpt_df2_usable(uint32_t ckpt_pos, bool ckpt_has_df2, uint32_t limit, uint32_t feed_end) {
+  if (ckpt_pos > feed_end) return false;
+  return ckpt_has_df2 || ckpt_pos <= limit;
+}
 constexpr uint32_t rewind_limit(uint32_t newest, uint32_t feed_end, uint32_t window,
                                 bool synced, uint32_t written, uint32_t capacity) {
   if (synced && ring_survives(written, newest, capacity)) return newest;

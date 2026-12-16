@@ -33,7 +33,7 @@ size_t Model::set_vision(std::vector<VisSpan> sp) {
     // state at or past div saw another image (or none): its checkpoints are wrong for this request
     sync_copies();
     while (!ckpts.empty() && ckpts.back().pos > div) {
-      ckpt_pool.push_back(ckpts.back().blob);
+      recycle_ckpt(ckpts.back());
       ckpts.pop_back();
     }
   }
