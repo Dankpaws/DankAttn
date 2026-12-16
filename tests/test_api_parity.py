@@ -302,6 +302,21 @@ class TestToolChoice(unittest.TestCase):
         {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}},
     ]
 
+    def test_responses_tools_forward_strict(self):
+        from qwen4_grammar import wants_tool_grammar
+        schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+        flat = {"type": "function", "name": "weather", "parameters": schema, "strict": True}
+        nested = {"type": "function", "function": {"name": "legacy", "strict": True, "parameters": schema}}
+        body = {"input": "hi", "tools": [flat, {"type": "function", "name": "search"},
+                                         {"type": "function", "name": "lookup", "strict": False}, nested]}
+        oai = rc.responses_to_chat(body, "qwen4-35b")
+        tools = oai["tools"]
+        self.assertEqual(tools[0]["function"], {"name": "weather", "description": "",
+                                                 "parameters": schema, "strict": True})
+        self.assertEqual(tools[3], nested)
+        self.assertTrue(wants_tool_grammar(oai, tools[:1], "auto"))
+        self.assertFalse(wants_tool_grammar(oai, tools[1:3], "auto"))
+
     def test_effective_tools_modes(self):
         t, u, m, fn = ef.effective_tools({"tools": self.TOOLS, "tool_choice": "none"})
         self.assertIsNone(t)
