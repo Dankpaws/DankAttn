@@ -481,9 +481,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [e setBuffer:mmpg_ind offset:0 atIndex:9];
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
       static const bool pf_i8_moe = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
-      static const bool yd_bf16 = !(getenv("DANKATTN_YD_BF16") && atoi(getenv("DANKATTN_YD_BF16")) == 0);
-      const bool i8_gu = !act_fp16 && pf_i8_moe && fast_gu && attn_mma && (l.moe_gu.gs == 64 || l.moe_gu.gs == 128);
-      const bool i8_dn = !act_fp16 && pf_i8_moe && fast_dn && attn_mma && (l.moe_dn.gs == 64 || l.moe_dn.gs == 128) && (!dump_h || !yd_bf16);
+      const bool i8_gu = (!act_fp16 || (prime_i8 & 1u)) && pf_i8_moe && fast_gu && attn_mma && (l.moe_gu.gs == 64 || l.moe_gu.gs == 128);
+      const bool i8_dn = (!act_fp16 || (prime_i8 & 2u)) && pf_i8_moe && fast_dn && attn_mma && (l.moe_dn.gs == 64 || l.moe_dn.gs == 128) && (!dump_h || !yd_bf16);
       yd_is_bf16 = i8_dn && yd_bf16;
       auto enc_q8 = [&](id<MTLBuffer> src, uint32_t rows, uint32_t K, uint32_t gs) {
         struct { uint32_t M, K; } qa{rows, K};
@@ -653,7 +652,8 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
       [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, 1024, 0)) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
       return;
     }
-    pf_set(l.out);  // mm.out follows
+    const Lin* out_shadow = pf_gdn ? prime_shadow(l.out, false) : nullptr;
+    pf_set(out_shadow ? *out_shadow : l.out);  // mm.out follows
     [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, 1024, pf_gdn)) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     pf = {};
     return;
@@ -2117,6 +2117,7 @@ uint64_t Model::prefix_fingerprint() const {
     const char* value = getenv(key);
     mix(!value || atoi(value) != 0);
   }
+  if (prime_i8) { mix(prime_i8); mix(mmp_min); mix(mmp_ch); }
   for (int tap : df2_tap_at_layer) mix(tap);
   mix(L.size()); mix(H); mix(HC); mix(nkv); mix(hd); mix(ihd); mix(ratio); mix(kv8 ? 1u : 0u); mix(vocab);
   for (const auto& l : L) {

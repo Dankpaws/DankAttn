@@ -890,6 +890,37 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
 }
 
+#ifdef PF_I8_VEC
+// Two aligned 16-byte transfers per lane in each direction, same TG footprint.
+// W4 packs four low bytes then four high bytes per word in MMA order.
+static inline void pf_stage_i8(threadgroup uint4 (*tile)[32], ushort lane, thread const uint4* v) {
+#if WBITS == 8
+  tile[0][lane] = v[0];
+  tile[1][lane] = v[1];
+#else
+  // Set a guard bit before subtracting 8 so no borrow can cross bytes.
+  const uint4 lo = (((v[0] & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+  const uint4 hi = ((((v[0] >> 4u) & 0x0f0f0f0fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+  tile[0][lane] = uint4(lo.x, hi.x, lo.y, hi.y);
+  tile[1][lane] = uint4(lo.z, hi.z, lo.w, hi.w);
+#endif
+}
+
+template <typename T>
+static inline void pf_read_i8(threadgroup const uint4 (*tile)[32], ushort lane, thread T& wb) {
+#pragma clang loop unroll(full)
+  for (int h = 0; h < 2; h++) {
+    const uint4 words = tile[h][lane];
+#pragma clang loop unroll(full)
+    for (int q = 0; q < 4; q++) {
+      const char4 v = as_type<char4>(words[q]);
+      const int i = 16 * h + 4 * q;
+      wb[i] = v.x; wb[i + 1] = v.y; wb[i + 2] = v.z; wb[i + 3] = v.w;
+    }
+  }
+}
+#endif
+
 // mmp: prefill twin of mm2 for dense tensors (XMODE 0). A threadgroup owns one 32-column
 // fragment and 8 row blocks (128 rows), one per simdgroup. Each k-step's weight operand is
 // unpacked once into threadgroup memory and shared by the 8 simdgroups (mm2 unpacks it once
@@ -927,7 +958,11 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #define MMP_KC 4
 #endif
   constexpr uint KC = MMP_KC;
+#ifdef PF_I8_VEC
+  threadgroup uint4 Wt[2][KC][2][32];
+#else
   threadgroup char4 Wt[2][KC][8][32];
+#endif
   const uint N32 = a.N / 32;
   const uint nf0 = tg.x * 2;
   const bool has1 = (nf0 + 1) < N32;
@@ -961,6 +996,9 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       for (uint ku = uk; ku < nch; ku += 4u) {
         WLOAD v[WV];
         for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + ku) * 32 * WV + q];
+#ifdef PF_I8_VEC
+        pf_stage_i8(Wt[uf][ku], l, v);
+#else
 #if WBITS == 8
         const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma clang loop unroll(full)
@@ -974,34 +1012,55 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           Wt[uf][ku][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
         }
 #endif
+#endif
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) continue;
-    for (uint u = 0; u < nch; u++) {
-      const uint ks = kc + u;
-      const uint4 xv = X8[ks * 32 + l];
-      const uint x4[4] = {xv.x, xv.y, xv.z, xv.w};
+    // K is group-aligned. When KC is too, even a short final tile contains
+    // whole groups. Keep both integer accumulators local to one unrolled
+    // group, with no scale test between its two (GS64) or four (GS128) MMAs.
+#ifdef PF_I8_GROUPS
+    constexpr uint step = KC % (GS / 32u) == 0 ? GS / 32u : 1u;
+#else
+    constexpr uint step = 1u;
+#endif
+    for (uint base = 0; base < nch; base += step) {
 #pragma clang loop unroll(full)
-      for (int q = 0; q < 4; q++) {
-        const char4 c4 = as_type<char4>(x4[q]);
-        xa[4 * q] = c4.x; xa[4 * q + 1] = c4.y; xa[4 * q + 2] = c4.z; xa[4 * q + 3] = c4.w;
-      }
+      for (uint j = 0; j < step; j++) {
+        const uint u = base + j, ks = kc + u;
+        const uint4 xv = X8[ks * 32 + l];
+        const uint x4[4] = {xv.x, xv.y, xv.z, xv.w};
 #pragma clang loop unroll(full)
-      for (int q = 0; q < 8; q++) {
-        const char4 wv = Wt[0][u][q][l];
-        wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
-      }
-      op.run(xa, wb, c0);
-      if (has1) {
+        for (int q = 0; q < 4; q++) {
+          const char4 c4 = as_type<char4>(x4[q]);
+          xa[4 * q] = c4.x; xa[4 * q + 1] = c4.y; xa[4 * q + 2] = c4.z; xa[4 * q + 3] = c4.w;
+        }
+#ifdef PF_I8_VEC
+        pf_read_i8(Wt[0][u], l, wb);
+#else
 #pragma clang loop unroll(full)
         for (int q = 0; q < 8; q++) {
-          const char4 wv = Wt[1][u][q][l];
+          const char4 wv = Wt[0][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
-        op.run(xa, wb, c1);
+#endif
+        op.run(xa, wb, c0);
+        if (has1) {
+#ifdef PF_I8_VEC
+          pf_read_i8(Wt[1][u], l, wb);
+#else
+#pragma clang loop unroll(full)
+          for (int q = 0; q < 8; q++) {
+            const char4 wv = Wt[1][u][q][l];
+            wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
+          }
+#endif
+          op.run(xa, wb, c1);
+        }
       }
-      if ((ks + 1) % KPG == 0) {
+      const uint ks = kc + base + step - 1u;
+      if (step == KPG || (ks + 1) % KPG == 0) {
         const uint gi = ks / KPG;
         const float xs0 = (m0 < Mloc) ? Xs[size_t(row0 + m0) * G + gi] : 0.0f;
         const float xs1 = (m0 + 8 < Mloc) ? Xs[size_t(row0 + m0 + 8) * G + gi] : 0.0f;
@@ -1453,7 +1512,11 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #define MMPG_KC (CH / 2)
 #endif
   constexpr uint KC = MMPG_KC;
+#ifdef PF_I8_VEC
+  threadgroup uint4 Wt[2][KC][2][32];
+#else
   threadgroup char4 Wt[2][KC][8][32];
+#endif
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
   if (z >= nslots[0]) return;
@@ -1500,6 +1563,9 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
       for (uint ku = uk; ku < nch; ku += (CH / 2)) {
         WLOAD v[WV];
         for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + ku) * 32 * WV + q];
+#ifdef PF_I8_VEC
+        pf_stage_i8(Wt[uf][ku], l, v);
+#else
 #if WBITS == 8
         const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma clang loop unroll(full)
@@ -1513,34 +1579,55 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
           Wt[uf][ku][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
         }
 #endif
+#endif
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) continue;
-    for (uint u = 0; u < nch; u++) {
-      const uint ks = kc + u;
-      for (int hh = 0; hh < 2; hh++)
-        for (int r = 0; r < 2; r++) {
-          const uint w = gok[r] ? *(const device uint*)(X8 + goff[hh][r] + ks * 512) : 0u;
-          const char4 c4 = as_type<char4>(w);
-          xa[hh * 8 + r * 4 + 0] = c4.x; xa[hh * 8 + r * 4 + 1] = c4.y;
-          xa[hh * 8 + r * 4 + 2] = c4.z; xa[hh * 8 + r * 4 + 3] = c4.w;
-        }
+    // K is group-aligned. When KC is too, even a short final tile contains
+    // whole groups. Keep both integer accumulators local to one unrolled
+    // group, with no scale test between its two (GS64) or four (GS128) MMAs.
+#ifdef PF_I8_GROUPS
+    constexpr uint step = KC % (GS / 32u) == 0 ? GS / 32u : 1u;
+#else
+    constexpr uint step = 1u;
+#endif
+    for (uint base = 0; base < nch; base += step) {
 #pragma clang loop unroll(full)
-      for (int q = 0; q < 8; q++) {
-        const char4 wv = Wt[0][u][q][l];
-        wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
-      }
-      op.run(xa, wb, c0);
-      if (has1) {
+      for (uint j = 0; j < step; j++) {
+        const uint u = base + j, ks = kc + u;
+        for (int hh = 0; hh < 2; hh++)
+          for (int r = 0; r < 2; r++) {
+            const uint w = gok[r] ? *(const device uint*)(X8 + goff[hh][r] + ks * 512) : 0u;
+            const char4 c4 = as_type<char4>(w);
+            xa[hh * 8 + r * 4 + 0] = c4.x; xa[hh * 8 + r * 4 + 1] = c4.y;
+            xa[hh * 8 + r * 4 + 2] = c4.z; xa[hh * 8 + r * 4 + 3] = c4.w;
+          }
+#ifdef PF_I8_VEC
+        pf_read_i8(Wt[0][u], l, wb);
+#else
 #pragma clang loop unroll(full)
         for (int q = 0; q < 8; q++) {
-          const char4 wv = Wt[1][u][q][l];
+          const char4 wv = Wt[0][u][q][l];
           wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
         }
-        op.run(xa, wb, c1);
+#endif
+        op.run(xa, wb, c0);
+        if (has1) {
+#ifdef PF_I8_VEC
+          pf_read_i8(Wt[1][u], l, wb);
+#else
+#pragma clang loop unroll(full)
+          for (int q = 0; q < 8; q++) {
+            const char4 wv = Wt[1][u][q][l];
+            wb[4 * q] = wv.x; wb[4 * q + 1] = wv.y; wb[4 * q + 2] = wv.z; wb[4 * q + 3] = wv.w;
+          }
+#endif
+          op.run(xa, wb, c1);
+        }
       }
-      if ((ks + 1) % KPG == 0) {
+      const uint ks = kc + base + step - 1u;
+      if (step == KPG || (ks + 1) % KPG == 0) {
         const uint gi = ks / KPG;
         const float xs0 = gok[0] ? Xs[size_t(gsrc[0]) * G + gi] : 0.0f;
         const float xs1 = gok[1] ? Xs[size_t(gsrc[1]) * G + gi] : 0.0f;

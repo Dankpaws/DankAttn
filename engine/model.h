@@ -273,6 +273,20 @@ struct Model {
   id<MTLComputePipelineState> k_mm_w16 = nil, k_epi1_w16 = nil, k_epi2_w16 = nil;
   id<MTLComputePipelineState> k_mmp_w16[3] = {}, k_mmp_w16_nf2[3] = {}, k_mmp_w16_nf1f[3] = {};
   bool act_fp16 = false, has_w16 = false;
+  bool yd_bf16 = false;  // match the compiled mmpg down output in hc_pre
+  uint32_t prime_i8 = 0;  // prefill only: 1 expert gate/up, 2 expert down, 4 GDN/attention input
+  struct PrimeShadow {
+    Lin weight;
+    bool prefill, decode;
+  };
+  std::map<uint64_t, PrimeShadow> prime_shadows;
+  const Lin* prime_shadow(const Lin& w, bool prefill) const {
+    if (w.bits != 16 || prime_shadows.empty()) return nullptr;
+    auto it = prime_shadows.find(w.w.gpuAddress + w.woff);
+    if (it == prime_shadows.end()) return nullptr;
+    const auto& q = it->second;
+    return (prefill ? q.prefill : q.decode) ? &q.weight : nullptr;
+  }
   id<MTLComputePipelineState> k_mm_sm[2][3];  // [gs64][epi]: small-M W8 SIMD matvec (M <= MAXM)
   bool commit_overlap = false, gdn_commit_started = false;  // encode_commit / encode_df2_commit: independent layers without barriers
   std::vector<id<MTLBuffer>> df2_kv_ctx_l;  // drafter commit K/V scratch per layer (commit_overlap, <= MAXM rows)
@@ -286,6 +300,7 @@ struct Model {
   uint32_t unsplit_rows = 0;  // preserve the dense matmul algorithm on partial prefill slices
   bool mmp_eligible(uint32_t rows) const { return std::max(rows, unsplit_rows) >= mmp_min; }
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
+  id<MTLComputePipelineState> k_hc_pre_pf_frag = nil;
   bool hnf_q8_ready = false;  // true when hc_pre_pf_q8 already populated x_i8/x_sc for the next mm.dn
   uint32_t xf_q8_gs = 0;      // non-zero when x_i8/x_sc already hold frag_q8(xf, M, K, gs)
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read
@@ -652,7 +667,7 @@ struct Model {
   void begin(Rec& rc, std::map<std::string, double>* profile);
   double finish(Rec& rc, std::map<std::string, double>* profile);
   void copy_mtp_to_seed(uint32_t row = 0);
-  void encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes = 0);
+  bool encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes = 0);
   void hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o);
 };
 
