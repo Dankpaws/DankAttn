@@ -151,6 +151,7 @@ def responses_to_chat(body: dict, default_model: str) -> dict:
                         "name": t.get("name", ""),
                         "description": t.get("description", ""),
                         "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                        **({"strict": True} if t.get("strict") is True else {}),
                     },
                 })
         if oai_tools:

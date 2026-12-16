@@ -73,6 +73,7 @@ fi
 for t in tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_qwen4_chat.py \
          tests/test_qwen4_grammar.py \
          tests/test_qwen4_tools.py \
+         tests/test_tool_validity_harness.py \
          tests/test_qwen4_vision.py \
          tests/test_parallel_2d.py \
          tests/test_api_parity.py \

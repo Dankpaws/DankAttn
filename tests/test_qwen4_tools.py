@@ -108,6 +108,34 @@ class TestParse(unittest.TestCase):
     def test_tools_disabled_spells_markers_out(self):
         self.assertEqual(parse_content(f"{O}x{C}", TOOLS, enabled=False), ("<tool_call>x</tool_call>", []))
 
+    def test_strict_only_validators_pass_non_strict_and_enforce_strict(self):
+        from qwen4_tools import validators_for
+        tools = [
+            {"type": "function", "function": {"name": "shell", "parameters": {
+                "type": "object", "required": ["command"], "additionalProperties": False,
+                "properties": {"command": {"type": "string"}},
+            }}},
+            {"type": "function", "function": {"name": "strict_edit", "strict": True, "parameters": {
+                "type": "object", "required": ["path"], "additionalProperties": False,
+                "properties": {"path": {"type": "string"}},
+            }}},
+        ]
+        vals = validators_for(tools, strict_only=True)
+        # Non-strict tool with extra field passes through to client so model can self-correct.
+        extra = f"{O}\n<function=shell>\n<parameter=command>\nls\n</parameter>\n<parameter=background>\ntrue\n</parameter>\n</function>\n{C}"
+        _, calls = parse_content(extra, tools, validators=vals)
+        self.assertEqual(args(calls), {"command": "ls", "background": True})
+        # Strict tool still fails closed on schema violation.
+        bad_strict = f"{O}\n<function=strict_edit>\n<parameter=other>\nx\n</parameter>\n</function>\n{C}"
+        with self.assertRaises(ToolCallError) as cm:
+            parse_content(bad_strict, tools, validators=vals)
+        self.assertEqual(cm.exception.code, "invalid_tool_arguments")
+        # Unknown function still fails closed even under strict_only.
+        unknown = f"{O}\n<function=nope>\n<parameter=x>\n1\n</parameter>\n</function>\n{C}"
+        with self.assertRaises(ToolCallError) as cm:
+            parse_content(unknown, tools, validators=vals)
+        self.assertEqual(cm.exception.code, "malformed_tool_call")
+
 
 from test_qwen4_chat import COMPAT  # noqa: E402
 
@@ -138,6 +166,15 @@ class TestEndToEnd(unittest.TestCase):
         cls.code = "    x = 1  \n    y = 2\n"
         code = sp("</think>") + dt(cls.code) + end
         cls.replies = [good, good, quoted, unclosed, unclosed, unclosed, good, code, code]
+        why = dt("Reason.")
+        cls.reason_tokens = len(why)
+        missing = why + end
+        closed = why + sp("</think>") + sp("<|endoftext|>")
+        answer = dt("OK") + end
+        tool = good[good.index(sp("<tool_call>")[0]):]
+        cls.replies.extend([missing, answer, closed, answer, missing, tool, missing, end, closed, end,
+                            missing, missing, missing, missing, missing, good])
+        cls.replies.extend([good] * 8)  # two adapters × JSON/SSE × strict/non-strict
         cls.tmp = tempfile.mkdtemp(prefix="q4fe-")
         pack = os.path.join(cls.tmp, "pack")
         os.mkdir(pack)
@@ -231,6 +268,80 @@ class TestEndToEnd(unittest.TestCase):
         st, ev = self.post(self.body(max_tokens=200, stream=True))
         text = "".join((c["delta"].get("content") or "") for e in ev for c in e["choices"])
         self.assertEqual((st, text), (200, self.code))
+
+        # One bounded continuation, no leaked control tokens or reasoning in the answer.
+        st, reply = self.post(self.body(max_tokens=200))
+        choice = reply["choices"][0]
+        self.assertEqual((st, choice["finish_reason"], choice["message"]),
+                         (200, "stop", dict(role="assistant", reasoning_content="Reason.", content="OK")))
+        usage = reply["usage"]
+        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], self.reason_tokens + 1)
+        self.assertEqual(usage["completion_tokens"], self.reason_tokens + 2)
+        self.assertEqual(usage["dankattn"]["answer_continuations"], 1)
+        self.assertEqual(usage["dankattn"]["prefill_ms"], 2)
+        st, stream = self.post(self.body(max_tokens=200, stream=True, stream_options={"include_usage": True}))
+        chunks = [c for e in stream for c in e["choices"]]
+        self.assertEqual([c["finish_reason"] for c in chunks if c.get("finish_reason")], ["stop"])
+        self.assertEqual("".join(c["delta"].get("content", "") for c in chunks), "OK")
+        self.assertEqual("".join(c["delta"].get("reasoning_content", "") for c in chunks), "Reason.")
+        self.assertEqual(stream[-1]["usage"], usage)
+        st, reply = self.post(self.body(max_tokens=200))
+        choice = reply["choices"][0]
+        self.assertEqual((st, choice["finish_reason"], choice["message"]["content"]), (200, "tool_calls", None))
+        self.assertEqual(len(choice["message"]["tool_calls"]), 1)
+
+        # Another stop instead of an answer is terminal. No recursive retry or success marker.
+        st, reply = self.post(self.body(max_tokens=200))
+        self.assertEqual((st, reply["error"]["type"], reply["error"]["code"]),
+                         (422, "invalid_request_error", "empty_response"))
+        st, stream = self.post(self.body(max_tokens=200, stream=True))
+        self.assertEqual(stream[-1]["error"]["code"], "empty_response")
+        self.assertFalse(any(c.get("finish_reason") for e in stream for c in e.get("choices", [])))
+        for opts in (dict(dankattn_strict=True), dict(logprobs=True), dict(presence_penalty=1.0)):
+            st, reply = self.post(self.body(max_tokens=200, **opts))
+            self.assertEqual((st, reply["error"]["code"]), (422, "empty_response"))
+        st, reply = self.post(self.body(max_tokens=self.reason_tokens + 1))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "length")
+        st, reply = self.post(self.body(max_tokens=200, stop="<|im_end|>"))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        st, reply = self.post(self.body(max_tokens=200))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "tool_calls")
+
+        # Replay the same out-of-schema call through both adapters. The fake engine
+        # ignores masks, so this exercises the final check before client delivery.
+        schema = {"type": "object", "properties": {"path": {"type": "string"},
+                                                   "n": {"type": "integer", "maximum": 4}}}
+        for path in ("/v1/messages", "/v1/responses"):
+            for stream in (False, True):
+                for strict in (True, False):
+                    with self.subTest(path=path, stream=stream, strict=strict):
+                        if path == "/v1/messages":
+                            body = dict(messages=[{"role": "user", "content": "read"}], max_tokens=200,
+                                        tools=[dict(name="read", input_schema=schema, strict=strict)])
+                        else:
+                            body = dict(input="read", max_output_tokens=200,
+                                        tools=[dict(type="function", name="read", parameters=schema, strict=strict)])
+                        st, result = self.post(dict(body, stream=stream), path)
+                        if strict:
+                            if stream:
+                                expected = "error" if path == "/v1/messages" else "response.failed"
+                                self.assertEqual(result[-1]["type"], expected)
+                                self.assertIn("invalid_tool_arguments", json.dumps(result[-1]))
+                            else:
+                                self.assertEqual(result["error"]["code"], "invalid_tool_arguments")
+                            self.assertNotIn('"tool_use"', json.dumps(result))
+                            self.assertNotIn('"function_call"', json.dumps(result))
+                            continue
+                        self.assertEqual(st, 200)
+                        if path == "/v1/messages":
+                            args = ([json.loads(e["delta"]["partial_json"]) for e in result
+                                     if e.get("delta", {}).get("type") == "input_json_delta"] if stream else
+                                    [b["input"] for b in result["content"] if b["type"] == "tool_use"])
+                        else:
+                            items = result if stream else result["output"]
+                            kind = "response.function_call_arguments.done" if stream else "function_call"
+                            args = [json.loads(e["arguments"]) for e in items if e["type"] == kind]
+                        self.assertEqual(args, [{"path": "123", "n": 5}])
 
 
 if __name__ == "__main__":
