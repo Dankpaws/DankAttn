@@ -48,6 +48,12 @@ A request that needs more space waits for earlier lane work to drain. New arriva
 
 This path requires one pooled slot, Metal 4, KV8, the Prime FP16 layout and the five-layer DFlash2 selector on M5 Ultra. The slot capacity must be at least 262,144 and a multiple of 4,096. The base lane size must be at least 32,768 and smaller than the computed share. An explicit state residency set disables it. Check for `pool lending slot tail` at startup. Set `DANKATTN_LANE_BORROW=0` before starting the server to use fixed lanes.
 
+### Lazy main-slot KV allocation
+
+For contexts above 262,144 tokens the main slot starts with 262,144 rows and doubles as needed up to the logical limit. Growth waits for GPU work and copies live rows, so a request crossing a boundary may pause. Shared lanes stay fixed. Set `DANKATTN_LAZY_KV=0` to allocate the full cache at startup.
+
+A pool configured for slot-tail lending keeps the full heap by default so long workers and first-image reuse stay available. Setting `DANKATTN_LAZY_KV=1` explicitly prioritizes smaller initial allocation. When the cache starts below the logical limit, lending is disabled and requests larger than the fixed lanes use the main slot. Check the startup log for `lazy KV enabled` or `pool lending slot tail`.
+
 ### First image after text
 
 With the borrowed layout active, a first image can reuse matching text from an idle lane. Image processing still runs on the main slot. The server validates the image spans and compares the prompt only up to the first changed image. An exact continuation can copy the lane's live state, including the synchronized draft window. An edit can use an earlier checkpoint if the remaining prefill can replace every draft row.

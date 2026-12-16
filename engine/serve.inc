@@ -104,15 +104,20 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
         });
   }
 
-  bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async = false) {
-    if (!on || path.empty()) return false;
+  bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, uint32_t rows,
+                  bool async = false) {
+    if (!on || path.empty() || rows > m.cap || rows > m.loan_limit) return false;
+    // Only the scheduler may drain the shared runtime and invalidate tables.
+    wait_save();
+    wait_load();
     m.wait_state_copies();
+    m.ensure_kv_cap(rows);
     last_load_ms = 0.0;
     last_load_pos = 0;
     const bool started = AsyncCache::start_load(
         path, rid, c0, async, notify_inbox,
         [this, &m](const std::string& p) {
-          if (m.load_prefix_synced(p, &last_load_ms)) last_load_pos = m.pos;
+          if (m.load_prefix_synced(p, &last_load_ms, /*allow_growth=*/false)) last_load_pos = m.pos;
         },
         [this](double* ms) -> uint32_t {
           if (ms) *ms = last_load_ms;
@@ -1292,7 +1297,7 @@ struct Server {
       if (restore) {
         std::string load_path;
         uint32_t keep2 = 0;
-        if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().start_load(m, load_path, q.rid, c0, /*async=*/false);
+        if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().start_load(m, load_path, q.rid, c0, keep2, /*async=*/false);
       }
     }
     const bool refill_df2 = borrow_vision_text(m, q);
@@ -1756,7 +1761,7 @@ struct Server {
             std::string load_path;
             uint32_t keep2 = 0;
             if (pcache().best(q->ids, &keep2, &load_path) >= 0 &&
-                pcache().start_load(m0, load_path, q->rid, c0, /*async=*/true)) {
+                pcache().start_load(m0, load_path, q->rid, c0, keep2, /*async=*/true)) {
               continue;
             }
           }
@@ -1877,6 +1882,7 @@ int main(int argc, char** argv) {
   if (NS == 1 && S.pool && env("DANKATTN_LANE_BORROW", 1))
     S.loan = dankattn::plan::loan(cap, lcap, NL);
   S.slots.emplace_back(new qwen::Model(argv[1], cap, nullptr, S.loan.count != 0));
+  if (S.slots[0]->kv_cap < cap) S.loan = {};
   // extra slots hold shorter conversations by default (DANKATTN_SLOT_CAP tokens, default cap / 2)
   const uint32_t cap2 = getenv("DANKATTN_SLOT_CAP") ? std::min<uint32_t>(cap, atoi(getenv("DANKATTN_SLOT_CAP"))) : cap / 2;
   for (uint32_t i = 1; i < NS; i++) S.slots.emplace_back(new qwen::Model(argv[1], cap2, S.slots[0].get()));
