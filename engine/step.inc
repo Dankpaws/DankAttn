@@ -2344,6 +2344,23 @@ size_t Model::ckpt_below(size_t common) const {
   return p;
 }
 
+// Both fork paths clear the destination's checkpoints. Keep the last
+// matching one for edits that cannot borrow again (e.g. logprob requests).
+// The two conversations can recycle their checkpoint buffers independently.
+void Model::keep_fork_checkpoint(Model& src) {
+  if (!ckpts.empty() || &src == this) return;
+  for (auto it = src.ckpts.rbegin(); it != src.ckpts.rend(); ++it) {
+    if (it->pos > pos) continue;
+    src.sync_copies();
+    Checkpoint c = *it;
+    c.pinned = 0;
+    c.blob = ckpt_blob(*this);
+    state_copy({{it->blob, 0, c.blob, 0, ckpt_bytes()}}, true);
+    ckpts.push_back(c);
+    break;
+  }
+}
+
 size_t Model::fork_prefix(Model& src, size_t common) {
   sync_copies();
   if (&src == this || src.L.size() != L.size()) return 0;
@@ -3070,7 +3087,7 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
 // extends it, else starts over. Greedy; emits through cb (return false to stop).
 // With spec, block-4 MTP speculation; the emitted tokens are identical either way.
 uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
-                         const std::function<bool(uint32_t)>& cb, SpecStats* st) {
+                         const std::function<bool(uint32_t)>& cb, SpecStats* st, bool refill_df2) {
   spec = spec && (has_mtp || has_df2);
   ExactHook* const xh = exact_hook;
   if (xh && !(spec && has_df2)) mtl::die("generate: exact speculation needs DFlash2");
@@ -3084,9 +3101,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   size_t reuse = 0;
   const size_t vcap = vis_reuse_cap;  // set_vision: an image differs from what this conversation holds
   vis_reuse_cap = SIZE_MAX;
+  // A borrowed text checkpoint can only seed an ordinary, uninterrupted
+  // feed that writes a complete draft window before the first proposal.
+  const bool refill = refill_df2 && has_df2 && spec && !xh && !vspans.empty() &&
+                      pos == history.size() && prompt.size() >= size_t(pos) + df2_window;
   if (prompt.size() > history.size() && history.size() <= vcap && std::equal(history.begin(), history.end(), prompt.begin()) &&
-      (!spec || (has_df2 ? df2_synced : mtp_synced))) {
+      (!spec || refill || (has_df2 ? df2_synced : mtp_synced))) {
     reuse = history.size();
+    if (refill) df2_ctx_pos = pos;
   } else {
     // longest common prefix; resume from the last recurrent-state checkpoint inside it
     size_t common = 0;

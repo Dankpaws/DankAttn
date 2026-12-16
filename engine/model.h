@@ -354,6 +354,7 @@ struct Model {
   // running: its cache rows below p are final). Returns p, 0 when src has no such checkpoint.
   size_t fork_prefix(Model& src, size_t common);
   size_t draft_checkpoint(size_t common, size_t feed_end) const;
+  void keep_fork_checkpoint(Model& src);
   size_t ckpt_below(size_t common) const;  // newest checkpoint position <= common, 0 if none    // back to a snapshot taken earlier in this conversation
   bool use_mmp = true, gather_mode = false;  // gather_mode: grouped matmul reads tile rows via tile_rows
   id<MTLComputePipelineState> k_epi3_ga[2][2] = {}, k_grp_ga[2][2] = {};  // [w8 experts][gs64]
@@ -618,7 +619,7 @@ struct Model {
   }
   uint32_t plain_decode(uint32_t x, uint32_t count, const std::function<bool(uint32_t)>& cb, SpecStats* st);
   uint32_t generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
-                    const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr);
+                    const std::function<bool(uint32_t)>& cb, SpecStats* st = nullptr, bool refill_df2 = false);
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
 
  private:
