@@ -45,6 +45,8 @@ struct PleArgs { uint32_t M, split, N, H, HC, par, hist, dil, ksz, mode; };
 constexpr size_t PROF_OPS = dankattn::Rec::PROF_OPS;
 
 struct Rec : dankattn::Rec {
+  bool branch_logits = false;  // forward_branches only, scoped to this joint decode
+
   Rec() {
     conc = false;
     static const std::string skip = getenv("DANKATTN_SKIP") ? "," + std::string(getenv("DANKATTN_SKIP")) + "," : "";
@@ -1783,13 +1785,20 @@ void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uin
 static void rope_rows(double theta, uint32_t rot, const std::vector<uint32_t>& positions, float* out) {
   // out: [M][rot] cos then [M][rot] sin; angles from exact integer positions in f64
   const size_t M = positions.size();
-  for (size_t r = 0; r < M; r++)
+  for (size_t r = 0; r < M; r++) {
+    // Sibling branches often share a position, as do rows of a block key.
+    if (r && positions[r] == positions[r - 1] && rot) {
+      memcpy(out + r * rot, out + (r - 1) * rot, rot * sizeof(float));
+      memcpy(out + (M + r) * rot, out + (M + r - 1) * rot, rot * sizeof(float));
+      continue;
+    }
     for (uint32_t i = 0; i < rot; i++) {
       const double inv = 1.0 / std::pow(theta, double(2 * (i % (rot / 2))) / double(rot));
       const double ang = double(positions[r]) * inv;
       out[r * rot + i] = float(std::cos(ang));
       out[(M + r) * rot + i] = float(std::sin(ang));
     }
+  }
 }
 
 // Interleaved MRoPE (HF Qwen4 recomposition_frequencies): frequency j of the rot / 2 takes the H position

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -17,6 +18,8 @@ constexpr uint32_t MAGIC_CANCEL = 0x5843504Fu;    // 'OPCX'
 constexpr uint32_t MAGIC_MASK = 0x4B4D504Fu;      // 'OPMK' (constrained-decoding allowed token IDs)
 constexpr uint32_t MAGIC_FF = 0x4646504Fu;        // 'OPFF' (jump-forward forced token span)
 constexpr uint32_t MAGIC_SPECMASK = 0x4D53504Fu;  // 'OPSM' (speculative verify allowed-token mask batch)
+constexpr uint32_t MAGIC_OPBM = 0x4D42504Fu;      // 'OPBM' (batched tree grammar decisions)
+constexpr uint32_t FLAG_THOUSAND_MINDS = 16384u;  // 0x4000, length-delimited tail on OPUS
 
 constexpr uint32_t END = 0xFFFFFFFFu;
 constexpr uint32_t ERR = 0xFFFFFFFEu;
@@ -26,6 +29,11 @@ constexpr uint32_t LOGPROB = 0xFFFFFFFBu;
 constexpr uint32_t SPEC_PROBE = 0xFFFFFFFAu;
 constexpr uint32_t SPEC_ACCEPT = 0xFFFFFFF9u;
 constexpr uint32_t BURST_STATS = 0xFFFFFFF8u;
+constexpr uint32_t RESP_TREE_FRONTIER = 0xFFFFFFF6u;
+constexpr uint32_t RESP_TREE_LEAF = 0xFFFFFFF5u;
+constexpr uint32_t RESP_TREE_STATS = 0xFFFFFFF4u;
+constexpr uint32_t MINDS_VERSION = 2u;
+constexpr uint32_t MAX_MINDS_SEEDS = 4096u;
 
 inline bool rd(void* p, size_t n, FILE* f = stdin) { return n == 0 || fread(p, 1, n, f) == n; }
 inline bool wr(const void* p, size_t n, FILE* f = stdout) { return n == 0 || fwrite(p, 1, n, f) == n; }
@@ -81,6 +89,64 @@ inline void send_burst_stats(uint32_t rid, uint32_t burst_tokens, uint32_t burst
   fwrite(hdr, 4, 5, stdout);
 }
 
+// Accept the runner's GrammarQuery, MindLeaf and MindStats without importing Metal into this header.
+// Only a frontier needs an immediate flush: the runner blocks for its OPBM reply.
+template <class Query>
+inline bool write_tree_frontier(uint32_t rid, uint32_t seq, const std::vector<Query>& queries, FILE* out = stdout) {
+  if (queries.size() > MAX_MINDS_SEEDS) return false;
+  const uint32_t n = uint32_t(queries.size());
+  const uint32_t hdr[] = {rid, RESP_TREE_FRONTIER, 8u + 16u * n, seq, n};
+  if (!wr(hdr, sizeof hdr, out)) return false;
+  for (const auto& q : queries) {
+    const uint32_t node[] = {q.node_id, q.parent_id, q.depth, q.incoming_token};
+    if (!wr(node, sizeof node, out)) return false;
+  }
+  return fflush(out) == 0;
+}
+
+template <class Leaf>
+inline bool write_tree_leaf(uint32_t rid, const Leaf& leaf, FILE* out = stdout, float sum_logprob = 0.0f) {
+  const auto& tokens = leaf.tokens;
+  const auto& seeds = leaf.seed_indices;
+  constexpr uint32_t fixed_bytes = 20u;  // leaf id, reason, two counts, sum_logprob
+  if (seeds.size() > MAX_MINDS_SEEDS || tokens.size() > (UINT32_MAX - fixed_bytes) / 4u - seeds.size()) return false;
+  const uint32_t n = uint32_t(tokens.size()), k = uint32_t(seeds.size());
+  const uint32_t hdr[] = {rid, RESP_TREE_LEAF, fixed_bytes + 4u * (n + k), leaf.leaf_id, leaf.finish_reason, n};
+  return wr(hdr, sizeof hdr, out) && wr(tokens.data(), n * 4u, out) &&
+         wr(&k, 4, out) && wr(seeds.data(), k * 4u, out) && wr(&sum_logprob, 4, out);
+}
+
+template <class Stats>
+inline bool write_tree_stats(uint32_t rid, const Stats& s, FILE* out = stdout,
+                             float root_entropy = 0.0f, float root_top1_prob = 0.0f,
+                             uint32_t pruned_branches = 0, uint32_t early_exited = 0) {
+  const uint32_t hdr[] = {rid, RESP_TREE_STATS, 84u, MINDS_VERSION, s.num_seeds};
+  const uint64_t evals[] = {s.independent_evals, s.shared_evals, s.replay_evals};
+  const uint32_t counts[] = {s.max_active_branches, s.distinct_leaves, s.state_copies, s.pool_slots_used};
+  const float ms[] = {float(s.prefill_ms), float(s.decode_ms), float(s.sample_ms), float(s.copy_ms), float(s.wall_ms)};
+  const float root[] = {root_entropy, root_top1_prob};
+  const uint32_t pruning[] = {pruned_branches, early_exited};
+  return wr(hdr, sizeof hdr, out) && wr(evals, sizeof evals, out) &&
+         wr(counts, sizeof counts, out) && wr(ms, sizeof ms, out) &&
+         wr(root, sizeof root, out) && wr(pruning, sizeof pruning, out);
+}
+
+struct MindsExt {
+  uint32_t version = 0, options = 0, pool_slots = 0, batch_width = 0, prune_beam = 0;
+  uint32_t prune_mode = 0;
+  float confidence_threshold = 0.0f;
+  std::vector<uint64_t> seeds;
+};
+
+struct OpbmControl {
+  struct Node {
+    uint32_t node_id = 0, mode = 0;
+    std::vector<uint32_t> forced_ids, allowed_ids;
+  };
+  uint32_t rid = 0, seq = 0;
+  std::vector<Node> nodes;
+};
+
 struct VisImg {
   uint32_t T = 0, h = 0, w = 0, tok_off = 0;
   uint64_t hash = 0;
@@ -104,13 +170,15 @@ struct Request {
   mutable std::unordered_map<uint32_t, uint32_t> seen_counts;  // incremental generated-token counts for penalties
   std::atomic<bool> cancel{false};
   std::chrono::steady_clock::time_point arrived = std::chrono::steady_clock::now();
+  MindsExt minds;
 };
 
-enum class PacketKind { Eof, Cancel, Request, Mask, FastForward, SpecMasks };
+enum class PacketKind { Eof, Cancel, Request, Mask, FastForward, SpecMasks, Opbm };
 
 struct ReadOpts {
   bool keep_images = false;         // true for vision-capable engines (hy4); false drains stream cleanly
   bool parse_fpr_suffixes = false;  // true for inkling2 (reads per-lane suffixes when (grp2 & 0xF) == 2)
+  void (*on_opbm)(OpbmControl&&) = nullptr;  // handle tree controls directly on the shared Inbox reader
 };
 
 inline constexpr uint32_t PROTO_VERSION = 1u;
@@ -126,14 +194,77 @@ inline constexpr uint32_t MAX_BIAS = 65536u;
 inline constexpr uint32_t MAX_PRED = 262144u;
 inline constexpr uint32_t MAX_MASK_IDS = 1u << 20;   // 1M vocab IDs
 inline constexpr uint32_t MAX_SPEC_MASKS = 64u;
+inline constexpr uint32_t MAX_OPBM_BYTES = 256u << 20;  // bound aggregate storage for a batched mask reply
 
-// Read the next OPUS, OPCX, OPMK, OPFF, or OPSM packet from `in`.
+inline bool read_minds_ext(MindsExt& ext, FILE* in) {
+  constexpr uint32_t v1_bytes = 24u, v2_bytes = 32u;  // fixed fields including n_seeds
+  uint32_t bytes, h[5], n;
+  if (!rd(&bytes, 4, in) || bytes < v1_bytes + 8u || bytes > v2_bytes + 8u * MAX_MINDS_SEEDS ||
+      bytes % 8u || !rd(h, sizeof h, in)) return false;
+  if (h[0] != 1u && h[0] != 2u) return false;
+  ext.version = h[0];
+  ext.options = h[1];
+  ext.pool_slots = h[2];
+  ext.batch_width = h[3];
+  ext.prune_beam = h[4];
+  if (ext.version == 2u) {
+    if (!rd(&ext.prune_mode, 4, in) || ext.prune_mode > 2u ||
+        !rd(&ext.confidence_threshold, 4, in) || !std::isfinite(ext.confidence_threshold) ||
+        ext.confidence_threshold < 0.0f) return false;
+  } else {
+    ext.prune_mode = 0;
+    ext.confidence_threshold = 0.0f;
+  }
+  const uint32_t fixed_bytes = ext.version == 2u ? v2_bytes : v1_bytes;
+  if (!rd(&n, 4, in) || !n || n > MAX_MINDS_SEEDS || bytes != fixed_bytes + 8u * n) return false;
+  ext.seeds.resize(n);
+  return rd(ext.seeds.data(), n * 8u, in);
+}
+
+// Called after MAGIC_OPBM. Charge every count and array to the declared payload
+// before reading it, so an invalid inner length cannot consume the next packet.
+inline bool read_opbm(OpbmControl& ctrl, FILE* in = stdin) {
+  uint32_t bytes, count;
+  if (!rd(&ctrl.rid, 4, in) || !rd(&bytes, 4, in) || bytes < 8 || bytes % 4 || bytes > MAX_OPBM_BYTES ||
+      !rd(&ctrl.seq, 4, in) || !rd(&count, 4, in)) return false;
+  uint32_t words = bytes / 4 - 2;
+  if (count > MAX_MINDS_SEEDS || count > words / 4) return false;
+  auto ids = [&](std::vector<uint32_t>& v) {
+    uint32_t n;
+    if (!words || !rd(&n, 4, in) || n > MAX_MASK_IDS || n >= words) return false;
+    words -= 1 + n;
+    v.resize(n);
+    return rd(v.data(), n * 4u, in);
+  };
+  ctrl.nodes.resize(count);
+  for (auto& node : ctrl.nodes) {
+    if (words < 4 || !rd(&node.node_id, 4, in) || !rd(&node.mode, 4, in) || node.mode > 2) return false;
+    words -= 2;
+    if (!ids(node.forced_ids) || !ids(node.allowed_ids)) return false;
+  }
+  return words == 0;
+}
+
+// Read the next OPUS, OPCX, OPMK, OPFF, OPSM, or OPBM packet from `in`.
 inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
                               const ReadOpts& opts = {}, FILE* in = stdin,
                               std::vector<uint32_t>* out_mask_ids = nullptr,
-                              std::vector<std::vector<uint32_t>>* out_spec_masks = nullptr) {
+                              std::vector<std::vector<uint32_t>>* out_spec_masks = nullptr,
+                              OpbmControl* out_opbm = nullptr) {
   uint32_t magic = 0;
-  if (!rd(&magic, 4, in)) return PacketKind::Eof;
+  for (;;) {
+    if (!rd(&magic, 4, in)) return PacketKind::Eof;
+    if (magic != MAGIC_OPBM) break;
+    OpbmControl ctrl;
+    if (!read_opbm(ctrl, in)) return PacketKind::Eof;
+    if (opts.on_opbm) {
+      opts.on_opbm(std::move(ctrl));
+    } else if (out_opbm) {
+      out_ctrl_rid = ctrl.rid;
+      *out_opbm = std::move(ctrl);
+      return PacketKind::Opbm;
+    }
+  }
   if (magic == MAGIC_CANCEL) {
     if (!rd(&out_ctrl_rid, 4, in)) return PacketKind::Eof;
     return PacketKind::Cancel;
@@ -269,6 +400,11 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     if (n_pred > MAX_PRED) return PacketKind::Eof;  // defensive cap against malformed packets
     out_req.prediction.resize(n_pred);
     if (n_pred && !rd(out_req.prediction.data(), size_t(n_pred) * 4u, in)) return PacketKind::Eof;
+  }
+  if (out_req.flags & FLAG_THOUSAND_MINDS) {
+    if (!read_minds_ext(out_req.minds, in)) return PacketKind::Eof;
+  } else {
+    out_req.minds = {};
   }
   return PacketKind::Request;
 }

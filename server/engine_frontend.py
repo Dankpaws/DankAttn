@@ -346,6 +346,131 @@ def read_exact(f, n):
     return b
 
 
+FLAG_THOUSAND_MINDS = 0x4000
+OPBM = 0x4D42504F
+RESP_TREE_FRONTIER = 0xFFFFFFF6
+RESP_TREE_LEAF = 0xFFFFFFF5
+RESP_TREE_STATS = 0xFFFFFFF4
+MAX_MINDS_SEEDS = 4096
+MAX_MASK_IDS = 1 << 20
+MAX_OPBM_BYTES = 256 << 20
+_MINDS_PRUNE_MODES = ("multiplicity", "logprob", "mean_logprob")
+_TREE_STATS_BASE = struct.Struct("<2I3Q4I5f")
+_TREE_STATS_V2 = struct.Struct("<ffII")
+
+
+def _opus_base(rid, ids, max_new, flags, stops, temp, top_p, top_k, seed):
+    req = struct.pack("<III", 0x5355504F, rid, len(ids)) + struct.pack(f"<{len(ids)}I", *ids)
+    req += struct.pack("<III", max_new, flags, len(stops)) + struct.pack(f"<{len(stops)}I", *stops)
+    return req + struct.pack("<ffIQ", temp, top_p, top_k, seed)
+
+
+def minds_prune_mode(value):
+    """Convert the API name or wire value to a PruneMode integer."""
+    if type(value) is int and 0 <= value < len(_MINDS_PRUNE_MODES):
+        return value
+    if value in _MINDS_PRUNE_MODES:
+        return _MINDS_PRUNE_MODES.index(value)
+    raise ValueError("prune_mode must be multiplicity, logprob or mean_logprob")
+
+
+def pack_minds_request(rid, ids, seeds, *, max_new=64, temp=0.8, top_p=0.95, top_k=64,
+                       min_p=None, stops=(), pool_slots=0, batch_width=0, prune_beam=0,
+                       prune_mode=None, confidence_threshold=None, has_grammar_cb=False, native_sampler=True):
+    """Encode v2 when either v2 option is supplied, including explicit zero.
+
+    Old calls omit both options and can still talk to v1-only engines.
+    """
+    # Exceeding a vector limit on the wire would make the native reader exit.
+    if len(ids) > 4 << 20 or len(stops) > 4096:
+        raise ValueError("prompt or stop list exceeds the OPUS limit")
+    if not 1 <= len(seeds) <= MAX_MINDS_SEEDS:
+        raise ValueError(f"expected 1..{MAX_MINDS_SEEDS} seeds")
+    if any(type(s) is not int or not 0 <= s < 1 << 64 for s in seeds):
+        raise ValueError("seeds must be unsigned 64-bit integers")
+    if not 0 <= batch_width <= 16:
+        raise ValueError("batch_width must be in 0..16")
+    flags = FLAG_THOUSAND_MINDS | (16 if min_p is not None else 0)
+    req = _opus_base(rid, ids, max_new, flags, stops, temp, top_p, top_k, seeds[0])
+    if min_p is not None:
+        req += struct.pack("<f", min_p)
+    options = (1 if has_grammar_cb else 0) | (2 if native_sampler else 0)
+    version = 1 if prune_mode is None and confidence_threshold is None else 2
+    ext = struct.pack("<5I", version, options, pool_slots, batch_width, prune_beam)
+    if version == 2:
+        mode = 0 if prune_mode is None else minds_prune_mode(prune_mode)
+        threshold = 0.0 if confidence_threshold is None else confidence_threshold
+        if type(threshold) not in (float, int) or not 0 <= threshold <= 1:
+            raise ValueError("confidence_threshold must be in [0, 1]")
+        ext += struct.pack("<If", mode, threshold)
+    ext += struct.pack(f"<I{len(seeds)}Q", len(seeds), *seeds)
+    return req + struct.pack("<I", len(ext)) + ext
+
+
+def pack_opbm(rid, seq, decisions):
+    """Encode (node_id, mode, forced_ids, allowed_ids) decisions as a single OPBM."""
+    if len(decisions) > MAX_MINDS_SEEDS:
+        raise ValueError("too many OPBM nodes")
+    size = 8 + sum(16 + 4 * (len(forced) + len(allowed)) for _, _, forced, allowed in decisions)
+    if size > MAX_OPBM_BYTES:
+        raise ValueError("batched grammar masks exceed the OPBM payload limit")
+    parts = [struct.pack("<5I", OPBM, rid, size, seq, len(decisions))]
+    masks = {}
+    for node, mode, forced, allowed in decisions:
+        if mode not in (0, 1, 2) or max(len(forced), len(allowed)) > MAX_MASK_IDS:
+            raise ValueError("invalid OPBM mode or mask size")
+        parts.append(struct.pack(f"<3I{len(forced)}I", node, mode, len(forced), *forced))
+        # Equivalent JSON states share a list. Pack a large vocabulary mask once
+        # per frontier, even though the wire needs one copy per node.
+        key = id(allowed)
+        if key not in masks:
+            masks[key] = struct.pack(f"<I{len(allowed)}I", len(allowed), *allowed)
+        parts.append(masks[key])
+    return b"".join(parts)
+
+
+def _unpack_tree(word, payload):
+    """Decode within the frame so even corrupt inner counts cannot consume the next rid."""
+    if word == RESP_TREE_FRONTIER:
+        seq, n = struct.unpack_from("<II", payload)
+        if n > MAX_MINDS_SEEDS or len(payload) != 8 + 16 * n:
+            raise ValueError("invalid TREE_FRONTIER size")
+        return "tree_frontier", seq, list(struct.iter_unpack("<4I", payload[8:]))
+    if word == RESP_TREE_LEAF:
+        leaf_id, reason, n = struct.unpack_from("<3I", payload)
+        (k,) = struct.unpack_from("<I", payload, 12 + 4 * n)
+        end = 16 + 4 * (n + k)
+        if reason > 3 or not 1 <= k <= MAX_MINDS_SEEDS or len(payload) < end:
+            raise ValueError("invalid TREE_LEAF")
+        total = struct.unpack_from("<f", payload, end)[0] if len(payload) - end >= 4 else 0.0
+        if not math.isfinite(total):
+            raise ValueError("invalid TREE_LEAF logprob")
+        return "tree_leaf", dict(leaf_id=leaf_id, finish_reason=("stop", "length", "cancelled", "pruned")[reason],
+                                 tokens=list(struct.unpack_from(f"<{n}I", payload, 12)),
+                                 seed_indices=list(struct.unpack_from(f"<{k}I", payload, 16 + 4 * n)),
+                                 sum_logprob=total, mean_logprob=total / max(1, n))
+    if word != RESP_TREE_STATS:
+        raise ValueError("unknown tree response")
+    version, num_seeds, independent, shared, replay, active, distinct, copies, slots, *ms = (
+        _TREE_STATS_BASE.unpack_from(payload))
+    if version < 1 or not all(math.isfinite(t) and t >= 0 for t in ms):
+        raise ValueError("unsupported TREE_STATS version or invalid timings")
+    stats = dict(num_seeds=num_seeds, independent_evals=independent, shared_evals=shared,
+                 replay_evals=replay, max_active_branches=active, distinct_leaves=distinct,
+                 state_copies=copies, pool_slots_used=slots, prefill_ms=ms[0], decode_ms=ms[1],
+                 sample_ms=ms[2], copy_ms=ms[3], wall_ms=ms[4],
+                 reduction_factor=independent / max(1, shared),
+                 effective_tok_s=1000 * independent / ms[4] if ms[4] else 0.0)
+    if version >= 2:
+        if len(payload) - _TREE_STATS_BASE.size < _TREE_STATS_V2.size:
+            raise ValueError("truncated TREE_STATS v2 telemetry")
+        entropy, top1, pruned, exited = _TREE_STATS_V2.unpack_from(payload, _TREE_STATS_BASE.size)
+        if not math.isfinite(entropy) or entropy < 0 or not 0 <= top1 <= 1 or exited > 1:
+            raise ValueError("invalid TREE_STATS v2 telemetry")
+        stats.update(root_entropy=entropy, root_top1_prob=top1, pruned_branches=pruned, early_exited=exited)
+    return "tree_stats", stats
+
+
 class EngineProc:
     """Supervises a DankAttn engine subprocess and multiplexes its OPUS/OPCX binary stream.
 
@@ -484,6 +609,14 @@ class EngineProc:
                     (n,) = struct.unpack("<I", read_exact(out, 4))
                     self._burst_stats.pop(rid, None)
                     item = {"error": read_exact(out, n).decode("utf-8", "replace")}
+                elif w in (RESP_TREE_FRONTIER, RESP_TREE_LEAF, RESP_TREE_STATS):
+                    (n,) = struct.unpack("<I", read_exact(out, 4))
+                    payload = read_exact(out, n)
+                    try:
+                        item = _unpack_tree(w, payload)
+                    except (ValueError, struct.error) as e:
+                        # Only END/ERR retire the rid. Fail this tree without killing other streams.
+                        item = ("tree_error", str(e))
                 elif w == 0xFFFFFFF8:
                     self._burst_stats[rid] = struct.unpack("<3I", read_exact(out, 12))
                     continue
@@ -684,7 +817,8 @@ class EngineProc:
     def _submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb,
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
-               penalties=None, prediction=None, prediction_workset=False):
+               penalties=None, prediction=None, prediction_workset=False,
+               minds=None):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -709,11 +843,15 @@ class EngineProc:
             | (1024 if (pred_arg and prediction_workset) else 0)
         )
         pen_arg = penalties if has_pen else None
-        req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
-                         group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg)
+        if minds is not None:
+            req = pack_minds_request(rid, ids, max_new=max_new, stops=stops, temp=temp, top_p=top_p,
+                                     top_k=top_k, min_p=min_p, **minds)
+        else:
+            req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
+                             group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg)
         with self.streams_lock:
             self.streams[rid] = cb
-            if self.RESUME_MAX and not group and not constrained and not has_pen and not strict:
+            if self.RESUME_MAX and minds is None and not group and not constrained and not has_pen and not strict:
                 self.reqs[rid] = dict(
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
                     top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
@@ -743,12 +881,125 @@ class EngineProc:
             task.add_done_callback(abandon)
             raise
 
+    def _reply_frontier(self, rid, seq, nodes, driver):
+        # A full vocabulary scan and a large pipe write must leave both the demux
+        # thread and the HTTP event loop free to service unrelated requests.
+        decisions = driver.decide(nodes)
+        pkt = pack_opbm(rid, seq, decisions)
+        with self.write_lock:
+            with self.streams_lock:
+                if rid not in self.streams:
+                    return
+            self.engine.stdin.write(pkt)
+            self.engine.stdin.flush()
+
+    async def run_minds(self, ids, seeds, *, max_new=64, temp=0.8, top_p=0.95, top_k=64,
+                        min_p=None, stops=(), pool_slots=0, batch_width=0, prune_beam=0,
+                        prune_mode=None, confidence_threshold=None,
+                        grammar_driver=None, native_sampler=True, request=None):
+        """Run one tree to END. Seed membership refers to positions, even for duplicate seeds.
+
+        If a pruned branch emits no leaf, its seed_to_leaf entries remain None.
+        """
+        start = time.monotonic()
+        q = asyncio.Queue()
+
+        # json_body has consumed the request. Through HTTP middleware a
+        # nonblocking is_disconnected() poll may never see a disconnect.
+        # Keep one receive pending even when the tree emits no frames.
+        async def watch_disconnect():
+            try:
+                while (await request.receive())["type"] != "http.disconnect":
+                    await asyncio.sleep(0)
+            except OSError:
+                pass  # Transport closed.
+            except Exception as exc:
+                q.put_nowait(exc)
+                return
+            q.put_nowait(ClientGone())
+
+        watcher = None
+        deliver = queue_callback(asyncio.get_running_loop(), q)
+        # After cancellation the demux can still receive a final ERR/END for this rid.
+        closed = False
+        cb = self.metered(lambda item: None if closed else deliver(item))
+        minds = dict(seeds=seeds, pool_slots=pool_slots, batch_width=batch_width, prune_beam=prune_beam,
+                     prune_mode=prune_mode, confidence_threshold=confidence_threshold,
+                     has_grammar_cb=grammar_driver is not None, native_sampler=native_sampler)
+        leaves = {}
+        seed_to_leaf = [None] * len(seeds)
+        stats = None
+        rid = None
+        try:
+            rid = await self.submit_async(ids, max_new, False, temp, top_p, top_k, 0, cb,
+                                          min_p=min_p, extra_stops=stops, minds=minds)
+            if request is not None:
+                watcher = asyncio.create_task(watch_disconnect())
+            while True:
+                item = await q.get()
+                if isinstance(item, Exception):
+                    raise item
+                if isinstance(item, dict):
+                    rid = None
+                    if "error" in item:
+                        raise Unavailable(item["error"])
+                    if stats is None:
+                        raise Unavailable("missing TREE_STATS")
+                    collapsed = stats.get("early_exited") and len(leaves) == 1
+                    if stats["num_seeds"] != len(seeds) and not (collapsed and stats["num_seeds"] == 1):
+                        raise Unavailable("mismatched TREE_STATS seed count")
+                    if collapsed:
+                        seed_to_leaf = [next(iter(leaves))] * len(seeds)
+                    elif None in seed_to_leaf and not stats.get("pruned_branches"):
+                        raise Unavailable("missing TREE_LEAF seed indices")
+                    if "root_entropy" not in stats:
+                        if prune_mode is None and confidence_threshold is None:
+                            # Preserve the exact v1 result schema for legacy callers and engines.
+                            for leaf in leaves.values():
+                                leaf.pop("sum_logprob")
+                                leaf.pop("mean_logprob")
+                        else:
+                            stats.update(root_entropy=0.0, root_top1_prob=0.0, pruned_branches=0, early_exited=0)
+                    return dict(leaves=list(leaves.values()), seed_to_leaf=seed_to_leaf, stats=stats,
+                                wall_ms=(time.monotonic() - start) * 1000)
+                if not isinstance(item, tuple):
+                    raise Unavailable("unexpected token in tree response")
+                if item[0] == "tree_frontier" and grammar_driver is not None:
+                    try:
+                        await asyncio.to_thread(self._reply_frontier, rid, item[1], item[2], grammar_driver)
+                    except (ValueError, OSError, struct.error) as e:
+                        raise Unavailable(f"tree grammar failed: {e}") from e
+                elif item[0] == "tree_leaf":
+                    leaf = item[1]
+                    lid = leaf["leaf_id"]
+                    if lid in leaves:
+                        raise Unavailable("duplicate TREE_LEAF id")
+                    for i in leaf["seed_indices"]:
+                        if i >= len(seeds) or seed_to_leaf[i] is not None:
+                            raise Unavailable("invalid or duplicate TREE_LEAF seed index")
+                        seed_to_leaf[i] = lid
+                    leaves[lid] = leaf
+                elif item[0] == "tree_stats" and stats is None:
+                    stats = item[1]
+                elif item[0] == "tree_error":
+                    raise Unavailable(item[1])
+                else:
+                    raise Unavailable(f"unexpected tree response: {item[0]}")
+        finally:
+            closed = True
+            if watcher is not None:
+                watcher.cancel()
+            try:
+                if rid is not None:
+                    await asyncio.to_thread(self.cancel, rid)
+            finally:
+                if watcher is not None:
+                    await asyncio.gather(watcher, return_exceptions=True)
+
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
               group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None):
         """Encode one OPUS request record."""
-        req = struct.pack("<III", 0x5355504F, rid, len(ids)) + struct.pack(f"<{len(ids)}I", *ids)
-        req += struct.pack("<III", max_new, flags, len(stops)) + struct.pack(f"<{len(stops)}I", *stops)
-        req += struct.pack("<ffIQ", temp, top_p, top_k, seed)
+        req = _opus_base(rid, ids, max_new, flags, stops, temp, top_p, top_k, seed)
         if group:
             req += struct.pack("<III", *group)
             if (group[2] & 0xF) == 2 and fpr_suffixes is not None:
