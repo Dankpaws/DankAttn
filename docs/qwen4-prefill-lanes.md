@@ -36,7 +36,7 @@ dankattn serve qwen4-35b-prime --cap 1048576 --lanes 8 --side-cap 32768
 
 While the slot lends space, each of those four conversations has room for 249,856 tokens. That leaves 217,080 prompt tokens with a 32,768-token reply. The other five lanes stay at 32,768. Short requests prefer the smaller lanes. Explicit fanout groups retain their configured lane limit. Image prompts still go to the main slot.
 
-The slot keeps its original buffers. The engine places the workers' keys, values, scales and indexer state in unused ranges before the slot's scales. Each worker keeps its own recurrent state and history. Checkpoint memory can grow as conversations get longer. The pool checks alignment and byte bounds before enabling reuse. Joint steps with different buffer strides run attention separately for each lane.
+With eager allocation the slot keeps its original buffers. The engine places the workers' keys, values, scales and indexer state in unused ranges before the slot's scales. Each worker keeps its own recurrent state and history. Checkpoint memory can grow as conversations get longer. The pool checks alignment and byte bounds before enabling reuse. Joint steps with different buffer strides run attention separately for each lane.
 
 A new chat may start on a wide lane while an older chat still holds the slot. If a worker would evict the most recent chat that started decoding alone, the pool can copy that history into the idle slot first. This also works when the workers arrive before the end of a tool call. The scheduler checks whether a waiting continuation can use the new slot. It keeps running other lanes during an SSD save.
 
@@ -50,9 +50,11 @@ This path requires one pooled slot, Metal 4, KV8, the Prime FP16 layout and the 
 
 ### Lazy main-slot KV allocation
 
-For contexts above 262,144 tokens the main slot starts with 262,144 rows and doubles as needed up to the logical limit. Growth waits for GPU work and copies live rows, so a request crossing a boundary may pause. Shared lanes stay fixed. Set `DANKATTN_LAZY_KV=0` to allocate the full cache at startup.
+For contexts above 262,144 tokens the main slot starts with 262,144 rows and doubles as needed up to the logical limit. Growth waits for GPU work and copies live rows, so a request crossing a boundary may pause. Ordinary lanes stay fixed. Set `DANKATTN_LAZY_KV=0` to allocate the full cache at startup.
 
-A pool configured for slot-tail lending keeps the full heap by default so long workers and first-image reuse stay available. Setting `DANKATTN_LAZY_KV=1` explicitly prioritizes smaller initial allocation. When the cache starts below the logical limit, lending is disabled and requests larger than the fixed lanes use the main slot. Check the startup log for `lazy KV enabled` or `pool lending slot tail`.
+With the default settings above, the pool lends capacity on demand. Each long worker starts at the base lane size and grows before admission to cover its prompt, reply and lookahead. Workers release extra rows when the slot reclaims its full budget. The slot shrinks to 262,144 rows before lending again. These transitions can add latency. Pools whose slot share plus lookahead exceeds 262,144 rows use the eager heap.
+
+Set `DANKATTN_LAZY_KV=0` to force eager heap lending. Setting `DANKATTN_LAZY_KV=1` explicitly prioritizes smaller initial allocation. When the cache starts below the logical limit, lending is disabled and requests larger than the fixed lanes use the main slot. Check the startup log for `lazy KV enabled` or `pool lending slot tail`.
 
 ### First image after text
 

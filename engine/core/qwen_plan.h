@@ -48,6 +48,14 @@ constexpr Loan loan(uint32_t cap, uint32_t base, uint32_t lanes) {
   return {width, std::min(lanes, 3u)};
 }
 
+// The main slot must fit its whole share plus speculative lookahead
+// without growing while the workers hold the rest of the budget.
+constexpr uint32_t pool_rows = 262144;
+constexpr bool elastic_pool(uint32_t cap, uint32_t lookahead) {
+  const auto share = loan(cap, 32768, 3);
+  return cap > pool_rows && share.count && uint64_t(share.limit) + lookahead <= pool_rows;
+}
+
 // Prefer a bounded suffix of this lane's own conversation. A sibling
 // borrowing a long system prompt is still a new request.
 constexpr bool warm_turn(size_t prompt, size_t reused, bool forked, size_t minimum) {

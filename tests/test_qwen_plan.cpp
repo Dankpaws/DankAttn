@@ -49,6 +49,12 @@ int main() {
     if (a.fits_lane(q.ids.size(), cap, 0))
       assert(plan::make(q, cap).output >= a.output);
   }
+  static_assert(plan::elastic_pool(1048576, 64));
+  static_assert(plan::elastic_pool(1048576, 262144 - 249856));
+  static_assert(!plan::elastic_pool(1048576, 262144 - 249856 + 1));
+  static_assert(!plan::elastic_pool(262144, 64));
+  static_assert(!plan::elastic_pool(2097152, 64));
+  static_assert(!plan::elastic_pool(1048575, 64));
   auto loan = plan::loan(1048576, 32768, 8);
   assert(loan.count == 3 && loan.limit == 249856);
   assert(!plan::loan(131072, 32768, 8).count);

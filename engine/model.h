@@ -551,6 +551,8 @@ struct Model {
   // Only the main pool slot can own placement heaps. Loaned views keep the
   // original K/V scale stride in this slot, so cap itself never shrinks.
   bool heap_kv = false;
+  bool elastic = false;
+  void resize_kv(uint32_t new_cap, size_t live_hint = 0);
   uint32_t loan_limit = UINT32_MAX;
   bool cache_fits(size_t end) const { return end <= cap && end <= size_t(loan_limit) + MAXM; }
   struct CacheView {
