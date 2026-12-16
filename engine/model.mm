@@ -8,6 +8,8 @@
 #include "core/qsa_plan.h"
 #include "core/qwen_prefill.h"
 #include "core/prefill_rope.h"
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
@@ -178,11 +180,7 @@ void Model::lp_build(const Model* share, bool big_gpu) {
       for (uint32_t c = 0; c < 32; c++)
         cs[f * 32 + c] = std::nextafter(float(std::sqrt(d2[c]) + std::sqrt(w2[c]) / 1024.0), INFINITY);
     });
-    static const Model* rep = nullptr;  // the driver model reports at exit (CLI modes)
-    if (!rep) {
-      rep = this;
-      atexit([] { rep->lp_report(); });
-    }
+    lp_report_owner = true;
     fprintf(stderr, "dankattn: lm_head pruning: W8 shadow %.0f MB built in %.0f ms (sgs %u, ksplit %u)\n",
             (lmq.w.length + lmq.s.length + lp_c.length) / 1048576.0,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), lmq.sgs, lmq.ksplit);
@@ -221,6 +219,11 @@ void Model::lp_build(const Model* share, bool big_gpu) {
     lp_st = C.buf(16 * 4);
     memset(lp_st.contents, 0, lp_st.length);
   }
+}
+
+Model::~Model() {
+  detach_kv();
+  if (lp_report_owner) lp_report();
 }
 
 void Model::lp_report() const {
@@ -289,6 +292,115 @@ static void require_fragment_layout(mtl::Ctx& C) {
   for (uint32_t lane = 0; lane < 32; ++lane)
     if (!valid[lane])
       mtl::die("Qwen4: incompatible Metal cooperative tensor layout; this GPU needs a layout-aware kernel");
+}
+
+static id<MTLResidencySet> make_kv_set(id<MTLDevice> dev) {
+  MTLResidencySetDescriptor* desc = [MTLResidencySetDescriptor new];
+  desc.label = @"dankattn-kv";
+  NSError* error = nil;
+  auto rs = [dev newResidencySetWithDescriptor:desc error:&error];
+  if (!rs) mtl::die("KV residency set", error);
+  return rs;
+}
+
+void Model::attach_kv(id<MTLResidencySet> rs) {
+  [rs commit];
+  [rs requestResidency];
+  [C.q addResidencySet:rs];
+  if (mtl4) mtl4->add_residency_set(rs);
+  kv_rs = rs;
+  const char* interval = getenv("DANKATTN_RESIDENCY_MS");
+  kv_residency.start({rs}, interval ? atoll(interval) : 1000);
+}
+
+void Model::detach_kv() {
+  if (!kv_rs) return;
+  kv_residency.stop();
+  [C.q removeResidencySet:kv_rs];
+  if (mtl4) mtl4->remove_residency_set(kv_rs);
+  [kv_rs endResidency];
+  // A cancelled timer can still retain the set until its handler returns.
+  [kv_rs removeAllAllocations];
+  [kv_rs commit];
+  kv_rs = nil;
+}
+
+void Model::allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live) {
+  auto buffer = [&](size_t bytes) -> id<MTLBuffer> {
+    const auto options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked;
+    if (heap_kv) {
+      auto heap = C.heap(bytes);
+      auto b = [heap newBufferWithLength:bytes options:options offset:0];
+      if (!b) mtl::die("pool cache placement");
+      mtl4->add_heap(heap);
+      return b;
+    }
+    if (!rs) return C.buf(bytes);  // fixed-size shared lanes
+    // C.buf would also register these buffers permanently in MTL4 own_rs.
+    auto b = [C.dev newBufferWithLength:bytes options:options];
+    if (!b) mtl::die("KV buffer allocation");
+    C.allocated += bytes;
+    [rs addAllocation:b];
+    return b;
+  };
+  auto Kc = buffer(kv_bytes(rows));
+  auto Vc = buffer(kv_bytes(rows));
+  auto rawk = buffer(size_t(rows) * ihd * 2);
+  auto bk = buffer(size_t(rows / ratio + 128) * ihd * 4);  // score tiles read whole groups
+  if (live) {
+    auto copy_plane = [&](id<MTLBuffer> src, id<MTLBuffer> dst) {
+      auto* from = static_cast<const uint8_t*>(src.contents);
+      auto* to = static_cast<uint8_t*>(dst.contents);
+      if (!kv8) {
+        memcpy(to, from, kv_bytes(live));
+        return;
+      }
+      memcpy(to, from, kv_data(live));
+      memcpy(to + kv_data(rows), from + kv_data(kv_cap), kv_bytes(live) - kv_data(live));
+    };
+    copy_plane(l.Kc, Kc);
+    copy_plane(l.Vc, Vc);
+    memcpy(rawk.contents, l.rawk.contents, live * ihd * 2);
+    memcpy(bk.contents, l.bk.contents, std::min<size_t>(l.bk.length, ((live + ratio - 1) / ratio) * ihd * 4));
+  }
+  C.allocated -= l.Kc.length + l.Vc.length + l.rawk.length + l.bk.length;
+  l.Kc = Kc;
+  l.Vc = Vc;
+  l.rawk = rawk;
+  l.bk = bk;
+}
+
+void Model::ensure_kv_cap(size_t needed_end, size_t live_hint) {
+  if (needed_end <= kv_cap) return;
+  if (needed_end > cap) mtl::die("kv_cap exceeds logical cap");
+  const uint32_t old_cap = kv_cap;
+  uint32_t new_cap = kv_cap;
+  while (new_cap < needed_end && new_cap < cap)
+    new_cap = std::min<size_t>(cap, size_t(new_cap) * 2);
+  if (mtl4 && mtl4->enabled) {
+    mtl4->wait_pending();
+    mtl4->wait_copies();
+  }
+  auto fence = [C.q commandBuffer];
+  if (!fence) mtl::die("KV queue fence");
+  [fence commit];
+  [fence waitUntilCompleted];
+  if (fence.error) mtl::die("KV queue fence", fence.error);
+  const size_t live_trunk = std::min<size_t>(kv_cap, std::max<size_t>(pos, live_hint));
+  const size_t live_mtp = std::min<size_t>(kv_cap, std::max<size_t>(mtp_pos, live_hint));
+  detach_kv();
+  auto new_rs = make_kv_set(C.dev);
+  for (auto& l : L) {
+    if (!l.attn) continue;
+    @autoreleasepool { allocate_kv(l, new_cap, new_rs, live_trunk); }
+  }
+  if (mtp.attn) {
+    @autoreleasepool { allocate_kv(mtp, new_cap, new_rs, live_mtp); }
+  }
+  attach_kv(new_rs);
+  kv_cap = new_cap;
+  if (mtl4) mtl4->clear_baked_tables();
+  fprintf(stderr, "dankattn: lazy KV grew %u -> %u (live=%zu)\n", old_cap, kv_cap, live_trunk);
 }
 
 Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share, bool pool_storage) : dir(pack_dir), cap(capacity) {
@@ -430,23 +542,28 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   const bool ultra = [dname isEqualToString:@"Apple M5 Ultra"];
   const bool qsa_shape = ratio == 4 && budget == 2048 && inh == 4 && ihd == 128;
   const bool prime_layout = ultra && qsa_shape && act_fp16 && H == 2048 && HC == 4 && VMAX == 16;
-  heap_kv = pool_storage && !share && mtl4 && mtl4->enabled && !want_state_rs &&
-            kv8 && fused_layout && prime_layout && nkv == 2 && hd == 256;
-  auto cache_buffer = [&](size_t bytes) -> id<MTLBuffer> {
-    if (!heap_kv) return C.buf(bytes);
-    auto heap = C.heap(bytes);
-    auto b = [heap newBufferWithLength:bytes options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked)
-                                  offset:0];
-    if (!b) mtl::die("pool cache placement");
-    mtl4->add_heap(heap);
-    return b;
-  };
-  auto attention_cache = [&](Layer& l) {
-    l.Kc = cache_buffer(kv_bytes(cap));
-    l.Vc = cache_buffer(kv_bytes(cap));
-    l.rawk = cache_buffer(size_t(cap) * ihd * 2);
-    l.bk = cache_buffer(size_t(cap / ratio + 128) * ihd * 4);  // score tiles read whole groups
-  };
+  // The pool can lend the tail of a fixed heap to long workers. Keep
+  // that capacity unless the operator explicitly requests lazy storage.
+  const bool can_lend = pool_storage && !share && mtl4 && mtl4->enabled && !want_state_rs &&
+                        kv8 && fused_layout && prime_layout && nkv == 2 && hd == 256;
+  kv_cap = cap;
+  if (!share && dankattn::env_b("DANKATTN_LAZY_KV", cap > 262144 && !can_lend)) {
+    uint32_t init_cap = 262144;
+    if (const char* value = getenv("DANKATTN_KV_INIT_CAP")) {
+      const char* end = value + strlen(value);
+      const auto result = std::from_chars(value, end, init_cap);
+      if (result.ec != std::errc{} || result.ptr != end)
+        mtl::die("invalid DANKATTN_KV_INIT_CAP");
+    }
+    if (!std::has_single_bit(init_cap) || !ratio || init_cap % ratio || init_cap % 4)
+      mtl::die("DANKATTN_KV_INIT_CAP must be a positive power of two divisible by ratio and 4");
+    kv_cap = std::min(cap, init_cap);
+    lazy_kv = kv_cap < cap;
+    if (lazy_kv)
+      fprintf(stderr, "dankattn: lazy KV enabled: kv_cap=%u (logical cap=%u)\n", kv_cap, cap);
+  }
+  heap_kv = can_lend && !lazy_kv;
+  id<MTLResidencySet> cache_rs = !share && !heap_kv ? make_kv_set(C.dev) : nil;
   NSArray* lt = cfg[@"layer_types"];
   L.resize(nL);
   for (uint32_t i = 0; i < nL; i++) {
@@ -466,7 +583,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
       l.k_norm = raw(d + ".attn.k_norm");
       l.iq_norm = raw(d + ".attn.indexer.q_layernorm");
       l.ik_norm = raw(d + ".attn.indexer.k_layernorm");
-      attention_cache(l);
+      @autoreleasepool { allocate_kv(l, kv_cap, cache_rs); }
     } else {
       l.in = lin(d + ".gdn.in");
       l.out = lin(d + ".gdn.out");
@@ -520,7 +637,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
     l.k_norm = raw("MTP.attn.k_norm");
     l.iq_norm = raw("MTP.attn.indexer.q_layernorm");
     l.ik_norm = raw("MTP.attn.indexer.k_layernorm");
-    attention_cache(l);
+    @autoreleasepool { allocate_kv(l, kv_cap, cache_rs); }
     l.moe_in = lin("MTP.moe.in");
     l.moe_sdown = lin("MTP.moe.sdown");
     l.moe_gu = lin("MTP.moe.gu", topk);
@@ -1057,7 +1174,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   ple_event = [C.dev newSharedEvent];
   ple_e = C.buf(size_t(M) * H * 2);
   h_tgt = C.buf(size_t(M) * W * 4);
-  hsrc = C.buf(size_t(M) * W * 4);
+  // Only mtp_lanes gathers into hsrc. Its aggregate row count is bounded
+  // by VMAX, independent of the much larger prefill tile used by h_tgt.
+  hsrc = C.buf(size_t(VMAX) * W * 4);
   mtp_h = C.buf(size_t(M) * W * 4);
   seed_h = C.buf(size_t(W) * 4);
   for (int i = 0; i < NSLOT; i++) seed_h_lane[i] = C.buf(size_t(W) * 4);
@@ -1331,6 +1450,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
     }
     add(lmq);
   }
+  if (cache_rs) attach_kv(cache_rs);
   if (C.track) {
     if (mtl4 && mtl4->enabled) {
       mtl4->add_buffers(C.made);
@@ -1386,8 +1506,8 @@ bool Model::prepare_loan(const Model& owner, uint32_t width, uint32_t index) {
     if (!src.attn) continue;
     auto& v = alternate[i];
     const size_t row = size_t(nkv) * hd;
-    v.Kc = view(src.Kc, guard * row, owner.cap * row, kv_bytes(width));
-    v.Vc = view(src.Vc, guard * row, owner.cap * row, kv_bytes(width));
+    v.Kc = view(src.Kc, guard * row, owner.kv_cap * row, kv_bytes(width));
+    v.Vc = view(src.Vc, guard * row, owner.kv_cap * row, kv_bytes(width));
     v.rawk = view(src.rawk, guard * ihd * 2, src.rawk.length, size_t(width) * ihd * 2);
     v.bk = view(src.bk, (guard / ratio + 128) * ihd * 4, src.bk.length, size_t(width / ratio + 128) * ihd * 4);
     if (!v.Kc || !v.Vc || !v.rawk || !v.bk) return false;
@@ -1409,6 +1529,7 @@ void Model::swap_cache() {
     std::swap(dst.bk, v.bk);
   }
   std::swap(cap, alternate_cap);
+  kv_cap = cap;
   const size_t words = scores.length / sizeof(float);
   qsa_slab_words = words < size_t(MP) * (cap / ratio) ? words : 0;
 }
@@ -1416,16 +1537,18 @@ void Model::swap_cache() {
 void Model::reset() {
   sync_copies();
   reset_synced();
+  drain_df2_ckpt_drop();
 }
 
 void Model::reset_synced() {
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  for (auto& c : ckpts) recycle_ckpt(c);
   ckpts.clear();
   pos = 0;
   mtp_pos = 0;
   mtp_lane_origin = 0;
   mtp_synced = false;
   df2_ctx_pos = 0;
+  df2_valid_len = 0;
   df2_lane_pos = UINT32_MAX;
   df2_synced = false;
   conv_par = ple_par = 0;

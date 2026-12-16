@@ -38,11 +38,29 @@ While the slot lends space, each of those four conversations has room for 249,85
 
 The slot keeps its original buffers. The engine places the workers' keys, values, scales and indexer state in unused ranges before the slot's scales. Each worker keeps its own recurrent state and history. Checkpoint memory can grow as conversations get longer. The pool checks alignment and byte bounds before enabling reuse. Joint steps with different buffer strides run attention separately for each lane.
 
-A new chat may start on a wide lane while an older chat still holds the slot. If a worker would evict the most recent solo conversation, the pool can copy that history into the idle slot first. This requires an up-to-date DFlash2 cache. The scheduler keeps running other lanes during an SSD save.
+A new chat may start on a wide lane while an older chat still holds the slot. If a worker would evict the most recent chat that started decoding alone, the pool can copy that history into the idle slot first. This also works when the workers arrive before the end of a tool call. The scheduler checks whether a waiting continuation can use the new slot. It keeps running other lanes during an SSD save.
+
+Retention requires an up-to-date DFlash2 cache. A lane starting from a shared checkpoint rebuilds its own draft cache as it reads the remaining prompt. It can draft with DFlash2 after it has filled the entire window. A shorter suffix or an interrupted refill cannot expose draft rows from the previous conversation.
+
+When a wide lane can reuse most of its own prompt and has up to 16,384 new tokens, the scheduler gives it a slice every two decode rounds. It can pass an older prefill for one slice at a time. This can lengthen gaps between tokens for other clients. Shared system prompts copied from a different lane do not receive this priority. No client identifiers or agent labels are required.
 
 A request that needs more space waits for earlier lane work to drain. New arrivals cannot keep it waiting. The slot reclaims its full capacity, discarding the borrowed histories. It can lend again once the live prefix fits. This does not change the configured context limit, shorten the reply budget or require SSD caching. Retained replies follow the same history as an uninterrupted chat. Replaying a previously evicted reply through prefill can produce different samples.
 
 This path requires one pooled slot, Metal 4, KV8, the Prime FP16 layout and the five-layer DFlash2 selector on M5 Ultra. The slot capacity must be at least 262,144 and a multiple of 4,096. The base lane size must be at least 32,768 and smaller than the computed share. An explicit state residency set disables it. Check for `pool lending slot tail` at startup. Set `DANKATTN_LANE_BORROW=0` before starting the server to use fixed lanes.
+
+### Lazy main-slot KV allocation
+
+For contexts above 262,144 tokens the main slot starts with 262,144 rows and doubles as needed up to the logical limit. Growth waits for GPU work and copies live rows, so a request crossing a boundary may pause. Shared lanes stay fixed. Set `DANKATTN_LAZY_KV=0` to allocate the full cache at startup.
+
+A pool configured for slot-tail lending keeps the full heap by default so long workers and first-image reuse stay available. Setting `DANKATTN_LAZY_KV=1` explicitly prioritizes smaller initial allocation. When the cache starts below the logical limit, lending is disabled and requests larger than the fixed lanes use the main slot. Check the startup log for `lazy KV enabled` or `pool lending slot tail`.
+
+### First image after text
+
+With the borrowed layout active, a first image can reuse matching text from an idle lane. Image processing still runs on the main slot. The server validates the image spans and compares the prompt only up to the first changed image. An exact continuation can copy the lane's live state, including the synchronized draft window. An edit can use an earlier checkpoint if the remaining prefill can replace every draft row.
+
+The server keeps the existing slot when the gain would be less than 1,024 tokens. It retains a private copy of the latest matching checkpoint for later edits. This uses one ordinary checkpoint buffer from the slot's pool. Busy lanes, lanes with image history, whole-row sampling and requests needing the full slot keep their previous behavior. Set `DANKATTN_SHARE_PREFIX=0` to disable sharing across conversations. No client changes are required.
+
+Run `python3 tests/qwen_vision_reuse.py --port "$PORT"` against a fresh, isolated Prime server in the configuration above with disk caching disabled. The test requires Pillow. It checks the cached length, identical image token IDs with changed pixels, a follow-up, an edited prefix, unrelated text and logprob sampling. Use `--control` on a fresh server with sharing disabled to verify the cold path.
 
 ## Checks
 
@@ -50,6 +68,7 @@ With the server stopped, compare two stamped Qwen4 builds on the same pack. The 
 
 ```sh
 python3 tests/qwen_pool_long.py --pack "$PACK" --base "$BASE/build/dankattn" --cap 262144 --tokens 128 --edges --stale
+python3 tests/qwen_pool_turns.py --pack "$PACK" --base "$BASE/build/dankattn"
 ```
 
 ```sh

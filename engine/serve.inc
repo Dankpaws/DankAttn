@@ -104,20 +104,27 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
         });
   }
 
-  bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async = false) {
-    if (!on || path.empty()) return false;
-    if (m.mtl4 && m.mtl4->enabled) m.mtl4->wait_copies();
+  bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, uint32_t rows,
+                  bool async = false) {
+    if (!on || path.empty() || rows > m.cap || rows > m.loan_limit) return false;
+    // Only the scheduler may drain the shared runtime and invalidate tables.
+    wait_save();
+    wait_load();
+    m.wait_state_copies();
+    m.ensure_kv_cap(rows);
     last_load_ms = 0.0;
     last_load_pos = 0;
-    return AsyncCache::start_load(
+    const bool started = AsyncCache::start_load(
         path, rid, c0, async, notify_inbox,
         [this, &m](const std::string& p) {
-          if (m.load_prefix_synced(p, &last_load_ms)) last_load_pos = m.pos;
+          if (m.load_prefix_synced(p, &last_load_ms, /*allow_growth=*/false)) last_load_pos = m.pos;
         },
         [this](double* ms) -> uint32_t {
           if (ms) *ms = last_load_ms;
           return last_load_pos;
         });
+    if (!async) m.drain_df2_ckpt_drop();
+    return started;
   }
 
   uint32_t finish_load() {
@@ -323,16 +330,13 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix, size_t d
   while (c < m.history.size() && c < prefix.size() && c < vcap && m.history[c] == prefix[c]) c++;
   if (c == m.history.size() && c <= prefix.size()) {
     // m holds a prefix of `prefix`
-  } else if (!m.restore_ckpt(c)) {
+  } else if (!m.restore_ckpt(df2_total && m.has_df2 ? m.draft_checkpoint(c, df2_total) : c)) {
     m.reset();
-  } else if (m.has_df2) {
-    // A wrapped ring cannot be truncated like a positional target cache.
-    m.df2_synced &= m.df2_ctx_pos >= m.pos && (m.df2_ctx_pos == m.pos || m.df2_ctx_pos <= m.df2_cap);
-    m.df2_ctx_pos = m.pos;
   }
   if (df2_total && m.has_df2 && !m.df2_lane_ok()) {
     if (!dankattn::qwen_pf::overwrite_ring(df2_total - m.pos, m.df2_window) && m.pos) m.reset();
     m.df2_ctx_pos = m.pos;
+    m.df2_valid_len = 0;
   }
   return m.pos;
 }
@@ -414,6 +418,7 @@ static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint3
   }
   if (suffix.size() > 1) m.feed({suffix.begin(), suffix.end() - 1}, false, &st, 0, ple);
   m.mtp_synced = m.df2_synced = false;
+  m.df2_valid_len = 0;
   double ms = 0;
   m.step({suffix.back()}, &ms);
   st.prefill_ms += ms;
@@ -488,6 +493,7 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
   }
   flush();
   m.mtp_synced = m.df2_synced = false;
+  m.df2_valid_len = 0;
   st.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
   return n;
 }
@@ -535,7 +541,7 @@ struct Server {
   uint64_t spec_rounds = 0;
   std::vector<std::chrono::steady_clock::time_point> slot_at;  // last use of each slot
   std::vector<uint64_t> lane_used;  // LRU tick per lane
-  uint64_t solo_tick = 0;          // last wide lane turn that ran alone
+  uint64_t solo_tick = 0;          // last wide turn that reached decode alone
   uint64_t saved_tick = 0;         // one SSD save attempt per displaced slot
   struct Run {  // a lone request decoding (or chunk-prefilling) on a lane
     ReqP q;
@@ -546,6 +552,15 @@ struct Server {
     bool looped = false;
     qwen::PleSlice ple;
     bool skipped_df2 = false;
+    bool solo = false;
+    size_t df2_ready = 0;
+    uint32_t feed(qwen::Model& m, const std::vector<uint32_t>& ids, qwen::SpecStats* st) {
+      const uint32_t x = m.feed(ids, spec, st);
+      // A prefix fork copies no drafter rows. Until the whole window has
+      // been refilled, even an interrupted prefill must stay on fallback.
+      if (m.pos < df2_ready) m.df2_synced = false;
+      return x;
+    }
     size_t pf_next = SIZE_MAX;  // cursor into the immutable request prompt
     bool prefilling() const { return pf_next < q->ids.size(); }
     std::vector<uint32_t> acc;  // joint speculation: pairs awaiting the next accept call
@@ -688,9 +703,12 @@ struct Server {
     dst.fork_from(src);
     dst.ckpts.swap(src.ckpts);
     dst.ckpt_pool.swap(src.ckpt_pool);
+    dst.df2_ckpt_pool.swap(src.df2_ckpt_pool);
+    dst.df2_ckpt_drop.swap(src.df2_ckpt_drop);
     dst.branch_pts.swap(src.branch_pts);
     dst.pin_tick = src.pin_tick;
     src.reset();
+    dst.drain_df2_ckpt_drop();
     used[0] = lane_used[k];
     slot_at[0] = std::chrono::steady_clock::now();
     fprintf(stderr, "dankattn: retained lane %u in slot (%u tokens)\n", k, dst.pos);
@@ -698,6 +716,9 @@ struct Server {
   }
   // emit run r's next token x (or a forced one); false once the run is over
   bool emit(Run& r) {
+    // Workers can arrive during the final tool call. Remember who was
+    // already decoding when they arrived, even if all lanes are now busy.
+    if (!r.n && lane_used[r.lane] != tick) r.solo = false;
     if (!r.force.empty()) { r.x = r.force.front(); r.force.pop_front(); }
     put(r.q->rid, r.x);
     if (!is_stop(r, r.x) && r.th.spent(r.x)) r.force.assign(r.q->force.begin(), r.q->force.end());
@@ -710,9 +731,8 @@ struct Server {
     lanes[r.lane]->lp_full = false;
     const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - r.t0).count() * 1e3f;
     // Don't promote each worker in a stream of unrelated requests.
-    const bool solo = !in_slot && runs.size() <= 1 && lane_used[r.lane] == tick && !r.q->cancel;
     lane_used[r.lane] = ++tick;
-    if (solo && lending && lanes[r.lane]->cap > base_cap) solo_tick = tick;
+    if (r.solo && !r.q->cancel && lending && lanes[r.lane]->cap > base_cap) solo_tick = tick;
     fprintf(stderr, "dankattn: lane %u req prompt %zu (reused %u%s) gen %u in %u joint steps, prefill %.0f ms, %.1f tok/s wall%s%s\n",
             r.lane, r.q->ids.size(), r.reused,
             r.forked ? (", forked " + std::to_string(r.forked) + " in " + std::to_string(int(r.fork_ms)) + " ms").c_str() : "",
@@ -744,7 +764,7 @@ struct Server {
     qwen::Model& m = *lanes[r.lane];
     m.mtp_pos = m.pos;
     qwen::SpecStats st;
-    r.x = m.feed(seq, true, &st);
+    r.x = r.feed(m, seq, &st);
     memcpy(m.seed_h_lane[r.lane].contents, m.seed_h.contents, m.seed_h.length);
     m.spec_level = 0;
     r.acc.clear();
@@ -813,6 +833,7 @@ struct Server {
   void admit(ReqP q, uint32_t k) {
     auto r = std::make_unique<Run>(q);
     r->lane = k;
+    r->solo = lending && !in_slot && runs.empty() && !(q->flags & 2);
     if (q->ids.empty() || !q->max_new) { error(*q, "empty prompt or max_tokens 0"); forget(q->rid); return; }
     r->max_new = dankattn::plan::make(*q, (q->flags & 2) ? base_cap : lanes[k]->cap).output;
     qwen::Model& m = *lanes[k];
@@ -827,7 +848,8 @@ struct Server {
                                                                    m.df2_window, qwen::Model::CKPT) : head.size();
     // what this lane can resume by itself: an exact extension, else its newest checkpoint inside the prefix
     const size_t c_own = common(m.history, head);
-    const size_t own = c_own == m.history.size() ? c_own : m.ckpt_below(c_own);
+    const size_t own = c_own == m.history.size() ? c_own :
+        (draft_ring ? m.draft_checkpoint(c_own, q->ids.size()) : m.ckpt_below(c_own));
     // another lane or slot may hold a longer start of this prompt (subagents share their system prompt):
     // fork from its newest checkpoint inside the shared part
     qwen::Model* donor = nullptr;
@@ -835,7 +857,9 @@ struct Server {
     if (share_prefix) {
       auto consider = [&](qwen::Model& d) {
         if (&d == &m) return;
-        const size_t p = d.ckpt_below(std::min(limit, common_vis(d, *q)));
+        const size_t shared = common_vis(d, *q);
+        const size_t p = draft_ring ? d.fork_draft_checkpoint(shared, limit, q->ids.size() - 1)
+                                    : d.ckpt_below(std::min(limit, shared));
         if (p > dp) { dp = p; donor = &d; }
       };
       for (auto& l : lanes) consider(*l);
@@ -851,6 +875,12 @@ struct Server {
     r->reused = resume_to(m, head, draft_ring ? q->ids.size() : 0);
     r->skipped_df2 = draft_ring && m.pos && !m.df2_lane_ok();
     const size_t rem = q->ids.size() - m.pos;
+    if (lending && m.cap > base_cap && r->spec && m.has_df2 && m.pos && !m.df2_lane_ok()) {
+      m.df2_synced = false;
+      m.df2_valid_len = 0;
+      m.df2_ctx_pos = m.pos;  // absolute positions for the rows we are about to commit
+      r->df2_ready = size_t(m.pos) + m.df2_window;
+    }
     // A cold long worker must also yield to newly arriving slot work.
     if (pf_dec_chunk > 0 && (any_decoding || (lending && m.cap > base_cap)) && rem > pf_dec_chunk) {
       // Interleave chunked prefill with active decoding lanes so they never freeze on long prompts.
@@ -872,7 +902,7 @@ struct Server {
       // as generate() with speculation: the remaining prompt goes through the MTP pass too, whose last row
       // drafts the first token; the draft cache picks up at the resume point
       m.mtp_pos = m.pos;
-      r->x = m.feed(std::vector<uint32_t>(q->ids.begin() + m.pos, q->ids.end()), true, &st);
+      r->x = r->feed(m, {q->ids.begin() + m.pos, q->ids.end()}, &st);
       memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
       m.spec_level = 0;
     } else {
@@ -963,17 +993,17 @@ struct Server {
     r.fork_ms += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
     r.pf_next = r.reused = r.forked = uint32_t(copied);
     if (r.spec) {
-      // fork_prefix copies target state only for DF2. As with PF_TRIM,
-      // cancellation before completion must invalidate this partial ring.
+      // As with PF_TRIM, cancellation must invalidate a partially refilled ring.
       m.mtp_pos = m.pos;
-      r.skipped_df2 = true;
+      r.skipped_df2 = m.has_df2 && !m.df2_lane_ok();
     }
   }
   // Avoid a long prefill dispatch between every pair of foreground tokens.
   // Give a cold worker a bounded share even during an unbroken reply.
   uint32_t decode_turns = 0;
+  bool skipped_oldest = false;
   void prefill_one_chunk() {
-    auto it = runs.end();
+    auto oldest = runs.end(), warm = runs.end();
     for (auto p = runs.begin(); p != runs.end(); ++p) {
       if (!(*p)->prefilling()) continue;
       // Don't make a cancelled worker wait for another long prefill.
@@ -984,17 +1014,24 @@ struct Server {
         runs.erase(p);
         return;
       }
-      if (it == runs.end()) it = p;
+      if (oldest == runs.end()) oldest = p;
+      const Run& r = **p;
+      if (warm == runs.end() && lending && lanes[r.lane]->cap > base_cap &&
+          dankattn::plan::warm_turn(r.q->ids.size(), r.reused, r.forked, KEEP_MIN)) warm = p;
     }
-    if (it == runs.end()) { decode_turns = 0; return; }
+    if (oldest == runs.end()) { decode_turns = 0; skipped_oldest = false; return; }
+    // A returning conversation can pass an older prefill for one slice.
+    // The older request must make progress before another can pass it.
+    auto it = warm != runs.end() && !skipped_oldest ? warm : oldest;
     Run& r = **it;
     uint32_t n_dec = in_slot ? 1u : 0u;
     for (const auto& rp : runs) if (!rp->prefilling()) n_dec++;
     uint32_t lim = dankattn::sched::adaptive_pf_chunk(qwen::MP, pf_dec_chunk, 64u, n_dec);
     if (lending && lanes[r.lane]->cap > base_cap && n_dec) {
-      if (++decode_turns < (in_slot ? 8u : 4u)) return;
-      lim = std::min(lim, in_slot ? 512u : 1024u);
+      if (++decode_turns < (it == warm ? 2u : in_slot ? 8u : 4u)) return;
+      lim = std::min(lim, in_slot && it != warm ? 512u : 1024u);
     }
+    skipped_oldest = it != oldest;
     decode_turns = 0;
     qwen::Model& m = *lanes[r.lane];
     static const bool refresh = dankattn::env_b("DANKATTN_PF_REFORK", false);
@@ -1036,7 +1073,7 @@ struct Server {
         next = {r.q->ids.data() + end, prediction.rows};
     }
     const uint32_t last = m.feed(chunk, r.spec, &st, remaining, ple, next);
-    if (r.skipped_df2 && r.prefilling()) m.df2_synced = false;
+    if (m.pos < r.df2_ready || (r.skipped_df2 && r.prefilling())) m.df2_synced = false;
     r.pre_ms += float(st.prefill_ms);
     if (!r.prefilling()) {
       r.x = last;
@@ -1167,6 +1204,44 @@ struct Server {
     return true;
   }
 
+  // Image rows require a slot. Reuse only the matching text before the
+  // first image, leaving the source lane available to its conversation.
+  // Return true when generate() must refill a missing draft window.
+  bool borrow_vision_text(qwen::Model& dst, const Req& q) {
+    if (!lending || !share_prefix || q.imgs.empty() || q.cancel || !loan.fits_slot(q) ||
+        needs_full_sampler(q) || pcache().saving.load() || pcache().loading.load()) return false;
+    const bool spec = q.flags & 1;
+    const size_t n = q.ids.size();
+    const size_t same = std::min(n - 1, common_vis(dst, q));
+    const size_t own = same == dst.history.size() ? same : dst.ckpt_below(same);
+    size_t best = own;
+    int donor = -1;
+    bool whole = false;
+    for (uint32_t k = 0; k < lanes.size(); ++k) {
+      auto& src = *lanes[k];
+      if (lane_busy(k) || !src.vspans.empty() || src.pos != src.history.size() || src.pos <= best) continue;
+      const size_t shared = std::min(n - 1, common_vis(src, q));
+      const bool live = shared == src.pos && (!spec || src.df2_lane_ok());
+      const size_t p = live ? shared : src.ckpt_below(
+          dankattn::plan::vision_checkpoint_limit(shared, n, spec ? dst.df2_window : 0));
+      if (p > best) { best = p; donor = int(k); whole = live; }
+    }
+    if (donor < 0 || best < KEEP_MIN || best - own < 1024) return false;
+    auto& src = *lanes[size_t(donor)];
+    if (whole) dst.fork_from(src);
+    else {
+      if (!dst.fork_prefix(src, best, false)) return false;
+      dst.df2_synced = false;
+      dst.df2_ctx_pos = 0;
+      dst.df2_valid_len = 0;
+      dst.df2_lane_pos = UINT32_MAX;
+    }
+    dst.keep_fork_checkpoint(src);
+    fprintf(stderr, "dankattn: vision text from lane %d (%u tokens, %s)\n",
+            donor, dst.pos, whole ? "live" : "checkpoint");
+    return spec && !whole;
+  }
+
   // true when the request moved to a lane (handoff): its Run finishes it, so the caller must not forget it
   bool lone(Req& q, const ReqP& qp = nullptr) {
     const uint32_t NS = uint32_t(slots.size());
@@ -1222,9 +1297,10 @@ struct Server {
       if (restore) {
         std::string load_path;
         uint32_t keep2 = 0;
-        if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().start_load(m, load_path, q.rid, c0, /*async=*/false);
+        if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().start_load(m, load_path, q.rid, c0, keep2, /*async=*/false);
       }
     }
+    const bool refill_df2 = borrow_vision_text(m, q);
     m.set_vision(std::move(vsp));
     // pixels and embeddings live for this request only (positions stay with the conversation)
     struct VisDone { qwen::Model& m; ~VisDone() { if (m.vis_ms > 0) fprintf(stderr, "dankattn: vision tower %.1f ms\n", m.vis_ms); m.vis_release(); } } vis_done{m};
@@ -1302,7 +1378,7 @@ struct Server {
     // moves to a lane, or, when that is not possible after all, continues here from what the slot holds
     slot_m = (qp && handoff && pool && !lanes.empty() && fits_lane(q, base_cap) && (q.flags & 1) && q.imgs.empty()) ? &m : nullptr;
     struct SlotOff { Server& s; qwen::Model& m; ~SlotOff() { s.slot_m = nullptr; m.handoff_now = false; } } slot_off{*this, m};
-    uint32_t n = m.generate(q.ids, max_new, q.flags & 1, cb1, &st);
+    uint32_t n = m.generate(q.ids, max_new, q.flags & 1, cb1, &st, refill_df2);
     while (m.handoff_now) {
       m.handoff_now = false;
       slot_m = nullptr;
@@ -1611,9 +1687,17 @@ struct Server {
       return true;
     };
     auto admit_waiters = [&](Pending::iterator ready) {
+      const uint64_t slot_before = used[0];
       for (auto it = lane_q.begin(); it != lane_q.end();) {
         if ((*it)->cancel) { drop(*it); it = lane_q.erase(it); continue; }
         if (ready != pending.end() && ready->second.back()->arrived <= (*it)->arrived) break;
+        // A preceding worker can move this waiting continuation to slot 0.
+        // Recheck the route before waiting for any of the workers to finish.
+        if (lending && slot_q.empty() && used[0] != slot_before && !to_lane(**it, true)) {
+          slot_q.push_back(*it);
+          it = lane_q.erase(it);
+          continue;
+        }
         const int k = idle_lane(**it);
         // A long request waiting for a wide lane need not block short ones.
         if (k < 0) { ++it; continue; }
@@ -1632,6 +1716,7 @@ struct Server {
           continue;
         }
         pcache().finish_load();
+        slots[0]->drain_df2_ckpt_drop();
       }
       if (loan.count && !lending && slot_q.empty() && lane_q.empty() && runs.empty() &&
           slots[0]->pos <= loan.limit && !pcache().saving.load()) lend(true);
@@ -1676,7 +1761,7 @@ struct Server {
             std::string load_path;
             uint32_t keep2 = 0;
             if (pcache().best(q->ids, &keep2, &load_path) >= 0 &&
-                pcache().start_load(m0, load_path, q->rid, c0, /*async=*/true)) {
+                pcache().start_load(m0, load_path, q->rid, c0, keep2, /*async=*/true)) {
               continue;
             }
           }
@@ -1769,6 +1854,7 @@ struct Server {
   void save_on_stop() {
     pcache().wait_save();
     pcache().wait_load();
+    if (!slots.empty()) slots[0]->drain_df2_ckpt_drop();
     if (!slots.empty()) pcache().save(*slots[0]);  // synchronous; logs "pcache: saved ..."
   }
 };
@@ -1796,6 +1882,7 @@ int main(int argc, char** argv) {
   if (NS == 1 && S.pool && env("DANKATTN_LANE_BORROW", 1))
     S.loan = dankattn::plan::loan(cap, lcap, NL);
   S.slots.emplace_back(new qwen::Model(argv[1], cap, nullptr, S.loan.count != 0));
+  if (S.slots[0]->kv_cap < cap) S.loan = {};
   // extra slots hold shorter conversations by default (DANKATTN_SLOT_CAP tokens, default cap / 2)
   const uint32_t cap2 = getenv("DANKATTN_SLOT_CAP") ? std::min<uint32_t>(cap, atoi(getenv("DANKATTN_SLOT_CAP"))) : cap / 2;
   for (uint32_t i = 1; i < NS; i++) S.slots.emplace_back(new qwen::Model(argv[1], cap2, S.slots[0].get()));

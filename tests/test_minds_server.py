@@ -290,6 +290,44 @@ class Engine(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(done.wait(), 5)
         self.assertFalse(eng.streams or eng.reqs)
 
+    async def test_http_disconnect_cancels_silent_tree_only(self):
+        eng = self.engine("cancel")
+        loop = asyncio.get_running_loop()
+        ready, done = asyncio.Event(), asyncio.Event()
+
+        async def receive():
+            await ready.wait()
+            return {"type": "http.disconnect"}
+
+        def linear(item):
+            loop.call_soon_threadsafe(ready.set if item == 81 else done.set)
+
+        eng.submit([77], 4, False, .5, 1, 11, 5, linear)
+        request = SimpleNamespace(receive=receive, is_disconnected=AsyncMock(return_value=False))
+        with self.assertRaises(ef.ClientGone):
+            await asyncio.wait_for(eng.run_minds([77], [5, 2**64 - 1, 5], max_new=4,
+                                                 temp=.5, top_p=1, top_k=11, request=request), 5)
+        await asyncio.wait_for(done.wait(), 5)
+        self.assertFalse(eng.streams or eng.reqs)
+
+    async def test_tree_end_releases_http_reader(self):
+        eng = self.engine("tree")
+        eng.submit([77], 4, False, .5, 1, 11, 5, lambda item: None)
+        driver = MindsGrammarDriver(compile_enum([[9, 0, 41, 3], [9, 0, 41, 4], [9, 1, 5], [9, 1, 6]]))
+        stopped = asyncio.Event()
+
+        async def receive():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        result = await asyncio.wait_for(eng.run_minds(
+            [77], [5, 2**64 - 1, 5], max_new=4, temp=.5, top_p=1, top_k=11,
+            grammar_driver=driver, request=SimpleNamespace(receive=receive)), 5)
+        self.assertEqual(result["seed_to_leaf"], [17, 3, 17])
+        self.assertTrue(stopped.is_set())
+
     async def test_errors_and_no_crash_resume(self):
         for scenario in ("error", "bad_version", "bad_length", "bad_index", "crash"):
             with self.subTest(scenario=scenario):

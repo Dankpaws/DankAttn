@@ -309,6 +309,7 @@ struct Mtl4Runtime {
   // groups.
   struct FbGroup {
     double t_commit0 = 0, s0 = 1e300, e1 = 0, busy = 0, cmax = 0;
+    double call0 = 0, returned0 = 0;
     int sent = 0, got = 0;
     NSError* err = nil;
   };
@@ -388,12 +389,21 @@ struct Mtl4Runtime {
       [q4 commit:one count:1 options:fb_options(fb_fast_handler)];
       return;
     }
+    bool first;
     {
       std::lock_guard<std::mutex> lk(fb_mu);
-      if (fb_g.sent == 0) fb_g.t_commit0 = dankattn::host_now();
-      fb_g.sent++;
+      first = fb_g.sent++ == 0;
+      if (first) fb_g.t_commit0 = dankattn::host_now();
     }
-    [q4 commit:one count:1 options:fb_options(fb_timed_handler)];
+    MTL4CommitOptions* opts = fb_options(fb_timed_handler);
+    const double call = first ? dankattn::host_now() : 0;
+    [q4 commit:one count:1 options:opts];
+    if (first) {
+      const double returned = dankattn::host_now();
+      std::lock_guard<std::mutex> lk(fb_mu);
+      fb_g.call0 = call;
+      fb_g.returned0 = returned;
+    }
   }
   // Wait for feedback when timed logging is enabled; on the default fast path only check the atomic error flag.
   void fb_finish(double t_wake) {
@@ -409,10 +419,18 @@ struct Mtl4Runtime {
     fb_id++;
     const double queue = (g.s0 - g.t_commit0) * 1e3, span = (g.e1 - g.s0) * 1e3;
     const double wall = t_wake > 0 ? (t_wake - g.t_commit0) * 1e3 : -1.0;
-    if (g.err || fb_level >= 2 || (fb_level >= 1 && queue > 50.0))
+    if (g.err || fb_level >= 2 || (fb_level >= 1 && queue > 50.0)) {
       fprintf(stderr, "mtl4-fb #%llu %s n=%d queue=%.2f span=%.2f busy=%.2f maxcb=%.2f wall=%.2f err=%s\n",
               (unsigned long long)fb_id, fb_tag, g.got, queue, span, g.busy * 1e3, g.cmax * 1e3, wall,
               g.err ? [[NSString stringWithFormat:@"%@/%ld", g.err.domain, (long)g.err.code] UTF8String] : "none");
+      // GPUStartTime may precede the return from commit. Keep that overlap signed.
+      // Multiple commands have no guaranteed mapping from earliest start to first call.
+      if (!g.err && g.sent == 1 && g.got == 1 && g.s0 > 0 && g.s0 <= g.e1 &&
+          g.call0 >= g.t_commit0 && g.returned0 >= g.call0)
+        fprintf(stderr, "mtl4-submit #%llu prep_ms=%.3f commit_ms=%.3f after_return_ms=%.3f\n",
+                (unsigned long long)fb_id, (g.call0 - g.t_commit0) * 1e3,
+                (g.returned0 - g.call0) * 1e3, (g.s0 - g.returned0) * 1e3);
+    }
     NSError* err = g.err;
     g = FbGroup{};
     lk.unlock();
@@ -573,6 +591,10 @@ struct Mtl4Runtime {
     if (enabled && q4 && rs) [q4 addResidencySet:rs];
   }
 
+  void remove_residency_set(id<MTLResidencySet> rs) {
+    if (enabled && q4 && rs) [q4 removeResidencySet:rs];
+  }
+
   void add_buffers(const std::vector<id<MTLBuffer>>& bufs) {
     if (!enabled || !own_rs || bufs.empty()) return;
     for (id<MTLBuffer> b : bufs) if (b) [own_rs addAllocation:b];
@@ -593,6 +615,13 @@ struct Mtl4Runtime {
       [q4 addResidencySet:unwired_rs];
     }
     for (id<MTLBuffer> b : bufs) if (b) [unwired_rs addAllocation:b];
+    [unwired_rs commit];
+  }
+
+  void remove_unwired_buffers(const std::vector<id<MTLBuffer>>& bufs) {
+    if (!enabled || !unwired_rs || bufs.empty()) return;
+    for (id<MTLBuffer> b : bufs)
+      if (b) [unwired_rs removeAllocation:b];
     [unwired_rs commit];
   }
 

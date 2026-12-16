@@ -45,16 +45,21 @@ class ClientGone(Exception):
     pass
 
 
-class ToolCallError(Exception):
-    """The model ended its turn with a tool call that can't be returned (code: incomplete_tool_call or
-    malformed_tool_call). Answered as a typed error, never as raw markup in content."""
+class ModelOutputError(Exception):
+    """An unusable model response. JSON and SSE report the same typed error."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, status=500):
         super().__init__(message)
         self.code = code
+        self.status = status
 
     def body(self):
-        return {"message": str(self), "type": "server_error", "param": None, "code": self.code}
+        kind = "invalid_request_error" if self.status < 500 else "server_error"
+        return {"message": str(self), "type": kind, "param": None, "code": self.code}
+
+
+class ToolCallError(ModelOutputError):
+    """Incomplete or malformed tool calls must never become visible markup."""
 
 
 class _GenerationTag(jinja2.ext.Extension):
@@ -86,6 +91,9 @@ def parse_tool_choice(body):
     """
     tc = body.get("tool_choice")
     tools = body.get("tools") or []
+    if not isinstance(tools, list) or any(
+            not isinstance(t, dict) or not isinstance(t.get("function", {}), dict) for t in tools):
+        raise BadRequest("tools must be a list of tool definitions")
     if tc is None or tc == "auto":
         return "auto", None
     if tc == "none":
@@ -269,7 +277,7 @@ def parse_logit_bias(body):
     return tuple(out)
 
 
-def normalize_messages(body, keep_vision=False):
+def normalize_messages(body, keep_vision=False, *, object_arguments=False):
     msgs = []
     rf = parse_response_format(body)
     hints = []
@@ -301,13 +309,27 @@ def normalize_messages(body, keep_vision=False):
         tcs = m.get("tool_calls") or []
         if not isinstance(tcs, list) or not all(isinstance(tc, dict) and isinstance(tc.get("function", {}), dict) for tc in tcs):
             raise BadRequest("tool_calls must be a list of {function: {...}} objects")
+        if tcs:
+            m["tool_calls"] = []
         for tc in tcs:
-            f = tc.get("function", {})
-            if isinstance(f.get("arguments"), str):
+            f = dict(tc.get("function", tc))
+            args = f.get("arguments", {})
+            if isinstance(args, str):
                 try:
-                    f["arguments"] = json.loads(f["arguments"])
-                except Exception:
-                    f["arguments"] = {}
+                    args = json.loads(args)
+                except (ValueError, RecursionError):
+                    if object_arguments:
+                        raise BadRequest("tool call arguments must be a valid JSON object")
+                    args = {}
+                f["arguments"] = args
+            if object_arguments:
+                if not isinstance(args, dict):
+                    raise BadRequest("tool call arguments must be a JSON object")
+                try:
+                    json.dumps(args, allow_nan=False, ensure_ascii=False).encode("utf-8")
+                except (ValueError, RecursionError) as exc:
+                    raise BadRequest("tool call arguments must be valid UTF-8 JSON") from exc
+            m["tool_calls"].append(dict(tc, function=f) if "function" in tc else f)
         msgs.append(m)
     if hint:
         if msgs and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
@@ -916,7 +938,22 @@ class EngineProc:
         """
         start = time.monotonic()
         q = asyncio.Queue()
-        reader = Watch(q, request) if request is not None else q
+
+        # json_body has consumed the request. Through HTTP middleware a
+        # nonblocking is_disconnected() poll may never see a disconnect.
+        # Keep one receive pending even when the tree emits no frames.
+        async def watch_disconnect():
+            try:
+                while (await request.receive())["type"] != "http.disconnect":
+                    await asyncio.sleep(0)
+            except OSError:
+                pass  # Transport closed.
+            except Exception as exc:
+                q.put_nowait(exc)
+                return
+            q.put_nowait(ClientGone())
+
+        watcher = None
         deliver = queue_callback(asyncio.get_running_loop(), q)
         # After cancellation the demux can still receive a final ERR/END for this rid.
         closed = False
@@ -931,8 +968,12 @@ class EngineProc:
         try:
             rid = await self.submit_async(ids, max_new, False, temp, top_p, top_k, 0, cb,
                                           min_p=min_p, extra_stops=stops, minds=minds)
+            if request is not None:
+                watcher = asyncio.create_task(watch_disconnect())
             while True:
-                item = await reader.get()
+                item = await q.get()
+                if isinstance(item, Exception):
+                    raise item
                 if isinstance(item, dict):
                     rid = None
                     if "error" in item:
@@ -981,8 +1022,14 @@ class EngineProc:
                     raise Unavailable(f"unexpected tree response: {item[0]}")
         finally:
             closed = True
-            if rid is not None:
-                await asyncio.to_thread(self.cancel, rid)
+            if watcher is not None:
+                watcher.cancel()
+            try:
+                if rid is not None:
+                    await asyncio.to_thread(self.cancel, rid)
+            finally:
+                if watcher is not None:
+                    await asyncio.gather(watcher, return_exceptions=True)
 
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
               group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None):
@@ -1250,8 +1297,8 @@ def error_response(msg):
     return JSONResponse({"error": err}, status_code=status)
 
 
-def tool_call_error(e: ToolCallError):
-    return JSONResponse({"error": e.body()}, status_code=500)
+def model_output_error(e: ModelOutputError):
+    return JSONResponse({"error": e.body()}, status_code=e.status)
 
 
 def bad_request(msg):
@@ -2261,6 +2308,7 @@ def make_usage(st: dict, n_reasoning: int) -> dict:
             **({"burst_tokens": st["burst_tokens"], "burst_chunks": st["burst_chunks"],
                 "burst_rollbacks": st["burst_rollbacks"]} if st.get("burst_chunks") else {}),
             **({"resumed": st["resumed"]} if st.get("resumed") else {}),
+            **({"answer_continuations": st["answer_continuations"]} if st.get("answer_continuations") else {}),
         },
     }
 

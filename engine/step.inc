@@ -163,7 +163,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   } else {
     mm(rc, "mm.in", l.in, xf, yin, M, 0, 0, 0, nil, 0, 1.0f, input_barrier);
     if (!jl.empty() && lane_batch) encode_attn_lanes_b(rc, l, li); else if (!jl.empty()) encode_attn_lanes(rc, l, li); else {
-    AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, 0, kv8};
+    AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, kv_cap, budget, 0, kv8};
     e = rc.op("attn_prep");
     [e setComputePipelineState:k_attn_prep];
     [e setBuffer:yin offset:0 atIndex:0];
@@ -226,7 +226,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
             [e setBuffer:qmt_c offset:0 atIndex:2];
             [e setBuffer:sel offset:0 atIndex:3];
             [e setBuffer:nsel offset:0 atIndex:4];
-            [e setBytes:&aa length:sizeof aa atIndex:5];
+            [e setBytes:&sa length:sizeof sa atIndex:5];
             [e setBytes:&qa length:sizeof qa atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake((maxnb + QMT_CH - 1) / QMT_CH, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
           }
@@ -974,7 +974,6 @@ double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
     rc.mtl4_e = nil;
     rc.mtl4 = nullptr;
     if (lp_mode == 2) {  // test mode: the check totals, also for a server stopped by a signal
-      static uint32_t lp_n = 0;
       if (++lp_n % 200 == 0) lp_report();
     }
     return gpu_ms;
@@ -1044,7 +1043,8 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: invalid row count for this mode");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
-  if (!cache_fits(pos + M)) mtl::die("forward: KV capacity exceeded");
+  if (!cache_fits(size_t(pos) + M)) mtl::die("forward: KV capacity exceeded");
+  ensure_kv_cap(size_t(pos) + M);
   memcpy(ids.contents, toks.data(), M * 4);
   const uint32_t p0 = pos;
   nsel = nsel_trunk;
@@ -1125,6 +1125,7 @@ uint32_t Model::plain_decode(uint32_t x, uint32_t count, const std::function<boo
       if (!cb(x) || ++n == count) break;
       yield = on_round_yield && (!has_yield_work || has_yield_work());
     } else {
+      ensure_kv_cap(size_t(pos) + batch);
       nsel = nsel_trunk;
       vis_rows = 0;
       memcpy(ids.contents, &x, sizeof x);
@@ -1722,8 +1723,10 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes_impl(const std::vector<L
       mtl::die("forward_lanes: empty lane, insufficient scratch or full");
     if constexpr (branches)
       jl.push_back({this, M, Ml, m->pos, int(k), m->L.data(), m->cap, m->conv_par, m->ple_par});
-    else
+    else {
+      m->ensure_kv_cap(size_t(m->pos) + Ml);
       jl.push_back({m, M, Ml, m->pos, int(k)});
+    }
     M += Ml;
   }
   if (M > VMAX) mtl::die("forward_lanes: more than VMAX rows");
@@ -1957,6 +1960,7 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
 std::vector<uint32_t> Model::mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
                                          double* gpu_ms) {
   const uint32_t M = uint32_t(toks.size());
+  ensure_kv_cap(size_t(mtp_pos) + M);
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
   Rec rc;
   begin(rc, mtp_profile);
@@ -1990,10 +1994,32 @@ void Model::state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait) {
   [bl endEncoding];
   [cb commit];
   if (wait) [cb waitUntilCompleted];
+  else legacy_copy_cb = cb;
 }
 
 void Model::state_fence(Rec& rc) {
   if (rc.mtl4_e && mtl4) mtl4->fence_copies();
+}
+
+size_t Model::df2_ckpt_bytes() const {
+  return has_df2 ? size_t(df2_nL) * 2 * df2_ring_bytes() : 0;
+}
+
+void Model::recycle_ckpt(Checkpoint& c) {
+  if (c.blob) { ckpt_pool.push_back(c.blob); c.blob = nil; }
+  if (c.df2_blob) {
+    if (df2_ckpt_pool.size() < DF2_CKPT_POOL_MAX) df2_ckpt_pool.push_back(c.df2_blob);
+    else df2_ckpt_drop.push_back(c.df2_blob);
+    c.df2_blob = nil;
+  }
+}
+
+// The pcache worker can recycle checkpoints. Only the scheduler touches the residency set.
+void Model::drain_df2_ckpt_drop() {
+  if (df2_ckpt_drop.empty()) return;
+  sync_copies();
+  if (mtl4 && mtl4->enabled) mtl4->remove_unwired_buffers(df2_ckpt_drop);
+  df2_ckpt_drop.clear();
 }
 
 // A pooled blob, or a new one; new ones join the queue's (unwired) residency set, which MTL4 needs for any buffer
@@ -2003,6 +2029,27 @@ static id<MTLBuffer> ckpt_blob(Model& m) {
   id<MTLBuffer> b = m.C.buf(m.ckpt_bytes());
   if (m.mtl4 && m.mtl4->enabled) m.mtl4->add_unwired_buffers({b});
   return b;
+}
+
+static id<MTLBuffer> df2_ckpt_blob(Model& m) {
+  if (!m.df2_ckpt_pool.empty()) {
+    id<MTLBuffer> b = m.df2_ckpt_pool.back();
+    m.df2_ckpt_pool.pop_back();
+    return b;
+  }
+  id<MTLBuffer> b = m.C.buf(m.df2_ckpt_bytes());
+  if (m.mtl4 && m.mtl4->enabled) m.mtl4->add_unwired_buffers({b});
+  return b;
+}
+
+static void append_df2_copies(Model& m, std::vector<dankattn::BlitCopy>& v, id<MTLBuffer> blob, bool to_blob) {
+  const size_t n = m.df2_ring_bytes();
+  size_t off = 0;
+  for (uint32_t l = 0; l < m.df2_nL; ++l)
+    for (id<MTLBuffer> b : {m.df2_L[l].k_cache, m.df2_L[l].v_cache}) {
+      v.push_back(to_blob ? dankattn::BlitCopy{b, 0, blob, off, n} : dankattn::BlitCopy{blob, off, b, 0, n});
+      off += n;
+    }
 }
 
 static std::vector<dankattn::BlitCopy> ckpt_copies(Model& m, id<MTLBuffer> blob, bool to_blob) {
@@ -2026,7 +2073,13 @@ void Model::save_ckpt() {
   c.conv_par = conv_par;
   c.ple_par = ple_par;
   c.blob = ckpt_blob(*this);
-  state_copy(ckpt_copies(*this, c.blob, true), false);
+  auto cps = ckpt_copies(*this, c.blob, true);
+  const bool save_df2 = has_df2 && dankattn::qwen_pf::ring_complete(pos, df2_ctx_pos, df2_valid_len, df2_window);
+  if (save_df2) {
+    c.df2_blob = df2_ckpt_blob(*this);
+    append_df2_copies(*this, cps, c.df2_blob, true);
+  }
+  state_copy(cps, false);
   for (size_t bp : branch_pts)
     if (c.pos <= bp && bp < size_t(c.pos) + CKPT) c.pinned = ++pin_tick;
   ckpts.push_back(c);
@@ -2034,14 +2087,18 @@ void Model::save_ckpt() {
   std::vector<Checkpoint> kept;
   for (size_t i = 0; i < ckpts.size(); i++) {
     if (i + ckpt_keep >= ckpts.size() || ckpts[i].pos % ckpt_far == 0 || ckpts[i].pinned) kept.push_back(ckpts[i]);
-    else ckpt_pool.push_back(ckpts[i].blob);
+    else recycle_ckpt(ckpts[i]);
   }
   ckpts.swap(kept);
+  drain_df2_ckpt_drop();
 }
 
 bool Model::restore_ckpt(size_t common) {
-  while (!ckpts.empty() && ckpts.back().pos > common) { ckpt_pool.push_back(ckpts.back().blob); ckpts.pop_back(); }
-  if (ckpts.empty()) return false;
+  while (!ckpts.empty() && ckpts.back().pos > common) { recycle_ckpt(ckpts.back()); ckpts.pop_back(); }
+  if (ckpts.empty()) {
+    drain_df2_ckpt_drop();
+    return false;
+  }
   // a request branched from this checkpoint: the next branch (another conversation on the same
   // system prompt) will most likely want it too, so it is exempt from the retention policy.
   // At most ckpt_pins stay pinned; the least recently used pin is released.
@@ -2053,12 +2110,24 @@ bool Model::restore_ckpt(size_t common) {
     if (np > ckpt_pins) ckpts[oldest].pinned = 0;
   }
   const Checkpoint& c = ckpts.back();
-  state_copy(ckpt_copies(*this, c.blob, false), true);
+  auto cps = ckpt_copies(*this, c.blob, false);
+  const bool restore_df2 = has_df2 && c.df2_blob != nil;
+  if (restore_df2) append_df2_copies(*this, cps, c.df2_blob, false);
+  state_copy(cps, true);
+  drain_df2_ckpt_drop();
   pos = c.pos;
   conv_par = c.conv_par;
   ple_par = c.ple_par;
   history.resize(pos);
   lk.clear_all();
+  if (has_df2) {
+    const bool survived = restore_df2 ||
+        (df2_synced && dankattn::qwen_pf::ring_survives(df2_ctx_pos, pos, df2_cap));
+    df2_synced = survived;
+    df2_ctx_pos = pos;
+    df2_valid_len = survived ? std::min(pos, df2_cap) : 0;
+    df2_lane_pos = UINT32_MAX;
+  }
   return true;
 }
 
@@ -2086,7 +2155,7 @@ void Model::kv_copy(id<MTLBlitCommandEncoder> bl, const Layer& s, uint32_t scap,
   for (auto [a, b] : {std::pair{s.Kc, d.Kc}, {s.Vc, d.Vc}}) {
     if (!kv8) { [bl copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:P * nkv * hd * 2]; continue; }
     [bl copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:P * nkv * hd];
-    [bl copyFromBuffer:a sourceOffset:size_t(scap) * nkv * hd toBuffer:b destinationOffset:size_t(cap) * nkv * hd
+    [bl copyFromBuffer:a sourceOffset:size_t(scap) * nkv * hd toBuffer:b destinationOffset:kv_data(kv_cap)
                   size:P * nkv * (hd / 32) * 2];
   }
 }
@@ -2094,10 +2163,11 @@ void Model::kv_copy(id<MTLBlitCommandEncoder> bl, const Layer& s, uint32_t scap,
 void Model::fork_from(const Model& src) {
   sync_copies();
   if (src.pos > cap || src.L.size() != L.size()) mtl::die("fork_from: source does not fit this slot");
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  for (auto& c : ckpts) recycle_ckpt(c);
   ckpts.clear();
   branch_pts.clear();
   const size_t P = src.pos;
+  ensure_kv_cap(P);
   id<MTLCommandBuffer> cb = [C.q commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   auto cp = [&](id<MTLBuffer> a, id<MTLBuffer> b, size_t n) {
@@ -2107,7 +2177,7 @@ void Model::fork_from(const Model& src) {
     const Layer& s = src.L[li];
     Layer& d = L[li];
     if (d.attn) {  // [pos][...] caches: the rows below P; block keys of the blocks complete at P
-      kv_copy(bl, s, src.cap, d, P);
+      kv_copy(bl, s, src.kv_cap, d, P);
       cp(s.rawk, d.rawk, P * ihd * 2);
       cp(s.bk, d.bk, (P / ratio) * ihd * 4);
     }
@@ -2117,7 +2187,7 @@ void Model::fork_from(const Model& src) {
   cp(src.h_last_row, h_last_row, size_t(H) * HC * 4);
   const bool copy_mtp = has_mtp && mtp.attn && src.mtp_synced;
   if (copy_mtp) {
-    kv_copy(bl, src.mtp, src.cap, mtp, P);
+    kv_copy(bl, src.mtp, src.kv_cap, mtp, P);
     cp(src.mtp.rawk, mtp.rawk, P * ihd * 2);
     cp(src.mtp.bk, mtp.bk, (P / ratio) * ihd * 4);
   }
@@ -2131,6 +2201,7 @@ void Model::fork_from(const Model& src) {
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
+  drain_df2_ckpt_drop();
   pos = src.pos;
   conv_par = src.conv_par;
   ple_par = src.ple_par;
@@ -2142,6 +2213,7 @@ void Model::fork_from(const Model& src) {
   mtp_pos = copy_mtp ? src.mtp_pos : 0;
   df2_synced = copy_df2;
   df2_ctx_pos = copy_df2 ? src.df2_ctx_pos : 0;
+  df2_valid_len = copy_df2 ? std::min(src.df2_ctx_pos, df2_cap) : 0;
   df2_lane_pos = UINT32_MAX;
   mtp_lane_origin = 0;
 }
@@ -2279,7 +2351,7 @@ bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* 
           ok = ok && wr(base, P * nkv * hd * 2u);
         } else {
           ok = ok && wr(base, P * nkv * hd);
-          ok = ok && wr(base + size_t(cap) * nkv * hd, P * nkv * (hd / 32u) * 2u);
+          ok = ok && wr(base + kv_data(kv_cap), P * nkv * (hd / 32u) * 2u);
         }
       }
       if (l.rawk) ok = ok && wr(l.rawk.contents, P * ihd * 2u);
@@ -2307,17 +2379,19 @@ bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* 
 
 bool Model::load_prefix(const std::string& path, double* out_ms) {
   sync_copies();
-  return load_prefix_synced(path, out_ms);
+  const bool loaded = load_prefix_synced(path, out_ms);
+  drain_df2_ckpt_drop();
+  return loaded;
 }
 
-bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
+bool Model::load_prefix_synced(const std::string& path, double* out_ms, bool allow_growth) {
   const auto t0 = std::chrono::steady_clock::now();
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
       hdr.version != Q4_PCACHE_VERSION || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap ||
-      hdr.pos > loan_limit ||
+      hdr.pos > loan_limit || (!allow_growth && hdr.pos > kv_cap) ||
       hdr.conv_par > 1 || hdr.ple_par > 1 ||
       (hdr.flags & ~Q4PC_DF2) || ((hdr.flags & Q4PC_DF2) && !has_df2)) {
     fclose(f);
@@ -2337,6 +2411,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
     return true;
   };
   const size_t P = hdr.pos;
+  ensure_kv_cap(P);
   bool ok = true;
   for (auto& l : L) {
     if (!ok) break;
@@ -2347,7 +2422,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
           ok = ok && rdb(base, P * nkv * hd * 2u);
         } else {
           ok = ok && rdb(base, P * nkv * hd);
-          ok = ok && rdb(base + size_t(cap) * nkv * hd, P * nkv * (hd / 32u) * 2u);
+          ok = ok && rdb(base + kv_data(kv_cap), P * nkv * (hd / 32u) * 2u);
         }
       }
       if (l.rawk) ok = ok && rdb(l.rawk.contents, P * ihd * 2u);
@@ -2379,7 +2454,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
     std::vector<Checkpoint> kept;
     for (auto& c : ckpts) {
       if (c.pos <= common) kept.push_back(c);
-      else ckpt_pool.push_back(c.blob);
+      else recycle_ckpt(c);
     }
     ckpts.swap(kept);
   }
@@ -2394,9 +2469,29 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
   mtp_synced = false;  // the MTP head is not saved: with DFlash2 the slot path does not use it
   mtp_pos = 0;
   df2_ctx_pos = ring_pos;
+  df2_valid_len = with_df2 ? std::min(ring_pos, df2_cap) : 0;
   df2_synced = with_df2;
+  df2_lane_pos = UINT32_MAX;
   if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return true;
+}
+
+size_t Model::draft_checkpoint(size_t common, size_t feed_end) const {
+  size_t p = 0;
+  for (const auto& c : ckpts)
+    if (c.pos <= common && c.pos <= pos && dankattn::qwen_pf::ckpt_df2_usable(
+            c.pos, c.df2_blob != nil, uint32_t(feed_end), df2_window, df2_synced, df2_ctx_pos, df2_cap))
+      p = std::max<size_t>(p, c.pos);
+  return p;
+}
+
+size_t Model::fork_draft_checkpoint(size_t common, size_t limit, size_t feed_end) const {
+  size_t p = 0;
+  for (const auto& c : ckpts)
+    if (c.pos <= common && c.pos <= pos && dankattn::qwen_pf::fork_ckpt_df2_usable(
+            c.pos, c.df2_blob != nil, uint32_t(limit), uint32_t(feed_end)))
+      p = std::max<size_t>(p, c.pos);
+  return p;
 }
 
 size_t Model::ckpt_below(size_t common) const {
@@ -2405,7 +2500,30 @@ size_t Model::ckpt_below(size_t common) const {
   return p;
 }
 
-size_t Model::fork_prefix(Model& src, size_t common) {
+// Both fork paths clear the destination's checkpoints. Keep the last
+// matching one for edits that cannot borrow again (e.g. logprob requests).
+// The two conversations can recycle their checkpoint buffers independently.
+void Model::keep_fork_checkpoint(Model& src) {
+  if (!ckpts.empty() || &src == this) return;
+  for (auto it = src.ckpts.rbegin(); it != src.ckpts.rend(); ++it) {
+    if (it->pos > pos) continue;
+    src.sync_copies();
+    Checkpoint c = *it;
+    c.pinned = 0;
+    c.blob = ckpt_blob(*this);
+    c.df2_blob = nil;
+    std::vector<dankattn::BlitCopy> cps{{it->blob, 0, c.blob, 0, ckpt_bytes()}};
+    if (has_df2 && src.has_df2 && it->df2_blob && df2_ckpt_bytes() == src.df2_ckpt_bytes()) {
+      c.df2_blob = df2_ckpt_blob(*this);
+      cps.push_back({it->df2_blob, 0, c.df2_blob, 0, df2_ckpt_bytes()});
+    }
+    state_copy(cps, true);
+    ckpts.push_back(c);
+    break;
+  }
+}
+
+size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
   sync_copies();
   if (&src == this || src.L.size() != L.size()) return 0;
   const Checkpoint* ck = nullptr;
@@ -2421,10 +2539,11 @@ size_t Model::fork_prefix(Model& src, size_t common) {
       if (src.ckpts[i].pinned) { if (!np || src.ckpts[i].pinned < src.ckpts[oldest].pinned) oldest = i; np++; }
     if (np > src.ckpt_pins && &src.ckpts[oldest] != ck) src.ckpts[oldest].pinned = 0;
   }
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  for (auto& c : ckpts) recycle_ckpt(c);
   ckpts.clear();
   branch_pts.clear();
   const size_t P = ck->pos;
+  ensure_kv_cap(P);
   id<MTLCommandBuffer> cb = [C.q commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   auto cp = [&](id<MTLBuffer> a, size_t ao, id<MTLBuffer> b, size_t n) {
@@ -2435,7 +2554,7 @@ size_t Model::fork_prefix(Model& src, size_t common) {
     const Layer& s = src.L[li];
     Layer& d = L[li];
     if (d.attn) {  // positional caches: the source's rows below P are final
-      kv_copy(bl, s, src.cap, d, P);
+      kv_copy(bl, s, src.kv_cap, d, P);
       cp(s.rawk, 0, d.rawk, P * ihd * 2);
       cp(s.bk, 0, d.bk, (P / ratio) * ihd * 4);
     }
@@ -2443,14 +2562,24 @@ size_t Model::fork_prefix(Model& src, size_t common) {
       if (a) { cp(ck->blob, off, b, a.length); off += a.length; }
   }
   cp(ck->blob, off, h_last_row, size_t(H) * HC * 4);
+  const bool restore_df2 = copy_df2 && has_df2 && src.has_df2 && ck->df2_blob != nil &&
+                           df2_nL == src.df2_nL && df2_ring_bytes() == src.df2_ring_bytes();
+  if (restore_df2) {
+    const size_t n = df2_ring_bytes();
+    for (uint32_t l = 0; l < df2_nL; ++l) {
+      cp(ck->df2_blob, size_t(l) * 2 * n, df2_L[l].k_cache, n);
+      cp(ck->df2_blob, (size_t(l) * 2 + 1) * n, df2_L[l].v_cache, n);
+    }
+  }
   if (has_mtp && mtp.attn) {  // draft-head cache, valid where the source fed with its MTP pass
-    kv_copy(bl, src.mtp, src.cap, mtp, P);
+    kv_copy(bl, src.mtp, src.kv_cap, mtp, P);
     cp(src.mtp.rawk, 0, mtp.rawk, P * ihd * 2);
     cp(src.mtp.bk, 0, mtp.bk, (P / ratio) * ihd * 4);
   }
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
+  drain_df2_ckpt_drop();
   pos = uint32_t(P);
   conv_par = ck->conv_par;
   ple_par = ck->ple_par;
@@ -2461,10 +2590,9 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   lk.clear_all();
   mtp_synced = false;
   mtp_pos = 0;
-  // The checkpoint has no DF2 taps. Start new writes at P, but the
-  // recipient's old ring and any pending proposal belong to another history.
-  df2_synced = false;
+  df2_synced = restore_df2;
   df2_ctx_pos = pos;
+  df2_valid_len = restore_df2 ? std::min(pos, df2_cap) : 0;
   df2_lane_pos = UINT32_MAX;
   return P;
 }
@@ -2539,7 +2667,10 @@ void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0, id<
     }
     [e dispatchThreadgroups:MTLSizeMake(n_commit, df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
   }
-  if (!gpu_acc) df2_ctx_pos += n_commit;
+  if (!gpu_acc) {
+    df2_ctx_pos += n_commit;
+    df2_valid_len = dankattn::qwen_pf::advance_valid(df2_valid_len, n_commit, df2_cap);
+  }
 }
 
 void Model::df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms) {
@@ -2648,7 +2779,10 @@ void Model::encode_df2_commit_lanes(Rec& rc, const std::vector<Model*>& L, const
       [e dispatchThreadgroups:MTLSizeMake(n[i], df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
     }
   }
-  for (size_t i = 0; i < L.size(); i++) L[i]->df2_ctx_pos += n[i];
+  for (size_t i = 0; i < L.size(); i++) {
+    L[i]->df2_ctx_pos += n[i];
+    L[i]->df2_valid_len = dankattn::qwen_pf::advance_valid(L[i]->df2_valid_len, n[i], L[i]->df2_cap);
+  }
 }
 
 void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc,
@@ -3059,6 +3193,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
           if (st) st->prefill_ms += ms;
         } else {
           df2_ctx_pos += uint32_t(c.size());
+          df2_valid_len = 0;
         }
       } else {
         for (uint32_t r = 0; r < c.size(); r += MP / HC) {
@@ -3075,6 +3210,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
         }
       }
     }
+    if (!with_mtp && has_df2) df2_valid_len = 0;
     i += c.size();
     if (pos % CKPT == 0) save_ckpt();
   }
@@ -3131,7 +3267,7 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
 // extends it, else starts over. Greedy; emits through cb (return false to stop).
 // With spec, block-4 MTP speculation; the emitted tokens are identical either way.
 uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
-                         const std::function<bool(uint32_t)>& cb, SpecStats* st) {
+                         const std::function<bool(uint32_t)>& cb, SpecStats* st, bool refill_df2) {
   spec = spec && (has_mtp || has_df2);
   ExactHook* const xh = exact_hook;
   if (xh && !(spec && has_df2)) mtl::die("generate: exact speculation needs DFlash2");
@@ -3145,9 +3281,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   size_t reuse = 0;
   const size_t vcap = vis_reuse_cap;  // set_vision: an image differs from what this conversation holds
   vis_reuse_cap = SIZE_MAX;
+  // A borrowed text checkpoint can only seed an ordinary, uninterrupted
+  // feed that writes a complete draft window before the first proposal.
+  const bool refill = refill_df2 && has_df2 && spec && !xh && !vspans.empty() &&
+                      pos == history.size() && prompt.size() >= size_t(pos) + df2_window;
   if (prompt.size() > history.size() && history.size() <= vcap && std::equal(history.begin(), history.end(), prompt.begin()) &&
-      (!spec || (has_df2 ? df2_synced : mtp_synced))) {
+      (!spec || refill || (has_df2 ? df2_synced : mtp_synced))) {
     reuse = history.size();
+    if (refill) { df2_ctx_pos = pos; df2_valid_len = 0; }
   } else {
     // longest common prefix; resume from the last recurrent-state checkpoint inside it
     size_t common = 0;
@@ -3157,18 +3298,16 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       branch_pts.push_back(common);
       if (branch_pts.size() > ckpt_pins) branch_pts.erase(branch_pts.begin());
     }
-    if ((!spec || (has_df2 ? df2_synced : mtp_synced)) && restore_ckpt(common)) {
+    // A masked sampling anchor is verified separately and cannot refill the ring here.
+    const size_t feed_end = prompt.size() - size_t(xh && !xh->observe);
+    const size_t resume = spec && has_df2 ? draft_checkpoint(common, feed_end) : common;
+    if ((!spec || has_df2 || mtp_synced) && resume > 0 && restore_ckpt(resume)) {
       reuse = pos;
-      if (spec) {
-        if (has_df2) {
-          df2_ctx_pos = pos;
-        } else {
-          // KV and MTP caches are positional: truncate; redo the MTP pair (H_{pos-1}, x_pos)
-          mtp_pos = pos - 1;
-          auto d = mtp_forward({prompt[pos]}, h_last_row, 0);
-          seed = d.back();
-          copy_mtp_to_seed(0);
-        }
+      if (spec && !has_df2) {
+        mtp_pos = pos - 1;
+        auto d = mtp_forward({prompt[pos]}, h_last_row, 0);
+        seed = d.back();
+        copy_mtp_to_seed(0);
       }
     } else {
       reset();
@@ -3274,6 +3413,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       first = true;
       return;
     }
+    ensure_kv_cap(size_t(mtp_pos) + t_acc.size(), size_t(pos) + a_prev + 1);
     commit(a_prev + 1);
     Rec rs;
     begin(rs, nullptr);
@@ -3533,6 +3673,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       // only where the head is unsure (K = KLO): at high acceptance the fixed deep chain is already
       // right and the estimates only cost rows
       conf = CONF_ON && (CONF_ALL || K == KLO);
+      // The previous verify wrote accepted rows ahead of pos. Preserve
+      // them if the bundled MTP calls cross the allocation boundary.
+      const size_t accepted_end = size_t(pos) + (first ? 0 : a_prev + 1);
+      ensure_kv_cap(size_t(mtp_pos) + (first ? 0 : t_acc.size()) + (K ? K - 1 : 0), accepted_end);
       Rec rc;
       begin(rc, nullptr);
       for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
@@ -3553,6 +3697,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         bool stop_seen = false;
         for (uint32_t i = 0; i < K; i++) { P *= pc(i); stop_seen |= is_stop(dd[i]); }
         while (!stop_seen && P > XTH && K + XN <= KMAX && K + XN + 2 <= VMAX && K + XN <= EMAX) {
+          ensure_kv_cap(size_t(mtp_pos) + XN);
           Rec rx;
           begin(rx, nullptr);
           for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
@@ -3715,6 +3860,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (getenv("DANKATTN_HOSTT") && ++tn % 50 == 0) fprintf(stderr, "host/round: chain %.3f ms, rope %.3f ms, ngram %.3f ms\n", tA / tn, tB / tn, tC / tn);
     t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
     if (!cache_fits(pos + MV)) mtl::die("verify: KV capacity exceeded");
+    ensure_kv_cap(std::min<size_t>(cap, size_t(pos) + std::max(MV, VMAX)));
     static const float TOL_ENV = getenv("DANKATTN_TOL") ? float(atof(getenv("DANKATTN_TOL"))) : 0.0f;
     const float TOL = (tol_off || xh) ? 0.0f : TOL_ENV;
     static const uint32_t dprof_n_chk = getenv("DANKATTN_DPROF") ? uint32_t(atoi(getenv("DANKATTN_DPROF"))) : 0;
@@ -3767,6 +3913,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       const uint32_t* accp = (const uint32_t*)df2_gpu_acc.contents;
       const uint32_t a = accp[0], j = accp[1], nt = accp[2], new_df2_pos = accp[3];
       pos += j;
+      df2_valid_len = dankattn::qwen_pf::advance_valid(
+          df2_valid_len, new_df2_pos >= df2_ctx_pos ? new_df2_pos - df2_ctx_pos : 0, df2_cap);
       df2_ctx_pos = new_df2_pos;
       history.insert(history.end(), pending_toks.begin(), pending_toks.begin() + j);
       if (trace) {
@@ -4072,7 +4220,8 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   for (size_t k = 0; k < lanes.size(); k++) {
     Model* m = lanes[k];
     const uint32_t Ml = uint32_t(toks[k].size());
-    if (Ml == 0 || m->mtp_pos + Ml > m->cap || size_t(VMAX) * (m->cap / ratio) * 4 > scores.length)
+    m->ensure_kv_cap(size_t(m->mtp_pos) + Ml);
+    if (Ml == 0 || size_t(VMAX) * (m->kv_cap / ratio) * 4 > scores.length)
       mtl::die("mtp_lanes: empty lane, insufficient scratch or full");
     jl.push_back({m, M, Ml, m->mtp_pos, int(k)});
     M += Ml;
@@ -4268,6 +4417,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     for (uint32_t k : live_k) {
       if (use2[k] || j >= K[k] || (j == 0 && acc[k].empty())) continue;  // first round: the prefill drafted d[k][0]
       Model& m = *lanes[k];
+      if (SERIAL) m.ensure_kv_cap(size_t(m.mtp_pos) + (j ? 1 : acc[k].size()));
       ml.push_back(&m);
       mt.push_back(j == 0 ? acc[k] : std::vector<uint32_t>{d[k][j - 1]});
       ms.push_back(j == 0 ? std::pair{drv.h_tgt, m.acc_src0} : std::pair{m.seed_h_lane[k], 0u});
