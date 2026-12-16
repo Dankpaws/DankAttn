@@ -90,6 +90,20 @@ def thinking_controls(body: dict) -> tuple[bool | None, str | None, bool | None]
     return enable, effort, preserve
 
 
+def prompt_tools(tools):
+    """Tools as the model sees them. `strict` is a decoding option (qwen4_grammar reads it from the request), not
+    part of the function signature, so it is left out of the prompt: a strict tool renders exactly like the same
+    tool without it. The request's own tool dicts are not modified."""
+    if not isinstance(tools, list):
+        return tools
+
+    def drop(d):
+        return {k: v for k, v in d.items() if k != "strict"} if isinstance(d, dict) else d
+
+    return [drop({**t, "function": drop(t["function"])}) if isinstance(t, dict) and "function" in t else drop(t)
+            for t in tools]
+
+
 class Qwen4Prompt:
     def __init__(self, tokenizer_json: str):
         self.tok = SegmentTokenizer(tokenizer_json)
@@ -102,7 +116,7 @@ class Qwen4Prompt:
         reordering), so media extraction stays aligned with emitted <|image_pad|> placeholders."""
         enable, effort, preserve = thinking_controls(body)
         msgs = normalize_messages(body, keep_vision=keep_vision)
-        tools, _, _, _ = effective_tools(body)
+        tools = prompt_tools(effective_tools(body)[0])
         try:
             norm_msgs = self.enc.normalize_messages(msgs, preserve_thinking=preserve)
             segs = self.enc.encode(norm_msgs, tools, add_generation_prompt=True, enable_thinking=enable,
