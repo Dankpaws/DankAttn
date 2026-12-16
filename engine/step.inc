@@ -163,7 +163,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   } else {
     mm(rc, "mm.in", l.in, xf, yin, M, 0, 0, 0, nil, 0, 1.0f, input_barrier);
     if (!jl.empty() && lane_batch) encode_attn_lanes_b(rc, l, li); else if (!jl.empty()) encode_attn_lanes(rc, l, li); else {
-    AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, 0, kv8};
+    AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, kv_cap, budget, 0, kv8};
     e = rc.op("attn_prep");
     [e setComputePipelineState:k_attn_prep];
     [e setBuffer:yin offset:0 atIndex:0];
@@ -226,7 +226,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
             [e setBuffer:qmt_c offset:0 atIndex:2];
             [e setBuffer:sel offset:0 atIndex:3];
             [e setBuffer:nsel offset:0 atIndex:4];
-            [e setBytes:&aa length:sizeof aa atIndex:5];
+            [e setBytes:&sa length:sizeof sa atIndex:5];
             [e setBytes:&qa length:sizeof qa atIndex:6];
             [e dispatchThreadgroups:MTLSizeMake((maxnb + QMT_CH - 1) / QMT_CH, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
           }
@@ -1044,7 +1044,8 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: invalid row count for this mode");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
-  if (!cache_fits(pos + M)) mtl::die("forward: KV capacity exceeded");
+  if (!cache_fits(size_t(pos) + M)) mtl::die("forward: KV capacity exceeded");
+  ensure_kv_cap(size_t(pos) + M);
   memcpy(ids.contents, toks.data(), M * 4);
   const uint32_t p0 = pos;
   nsel = nsel_trunk;
@@ -1125,6 +1126,7 @@ uint32_t Model::plain_decode(uint32_t x, uint32_t count, const std::function<boo
       if (!cb(x) || ++n == count) break;
       yield = on_round_yield && (!has_yield_work || has_yield_work());
     } else {
+      ensure_kv_cap(size_t(pos) + batch);
       nsel = nsel_trunk;
       vis_rows = 0;
       memcpy(ids.contents, &x, sizeof x);
@@ -1722,8 +1724,10 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes_impl(const std::vector<L
       mtl::die("forward_lanes: empty lane, insufficient scratch or full");
     if constexpr (branches)
       jl.push_back({this, M, Ml, m->pos, int(k), m->L.data(), m->cap, m->conv_par, m->ple_par});
-    else
+    else {
+      m->ensure_kv_cap(size_t(m->pos) + Ml);
       jl.push_back({m, M, Ml, m->pos, int(k)});
+    }
     M += Ml;
   }
   if (M > VMAX) mtl::die("forward_lanes: more than VMAX rows");
@@ -1957,6 +1961,7 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
 std::vector<uint32_t> Model::mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
                                          double* gpu_ms) {
   const uint32_t M = uint32_t(toks.size());
+  ensure_kv_cap(size_t(mtp_pos) + M);
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
   Rec rc;
   begin(rc, mtp_profile);
@@ -2086,7 +2091,7 @@ void Model::kv_copy(id<MTLBlitCommandEncoder> bl, const Layer& s, uint32_t scap,
   for (auto [a, b] : {std::pair{s.Kc, d.Kc}, {s.Vc, d.Vc}}) {
     if (!kv8) { [bl copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:P * nkv * hd * 2]; continue; }
     [bl copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:P * nkv * hd];
-    [bl copyFromBuffer:a sourceOffset:size_t(scap) * nkv * hd toBuffer:b destinationOffset:size_t(cap) * nkv * hd
+    [bl copyFromBuffer:a sourceOffset:size_t(scap) * nkv * hd toBuffer:b destinationOffset:kv_data(kv_cap)
                   size:P * nkv * (hd / 32) * 2];
   }
 }
@@ -2098,6 +2103,7 @@ void Model::fork_from(const Model& src) {
   ckpts.clear();
   branch_pts.clear();
   const size_t P = src.pos;
+  ensure_kv_cap(P);
   id<MTLCommandBuffer> cb = [C.q commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   auto cp = [&](id<MTLBuffer> a, id<MTLBuffer> b, size_t n) {
@@ -2107,7 +2113,7 @@ void Model::fork_from(const Model& src) {
     const Layer& s = src.L[li];
     Layer& d = L[li];
     if (d.attn) {  // [pos][...] caches: the rows below P; block keys of the blocks complete at P
-      kv_copy(bl, s, src.cap, d, P);
+      kv_copy(bl, s, src.kv_cap, d, P);
       cp(s.rawk, d.rawk, P * ihd * 2);
       cp(s.bk, d.bk, (P / ratio) * ihd * 4);
     }
@@ -2117,7 +2123,7 @@ void Model::fork_from(const Model& src) {
   cp(src.h_last_row, h_last_row, size_t(H) * HC * 4);
   const bool copy_mtp = has_mtp && mtp.attn && src.mtp_synced;
   if (copy_mtp) {
-    kv_copy(bl, src.mtp, src.cap, mtp, P);
+    kv_copy(bl, src.mtp, src.kv_cap, mtp, P);
     cp(src.mtp.rawk, mtp.rawk, P * ihd * 2);
     cp(src.mtp.bk, mtp.bk, (P / ratio) * ihd * 4);
   }
@@ -2279,7 +2285,7 @@ bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* 
           ok = ok && wr(base, P * nkv * hd * 2u);
         } else {
           ok = ok && wr(base, P * nkv * hd);
-          ok = ok && wr(base + size_t(cap) * nkv * hd, P * nkv * (hd / 32u) * 2u);
+          ok = ok && wr(base + kv_data(kv_cap), P * nkv * (hd / 32u) * 2u);
         }
       }
       if (l.rawk) ok = ok && wr(l.rawk.contents, P * ihd * 2u);
@@ -2310,14 +2316,14 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
   return load_prefix_synced(path, out_ms);
 }
 
-bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
+bool Model::load_prefix_synced(const std::string& path, double* out_ms, bool allow_growth) {
   const auto t0 = std::chrono::steady_clock::now();
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
       hdr.version != Q4_PCACHE_VERSION || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap ||
-      hdr.pos > loan_limit ||
+      hdr.pos > loan_limit || (!allow_growth && hdr.pos > kv_cap) ||
       hdr.conv_par > 1 || hdr.ple_par > 1 ||
       (hdr.flags & ~Q4PC_DF2) || ((hdr.flags & Q4PC_DF2) && !has_df2)) {
     fclose(f);
@@ -2337,6 +2343,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
     return true;
   };
   const size_t P = hdr.pos;
+  ensure_kv_cap(P);
   bool ok = true;
   for (auto& l : L) {
     if (!ok) break;
@@ -2347,7 +2354,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
           ok = ok && rdb(base, P * nkv * hd * 2u);
         } else {
           ok = ok && rdb(base, P * nkv * hd);
-          ok = ok && rdb(base + size_t(cap) * nkv * hd, P * nkv * (hd / 32u) * 2u);
+          ok = ok && rdb(base + kv_data(kv_cap), P * nkv * (hd / 32u) * 2u);
         }
       }
       if (l.rawk) ok = ok && rdb(l.rawk.contents, P * ihd * 2u);
@@ -2425,6 +2432,7 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   ckpts.clear();
   branch_pts.clear();
   const size_t P = ck->pos;
+  ensure_kv_cap(P);
   id<MTLCommandBuffer> cb = [C.q commandBuffer];
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   auto cp = [&](id<MTLBuffer> a, size_t ao, id<MTLBuffer> b, size_t n) {
@@ -2435,7 +2443,7 @@ size_t Model::fork_prefix(Model& src, size_t common) {
     const Layer& s = src.L[li];
     Layer& d = L[li];
     if (d.attn) {  // positional caches: the source's rows below P are final
-      kv_copy(bl, s, src.cap, d, P);
+      kv_copy(bl, s, src.kv_cap, d, P);
       cp(s.rawk, 0, d.rawk, P * ihd * 2);
       cp(s.bk, 0, d.bk, (P / ratio) * ihd * 4);
     }
@@ -2444,7 +2452,7 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   }
   cp(ck->blob, off, h_last_row, size_t(H) * HC * 4);
   if (has_mtp && mtp.attn) {  // draft-head cache, valid where the source fed with its MTP pass
-    kv_copy(bl, src.mtp, src.cap, mtp, P);
+    kv_copy(bl, src.mtp, src.kv_cap, mtp, P);
     cp(src.mtp.rawk, 0, mtp.rawk, P * ihd * 2);
     cp(src.mtp.bk, 0, mtp.bk, (P / ratio) * ihd * 4);
   }
@@ -3274,6 +3282,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       first = true;
       return;
     }
+    ensure_kv_cap(size_t(mtp_pos) + t_acc.size(), size_t(pos) + a_prev + 1);
     commit(a_prev + 1);
     Rec rs;
     begin(rs, nullptr);
@@ -3533,6 +3542,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       // only where the head is unsure (K = KLO): at high acceptance the fixed deep chain is already
       // right and the estimates only cost rows
       conf = CONF_ON && (CONF_ALL || K == KLO);
+      // The previous verify wrote accepted rows ahead of pos. Preserve
+      // them if the bundled MTP calls cross the allocation boundary.
+      const size_t accepted_end = size_t(pos) + (first ? 0 : a_prev + 1);
+      ensure_kv_cap(size_t(mtp_pos) + (first ? 0 : t_acc.size()) + (K ? K - 1 : 0), accepted_end);
       Rec rc;
       begin(rc, nullptr);
       for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
@@ -3553,6 +3566,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         bool stop_seen = false;
         for (uint32_t i = 0; i < K; i++) { P *= pc(i); stop_seen |= is_stop(dd[i]); }
         while (!stop_seen && P > XTH && K + XN <= KMAX && K + XN + 2 <= VMAX && K + XN <= EMAX) {
+          ensure_kv_cap(size_t(mtp_pos) + XN);
           Rec rx;
           begin(rx, nullptr);
           for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
@@ -3715,6 +3729,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (getenv("DANKATTN_HOSTT") && ++tn % 50 == 0) fprintf(stderr, "host/round: chain %.3f ms, rope %.3f ms, ngram %.3f ms\n", tA / tn, tB / tn, tC / tn);
     t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
     if (!cache_fits(pos + MV)) mtl::die("verify: KV capacity exceeded");
+    ensure_kv_cap(std::min<size_t>(cap, size_t(pos) + std::max(MV, VMAX)));
     static const float TOL_ENV = getenv("DANKATTN_TOL") ? float(atof(getenv("DANKATTN_TOL"))) : 0.0f;
     const float TOL = (tol_off || xh) ? 0.0f : TOL_ENV;
     static const uint32_t dprof_n_chk = getenv("DANKATTN_DPROF") ? uint32_t(atoi(getenv("DANKATTN_DPROF"))) : 0;
@@ -4072,7 +4087,8 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   for (size_t k = 0; k < lanes.size(); k++) {
     Model* m = lanes[k];
     const uint32_t Ml = uint32_t(toks[k].size());
-    if (Ml == 0 || m->mtp_pos + Ml > m->cap || size_t(VMAX) * (m->cap / ratio) * 4 > scores.length)
+    m->ensure_kv_cap(size_t(m->mtp_pos) + Ml);
+    if (Ml == 0 || size_t(VMAX) * (m->kv_cap / ratio) * 4 > scores.length)
       mtl::die("mtp_lanes: empty lane, insufficient scratch or full");
     jl.push_back({m, M, Ml, m->mtp_pos, int(k)});
     M += Ml;
@@ -4268,6 +4284,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
     for (uint32_t k : live_k) {
       if (use2[k] || j >= K[k] || (j == 0 && acc[k].empty())) continue;  // first round: the prefill drafted d[k][0]
       Model& m = *lanes[k];
+      if (SERIAL) m.ensure_kv_cap(size_t(m.mtp_pos) + (j ? 1 : acc[k].size()));
       ml.push_back(&m);
       mt.push_back(j == 0 ? acc[k] : std::vector<uint32_t>{d[k][j - 1]});
       ms.push_back(j == 0 ? std::pair{drv.h_tgt, m.acc_src0} : std::pair{m.seed_h_lane[k], 0u});

@@ -573,6 +573,10 @@ struct Mtl4Runtime {
     if (enabled && q4 && rs) [q4 addResidencySet:rs];
   }
 
+  void remove_residency_set(id<MTLResidencySet> rs) {
+    if (enabled && q4 && rs) [q4 removeResidencySet:rs];
+  }
+
   void add_buffers(const std::vector<id<MTLBuffer>>& bufs) {
     if (!enabled || !own_rs || bufs.empty()) return;
     for (id<MTLBuffer> b : bufs) if (b) [own_rs addAllocation:b];

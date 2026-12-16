@@ -225,6 +225,7 @@ struct Model {
   id<MTLComputePipelineState> k_copy, k_rms_frag, k_mtp_fuse, k_route_rows, k_plan_tiles, k_gather, k_comb_tiles;
   bool fused_layout = false, attn_mma = false;
   bool kv8 = kv8_default();  // K/V caches as int8 + half scale per 32 dims (attn.metal kv8_scales)
+  size_t kv_data(size_t rows) const { return rows * nkv * hd; }
   size_t kv_bytes(size_t ntok) const { return kv8 ? ntok * nkv * hd + ntok * nkv * (hd / 32) * 2 : ntok * nkv * hd * 2; }
   // blit src's K/V cache rows [0, P) into dst (caps may differ: kv8 scales sit after cap rows)
   void kv_copy(id<MTLBlitCommandEncoder> bl, const struct Layer& s, uint32_t scap, struct Layer& d, size_t P) const;
@@ -484,12 +485,20 @@ struct Model {
                                  std::vector<uint32_t>& out_toks, size_t* out_bytes = nullptr) const;
   // The scheduler waits for shared Metal copies before dispatching file I/O.
   bool save_prefix_synced(const std::string& path, double* ms, size_t* bytes);
-  bool load_prefix_synced(const std::string& path, double* ms);
+  bool load_prefix_synced(const std::string& path, double* ms, bool allow_growth = true);
   bool save_prefix(const std::string& path, double* out_ms = nullptr, size_t* out_bytes = nullptr);
   bool load_prefix(const std::string& path, double* out_ms = nullptr);
+  id<MTLResidencySet> kv_rs = nil;
+  dankattn::ResidencyKeeper kv_residency;
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
-  uint32_t cap = 0;        // KV capacity (tokens)
+  uint32_t cap = 0;        // logical context limit
+  uint32_t kv_cap = 0;     // allocated rows and K/V scale stride
+  bool lazy_kv = false;
+  void ensure_kv_cap(size_t needed_end, size_t live_hint = 0);
+  void allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live = 0);
+  void attach_kv(id<MTLResidencySet> rs);
+  void detach_kv();
   uint32_t pos = 0;        // tokens already in the cache
   uint32_t conv_par = 0, ple_par = 0;
   std::vector<uint32_t> history;  // all tokens fed so far (for PLE n-grams)
@@ -521,6 +530,7 @@ struct Model {
 
   // share: another Model on the same pack whose device, pipelines and (read-only) weight buffers
   // this one reuses; it then only owns its own conversation state
+  ~Model() { detach_kv(); }
   Model(const std::string& pack_dir, uint32_t capacity, const Model* share = nullptr, bool pool_storage = false);
   // Only the main pool slot can own placement heaps. Loaned views keep the
   // original K/V scale stride in this slot, so cap itself never shrinks.
@@ -554,7 +564,7 @@ struct Model {
     Model* m; uint32_t row0, M, p0; int slot;
     // Branch lanes use the driver for positions and their own state below.
     Layer* layers = m->L.data();
-    uint32_t cap = m->cap, conv_par = m->conv_par, ple_par = m->ple_par;
+    uint32_t cap = m->kv_cap, conv_par = m->conv_par, ple_par = m->ple_par;
   };
   std::vector<LaneRef> jl;  // non-empty while a joint step is being encoded
   std::vector<std::vector<uint32_t>> forward_lanes(const std::vector<Model*>& lanes,

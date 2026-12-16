@@ -336,6 +336,8 @@ struct BranchPool {
   void fork(const Source& src, Slot& dst) {
     set_position(src, dst);
     const size_t p = src.pos;
+    uint32_t src_cap = src.cap;
+    if constexpr (std::is_same_v<Source, qwen::Model>) src_cap = src.kv_cap;
     auto cp = [&](id<MTLBuffer> a, id<MTLBuffer> b, size_t size, size_t offset = 0) {
       if (size) copies.push_back({a, offset, b, offset, size});
     };
@@ -349,7 +351,7 @@ struct BranchPool {
       if (!model.kv8) return cp(a, b, model.kv_bytes(p));
       auto kv_data = [&](size_t n) { return n * model.nkv * model.hd; };
       cp(a, b, kv_data(p));
-      copies.push_back({a, kv_data(src.cap), b, kv_data(dst.cap), model.kv_bytes(p) - kv_data(p)});
+      copies.push_back({a, kv_data(src_cap), b, kv_data(dst.cap), model.kv_bytes(p) - kv_data(p)});
     };
     for (size_t i = 0; i < src.L.size(); ++i) {
       const auto& s = src.L[i];
@@ -402,7 +404,7 @@ struct BranchPool {
   // children in one batch, without allocating a slot per seed up front.
   int root(uint32_t max_branches) {
     if (!max_branches || max_branches > limit || max_branches - 1 > storage.slots.size() ||
-        model.cap != cap || !model.cache_fits(cap)) return -1;
+        model.kv_cap != cap || !model.cache_fits(cap)) return -1;
     borrowed = std::make_unique<Slot>();
     borrowed->cap = cap;
     set_position(model, *borrowed);
