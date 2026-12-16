@@ -500,6 +500,29 @@ class EngineProc:
         if self.idle_unload_s > 0:
             threading.Thread(target=self._idle_watchdog, daemon=True).start()
 
+    # Guarded by streams_lock. Allocate the per-engine set on first admission.
+    _foreground_rids = None
+    _foreground_active = 0
+
+    def foreground_active(self) -> int:
+        with self.streams_lock:
+            return self._foreground_active
+
+    async def wait_foreground_idle(self, timeout_s: float = 0.25) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while self.foreground_active():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.01, remaining))
+        return True
+
+    def _release_foreground_locked(self, rid):
+        # Cancellation can precede a terminal packet for the same request.
+        if self._foreground_rids and rid in self._foreground_rids:
+            self._foreground_rids.remove(rid)
+            self._foreground_active -= 1
+
     def metered(self, cb):
         """Wrap a request callback to track waiting, running, decode, and prefill counters."""
         first = [True]
@@ -618,6 +641,8 @@ class EngineProc:
                 else:
                     item = w
                 with self.streams_lock:
+                    if final:
+                        self._release_foreground_locked(rid)
                     cb = self.streams.pop(rid, None) if final else self.streams.get(rid)
                     rec = self.reqs.pop(rid, None) if final else self.reqs.get(rid)
                     if rec is not None and isinstance(item, int):
@@ -650,6 +675,7 @@ class EngineProc:
                     held.append(rid)
                 else:
                     dead.append(cb)
+                    self._release_foreground_locked(rid)
                     del self.streams[rid]
                     self.reqs.pop(rid, None)
         if held:
@@ -699,8 +725,9 @@ class EngineProc:
                 with self.write_lock:
                     self.engine.stdin.write(pkt)
                     self.engine.stdin.flush()
-            except (OSError, ValueError):
+            except Exception:
                 with self.streams_lock:
+                    self._release_foreground_locked(rid)
                     self.streams.pop(rid, None)
                     self.reqs.pop(rid, None)
                 cb({"error": "engine exited"})
@@ -784,9 +811,9 @@ class EngineProc:
             self.state["restarts"] += 1
             time.sleep(2)
 
-    def submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb, *args, **options):
+    def submit(self, ids, max_new, spec, temp, top_p, top_k, seed, cb, *args, foreground=True, **options):
         try:
-            return self._submit(ids, max_new, spec, temp, top_p, top_k, seed, cb, *args, **options)
+            return self._submit(ids, max_new, spec, temp, top_p, top_k, seed, cb, *args, foreground=foreground, **options)
         except Exception:
             if hasattr(cb, "reject"):
                 cb.reject()
@@ -796,7 +823,7 @@ class EngineProc:
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
                penalties=None, prediction=None, prediction_workset=False,
-               minds=None):
+               minds=None, *, foreground=True):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -828,7 +855,6 @@ class EngineProc:
             req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
                              group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg)
         with self.streams_lock:
-            self.streams[rid] = cb
             if self.RESUME_MAX and minds is None and not group and not constrained and not has_pen and not strict:
                 self.reqs[rid] = dict(
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
@@ -836,20 +862,29 @@ class EngineProc:
                     top_logprobs=top_logprobs, penalties=pen_arg, prediction=pred_arg, gen=[], thinking=bool(think_budget),
                     nthink=0, resumes=0, t0=time.monotonic(),
                 )
+            self.streams[rid] = cb
+            if foreground and minds is None:
+                if self._foreground_rids is None:
+                    self._foreground_rids = set()
+                self._foreground_rids.add(rid)
+                self._foreground_active += 1
         try:
             with self.write_lock:
                 self.engine.stdin.write(req)
                 self.engine.stdin.flush()
-        except (OSError, ValueError):
+        except BaseException as exc:
             with self.streams_lock:
+                self._release_foreground_locked(rid)
                 self.streams.pop(rid, None)
                 self.reqs.pop(rid, None)
-            raise Unavailable("engine exited")
+            if isinstance(exc, (OSError, ValueError)):
+                raise Unavailable("engine exited")
+            raise
         return rid
 
-    async def submit_async(self, *args, **kwargs):
+    async def submit_async(self, *args, foreground=True, **kwargs):
         """Offload ensure_awake(), packet packing, and stdin.write() off the asyncio event loop."""
-        task = asyncio.create_task(asyncio.to_thread(self.submit, *args, **kwargs))
+        task = asyncio.create_task(asyncio.to_thread(self.submit, *args, foreground=foreground, **kwargs))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -1024,6 +1059,7 @@ class EngineProc:
     def fail_constraint(self, rid):
         # A dead mask worker otherwise leaves the native step waiting for OPMK.
         with self.streams_lock:
+            self._release_foreground_locked(rid)
             cb = self.streams.pop(rid, None)
             self.reqs.pop(rid, None)
         if cb is not None:
@@ -1034,6 +1070,7 @@ class EngineProc:
         with self.streams_lock:
             if rid not in self.streams:
                 return
+            self._release_foreground_locked(rid)
             if rid in self.pending:
                 # held for resume: nothing in the engine to cancel; end the request here
                 self.pending.remove(rid)
