@@ -252,12 +252,15 @@ async def chat(request: Request):
     except BadRequest as e:
         return bad_request(str(e))
     try:
+        eff_tools, use_tools, _, _ = effective_tools(body)
+        if QWEN4 is not None:
+            strict_only = os.getenv("DANKATTN_STRICT_TOOL_VALIDATION", "0") != "1"
+            validators = await asyncio.to_thread(qwen4_tools.validators_for, eff_tools, strict_only=strict_only)
         ids, thinking, vision_imgs = await asyncio.to_thread(encode_with_vision, body)
     except BadRequest as e:
         return bad_request(str(e))
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
-    eff_tools, use_tools, _, _ = effective_tools(body)
     spec = not args.no_spec
     budget = 0
     if thinking:
@@ -377,7 +380,7 @@ async def chat(request: Request):
             request, body, eng, lanes,
             rid=rid, created=created, model_id=args.model_id, max_new=max_new, stop_strs=stop_strs,
             parse_tools_for_sp=lambda sp_i, truncated=False: qwen4_tools.parse_content(
-                sp_i.content, eff_tools, enabled=use_tools, truncated=truncated),
+                sp_i.content, eff_tools, enabled=use_tools, truncated=truncated, validators=validators),
             use_tools=use_tools, tool_start=qwen4_tools.CALL_OPEN, tool_strip_re=qwen4_tools.STRIP_RE,
             tool_lookback=0, stream_usage_mode=stream_usage_mode, tools_take_truncated=True,
             on_end=on_end if thinking else None,

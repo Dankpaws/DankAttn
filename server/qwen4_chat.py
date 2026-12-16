@@ -19,6 +19,7 @@ from tokenizers import Tokenizer
 from engine_frontend import (BadRequest, ModelOutputError, Splitter, effective_tools,
                              normalize_messages, safe_template_kwargs)
 from qwen4_encoding import Qwen4ChatEncoder
+from qwen4_tools import CALL_CLOSE, CALL_OPEN, ToolCallError
 
 # OpenAI / Anthropic effort names onto Qwen4's four levels (as SGLang's Qwen4 cookbook maps them)
 EFFORT_ALIASES = {
@@ -116,7 +117,7 @@ class Qwen4Prompt:
         The returned message list is the exact view rendered by Qwen4ChatEncoder (including tool-result
         reordering), so media extraction stays aligned with emitted <|image_pad|> placeholders."""
         enable, effort, preserve = thinking_controls(body)
-        msgs = normalize_messages(body, keep_vision=keep_vision)
+        msgs = normalize_messages(body, keep_vision=keep_vision, object_arguments=True)
         tools = prompt_tools(effective_tools(body)[0])
         try:
             norm_msgs = self.enc.normalize_messages(msgs, preserve_thinking=preserve)
@@ -150,6 +151,11 @@ class Qwen4Reply(Splitter):
             # The engine emits the terminal id but excludes it from its token count.
             self.eos = token
             return "", ""
+        # Do not stream an unmatched closing marker before the EOF parser
+        # can reject it. Inside reasoning both tool controls are just text.
+        if not self.think and token in self.markers:
+            if self.markers[token] == CALL_CLOSE and CALL_OPEN not in self.content:
+                raise ToolCallError("malformed_tool_call", "the model closed a tool call it never opened")
         return super().push(token)
 
     async def end(self, choice, stats, prompt, limit, submit, user_stops=()):
@@ -161,8 +167,11 @@ class Qwen4Reply(Splitter):
             for key in ("generated", "prefill_ms", "wall_ms", "rounds", "accepted",
                         "burst_tokens", "burst_chunks", "burst_rollbacks", "resumed"):
                 stats[key] = self.first.get(key, 0) + stats.get(key, 0)
+        # The context cap can be lower than max_new used by Choice.finish.
+        if stats["generated"] >= limit:
+            return dict(stats, length=True)
         if (choice.stopped or self.eos is None or self.eos in user_stops or self.content.strip()
-                or stats.get("length") or stats["generated"] >= limit):
+                or stats.get("length")):
             return stats
         if self.first is not None or submit is None:
             # A transient server error can trigger a client replay of the entire turn.

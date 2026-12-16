@@ -32,7 +32,12 @@ import re
 import uuid
 from typing import Any
 
-from engine_frontend import ToolCallError
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+from engine_frontend import BadRequest, ToolCallError
 
 CALL_OPEN, CALL_CLOSE = "﷐", "﷑"
 OPEN_TEXT, CLOSE_TEXT = "<tool_call>", "</tool_call>"
@@ -88,6 +93,13 @@ def decode_value(raw: str, schema: Any = None) -> Any:
         value = json.loads(raw)
     except (json.JSONDecodeError, TypeError, ValueError):
         return raw
+    if value is None and isinstance(schema, dict):
+        types = schema.get("type")
+        if isinstance(types, list) and "null" in types:
+            return None
+        if any(_schema_type(option) == "null" for key in ("oneOf", "anyOf")
+               for option in schema.get(key, [])):
+            return None
     if kind == "integer":
         if isinstance(value, int) and not isinstance(value, bool):
             return value
@@ -105,6 +117,35 @@ def decode_value(raw: str, schema: Any = None) -> Any:
     if kind == "null":
         return None if value is None else raw
     return value
+
+
+def validators_for(tools, *, strict_only: bool = False):
+    """Prepare the HTTP response checks. Never retrieve a client-supplied remote reference.
+
+    When strict_only is True, every declared tool name is still registered (so unknown function
+    names fail closed), while JSON-Schema argument rejection is enforced only for strict tools;
+    non-strict calls pass valid JSON arguments to the client so it can return a tool error and
+    let the model self-correct instead of triggering blind provider retries.
+    """
+    validators = {}
+    for tool in tools or []:
+        fn = tool.get("function", tool) if isinstance(tool, dict) else None
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+            raise BadRequest("every tool needs a function name")
+        if fn["name"] in validators:
+            raise BadRequest(f"duplicate tool name {fn['name']!r}")
+        schema = fn.get("parameters", {})
+        if not isinstance(schema, dict):
+            raise BadRequest("function parameters must be a JSON schema object")
+        try:
+            Draft202012Validator.check_schema(schema)
+        except (ValueError, TypeError, RecursionError, SchemaError) as exc:
+            raise BadRequest(f"invalid parameters schema for {fn['name']!r}") from exc
+        if strict_only and fn.get("strict") is not True:
+            validators[fn["name"]] = None
+        else:
+            validators[fn["name"]] = Draft202012Validator(schema, registry=Registry())
+    return validators
 
 
 def _properties(name: str, tools) -> dict:
@@ -150,7 +191,7 @@ def _parse_params(body: str) -> list[tuple[str, str]] | None:
             pos = nxt.end()
 
 
-def parse_call(inner: str, tools) -> dict:
+def parse_call(inner: str, tools, validators=None) -> dict:
     m = _FUNC_RE.match(inner)
     if m is None or not m.group("name").strip():
         raise ToolCallError("malformed_tool_call", "the model wrote a tool call without a readable <function=NAME> block")
@@ -159,9 +200,22 @@ def parse_call(inner: str, tools) -> dict:
     if params is None:
         raise ToolCallError("malformed_tool_call", f"tool call {name!r} has text outside its <parameter> blocks")
     schemas = _properties(name, tools)
-    args = {k: decode_value(v, schemas.get(k)) for k, v in params}
+    if any(not k for k, _ in params) or len({k for k, _ in params}) != len(params):
+        raise ToolCallError("malformed_tool_call", "empty or duplicate parameter name")
+    try:
+        args = {k: decode_value(v, schemas.get(k)) for k, v in params}
+        arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+        arguments.encode("utf-8")  # reject lone surrogates from nested JSON
+        if validators is not None:
+            if name not in validators:
+                raise ToolCallError("malformed_tool_call", f"unknown function {name!r}")
+            validator = validators[name]
+            if validator is not None and not validator.is_valid(args):
+                raise ToolCallError("invalid_tool_arguments", f"arguments do not match the schema for {name!r}")
+    except (ValueError, RecursionError, Unresolvable) as exc:
+        raise ToolCallError("invalid_tool_arguments", f"invalid arguments for {name!r}") from exc
     return {"id": "call_" + uuid.uuid4().hex[:12], "type": "function",
-            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+            "function": {"name": name, "arguments": arguments}}
 
 
 def as_text(text: str) -> str:
@@ -169,7 +223,8 @@ def as_text(text: str) -> str:
     return text.replace(CALL_OPEN, OPEN_TEXT).replace(CALL_CLOSE, CLOSE_TEXT)
 
 
-def parse_content(text: str, tools, *, enabled: bool = True, truncated: bool = False) -> tuple[str, list]:
+def parse_content(text: str, tools, *, enabled: bool = True, truncated: bool = False,
+                  validators=None) -> tuple[str, list]:
     """Assistant content (with call markers) -> (content without calls, tool_calls)."""
     if not enabled or CALL_OPEN not in text and CALL_CLOSE not in text:
         # Ordinary content is already emitted verbatim over SSE. Indentation
@@ -192,6 +247,7 @@ def parse_content(text: str, tools, *, enabled: bool = True, truncated: bool = F
             raise ToolCallError("incomplete_tool_call", "the model ended its turn inside an unfinished tool call")
         if CALL_OPEN in text[i + 1:j]:
             raise ToolCallError("malformed_tool_call", "the model opened a tool call inside another")
-        calls.append(parse_call(text[i + 1:j], tools))
+        calls.append(parse_call(text[i + 1:j], tools, validators))
         pos = j + 1
-    return "".join(parts).strip(), calls
+    # SSE has already sent the prose preceding the first call verbatim.
+    return "".join(parts), calls
