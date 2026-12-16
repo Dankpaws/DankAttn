@@ -31,6 +31,12 @@ int main() {
   q.flags = 1;
   q.top_k = 20;
   auto p = plan::make(q, 65536);
+  static_assert(plan::vision_checkpoint_limit(89000, 92205, 2048) == 89000);
+  static_assert(plan::vision_checkpoint_limit(89000, 89100, 2048) == 87052);
+  static_assert(plan::vision_checkpoint_limit(8192, 9000, 0) == 8192);
+  static_assert(plan::vision_checkpoint_limit(4096, 4096, 0) == 4095);
+  static_assert(plan::vision_checkpoint_limit(128, 2048, 2048) == 0);
+  static_assert(plan::vision_checkpoint_limit(128, 0, 0) == 0);
   assert(p.output == 8192);
   assert(!p.fits_lane(q.ids.size(), 16384, 2048)); // old scheduler cut this to 4,376
   assert(p.fits_lane(q.ids.size(), 20200, 2048));

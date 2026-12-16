@@ -1048,6 +1048,43 @@ struct Server {
     return true;
   }
 
+  // Image rows require a slot. Reuse only the matching text before the
+  // first image, leaving the source lane available to its conversation.
+  // Return true when generate() must refill a missing draft window.
+  bool borrow_vision_text(qwen::Model& dst, const Req& q) {
+    if (!lending || !share_prefix || q.imgs.empty() || q.cancel || !loan.fits_slot(q) ||
+        needs_full_sampler(q) || pcache().saving.load() || pcache().loading.load()) return false;
+    const bool spec = q.flags & 1;
+    const size_t n = q.ids.size();
+    const size_t same = std::min(n - 1, common_vis(dst, q));
+    const size_t own = same == dst.history.size() ? same : dst.ckpt_below(same);
+    size_t best = own;
+    int donor = -1;
+    bool whole = false;
+    for (uint32_t k = 0; k < lanes.size(); ++k) {
+      auto& src = *lanes[k];
+      if (lane_busy(k) || !src.vspans.empty() || src.pos != src.history.size() || src.pos <= best) continue;
+      const size_t shared = std::min(n - 1, common_vis(src, q));
+      const bool live = shared == src.pos && (!spec || src.df2_lane_ok());
+      const size_t p = live ? shared : src.ckpt_below(
+          dankattn::plan::vision_checkpoint_limit(shared, n, spec ? dst.df2_window : 0));
+      if (p > best) { best = p; donor = int(k); whole = live; }
+    }
+    if (donor < 0 || best < KEEP_MIN || best - own < 1024) return false;
+    auto& src = *lanes[size_t(donor)];
+    if (whole) dst.fork_from(src);
+    else {
+      if (!dst.fork_prefix(src, best)) return false;
+      dst.df2_synced = false;
+      dst.df2_ctx_pos = 0;
+      dst.df2_lane_pos = UINT32_MAX;
+    }
+    dst.keep_fork_checkpoint(src);
+    fprintf(stderr, "dankattn: vision text from lane %d (%u tokens, %s)\n",
+            donor, dst.pos, whole ? "live" : "checkpoint");
+    return spec && !whole;
+  }
+
   // true when the request moved to a lane (handoff): its Run finishes it, so the caller must not forget it
   bool lone(Req& q, const ReqP& qp = nullptr) {
     const uint32_t NS = uint32_t(slots.size());
@@ -1106,6 +1143,7 @@ struct Server {
         if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().start_load(m, load_path, q.rid, c0, /*async=*/false);
       }
     }
+    const bool refill_df2 = borrow_vision_text(m, q);
     m.set_vision(std::move(vsp));
     // pixels and embeddings live for this request only (positions stay with the conversation)
     struct VisDone { qwen::Model& m; ~VisDone() { if (m.vis_ms > 0) fprintf(stderr, "dankattn: vision tower %.1f ms\n", m.vis_ms); m.vis_release(); } } vis_done{m};
@@ -1183,7 +1221,7 @@ struct Server {
     // moves to a lane, or, when that is not possible after all, continues here from what the slot holds
     slot_m = (qp && handoff && pool && !lanes.empty() && fits_lane(q, base_cap) && (q.flags & 1) && q.imgs.empty()) ? &m : nullptr;
     struct SlotOff { Server& s; qwen::Model& m; ~SlotOff() { s.slot_m = nullptr; m.handoff_now = false; } } slot_off{*this, m};
-    uint32_t n = m.generate(q.ids, max_new, q.flags & 1, cb1, &st);
+    uint32_t n = m.generate(q.ids, max_new, q.flags & 1, cb1, &st, refill_df2);
     while (m.handoff_now) {
       m.handoff_now = false;
       slot_m = nullptr;
