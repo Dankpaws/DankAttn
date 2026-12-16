@@ -69,7 +69,8 @@ struct Layer {
 
 struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of CKPT)
   uint32_t pos = 0, conv_par = 0, ple_par = 0;
-  id<MTLBuffer> blob;                      // per layer S, convh, plehist, then the last-row hidden
+  id<MTLBuffer> blob = nil;               // per layer S, convh, plehist, then the last-row hidden
+  id<MTLBuffer> df2_blob = nil;           // optional complete draft K/V ring
   uint64_t pinned = 0;                     // > 0: a later request branched from here (kept; larger = more recent)
 };
 
@@ -354,7 +355,9 @@ struct Model {
   void fork_from(const Model& src);
   // start from src's history[0:p], where p is src's newest checkpoint at or below `common` (src keeps
   // running: its cache rows below p are final). Returns p, 0 when src has no such checkpoint.
-  size_t fork_prefix(Model& src, size_t common);
+  size_t fork_prefix(Model& src, size_t common, bool copy_df2 = true);
+  size_t fork_draft_checkpoint(size_t common, size_t limit, size_t feed_end) const;
+  size_t draft_checkpoint(size_t common, size_t feed_end) const;
   void keep_fork_checkpoint(Model& src);
   size_t ckpt_below(size_t common) const;  // newest checkpoint position <= common, 0 if none    // back to a snapshot taken earlier in this conversation
   bool use_mmp = true, gather_mode = false;  // gather_mode: grouped matmul reads tile rows via tile_rows
@@ -381,6 +384,7 @@ struct Model {
   bool df2_sub_merge = false;
   uint32_t df2_block = 8, df2_mask_id = 0, df2_window = 2048, df2_conv_gs = 16;
   uint32_t df2_cap = 2048, df2_ctx_pos = 0;
+  uint32_t df2_valid_len = 0;  // contiguous committed rows ending at df2_ctx_pos
   float df2_eps = 1e-6f, df2_rope_theta = 1e7f, df2_softcap = 0.0f;
   std::vector<uint32_t> df2_target_layers;
   std::vector<int> df2_tap_at_layer;  // size nL: tap index to capture at start of layer li (-1 if none)
@@ -467,7 +471,14 @@ struct Model {
   std::vector<size_t> branch_pts;  // where recent requests left this conversation's history (pin the checkpoint below)  // checkpoint retention (fewer when several slots share the RAM)
   std::vector<Checkpoint> ckpts;
   std::vector<id<MTLBuffer>> ckpt_pool;
+  static constexpr size_t DF2_CKPT_POOL_MAX = 1;
+  std::vector<id<MTLBuffer>> df2_ckpt_pool;
+  std::vector<id<MTLBuffer>> df2_ckpt_drop;  // excess recycled DF2 blobs awaiting scheduler-thread sync & release
   size_t ckpt_bytes() const;
+  size_t df2_ckpt_bytes() const;
+  void recycle_ckpt(Checkpoint& c);
+  void drain_df2_ckpt_drop();
+  void wait_state_copies() { sync_copies(); }
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
   uint64_t prefix_fingerprint() const;
@@ -638,7 +649,11 @@ struct Model {
   // any checkpoint / snapshot copy still reading that state on the GPU (Mtl4Runtime::fence_copies)
   void state_fence(Rec& rc);
   void reset_synced();
-  void sync_copies() { if (mtl4 && mtl4->enabled) mtl4->wait_copies(); }  // CPU: those copies have finished
+  id<MTLCommandBuffer> legacy_copy_cb = nil;
+  void sync_copies() {
+    if (mtl4 && mtl4->enabled) mtl4->wait_copies();
+    if (legacy_copy_cb) { [legacy_copy_cb waitUntilCompleted]; legacy_copy_cb = nil; }
+  }  // CPU: those copies have finished
   // checkpoint blob copies: q4 (ordered by state_fence) with MTL4, else the legacy queue as before
   void state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait);
   void start_plain_rows(const uint32_t* toks, uint32_t M);

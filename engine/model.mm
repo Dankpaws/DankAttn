@@ -1416,16 +1416,18 @@ void Model::swap_cache() {
 void Model::reset() {
   sync_copies();
   reset_synced();
+  drain_df2_ckpt_drop();
 }
 
 void Model::reset_synced() {
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  for (auto& c : ckpts) recycle_ckpt(c);
   ckpts.clear();
   pos = 0;
   mtp_pos = 0;
   mtp_lane_origin = 0;
   mtp_synced = false;
   df2_ctx_pos = 0;
+  df2_valid_len = 0;
   df2_lane_pos = UINT32_MAX;
   df2_synced = false;
   conv_par = ple_par = 0;

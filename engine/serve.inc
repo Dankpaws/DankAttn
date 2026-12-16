@@ -100,10 +100,10 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
 
   bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async = false) {
     if (!on || path.empty()) return false;
-    if (m.mtl4 && m.mtl4->enabled) m.mtl4->wait_copies();
+    m.wait_state_copies();
     last_load_ms = 0.0;
     last_load_pos = 0;
-    return AsyncCache::start_load(
+    const bool started = AsyncCache::start_load(
         path, rid, c0, async, notify_inbox,
         [this, &m](const std::string& p) {
           if (m.load_prefix_synced(p, &last_load_ms)) last_load_pos = m.pos;
@@ -112,6 +112,8 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
           if (ms) *ms = last_load_ms;
           return last_load_pos;
         });
+    if (!async) m.drain_df2_ckpt_drop();
+    return started;
   }
 
   uint32_t finish_load() {
@@ -183,16 +185,13 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix, size_t d
   while (c < m.history.size() && c < prefix.size() && c < vcap && m.history[c] == prefix[c]) c++;
   if (c == m.history.size() && c <= prefix.size()) {
     // m holds a prefix of `prefix`
-  } else if (!m.restore_ckpt(c)) {
+  } else if (!m.restore_ckpt(df2_total && m.has_df2 ? m.draft_checkpoint(c, df2_total) : c)) {
     m.reset();
-  } else if (m.has_df2) {
-    // A wrapped ring cannot be truncated like a positional target cache.
-    m.df2_synced &= m.df2_ctx_pos >= m.pos && (m.df2_ctx_pos == m.pos || m.df2_ctx_pos <= m.df2_cap);
-    m.df2_ctx_pos = m.pos;
   }
   if (df2_total && m.has_df2 && !m.df2_lane_ok()) {
     if (!dankattn::qwen_pf::overwrite_ring(df2_total - m.pos, m.df2_window) && m.pos) m.reset();
     m.df2_ctx_pos = m.pos;
+    m.df2_valid_len = 0;
   }
   return m.pos;
 }
@@ -274,6 +273,7 @@ static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint3
   }
   if (suffix.size() > 1) m.feed({suffix.begin(), suffix.end() - 1}, false, &st, 0, ple);
   m.mtp_synced = m.df2_synced = false;
+  m.df2_valid_len = 0;
   double ms = 0;
   m.step({suffix.back()}, &ms);
   st.prefill_ms += ms;
@@ -348,6 +348,7 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
   }
   flush();
   m.mtp_synced = m.df2_synced = false;
+  m.df2_valid_len = 0;
   st.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
   return n;
 }
@@ -550,9 +551,12 @@ struct Server {
     dst.fork_from(src);
     dst.ckpts.swap(src.ckpts);
     dst.ckpt_pool.swap(src.ckpt_pool);
+    dst.df2_ckpt_pool.swap(src.df2_ckpt_pool);
+    dst.df2_ckpt_drop.swap(src.df2_ckpt_drop);
     dst.branch_pts.swap(src.branch_pts);
     dst.pin_tick = src.pin_tick;
     src.reset();
+    dst.drain_df2_ckpt_drop();
     used[0] = lane_used[k];
     slot_at[0] = std::chrono::steady_clock::now();
     fprintf(stderr, "dankattn: retained lane %u in slot (%u tokens)\n", k, dst.pos);
@@ -692,7 +696,8 @@ struct Server {
                                                                    m.df2_window, qwen::Model::CKPT) : head.size();
     // what this lane can resume by itself: an exact extension, else its newest checkpoint inside the prefix
     const size_t c_own = common(m.history, head);
-    const size_t own = c_own == m.history.size() ? c_own : m.ckpt_below(c_own);
+    const size_t own = c_own == m.history.size() ? c_own :
+        (draft_ring ? m.draft_checkpoint(c_own, q->ids.size()) : m.ckpt_below(c_own));
     // another lane or slot may hold a longer start of this prompt (subagents share their system prompt):
     // fork from its newest checkpoint inside the shared part
     qwen::Model* donor = nullptr;
@@ -700,7 +705,9 @@ struct Server {
     if (share_prefix) {
       auto consider = [&](qwen::Model& d) {
         if (&d == &m) return;
-        const size_t p = d.ckpt_below(std::min(limit, common_vis(d, *q)));
+        const size_t shared = common_vis(d, *q);
+        const size_t p = draft_ring ? d.fork_draft_checkpoint(shared, limit, q->ids.size() - 1)
+                                    : d.ckpt_below(std::min(limit, shared));
         if (p > dp) { dp = p; donor = &d; }
       };
       for (auto& l : lanes) consider(*l);
@@ -713,14 +720,12 @@ struct Server {
     }
     m.set_vision({});  // lane requests carry no images: drop any image state this lane holds
     const bool any_decoding = in_slot || std::any_of(runs.begin(), runs.end(), [](const auto& rp) { return !rp->prefilling(); });
-    const size_t before_resume = m.pos;
     r->reused = resume_to(m, head, draft_ring ? q->ids.size() : 0);
     r->skipped_df2 = draft_ring && m.pos && !m.df2_lane_ok();
     const size_t rem = q->ids.size() - m.pos;
-    // A rewind can also have overwritten the start of the draft window.
-    if (lending && m.cap > base_cap && r->spec && m.has_df2 && m.pos &&
-        (m.pos < before_resume || !m.df2_lane_ok())) {
+    if (lending && m.cap > base_cap && r->spec && m.has_df2 && m.pos && !m.df2_lane_ok()) {
       m.df2_synced = false;
+      m.df2_valid_len = 0;
       m.df2_ctx_pos = m.pos;  // absolute positions for the rows we are about to commit
       r->df2_ready = size_t(m.pos) + m.df2_window;
     }
@@ -836,10 +841,9 @@ struct Server {
     r.fork_ms += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
     r.pf_next = r.reused = r.forked = uint32_t(copied);
     if (r.spec) {
-      // fork_prefix copies target state only for DF2. As with PF_TRIM,
-      // cancellation before completion must invalidate this partial ring.
+      // As with PF_TRIM, cancellation must invalidate a partially refilled ring.
       m.mtp_pos = m.pos;
-      r.skipped_df2 = true;
+      r.skipped_df2 = m.has_df2 && !m.df2_lane_ok();
     }
   }
   // Avoid a long prefill dispatch between every pair of foreground tokens.
@@ -1074,9 +1078,10 @@ struct Server {
     auto& src = *lanes[size_t(donor)];
     if (whole) dst.fork_from(src);
     else {
-      if (!dst.fork_prefix(src, best)) return false;
+      if (!dst.fork_prefix(src, best, false)) return false;
       dst.df2_synced = false;
       dst.df2_ctx_pos = 0;
+      dst.df2_valid_len = 0;
       dst.df2_lane_pos = UINT32_MAX;
     }
     dst.keep_fork_checkpoint(src);
@@ -1555,6 +1560,7 @@ struct Server {
           continue;
         }
         pcache().finish_load();
+        slots[0]->drain_df2_ckpt_drop();
       }
       if (loan.count && !lending && slot_q.empty() && lane_q.empty() && runs.empty() &&
           slots[0]->pos <= loan.limit && !pcache().saving.load()) lend(true);
@@ -1687,6 +1693,7 @@ struct Server {
   void save_on_stop() {
     pcache().wait_save();
     pcache().wait_load();
+    if (!slots.empty()) slots[0]->drain_df2_ckpt_drop();
     if (!slots.empty()) pcache().save(*slots[0]);  // synchronous; logs "pcache: saved ..."
   }
 };

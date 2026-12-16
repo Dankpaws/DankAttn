@@ -1921,10 +1921,32 @@ void Model::state_copy(const std::vector<dankattn::BlitCopy>& cps, bool wait) {
   [bl endEncoding];
   [cb commit];
   if (wait) [cb waitUntilCompleted];
+  else legacy_copy_cb = cb;
 }
 
 void Model::state_fence(Rec& rc) {
   if (rc.mtl4_e && mtl4) mtl4->fence_copies();
+}
+
+size_t Model::df2_ckpt_bytes() const {
+  return has_df2 ? size_t(df2_nL) * 2 * df2_ring_bytes() : 0;
+}
+
+void Model::recycle_ckpt(Checkpoint& c) {
+  if (c.blob) { ckpt_pool.push_back(c.blob); c.blob = nil; }
+  if (c.df2_blob) {
+    if (df2_ckpt_pool.size() < DF2_CKPT_POOL_MAX) df2_ckpt_pool.push_back(c.df2_blob);
+    else df2_ckpt_drop.push_back(c.df2_blob);
+    c.df2_blob = nil;
+  }
+}
+
+// The pcache worker can recycle checkpoints. Only the scheduler touches the residency set.
+void Model::drain_df2_ckpt_drop() {
+  if (df2_ckpt_drop.empty()) return;
+  sync_copies();
+  if (mtl4 && mtl4->enabled) mtl4->remove_unwired_buffers(df2_ckpt_drop);
+  df2_ckpt_drop.clear();
 }
 
 // A pooled blob, or a new one; new ones join the queue's (unwired) residency set, which MTL4 needs for any buffer
@@ -1934,6 +1956,27 @@ static id<MTLBuffer> ckpt_blob(Model& m) {
   id<MTLBuffer> b = m.C.buf(m.ckpt_bytes());
   if (m.mtl4 && m.mtl4->enabled) m.mtl4->add_unwired_buffers({b});
   return b;
+}
+
+static id<MTLBuffer> df2_ckpt_blob(Model& m) {
+  if (!m.df2_ckpt_pool.empty()) {
+    id<MTLBuffer> b = m.df2_ckpt_pool.back();
+    m.df2_ckpt_pool.pop_back();
+    return b;
+  }
+  id<MTLBuffer> b = m.C.buf(m.df2_ckpt_bytes());
+  if (m.mtl4 && m.mtl4->enabled) m.mtl4->add_unwired_buffers({b});
+  return b;
+}
+
+static void append_df2_copies(Model& m, std::vector<dankattn::BlitCopy>& v, id<MTLBuffer> blob, bool to_blob) {
+  const size_t n = m.df2_ring_bytes();
+  size_t off = 0;
+  for (uint32_t l = 0; l < m.df2_nL; ++l)
+    for (id<MTLBuffer> b : {m.df2_L[l].k_cache, m.df2_L[l].v_cache}) {
+      v.push_back(to_blob ? dankattn::BlitCopy{b, 0, blob, off, n} : dankattn::BlitCopy{blob, off, b, 0, n});
+      off += n;
+    }
 }
 
 static std::vector<dankattn::BlitCopy> ckpt_copies(Model& m, id<MTLBuffer> blob, bool to_blob) {
@@ -1957,7 +2000,13 @@ void Model::save_ckpt() {
   c.conv_par = conv_par;
   c.ple_par = ple_par;
   c.blob = ckpt_blob(*this);
-  state_copy(ckpt_copies(*this, c.blob, true), false);
+  auto cps = ckpt_copies(*this, c.blob, true);
+  const bool save_df2 = has_df2 && dankattn::qwen_pf::ring_complete(pos, df2_ctx_pos, df2_valid_len, df2_window);
+  if (save_df2) {
+    c.df2_blob = df2_ckpt_blob(*this);
+    append_df2_copies(*this, cps, c.df2_blob, true);
+  }
+  state_copy(cps, false);
   for (size_t bp : branch_pts)
     if (c.pos <= bp && bp < size_t(c.pos) + CKPT) c.pinned = ++pin_tick;
   ckpts.push_back(c);
@@ -1965,14 +2014,18 @@ void Model::save_ckpt() {
   std::vector<Checkpoint> kept;
   for (size_t i = 0; i < ckpts.size(); i++) {
     if (i + ckpt_keep >= ckpts.size() || ckpts[i].pos % ckpt_far == 0 || ckpts[i].pinned) kept.push_back(ckpts[i]);
-    else ckpt_pool.push_back(ckpts[i].blob);
+    else recycle_ckpt(ckpts[i]);
   }
   ckpts.swap(kept);
+  drain_df2_ckpt_drop();
 }
 
 bool Model::restore_ckpt(size_t common) {
-  while (!ckpts.empty() && ckpts.back().pos > common) { ckpt_pool.push_back(ckpts.back().blob); ckpts.pop_back(); }
-  if (ckpts.empty()) return false;
+  while (!ckpts.empty() && ckpts.back().pos > common) { recycle_ckpt(ckpts.back()); ckpts.pop_back(); }
+  if (ckpts.empty()) {
+    drain_df2_ckpt_drop();
+    return false;
+  }
   // a request branched from this checkpoint: the next branch (another conversation on the same
   // system prompt) will most likely want it too, so it is exempt from the retention policy.
   // At most ckpt_pins stay pinned; the least recently used pin is released.
@@ -1984,12 +2037,24 @@ bool Model::restore_ckpt(size_t common) {
     if (np > ckpt_pins) ckpts[oldest].pinned = 0;
   }
   const Checkpoint& c = ckpts.back();
-  state_copy(ckpt_copies(*this, c.blob, false), true);
+  auto cps = ckpt_copies(*this, c.blob, false);
+  const bool restore_df2 = has_df2 && c.df2_blob != nil;
+  if (restore_df2) append_df2_copies(*this, cps, c.df2_blob, false);
+  state_copy(cps, true);
+  drain_df2_ckpt_drop();
   pos = c.pos;
   conv_par = c.conv_par;
   ple_par = c.ple_par;
   history.resize(pos);
   lk.clear_all();
+  if (has_df2) {
+    const bool survived = restore_df2 ||
+        (df2_synced && dankattn::qwen_pf::ring_survives(df2_ctx_pos, pos, df2_cap));
+    df2_synced = survived;
+    df2_ctx_pos = pos;
+    df2_valid_len = survived ? std::min(pos, df2_cap) : 0;
+    df2_lane_pos = UINT32_MAX;
+  }
   return true;
 }
 
@@ -2025,7 +2090,7 @@ void Model::kv_copy(id<MTLBlitCommandEncoder> bl, const Layer& s, uint32_t scap,
 void Model::fork_from(const Model& src) {
   sync_copies();
   if (src.pos > cap || src.L.size() != L.size()) mtl::die("fork_from: source does not fit this slot");
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  for (auto& c : ckpts) recycle_ckpt(c);
   ckpts.clear();
   branch_pts.clear();
   const size_t P = src.pos;
@@ -2062,6 +2127,7 @@ void Model::fork_from(const Model& src) {
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
+  drain_df2_ckpt_drop();
   pos = src.pos;
   conv_par = src.conv_par;
   ple_par = src.ple_par;
@@ -2073,6 +2139,7 @@ void Model::fork_from(const Model& src) {
   mtp_pos = copy_mtp ? src.mtp_pos : 0;
   df2_synced = copy_df2;
   df2_ctx_pos = copy_df2 ? src.df2_ctx_pos : 0;
+  df2_valid_len = copy_df2 ? std::min(src.df2_ctx_pos, df2_cap) : 0;
   df2_lane_pos = UINT32_MAX;
   mtp_lane_origin = 0;
 }
@@ -2238,7 +2305,9 @@ bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* 
 
 bool Model::load_prefix(const std::string& path, double* out_ms) {
   sync_copies();
-  return load_prefix_synced(path, out_ms);
+  const bool loaded = load_prefix_synced(path, out_ms);
+  drain_df2_ckpt_drop();
+  return loaded;
 }
 
 bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
@@ -2310,7 +2379,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
     std::vector<Checkpoint> kept;
     for (auto& c : ckpts) {
       if (c.pos <= common) kept.push_back(c);
-      else ckpt_pool.push_back(c.blob);
+      else recycle_ckpt(c);
     }
     ckpts.swap(kept);
   }
@@ -2325,9 +2394,29 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
   mtp_synced = false;  // the MTP head is not saved: with DFlash2 the slot path does not use it
   mtp_pos = 0;
   df2_ctx_pos = ring_pos;
+  df2_valid_len = with_df2 ? std::min(ring_pos, df2_cap) : 0;
   df2_synced = with_df2;
+  df2_lane_pos = UINT32_MAX;
   if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return true;
+}
+
+size_t Model::draft_checkpoint(size_t common, size_t feed_end) const {
+  size_t p = 0;
+  for (const auto& c : ckpts)
+    if (c.pos <= common && c.pos <= pos && dankattn::qwen_pf::ckpt_df2_usable(
+            c.pos, c.df2_blob != nil, uint32_t(feed_end), df2_window, df2_synced, df2_ctx_pos, df2_cap))
+      p = std::max<size_t>(p, c.pos);
+  return p;
+}
+
+size_t Model::fork_draft_checkpoint(size_t common, size_t limit, size_t feed_end) const {
+  size_t p = 0;
+  for (const auto& c : ckpts)
+    if (c.pos <= common && c.pos <= pos && dankattn::qwen_pf::fork_ckpt_df2_usable(
+            c.pos, c.df2_blob != nil, uint32_t(limit), uint32_t(feed_end)))
+      p = std::max<size_t>(p, c.pos);
+  return p;
 }
 
 size_t Model::ckpt_below(size_t common) const {
@@ -2347,13 +2436,19 @@ void Model::keep_fork_checkpoint(Model& src) {
     Checkpoint c = *it;
     c.pinned = 0;
     c.blob = ckpt_blob(*this);
-    state_copy({{it->blob, 0, c.blob, 0, ckpt_bytes()}}, true);
+    c.df2_blob = nil;
+    std::vector<dankattn::BlitCopy> cps{{it->blob, 0, c.blob, 0, ckpt_bytes()}};
+    if (has_df2 && src.has_df2 && it->df2_blob && df2_ckpt_bytes() == src.df2_ckpt_bytes()) {
+      c.df2_blob = df2_ckpt_blob(*this);
+      cps.push_back({it->df2_blob, 0, c.df2_blob, 0, df2_ckpt_bytes()});
+    }
+    state_copy(cps, true);
     ckpts.push_back(c);
     break;
   }
 }
 
-size_t Model::fork_prefix(Model& src, size_t common) {
+size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
   sync_copies();
   if (&src == this || src.L.size() != L.size()) return 0;
   const Checkpoint* ck = nullptr;
@@ -2369,7 +2464,7 @@ size_t Model::fork_prefix(Model& src, size_t common) {
       if (src.ckpts[i].pinned) { if (!np || src.ckpts[i].pinned < src.ckpts[oldest].pinned) oldest = i; np++; }
     if (np > src.ckpt_pins && &src.ckpts[oldest] != ck) src.ckpts[oldest].pinned = 0;
   }
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  for (auto& c : ckpts) recycle_ckpt(c);
   ckpts.clear();
   branch_pts.clear();
   const size_t P = ck->pos;
@@ -2391,6 +2486,15 @@ size_t Model::fork_prefix(Model& src, size_t common) {
       if (a) { cp(ck->blob, off, b, a.length); off += a.length; }
   }
   cp(ck->blob, off, h_last_row, size_t(H) * HC * 4);
+  const bool restore_df2 = copy_df2 && has_df2 && src.has_df2 && ck->df2_blob != nil &&
+                           df2_nL == src.df2_nL && df2_ring_bytes() == src.df2_ring_bytes();
+  if (restore_df2) {
+    const size_t n = df2_ring_bytes();
+    for (uint32_t l = 0; l < df2_nL; ++l) {
+      cp(ck->df2_blob, size_t(l) * 2 * n, df2_L[l].k_cache, n);
+      cp(ck->df2_blob, (size_t(l) * 2 + 1) * n, df2_L[l].v_cache, n);
+    }
+  }
   if (has_mtp && mtp.attn) {  // draft-head cache, valid where the source fed with its MTP pass
     kv_copy(bl, src.mtp, src.cap, mtp, P);
     cp(src.mtp.rawk, 0, mtp.rawk, P * ihd * 2);
@@ -2399,6 +2503,7 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
+  drain_df2_ckpt_drop();
   pos = uint32_t(P);
   conv_par = ck->conv_par;
   ple_par = ck->ple_par;
@@ -2409,10 +2514,9 @@ size_t Model::fork_prefix(Model& src, size_t common) {
   lk.clear_all();
   mtp_synced = false;
   mtp_pos = 0;
-  // The checkpoint has no DF2 taps. Start new writes at P, but the
-  // recipient's old ring and any pending proposal belong to another history.
-  df2_synced = false;
+  df2_synced = restore_df2;
   df2_ctx_pos = pos;
+  df2_valid_len = restore_df2 ? std::min(pos, df2_cap) : 0;
   df2_lane_pos = UINT32_MAX;
   return P;
 }
@@ -2487,7 +2591,10 @@ void Model::encode_df2_commit(Rec& rc, uint32_t n_commit, uint32_t tap_row0, id<
     }
     [e dispatchThreadgroups:MTLSizeMake(n_commit, df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
   }
-  if (!gpu_acc) df2_ctx_pos += n_commit;
+  if (!gpu_acc) {
+    df2_ctx_pos += n_commit;
+    df2_valid_len = dankattn::qwen_pf::advance_valid(df2_valid_len, n_commit, df2_cap);
+  }
 }
 
 void Model::df2_commit(uint32_t n_commit, uint32_t tap_row0, double* ms) {
@@ -2596,7 +2703,10 @@ void Model::encode_df2_commit_lanes(Rec& rc, const std::vector<Model*>& L, const
       [e dispatchThreadgroups:MTLSizeMake(n[i], df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
     }
   }
-  for (size_t i = 0; i < L.size(); i++) L[i]->df2_ctx_pos += n[i];
+  for (size_t i = 0; i < L.size(); i++) {
+    L[i]->df2_ctx_pos += n[i];
+    L[i]->df2_valid_len = dankattn::qwen_pf::advance_valid(L[i]->df2_valid_len, n[i], L[i]->df2_cap);
+  }
 }
 
 void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MTLBuffer> gpu_acc,
@@ -3007,6 +3117,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
           if (st) st->prefill_ms += ms;
         } else {
           df2_ctx_pos += uint32_t(c.size());
+          df2_valid_len = 0;
         }
       } else {
         for (uint32_t r = 0; r < c.size(); r += MP / HC) {
@@ -3023,6 +3134,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
         }
       }
     }
+    if (!with_mtp && has_df2) df2_valid_len = 0;
     i += c.size();
     if (pos % CKPT == 0) save_ckpt();
   }
@@ -3100,7 +3212,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   if (prompt.size() > history.size() && history.size() <= vcap && std::equal(history.begin(), history.end(), prompt.begin()) &&
       (!spec || refill || (has_df2 ? df2_synced : mtp_synced))) {
     reuse = history.size();
-    if (refill) df2_ctx_pos = pos;
+    if (refill) { df2_ctx_pos = pos; df2_valid_len = 0; }
   } else {
     // longest common prefix; resume from the last recurrent-state checkpoint inside it
     size_t common = 0;
@@ -3110,18 +3222,16 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       branch_pts.push_back(common);
       if (branch_pts.size() > ckpt_pins) branch_pts.erase(branch_pts.begin());
     }
-    if ((!spec || (has_df2 ? df2_synced : mtp_synced)) && restore_ckpt(common)) {
+    // A masked sampling anchor is verified separately and cannot refill the ring here.
+    const size_t feed_end = prompt.size() - size_t(xh && !xh->observe);
+    const size_t resume = spec && has_df2 ? draft_checkpoint(common, feed_end) : common;
+    if ((!spec || has_df2 || mtp_synced) && resume > 0 && restore_ckpt(resume)) {
       reuse = pos;
-      if (spec) {
-        if (has_df2) {
-          df2_ctx_pos = pos;
-        } else {
-          // KV and MTP caches are positional: truncate; redo the MTP pair (H_{pos-1}, x_pos)
-          mtp_pos = pos - 1;
-          auto d = mtp_forward({prompt[pos]}, h_last_row, 0);
-          seed = d.back();
-          copy_mtp_to_seed(0);
-        }
+      if (spec && !has_df2) {
+        mtp_pos = pos - 1;
+        auto d = mtp_forward({prompt[pos]}, h_last_row, 0);
+        seed = d.back();
+        copy_mtp_to_seed(0);
       }
     } else {
       reset();
@@ -3720,6 +3830,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       const uint32_t* accp = (const uint32_t*)df2_gpu_acc.contents;
       const uint32_t a = accp[0], j = accp[1], nt = accp[2], new_df2_pos = accp[3];
       pos += j;
+      df2_valid_len = dankattn::qwen_pf::advance_valid(
+          df2_valid_len, new_df2_pos >= df2_ctx_pos ? new_df2_pos - df2_ctx_pos : 0, df2_cap);
       df2_ctx_pos = new_df2_pos;
       history.insert(history.end(), pending_toks.begin(), pending_toks.begin() + j);
       if (trace) {
