@@ -36,6 +36,7 @@ size_t Model::set_vision(std::vector<VisSpan> sp) {
       recycle_ckpt(ckpts.back());
       ckpts.pop_back();
     }
+    drain_df2_ckpt_drop();
   }
   vis_reuse_cap = div;
   vspans = std::move(sp);

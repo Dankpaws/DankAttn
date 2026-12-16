@@ -1935,7 +1935,19 @@ size_t Model::df2_ckpt_bytes() const {
 
 void Model::recycle_ckpt(Checkpoint& c) {
   if (c.blob) { ckpt_pool.push_back(c.blob); c.blob = nil; }
-  if (c.df2_blob) { df2_ckpt_pool.push_back(c.df2_blob); c.df2_blob = nil; }
+  if (c.df2_blob) {
+    if (df2_ckpt_pool.size() < DF2_CKPT_POOL_MAX) df2_ckpt_pool.push_back(c.df2_blob);
+    else df2_ckpt_drop.push_back(c.df2_blob);
+    c.df2_blob = nil;
+  }
+}
+
+// The pcache worker can recycle checkpoints. Only the scheduler touches the residency set.
+void Model::drain_df2_ckpt_drop() {
+  if (df2_ckpt_drop.empty()) return;
+  sync_copies();
+  if (mtl4 && mtl4->enabled) mtl4->remove_unwired_buffers(df2_ckpt_drop);
+  df2_ckpt_drop.clear();
 }
 
 // A pooled blob, or a new one; new ones join the queue's (unwired) residency set, which MTL4 needs for any buffer
@@ -2006,11 +2018,15 @@ void Model::save_ckpt() {
     else recycle_ckpt(ckpts[i]);
   }
   ckpts.swap(kept);
+  drain_df2_ckpt_drop();
 }
 
 bool Model::restore_ckpt(size_t common) {
   while (!ckpts.empty() && ckpts.back().pos > common) { recycle_ckpt(ckpts.back()); ckpts.pop_back(); }
-  if (ckpts.empty()) return false;
+  if (ckpts.empty()) {
+    drain_df2_ckpt_drop();
+    return false;
+  }
   // a request branched from this checkpoint: the next branch (another conversation on the same
   // system prompt) will most likely want it too, so it is exempt from the retention policy.
   // At most ckpt_pins stay pinned; the least recently used pin is released.
@@ -2026,6 +2042,7 @@ bool Model::restore_ckpt(size_t common) {
   const bool restore_df2 = has_df2 && c.df2_blob != nil;
   if (restore_df2) append_df2_copies(*this, cps, c.df2_blob, false);
   state_copy(cps, true);
+  drain_df2_ckpt_drop();
   pos = c.pos;
   conv_par = c.conv_par;
   ple_par = c.ple_par;
@@ -2111,6 +2128,7 @@ void Model::fork_from(const Model& src) {
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
+  drain_df2_ckpt_drop();
   pos = src.pos;
   conv_par = src.conv_par;
   ple_par = src.ple_par;
@@ -2288,7 +2306,9 @@ bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* 
 
 bool Model::load_prefix(const std::string& path, double* out_ms) {
   sync_copies();
-  return load_prefix_synced(path, out_ms);
+  const bool loaded = load_prefix_synced(path, out_ms);
+  drain_df2_ckpt_drop();
+  return loaded;
 }
 
 bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
@@ -2484,6 +2504,7 @@ size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
   [bl endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
+  drain_df2_ckpt_drop();
   pos = uint32_t(P);
   conv_par = ck->conv_par;
   ple_par = ck->ple_par;

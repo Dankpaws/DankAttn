@@ -1414,6 +1414,7 @@ void Model::swap_cache() {
 void Model::reset() {
   sync_copies();
   reset_synced();
+  drain_df2_ckpt_drop();
 }
 
 void Model::reset_synced() {

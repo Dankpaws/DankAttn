@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 namespace pf = dankattn::qwen_pf;
@@ -59,7 +60,26 @@ struct Model {
   bool synced = false;
   std::vector<Checkpoint> ckpts;
   Pool<uint64_t> pool;
-  Pool<Ring> df2_pool;
+  static constexpr size_t DF2_CKPT_POOL_MAX = 1;
+  Pool<Ring> df2_pool, df2_drop;
+  std::unordered_set<const Ring*> resident;
+  size_t unregistered = 0;
+
+  std::unique_ptr<Ring> acquire_df2(const Ring& value) {
+    const bool fresh = df2_pool.empty();
+    auto b = acquire(df2_pool, value);
+    const bool added = resident.insert(b.get()).second;
+    assert(added == fresh);
+    return b;
+  }
+  void drain_df2_drop() {
+    for (auto& b : df2_drop) {
+      const size_t removed = resident.erase(b.get());
+      assert(removed == 1);
+      unregistered += removed;
+    }
+    df2_drop.clear();
+  }
 
   uint32_t pos() const { return history.size(); }
   bool lane_ok() const { return synced && ctx == pos(); }
@@ -78,15 +98,19 @@ struct Model {
 
   void recycle(Checkpoint& c) {
     pool.push_back(std::move(c.blob));
-    if (c.df2_blob) df2_pool.push_back(std::move(c.df2_blob));
+    if (c.df2_blob) {
+      auto& dest = df2_pool.size() < DF2_CKPT_POOL_MAX ? df2_pool : df2_drop;
+      dest.push_back(std::move(c.df2_blob));
+    }
   }
   void clear_ckpts() {
     for (auto& c : ckpts) recycle(c);
     ckpts.clear();
+    drain_df2_drop();
   }
   void save_ckpt() {
     Checkpoint c{pos(), 0, acquire(pool, hash), nullptr};
-    if (pf::ring_complete(pos(), ctx, valid, window)) c.df2_blob = acquire(df2_pool, ring);
+    if (pf::ring_complete(pos(), ctx, valid, window)) c.df2_blob = acquire_df2(ring);
     ckpts.push_back(std::move(c));
     // Short retention exercises pruning without a huge prompt.
     for (size_t i = 0; i + 2 < ckpts.size();) {
@@ -96,6 +120,7 @@ struct Model {
         ckpts.erase(ckpts.begin() + i);
       }
     }
+    drain_df2_drop();
   }
   void pin(Checkpoint& c) {
     c.pinned = ++tick;
@@ -120,6 +145,7 @@ struct Model {
       recycle(ckpts.back());
       ckpts.pop_back();
     }
+    drain_df2_drop();
     if (ckpts.empty()) return false;
     auto& c = ckpts.back();
     pin(c);
@@ -151,7 +177,7 @@ struct Model {
     for (auto it = src.ckpts.rbegin(); it != src.ckpts.rend(); ++it) {
       if (it->pos > pos()) continue;
       Checkpoint c{it->pos, 0, acquire(pool, *it->blob), nullptr};
-      if (it->df2_blob) c.df2_blob = acquire(df2_pool, *it->df2_blob);
+      if (it->df2_blob) c.df2_blob = acquire_df2(*it->df2_blob);
       ckpts.push_back(std::move(c));
       return;
     }
@@ -228,7 +254,31 @@ struct Model {
   }
 };
 
+void test_lane_rotation_pool_cap() {
+  Model lanes[2];
+  for (uint32_t turn = 0; turn < 6; ++turn) {
+    auto& lane = lanes[turn % 2];
+    const auto prompt = Reference{}.branch(12 * MP, turn);
+    // Feed one block at a time so every retained checkpoint saves a complete ring.
+    for (uint32_t end = MP; end <= prompt.history.size(); end += MP)
+      lane.feed(prompt.history, end);
+    lane.check(prompt);
+    const size_t before = lane.resident.size();
+    const size_t prior = lane.unregistered;
+    assert(before >= 6);
+    assert(lane.restore_ckpt(8192));
+    assert(lane.df2_pool.size() <= 1 && lane.df2_drop.empty());
+    assert(lane.resident.size() == 2);  // restored checkpoint and one spare
+    assert(lane.unregistered - prior == before - 2);
+    lane.reset();
+    assert(lane.df2_pool.size() == 1 && lane.df2_drop.empty());
+    assert(lane.resident.size() == 1 && lane.resident.count(lane.df2_pool.back().get()));
+    assert(lane.unregistered - prior == before - 1);
+  }
+}
+
 int main() {
+  test_lane_rotation_pool_cap();
   const auto early = Reference{}.branch(4096, 1);
   const auto split = early.branch(8192, 1);
   const auto replay = split.branch(9000, 1);
@@ -341,6 +391,7 @@ int main() {
   const auto u_turn2 = u_ckpt.branch(1200, 18);
   Model unwrapped;
   unwrapped.feed(u_ckpt.history, 1024);
+  unwrapped.resident.erase(unwrapped.ckpts.back().df2_blob.get());
   unwrapped.ckpts.back().df2_blob.reset();  // simulate checkpoint without saved df2_blob
   unwrapped.feed(u_turn1.history, 1536);
   unwrapped.check(u_turn1);

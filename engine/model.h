@@ -469,10 +469,14 @@ struct Model {
   std::vector<size_t> branch_pts;  // where recent requests left this conversation's history (pin the checkpoint below)  // checkpoint retention (fewer when several slots share the RAM)
   std::vector<Checkpoint> ckpts;
   std::vector<id<MTLBuffer>> ckpt_pool;
+  static constexpr size_t DF2_CKPT_POOL_MAX = 1;
   std::vector<id<MTLBuffer>> df2_ckpt_pool;
+  std::vector<id<MTLBuffer>> df2_ckpt_drop;  // excess recycled DF2 blobs awaiting scheduler-thread sync & release
   size_t ckpt_bytes() const;
   size_t df2_ckpt_bytes() const;
   void recycle_ckpt(Checkpoint& c);
+  void drain_df2_ckpt_drop();
+  void wait_state_copies() { sync_copies(); }
   void save_ckpt();
   bool restore_ckpt(size_t common);  // largest checkpoint <= common; false if none
   uint64_t prefix_fingerprint() const;

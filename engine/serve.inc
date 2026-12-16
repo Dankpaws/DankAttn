@@ -100,10 +100,10 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
 
   bool start_load(qwen::Model& m, const std::string& path, uint32_t rid, uint32_t c0, bool async = false) {
     if (!on || path.empty()) return false;
-    if (m.mtl4 && m.mtl4->enabled) m.mtl4->wait_copies();
+    m.wait_state_copies();
     last_load_ms = 0.0;
     last_load_pos = 0;
-    return AsyncCache::start_load(
+    const bool started = AsyncCache::start_load(
         path, rid, c0, async, notify_inbox,
         [this, &m](const std::string& p) {
           if (m.load_prefix_synced(p, &last_load_ms)) last_load_pos = m.pos;
@@ -112,6 +112,8 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
           if (ms) *ms = last_load_ms;
           return last_load_pos;
         });
+    if (!async) m.drain_df2_ckpt_drop();
+    return started;
   }
 
   uint32_t finish_load() {
@@ -550,9 +552,11 @@ struct Server {
     dst.ckpts.swap(src.ckpts);
     dst.ckpt_pool.swap(src.ckpt_pool);
     dst.df2_ckpt_pool.swap(src.df2_ckpt_pool);
+    dst.df2_ckpt_drop.swap(src.df2_ckpt_drop);
     dst.branch_pts.swap(src.branch_pts);
     dst.pin_tick = src.pin_tick;
     src.reset();
+    dst.drain_df2_ckpt_drop();
     used[0] = lane_used[k];
     slot_at[0] = std::chrono::steady_clock::now();
     fprintf(stderr, "dankattn: retained lane %u in slot (%u tokens)\n", k, dst.pos);
@@ -1556,6 +1560,7 @@ struct Server {
           continue;
         }
         pcache().finish_load();
+        slots[0]->drain_df2_ckpt_drop();
       }
       if (loan.count && !lending && slot_q.empty() && lane_q.empty() && runs.empty() &&
           slots[0]->pos <= loan.limit && !pcache().saving.load()) lend(true);
@@ -1688,6 +1693,7 @@ struct Server {
   void save_on_stop() {
     pcache().wait_save();
     pcache().wait_load();
+    if (!slots.empty()) slots[0]->drain_df2_ckpt_drop();
     if (!slots.empty()) pcache().save(*slots[0]);  // synchronous; logs "pcache: saved ..."
   }
 };
