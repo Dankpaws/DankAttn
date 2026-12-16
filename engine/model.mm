@@ -6,6 +6,7 @@
 #include "mm_args.h"
 #include "ngram.h"
 #include "core/qsa_plan.h"
+#include "core/qwen_plan.h"
 #include "core/qwen_prefill.h"
 #include "core/prefill_rope.h"
 #include <bit>
@@ -373,10 +374,17 @@ void Model::allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t 
 void Model::ensure_kv_cap(size_t needed_end, size_t live_hint) {
   if (needed_end <= kv_cap) return;
   if (needed_end > cap) mtl::die("kv_cap exceeds logical cap");
-  const uint32_t old_cap = kv_cap;
   uint32_t new_cap = kv_cap;
   while (new_cap < needed_end && new_cap < cap)
     new_cap = std::min<size_t>(cap, size_t(new_cap) * 2);
+  resize_kv(new_cap, live_hint);
+}
+
+void Model::resize_kv(uint32_t new_cap, size_t live_hint) {
+  if (new_cap == kv_cap) return;
+  if (heap_kv || !kv_rs || new_cap > cap || pos > new_cap || mtp_pos > new_cap || live_hint > new_cap)
+    mtl::die("invalid KV resize");
+  const uint32_t old_cap = kv_cap;
   if (mtl4 && mtl4->enabled) {
     mtl4->wait_pending();
     mtl4->wait_copies();
@@ -400,7 +408,7 @@ void Model::ensure_kv_cap(size_t needed_end, size_t live_hint) {
   attach_kv(new_rs);
   kv_cap = new_cap;
   if (mtl4) mtl4->clear_baked_tables();
-  fprintf(stderr, "dankattn: lazy KV grew %u -> %u (live=%zu)\n", old_cap, kv_cap, live_trunk);
+  fprintf(stderr, "dankattn: lazy KV %s %u -> %u (live=%zu)\n", kv_cap > old_cap ? "grew" : "shrank", old_cap, kv_cap, live_trunk);
 }
 
 Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share, bool pool_storage) : dir(pack_dir), cap(capacity) {
@@ -542,13 +550,15 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   const bool ultra = [dname isEqualToString:@"Apple M5 Ultra"];
   const bool qsa_shape = ratio == 4 && budget == 2048 && inh == 4 && ihd == 128;
   const bool prime_layout = ultra && qsa_shape && act_fp16 && H == 2048 && HC == 4 && VMAX == 16;
-  // The pool can lend the tail of a fixed heap to long workers. Keep
-  // that capacity unless the operator explicitly requests lazy storage.
+  // Explicit lazy/eager settings retain their original lending semantics.
   const bool can_lend = pool_storage && !share && mtl4 && mtl4->enabled && !want_state_rs &&
                         kv8 && fused_layout && prime_layout && nkv == 2 && hd == 256;
+  elastic = share ? pool_storage && share->elastic :
+      can_lend && !getenv("DANKATTN_LAZY_KV") && !getenv("DANKATTN_KV_INIT_CAP") &&
+      dankattn::plan::elastic_pool(cap, MAXM);
   kv_cap = cap;
-  if (!share && dankattn::env_b("DANKATTN_LAZY_KV", cap > 262144 && !can_lend)) {
-    uint32_t init_cap = 262144;
+  if (!share && dankattn::env_b("DANKATTN_LAZY_KV", cap > 262144 && (!can_lend || elastic))) {
+    uint32_t init_cap = dankattn::plan::pool_rows;
     if (const char* value = getenv("DANKATTN_KV_INIT_CAP")) {
       const char* end = value + strlen(value);
       const auto result = std::from_chars(value, end, init_cap);
@@ -563,7 +573,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
       fprintf(stderr, "dankattn: lazy KV enabled: kv_cap=%u (logical cap=%u)\n", kv_cap, cap);
   }
   heap_kv = can_lend && !lazy_kv;
-  id<MTLResidencySet> cache_rs = !share && !heap_kv ? make_kv_set(C.dev) : nil;
+  id<MTLResidencySet> cache_rs = (!share || elastic) && !heap_kv ? make_kv_set(C.dev) : nil;
   NSArray* lt = cfg[@"layer_types"];
   L.resize(nL);
   for (uint32_t i = 0; i < nL; i++) {
@@ -1489,8 +1499,12 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
 // Each view lies entirely between the owner's live prefix and its scales.
 // No blit, repacking, or allocation of another model's worth of KV storage.
 bool Model::prepare_loan(const Model& owner, uint32_t width, uint32_t index) {
-  if (!owner.heap_kv || !kv8 || !has_df2 || !owner.has_df2 ||
+  if ((!owner.heap_kv && !elastic) || !kv8 || !has_df2 || !owner.has_df2 ||
       !df2_has_sel || df2_block != 8 || df2_nL != 5) return false;
+  if (elastic) {
+    alternate_cap = width;
+    return true;
+  }
   auto view = [&](id<MTLBuffer> b, size_t start, size_t end, size_t bytes) -> id<MTLBuffer> {
     if (!b || !b.heap || end > b.length || start > end || bytes > (end - start) / (index + 1)) return nil;
     const size_t off = end - (index + 1) * bytes;
@@ -1519,7 +1533,10 @@ bool Model::prepare_loan(const Model& owner, uint32_t width, uint32_t index) {
 void Model::swap_cache() {
   reset();
   branch_pts.clear();
-  for (size_t i = 0; i <= L.size(); ++i) {
+  // Elastic loans change the admission limit. Reclaim grown storage
+  // after reset, before the scheduler allows the main slot to grow.
+  if (elastic && kv_cap > alternate_cap) resize_kv(alternate_cap);
+  for (size_t i = 0; i < alternate.size(); ++i) {
     Layer& dst = i == L.size() ? mtp : L[i];
     if (!dst.attn) continue;
     auto& v = alternate[i];
@@ -1529,7 +1546,7 @@ void Model::swap_cache() {
     std::swap(dst.bk, v.bk);
   }
   std::swap(cap, alternate_cap);
-  kv_cap = cap;
+  if (!elastic) kv_cap = cap;
   const size_t words = scores.length / sizeof(float);
   qsa_slab_words = words < size_t(MP) * (cap / ratio) ? words : 0;
 }

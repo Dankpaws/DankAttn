@@ -515,6 +515,7 @@ struct Server {
     if (!loan.count || lending == enable) return;
     if (!runs.empty() || in_slot || (enable && slots[0]->pos > loan.limit))
       mtl::die("unsafe pool layout change");
+    if (enable && slots[0]->elastic) slots[0]->resize_kv(dankattn::plan::pool_rows);
     for (size_t k = lanes.size() - loan.count; k < lanes.size(); ++k) {
       lanes[k]->swap_cache();
       lane_used[k] = 0;
@@ -837,6 +838,9 @@ struct Server {
     if (q->ids.empty() || !q->max_new) { error(*q, "empty prompt or max_tokens 0"); forget(q->rid); return; }
     r->max_new = dankattn::plan::make(*q, (q->flags & 2) ? base_cap : lanes[k]->cap).output;
     qwen::Model& m = *lanes[k];
+    // Reserve before building any batched lane views, including lookahead.
+    if (m.elastic)
+      m.ensure_kv_cap(std::min<size_t>(m.cap, q->ids.size() + r->max_new + qwen::MAXM));
     set_sampling(m, *q);
     qwen::SpecStats st;
     const std::vector<uint32_t> head(q->ids.begin(), q->ids.end() - 1);
@@ -1882,7 +1886,7 @@ int main(int argc, char** argv) {
   if (NS == 1 && S.pool && env("DANKATTN_LANE_BORROW", 1))
     S.loan = dankattn::plan::loan(cap, lcap, NL);
   S.slots.emplace_back(new qwen::Model(argv[1], cap, nullptr, S.loan.count != 0));
-  if (S.slots[0]->kv_cap < cap) S.loan = {};
+  if (S.slots[0]->kv_cap < cap && !S.slots[0]->elastic) S.loan = {};
   // extra slots hold shorter conversations by default (DANKATTN_SLOT_CAP tokens, default cap / 2)
   const uint32_t cap2 = getenv("DANKATTN_SLOT_CAP") ? std::min<uint32_t>(cap, atoi(getenv("DANKATTN_SLOT_CAP"))) : cap / 2;
   for (uint32_t i = 1; i < NS; i++) S.slots.emplace_back(new qwen::Model(argv[1], cap2, S.slots[0].get()));
@@ -1896,7 +1900,7 @@ int main(int argc, char** argv) {
   }
   // Every lane retains its original allocation for full-slot operation.
   for (uint32_t i = 0; i < NL; i++) {
-    S.lanes.emplace_back(new qwen::Model(argv[1], lcap, S.slots[0].get()));
+    S.lanes.emplace_back(new qwen::Model(argv[1], lcap, S.slots[0].get(), i >= NL - S.loan.count));
     S.lanes.back()->ckpt_keep = size_t(env("DANKATTN_LANE_CKPT_KEEP", 2));
     S.lanes.back()->ckpt_far = size_t(env("DANKATTN_LANE_CKPT_FAR", 16384));
   }
