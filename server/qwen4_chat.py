@@ -16,7 +16,8 @@ import json
 
 from tokenizers import Tokenizer
 
-from engine_frontend import BadRequest, effective_tools, normalize_messages, safe_template_kwargs
+from engine_frontend import (BadRequest, ModelOutputError, Splitter, effective_tools,
+                             normalize_messages, safe_template_kwargs)
 from qwen4_encoding import Qwen4ChatEncoder
 
 # OpenAI / Anthropic effort names onto Qwen4's four levels (as SGLang's Qwen4 cookbook maps them)
@@ -133,3 +134,52 @@ class Qwen4Prompt:
         expanded by the caller to the image's token count); otherwise they are dropped, as before."""
         ids, thinking, _ = self.encode_with_messages(body, keep_vision=keep_vision)
         return ids, thinking
+
+
+class Qwen4Reply(Splitter):
+    """Only a real end token can trigger recovery. A quoted marker is ordinary text."""
+
+    def __init__(self, tok, thinking, close_id, stops, markers):
+        super().__init__(tok, thinking, "</think>", think_close_id=close_id, markers=markers)
+        self.stops = stops
+        self.eos = None
+        self.first = None
+
+    def push(self, token):
+        if token in self.stops:
+            # The engine emits the terminal id but excludes it from its token count.
+            self.eos = token
+            return "", ""
+        return super().push(token)
+
+    async def end(self, choice, stats, prompt, limit, submit, user_stops=()):
+        """Keep one choice, its original prompt charge and its remaining allowance."""
+        if self.first is not None:
+            # The continuation's prompt includes earlier generation. Charge it once.
+            stats = dict(stats, prompt=self.first["prompt"], reused=self.first["reused"],
+                         answer_continuations=1)
+            for key in ("generated", "prefill_ms", "wall_ms", "rounds", "accepted",
+                        "burst_tokens", "burst_chunks", "burst_rollbacks", "resumed"):
+                stats[key] = self.first.get(key, 0) + stats.get(key, 0)
+        if (choice.stopped or self.eos is None or self.eos in user_stops or self.content.strip()
+                or stats.get("length") or stats["generated"] >= limit):
+            return stats
+        if self.first is not None or submit is None:
+            # A transient server error can trigger a client replay of the entire turn.
+            raise ModelOutputError("empty_response", "Qwen4 ended without an answer or tool call. "
+                                   "Try reducing reasoning_effort or setting a thinking_budget.", status=422)
+        # Match Qwen4's tight <think>...</think> format. If the model already closed
+        # and stopped, replaying that identical prefix can select the same stop.
+        # In that case use the empty thinking block of a direct-answer request.
+        spent = stats["generated"] + int(self.think)
+        if spent >= limit:
+            return dict(stats, length=True)
+        if self.think:
+            self.push(self.think_close_id)
+            prefix = prompt + self.ids
+        else:
+            prefix = prompt + [self.think_close_id]
+        self.first = dict(stats, generated=spent)
+        self.eos = None
+        choice.eid = await submit(prefix, limit - spent)
+        return None

@@ -45,16 +45,21 @@ class ClientGone(Exception):
     pass
 
 
-class ToolCallError(Exception):
-    """The model ended its turn with a tool call that can't be returned (code: incomplete_tool_call or
-    malformed_tool_call). Answered as a typed error, never as raw markup in content."""
+class ModelOutputError(Exception):
+    """An unusable model response. JSON and SSE report the same typed error."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, status=500):
         super().__init__(message)
         self.code = code
+        self.status = status
 
     def body(self):
-        return {"message": str(self), "type": "server_error", "param": None, "code": self.code}
+        kind = "invalid_request_error" if self.status < 500 else "server_error"
+        return {"message": str(self), "type": kind, "param": None, "code": self.code}
+
+
+class ToolCallError(ModelOutputError):
+    """Incomplete or malformed tool calls must never become visible markup."""
 
 
 class _GenerationTag(jinja2.ext.Extension):
@@ -987,8 +992,8 @@ def error_response(msg):
     return JSONResponse({"error": err}, status_code=status)
 
 
-def tool_call_error(e: ToolCallError):
-    return JSONResponse({"error": e.body()}, status_code=500)
+def model_output_error(e: ModelOutputError):
+    return JSONResponse({"error": e.body()}, status_code=e.status)
 
 
 def bad_request(msg):
@@ -1998,6 +2003,7 @@ def make_usage(st: dict, n_reasoning: int) -> dict:
             **({"burst_tokens": st["burst_tokens"], "burst_chunks": st["burst_chunks"],
                 "burst_rollbacks": st["burst_rollbacks"]} if st.get("burst_chunks") else {}),
             **({"resumed": st["resumed"]} if st.get("resumed") else {}),
+            **({"answer_continuations": st["answer_continuations"]} if st.get("answer_continuations") else {}),
         },
     }
 

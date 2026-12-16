@@ -138,6 +138,14 @@ class TestEndToEnd(unittest.TestCase):
         cls.code = "    x = 1  \n    y = 2\n"
         code = sp("</think>") + dt(cls.code) + end
         cls.replies = [good, good, quoted, unclosed, unclosed, unclosed, good, code, code]
+        why = dt("Reason.")
+        cls.reason_tokens = len(why)
+        missing = why + end
+        closed = why + sp("</think>") + sp("<|endoftext|>")
+        answer = dt("OK") + end
+        tool = good[good.index(sp("<tool_call>")[0]):]
+        cls.replies.extend([missing, answer, closed, answer, missing, tool, missing, end, closed, end,
+                            missing, missing, missing, missing, missing, good])
         cls.tmp = tempfile.mkdtemp(prefix="q4fe-")
         pack = os.path.join(cls.tmp, "pack")
         os.mkdir(pack)
@@ -231,6 +239,44 @@ class TestEndToEnd(unittest.TestCase):
         st, ev = self.post(self.body(max_tokens=200, stream=True))
         text = "".join((c["delta"].get("content") or "") for e in ev for c in e["choices"])
         self.assertEqual((st, text), (200, self.code))
+
+        # One bounded continuation, no leaked control tokens or reasoning in the answer.
+        st, reply = self.post(self.body(max_tokens=200))
+        choice = reply["choices"][0]
+        self.assertEqual((st, choice["finish_reason"], choice["message"]),
+                         (200, "stop", dict(role="assistant", reasoning_content="Reason.", content="OK")))
+        usage = reply["usage"]
+        self.assertEqual(usage["completion_tokens_details"]["reasoning_tokens"], self.reason_tokens + 1)
+        self.assertEqual(usage["completion_tokens"], self.reason_tokens + 2)
+        self.assertEqual(usage["dankattn"]["answer_continuations"], 1)
+        self.assertEqual(usage["dankattn"]["prefill_ms"], 2)
+        st, stream = self.post(self.body(max_tokens=200, stream=True, stream_options={"include_usage": True}))
+        chunks = [c for e in stream for c in e["choices"]]
+        self.assertEqual([c["finish_reason"] for c in chunks if c.get("finish_reason")], ["stop"])
+        self.assertEqual("".join(c["delta"].get("content", "") for c in chunks), "OK")
+        self.assertEqual("".join(c["delta"].get("reasoning_content", "") for c in chunks), "Reason.")
+        self.assertEqual(stream[-1]["usage"], usage)
+        st, reply = self.post(self.body(max_tokens=200))
+        choice = reply["choices"][0]
+        self.assertEqual((st, choice["finish_reason"], choice["message"]["content"]), (200, "tool_calls", None))
+        self.assertEqual(len(choice["message"]["tool_calls"]), 1)
+
+        # Another stop instead of an answer is terminal. No recursive retry or success marker.
+        st, reply = self.post(self.body(max_tokens=200))
+        self.assertEqual((st, reply["error"]["type"], reply["error"]["code"]),
+                         (422, "invalid_request_error", "empty_response"))
+        st, stream = self.post(self.body(max_tokens=200, stream=True))
+        self.assertEqual(stream[-1]["error"]["code"], "empty_response")
+        self.assertFalse(any(c.get("finish_reason") for e in stream for c in e.get("choices", [])))
+        for opts in (dict(dankattn_strict=True), dict(logprobs=True), dict(presence_penalty=1.0)):
+            st, reply = self.post(self.body(max_tokens=200, **opts))
+            self.assertEqual((st, reply["error"]["code"]), (422, "empty_response"))
+        st, reply = self.post(self.body(max_tokens=self.reason_tokens + 1))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "length")
+        st, reply = self.post(self.body(max_tokens=200, stop="<|im_end|>"))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        st, reply = self.post(self.body(max_tokens=200))
+        self.assertEqual(reply["choices"][0]["finish_reason"], "tool_calls")
 
 
 if __name__ == "__main__":
