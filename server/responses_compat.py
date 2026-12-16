@@ -131,7 +131,7 @@ def responses_to_chat(body: dict, default_model: str) -> dict:
         oai["max_tokens"] = body["max_tokens"]
 
     for k in (
-        "temperature", "top_p", "top_k", "min_p", "seed", "stop",
+        "temperature", "top_p", "top_k", "min_p", "seed", "stop", "native",
         "frequency_penalty", "presence_penalty", "repetition_penalty", "logit_bias",
     ):
         if k in body and body[k] is not None:

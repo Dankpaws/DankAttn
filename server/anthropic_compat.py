@@ -145,7 +145,7 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
     }
     if oai["stream"]:
         oai["stream_options"] = {"include_usage": True}
-    for k in ("temperature", "top_p", "top_k", "seed"):
+    for k in ("temperature", "top_p", "top_k", "seed", "native"):
         if k in body and body[k] is not None:
             oai[k] = body[k]
     if body.get("stop_sequences"):

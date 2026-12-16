@@ -15,7 +15,7 @@ sys.path.insert(0, _HERE)
 import jinja2
 from tokenizers import Tokenizer
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from jsonschema import Draft202012Validator, SchemaError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
@@ -31,6 +31,7 @@ from engine_frontend import (
 from json_schema_dfa import JsonSchemaDFA, parse_response_format
 from minds_grammar import MindsGrammarDriver, compile_decisions, compile_enum
 import minds_solve
+import native_intelligence as native
 from parallel_2d import register_2d_routes
 
 ap = argparse.ArgumentParser()
@@ -225,7 +226,7 @@ app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: max(LANES, 1), render, tok,
-    extra_model_fields={"capabilities": {"synchronized_start": LANES > 1, "max_group": LANES, "vision": VISION, "parallel_2d": LANES >= 2,
+    extra_model_fields={"capabilities": {"native_intelligence": True, "synchronized_start": LANES > 1, "max_group": LANES, "vision": VISION, "parallel_2d": LANES >= 2,
                                            "infill": LANES >= 1, "max_choices": 16,
                                            "structured_outputs": QWEN4 is not None}},
     encode_fn=lambda body: encode(body)[0],
@@ -468,8 +469,48 @@ async def minds_solve_request(request: Request):
     return await _smart_serve(request, body)
 
 
+async def _native(request, tool, body, *, chat_body=None, chat_params=None, http_response=None):
+    try:
+        job = native.Job(tool, body, engine=eng, encode=_minds_params, decode=_minds_output,
+                         cap=args.cap, request=request)
+        if job.tests is not None and os.getenv("DANKATTN_MINDS_ALLOW_CODE") != "1":
+            raise BadRequest("Python execution is disabled on this server")
+        result = await job.run()
+    except asyncio.TimeoutError:
+        return JSONResponse({"error": {"message": "native time budget exhausted", "code": "native_timeout"},
+                             "native_meta": job.meta, "usage": job.usage}, status_code=504)
+    except ClientGone:
+        return Response(status_code=499)
+    except (Unavailable, minds_solve.VerifierUnavailable) as exc:
+        return unavailable(str(exc))
+    except (BadRequest, ValueError, TypeError, RecursionError, struct.error, jinja2.exceptions.TemplateError) as exc:
+        return bad_request(str(exc))
+    if chat_params is None:
+        return result
+    if result["tool"] == "direct":
+        response = await _linear_chat(request, chat_body, chat_params)
+        if isinstance(response, dict):
+            response["native_meta"] = result["metadata"]
+        target = response if isinstance(response, Response) else http_response
+        if target is not None:
+            target.headers["X-DankAttn-Native"] = result["metadata"]["mode"] + ":direct"
+            target.headers["X-DankAttn-Router-Ms"] = str(result["metadata"]["elapsed_ms"])
+        return response
+    return native.chat_result(result, args.model_id, stream=bool(chat_body.get("stream")),
+                              usage_mode=chat_params["stream_usage_mode"])
+
+
+@app.post("/v1/native/{tool}")
+async def native_tool(tool: str, request: Request):
+    try:
+        body = await json_body(request)
+    except PayloadTooLarge as exc:
+        return payload_too_large(str(exc))
+    return await _native(request, tool, body)
+
+
 @app.post("/v1/chat/completions")
-async def chat(request: Request):
+async def chat(request: Request, response: Response = None):
     try:
         body = await json_body(request)
     except PayloadTooLarge as e:
@@ -488,15 +529,30 @@ async def chat(request: Request):
         return await _smart_serve(request, body, as_chat=True)
     try:
         p = parse_chat_params(body, default_temp=1.0, default_top_p=0.95, default_top_k=20)
-        max_new = p["max_new"]
-        temp, top_p = p["temp"], p["top_p"]
-        top_k = p["top_k"] if p["top_k"] > 0 else 64
-        min_p, seed, tb = p["min_p"], p["seed"], p["thinking_budget"]
-        top_lp, penalties = p["top_logprobs"], p["penalties"]
-        stop_strs, stream_usage_mode = p["stop_strs"], p["stream_usage_mode"]
-        tc_mode, tc_name, rf = p["tool_choice_mode"], p["tool_choice_name"], p["response_format"]
+        body = native.remaining_tools(body, p)
+        route, job = native.chat_options(body, p)
     except BadRequest as e:
         return bad_request(str(e))
+    if job is None:
+        result = await _linear_chat(request, body, p)
+    else:
+        result = await _native(request, *job, chat_body=body, chat_params=p, http_response=response)
+    # The Responses and Anthropic adapters call this handler directly. They
+    # translate dictionaries and pass JSONResponse errors through unchanged.
+    target = result if isinstance(result, Response) else response
+    if target is not None:
+        target.headers.setdefault("X-DankAttn-Native", route)
+    return result
+
+
+async def _linear_chat(request, body, p):
+    max_new = p["max_new"]
+    temp, top_p = p["temp"], p["top_p"]
+    top_k = p["top_k"] if p["top_k"] > 0 else 64
+    min_p, seed, tb = p["min_p"], p["seed"], p["thinking_budget"]
+    top_lp, penalties = p["top_logprobs"], p["penalties"]
+    stop_strs, stream_usage_mode = p["stop_strs"], p["stream_usage_mode"]
+    tc_mode, tc_name, rf = p["tool_choice_mode"], p["tool_choice_name"], p["response_format"]
     try:
         eff_tools, use_tools, _, _ = effective_tools(body)
         if QWEN4 is not None:

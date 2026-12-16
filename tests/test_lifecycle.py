@@ -3,6 +3,7 @@ import asyncio
 import io
 import itertools
 from pathlib import Path
+import struct
 import sys
 import threading
 from types import SimpleNamespace
@@ -27,6 +28,46 @@ def stub():
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):
+    async def test_foreground_lifecycle(self):
+        p = stub()
+
+        counts = []
+
+        def submit(**opts):
+            return p.submit([1], 2, True, 1, 1, 10, 1,
+                            lambda _: counts.append(p.foreground_active()), **opts)
+
+        tree = submit(minds=dict(seeds=[1, 2]))
+        background = submit(foreground=False)
+        self.assertEqual(p.foreground_active(), 0)
+        self.assertTrue(await p.wait_foreground_idle(timeout_s=0))
+
+        ordinary = submit()
+        cancelled = submit()
+        constrained = submit(constrained=True)
+        self.assertEqual(p.foreground_active(), 3)
+        self.assertFalse(await p.wait_foreground_idle(timeout_s=0))
+        p.cancel(cancelled)
+        p.cancel(cancelled)
+        self.assertEqual(p.foreground_active(), 2)
+        p.fail_constraint(constrained)
+        p.fail_constraint(constrained)
+        self.assertEqual(p.foreground_active(), 1)
+
+        # A late END for the cancelled request must leave the ordinary one active.
+        def end(rid):
+            return struct.pack("<II", rid, 0xFFFFFFFF) + bytes(32)
+
+        p.state_cv, p.state, p._sleep_req = threading.Condition(), {}, False
+        p._burst_stats = {}
+        packets = [cancelled, ordinary, ordinary, tree, background]
+        p.engine.stdout = io.BytesIO(b"".join(map(end, packets)))
+        counts.clear()
+        p._demux(p.engine)
+        self.assertEqual(counts, [1, 0, 0, 0])
+        self.assertEqual(p.foreground_active(), 0)
+        self.assertTrue(await p.wait_foreground_idle(timeout_s=0))
+
     def test_failed_submission_releases_meter_once(self):
         p = stub()
         cb = p.metered(lambda item: None)
@@ -34,6 +75,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ef.Unavailable):
             p.submit([1], 2, True, 1, 1, 10, 1, cb)
         cb({"error": "legacy caller"})
+        self.assertEqual(p.foreground_active(), 0)
         self.assertEqual(p.load, dict(waiting=0, running=0))
         self.assertEqual(p.metrics["requests_errors"], 1)
         self.assertFalse(p.streams or p.reqs)
