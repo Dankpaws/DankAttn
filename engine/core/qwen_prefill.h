@@ -8,6 +8,16 @@ namespace dankattn::qwen_pf {
 constexpr bool overwrite_ring(uint64_t remaining, uint32_t window) {
   return window != 0 && remaining >= window;
 }
+// A wrapped draft ring no longer contains the window ending at an older
+// checkpoint. Leave enough real prompt rows to overwrite the entire ring.
+constexpr bool ring_survives(uint32_t written, uint32_t target, uint32_t cap) {
+  return written == target || (target < written && written <= cap);
+}
+constexpr uint32_t rewind_limit(uint32_t newest, uint32_t feed_end, uint32_t window,
+                                bool synced, uint32_t written, uint32_t capacity) {
+  if (synced && ring_survives(written, newest, capacity)) return newest;
+  return window && feed_end >= window ? std::min(newest, feed_end - window) : 0;
+}
 constexpr bool need_last(uint64_t remaining, bool speculative, bool df2) {
   return !remaining || (speculative && !df2);
 }

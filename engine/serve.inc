@@ -183,11 +183,11 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix, size_t d
   while (c < m.history.size() && c < prefix.size() && c < vcap && m.history[c] == prefix[c]) c++;
   if (c == m.history.size() && c <= prefix.size()) {
     // m holds a prefix of `prefix`
-  } else if (!m.restore_ckpt(c)) {
+  } else if (!m.restore_ckpt(df2_total && m.has_df2 ? m.draft_checkpoint(c, df2_total) : c)) {
     m.reset();
   } else if (m.has_df2) {
     // A wrapped ring cannot be truncated like a positional target cache.
-    m.df2_synced &= m.df2_ctx_pos >= m.pos && (m.df2_ctx_pos == m.pos || m.df2_ctx_pos <= m.df2_cap);
+    m.df2_synced &= dankattn::qwen_pf::ring_survives(m.df2_ctx_pos, m.pos, m.df2_cap);
     m.df2_ctx_pos = m.pos;
   }
   if (df2_total && m.has_df2 && !m.df2_lane_ok()) {
@@ -680,7 +680,8 @@ struct Server {
                                                                    m.df2_window, qwen::Model::CKPT) : head.size();
     // what this lane can resume by itself: an exact extension, else its newest checkpoint inside the prefix
     const size_t c_own = common(m.history, head);
-    const size_t own = c_own == m.history.size() ? c_own : m.ckpt_below(c_own);
+    const size_t own = c_own == m.history.size() ? c_own :
+        (draft_ring ? m.draft_checkpoint(c_own, q->ids.size()) : m.ckpt_below(c_own));
     // another lane or slot may hold a longer start of this prompt (subagents share their system prompt):
     // fork from its newest checkpoint inside the shared part
     qwen::Model* donor = nullptr;

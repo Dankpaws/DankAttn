@@ -2331,6 +2331,13 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms) {
   return true;
 }
 
+size_t Model::draft_checkpoint(size_t common, size_t feed_end) const {
+  const size_t newest = ckpt_below(common);
+  const size_t limit = dankattn::qwen_pf::rewind_limit(uint32_t(newest), uint32_t(feed_end), df2_window,
+                                                       df2_synced, df2_ctx_pos, df2_cap);
+  return limit == newest ? newest : ckpt_below(limit);
+}
+
 size_t Model::ckpt_below(size_t common) const {
   size_t p = 0;
   for (auto& c : ckpts) if (c.pos <= common && c.pos <= pos) p = std::max<size_t>(p, c.pos);
@@ -3089,7 +3096,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       branch_pts.push_back(common);
       if (branch_pts.size() > ckpt_pins) branch_pts.erase(branch_pts.begin());
     }
-    if ((!spec || (has_df2 ? df2_synced : mtp_synced)) && restore_ckpt(common)) {
+    // A masked sampling anchor is verified separately and cannot refill the ring here.
+    const size_t resume = spec && has_df2
+        ? draft_checkpoint(common, prompt.size() - size_t(xh && !xh->observe)) : common;
+    if ((!spec || (has_df2 ? df2_synced : mtp_synced)) && restore_ckpt(resume)) {
       reuse = pos;
       if (spec) {
         if (has_df2) {

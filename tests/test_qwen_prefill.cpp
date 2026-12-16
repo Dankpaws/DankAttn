@@ -28,6 +28,13 @@ int main() {
   static_assert(need_last(0, true, true) && need_last(1, true, false));
   static_assert(!need_last(1, true, true) && !need_last(1, false, false));
   static_assert(!overwrite_ring(2047, 2048) && overwrite_ring(2048, 2048));
+  static_assert(rewind_limit(110592, 111943, 2048, true, 112199, 2048) == 109895);
+  static_assert(rewind_limit(86016, 87127, 2048, true, 87325, 2048) == 85079);
+  static_assert(rewind_limit(86016, 88064, 2048, true, 89000, 2048) == 86016);
+  static_assert(rewind_limit(86016, 88063, 2048, true, 89000, 2048) == 86015);
+  static_assert(rewind_limit(1024, 1100, 2048, true, 1536, 2048) == 1024);
+  static_assert(rewind_limit(1024, 1100, 2048, false, 1536, 2048) == 0);
+  static_assert(rewind_limit(8192, 8200, 2048, true, 8192, 2048) == 8192);
   // Admission uses checkpoint spacing, including a final one-token anchor.
   static_assert(fork_limit(3071, true, true, 2048, 1024) == 0);
   static_assert(fork_limit(3072, true, true, 2048, 1024) == 1024);

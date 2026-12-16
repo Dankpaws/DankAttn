@@ -353,6 +353,7 @@ struct Model {
   // start from src's history[0:p], where p is src's newest checkpoint at or below `common` (src keeps
   // running: its cache rows below p are final). Returns p, 0 when src has no such checkpoint.
   size_t fork_prefix(Model& src, size_t common);
+  size_t draft_checkpoint(size_t common, size_t feed_end) const;
   size_t ckpt_below(size_t common) const;  // newest checkpoint position <= common, 0 if none    // back to a snapshot taken earlier in this conversation
   bool use_mmp = true, gather_mode = false;  // gather_mode: grouped matmul reads tile rows via tile_rows
   id<MTLComputePipelineState> k_epi3_ga[2][2] = {}, k_grp_ga[2][2] = {};  // [w8 experts][gs64]
