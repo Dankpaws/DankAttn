@@ -176,11 +176,7 @@ void Model::lp_build(const Model* share, bool big_gpu) {
       for (uint32_t c = 0; c < 32; c++)
         cs[f * 32 + c] = std::nextafter(float(std::sqrt(d2[c]) + std::sqrt(w2[c]) / 1024.0), INFINITY);
     });
-    static const Model* rep = nullptr;  // the driver model reports at exit (CLI modes)
-    if (!rep) {
-      rep = this;
-      atexit([] { rep->lp_report(); });
-    }
+    lp_report_owner = true;
     fprintf(stderr, "dankattn: lm_head pruning: W8 shadow %.0f MB built in %.0f ms (sgs %u, ksplit %u)\n",
             (lmq.w.length + lmq.s.length + lp_c.length) / 1048576.0,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), lmq.sgs, lmq.ksplit);
@@ -219,6 +215,10 @@ void Model::lp_build(const Model* share, bool big_gpu) {
     lp_st = C.buf(16 * 4);
     memset(lp_st.contents, 0, lp_st.length);
   }
+}
+
+Model::~Model() {
+  if (lp_report_owner) lp_report();
 }
 
 void Model::lp_report() const {
