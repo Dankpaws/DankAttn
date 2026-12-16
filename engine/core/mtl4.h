@@ -614,6 +614,13 @@ struct Mtl4Runtime {
     [unwired_rs commit];
   }
 
+  void remove_unwired_buffers(const std::vector<id<MTLBuffer>>& bufs) {
+    if (!enabled || !unwired_rs || bufs.empty()) return;
+    for (id<MTLBuffer> b : bufs)
+      if (b) [unwired_rs removeAllocation:b];
+    [unwired_rs commit];
+  }
+
   void add_heap(id<MTLHeap> h) {
     if (!enabled || !own_rs || !h) return;
     [own_rs addAllocation:h];
