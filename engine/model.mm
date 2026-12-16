@@ -180,11 +180,7 @@ void Model::lp_build(const Model* share, bool big_gpu) {
       for (uint32_t c = 0; c < 32; c++)
         cs[f * 32 + c] = std::nextafter(float(std::sqrt(d2[c]) + std::sqrt(w2[c]) / 1024.0), INFINITY);
     });
-    static const Model* rep = nullptr;  // the driver model reports at exit (CLI modes)
-    if (!rep) {
-      rep = this;
-      atexit([] { rep->lp_report(); });
-    }
+    lp_report_owner = true;
     fprintf(stderr, "dankattn: lm_head pruning: W8 shadow %.0f MB built in %.0f ms (sgs %u, ksplit %u)\n",
             (lmq.w.length + lmq.s.length + lp_c.length) / 1048576.0,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), lmq.sgs, lmq.ksplit);
@@ -223,6 +219,11 @@ void Model::lp_build(const Model* share, bool big_gpu) {
     lp_st = C.buf(16 * 4);
     memset(lp_st.contents, 0, lp_st.length);
   }
+}
+
+Model::~Model() {
+  detach_kv();
+  if (lp_report_owner) lp_report();
 }
 
 void Model::lp_report() const {
@@ -1170,7 +1171,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   ple_event = [C.dev newSharedEvent];
   ple_e = C.buf(size_t(M) * H * 2);
   h_tgt = C.buf(size_t(M) * W * 4);
-  hsrc = C.buf(size_t(M) * W * 4);
+  // Only mtp_lanes gathers into hsrc. Its aggregate row count is bounded
+  // by VMAX, independent of the much larger prefill tile used by h_tgt.
+  hsrc = C.buf(size_t(VMAX) * W * 4);
   mtp_h = C.buf(size_t(M) * W * 4);
   seed_h = C.buf(size_t(W) * 4);
   for (int i = 0; i < NSLOT; i++) seed_h_lane[i] = C.buf(size_t(W) * 4);
@@ -1531,16 +1534,18 @@ void Model::swap_cache() {
 void Model::reset() {
   sync_copies();
   reset_synced();
+  drain_df2_ckpt_drop();
 }
 
 void Model::reset_synced() {
-  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  for (auto& c : ckpts) recycle_ckpt(c);
   ckpts.clear();
   pos = 0;
   mtp_pos = 0;
   mtp_lane_origin = 0;
   mtp_synced = false;
   df2_ctx_pos = 0;
+  df2_valid_len = 0;
   df2_lane_pos = UINT32_MAX;
   df2_synced = false;
   conv_par = ple_par = 0;
