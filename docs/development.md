@@ -207,3 +207,24 @@ is the sum of preparation, the CPU commit call and the signed interval from
 return to GPU start, up to rounding. A negative last interval means the GPU
 started before commit returned. Multi-command groups omit the split because
 the earliest GPU start may belong to another command.
+
+### Checking token delivery gaps
+
+Capture the pool test twice with the same pack, prompts and sampling settings.
+The optional capture stores relative arrival times in milliseconds and prompt
+hashes. It adds host work, so use it for diagnostics.
+
+```sh
+python3 tests/qwen_pool_long.py --pack "$PACK" --record-arrivals --out a.json
+python3 tests/qwen_pool_long.py --pack "$PACK" --record-arrivals --out b.json
+python3 tests/check_stream_gaps.py --threshold-ms 100 --require-reuse 5 a.json b.json
+```
+
+Results follow input order and use candidate requests only. Each request's
+rate divides the token count after the first by first-to-last delivery time,
+including pauses. Concurrent rates are not additive. The checker skips the
+two asynchronous cancellations in the edge suite. Exit 1 means at least
+one gap reached the threshold. Exit 2 means invalid evidence, including
+different prompts, replies or reuse between captures. A quiet run (exit 0)
+cannot rule out intermittent delays. Host timing cannot attribute a gap to
+the GPU.

@@ -30,6 +30,7 @@ def prompt(seed, count):
 
 class Engine:
     def __init__(self, binary, args, borrow):
+        self.capture = getattr(args, "record_arrivals", False)
         self.temp = args.temperature
         env = {k: v for k, v in os.environ.items() if not k.startswith(("DANKATTN_", "OPUS_"))}
         env.update(DANKATTN_KV8="1", DANKATTN_PCACHE="0", DANKATTN_CKPT_KEEP="4",
@@ -74,6 +75,8 @@ class Engine:
         packet += struct.pack("<ffIQ", self.temp, .95, 20, 12345 + rid % 100)
         packet += words(*group)
         self.rows[rid] = {"prompt": len(ids), "tokens": []}
+        if self.capture:
+            self.rows[rid].update(prompt_sha256=sha256(words(*ids)).hexdigest(), arrival_ms=[])
         self.pending.add(rid)
         self.time[rid] = time.monotonic()
         self.proc.stdin.write(packet)
@@ -94,7 +97,7 @@ class Engine:
             self.pending.remove(rid)
             row.update(reused=reused, gen=gen, rounds=rounds, accepted=accepted,
                        length=bool(flags & 1), prefill_ms=round(pre, 1), elapsed=elapsed)
-            print("end", rid, {k: v for k, v in row.items() if k != "tokens"}, flush=True)
+            print("end", rid, {k: v for k, v in row.items() if k not in ("tokens", "arrival_ms")}, flush=True)
         elif t == 0xFFFFFFFE:
             raise RuntimeError(self.proc.stdout.read(self.read("I")[0]).decode())
         elif t == 0xFFFFFFF8:
@@ -104,6 +107,8 @@ class Engine:
             row.setdefault("first", elapsed)
             row["gap"] = max(row.get("gap", 0), round(elapsed - row.get("last", elapsed), 4))
             row["last"] = elapsed
+            if self.capture:
+                row["arrival_ms"].append(round(elapsed * 1000, 1))
             row["tokens"].append(t)
         return rid, t
 
@@ -266,11 +271,19 @@ def main():
     ap.add_argument("--stale", action="store_true")
     ap.add_argument("--opt-out", action="store_true")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--record-arrivals", action="store_true",
+                    help="include delivery times and prompt hashes for check_stream_gaps.py")
     args = ap.parse_args()
+    if args.record_arrivals and not args.out:
+        ap.error("--record-arrivals requires --out")
     if args.edges and args.lanes != 8:
         ap.error("--edges exercises exactly eight lanes")
     signal.signal(signal.SIGALRM, timeout)
     res = {}
+    if args.record_arrivals:
+        res["workload"] = dict(cap=args.cap, lanes=args.lanes, temperature=args.temperature,
+                               tokens=args.tokens, borrow=not args.opt_out, edges=args.edges,
+                               stale=args.stale, manifest=sha256((Path(args.pack) / "manifest.json").read_bytes()).hexdigest())
     if args.base:
         res["base"] = run(args.base, args, False, control=not args.opt_out)
     res["candidate"] = run(args.engine, args, not args.opt_out)
