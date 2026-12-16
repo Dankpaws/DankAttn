@@ -16,8 +16,10 @@ import json
 
 from tokenizers import Tokenizer
 
-from engine_frontend import BadRequest, effective_tools, normalize_messages, safe_template_kwargs
+from engine_frontend import (BadRequest, ModelOutputError, Splitter, effective_tools,
+                             normalize_messages, safe_template_kwargs)
 from qwen4_encoding import Qwen4ChatEncoder
+from qwen4_tools import CALL_CLOSE, CALL_OPEN, ToolCallError
 
 # OpenAI / Anthropic effort names onto Qwen4's four levels (as SGLang's Qwen4 cookbook maps them)
 EFFORT_ALIASES = {
@@ -90,6 +92,20 @@ def thinking_controls(body: dict) -> tuple[bool | None, str | None, bool | None]
     return enable, effort, preserve
 
 
+def prompt_tools(tools):
+    """Tools as the model sees them. `strict` is a decoding option (qwen4_grammar reads it from the request), not
+    part of the function signature, so it is left out of the prompt: a strict tool renders exactly like the same
+    tool without it. The request's own tool dicts are not modified."""
+    if not isinstance(tools, list):
+        return tools
+
+    def drop(d):
+        return {k: v for k, v in d.items() if k != "strict"} if isinstance(d, dict) else d
+
+    return [drop({**t, "function": drop(t["function"])}) if isinstance(t, dict) and "function" in t else drop(t)
+            for t in tools]
+
+
 class Qwen4Prompt:
     def __init__(self, tokenizer_json: str):
         self.tok = SegmentTokenizer(tokenizer_json)
@@ -101,8 +117,8 @@ class Qwen4Prompt:
         The returned message list is the exact view rendered by Qwen4ChatEncoder (including tool-result
         reordering), so media extraction stays aligned with emitted <|image_pad|> placeholders."""
         enable, effort, preserve = thinking_controls(body)
-        msgs = normalize_messages(body, keep_vision=keep_vision)
-        tools, _, _, _ = effective_tools(body)
+        msgs = normalize_messages(body, keep_vision=keep_vision, object_arguments=True)
+        tools = prompt_tools(effective_tools(body)[0])
         try:
             norm_msgs = self.enc.normalize_messages(msgs, preserve_thinking=preserve)
             segs = self.enc.encode(norm_msgs, tools, add_generation_prompt=True, enable_thinking=enable,
@@ -119,3 +135,60 @@ class Qwen4Prompt:
         expanded by the caller to the image's token count); otherwise they are dropped, as before."""
         ids, thinking, _ = self.encode_with_messages(body, keep_vision=keep_vision)
         return ids, thinking
+
+
+class Qwen4Reply(Splitter):
+    """Only a real end token can trigger recovery. A quoted marker is ordinary text."""
+
+    def __init__(self, tok, thinking, close_id, stops, markers):
+        super().__init__(tok, thinking, "</think>", think_close_id=close_id, markers=markers)
+        self.stops = stops
+        self.eos = None
+        self.first = None
+
+    def push(self, token):
+        if token in self.stops:
+            # The engine emits the terminal id but excludes it from its token count.
+            self.eos = token
+            return "", ""
+        # Do not stream an unmatched closing marker before the EOF parser
+        # can reject it. Inside reasoning both tool controls are just text.
+        if not self.think and token in self.markers:
+            if self.markers[token] == CALL_CLOSE and CALL_OPEN not in self.content:
+                raise ToolCallError("malformed_tool_call", "the model closed a tool call it never opened")
+        return super().push(token)
+
+    async def end(self, choice, stats, prompt, limit, submit, user_stops=()):
+        """Keep one choice, its original prompt charge and its remaining allowance."""
+        if self.first is not None:
+            # The continuation's prompt includes earlier generation. Charge it once.
+            stats = dict(stats, prompt=self.first["prompt"], reused=self.first["reused"],
+                         answer_continuations=1)
+            for key in ("generated", "prefill_ms", "wall_ms", "rounds", "accepted",
+                        "burst_tokens", "burst_chunks", "burst_rollbacks", "resumed"):
+                stats[key] = self.first.get(key, 0) + stats.get(key, 0)
+        # The context cap can be lower than max_new used by Choice.finish.
+        if stats["generated"] >= limit:
+            return dict(stats, length=True)
+        if (choice.stopped or self.eos is None or self.eos in user_stops or self.content.strip()
+                or stats.get("length")):
+            return stats
+        if self.first is not None or submit is None:
+            # A transient server error can trigger a client replay of the entire turn.
+            raise ModelOutputError("empty_response", "Qwen4 ended without an answer or tool call. "
+                                   "Try reducing reasoning_effort or setting a thinking_budget.", status=422)
+        # Match Qwen4's tight <think>...</think> format. If the model already closed
+        # and stopped, replaying that identical prefix can select the same stop.
+        # In that case use the empty thinking block of a direct-answer request.
+        spent = stats["generated"] + int(self.think)
+        if spent >= limit:
+            return dict(stats, length=True)
+        if self.think:
+            self.push(self.think_close_id)
+            prefix = prompt + self.ids
+        else:
+            prefix = prompt + [self.think_close_id]
+        self.first = dict(stats, generated=spent)
+        self.eos = None
+        choice.eid = await submit(prefix, limit - spent)
+        return None

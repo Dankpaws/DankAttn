@@ -5,6 +5,13 @@
 #include <cstdio>
 using namespace dankattn;
 int main() {
+  static_assert(plan::warm_turn(54978, 45056, false, 2048));
+  static_assert(!plan::warm_turn(54978, 45056, true, 2048));
+  static_assert(!plan::warm_turn(19366, 4096, false, 2048));
+  static_assert(!plan::warm_turn(2048, 2047, false, 2048));
+  static_assert(!plan::warm_turn(4096, 2048, false, 2048));
+  static_assert(plan::warm_turn(65536, 49152, false, 2048));
+  static_assert(!plan::warm_turn(65537, 49152, false, 2048));
   std::map<int, std::vector<std::shared_ptr<proto::Request>>> pending;
   auto add = [&](int id, int time) {
     auto m = std::make_shared<proto::Request>();
@@ -24,6 +31,12 @@ int main() {
   q.flags = 1;
   q.top_k = 20;
   auto p = plan::make(q, 65536);
+  static_assert(plan::vision_checkpoint_limit(89000, 92205, 2048) == 89000);
+  static_assert(plan::vision_checkpoint_limit(89000, 89100, 2048) == 87052);
+  static_assert(plan::vision_checkpoint_limit(8192, 9000, 0) == 8192);
+  static_assert(plan::vision_checkpoint_limit(4096, 4096, 0) == 4095);
+  static_assert(plan::vision_checkpoint_limit(128, 2048, 2048) == 0);
+  static_assert(plan::vision_checkpoint_limit(128, 0, 0) == 0);
   assert(p.output == 8192);
   assert(!p.fits_lane(q.ids.size(), 16384, 2048)); // old scheduler cut this to 4,376
   assert(p.fits_lane(q.ids.size(), 20200, 2048));

@@ -68,8 +68,7 @@ while True:
     rid, n = rd("<II")
     ids = rd(f"<{n}I") if n else ()
     max_new, flags, ns = rd("<III")
-    if ns:
-        rd(f"<{ns}I")
+    stops = rd(f"<{ns}I") if ns else ()
     rd("<ffIQ")
     if flags & 2:
         g0, g1, g2 = rd("<III")
@@ -123,7 +122,9 @@ while True:
         toks = toks[:max_new]
         for t in toks:
             tok(rid, t)
-        out.write(struct.pack("<II6I2f", rid, 0xFFFFFFFF, 0, n, len(toks), 1, 0, 1 if cut else 0, 1.0, 2.0))
+        # Qwen emits the final stop token but doesn't charge it as generation.
+        generated = len(toks) - int(bool(toks) and toks[-1] in stops)
+        out.write(struct.pack("<II6I2f", rid, 0xFFFFFFFF, 0, n, generated, 1, 0, 1 if cut else 0, 1.0, 2.0))
         out.flush()
     else:
         toks = TOKENS[1:] if n and ids[-1] == TOKENS[0] else TOKENS
