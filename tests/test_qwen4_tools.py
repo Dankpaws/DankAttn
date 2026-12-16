@@ -56,6 +56,15 @@ class TestParse(unittest.TestCase):
         _, calls = parse_content(call(("n", "five"), ("path", "null")), TOOLS)
         self.assertEqual(args(calls), {"n": "five", "path": "null"})
 
+    def test_python_booleans(self):
+        # Qwen4 often writes a boolean as Python's True / False; a boolean schema decodes it to a JSON boolean
+        _, calls = parse_content(call(("flag", "True")) + call(("flag", "False")) + call(("flag", " True ")), TOOLS)
+        self.assertEqual([args(calls, i) for i in range(3)], [{"flag": True}, {"flag": False}, {"flag": True}])
+        # only for a boolean schema, and only these two spellings
+        _, calls = parse_content(call(("path", "True"), ("opts", "False")) + call(("flag", "TRUE")), TOOLS)
+        self.assertEqual(args(calls, 0), {"path": "True", "opts": "False"})
+        self.assertEqual(args(calls, 1), {"flag": "TRUE"})
+
     def test_multiline_values_crlf_and_parallel_calls(self):
         code = "def f():\n    return '<parameter=x>'\n"
         _, calls = parse_content(call(("path", code)) + "\n" + call(("path", "b"), nl="\r\n"), TOOLS)

@@ -82,6 +82,8 @@ def decode_value(raw: str, schema: Any = None) -> Any:
     kind = _schema_type(schema)
     if kind == "string":
         return raw
+    if kind == "boolean" and raw.strip() in ("True", "False"):  # Python spelling, which Qwen4 often writes
+        return raw.strip() == "True"
     try:
         value = json.loads(raw)
     except (json.JSONDecodeError, TypeError, ValueError):

@@ -1,6 +1,8 @@
 """Shared engine supervision, binary framing, prefix splicing, and OpenAI HTTP helpers for DankAttn front ends."""
 import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, math, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
+from functools import lru_cache
+
 import jinja2
 import jinja2.ext
 import numpy as np
@@ -1152,6 +1154,30 @@ def num(body, key, kind, default, lo=None, hi=None):
     return v
 
 
+def queue_callback(loop, q):
+    """Wake the loop immediately for the first record, sharing that wakeup
+    with any more records received before the loop runs. No timer or lookahead.
+    """
+    lock = threading.Lock()
+    pending = []
+
+    def drain():
+        nonlocal pending
+        with lock:
+            batch, pending = pending, []
+        for item in batch:
+            q.put_nowait(item)
+
+    def deliver(item):
+        with lock:
+            pending.append(item)
+            if len(pending) > 1:
+                return
+        loop.call_soon_threadsafe(drain)
+
+    return deliver
+
+
 class Watch:
     """Reads request items while checking ~1/s whether the HTTP client is still connected."""
 
@@ -1164,6 +1190,8 @@ class Watch:
                 self.at = time.monotonic()
                 if await self.request.is_disconnected():
                     raise ClientGone
+            if not self.q.empty():
+                return self.q.get_nowait()
             try:
                 return await asyncio.wait_for(self.q.get(), timeout=1.0)
             except asyncio.TimeoutError:
@@ -1384,7 +1412,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
 
         def _submit_one(choice_idx: int):
             q: asyncio.Queue = asyncio.Queue()
-            cb = eng.metered(lambda item: loop.call_soon_threadsafe(q.put_nowait, item))
+            cb = eng.metered(queue_callback(loop, q))
             c_seed = (seed + choice_idx) & ((1 << 64) - 1)
             eid = eng.submit(
                 ids, max_new, True, temp, top_p, top_k, c_seed, cb,
@@ -1920,7 +1948,25 @@ class Hy4StreamToolParser:
         return []
 
 
+@lru_cache(maxsize=64)
+def _text_envelope(rid, created, model_id, index, field):
+    # Only cache metadata. The final empty JSON string is the delta value,
+    # even if earlier metadata contains quotes or is itself empty.
+    frame = _encode_chunk(rid, created, model_id, {field: ""}, None, None, None, index)
+    prefix, _, suffix = frame.rpartition('""')
+    return prefix, suffix
+
+
 def make_sse_chunk(rid: str, created: int, model_id: str, delta: dict, finish=None, usage=None, logprobs=None, index: int = 0) -> str:
+    if finish is None and usage is None and logprobs is None and len(delta) == 1:
+        field, value = next(iter(delta.items()))
+        if field in ("content", "reasoning_content") and isinstance(value, str):
+            prefix, suffix = _text_envelope(rid, created, model_id, index, field)
+            return prefix + json.encoder.encode_basestring(value) + suffix
+    return _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index)
+
+
+def _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index):
     choice = {"index": index, "delta": delta, "finish_reason": finish}
     if logprobs is not None:
         choice["logprobs"] = logprobs
