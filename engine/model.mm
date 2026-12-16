@@ -542,8 +542,12 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   const bool ultra = [dname isEqualToString:@"Apple M5 Ultra"];
   const bool qsa_shape = ratio == 4 && budget == 2048 && inh == 4 && ihd == 128;
   const bool prime_layout = ultra && qsa_shape && act_fp16 && H == 2048 && HC == 4 && VMAX == 16;
+  // The pool can lend the tail of a fixed heap to long workers. Keep
+  // that capacity unless the operator explicitly requests lazy storage.
+  const bool can_lend = pool_storage && !share && mtl4 && mtl4->enabled && !want_state_rs &&
+                        kv8 && fused_layout && prime_layout && nkv == 2 && hd == 256;
   kv_cap = cap;
-  if (!share && dankattn::env_b("DANKATTN_LAZY_KV", cap > 262144)) {
+  if (!share && dankattn::env_b("DANKATTN_LAZY_KV", cap > 262144 && !can_lend)) {
     uint32_t init_cap = 262144;
     if (const char* value = getenv("DANKATTN_KV_INIT_CAP")) {
       const char* end = value + strlen(value);
@@ -558,8 +562,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
     if (lazy_kv)
       fprintf(stderr, "dankattn: lazy KV enabled: kv_cap=%u (logical cap=%u)\n", kv_cap, cap);
   }
-  heap_kv = !lazy_kv && pool_storage && !share && mtl4 && mtl4->enabled && !want_state_rs &&
-            kv8 && fused_layout && prime_layout && nkv == 2 && hd == 256;
+  heap_kv = can_lend && !lazy_kv;
   id<MTLResidencySet> cache_rs = !share && !heap_kv ? make_kv_set(C.dev) : nil;
   NSArray* lt = cfg[@"layer_types"];
   L.resize(nL);
