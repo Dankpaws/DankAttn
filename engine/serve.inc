@@ -10,7 +10,10 @@
 //                 flags & 64 / 128 / 256: constrained decoding (OPMK masks, OPFF jump-forward spans from the front
 //                 end), logprobs, sampling penalties (fields: core/proto.h). Slots and joint lanes
 //                 share full-logit handling. Logprobs alone observe the native sampler.
+//                 flags & 16384: Thousand Minds extension after all optional fields (core/proto.h)
+//   in,  grammar: 'OPBM', rid, payload_bytes, seq, node decisions for a TREE_FRONTIER
 //   in,  cancel:  'OPCX', rid
+//   out, tree: length-prefixed TREE_FRONTIER, TREE_LEAF and TREE_STATS records, then ordinary END or ERR
 //   out: records of (rid, word): a token; 0xFFFFFFFF then the stats {u32 reused, n_prompt, n_gen, rounds,
 //        accepted, flags (1 = the reply reached its token limit: max_new or the capacity), f32 prefill_ms_gpu,
 //        wall_ms}; 0xFFFFFFFE then u32 length and an error message; (0, 0xFFFFFFFD) once, when ready to serve
@@ -42,11 +45,14 @@
 #include "core/scheduler.h"
 #include "core/qwen_plan.h"
 #include "core/qwen_prefill.h"
+#include <numeric>
 
 namespace serve {
 
 using dankattn::proto::END;
 using dankattn::proto::ERR;
+using dankattn::proto::FLAG_THOUSAND_MINDS;
+using dankattn::proto::OpbmControl;
 using dankattn::proto::READY;
 using dankattn::sched::Req;
 using dankattn::sched::ReqP;
@@ -138,6 +144,140 @@ void end(const Req& q, uint32_t reused, uint32_t n, uint32_t rounds, uint32_t ac
   dankattn::proto::send_end(q.rid, reused, uint32_t(q.ids.size()), n, rounds, accepted, length ? 1u : 0u, prefill_ms, wall_ms);
 }
 void forget(uint32_t rid) { inbox_state().forget(rid); }
+
+// The server runs one tree at a time, with one synchronous frontier outstanding.
+// Inbox.mu protects the mailbox. OPCX and EOF already notify Inbox.cv.
+struct TreeMailbox {
+  enum State { Idle, Waiting, Ready } state = Idle;
+  OpbmControl control;
+};
+static TreeMailbox tree_mailbox;
+
+static void receive_opbm(OpbmControl&& msg) {
+  auto& in = inbox_state();
+  std::lock_guard<std::mutex> lock(in.mu);
+  auto& box = tree_mailbox;
+  if (box.state != TreeMailbox::Waiting || box.control.rid != msg.rid || box.control.seq != msg.seq) return;
+  box.control = std::move(msg);
+  box.state = TreeMailbox::Ready;
+  in.cv.notify_all();
+}
+
+static std::vector<dankattn::minds::GrammarDecision> tree_grammar(
+    const Req& q, uint32_t seq, const std::vector<dankattn::minds::GrammarQuery>& queries) {
+  auto& in = inbox_state();
+  {
+    std::lock_guard<std::mutex> lock(in.mu);
+    if (q.cancel) return {};
+    tree_mailbox = {TreeMailbox::Waiting, {q.rid, seq, {}}};
+  }
+  // Arm the mailbox before flushing. Neither pipe I/O nor inference holds the inbox lock.
+  bool sent;
+  {
+    std::lock_guard<std::mutex> lock(out_mu);
+    sent = dankattn::proto::write_tree_frontier(q.rid, seq, queries);
+  }
+  std::unique_lock<std::mutex> lock(in.mu);
+  if (sent) in.cv.wait(lock, [&] { return tree_mailbox.state == TreeMailbox::Ready || q.cancel || in.closed; });
+  auto box = std::exchange(tree_mailbox, {});
+  lock.unlock();
+  if (!sent) throw std::runtime_error("failed to write tree frontier");
+  if (q.cancel) return {};
+  if (box.state != TreeMailbox::Ready) throw std::runtime_error("input closed while waiting for OPBM");
+
+  // The runner matches by node ID and validates membership and vocabulary bounds.
+  std::vector<dankattn::minds::GrammarDecision> decisions;
+  decisions.reserve(box.control.nodes.size());
+  for (auto& node : box.control.nodes) {
+    decisions.push_back({node.node_id, uint8_t(node.mode), std::move(node.forced_ids), std::move(node.allowed_ids)});
+  }
+  return decisions;
+}
+
+static void finish_minds(const Req& q, const dankattn::minds::MindResult& result, uint32_t eos = UINT32_MAX) {
+  if (!result.error.empty()) { error(q, result.error); return; }
+  uint64_t generated = 0;
+  bool length = false;
+  const auto& stats = result.stats;
+  std::lock_guard<std::mutex> lock(out_mu);
+  for (const auto& leaf : result.leaves) {
+    if (!dankattn::proto::write_tree_leaf(q.rid, leaf, stdout, leaf.sum_logprob))
+      return dankattn::proto::send_err(q.rid, "failed to write tree leaf");
+    size_t n = leaf.tokens.size();
+    if (n && dankattn::sched::is_stop_token(eos, q, leaf.tokens.back())) --n;
+    generated += uint64_t(n) * leaf.seed_indices.size();
+    length |= leaf.finish_reason == 1;
+  }
+  if (!dankattn::proto::write_tree_stats(q.rid, stats, stdout, stats.root_entropy, stats.root_top1_prob,
+                                         stats.pruned_branches, stats.early_exited))
+    return dankattn::proto::send_err(q.rid, "failed to write tree stats");
+  // END counts logical output tokens across all seeds. Its count is only 32 bits.
+  dankattn::proto::send_end(q.rid, 0, uint32_t(q.ids.size()), uint32_t(std::min<uint64_t>(generated, UINT32_MAX)),
+                            0, 0, length ? 1u : 0u, float(stats.prefill_ms), float(stats.wall_ms));
+}
+
+static void cancel_queued(const Req& q) {
+  if (!(q.flags & FLAG_THOUSAND_MINDS)) return end(q, 0, 0, 0, 0, 0, 0);
+  // Before prefill every seed still shares the empty trajectory.
+  dankattn::minds::MindResult result;
+  auto& leaf = result.leaves.emplace_back();
+  leaf.finish_reason = 2;
+  leaf.seed_indices.resize(q.minds.seeds.size());
+  std::iota(leaf.seed_indices.begin(), leaf.seed_indices.end(), 0u);
+  result.stats.num_seeds = uint32_t(leaf.seed_indices.size());
+  result.stats.distinct_leaves = 1;
+  result.stats.pool_slots_used = 0;
+  finish_minds(q, result);
+}
+
+// main.mm includes thousand_minds.inc before serve.inc. Tree branches use the
+// model's shared scratch exclusively and never become resumable conversations.
+static void serve_minds(qwen::Model& model, Req& q) {
+  using namespace dankattn::minds;
+  MindRequest mreq;
+  mreq.max_new = dankattn::plan::make(q, model.cap).output;
+  if (q.ids.empty() || !mreq.max_new) {
+    error(q, "Thousand Minds requires a nonempty prompt and room for output");
+    return;
+  }
+  mreq.prompt_ids = q.ids;
+  mreq.seeds = q.minds.seeds;
+  if (q.minds.pool_slots) mreq.pool_slots = q.minds.pool_slots;
+  if (q.minds.batch_width) mreq.batch_width = q.minds.batch_width;
+  mreq.prune_beam = q.minds.prune_beam;
+  mreq.prune_mode = static_cast<dankattn::minds::PruneMode>(q.minds.prune_mode);
+  mreq.confidence_threshold = q.minds.confidence_threshold;
+  mreq.cancel = &q.cancel;
+  auto& p = mreq.policy;
+  p.backend = (q.minds.options & 2u) ? SamplerBackend::NativeQwen : SamplerBackend::CpuFull;
+  p.temperature = q.temp;
+  p.top_p = q.top_p;
+  p.top_k = q.top_k;
+  p.min_p = std::max(0.0f, q.min_p);
+  p.rep_pen = q.rep_pen;
+  p.freq_pen = q.freq_pen;
+  p.pres_pen = q.pres_pen;
+  p.logit_bias = q.logit_bias;
+  p.eos_id = model.eos;
+  p.stop_ids = q.stops;
+  if (q.minds.options & 1u) {
+    mreq.grammar_cb = [&q](uint32_t seq, const std::vector<GrammarQuery>& queries) {
+      return tree_grammar(q, seq, queries);
+    };
+  }
+
+  try {
+    pcache().save(model);
+    // The runner resets the driver and clears vision during prefill.
+    struct Reset {
+      qwen::Model& model;
+      ~Reset() { model.lp_full = false; model.reset(); }
+    } reset{model};
+    finish_minds(q, dankattn::minds::run_thousand_minds(model, mreq), model.eos);
+  } catch (const std::exception& e) {
+    error(q, e.what());
+  }
+}
 
 // Where a reply stands in its thinking block, for the budget.
 struct Think {
@@ -424,6 +564,12 @@ struct Server {
   using Refused = std::vector<std::pair<ReqP, std::string>>;
   bool refuse_bad_ids(const ReqP& q, Refused& out) const {
     std::string why = dankattn::proto::bad_token_ids(*q, slots[0]->vocab);
+    if (q->flags & FLAG_THOUSAND_MINDS) {
+      // Reject incompatible modes before group scheduling or ordinary mask handling.
+      constexpr uint32_t supported = FLAG_THOUSAND_MINDS | 8u | 16u | 256u;
+      if (q->flags & ~supported) why = "incompatible OPUS flags for Thousand Minds";
+      if ((q->minds.options & ~3u) || q->minds.batch_width > 16) why = "invalid Thousand Minds options or batch width";
+    }
     if (why.empty()) return false;
     out.emplace_back(q, std::move(why));
     return true;
@@ -484,6 +630,7 @@ struct Server {
   }
   // crowded: other lone requests are already waiting, so this one would queue behind them on a slot
   bool to_lane(const Req& q, bool crowded) const {
+    if (q.flags & FLAG_THOUSAND_MINDS) return false;
     if (!pool || lanes.empty() || !fits_lane(q, lanes.back()->cap)) return false;
     if (!q.imgs.empty()) return false;        // image rows prefill on a slot (forward), not in joint steps
     const int ln = lane_of(q);
@@ -1421,11 +1568,15 @@ struct Server {
     auto& in = inbox_state();
     std::deque<ReqP> slot_q, lane_q;
     Pending pending;
-    auto drop = [](const ReqP& q) { end(*q, 0, 0, 0, 0, 0, 0); forget(q->rid); };
+    auto drop = [](const ReqP& q) { cancel_queued(*q); forget(q->rid); };
     // Hold later arrivals in the inbox once a request needs the full slot.
+    // Trees also drain active lanes before taking over their shared scratch.
     // No request may keep a stale wide-lane assignment across reclamation.
+    auto full_slot = [&](const Req& q) {
+      return (q.flags & FLAG_THOUSAND_MINDS) || (lending && !loan.fits_slot(q));
+    };
     auto draining = [&]() {
-      return lending && !slot_q.empty() && !loan.fits_slot(*slot_q.back());
+      return !slot_q.empty() && full_slot(*slot_q.back());
     };
     auto receive = [&](bool wait) {
       if (draining()) return true;
@@ -1505,7 +1656,7 @@ struct Server {
       // a slot request runs on slot 0 while cooperatively yielding between rounds to admit/step pool lanes
       if (!slot_q.empty() && !pcache().saving.load() && !pcache().loading.load()) {
         auto q = slot_q.front();
-        if (lending && !loan.fits_slot(*q)) {
+        if (full_slot(*q)) {
           if (!runs.empty() || !lane_q.empty()) { step_pool_lanes(); continue; }
           lend(false);
         }
@@ -1532,7 +1683,10 @@ struct Server {
         }
         slot_q.pop_front();
         if (q->cancel) drop(q);
-        else {
+        else if (q->flags & FLAG_THOUSAND_MINDS) {
+          serve_minds(*slots[0], *q);
+          forget(q->rid);
+        } else {
           auto has_work = [&]() -> bool {
             if (!runs.empty() || !lane_q.empty()) return true;
             if (draining()) return false;
@@ -1568,7 +1722,8 @@ struct Server {
   void run() {
     auto& in = inbox_state();
     if (!slots.empty()) pcache().init(*slots[0]);
-    in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr});
+    in.start_reader(dankattn::proto::ReadOpts{.keep_images = !slots.empty() && slots[0]->vision != nullptr,
+                                             .on_opbm = receive_opbm});
     if (pool) {
       run_pool();
       in.join();
@@ -1599,8 +1754,9 @@ struct Server {
       } else if (!lone_q.empty()) {
         auto q = lone_q.front();
         lone_q.pop_front();
-        if (!q->cancel) lone(*q);
-        else end(*q, 0, 0, 0, 0, 0, 0);
+        if (q->cancel) cancel_queued(*q);
+        else if (q->flags & FLAG_THOUSAND_MINDS) serve_minds(*slots[0], *q);
+        else lone(*q);
         forget(q->rid);
       }
     }

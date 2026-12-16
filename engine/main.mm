@@ -2,6 +2,7 @@
 // DankAttn Qwen engine CLI (build/dankattn): scoring, generation, exactness tests and serving on a Qwen pack.
 //   dankattn <pack> score <ids.bin> <logits_out.f16>   all-position logits (f16) for fidelity checks
 //   dankattn <pack> gen <ids.bin> <n>                    prefill in 16-row steps, then greedy decode
+//   dankattn <pack> minds <ids.bin> [options]           prefix-shared seeded generation
 #include "model.h"
 #include "qvision.h"
 #include "core/cli.h"
@@ -11,21 +12,250 @@
 #include <cmath>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <charconv>
 #include <condition_variable>
 #include <deque>
+#include <fstream>
+#include <iostream>
 #include <map>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 using dankattn::cli::read_ids;
 
+#include "thousand_minds.inc"
 #include "serve.inc"
+
+namespace minds_cli {
+using namespace dankattn::minds;
+constexpr uint32_t max_seeds = 4096;  // Same limit as the OPUS extension.
+
+template<class T>
+static T number(const std::string& option, std::string_view s, T minimum = 0, T maximum = T(-1)) {
+  T value = 0;
+  auto r = std::from_chars(s.data(), s.data() + s.size(), value);
+  if (r.ec != std::errc{} || r.ptr != s.data() + s.size() || value < minimum || value > maximum)
+    throw std::invalid_argument("invalid " + option + " value '" + std::string(s) + "'");
+  return value;
+}
+
+static float real(const std::string& option, const char* s) {
+  char* end;
+  errno = 0;
+  const float value = std::strtof(s, &end);
+  if (errno || end == s || *end || !std::isfinite(value) || value < 0 || (option != "--temperature" && value > 1))
+    throw std::invalid_argument("invalid " + option + " value '" + s + "'");
+  return value;
+}
+
+static std::vector<uint64_t> read_seeds(const std::string& path) {
+  std::ifstream in(path);
+  if (!in) throw std::invalid_argument("cannot open seeds file " + path);
+  std::vector<uint64_t> seeds;
+  std::string line;
+  while (std::getline(in, line)) {
+    const size_t first = line.find_first_not_of(" \t\r");
+    if (first == std::string::npos) continue;
+    if (seeds.size() == max_seeds) throw std::invalid_argument("too many seeds in " + path);
+    const size_t last = line.find_last_not_of(" \t\r");
+    seeds.push_back(number<uint64_t>("seed", std::string_view(line).substr(first, last - first + 1)));
+  }
+  if (!in.eof() || seeds.empty()) throw std::invalid_argument("invalid or empty seeds file " + path);
+  return seeds;
+}
+
+template<class T>
+static void array(const std::vector<T>& ids) {
+  std::cout << '[';
+  for (size_t i = 0; i < ids.size(); ++i) std::cout << (i ? "," : "") << ids[i];
+  std::cout << ']';
+}
+
+static void print_result(const char* name, const MindResult& result, bool json) {
+  const auto& s = result.stats;
+  if (json) {
+    std::cout << ",\"" << name << "\":{\"stats\":{"
+              << "\"num_seeds\":" << s.num_seeds
+              << ",\"independent_evals\":" << s.independent_evals
+              << ",\"shared_evals\":" << s.shared_evals
+              << ",\"replay_evals\":" << s.replay_evals
+              << ",\"reduction_factor\":" << s.reduction_factor
+              << ",\"max_active_branches\":" << s.max_active_branches
+              << ",\"distinct_leaves\":" << s.distinct_leaves
+              << ",\"state_copies\":" << s.state_copies
+              << ",\"pool_slots_used\":" << s.pool_slots_used
+              << ",\"prefill_ms\":" << s.prefill_ms
+              << ",\"decode_ms\":" << s.decode_ms
+              << ",\"sample_ms\":" << s.sample_ms
+              << ",\"copy_ms\":" << s.copy_ms
+              << ",\"wall_ms\":" << s.wall_ms
+              << ",\"effective_tok_s\":" << s.effective_tok_s
+              << ",\"root_entropy\":" << s.root_entropy
+              << ",\"root_top1_prob\":" << s.root_top1_prob
+              << ",\"pruned_branches\":" << s.pruned_branches
+              << ",\"early_exited\":" << s.early_exited << "},\"seed_to_leaf\":";
+    array(result.seed_to_leaf);
+    std::cout << ",\"leaves\":[";
+  } else {
+    std::cout << name << "  " << s.num_seeds << " seeds, " << s.distinct_leaves << " leaves, "
+              << s.shared_evals << " forward evaluations (" << s.replay_evals << " replayed), "
+              << s.reduction_factor << "x reduction, " << s.wall_ms << " ms, "
+              << s.effective_tok_s << " effective tok/s\n";
+  }
+  bool first = true;
+  for (const auto& leaf : result.leaves) {
+    if (json) {
+      std::cout << (first ? "" : ",") << "{\"leaf_id\":" << leaf.leaf_id
+                << ",\"finish_reason\":" << unsigned(leaf.finish_reason)
+                << ",\"sum_logprob\":" << leaf.sum_logprob
+                << ",\"mean_logprob\":" << leaf.mean_logprob << ",\"seed_indices\":";
+    } else {
+      std::cout << "  leaf " << leaf.leaf_id << " ("
+                << (leaf.finish_reason == 0 ? "stop" : leaf.finish_reason == 1 ? "length" : "cancelled")
+                << ") seed indices ";
+    }
+    first = false;
+    array(leaf.seed_indices);
+    std::cout << (json ? ",\"tokens\":" : " tokens ");
+    array(leaf.tokens);
+    std::cout << (json ? "}" : "\n");
+  }
+  if (json) std::cout << "]}";
+}
+
+static int run(int argc, char** argv) {
+  if (argc < 4 || !strcmp(argv[3], "--help")) {
+    fprintf(stderr, "usage: dankattn <pack> minds <prompt.bin> [--mode tree|solo|both]\n"
+                    "       [--n N] [--seed U64] [--seeds-file PATH] [--max-new N]\n"
+                    "       [--temperature F] [--top-p F] [--top-k N] [--min-p F] [--sampler native|cpu]\n"
+                    "       [--grammar FILE.tmg] [--pool-slots N] [--batch-width 1..16] [--prune-beam K]\n"
+                    "       [--prune-mode multiplicity|logprob|mean_logprob] [--confidence-threshold F]\n"
+                    "       [--check-solo] [--check-solo-n K] [--json]\n"
+                    "Use 1..4096 seeds. A seeds file replaces --n and --seed. --check-solo-n checks the first K seeds.\n"
+                    "Beam pruning defaults to multiplicity. Without a grammar, a threshold in (0, 1] switches the tree\n"
+                    "to one greedy path when the root top-1 probability reaches it. Zero disables this (default).\n");
+    return argc < 4 ? 2 : 0;
+  }
+  MindRequest req;
+  std::string mode = "tree", seed_path;
+  uint32_t n = 64, check_n = 0;
+  uint64_t seed = 42;
+  bool json = false, check = false;
+  for (int i = 4; i < argc; ++i) {
+    const std::string opt = argv[i];
+    if (opt == "--json") { json = true; continue; }
+    if (opt == "--check-solo") { check = true; continue; }
+    if (++i == argc || !*argv[i]) throw std::invalid_argument("missing value for " + opt);
+    const char* value = argv[i];
+    if (opt == "--mode") {
+      mode = value;
+      if (mode != "tree" && mode != "solo" && mode != "both")
+        throw std::invalid_argument("--mode requires tree, solo or both");
+    } else if (opt == "--n") n = number<uint32_t>(opt, value, 1, max_seeds);
+    else if (opt == "--seed") seed = number<uint64_t>(opt, value);
+    else if (opt == "--seeds-file") seed_path = value;
+    else if (opt == "--max-new") req.max_new = number<uint32_t>(opt, value, 1);
+    else if (opt == "--temperature") req.policy.temperature = real(opt, value);
+    else if (opt == "--top-p") req.policy.top_p = real(opt, value);
+    else if (opt == "--top-k") req.policy.top_k = number<uint32_t>(opt, value);
+    else if (opt == "--min-p") req.policy.min_p = real(opt, value);
+    else if (opt == "--sampler") {
+      if (!strcmp(value, "native")) req.policy.backend = SamplerBackend::NativeQwen;
+      else if (!strcmp(value, "cpu")) req.policy.backend = SamplerBackend::CpuFull;
+      else throw std::invalid_argument("--sampler requires native or cpu");
+    } else if (opt == "--grammar") req.tmg_path = value;
+    else if (opt == "--pool-slots") req.pool_slots = number<uint32_t>(opt, value, 1);
+    else if (opt == "--batch-width") req.batch_width = number<uint32_t>(opt, value, 1, 16);
+    else if (opt == "--prune-beam") req.prune_beam = number<uint32_t>(opt, value);
+    else if (opt == "--prune-mode") {
+      if (!strcmp(value, "multiplicity")) req.prune_mode = PruneMode::Multiplicity;
+      else if (!strcmp(value, "logprob")) req.prune_mode = PruneMode::Logprob;
+      else if (!strcmp(value, "mean_logprob")) req.prune_mode = PruneMode::MeanLogprob;
+      else throw std::invalid_argument("--prune-mode requires multiplicity, logprob or mean_logprob");
+    } else if (opt == "--confidence-threshold") req.confidence_threshold = real(opt, value);
+    else if (opt == "--check-solo-n") { check_n = number<uint32_t>(opt, value, 1); check = true; }
+    else throw std::invalid_argument("unknown option " + opt);
+  }
+  if (!seed_path.empty()) req.seeds = read_seeds(seed_path);
+  else {
+    if (seed > UINT64_MAX - (n - 1)) throw std::invalid_argument("seed range exceeds uint64");
+    req.seeds.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) req.seeds.push_back(seed + i);
+  }
+  if (check_n > req.seeds.size()) throw std::invalid_argument("--check-solo-n exceeds the number of seeds");
+
+  std::ifstream prompt(argv[3], std::ios::binary | std::ios::ate);
+  if (!prompt) throw std::invalid_argument(std::string("cannot open prompt ") + argv[3]);
+  const std::streamoff bytes = prompt.tellg();
+  if (bytes <= 0 || bytes % 4) throw std::invalid_argument("expected a nonempty binary prompt of uint32 token IDs");
+  const uint64_t capacity = uint64_t(bytes / 4) + req.max_new + 64;
+  if (capacity > UINT32_MAX) throw std::invalid_argument("prompt and output exceed model capacity");
+  req.prompt_ids.resize(bytes / 4);
+  if (!prompt.seekg(0).read(reinterpret_cast<char*>(req.prompt_ids.data()), bytes))
+    throw std::invalid_argument("failed to read prompt");
+
+  qwen::kv8_force = 1;
+  // Every row is sampled from the full head. Skip the unused pruning
+  // shadow and drafter allocations in this standalone process.
+  setenv("DANKATTN_LM_PRUNE", "0", 1);
+  setenv("DANKATTN_DRAFTER", "none", 1);
+  qwen::Model model(argv[1], uint32_t(capacity));
+  req.policy.eos_id = model.eos;
+  const bool want_tree = mode != "solo" || check, want_solo = mode != "tree" || check;
+  MindResult tree, solo;
+  if (want_tree) {
+    tree = run_thousand_minds(model, req);
+    if (!tree.error.empty()) throw std::runtime_error(tree.error);
+  }
+  if (want_solo) {
+    MindRequest ref = req;
+    ref.prune_beam = 0;
+    if (check_n) ref.seeds.resize(check_n);
+    solo = run_solo_baseline(model, ref);
+    if (!solo.error.empty()) throw std::runtime_error(solo.error);
+  }
+
+  const size_t checked = want_tree && want_solo ? (check_n ? check_n : req.seeds.size()) : 0;
+  size_t mismatches = 0;
+  for (size_t i = 0; i < checked; ++i) {
+    const auto& a = tree.leaves.at(tree.seed_to_leaf.at(i));
+    const auto& b = solo.leaves.at(solo.seed_to_leaf.at(i));
+    if (a.tokens == b.tokens && a.finish_reason == b.finish_reason) continue;
+    if (++mismatches == 1) {
+      const auto diff = std::mismatch(a.tokens.begin(), a.tokens.end(), b.tokens.begin(), b.tokens.end());
+      std::cerr << "minds: first mismatch at seed index " << i << " (seed " << req.seeds[i]
+                << ") after " << diff.first - a.tokens.begin() << " matching tokens\n";
+    }
+  }
+  if (json) {
+    std::cout.precision(17);
+    std::cout << "{\"mode\":\"" << mode << "\",\"seeds\":";
+    array(req.seeds);
+  }
+  if (want_tree) print_result("tree", tree, json);
+  if (want_solo) print_result("solo", solo, json);
+  if (json) {
+    if (checked) std::cout << ",\"checked_seeds\":" << checked << ",\"mismatches\":" << mismatches
+                           << ",\"parity_ok\":" << (mismatches ? "false" : "true");
+    std::cout << "}\n";
+  } else if (checked) {
+    std::cout << "solo check  " << checked - mismatches << '/' << checked << " seeds matched\n";
+  }
+  return check && mismatches ? 1 : 0;
+}
+}  // namespace minds_cli
 
 int main(int argc, char** argv) {
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
-    if (argc < 3) { fprintf(stderr, "usage: dankattn <pack> score|gen|spec|vtest|prof|serve ...\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: dankattn <pack> score|gen|minds|spec|vtest|prof|serve ...\n"); return 2; }
     std::string mode = argv[2];
+    if (mode == "minds") {
+      try { return minds_cli::run(argc, argv); }
+      catch (const std::exception& e) { fprintf(stderr, "minds: %s\n", e.what()); return 2; }
+    }
     if (mode == "serve") {
       auto device = MTLCreateSystemDefaultDevice();
       if (!device) { fprintf(stderr, "DankAttn requires a visible Metal device.\n"); return 2; }

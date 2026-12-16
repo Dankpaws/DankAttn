@@ -8,6 +8,7 @@
 #include "qvision.h"
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <string>
 #include <span>
 #include <vector>
@@ -65,6 +66,15 @@ struct Layer {
   id<MTLBuffer> Kc, Vc, rawk, bk;                  // attention cache
   id<MTLBuffer> plehist;                           // PLE conv history
   id<MTLBuffer> gin;                               // GDN layer input rows (kept for commit)
+};
+
+// A text decode lane with just the mutable target state. The execution driver
+// owns the weights, gin, hidden tiles, logits and all other scratch.
+struct BranchSlot {
+  std::vector<Layer> L;
+  id<MTLBuffer> h_last_row = nil;
+  uint32_t cap = 0, pos = 0, conv_par = 0, ple_par = 0;
+  std::vector<uint32_t> history;  // only the PLE n-gram suffix is needed
 };
 
 struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of CKPT)
@@ -536,17 +546,25 @@ struct Model {
                                 std::map<std::string, double>* profile = nullptr, Output output = Output::Tokens);
   void commit(uint32_t j);
   // Lanes: several conversations (Models on the same pack, built with `share`) advance in ONE step.
-  // The rows of all lanes are concatenated (at most MAXM in total); every stateless op runs once over
+  // The rows of all lanes are concatenated (at most VMAX in total); every stateless op runs once over
   // all of them, the stateful ops (GatedDeltaNet, attention, PLE conv) once per lane on that lane's own
   // state and position. Called on the driver, whose scratch buffers the step uses; a lane's bits are the
   // same as when it runs alone. mode as forward(); after mode 1 call commit_lane on each lane.
-  struct LaneRef { Model* m; uint32_t row0, M, p0; int slot; };
+  struct LaneRef {
+    Model* m; uint32_t row0, M, p0; int slot;
+    // Branch lanes use the driver for positions and their own state below.
+    Layer* layers = m->L.data();
+    uint32_t cap = m->cap, conv_par = m->conv_par, ple_par = m->ple_par;
+  };
   std::vector<LaneRef> jl;  // non-empty while a joint step is being encoded
   std::vector<std::vector<uint32_t>> forward_lanes(const std::vector<Model*>& lanes,
                                                    const std::vector<std::vector<uint32_t>>& toks, int mode,
                                                    std::vector<std::vector<float>>* logits_out = nullptr,
                                                    double* gpu_ms = nullptr,
                                                    std::map<std::string, double>* profile = nullptr);
+  // One token per distinct branch. Full FP32 rows (stride lm_head.N) live until the next forward.
+  // No GPU token selection, MTP staging or DFlash2 taps.
+  const float* forward_branches(const std::vector<BranchSlot*>& lanes, const std::vector<uint32_t>& tokens);
   void commit_lane(Model& drv, uint32_t row0, uint32_t j);  // this lane's first j rows of the joint verify
   void encode_commit_lane(Rec& rc, Model& drv, uint32_t row0, uint32_t j);
   // Joint speculation. Every lane runs its own strict MTP chain (K = 1 << level, never > MAXD); the lanes'
@@ -621,6 +639,10 @@ struct Model {
   std::vector<uint32_t> generate_spec(const std::vector<uint32_t>& prompt, uint32_t n, SpecStats* st = nullptr);
 
  private:
+  template<class Lane, class TokenRow>
+  std::vector<std::vector<uint32_t>> forward_lanes_impl(const std::vector<Lane*>& lanes,
+      const std::vector<TokenRow>& toks, int mode, std::vector<std::vector<float>>* logits_out,
+      double* gpu_ms, std::map<std::string, double>* profile);
   std::vector<id<MTLCounterSampleBuffer>> prof_pool;  // per-op timestamps, PROF_OPS ops per buffer
   void mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t M,
           uint32_t slots_max = 0, uint32_t xstride = 0, uint32_t ystride = 0,

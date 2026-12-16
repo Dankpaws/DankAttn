@@ -88,7 +88,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [rc.cb encodeWaitForEvent:ple_event value:ple_wait];
     }
   }
-  const int df2_tap = (has_df2 && &l >= L.data() && &l < L.data() + nL) ? df2_tap_at_layer[size_t(&l - L.data())] : -1;
+  const int df2_tap = (has_df2 && !rc.branch_logits && &l >= L.data() && &l < L.data() + nL)
+                          ? df2_tap_at_layer[size_t(&l - L.data())] : -1;
   if (l.ple) {
     const bool landed = pending != 0;
     if (pending) {  // the previous MoE output must land in h before PLE reads it
@@ -785,6 +786,11 @@ void Model::prepare_sampling_rows(uint32_t ahead) {
 void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                         const Lin* head) {
   hc_block(rc, dn, up, norm, M, pending, moe_o);
+  if (rc.branch_logits) {
+    // Thousand Minds samples the full FP32 rows on the host. Leave amax_* untouched.
+    mm(rc, "mm.lm.head", lm_head, xf, logits, M);
+    return;
+  }
   const bool mapped = head && head == &mtp_head && has_sub_head;
   const bool per_row = !row_samp.empty();
   const bool sampled = per_row || (!lane_rows && temp > 0.0f);  // sampled tokens overwrite the argmax
@@ -1247,6 +1253,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output 
     }
   }
   if (MH) encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
+  if (rc.branch_logits) return MH;  // branches save h directly and have no drafter
   if (dec(M)) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
   if (has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0) {
     struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
@@ -1341,9 +1348,10 @@ void Model::encode_ple_lanes(Rec& rc, Layer& l, size_t li, int mode) {
   state_fence(rc);
   const size_t W = size_t(H) * HC;
   for (auto& ln : jl) {
-    Layer& ll = &l == &mtp ? ln.m->mtp : ln.m->L[li];  // the MTP layer is not in L
-    PleArgs pa{ln.M, 1, l.ple_kv.N, H, HC, ln.m->ple_par, 9, 3, 4, uint32_t(mode)};
-    id<MTLComputeCommandEncoder> e = rc.op("ple_conv");
+    Layer& ll = &l == &mtp ? ln.m->mtp : ln.layers[li];  // the MTP layer is not in L
+    PleArgs pa{ln.M, 1, l.ple_kv.N, H, HC, ln.ple_par, 9, 3, 4, uint32_t(mode)};
+    // The first dispatch waits for ple_gate. Branches have disjoint h rows and private histories.
+    id<MTLComputeCommandEncoder> e = rc.op("ple_conv", !rc.branch_logits || ln.row0 == 0);
     [e setComputePipelineState:k_ple_conv];
     [e setBuffer:h offset:ln.row0 * W * 4 atIndex:0];
     [e setBuffer:ple_gv offset:ln.row0 * W * 4 atIndex:1];
@@ -1358,8 +1366,8 @@ void Model::encode_ple_lanes(Rec& rc, Layer& l, size_t li, int mode) {
 void Model::encode_gdn_lanes(Rec& rc, Layer& l, size_t li, int mode) {
   state_fence(rc);
   for (auto& ln : jl) {
-    Layer& ll = &l == &mtp ? ln.m->mtp : ln.m->L[li];  // the MTP layer is not in L
-    GdnArgs ga{ln.M, 1, l.in.N, nk, nv, dk, dv, ln.m->conv_par, uint32_t(mode), ln.row0};
+    Layer& ll = &l == &mtp ? ln.m->mtp : ln.layers[li];  // the MTP layer is not in L
+    GdnArgs ga{ln.M, 1, l.in.N, nk, nv, dk, dv, ln.conv_par, uint32_t(mode), ln.row0};
     id<MTLComputeCommandEncoder> e = rc.op("gdn");
     [e setComputePipelineState:k_gdn];
     [e setBuffer:l.gin offset:size_t(ln.row0) * l.in.N * 4 atIndex:0];
@@ -1379,13 +1387,13 @@ void Model::encode_gdn_lanes(Rec& rc, Layer& l, size_t li, int mode) {
 void Model::encode_attn_lanes(Rec& rc, Layer& l, size_t li) {
   size_t score_offset = 0;
   for (auto& ln : jl) {
-    Layer& ll = &l == &mtp ? ln.m->mtp : ln.m->L[li];  // the MTP layer is not in L
+    Layer& ll = &l == &mtp ? ln.m->mtp : ln.layers[li];  // the MTP layer is not in L
     const uint32_t M = ln.M, p0 = ln.p0;
     const size_t r0 = ln.row0;
     const size_t o_y = r0 * l.in.N * 4, o_q = r0 * nh * hd * 4, o_iq = r0 * inh * ihd * 4,
                  o_sc = score_offset, o_sel = r0 * (budget / ratio) * 4, o_n = r0 * 4,
                  o_part = r0 * nh * ASPLIT * (hd + 2) * 4;
-    const uint32_t cap = ln.m->cap;  // K/V scale offset and score stride belong to this lane
+    const uint32_t cap = ln.cap;  // K/V scale offset and score stride belong to this lane
     score_offset += size_t(M) * (cap / ratio) * 4;
     id<MTLBuffer> rp = rope_slot[ln.slot], rb = rope_blk_slot[ln.slot];
     AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, ln.row0, kv8};
@@ -1507,12 +1515,16 @@ void Model::lanes_tables() {
 void Model::encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode) {
   state_fence(rc);
   LaneGdnH* tab = (LaneGdnH*)lane_gdn_tab.contents + li * NSLOT;
+  // Metal 4 already has the buffers in residency sets. Only legacy encoders need useResources.
   std::vector<id<MTLResource>> res;
+  if (!rc.mtl4_e) res.reserve(2 * jl.size());
   for (size_t k = 0; k < jl.size(); k++) {
-    Layer& ll = jl[k].m->L[li];
-    tab[k] = {ll.S.gpuAddress, ll.convh.gpuAddress, jl[k].M, jl[k].row0, jl[k].m->conv_par, 0};
-    res.push_back(ll.S);
-    res.push_back(ll.convh);
+    Layer& ll = jl[k].layers[li];
+    tab[k] = {ll.S.gpuAddress, ll.convh.gpuAddress, jl[k].M, jl[k].row0, jl[k].conv_par, 0};
+    if (!rc.mtl4_e) {
+      res.push_back(ll.S);
+      res.push_back(ll.convh);
+    }
   }
   GdnArgs ga{0, 1, l.in.N, nk, nv, dk, dv, 0, uint32_t(mode), 0};
   id<MTLComputeCommandEncoder> e = rc.op("gdn");
@@ -1529,33 +1541,41 @@ void Model::encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode) {
   [e dispatchThreadgroups:MTLSizeMake(nv, 1, jl.size()) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
 }
 
+// Batched attention shares one K/V scale offset. Mixed strides need per-slot RoPE and dispatches.
+static bool same_lane_capacity(const std::vector<Model::LaneRef>& lanes) {
+  for (const auto& ln : lanes)
+    if (ln.cap != lanes.front().cap) return false;
+  return true;
+}
+
 void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
-  // A batched dispatch shares one K/V scale offset. Keep the trunk batched
-  // but use the per-lane attention dispatches when the strides differ.
-  const uint32_t cap = jl.front().m->cap;
-  for (const auto& ln : jl)
-    if (ln.m->cap != cap) return encode_attn_lanes(rc, l, li);
+  if (!same_lane_capacity(jl)) return encode_attn_lanes(rc, l, li);
+  const uint32_t cap = jl.front().cap;
   const bool is_mtp = &l == &mtp;
   const size_t slot = is_mtp ? nL : li;
   LaneAttnH* tab = (LaneAttnH*)lane_attn_tab.contents + slot * NSLOT;
   const size_t toff = slot * NSLOT * sizeof(LaneAttnH);
   std::vector<id<MTLResource>> res;
-  uint32_t M = 0, sparse = 0, maxrows = 0, maxnb = 0;
+  if (!rc.mtl4_e) res.reserve(4 * jl.size());
+  uint32_t M = 0, sparse = 0, maxrows = 0, maxnb = 0, max_end = 0;
   bool completes = false;
   for (size_t k = 0; k < jl.size(); k++) {
-    Layer& ll = is_mtp ? jl[k].m->mtp : jl[k].m->L[li];
+    Layer& ll = is_mtp ? jl[k].m->mtp : jl[k].layers[li];
     tab[k] = {ll.Kc.gpuAddress, ll.Vc.gpuAddress, ll.rawk.gpuAddress, ll.bk.gpuAddress, jl[k].p0, jl[k].row0, jl[k].M, 0};
-    const uint32_t nb = (jl[k].p0 + jl[k].M) / ratio;
+    const uint32_t end = jl[k].p0 + jl[k].M;
+    max_end = std::max(max_end, end);
+    const uint32_t nb = end / ratio;
     if (nb > budget / ratio) {
       sparse++;
       maxnb = std::max(maxnb, nb);
       maxrows = std::max(maxrows, jl[k].M);
     }
-    for (id<MTLBuffer> b : {ll.Kc, ll.Vc, ll.rawk, ll.bk}) res.push_back(b);
-    for (uint32_t r = 0; r < jl[k].M; r++) completes |= (jl[k].p0 + r + 1) % ratio == 0;
+    if (!rc.mtl4_e)
+      for (id<MTLBuffer> b : {ll.Kc, ll.Vc, ll.rawk, ll.bk}) res.push_back(b);
+    completes |= nb != jl[k].p0 / ratio;
     M += jl[k].M;
   }
-  Layer& l0 = is_mtp ? jl[0].m->mtp : jl[0].m->L[li];  // any lane's buffers fill the unused bindings
+  Layer& l0 = is_mtp ? jl[0].m->mtp : jl[0].layers[li];  // any lane's buffers fill the unused bindings
   AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, 0, ratio, cap, budget, 0, kv8};
   auto lanes_bind = [&](id<MTLComputeCommandEncoder> e) {
     [e setBuffer:lane_attn_tab offset:toff atIndex:20];
@@ -1580,7 +1600,8 @@ void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
   [e setBuffer:rope_blk_lanes offset:0 atIndex:13];
   [e setBytes:&aa length:sizeof aa atIndex:14];
   lanes_bind(e);
-  [e dispatchThreadgroups:MTLSizeMake(M, nh + nkv + inh, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  // Indexer queries are only read by QSA. KV head zero still writes raw keys for future blocks.
+  [e dispatchThreadgroups:MTLSizeMake(M, nh + nkv + (sparse ? inh : 0), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   if (completes) {
     e = rc.op("attn_blocks");
     [e setComputePipelineState:k_attn_blocks_l];
@@ -1617,7 +1638,7 @@ void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   } else if (sparse) {
     for (auto& ln : jl) {
-      Layer& ll = is_mtp ? ln.m->mtp : ln.m->L[li];
+      Layer& ll = is_mtp ? ln.m->mtp : ln.layers[li];
       const uint32_t Ml = ln.M, p0 = ln.p0;
       if ((p0 + Ml) / ratio <= budget / ratio) continue;
       const size_t r0 = ln.row0, o_iq = r0 * inh * ihd * 4, o_sc = r0 * (cap / ratio) * 4, o_sel = r0 * (budget / ratio) * 4,
@@ -1653,7 +1674,11 @@ void Model::encode_attn_lanes_b(Rec& rc, Layer& l, size_t li) {
   [e setBuffer:attn_part offset:0 atIndex:6];
   [e setBytes:&aa length:sizeof aa atIndex:7];
   lanes_bind(e);
-  [e dispatchThreadgroups:MTLSizeMake(M, nkv, ASPLIT) threadsPerThreadgroup:MTLSizeMake(attn_mma ? 128 : 32 * (nh / nkv), 1, 1)];
+  // Bound only the grid. attn.metal still chooses and merges each row's own nsplits.
+  // Each row has at most max_end keys and nsplits divides by at least 32 (legacy 128).
+  const uint32_t attn_z = aa.skeys == 0 ? std::min(ASPLIT, (max_end - 1) / 32 + 1)
+                                      : std::min(16u, (max_end - 1) / 128 + 1);
+  [e dispatchThreadgroups:MTLSizeMake(M, nkv, attn_z) threadsPerThreadgroup:MTLSizeMake(attn_mma ? 128 : 32 * (nh / nkv), 1, 1)];
   e = rc.op("attn_merge");
   [e setComputePipelineState:k_attn_merge_l];
   [e setBuffer:attn_part offset:0 atIndex:0];
@@ -1669,63 +1694,106 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes(const std::vector<Model*
                                                         const std::vector<std::vector<uint32_t>>& toks, int mode,
                                                         std::vector<std::vector<float>>* logits_out, double* gpu_ms,
                                                         std::map<std::string, double>* profile) {
+  return forward_lanes_impl(lanes, toks, mode, logits_out, gpu_ms, profile);
+}
+
+const float* Model::forward_branches(const std::vector<BranchSlot*>& lanes, const std::vector<uint32_t>& tokens) {
+  forward_lanes_impl(lanes, tokens, 0, nullptr, nullptr, nullptr);
+  return static_cast<const float*>(logits.contents);
+}
+
+template<class Lane, class TokenRow>
+std::vector<std::vector<uint32_t>> Model::forward_lanes_impl(const std::vector<Lane*>& lanes,
+    const std::vector<TokenRow>& toks, int mode, std::vector<std::vector<float>>* logits_out,
+    double* gpu_ms, std::map<std::string, double>* profile) {
+  constexpr bool branches = std::is_same_v<Lane, BranchSlot>;
+  auto tokens = [&](size_t k) -> std::span<const uint32_t> {
+    if constexpr (branches) return {&toks[k], 1};
+    else return toks[k];
+  };
   if (lanes.empty() || lanes.size() != toks.size() || lanes.size() > size_t(NSLOT)) mtl::die("forward_lanes: 1..NSLOT lanes");
   if (!fused_layout) mtl::die("forward_lanes: needs the fused-layout pack");
   uint32_t M = 0;
   jl.clear();
   for (size_t k = 0; k < lanes.size(); k++) {
-    Model* m = lanes[k];
-    const uint32_t Ml = uint32_t(toks[k].size());
+    Lane* m = lanes[k];
+    const uint32_t Ml = uint32_t(tokens(k).size());
     if (Ml == 0 || m->pos + Ml > m->cap || size_t(VMAX) * (m->cap / ratio) * 4 > scores.length)
       mtl::die("forward_lanes: empty lane, insufficient scratch or full");
-    jl.push_back({m, M, Ml, m->pos, int(k)});
+    if constexpr (branches)
+      jl.push_back({this, M, Ml, m->pos, int(k), m->L.data(), m->cap, m->conv_par, m->ple_par});
+    else
+      jl.push_back({m, M, Ml, m->pos, int(k)});
     M += Ml;
   }
   if (M > VMAX) mtl::die("forward_lanes: more than VMAX rows");
   nsel = nsel_trunk;
-  for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel.contents)[r] = 0xFFFFFFFFu;
+  std::fill_n(static_cast<uint32_t*>(nsel.contents), M, 0xFFFFFFFFu);
   const uint32_t Kn = ngram ? (ngram->ngram_size - 1) * ngram->heads_per * ngram->dim : 0;
-  if (Kn) memset(ple_e.contents, 0, size_t((M + 15) / 16 * 16) * Kn * 2);
+  // rows_frag_at overwrites every active row. Only a partial tile needs zero padding.
+  auto* ple = Kn ? static_cast<uint16_t*>(ple_e.contents) : nullptr;
+  if (Kn && M % 16) memset(ple + size_t(M / 16) * 16 * Kn, 0, size_t(16) * Kn * 2);
+  // Only the per-lane attention fallback reads the individual RoPE slots.
+  const bool batched_attn = lane_batch && same_lane_capacity(jl);
+  auto* input = static_cast<uint32_t*>(ids.contents);
+  if constexpr (branches) memcpy(input, toks.data(), M * sizeof(uint32_t));
   for (auto& ln : jl) {
-    const auto& t = toks[size_t(ln.slot)];
-    memcpy((uint32_t*)ids.contents + ln.row0, t.data(), ln.M * 4);
-    set_rope(ln.p0, ln.M, ln.slot);
-    ln.m->pending_toks = t;
+    const size_t k = size_t(ln.slot);
+    const auto t = tokens(k);
+    auto& lane = *lanes[k];
+    if constexpr (!branches) {
+      memcpy(input + ln.row0, t.data(), t.size_bytes());
+      lane.pending_toks = toks[k];
+    }
+    if (!batched_attn) set_rope(ln.p0, ln.M, ln.slot);
     if (ngram) {
-      auto hist = dankattn::prompt_window(ln.m->history, t.data(), ln.M, ngram->ngram_size);
-      ngram->rows_frag_at(hist, ln.M, ln.row0, (uint16_t*)ple_e.contents);
+      auto hist = dankattn::prompt_window(lane.history, t.data(), ln.M, ngram->ngram_size);
+      ngram->rows_frag_at(hist, ln.M, ln.row0, ple);
     }
   }
   rope = rope_slot[0];
   rope_blk = rope_blk_slot[0];
   if (lane_batch) lanes_tables();
   // each row samples with its own lane's settings, keyed by its own position (as when the lane runs alone)
-  prepare_sampling_rows(1);
+  if constexpr (branches) row_samp.clear();
+  else prepare_sampling_rows(1);
   pre_frag_M = 0;
   Rec rc;
+  rc.branch_logits = branches;
   begin(rc, profile);
   lane_rows = true;
   const bool lp_full0 = lp_full;
-  if (logits_out) lp_full = true;  // the caller reads every logit
+  if (logits_out) lp_full = true;  // ordinary lanes requesting both tokens and full logits
   encode_trunk(rc, M, mode, jl[0].p0);
+  if constexpr (branches) {
+    // One fence for the final mixer, then independent copies to each branch's private state.
+    for (const auto& ln : jl) copy(rc, h, ln.row0, lanes[ln.slot]->h_last_row, 0, 1, H * HC, ln.row0 == 0);
+  }
   lp_full = lp_full0;
   lane_rows = false;
   row_samp.clear();
   const double ms = finish(rc, profile);
   if (gpu_ms) *gpu_ms = ms;
-  std::vector<std::vector<uint32_t>> out(lanes.size());
+  std::vector<std::vector<uint32_t>> out(branches ? 0 : lanes.size());
   if (logits_out) logits_out->assign(lanes.size(), {});
   for (auto& ln : jl) {
     const size_t k = size_t(ln.slot);
-    out[k].assign((const uint32_t*)amax_i.contents + ln.row0, (const uint32_t*)amax_i.contents + ln.row0 + ln.M);
+    if constexpr (!branches)
+      out[k].assign((const uint32_t*)amax_i.contents + ln.row0, (const uint32_t*)amax_i.contents + ln.row0 + ln.M);
     if (logits_out)
       (*logits_out)[k].assign((const float*)logits.contents + size_t(ln.row0) * vocab,
                               (const float*)logits.contents + size_t(ln.row0 + ln.M) * vocab);
     if (mode == 0) {
-      ln.m->pos += ln.M;
-      ln.m->conv_par ^= 1;
-      ln.m->ple_par ^= 1;
-      ln.m->history.insert(ln.m->history.end(), toks[k].begin(), toks[k].end());
+      auto& lane = *lanes[k];
+      lane.pos += ln.M;
+      lane.conv_par ^= 1;
+      lane.ple_par ^= 1;
+      const auto t = tokens(k);
+      lane.history.insert(lane.history.end(), t.begin(), t.end());
+      if constexpr (branches) {
+        const size_t keep = ngram ? ngram->ngram_size - 1 : 0;
+        if (lane.history.size() > keep) lane.history.erase(lane.history.begin(), lane.history.end() - keep);
+      }
     }
   }
   jl.clear();

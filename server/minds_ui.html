@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Thousand Minds Explorer</title>
+<style>
+:root {
+  --bg:#090a10; --panel:#11121b; --line:#272936; --well:#0d0e16;
+  --text:#f2f2fc; --sub:#a3a6bb; --muted:#85899f; --purple:#ad97ff;
+  --accent:#8864fa; --gold:#ffcd65; --green:#55dbba; --rose:#f28496;
+  --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+  color:var(--text); background:var(--bg); font-variant-numeric:tabular-nums;
+}
+* { box-sizing:border-box }
+body, h1, h2, p, pre { margin:0 }
+body { min-height:100vh; background:radial-gradient(ellipse at 25% 0%,#1c183139,transparent 65%) }
+button,input,select,textarea { font:inherit; color:inherit; accent-color:var(--accent) }
+button,select,summary,input[type=range],input[type=checkbox] { cursor:pointer }
+button { border:1px solid transparent; padding:0; background:transparent; border-radius:8px; transition:.16s }
+button:hover { color:white; background:#ffffff0b }
+button:active { transform:translateY(1px) }
+button:disabled { opacity:.45; cursor:default }
+:focus-visible { outline:2px solid #cabaeb; outline-offset:3px }
+svg.icon { width:18px; height:18px; flex:none; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
+.flex, .tool, .btn, h2, .status { display:flex; align-items:center; gap:9px }
+.between { justify-content:space-between }
+.tool { width:30px; height:30px; justify-content:center; color:var(--sub) }
+.btn { padding:9px 15px; border-color:#38394c; background:#191a25; font-size:13px; font-weight:550; justify-content:center }
+.btn:hover { border-color:#615781; background:#242237 }
+.wrap { width:min(1560px,96%); margin:auto }
+header { border-bottom:1px solid var(--line); background:#0d0e16db }
+header .wrap { height:74px }
+#brand { width:39px; height:39px; margin-right:3px }
+h1 { font-size:21px; line-height:1.1; letter-spacing:-.75px; font-weight:650 }
+h1 span { color:#afafc4; font-weight:400 }
+.status { color:var(--sub); font-size:12px; margin-right:10px; gap:8px }
+.status::before, .dot { content:""; width:7px; height:7px; border-radius:50%; background:var(--color,var(--purple)); flex:none }
+.status::before { box-shadow:0 0 9px var(--color,var(--purple)) }
+#demo .icon { color:var(--purple) }
+main { display:grid; grid-template-columns:clamp(286px,21vw,324px) minmax(0,1fr); align-items:start; gap:20px; padding:22px 0 }
+.card,dialog { background:var(--panel); border:1px solid var(--line); border-radius:15px; box-shadow:0 5px 18px #0001; min-width:0 }
+h2 { font-size:16px; font-weight:600; letter-spacing:-.3px }
+h2 .icon { color:var(--purple); width:19px; height:19px }
+.pad { padding:18px 20px }
+.rule { border-bottom:1px solid var(--line) }
+.small { color:var(--sub); font-size:12px }
+.eyebrow { font-size:11px; color:var(--sub); font-weight:600; letter-spacing:1.3px; text-transform:uppercase }
+aside .pad { padding:18px 19px }
+aside .heading { padding:13px 19px }
+#presets { margin-top:12px; display:grid; grid-template-columns:1fr 1fr; gap:9px }
+.preset { padding:12px; text-align:left; min-height:92px; font-size:13px; font-weight:500; line-height:1.3;
+  position:relative; background:#181924; border-color:#2d2f40; border-radius:10px }
+.preset .icon { display:block; width:20px; height:20px; margin-bottom:9px; color:var(--tone,var(--purple)) }
+.preset:hover { border-color:#7360a6 }
+.preset[aria-pressed=true] { border-color:#9672ff; background:linear-gradient(120deg,#302451,#241e39); color:#ede7ff }
+.preset[aria-pressed=true]::after { content:""; position:absolute; top:13px; right:12px; width:7px; height:7px;
+  border-radius:50%; background:var(--purple); box-shadow:0 0 0 3px #9770ff28 }
+label, .label { display:block; color:#d0d1e0; font-size:13px; font-weight:500 }
+.control + .control { margin-top:18px }
+select, textarea, input:not([type=range],[type=checkbox]) { background:var(--well); border:1px solid #303243; border-radius:8px; padding:10px 12px }
+select, textarea { width:100%; display:block; margin-top:8px; font-size:13px }
+select { appearance:none; padding-right:32px; background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 10 6' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23acafc5' stroke-width='1.5' fill='none'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-size:11px; background-position:right 13px center }
+input[type=range] { width:100%; appearance:none; margin:13px 0 4px; height:5px; border-radius:10px;
+  background:linear-gradient(to right,var(--accent) var(--fill),#303245 var(--fill)) }
+input[type=range]::-webkit-slider-thumb { appearance:none; width:14px; height:14px; border-radius:50%; background:#bdabff; box-shadow:0 0 0 3px #906aff33 }
+input[type=range]::-moz-range-thumb { width:14px; height:14px; border-radius:50%; background:#bdabff; border:none }
+#count,output { width:58px; appearance:textfield; border:1px solid #433365; text-align:center; border-radius:6px; font:600 13px var(--mono); background:#251e3b; color:#c6afff; padding:4px }
+#count::-webkit-inner-spin-button, #count::-webkit-outer-spin-button { appearance:none }
+.rangeEnds { color:var(--muted); font:11px var(--mono); margin-top:5px }
+#pruning { margin-top:21px }
+#pruning .small { margin-top:4px }
+.switch { width:36px; height:21px; border:none; margin:0; border-radius:18px; background:#3a3c50; appearance:none; position:relative }
+.switch::before { content:""; background:#f5f3ff; position:absolute; left:3px; top:3px; width:15px; height:15px; border-radius:50%; transition:.15s }
+.switch:checked { background:var(--accent) }
+.switch:checked::before { transform:translateX(15px) }
+#edit { margin-top:20px; width:100%; color:#c9c7db; background:transparent; border-color:#333546 }
+#edit:hover { background:#ffffff08 }
+#run { width:100%; font-weight:600; font-size:15px; padding:12px; background:linear-gradient(105deg,#8156f8,#6942da); border-color:#a482ff85; box-shadow:0 3px 14px #734ef022; color:white }
+#run:hover { filter:brightness(1.12) }
+#run.running { background:#422a4a; border-color:#9f5a91 }
+#results { display:grid; gap:17px; min-width:0 }
+#metrics { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); padding:20px 0 }
+.metric { padding:0 clamp(12px,1.5vw,26px); position:relative }
+.metric + .metric { border-left:1px solid var(--line) }
+.metric .flex { color:#aeaec3; gap:6px; font-size:12px; white-space:nowrap }
+.metric .icon { color:#ab98ee; width:16px; height:16px }
+.metric strong { font-size:clamp(21px,1.85vw,30px); line-height:1.2; font-weight:550; letter-spacing:-.7px; display:inline-block; margin-top:9px }
+.unit { margin-left:5px; color:#9b9eb5; font-size:13px }
+#meter { height:4px; border-radius:3px; background:#363748; margin-top:5px; position:absolute; width:70% }
+#meter div { height:100%; background:var(--green); border-radius:inherit }
+#badge { font-size:14px; margin-top:10px; padding:4px 9px; width:fit-content; border-radius:7px;
+  color:var(--color,var(--sub)); background:color-mix(in srgb,currentColor 9%,transparent); border:1px solid color-mix(in srgb,currentColor 22%,transparent); font-weight:600; white-space:nowrap }
+#treePanel { overflow:hidden }
+#treePanel.full { position:fixed; inset:12px; z-index:4; display:flex; flex-direction:column; box-shadow:0 0 0 50px #000b }
+body:has(.full) { overflow:hidden }
+.treeHead { padding:14px 19px }
+#runTitle { font-size:13px; color:var(--sub); border-left:1px solid #393a4a; padding-left:14px; margin-left:5px }
+.zoom { gap:0; border-radius:8px; border:1px solid var(--line); background:#161723 }
+.zoom .icon { width:15px }
+#fit { padding:4px; min-width:47px; font:12px var(--mono); color:#c5c6d9 }
+#viewport { overflow:auto; height:clamp(310px,39vh,504px); position:relative;
+  background:radial-gradient(#8886b51c .8px,transparent 1px) 0 0/17px 17px,radial-gradient(ellipse at 22% 50%,#291e5329,transparent 70%),#0d0e17; scrollbar-width:thin; scrollbar-color:#3e3858 transparent }
+.full #viewport { flex:1 }
+#tree { display:block; margin:auto; overflow:visible }
+#tree .pulse { pointer-events:none; animation:trace 3.2s linear infinite }
+@keyframes trace { from { stroke-dashoffset:140 } to { stroke-dashoffset:0 } }
+@media(prefers-reduced-motion:reduce) { #tree .pulse { display:none } }
+#tree .node { cursor:pointer; outline:none }
+#tree .node:hover .ring, #tree .node:focus-visible .ring { opacity:1; stroke-width:2 }
+#tree text { font:12px var(--mono); fill:var(--muted); text-anchor:middle; pointer-events:none }
+#tree text.winning { fill:var(--gold); font-weight:600 }
+#tip { pointer-events:none; position:fixed; z-index:6; padding:10px 13px; max-width:min(340px,90vw); background:#1b1c2af5;
+  border:1px solid #4b4668; border-radius:9px; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.6 var(--mono); box-shadow:0 8px 30px #0006 }
+.legend { flex-wrap:wrap; gap:9px 16px; min-height:44px; padding:11px 20px; border-top:1px solid var(--line) }
+.legend span { gap:6px }
+.legend .line { width:15px; height:3px; border-radius:4px; background:var(--gold) }
+#treeNote { margin-left:auto; font-size:11.5px; color:#999cb3 }
+#analysis { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr); gap:17px; align-items:start }
+#analysis .card { min-height:273px }
+.chip { font-size:11px; font-weight:500; padding:3px 8px; border-radius:6px; color:#b3b4c8; background:#212230 }
+#votes { overflow-y:auto; max-height:260px; padding:0 12px 12px; scrollbar-width:thin; scrollbar-color:#39384a transparent }
+.vote { display:grid; width:100%; grid-template-columns:minmax(80px,1.1fr) minmax(54px,1.25fr) .52fr .61fr .75fr; gap:10px; align-items:center;
+  padding:10px 9px; text-align:right; font:12.5px var(--mono); color:#c7c8dc; border-radius:6px }
+.vote.active { background:#9282fc12; border-color:#897ae33d }
+.vote .name { text-align:left; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.vote.win .name { color:var(--gold) }
+.vote.cut .name { color:var(--rose) }
+.vote.cut .bar div { background:#995264 }
+.vote.win.active { background:#ffbf4f0d; border-color:#ffbf4f25 }
+.vote .bar { height:7px; border-radius:4px; background:#28283b; overflow:hidden }
+.bar div { height:100%; border-radius:inherit; background:linear-gradient(90deg,#7451ee,#a98aff) }
+.win .bar div { background:linear-gradient(90deg,#eb9e39,var(--gold)) }
+.vote.labels { font-family:inherit; font-size:11.5px; line-height:1.3; color:var(--muted); padding:0 22px 9px; white-space:nowrap }
+.vote.labels span:first-child { text-align:left; grid-column:1/3 }
+#answer { color:var(--text); font:600 18px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; max-height:150px; overflow:auto }
+#detail { padding-top:0 }
+#detailMeta { color:var(--sub); margin:6px 0 13px; overflow-wrap:anywhere; font-size:13px }
+#leafStats { padding:12px 0; border-block:1px solid var(--line); display:flex; gap:22px; flex-wrap:wrap; font-size:12px; color:var(--muted) }
+#leafStats b { font:14px var(--mono); color:var(--text); display:block; margin-top:4px }
+details { margin-top:13px; color:var(--sub); font-size:13px }
+pre { margin:10px 0 0; padding:12px; background:#090a11; color:#cdd4eb; border-radius:8px; max-height:320px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.6 var(--mono) }
+[hidden] { display:none !important }
+#notice { padding:12px 16px; border:1px solid #5a4163; color:#f6c5d2; border-radius:10px; background:#251826; overflow-wrap:anywhere }
+footer { color:var(--muted); font-size:12px; text-align:center; padding-bottom:18px }
+dialog { width:min(540px,95%); color:inherit; padding:23px }
+dialog::backdrop { background:#020209b0; backdrop-filter:blur(5px) }
+dialog label,dialog p { margin:16px 0 }
+dialog p { color:#c5c7d9 }
+dialog textarea { resize:vertical; font:13px/1.6 var(--mono) }
+dialog input { width:100%; margin-top:6px }
+dialog .btn { margin:18px 0 0 auto }
+@media(max-width:1200px) {
+  .wrap { width:97% } main,#results,#analysis { gap:12px }
+  .metric { padding:0 10px } .metric .flex { font-size:11.5px } .metric .icon { display:none }
+  #analysis { grid-template-columns:minmax(0,1.5fr) minmax(260px,1fr) } .vote { gap:7px }
+  #runTitle { max-width:256px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+}
+@media(max-width:1050px) {
+  #metrics { grid-template-columns:repeat(3,1fr); row-gap:21px; padding:14px 0 }
+  .metric { padding:0 15px } .metric:nth-child(4) { border:0 } .metric strong,#badge { margin-top:4px }
+  #analysis { grid-template-columns:minmax(0,1fr) } #analysis .card { min-height:0 }
+  #runTitle { font-size:11px; max-width:158px; padding-left:9px }
+}
+@media(max-width:800px) {
+  .wrap { width:95% } main { grid-template-columns:minmax(0,1fr); padding:14px 0 }
+  header .wrap { height:64px } h1 { font-size:18px } #brand { width:30px; margin:0 }
+  .status { font-size:11px; margin:0 } #presets { grid-template-columns:repeat(4,minmax(0,1fr)) }
+  .preset { padding:10px; font-size:12px } .fields { display:grid; grid-template-columns:1fr 1fr; gap:18px }
+  .control + .control,#pruning,#edit { margin:0 } #edit { height:40px }
+  aside .pad { padding:13px 15px } aside .heading { padding:10px 15px }
+  .metric .icon { display:block } .legend { padding:10px 14px }
+}
+@media(max-width:620px) {
+  #demo { padding:8px; font-size:12px; gap:5px } .status { display:none }
+  h1 span { display:block; font-size:13px; letter-spacing:0; margin-top:2px }
+  .fields { gap:14px 10px } .preset { font-size:11px; padding:8px 6px; min-height:78px }
+  .preset .icon { width:17px; height:17px } #presets { gap:5px }
+  .preset[aria-pressed=true]::after { right:7px; width:5px; height:5px }
+  label,.label,select,#edit { font-size:12px } select { padding:10px 18px 10px 6px; background-position:right 6px center; background-size:9px }
+  #pruning .small { display:none } .switch { flex:none } .metric { padding:0 8px } .metric .icon { display:none }
+  .metric strong { font-size:20px } .metric .flex { font-size:11px } #badge { font-size:12px; padding:3px 5px }
+  .treeHead,.pad { padding:14px } #runTitle { border:0; padding:0; margin:3px 0 0; max-width:100% }
+  .treeHead>div:first-child { display:block; min-width:0 } .treeHead>div:last-child { gap:2px }
+  h2 { font-size:15px } #viewport { height:300px } #treeNote { margin:0; width:100% }
+  .vote { font-size:11.5px; grid-template-columns:1.1fr .8fr .55fr .64fr .68fr; gap:5px; padding:10px 5px }
+  .vote.labels { padding:0 17px 9px; font-size:11px } .legend { font-size:11px; gap:8px 12px }
+  footer { padding-inline:12px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap flex between">
+    <div class="flex">
+      <svg id="brand" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+        <g stroke="#9977ff" stroke-width="1.7" stroke-linejoin="round">
+          <path d="M20 3 35 12V28L20 37 5 28V12ZM5 12 20 20 35 12M20 37V20M20 3 5 28H35ZM5 12 20 37 35 12Z"/>
+        </g>
+        <g fill="#c1abff"><circle cx="20" cy="3" r="3"/><circle cx="5" cy="12" r="3"/><circle cx="35" cy="12" r="3"/><circle cx="35" cy="28" r="3"/><circle cx="5" cy="28" r="3"/><circle cx="20" cy="37" r="3"/></g>
+        <circle fill="white" cx="20" cy="20" r="3.5"/>
+      </svg>
+      <h1>Thousand Minds <span>Explorer</span></h1>
+    </div>
+    <div class="flex">
+      <div class="status" id="status" role="status">M5 Ultra preview</div>
+      <button class="btn" id="demo"><i data-icon="play"></i>Demo Preview</button>
+      <button class="tool" id="help" title="About this explorer" aria-label="About this explorer"><i data-icon="info"></i></button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <aside class="card">
+    <div class="heading flex between rule">
+      <h2><i data-icon="sliders"></i>Run settings</h2>
+      <button class="tool" id="reset" title="Reset preset settings" aria-label="Reset preset settings"><i data-icon="reset"></i></button>
+    </div>
+    <div class="pad rule">
+      <div class="eyebrow">Challenge presets</div>
+      <div id="presets">
+        <button class="preset" data-preset="p8"><i data-icon="briefcase"></i>8-Project<br>Portfolio</button>
+        <button class="preset" data-preset="p12" style="--tone:#82adff"><i data-icon="layers"></i>12-Project<br>Portfolio</button>
+        <button class="preset" data-preset="math" style="--tone:var(--gold)"><i data-icon="sigma"></i>Hard Math<br>Puzzle</button>
+        <button class="preset" data-preset="code" style="--tone:var(--green)"><i data-icon="code"></i>Verified Python<br>Algorithm</button>
+      </div>
+    </div>
+    <div class="pad rule fields">
+      <div class="control">
+        <label for="strategy">Strategy</label>
+        <select id="strategy">
+          <option value="constrained_search">Constrained Search</option>
+          <option value="weighted_vote">Weighted Vote Reasoning</option>
+          <option value="verify_code">Verified Code</option>
+          <option value="adaptive">Adaptive</option>
+        </select>
+      </div>
+      <div class="control">
+        <div class="flex between"><label for="n">Minds (N)</label><input id="count" type="number" min="1" max="1024" value="1024" aria-label="Exact number of minds"></div>
+        <input id="n" type="range" min="1" max="1024" value="1024">
+        <div class="rangeEnds flex between"><span>1</span><span>1,024</span></div>
+      </div>
+      <div class="control">
+        <div class="flex between"><label for="temp">Temperature</label><output for="temp" id="temperature">1.5</output></div>
+        <input id="temp" type="range" min="0" max="2" step="0.1" value="1.5">
+        <div class="rangeEnds flex between"><span>0.0</span><span>2.0</span></div>
+      </div>
+      <div class="control">
+        <label for="beam">Beam pruning</label>
+        <select id="beam"><option value="off">Off</option><option value="logprob">Logprob · top 16</option><option value="multiplicity">Multiplicity · top 16</option></select>
+      </div>
+      <div id="pruning">
+        <div class="flex between">
+          <label for="prune">Mid-tree verifier pruning</label>
+          <input id="prune" type="checkbox" role="switch" class="switch">
+        </div>
+        <p class="small">Stop infeasible prefixes early</p>
+      </div>
+      <button class="btn" id="edit"><i data-icon="file"></i><span>View prompt</span></button>
+    </div>
+    <div class="pad">
+      <button class="btn" id="run"><i data-icon="play"></i><span>Run solver</span></button>
+    </div>
+  </aside>
+  <div id="results">
+    <div id="notice" role="alert" hidden></div>
+    <section class="card" id="metrics" aria-label="Run telemetry" aria-live="polite">
+      <div class="metric"><div class="flex"><i data-icon="clock"></i>Wall time</div><strong id="wall">—</strong><span class="unit">ms</span></div>
+      <div class="metric"><div class="flex"><i data-icon="bolt"></i>Effective tok/s</div><strong id="speed">—</strong></div>
+      <div class="metric"><div class="flex"><i data-icon="layers"></i>Eval reduction</div><strong id="reduction">—</strong></div>
+      <div class="metric"><div class="flex"><i data-icon="cut"></i>Pruned branches</div><strong id="pruned">—</strong></div>
+      <div class="metric"><div class="flex"><i data-icon="gauge"></i>Confidence</div><strong id="conf">—</strong><div id="meter"><div></div></div></div>
+      <div class="metric"><div class="flex"><i data-icon="shield"></i>Verification</div><div id="badge">—</div></div>
+    </section>
+    <section class="card" id="treePanel">
+      <div class="treeHead flex between rule">
+        <div class="flex"><h2><i data-icon="tree"></i>Branching tree</h2><div id="runTitle"></div></div>
+        <div class="flex">
+          <div class="zoom flex">
+            <button class="tool" id="out" aria-label="Zoom out"><i data-icon="minus"></i></button>
+            <button id="fit" title="Fit to view">100%</button>
+            <button class="tool" id="in" aria-label="Zoom in"><i data-icon="plus"></i></button>
+          </div>
+          <button class="tool" id="expand" aria-label="Expand tree" title="Expand tree"><i data-icon="expand"></i></button>
+        </div>
+      </div>
+      <div id="viewport"><svg id="tree" role="group" aria-label="Prefix tree. Select a node to inspect its most frequent leaf."></svg></div>
+      <div class="legend small flex">
+        <span class="flex"><i class="line"></i>Winning path</span>
+        <span class="flex"><i class="dot"></i>Branch</span>
+        <span class="flex"><i class="dot" style="--color:var(--green)"></i><span id="validLabel">Feasible</span></span>
+        <span class="flex"><i class="dot" style="--color:var(--rose)"></i><span id="invalidLabel">Infeasible</span></span>
+        <span id="treeNote"></span>
+      </div>
+    </section>
+    <div id="analysis">
+      <section class="card">
+        <div class="pad flex between"><h2><i data-icon="chart"></i>Vote distribution</h2><span id="total" class="chip"></span></div>
+        <div class="vote labels"><span>Candidate</span><span>Seeds</span><span>Weight</span><span>Avg log P</span></div>
+        <div id="votes"></div>
+      </section>
+      <section class="card">
+        <div class="pad flex between"><h2><i data-icon="search"></i>Leaf inspector</h2><span class="chip" id="leafStatus"></span></div>
+        <div id="detail" class="pad">
+          <div id="answer"></div>
+          <div id="detailMeta"></div>
+          <div id="leafStats"></div>
+          <details id="raw"><summary>Raw output</summary><pre></pre></details>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+<footer id="source"></footer>
+<div id="tip" role="tooltip" hidden></div>
+<dialog id="about">
+  <div class="flex between"><h2>How to explore</h2><button class="tool" aria-label="Close" data-close><i data-icon="close"></i></button></div>
+  <p>Pick a challenge and run the solver. Each mind uses a different seed. Thick edges carry more seeds. Hover over a prefix for its statistics or select a node or vote to inspect a candidate.</p>
+  <p>Portfolio runs check every returned selection against the project rules. The best feasible candidate earns an optimum badge only if it matches an exhaustive search. Beam pruning keeps up to 16 branches. Verifier pruning rejects infeasible decisions as they appear.</p>
+  <p>Bars compare seed counts. Weights reflect counts adjusted by mean log probability relative to the most likely candidate. Pruned prefixes appear last, in red, without a vote weight. Confidence comes from the solver before local scoring.</p>
+  <p>The demo uses the M5 Ultra 8-project run in docs/benchmarks/thousand-minds.md. The timing, evaluation counts and winner are recorded. Branches, vote counts and logprobs illustrate the distribution. The run did not record confidence.</p>
+  <p>Live runs use the same origin at /v1/minds/solve. The tree updates when the server finishes. Code verification runs on the server.</p>
+  <label>Optional API key<input id="key" type="password" placeholder="For this tab only" autocomplete="off"></label>
+  <button data-close class="btn">Done</button>
+</dialog>
+<dialog id="editor">
+  <form method="dialog">
+    <div class="flex between"><h2 id="editorTitle">Challenge</h2><button type="button" class="tool" aria-label="Close" data-close><i data-icon="close"></i></button></div>
+    <label>Prompt<textarea id="prompt" rows="10" required></textarea></label>
+    <label id="testsLabel">Python assertions<textarea id="tests" rows="6"></textarea></label>
+    <button class="btn">Apply</button>
+  </form>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const icons = {
+  play:'M6 4 20 12 6 20Z', info:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v6M12 7h.01',
+  sliders:'M3 7h3m4 0h11M3 17h11m4 0h3M10 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+  reset:'M3 4v6h6M3 10a9 9 0 1 1 1 7', briefcase:'M3 7h18v14H3zM8 7V4q0-1 1-1h6q1 0 1 1v3M3 12q9 4 18 0M12 13v3',
+  layers:'m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5',sigma:'M19 7V4H5l8 8-8 8h14v-3',
+  code:'m7 6-5 6 5 6m10-12 5 6-5 6M14 3l-4 18', file:'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4',
+  clock:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2', bolt:'M14 2 4 14h7l-1 8 10-12h-7z',
+  cut:'M9 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0M8 8l12 12M8 16 20 4',
+  gauge:'M3 18a10 10 0 1 1 18 0M12 15l5-6M5 12h1m6-6v1m0 8v.1', shield:'m12 2 8 3v7q0 6-8 10-8-4-8-10V5zM8 12l3 3 5-6',
+  tree:'M8 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M21 5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M21 19a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M8 12c6 0 2-7 8-7M8 12c6 0 2 7 8 7',
+  plus:'M5 12h14M12 5v14', minus:'M5 12h14', expand:'M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6',
+  chart:'M4 5v14M8 6h12M8 12h7M8 18h10', search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
+  close:'M6 6l12 12M6 18 18 6'
+};
+function svg(tag, attrs, parent) {
+  const element = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k,v] of Object.entries(attrs)) element.setAttribute(k, v);
+  parent.append(element);
+  return element;
+}
+for (const i of document.querySelectorAll('[data-icon]')) {
+  const icon = svg('svg', {viewBox:'0 0 24 24',class:'icon','aria-hidden':'true'},i);
+  svg('path', {d:icons[i.dataset.icon]},icon);
+  i.replaceWith(icon);
+}
+function element(tag, parent, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  parent.append(e);
+  return e;
+}
+const number = (v, digits=0) => Number.isFinite(v) ?
+  v.toLocaleString('en-US',{maximumFractionDigits:digits,minimumFractionDigits:digits}) : '—';
+const shown = v => typeof v === 'string' ? v : JSON.stringify(v) ?? '';
+const names = 'ABCDEFGHIJKL';
+function portfolio(width) {
+  const costs = [4,3,5,4,6,2,5,3,4,2,3,4].slice(0,width);
+  const values = [8,6,12,11,14,5,13,8,12,6,9,14].slice(0,width);
+  const pairs = s => s.split(' ').map(p=>[...p].map(x=>names.indexOf(x))).filter(p=>Math.max(...p)<width);
+  const requires = pairs('CA DB GF IE JB KH LK'), conflicts = pairs('AE DG CH HJ EK GL');
+  const constraints = {costs,values,requires,conflicts,budget:15};
+  const prompt = [
+    'Maximize the value of a portfolio with total cost at most 15.',
+    'Project  Cost  Value',
+    ...costs.map((c,i)=>names[i]+'        '+c+'     '+values[i]),
+    requires.map(([a,b])=>names[a]+' requires '+names[b]).join(', ')+'.',
+    'Mutually exclusive pairs: '+conflicts.map(([a,b])=>names[a]+names[b]).join(', ')+'.',
+    'Return only a JSON object with a "selection" string of '+width+' bits in order '+names.slice(0,width)+'. A 1 selects the project.'
+  ].join('\n');
+  return {width, constraints, prompt, title:width+'-Project Portfolio', strategy:'constrained_search', n:1024, temp:1.5};
+}
+const presets = {
+  p8:portfolio(8), p12:portfolio(12),
+  math:{title:'Hard Math Puzzle', strategy:'weighted_vote', n:32, temp:.7,
+    prompt:'How many different circular bracelets have 8 black and 16 white beads if each gap between consecutive black beads contains 1 to 4 white beads? Rotations and reflections are equivalent. End with just the integer in \\boxed{...}.'},
+  code:{title:'Verified Python Algorithm', strategy:'verify_code', n:16, temp:.7,
+    prompt:'Implement longest_valid(s) returning the length of the longest contiguous well-formed substring of a string containing only ( and ). Return 0 for an empty string. Use linear time. Return Python code only.',
+    tests:["assert longest_valid('') == 0","assert longest_valid('(()') == 2","assert longest_valid(')()())') == 4",
+      "assert longest_valid('()(())') == 6","assert longest_valid('(()((())()') == 6","assert longest_valid('(()(()))(()))()(') == 12"].join('\n')}
+};
+
+let preset, current, pending, zoom = 1;
+function readRanges() {
+  for (const slider of [$('n'),$('temp')]) {
+    slider.style.setProperty('--fill',100*(slider.value-slider.min)/(slider.max-slider.min)+'%');
+  }
+  $('count').value = $('n').value;
+  $('temperature').textContent = (+$('temp').value).toFixed(1);
+}
+$('temp').oninput = $('n').oninput = readRanges;
+$('count').onchange = () => {
+  $('n').value = Math.round(Number($('count').value));
+  readRanges();
+};
+function setPreset(id) {
+  preset = presets[id];
+  for (const button of document.querySelectorAll('.preset')) {
+    button.setAttribute('aria-pressed',button.dataset.preset===id);
+  }
+  $('strategy').value = preset.strategy;
+  $('temp').value = preset.temp;
+  $('n').value = preset.n;
+  $('pruning').hidden = !preset.width;
+  $('prune').checked = !!preset.width;
+  $('beam').value = 'off';
+  $('prompt').value = preset.prompt;
+  $('tests').value = preset.tests || '';
+  $('testsLabel').hidden = !preset.tests;
+  $('tests').required = !!preset.tests;
+  $('editorTitle').textContent = preset.title;
+  $('edit').lastElementChild.textContent = preset.tests ? 'Edit prompt & tests' : 'View prompt';
+  readRanges();
+}
+for (const b of document.querySelectorAll('.preset')) b.onclick = () => setPreset(b.dataset.preset);
+$('reset').onclick = () => setPreset(Object.keys(presets).find(k=>presets[k]===preset));
+$('strategy').onchange = () => {
+  const strategy = $('strategy').value;
+  if (strategy === 'constrained_search' && !preset.width) setPreset('p8');
+  if (strategy === 'verify_code' && !preset.tests) setPreset('code');
+  if (['weighted_vote','adaptive'].includes(strategy) && (preset.width || preset.tests)) setPreset('math');
+  $('strategy').value = strategy;
+};
+$('edit').onclick = () => $('editor').showModal();
+$('help').onclick = () => $('about').showModal();
+for (const b of document.querySelectorAll('[data-close]')) b.onclick = () => b.closest('dialog').close();
+
+function buildRequest() {
+  const strategy = $('strategy').value, n = +$('n').value, beam = $('beam').value;
+  const body = {messages:[{role:'user',content:$('prompt').value.trim()}], strategy, n, seed:42,
+    temperature:+$('temp').value, max_tokens:preset.width?64:1024, top_p:preset.width?1:.95, top_k:64, min_p:0,
+    reasoning_effort:'off', pool_slots:256, batch_width:16, prune_beam:beam==='off'?0:Math.min(n,16),
+    prune_mode:beam==='off'?'logprob':beam};
+  if (strategy === 'constrained_search') {
+    body.decision_spec = {steps:preset.width, choices:['0','1'],prefix:'{"selection":"',suffix:'"}'};
+    if ($('prune').checked) body.constraints = preset.constraints;
+  } else if (strategy === 'verify_code') {
+    body.test_code = $('tests').value;
+    body.timeout_s = 2;
+  } else {
+    body.answer_format = body.messages[0].content===presets.math.prompt ? 'boxed' : 'auto';
+    if (strategy==='adaptive') body.confidence_threshold=.92;
+  }
+  return body;
+}
+
+// The measured aggregates and optimum are from the exact 8-project run in
+// docs/benchmarks/thousand-minds.md. Its individual leaves were not recorded.
+function preview() {
+  if (pending) pending.abort();
+  setPreset('p8');
+  $('prune').checked = false;
+  const examples = ['11111111','01011000','01011100','10000111','01001101','11100100','00001110',
+    '11010100','10001011','01000111','11010001','00001111','10101101','01001001','00010110',
+    '11100101','01111100','10000110','01011101','00110010','01011001','11000110'];
+  const counts = [155,122,104,93,86,68,59,55,49,44,34,30,26,21,17,14,11,10,8,7,6,5];
+  const leaves = examples.map((answer,i)=>({
+    answer, text:JSON.stringify({selection:answer}), count:counts[i], mean_logprob:Math.log(counts[i]/1024)/8
+  }));
+  render({answer:'01011100', verified:true, tree_summary:{leaves},
+    minds_stats:{num_seeds:1024,wall_ms:740.45,independent_evals:12288,shared_evals:444,
+                 reduction_factor:27.68,effective_tok_s:16595.4,pruned_branches:0}
+  },preset,buildRequest(),true);
+}
+$('demo').onclick = preview;
+
+function bitsOf(text) {
+  if (typeof text==='object') return text?.selection;
+  if (/^[01]+$/.test(text)) return text;
+  const partial = /^\s*\{\s*"selection"\s*:\s*"([01]*)/.exec(text);
+  return partial?.[1];
+}
+function evaluate(bits, task) {
+  if (!bits || bits.length!==task.width || !/^[01]+$/.test(bits)) return null;
+  const {costs, values, conflicts, requires, budget} = task.constraints;
+  const picked = [...bits].flatMap((b,i)=>b==='1'?[i]:[]);
+  const cost = picked.reduce((sum,i)=>sum+costs[i],0);
+  const value = picked.reduce((sum,i)=>sum+values[i],0);
+  const feasible = cost<=budget && !conflicts.some(([a,b])=>bits[a]==='1' && bits[b]==='1')
+    && !requires.some(([a,b])=>bits[a]==='1' && bits[b]==='0');
+  return {cost, value, feasible, projects:picked.map(i=>names[i]).join(', ')};
+}
+function optimum(task) {
+  let best = 0;
+  for (let mask=0; mask<2**task.width; mask++) {
+    const score = evaluate(mask.toString(2).padStart(task.width,'0'),task);
+    if (score.feasible) best = Math.max(best,score.value);
+  }
+  return best;
+}
+function candidates(result,task,body) {
+  const tree = result.tree_summary || {};
+  const votes = result.votes || [];
+  // With a decision grammar the server returns complete and pruned paths.
+  // Other strategies can return only grouped answers or a single verified program.
+  let rows = task.width ? tree.leaves : votes;
+  if (!rows?.length) rows = tree.leaves?.length ? tree.leaves : result.choices || votes;
+  if (!rows.length && result.answer) rows = [{answer:result.answer,text:result.raw_text,
+    count:body.n===1 || result.minds_stats?.early_exited ? body.n : null}];
+  const list = rows.map(row=>{
+    const text = row.answer ?? row.text ?? row.raw_text;
+    const bits = task.width ? bitsOf(text) : null;
+    const answer = bits ?? shown(text);
+    const pruned = ['pruned','cancelled',2,3].includes(row.finish_reason) ||
+      tree.pruned_prefixes?.includes(bits) || row.complete===false;
+    const score = task.width && !pruned ? evaluate(bits,task) : null;
+    const raw = row.text ?? row.raw_text ?? (shown(text)===shown(result.answer)?result.raw_text:null);
+    return {answer, raw, score, pruned, count:row.count ?? row.seed_indices?.length,
+      lp:row.mean_logprob, weight:row.weight, valid:task.width?!!score?.feasible:row.verified};
+  });
+  for (const prefix of tree.pruned_prefixes || []) {
+    if (!list.some(c=>c.answer===prefix)) list.push({answer:prefix,pruned:true,valid:false});
+  }
+  // Apply exactly the same feasibility and value ranking to blind and pruned
+  // portfolios. A blind solve may return an infeasible likelihood winner.
+  const count = c=>c.count ?? 0;
+  const winner = task.width ? list.filter(c=>c.valid).sort((a,b)=>b.score.value-a.score.value ||
+    a.score.cost-b.score.cost || count(b)-count(a) || b.lp-a.lp)[0] :
+    list.find(c=>c.answer===shown(result.answer));
+  if (winner && result.verified) winner.valid = true;
+  const bestLP = Math.max(...list.filter(c=>!c.pruned && Number.isFinite(c.lp)).map(c=>c.lp));
+  for (const c of list) {
+    if (!c.pruned && c.weight==null && Number.isFinite(c.lp) && c.count!=null) {
+      c.weight = c.count * Math.exp(Math.max(-20,c.lp-bestLP));
+    }
+  }
+  list.sort((a,b)=>Number(b===winner)-Number(a===winner) || Number(!!a.pruned)-Number(!!b.pruned) ||
+    (b.weight??count(b))-(a.weight??count(a)));
+  return {list, winner};
+}
+function render(result,task,body,demo=false) {
+  const stats = result.minds_stats || {};
+  const {list,winner} = candidates(result,task,body);
+  const best = task.width ? optimum(task) : null;
+  current = {result, task, body, demo, list, winner, best, selected:null};
+  $('notice').hidden = true;
+  $('status').textContent = demo ? 'M5 Ultra preview' : 'Run complete';
+  $('status').style.setProperty('--color',demo?'var(--purple)':'var(--green)');
+  $('runTitle').textContent = task.title+' · '+number(body.n)+(body.n===1?' mind':' minds');
+  $('wall').textContent = number(stats.wall_ms,2);
+  $('speed').textContent = number(stats.effective_tok_s ?? stats.independent_evals*1000/stats.wall_ms);
+  const reduction = stats.reduction_factor ?? stats.independent_evals/stats.shared_evals;
+  $('reduction').textContent = Number.isFinite(reduction)?number(reduction,2)+'×':'—';
+  // Normal grammar stops can also increment the OPBM counter. When available,
+  // count the union of verifier rejections and discarded beam paths instead.
+  const cuts = result.tree_summary?.pruned_prefixes;
+  const pruned = cuts ? new Set([...cuts,...list.filter(c=>c.pruned).map(c=>c.answer)]).size : stats.pruned_branches;
+  $('pruned').textContent = number(pruned);
+  $('pruned').parentElement.title = cuts?'Rejected prefixes and discarded beam paths':'Engine pruning counter';
+  const confidence = result.confidence;
+  $('conf').textContent = Number.isFinite(confidence)?number(100*confidence,1)+'%':'—';
+  $('meter').firstElementChild.style.width = (confidence || 0)*100+'%';
+  $('conf').parentElement.title = demo?'Confidence was not logged for this run':task.width?
+    'Server confidence in its selection before local scoring. The optimum is checked separately.':'Solver confidence';
+  const hit = task.width && winner?.score.value===best;
+  const mathCheck = body.messages[0].content===presets.math.prompt;
+  const verified = task.width ? !!winner : mathCheck ? /^265(?:\.0+)?$/.test(winner?.answer) : result.verified;
+  const checked = task.width || task.tests || mathCheck;
+  $('badge').textContent = hit?'★ Optimum':verified?'✓ Verified':task.width?'No feasible':checked?'Failed':'Unverified';
+  $('badge').style.setProperty('--color',hit?'var(--gold)':verified?'var(--green)':checked?'var(--rose)':'var(--sub)');
+  $('validLabel').textContent = task.width?'Feasible':'High confidence';
+  $('invalidLabel').textContent = task.width?'Infeasible / pruned':'Low confidence';
+  $('treeNote').textContent = demo ? 'Illustrative branches & votes' : task.width ?
+    number(list.length)+' paths · '+number(stats.shared_evals)+' shared evals' :
+    result.votes?.length ? 'Grouped answer prefixes' : 'Returned answers only';
+  $('source').textContent = demo ?
+    'M5 Ultra preview  ·  Qwen4-35B-A3B Prime  ·  Measured timing, evaluations and optimum  ·  Illustrative leaf data' :
+    'Live result  ·  '+body.strategy+'  ·  Seed '+body.seed+'  ·  Temperature '+body.temperature+'  ·  '+number(stats.shared_evals)+' shared evaluations';
+  const complete = list.filter(c=>!c.pruned).length;
+  $('total').textContent = number(complete)+(complete===1?' candidate':' candidates');
+  $('raw').open = false;
+  zoom = 1;
+  drawVotes();
+  inspect(winner || list[0]);
+}
+
+function drawVotes() {
+  const {list,winner} = current;
+  $('votes').replaceChildren();
+  $('votes').scrollTop = 0;
+  const highest = Math.max(1,...list.map(c=>c.count || 0));
+  for (const c of list) {
+    const button = element('button',$('votes'),null,'vote'+(winner===c?' win':c.pruned?' cut':''));
+    c.button = button;
+    button.title = c.answer.slice(0,240);
+    element('span',button,c.answer || '(root)','name');
+    const bar = element('div',button,null,'bar');
+    element('div',bar).style.width = (c.count || 0)/highest*100+'%';
+    element('span',button,number(c.count));
+    element('span',button,number(c.weight,2));
+    element('span',button,number(c.lp,2));
+    button.onclick = () => inspect(c);
+  }
+  if (!list.length) element('p',$('votes'),'No candidates were returned.','pad small');
+}
+function inspect(c,fromTree=false) {
+  const {winner,result,task,best,selected} = current;
+  selected?.button.classList.remove('active');
+  selected?.button.setAttribute('aria-pressed',false);
+  current.selected = c;
+  c?.button.classList.add('active');
+  c?.button.setAttribute('aria-pressed',true);
+  if (fromTree && c) $('votes').scrollTop = c.button.offsetTop-$('votes').firstElementChild.offsetTop;
+  const label = $('leafStatus');
+  label.textContent = !c?'No result':c===winner?'★ Winner':c.pruned?'Pruned':task.width ?
+    (c.valid?'Feasible':'Infeasible'):'Candidate';
+  label.style.color = !c?'':c===winner?'var(--gold)':c.valid?'var(--green)':c.valid===false?'var(--rose)':'';
+  $('answer').textContent = c?.answer ?? 'No answer';
+  $('answer').style.color = c && c===winner?'var(--gold)':'';
+  $('detailMeta').textContent = c?.score ? 'Projects '+(c.score.projects||'∅') : task.tests ?
+    result.candidates_passed+' of '+result.candidates_tested+' programs passed' :
+    c?.pruned?'Branch stopped before completion':task.width?'No complete selection':
+    result.minds_stats?.early_exited?'Adaptive early exit':'Weighted vote';
+  $('leafStats').replaceChildren();
+  const stats = c?.score ? [['Value / optimum',c.score.value+' / '+best],['Cost',c.score.cost+' / '+task.constraints.budget]] :
+    [['Weight',number(c?.weight,2)],['Avg log P',number(c?.lp,3)]];
+  stats.push(['Seeds', number(c?.count)]);
+  for (const [name,value] of stats) element('b',element('div',$('leafStats'),name),value);
+  $('raw').hidden = !c;
+  $('raw').querySelector('pre').textContent = c?.raw ?? 'The server did not include raw text for this candidate.';
+  drawTree(!fromTree);
+}
+
+// Build the decision trie from the returned leaf strings. With grouped text
+// answers, compress long suffixes to keep SVG depth independent of generation length.
+function trie() {
+  const {list,winner,task,selected} = current;
+  const node = prefix=>({prefix,children:new Map(),count:0,weightedLP:0,lpCount:0});
+  const root = node('');
+  for (const c of list) {
+    const parts = [...c.answer.slice(0,task.width || 10)];
+    if (c.answer.length>parts.length) parts.push(c.answer.slice(parts.length));
+    let p = root;
+    function add() {
+      p.count += c.count || 0;
+      if (Number.isFinite(c.lp) && c.count) {
+        p.weightedLP += c.count*c.lp;
+        p.lpCount += c.count;
+      }
+      if (c===winner) p.win = true;
+      if (c===selected) p.selected = true;
+      if (!p.sample || (c.count||0)>(p.sample.count||0)) p.sample = c;
+    }
+    add();
+    for (const part of parts) {
+      if (!p.children.has(part)) p.children.set(part,node(p.prefix+part));
+      p = p.children.get(part);
+      add();
+    }
+    p.leaf = c;
+  }
+  return root;
+}
+function showTip(p,x,y) {
+  const tip = $('tip');
+  const prefix = p.prefix.length>100?p.prefix.slice(0,100)+'…':p.prefix||'Root';
+  tip.textContent = 'Prefix  '+prefix+'\nSeeds   '+number(p.count||null)+'\n'+
+    (p.leaf?'Mean logprob':'Descendant mean logprob')+'  '+number(p.weightedLP/p.lpCount,3);
+  if (p.leaf?.score) tip.textContent += '\nValue   '+p.leaf.score.value+' · Cost '+p.leaf.score.cost;
+  tip.hidden = false;
+  tip.style.left = Math.max(4,Math.min(innerWidth-tip.offsetWidth-8,x+14))+'px';
+  tip.style.top = Math.max(4,Math.min(innerHeight-tip.offsetHeight-8,y+14))+'px';
+}
+function drawTree(center=false) {
+  if (!current) return;
+  const {task,list,winner} = current;
+  const tree = $('tree'), view = $('viewport');
+  tree.replaceChildren();
+  $('tip').hidden = true;
+  const root = trie(), nodes = [];
+  let leaves = 0, depth = 1;
+  function layout(p,parent=null,level=0) {
+    nodes.push(p);
+    p.depth = level;
+    p.parent = parent;
+    depth = Math.max(level,depth);
+    const kids = [...p.children.values()].sort((a,b)=>a.prefix.localeCompare(b.prefix));
+    for (const kid of kids) layout(kid,p,level+1);
+    p.row = kids.length ? (kids[0].row+kids[kids.length-1].row)/2 : leaves++;
+  }
+  layout(root);
+  depth = Math.max(depth,task.width || 1);
+  const W = Math.max(280,view.clientWidth*zoom);
+  const H = Math.max(view.clientHeight,Math.min(12000,leaves*10+55))*zoom;
+  tree.setAttribute('width',W);
+  tree.setAttribute('height',H);
+  $('fit').textContent = Math.round(zoom*100)+'%';
+  $('in').disabled = zoom>=3;
+  $('out').disabled = zoom<=.5;
+  if (!list.length) {
+    svg('text',{x:W/2,y:H/2},tree).textContent = 'No returned paths';
+    return;
+  }
+  const tag = W>=520 && winner?.answer.slice(0,14);
+  const tagWidth = tag ? Math.max(70,tag.length*7.5+38) : 0;
+  const margin = W>=520 ? 34 : 20;
+  const step = (W-2*margin-tagWidth)/depth;
+  const x = col => margin+step*col;
+  const top = task.width?45:30;
+  for (const p of nodes) {
+    p.x = x(p.depth);
+    p.y = leaves===1?H/2:top+(H-top-24)*p.row/(leaves-1);
+  }
+  if (task.width) {
+    for (let i=1;i<=depth;i++) {
+      svg('path',{d:'M'+x(i)+' 33V'+(H-14),stroke:'#8886c51a','stroke-dasharray':'3 6'},tree);
+      svg('text',{x:x(i),y:23},tree).textContent = names[i-1];
+    }
+  }
+  const active = '#a283ff', gold = '#ffcb62', green = '#55daba', rose = '#e77892';
+  const ordered = nodes.slice(1).sort((a,b)=>Number(!!a.win)-Number(!!b.win));
+  for (const p of ordered) {
+    const from = p.parent;
+    const d = 'M'+from.x+' '+from.y+'C'+(from.x+.48*step)+' '+from.y+' '+(p.x-.48*step)+' '+p.y+' '+p.x+' '+p.y;
+    const width = 1.05+11*p.count/Math.max(root.count,1);
+    const stroke = p.win?gold:p.selected?'#cfbdff':'#8d71ff';
+    const edge = {d,stroke,fill:'none','stroke-linecap':'round'};
+    if (p.win) svg('path',{...edge,'stroke-width':width+7,opacity:.09},tree);
+    svg('path',{...edge,'stroke-width':p.win?Math.max(2.8,width):width,
+      opacity:(p.win || p.selected) ? .99 : .42+.48*Math.sqrt(p.count/Math.max(from.count,1))},tree);
+    if (p.win) svg('path',{...edge,class:'pulse',stroke:'#fff8cc','stroke-width':1.8,
+      opacity:.68,'stroke-dasharray':'10 130',style:'animation-delay:'+((from.x%140)/140-1)*3.2+'s'},tree);
+  }
+  for (const p of nodes) {
+    const c = p.leaf;
+    const good = c?.valid ?? (p.count>=root.count*.25);
+    const color = p.win?gold:!c?active:good?green:rose;
+    const r = !p.parent?8:p.win?5:c?3.8:3+2.6*Math.sqrt(p.count/Math.max(1,root.count));
+    const g = svg('g',{class:'node',role:'button',tabindex:c || !p.parent?0:-1,
+      'aria-label':(p.prefix.slice(0,100)||'Root')+', '+number(p.count||null)+' seeds',
+      transform:'translate('+p.x+' '+p.y+')'},tree);
+    if (p.win || p.selected) svg('circle',{r:r+5,fill:color,opacity:.12},g);
+    svg('circle',{r:r+3.2,fill:'none',stroke:color,class:'ring',opacity:p.selected && c?1:0},g);
+    svg('circle',{r,fill:c || p.win?color:'#211937',stroke:p.win?'#ffe1a1':color,'stroke-width':1.6},g);
+    if (!p.parent) svg('circle',{r:3,fill:'#5a3c23'},g);
+    svg('circle',{r:Math.max(r+3,7),fill:'transparent'},g);
+    if (c && c===winner && tag) {
+      svg('rect',{x:14,y:-13,width:tagWidth,height:26,rx:6,fill:'#302619',stroke:'#76572b'},g);
+      svg('text',{x:14+tagWidth/2,y:4,class:'winning'},g).textContent = '★ '+tag;
+    }
+    g.onpointerenter = g.onpointermove = e=>showTip(p,e.clientX,e.clientY);
+    g.onpointerleave = g.onblur = ()=>$('tip').hidden=true;
+    g.onfocus = () => { const rect=g.getBoundingClientRect(); showTip(p,rect.x,rect.y); };
+    g.onclick = () => inspect(c || p.sample,true);
+    g.onkeydown = e=>{ if (e.key==='Enter'||e.key===' ') { e.preventDefault(); g.onclick(); } };
+  }
+  if (center) {
+    const focus = nodes.find(p=>p.leaf && p.selected) || root;
+    view.scrollTop = focus.y-view.clientHeight/2;
+    view.scrollLeft = zoom<=1 ? 0 : focus.x-view.clientWidth/2;
+  }
+}
+for (const [id,delta] of [['out',-.25],['in',.25],['fit',0]]) {
+  $(id).onclick = () => { zoom=delta?zoom+delta:1; drawTree(true); };
+}
+$('expand').onclick = () => {
+  const full = $('treePanel').classList.toggle('full');
+  $('expand').title = full?'Collapse tree (Esc)':'Expand tree';
+  $('expand').setAttribute('aria-label',$('expand').title);
+};
+document.addEventListener('keydown',e=>{
+  if (e.key==='Escape' && $('treePanel').classList.contains('full')) $('expand').click();
+});
+new ResizeObserver(()=>drawTree(true)).observe($('viewport'));
+
+async function run() {
+  if (pending) { pending.abort(); return; }
+  if (location.protocol==='file:') {
+    $('notice').textContent = 'For live inference, open /minds-ui on the running DankAttn server. Demo Preview works offline.';
+    $('notice').hidden = false;
+    return;
+  }
+  const task = preset, body = buildRequest();
+  if (!body.messages[0].content || (task.tests && !body.test_code.trim())) {
+    $('editor').showModal();
+    return;
+  }
+  const controller = new AbortController();
+  pending = controller;
+  $('notice').hidden = true;
+  $('run').classList.add('running');
+  const start = performance.now();
+  const update = () => $('run').lastElementChild.textContent = 'Cancel · '+((performance.now()-start)/1000).toFixed(1)+' s';
+  update();
+  const timer = setInterval(update,100);
+  const previous = $('status').textContent;
+  $('status').textContent = 'Solving '+task.title+'…';
+  try {
+    const headers = {'Content-Type':'application/json'};
+    if ($('key').value) headers.Authorization = 'Bearer '+$('key').value;
+    const response = await fetch('/v1/minds/solve',{
+      method:'POST',headers,body:JSON.stringify(body),signal:controller.signal
+    });
+    const result = await response.json().catch(()=>null);
+    if (!response.ok || result?.error || !result?.minds_stats) {
+      const reason = result?.error?.message ?? result?.error ?? result?.detail;
+      throw new Error(reason ? shown(reason) : 'Expected a solve response from /v1/minds/solve (HTTP '+response.status+').');
+    }
+    if (!controller.signal.aborted) render(result,task,body);
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      $('notice').textContent = 'Solve failed. '+error.message+' Previous results are still shown.';
+      $('notice').hidden = false;
+    }
+    if ($('status').textContent.startsWith('Solving')) $('status').textContent = previous;
+  } finally {
+    pending = null;
+    clearInterval(timer);
+    $('run').classList.remove('running');
+    $('run').lastElementChild.textContent = 'Run solver';
+  }
+}
+$('run').onclick = run;
+preview();
+</script>
+</body>
+</html>

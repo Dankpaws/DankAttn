@@ -182,3 +182,33 @@ curl http://127.0.0.1:8344/v1/parallel \
     "stream": false
   }'
 ```
+
+## Thousand Minds for Qwen4
+
+Use matching builds of the server and engine. Send a non-streaming text request to
+`POST /v1/minds/completions` or use `messages` at `POST /v1/minds/chat/completions`.
+
+```json
+{"prompt":"Choose a color.","enum_choices":["red","green","blue"],"seed":42,"n":16,"max_tokens":16}
+```
+
+The server uses consecutive seeds starting at `seed`. Supply `seeds` for an explicit
+list. The HTTP limit is 1024 seeds. Start small because diverging sequences require
+separate state. The engine shares equal prefixes and returns distinct choices.
+Look up sample i with `choices[seed_to_choice[i]]`. The ratio between
+`minds_stats.independent_evals` (the sum of sampled sequence lengths) and
+`shared_evals` counts token evaluations. Measure wall time separately.
+
+Use `POST /v1/minds/solve` for weighted voting, adaptive stopping or constrained
+search. Chat accepts a nested `"minds":{"strategy":"adaptive","n":16}` option
+at `/v1/chat/completions`. Voting measures agreement. It cannot establish correctness.
+A local demo is available at `/minds-ui`.
+
+The server rejects `verify_code`, `code_vote` and `code_judge` unless the operator
+sets `DANKATTN_MINDS_ALLOW_CODE=1`. These strategies execute generated Python in a
+restricted subprocess with a per-program timeout of at most 10 seconds. Only enable
+them in an isolated, trusted environment. Treat programs and test results as untrusted.
+Keep execution disabled on shared or public servers.
+
+Run `python bench/test_live_server_minds.py --pack "$PACK"` on a free Apple Silicon
+host after building Qwen4. Use `--self-test` for the offline fixtures.
