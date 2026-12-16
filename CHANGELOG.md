@@ -2,8 +2,19 @@
 
 ## Unreleased
 
-- On M5 Ultra, Qwen4 Prime pools can reuse spare space in the main cache for up to three long worker conversations. Larger prompts can still use the full context after the workers finish. [Limits and rollback](docs/qwen4-prefill-lanes.md#long-conversations)
+- Qwen4 root-model startup refuses GPUs that report incompatible BF16 or INT8 cooperative matrix layouts instead of continuing to inference.
 - Prime can keep a long chat warm when workers arrive during a reply, including chats that started from a shared prefix. Returning turns get earlier prefill time while other clients decode.
+- [Active support](docs/support.md) now covers Qwen4-35B-A3B Prime, Qwen4-35B-A3B W4 and Hy4-flash v4. The original Qwen4 W8, Inkling-2-Mini and ERNIE-5.5-Flash-Preview are legacy. The CLI keeps their names, labels them in `models` and `doctor`, and warns when you select one. No installed pack is replaced.
+- The Studio workflow defaults to the active packs. Shared matrix checks still run without legacy weights. Select `all` for Inkling and ERNIE checks.
+- Qwen4 constrained tool calls no longer scan the whole vocabulary for each parameter-name token of a non-strict tool. The grammar mask now takes about 1 ms instead of about 0.4 s and allows the same tokens.
+- Qwen4 tool calls return a boolean parameter written as Python `True` or `False` as a JSON boolean instead of the string `"True"` or `"False"`. Only parameters whose schema type is boolean change.
+- `tools/w4_sweep.py` measures what W4 costs per dense group of a Qwen4 pack. It writes a copy with one group requantized from W8 to W4 g64, runs the engine's `nll` on it and reports the delta against the unchanged pack. The source pack is not modified.
+
+## v2026.12.13
+
+- Qwen4 overlaps independent decode work, batches DFlash2 verification and lane updates, and reuses pooled prefixes. The release keeps the original pack precision.
+
+- On M5 Ultra, Qwen4 Prime pools can reuse spare space in the main cache for up to three long worker conversations. Larger prompts can still use the full context after the workers finish. [Limits and rollback](docs/qwen4-prefill-lanes.md#long-conversations)
 - `dankattn run hy4-v3 --pull` and `serve hy4-v3 --pull` now download and repair v3 in the v3 directory. `hy4` still selects v4.
 - Fix a Python 3.11 syntax error in `convert/pack.py` when formatting the Qwen4 precision description.
 - Qwen4 plain-text chat responses now preserve indentation and trailing whitespace in JSON, matching the streamed text.

@@ -1,149 +1,100 @@
 # DankAttn
 
-Fast local inference on Apple Silicon. Without giving up correctness to get there.
+Fast local inference on Apple Silicon — without giving up correctness to get there.
+
+[Install](#get-started) · [Benchmarks](https://bench.dankpaws.com/) · [API](docs/api.md) · [Releases](https://github.com/Dankpaws/DankAttn/releases) · [Support](docs/support.md) · [Contribute](CONTRIBUTING.md)
 
 ![DankAttn](assets/dankattn-hero.jpg)
 
-Local AI inference tends to get tuned for the screenshot. Quantize harder, skip the
-checks, post the tokens-per-second number. Few are checking whether the model
-still says what it would have said at one quarter of the bits.
+Local AI inference tends to get tuned for the screenshot: quantize harder, skip the checks, post the tokens-per-second number. Few verify whether the model still produces the same output after every optimization.
 
-DankAttn works the other way around. An optimization has to show that it doesn't change
-the output before it's allowed to make anything faster. The speed comes from things
-that don't cost quality: hand-written Metal kernels, careful memory layout, batching,
-and speculative decoding that checks every token.
+DankAttn is a Metal 4 inference engine written in Objective-C++ and Metal, with an OpenAI- and Anthropic-compatible server. Every optimization has to preserve output correctness before it lands. Speed comes from things that don't trade away quality: hand-written Metal kernels, register-direct memory layouts, exact continuous batching, and speculative decoding that verifies every token.
 
 ## The rails
 
-- Speculation is exact. Draft tokens are checked against the full model, and
-  sampling is seeded per position. This means turning speculation on gives you the same
-  text you'd get with it off (at any temperature!).
-- Batching is exact. Four requests sharing the GPU get the same tokens each would
-  have gotten alone.
-- Quantization gets measured. Every pre-packed model is compared against the
-  original BF16 weights and the gap is published. For example, Inkling-2-Mini scores 86.2% on MMLU. The BF16 reference on SGLang scores 86.0%.
-- Kernels compile with Metal's strict floating-point modes so results don't drift
-  between runs or batch sizes.
-- Regression tests check all of the above before a change lands.
-- Ideas that didn't pan out are written down too. Each model's notes list the
-  optimizations we tried and threw out. And why.
+- **Exact speculation:** Draft tokens (DFlash2, MTP, PLE n-gram, burst edit) are verified against the target model with per-position seeded sampling. Turning speculation on produces the same tokens as turning it off, at any temperature.
+- **Exact batching:** Concurrent requests sharing the GPU produce the same tokens each request would produce alone, including grammar-constrained tool calls and logprobs.
+- **Measured quantization:** Pre-packed models are measured against full-precision references (KL divergence, top-1 agreement, and expected acceptance rate) with raw logs published on [bench.dankpaws.com](https://bench.dankpaws.com/).
+- **Strict Metal arithmetic:** Kernels compile with strict floating-point modes and automated regression gates on Apple Silicon before merge.
+- **Documented dead ends:** Rejected kernels and precision-degrading experiments are kept out of releases and written down alongside the wins.
 
 ## Models
 
-Models and architectures will be built out as the frontier expands. DankAttn currently supports the following models. Contributions for additional support are welcome.
+DankAttn actively maintains three production packs. A correctness regression in any active pack blocks a release.
 
-| Model                   | Mac you need | Name           |
-| :---------------------- | :----------- | :------------- |
-| Qwen4-35B-A3B (W4)      | 32 GB        | `qwen4-35b`    |
-| Qwen4-35B-A3B (W8)      | 64 GB        | `qwen4-35b-w8` |
-| Qwen4-35B-A3B (Prime)   | 64 GB        | `qwen4-35b-prime` |
-| Inkling-2-Mini          | 32 GB        | `inkling2`     |
-| Hy4-flash (220B MoE)    | 96 GB        | `hy4`          |
-| ERNIE-5.5-Flash-Preview | 96 GB        | `ernie55`      |
+| Pack | Unified memory | CLI name | Notes |
+| :--- | :--- | :--- | :--- |
+| **Qwen4-35B-A3B Prime** | 64 GB+ | `qwen4-35b-prime` | Flagship precision: W8-g64 experts & input projections, FP16 dense weights, 8-bit PLE table, native 1M context on 96 GB. |
+| **Qwen4-35B-A3B W4** | 32 GB+ | `qwen4-35b` | Compact W4-g64 pack for 32–48 GB Macs and maximum single-stream decode throughput. |
+| **Hy4-flash** (220B MoE) | 96 GB+ | `hy4` | Large-model MoE option using the public v4 pack (`pack-v4-h128-w6`). |
 
-**Qwen4-35B-A3B** is the recommended starting point: `qwen4-35b` (W4) runs on 32 GB+ Macs, `qwen4-35b-w8` on 64 GB+. Both ship with the 11.9 GiB SSD-resident 4-bit PLE n-gram table, native MTP, the `RadixArk/Qwen4-35B-A3B-Dflash2` overlay drafter and a restricted draft vocabulary head (32K tokens on W4, 64K on W8); native **1M context** fits on 96 GB Macs. `qwen4-35b-prime` (64 GB+, 1M context on 96 GB) is the closest to the original weights: 8-bit experts and attention/GDN input projections, FP16 everywhere else, an 8-bit n-gram table; see [how it compares with other 8-bit builds](docs/benchmarks/qwen4-8bit-comparison.md). Dense `qwen4` remains synthetic-only until dense checkpoints ship.
+Memory recommendations reflect the [automatic profiles](docs/install.md). Check [hardware support](#hardware) before downloading (**Qwen4 is disabled by default on M4 Max** due to [Issue #11](https://github.com/Dankpaws/DankAttn/issues/11)).
 
-## Hardware
+**Legacy packs:** `qwen4-35b-w8`, `inkling2` (Inkling-2-Mini), and `ernie55` (ERNIE-5.5-Flash-Preview) remain available in the CLI and source tree for existing installs, but are no longer routinely tested or updated. See [docs/support.md](docs/support.md#legacy-packs).
 
-Hardware status applies to the model and code path tested. The M5 Ultra is **maintainer-tested** on
-every merge to `main`. **Community-verified** results cover the listed chip, commit and date.
-Contributors have [no ongoing testing obligation](CONTRIBUTING.md#hardware--verification-requirements).
+## Benchmarks
 
-**Experimental** features require explicit opt-in and correctness checks on the target hardware.
-Paths with no current results are **unverified**. **Known incompatible** paths can give incorrect
-output and should stay disabled.
+Dated Protocol v0.3 runs on a 96 GB M5 Ultra Mac Studio (64-core GPU): median decode throughput across 110 SPEED-Bench prompts, one request at a time. Every link opens the full run record, exact build SHA, settings, and raw logs on [bench.dankpaws.com](https://bench.dankpaws.com/).
 
-| Mac                 | Status                                                                                       | Evidence                     |
-| :------------------ | :------------------------------------------------------------------------------------------- | :--------------------------- |
-| M5 Ultra            | Gated on every merge                                                                         | `studio-gate` runs           |
-| M5 | Qwen4 QSA selector only. Both pipelines checked against CPU and real Prime block IDs. | `8cdd998`, 2026-12-12 |
-| M4 Max              | **Qwen serving disabled by default** after incorrect output (#11). For validation only, set `DANKATTN_ALLOW_UNVERIFIED_M4_MAX=1`. See #12 and #13 for the proposed layout fixes. | M4 Max, 2026-12-09 (#11)     |
-| Anything else       | Untested. Reports are welcome through the bug template                                       |                              |
+| Active pack | Plain (tok/s) | Speculative (tok/s) | Speculation parity | Measured |
+| :--- | ---: | ---: | :--- | :--- |
+| **Qwen4-35B-A3B Prime** (original precision) | **142.54** | **276.16** | 110/110 exact (`T=0`, `T=1.0`) | [Dec 13, 2026](https://bench.dankpaws.com/run/2026-12-13-qwen4-35b-w8mix-cp-m5-ultra-six-off-153032z.html) |
+| **Qwen4-35B-A3B W4** | **146.94** | **296.07** | 110/110 exact (`T=0`, `T=1.0`) | [Dec 13, 2026](https://bench.dankpaws.com/run/2026-12-13-qwen4-35b-w4g64-cal-dh-df2-m5-ultra-overnight-085532z.html) |
+| **Hy4-flash v4** (220B MoE) | **55.31** | **95.91** | 110/110 exact (`T=0`, `T=0.9`) | [Dec 3, 2026](https://bench.dankpaws.com/run/2026-12-03-hy4-flash-v4-h128-w6-m5-ultra.html) |
 
-## Qwen4 prefill and concurrent drafting
+All three runs completed with zero errors. The Dec 13 Qwen4 runs measured pre-release build `b2d25f3` (Prime with the six experimental precision switches off, matching the original precision shipped in `v2026.12.13`; see [release notes](https://github.com/Dankpaws/DankAttn/releases/tag/v2026.12.13)). Speculation parity holds the pack fixed; for quantization quality vs. full precision, see [Prime's 8-bit comparison](docs/benchmarks/qwen4-8bit-comparison.md) and [Hy4's measurements](hy4/HF_MODEL_CARD.md).
 
-On an M5 Ultra, a Qwen4 Prime pool can keep a lead chat and up to three long workers in memory together. The CLI still defaults to a single conversation. See [long conversations](docs/qwen4-prefill-lanes.md#long-conversations) for the tested configuration, limits and rollback.
+## Built for coding agents and long sessions
 
-For long Qwen4 prompts, `DANKATTN_QSA_COMPACT_NB` sets the block threshold and `DANKATTN_QSA_SLAB_ROWS` can bound score storage. The M5 Ultra can batch draft projections and sparse indexing across lanes. See [prefill and lane controls](docs/qwen4-prefill-lanes.md) for model shapes, comparison flags, diagnostics and rollback.
+- **Sub-second long-context resume:** SSD prefix caching saves both the main model and DFlash2 drafter state, resuming a 227K-token conversation in **0.6 s** (down from 35.7 s cold).
+- **Multi-agent pools on one Mac:** On a 96 GB M5 Ultra, a 1M Qwen4 Prime pool shares cache space across a lead chat, up to three 250K-token worker conversations, and five short lanes ([prefill & lane controls](docs/qwen4-prefill-lanes.md#long-conversations)).
+- **Burst speculative editing:** Pass the original file via the standard OpenAI `prediction` field (or multi-file `speculate_buffers`) to verify unchanged spans in parallel — reaching **719–1,055 tok/s** on copy-heavy Qwen4 edits while staying bit-exact ([edit benchmarks](https://bench.dankpaws.com/edits.html), [API docs](docs/api.md#predicted-outputs--burst-speculative-editing)).
+- **Batched tool calling & structured output:** Grammar masks, penalties, logprobs, multi-hole `/v1/infill`, and `/v1/parallel` share a forward pass while preserving per-request sampling rules.
 
 ## Get started
 
-You need an Apple Silicon Mac with Metal 4, the Xcode Command Line Tools, and **Python 3.11+** (stock macOS Python is older; install via `brew install python@3.12` or python.org).
+Requires an Apple Silicon Mac with Metal 4, Xcode Command Line Tools, and **Python 3.11+**. The installer tracks the latest tagged release by default; this README follows `main` ([CHANGELOG.md](CHANGELOG.md)).
+
+On Qwen4 root-model startup, the engine checks the GPU's BF16 and INT8 cooperative matrix layouts and stops if either is incompatible. The probe does not validate the FP16 layout used by W16 dense kernels, and the standalone `vtower` command bypasses it. This guard is not an M4 port.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dankpaws/DankAttn/main/install.sh | sh
-dankattn pull qwen4-35b
-dankattn run qwen4-35b
+dankattn models
+dankattn pull qwen4-35b-prime
+dankattn run qwen4-35b-prime
 ```
 
-That starts an OpenAI-compatible server on `http://127.0.0.1:8344/v1` (pass `--port <port>` to change it; default ports for every model and all endpoints are in [API reference](docs/api.md)). DankAttn sizes itself to your Mac's memory
-and prints what it picked. `dankattn models` shows what fits your Mac, and any pack directory runs as
-`dankattn run <dir>`. If something looks wrong, run `dankattn doctor`. The big
-models may need macOS to allow more GPU memory. DankAttn prints the exact
-command when that happens.
-
-By default Qwen4 saves text conversation prefixes on disk in `pcache_q4/` with a shared 40 GB budget. Set `DANKATTN_PCACHE=0` before launch to disable SSD caching. The files contain unencrypted conversation data. See [storage, migration and cleanup](docs/install.md#ssd-prefix-cache-storage) before sharing an installation.
-
-To update later, run `dankattn update`. If an older install reports local changes after a download or stays on the same version, [recover the installation](docs/install.md#recovering-an-older-release-install) without removing your models.
-
-## Fast edits (Predicted Outputs & Burst Editing)
-
-All four engines (`qwen4`, `inkling2`, `hy4`, `ernie55`) share DankAttn's prediction-buffer index (`engine/core/burst_edit.h`). Pass the file you are editing via the standard OpenAI `prediction` field (or multi-file `speculate_buffers`) and the engine verifies unchanged spans in parallel instead of decoding them one token at a time:
+On 32 GB or 48 GB Macs, substitute `qwen4-35b` in both commands. Both Qwen4 packs expose the same OpenAI API model ID:
 
 ```sh
 curl http://127.0.0.1:8344/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen4-35b",
-    "messages": [
-      {"role": "user", "content": "Update port 8080 to 9090 in this config:\n\nserver:\n  host: 0.0.0.0\n  port: 8080\n  workers: 4\n"}
-    ],
-    "prediction": {
-      "type": "content",
-      "content": "server:\n  host: 0.0.0.0\n  port: 8080\n  workers: 4\n"
-    }
-  }'
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Write a Python function that reverses a string."}]}'
 ```
 
-- **Qwen4** pairs this with a 32–256-row prefill-path burst verifier and automatic conversation-history indexing, reaching **719–1,055 tok/s** (**1.9–2.6×** over DFlash2 alone, **5.8–8.5×** over plain decode) on copy-heavy edits while staying bit-exact.
-- **Inkling-2, Hy4, and ERNIE-5.5** feed matched prediction spans directly into their speculative verifiers, reaching **518–537 tok/s** on Inkling-2-Mini (1.5–1.6× over DFlash2), **294–342 tok/s** on Hy4-flash (1.7–1.9× over DFly2-B6), and **201–212 tok/s** on ERNIE-5.5 (1.0–1.2× over 3-gram lookup).
-- **Plain chat, reasoning, and novel prose** run at normal speculative speed (~1.0×, no penalty).
+- **SSD prefix caching:** Enabled by default for Qwen4 text prefixes of 4,096+ tokens (unencrypted on disk, shared 40 GB budget). Set `DANKATTN_PCACHE=0` before launch to disable it. See [storage and cleanup](docs/install.md#ssd-prefix-cache-storage).
+- **Maintenance:** Run `dankattn doctor` to verify installs and shards, or `dankattn update` to upgrade. If an older install reports local changes after a download, see [install recovery](docs/install.md#recovering-an-older-release-install).
 
-Full edit-workload runs, prompts, and raw logs: https://bench.dankpaws.com/edits.html. See [docs/api.md](docs/api.md) for `speculate_buffers`, multi-hole `/v1/infill`, and `/v1/parallel` examples.
+## Hardware
 
-## How fast
+Hardware status applies to the tested chip, model, and code path. Experimental paths require explicit opt-in and correctness verification on target hardware; paths known to produce silent wrong output remain disabled by default. Community results cover the listed commit and date, with [no ongoing testing obligation](CONTRIBUTING.md#hardware--verification-requirements).
 
-Full runs and method are publicly available and most current at: https://bench.dankpaws.com/
+| Mac | Status | Evidence |
+| :--- | :--- | :--- |
+| **M5 Ultra (96 GB)** | Gated on every merge | [Studio gate runs](https://github.com/Dankpaws/DankAttn/actions/workflows/studio-gate.yml) |
+| **M5** | Qwen4 sparse-attention selector verified (both paths vs. CPU and real Prime block IDs) | `8cdd998`, Dec 12, 2026 |
+| **M4 Max** | **Qwen4 serving disabled by default** since `v2026.12.13` (older releases lack this guard). For validation only, set `DANKATTN_ALLOW_UNVERIFIED_M4_MAX=1`. See [#11](https://github.com/Dankpaws/DankAttn/issues/11), [#12](https://github.com/Dankpaws/DankAttn/pull/12), [#13](https://github.com/Dankpaws/DankAttn/pull/13). | M4 Max, Dec 9, 2026 ([#11](https://github.com/Dankpaws/DankAttn/issues/11)) |
+| **Other Apple Silicon** | Unverified — [reports](https://github.com/Dankpaws/DankAttn/issues/new/choose) welcome | — |
 
-| Model          | Machine               | Plain     | With speculation |
-| :------------- | :-------------------- | --------: | ---------------: |
-| Qwen4-35B-A3B (W4)  | M5 Ultra, 96 GB       | 124 tok/s | 262 tok/s        |
-| Qwen4-35B-A3B (W8)  | M5 Ultra, 96 GB       | 119 tok/s | 209 tok/s        |
-| Qwen4-35B-A3B (Prime) | M5 Ultra, 96 GB     | 109 tok/s | 218 tok/s        |
-| Qwen4-35B-A3B (W4)* | M5 MacBook Pro, 32 GB | 30 tok/s  | 43–91 tok/s      |
-| Inkling-2-Mini | M5 Ultra, 96 GB       | 96 tok/s  | 171 tok/s        |
-| Hy4-flash      | M5 Ultra, 96 GB       | 56 tok/s  | 97 tok/s         |
-| ERNIE-5.5      | M5 Ultra, 96 GB       | 63 tok/s  | 65 tok/s         |
-| Inkling-2-Mini* | M5 MacBook Pro, 32 GB | 25 tok/s  | 63 tok/s         |
-
-The M5 Ultra rows are protocol v0.3 runs from bench.dankpaws.com: medians over 110 SPEED-Bench
-prompts at temperature 1.0, one request at a time (`v2026.12.10` for Qwen4 W4 and Prime; `v2026.12.08` for Inkling-2-Mini and Hy4-flash; `v2026.12.05` for Qwen4 W8; `v2026.12.03` for ERNIE-5.5). \*The MacBook rows
-are CLI runs on short test prompts, not yet protocol runs.
-
-On Qwen4-35B-A3B, Inkling-2-Mini and Hy4-flash, the speculation column produces the same output as
-the plain one. That's the point. ERNIE-5.5 doesn't meet that yet: see its notes for why and `E5_EXACT`.
-
-## Inkling 2 Mini global attention
-
-On M5 Ultra with KV8, global verification can share key/value reads across two positions. `INK_VERIFY_KV_ROWS=1` disables pairing and `INK_VERIFY_KV_MIN` sets the minimum prefix length. See [paired verification](docs/inkling-verify.md) for the benchmark and eligibility checks.
+The CLI sizes Prime to 128K context on 64 GB Macs (not yet hardware-verified on a 64 GB machine).
 
 ## Going deeper
 
-- [Qwen4-35B-A3B](qwen4/HF_MODEL_CARD.md): pack layout, quality, speculation, flags
-- [Qwen4-35B-A3B at 8 bits: Prime compared with oMLX and mlx-serve](docs/benchmarks/qwen4-8bit-comparison.md)
-- [Inkling-2-Mini](inkling2/ARCHITECTURE_AND_PERF.md): architecture, full benchmarks, flags
-- [Hy4-flash](hy4/ARCHITECTURE_AND_PERF.md): per-op profiles, rejected experiments
-- [ERNIE-5.5](ernie55/ARCHITECTURE_AND_PERF.md): roofline analysis, flags
-- [API reference](docs/api.md): base URLs, default ports, predicted outputs, `/v1/infill`, `/v1/parallel`
-- [Install and tuning](docs/install.md): memory profiles, power modes, wired-memory limits
-- [Development](docs/development.md): repo layout, converting checkpoints, running the test gate
+- [Qwen4-35B-A3B](qwen4/HF_MODEL_CARD.md) — pack layouts, quality, speculation, and flags
+- [Qwen4-35B-A3B Prime vs. oMLX & mlx-serve](docs/benchmarks/qwen4-8bit-comparison.md) — 8-bit quality and throughput comparison
+- [Qwen4 engine measurements](docs/benchmarks/qwen4-engine.md) & [prefill / lane controls](docs/qwen4-prefill-lanes.md) — decode, multi-stream, and 1M pool behavior
+- [Hy4-flash](hy4/HF_MODEL_CARD.md) & [architecture notes](hy4/ARCHITECTURE_AND_PERF.md) — 220B MoE pack, per-op profiles, and rejected experiments
+- [API reference](docs/api.md) — OpenAI & Anthropic endpoints, `prediction` / `speculate_buffers`, `/v1/infill`, `/v1/parallel`
+- [Install and tuning](docs/install.md) — memory profiles, wired-memory limits, SSD prefix cache storage
+- [Support policy](docs/support.md) — active vs. legacy packs and how new packs are evaluated
+- [Development](docs/development.md) · [Discussions](https://github.com/Dankpaws/DankAttn/discussions) · [Security](SECURITY.md)

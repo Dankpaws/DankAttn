@@ -63,6 +63,23 @@ class PackCheck(unittest.TestCase):
             timeout=15,
         )
 
+    def test_support_labels_and_legacy_alias(self):
+        for command in ("models", "doctor", "help"):
+            packs = self.cli(command).stdout.split("Active packs", 1)[1]
+            active, legacy = packs.split("Legacy packs", 1)
+            for name in ("qwen4-35b-prime", "qwen4-35b", "hy4"):
+                self.assertRegex(active, rf"(?m)^  {name}[: ]")
+            for name in ("qwen4-35b-w8", "inkling2", "ernie55"):
+                self.assertIn(name, legacy)
+                self.assertNotIn(name, active)
+        self.scale.write_bytes(b"ab")
+        self.pack.rename(self.pack.parent / "pack-qwen4-35b-e8m8-dh64")
+        for name in ("qwen4-w8", "qwen4-35b-w8"):
+            result = self.cli("run", name)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("simulated start", result.stdout)
+            self.assertEqual(result.stderr.count("is a legacy pack"), 1)
+
     def test_doctor_partial_and_complete(self):
         p = self.cli("doctor")
         self.assertNotEqual(p.returncode, 0)

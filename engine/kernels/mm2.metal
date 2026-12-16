@@ -140,6 +140,17 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
 #pragma clang loop unroll(full)
   for (int j = 0; j < 4; j++) {
     const uint x = w4[j];
+#ifdef EXPERT_ROWS
+    // Four low nibbles, then four high nibbles. All codes are exact
+    // integers in [-8,7] in either activation type. Avoid 16 LUT reads.
+    const uchar4 bytes = as_type<uchar4>(x);
+    const int4 lo = int4(bytes & uchar4(15)) - 8;
+    const int4 hi = int4(bytes >> 4) - 8;
+    for (int i = 0; i < 4; i++) {
+      out[8 * j + i] = act_t(float(lo[i]));
+      out[8 * j + 4 + i] = act_t(float(hi[i]));
+    }
+#else
     const act2_t b0 = W4_LUT256_BF[x & 255u];
     const act2_t b1 = W4_LUT256_BF[(x >> 8) & 255u];
     const act2_t b2 = W4_LUT256_BF[(x >> 16) & 255u];
@@ -148,6 +159,7 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
     out[8 * j + 1] = b1.x; out[8 * j + 5] = b1.y;
     out[8 * j + 2] = b2.x; out[8 * j + 6] = b2.y;
     out[8 * j + 3] = b3.x; out[8 * j + 7] = b3.y;
+#endif
   }
 #elif WBITS == 41
   const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
@@ -411,7 +423,12 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #ifdef GROUPED
   if (a.rm) xlive = rmask[tg.z * 4];
 #endif
-#ifdef ONE_K
+#ifdef EXPERT_ROWS
+  const bool xl0 = (xlive >> m0) & 1u;
+  const bool xl1 = EXPERT_ROWS > 8 && ((xlive >> (m0 + 8)) & 1u);
+#elif defined(VERIFY_ROWS)
+  const bool xl0 = m0 < a.M, xl1 = VERIFY_ROWS != 8 && m0 + 8 < a.M;
+#elif defined(ONE_K)
   const bool xl0 = m0 == 0, xl1 = false;
 #else
   const bool xl0 = m0 < Mloc[0] && ((xlive >> m0) & 1u), xl1 = m0 + 8 < Mloc[0] && ((xlive >> (m0 + 8)) & 1u);
@@ -502,6 +519,11 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp[n0 + q4]); s8[4 + q4] = float(sp[n0 + 16 + q4]); }
 #endif
         for (int i = 0; i < 16; i++) {
+#if (defined(EXPERT_ROWS) && EXPERT_ROWS == 8) || (defined(VERIFY_ROWS) && VERIFY_ROWS == 8)
+          // Upper rows have no consumers. Reset the MMA destination but
+          // elide their persistent FP32 accumulators and scale FMAs.
+          if (i & 4) { c0[i] = 0.0f; continue; }
+#endif
           const float sc = s8[(i & 3) + 4 * (i >> 3)];
           acc[0][i] = fma(c0[i], sc, acc[0][i]); c0[i] = 0.0f;
 #if TILES > 1
@@ -528,7 +550,113 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
   }
 #endif
-#ifdef ONE_K
+#ifdef EXPERT_ROWS
+  // The mask is generated for this slot by moe_route. Keep the original
+  // lane layout for SwiGLU. Only live lanes exchange partials across slices.
+#if ONE_SG > 1
+  for (uint r = 0; r < EXPERT_ROWS / 8; r++) {
+    const uint m = m0 + 8 * r;
+    if (!((xlive >> m) & 1u)) continue;
+    for (uint h = 0; h < 2; h++)
+      for (uint j = 0; j < 4; j++)
+        red[(sg * a.M + m) * 32 + n0 + 16 * h + j] = acc[0][8 * h + 4 * r + j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sl != 0) return;
+  for (uint r = 0; r < EXPERT_ROWS / 8; r++) {
+    const uint m = m0 + 8 * r;
+    if (!((xlive >> m) & 1u)) continue;
+    for (uint h = 0; h < 2; h++)
+      for (uint j = 0; j < 4; j++) {
+        float sum = 0.0f;
+        for (uint i = 0; i < slices; i++)
+          sum += red[((sg + i) * a.M + m) * 32 + n0 + 16 * h + j];
+        acc[0][8 * h + 4 * r + j] = sum;
+      }
+  }
+#endif
+#if EPI == 3
+  epi3_regs(acc[0], nf * 32, EXPERT_ROWS, 0, n0, m0, E0, a, xlive);
+#else
+  for (uint r = 0; r < EXPERT_ROWS / 8; r++) {
+    const uint m = m0 + 8 * r;
+    if (!((xlive >> m) & 1u)) continue;
+    for (uint h = 0; h < 2; h++)
+      for (uint j = 0; j < 4; j++)
+        Y[m * a.N + nf * 32 + n0 + 16 * h + j] = acc[0][8 * h + 4 * r + j];
+  }
+#endif
+#elif defined(VERIFY_ROWS)
+  // Dense, single tile. Transpose the MMA outputs to [sg][row][column]
+  // so one simdgroup can sum a full row, with exactly the decode slice order.
+  const uint rows = a.M;
+  for (uint r = 0; r < (VERIFY_ROWS == 8 ? 1 : 2); r++) {
+    const uint m = m0 + 8 * r;
+    if (m >= rows) continue;
+    for (uint h = 0; h < 2; h++)
+      for (uint j = 0; j < 4; j++)
+        red[(sg * rows + m) * 32 + n0 + 16 * h + j] = acc[0][8 * h + 4 * r + j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#if EPI == 2
+  // Keep HC's paired products and shuffle in their original lanes.
+  if (sl != 0) return;
+  float paired[16] = {};
+  for (uint r = 0; r < 2; r++) {
+    const uint m = m0 + 8 * r;
+    if (m >= rows) continue;
+    for (uint i = 0; i < slices; i++)
+      for (uint h = 0; h < 2; h++)
+        for (uint j = 0; j < 4; j++)
+          paired[8 * h + 4 * r + j] += red[((sg + i) * rows + m) * 32 + n0 + 16 * h + j];
+  }
+  epi2_regs(paired, nf * 32, rows, 0, l, m0, E0, E1, E2, a);
+#else
+  const uint n = nf * 32 + l;
+#if ONE_SP == 1
+  for (uint m = sl; m < rows; m += slices) {
+    float s = 0.0f;
+    for (uint i = 0; i < slices; i++) s += red[((sg - sl + i) * rows + m) * 32 + l];
+    Y[m * a.N + n] = s;
+  }
+#else
+  // Both split shapes have one fragment per TG. Keep the single publishing
+  // simdgroup and last-arrival protocol. Adjacent splits of a row are contiguous.
+  device atomic_float* parts = (device atomic_float*)P + nf * rows * splits * 32 + l;
+  if (sl == 0) {
+    for (uint m = 0; m < rows; m++) {
+      float s = 0.0f;
+      for (uint i = 0; i < slices; i++) s += red[(i * rows + m) * 32 + l];
+      atomic_store_explicit(&parts[(m * splits + split) * 32], s, memory_order_relaxed);
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    if (l == 0) {
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      const bool last = atomic_fetch_add_explicit(&cnt[nf], 1u, memory_order_relaxed) == splits - 1;
+      if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      red[0] = last ? 1.0f : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!red[0]) return;
+  simdgroup_barrier(mem_flags::mem_device);
+  for (uint m = sl; m < rows; m += slices) {
+    float v[splits];
+    for (uint i = 0; i < splits; i++)
+      v[i] = atomic_load_explicit(&parts[(m * splits + i) * 32], memory_order_relaxed);
+    float s = 0.0f;
+    for (uint i = 0; i < splits; i++) s += v[i];
+#if EPI == 1
+    if (n < a.R) E0[frag_off(m, n, a.R)] = act_t(xsilu(s / a.xdiv));
+    else Y[m * a.N + n] = s;
+#else
+    Y[m * a.N + n] = s;
+#endif
+  }
+  if (sg == 0 && l == 0) atomic_store_explicit(&cnt[nf], 0u, memory_order_relaxed);
+#endif
+#endif
+#elif defined(ONE_K)
   // Only lanes 0, 1, 8 and 9 own row zero. Each holds four columns from
   // each half of the fragment. Single-slice experts need no reduction.
 #if ONE_SG == 1

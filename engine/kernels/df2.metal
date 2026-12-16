@@ -175,8 +175,100 @@ kernel void df2_rms(device const float* x [[buffer(0)]],
   }
 }
 
+#ifdef DF2_PROJECT_CONV
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+// W8g128, K=2048, one tile of <=8 rows. Pair the two taps of 32 groups
+// in one TG. Each tap keeps mm2's eight consecutive K slices and scale
+// FMAs. Stage 0 consumes both sums locally, stage 1 publishes them for
+// conv1_rms. The projection input and convolution output must be disjoint.
+struct Df2ProjectArgs { uint rows, group_size, block; };
+kernel void df2_project_conv(device const uint4* weights [[buffer(0)]],
+                             device const half* scales [[buffer(1)]],
+                             device const act4_t* frag [[buffer(2)]],
+                             device const float4* x [[buffer(3)]],
+                             device const float4* base [[buffer(4)]],
+                             device float* dyn [[buffer(5)]],
+                             device act4_t* out [[buffer(6)]],
+                             constant Df2ProjectArgs& a [[buffer(7)]],
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             ushort sg [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp::tensor_ops;
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto xa = op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
+  auto dst = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  const uint G = 2048u / a.group_size;
+  const uint nf = tg.x + (2u * tg.y + (sg >> 3)) * (G / 32u);
+  const uint m = ((lane >> 1) & 3) + 4 * (lane >> 4);
+  const uint n = 4 * (lane & 1) + 8 * ((lane >> 3) & 1);
+  float acc[8] = {};
+  for (uint u = 0; u < 2; ++u) {
+    const uint group = (sg & 7u) * 2 + u;
+    for (uint i = 0; i < 16; ++i) dst[i] = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint k = 0; k < 4; ++k) {
+      const uint ks = group * 4 + k;
+      const uint ix = (ks * 32 + lane) * 4;
+      const uint iw = (nf * 2048 + ks * 32 + lane) * 2;
+      const uint4 lo = weights[iw], hi = weights[iw + 1];
+      const uint words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 8; ++j) {
+        const float4 w = float4(as_type<char4>(words[j]));
+        for (uint e = 0; e < 4; ++e) wb[4 * j + e] = act_t(w[e]);
+      }
+      for (uint h = 0; h < 2; ++h) {
+        const act4_t v = m < a.rows ? frag[ix + 2 * h] : act4_t(0);
+        for (uint e = 0; e < 4; ++e) {
+          xa[8 * h + e] = v[e];
+          xa[8 * h + 4 + e] = act_t(0);
+        }
+      }
+      op.run(xa, wb, dst);
+    }
+    for (uint h = 0; h < 2; ++h)
+      for (uint j = 0; j < 4; ++j) {
+        const float scale = float(scales[(nf * 16 + group) * 32 + n + 16 * h + j]);
+        acc[4 * h + j] = fma(dst[8 * h + j], scale, acc[4 * h + j]);
+      }
+  }
+  threadgroup float partials[16][8][32];
+  if (m < a.rows)
+    for (uint h = 0; h < 2; ++h)
+      for (uint j = 0; j < 4; ++j)
+        partials[sg][m][n + 16 * h + j] = acc[4 * h + j];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint r = sg & 7u;
+  if (r >= a.rows) return;
+  const uint g = tg.x * 32 + lane;
+  if (tg.y == 1) {
+    float sum = 0.0f;
+    for (uint i = 0; i < 8; ++i) sum += partials[(sg & 8u) + i][r][lane];
+    dyn[r * 4 * G + (2 + (sg >> 3)) * G + g] = sum;
+    return;
+  }
+  float d0 = 0.0f, d1 = 0.0f;
+  for (uint i = 0; i < 8; ++i) {
+    d0 += partials[i][r][lane];
+    d1 += partials[8 + i][r][lane];
+  }
+  // Two simdgroups share a row. Split each group's aligned channel quads.
+  for (uint j = 4 * (sg >> 3); j < a.group_size; j += 8) {
+    const uint c = g * a.group_size + j, q = c / 4;
+    const float4 v0 = x[r * 512 + q];
+    const float4 v1 = r % a.block ? x[(r - 1) * 512 + q] : float4(0.0f);
+    const float4 y = (base[q] + d0) * v0 + (base[512 + q] + d1) * v1;
+    out[frag_off(r, c, 2048) / 4] = act4_t(y);
+  }
+}
+#endif
+
 // 5. Grouped 2-tap dynamic causal convolution within each B-token draft block.
-// Grid: (B, 1, 1), TG: 256 threads.
+// Scalar grid (B, 1, 1) or vector grid (B, ceil(H/512), 1).
 struct Df2ConvArgs { uint H, group_size, stage, B; };
 kernel void df2_conv(device const float* x [[buffer(0)]],
                      device const float* dyn [[buffer(1)]],
@@ -185,9 +277,11 @@ kernel void df2_conv(device const float* x [[buffer(0)]],
                      device float* out_f32 [[buffer(4)]],
                      device act_t* out_frag [[buffer(5)]],
                      constant Df2ConvArgs& a [[buffer(6)]],
-                     uint r [[threadgroup_position_in_grid]],
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     uint2 grid [[threadgroups_per_grid]],
                      uint tid [[thread_index_in_threadgroup]],
-                     uint tpg [[threads_per_threadgroup]]) {
+                     uint2 tpg2 [[threads_per_threadgroup]]) {
+  const uint r = tg.x, tpg = tpg2.x;
   const uint G = a.H / a.group_size;
   const uint dyn_stride = 4u * G;
   const uint r_blk = r % a.B;
@@ -198,6 +292,20 @@ kernel void df2_conv(device const float* x [[buffer(0)]],
   device const float* x1 = (r_blk > 0u) ? (x + size_t(r - 1u) * a.H) : x0;
   device const float* rr = res + size_t(r) * a.H;
   device float* yr = out_f32 + size_t(r) * a.H;
+  // Stage 0 has no row reduction. Each group owns 128 four-channel
+  // vectors. Groups and frag_off both preserve aligned quads.
+  if (grid.y > 1u) {
+    const uint i = tg.y * tpg + tid;
+    const uint c = i * 4u;
+    if (c >= a.H) return;
+    const uint g = c / a.group_size;
+    const float4 v0 = ((device const float4*)x0)[i];
+    const float4 v1 = r_blk ? ((device const float4*)x1)[i] : float4(0.0f);
+    const float4 y = (((device const float4*)b0)[i] + dr[g]) * v0
+                   + (((device const float4*)b1)[i] + dr[G + g]) * v1;
+    ((device act4_t*)out_frag)[frag_off(r, c, a.H) >> 2] = act4_t(y);
+    return;
+  }
   for (uint c = tid; c < a.H; c += tpg) {
     const uint g = c / a.group_size;
     const float v0 = x0[c];
@@ -223,51 +331,93 @@ kernel void df2_conv1_rms(device const float* x [[buffer(0)]],
                           uint r [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]],
                           uint tpg [[threads_per_threadgroup]]) {
-  const uint G = a.H / a.group_size;
+#ifdef DF2_RMS_GS
+  // Both stage-1 dispatches use exactly 256 threads for H=2048.
+  // Keep each thread's eight FP32 residuals live across the reduction.
+  constexpr uint width = 2048u, stride = 256u, gs = DF2_RMS_GS;
+  float residual[8];
+#else
+  const uint width = a.H, stride = tpg, gs = a.group_size;
+#endif
+  const uint G = width / gs;
   const uint dyn_stride = 4u * G;
   const uint r_blk = r % a.B;
   device const float* dr = dyn + size_t(r) * dyn_stride + 2u * G;
-  device const float* b0 = base + 2u * a.H;
-  device const float* b1 = b0 + a.H;
-  device const float* x0 = x + size_t(r) * a.H;
-  device const float* x1 = (r_blk > 0u) ? (x + size_t(r - 1u) * a.H) : x0;
-  device float* hr = h_io + size_t(r) * a.H;
+  device const float* b0 = base + 2u * width;
+  device const float* b1 = b0 + width;
+  device const float* x0 = x + size_t(r) * width;
+  device const float* x1 = (r_blk > 0u) ? (x + size_t(r - 1u) * width) : x0;
+  device float* hr = h_io + size_t(r) * width;
 
   threadgroup float sm[8];
   float s2 = 0.0f;
-  for (uint c = tid; c < a.H; c += tpg) {
-    const uint g = c / a.group_size;
+  for (uint c = tid; c < width; c += stride) {
+    const uint g = c / gs;
     const float v0 = x0[c];
     const float v1 = (r_blk > 0u) ? x1[c] : 0.0f;
     const float y = (b0[c] + dr[g]) * v0 + (b1[c] + dr[G + g]) * v1;
     const float hv = hr[c] + y;
     hr[c] = hv;
+#ifdef DF2_RMS_GS
+    residual[c / stride] = hv;
+#endif
     s2 += hv * hv;
   }
   if (r_blk < a.rms_row_off || r_blk >= a.rms_row_off + a.rms_rows) return;
   s2 = simd_sum(s2);
   if ((tid & 31u) == 0u) sm[tid >> 5] = s2;
   threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef DF2_RMS_GS
+  // Read-only partials: replicate the same ordered sum in each thread
+  // instead of publishing the reciprocal via sm[0] and a second barrier.
+  float tot = 0.0f;
+  for (uint i = 0u; i < 8u; i++) tot += sm[i];
+  const float inv = rsqrt(tot / float(width) + a.eps);
+#else
   if (tid == 0u) {
     float tot = 0.0f;
     for (uint i = 0u; i < 8u; i++) tot += sm[i];
-    sm[0] = rsqrt(tot / float(a.H) + a.eps);
+    sm[0] = rsqrt(tot / float(width) + a.eps);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inv = sm[0];
+#endif
   // Final norm drops the anchor in *each* block, packing all proposal rows.
   const uint out_r = (r / a.B) * a.rms_rows + r_blk - a.rms_row_off;
-  device float* yr = y_f32 + size_t(out_r) * a.H;
-  for (uint c = tid; c < a.H; c += tpg) {
-    const float v = float(bfloat(hr[c] * inv * norm_w[c]));
+  device float* yr = y_f32 + size_t(out_r) * width;
+  for (uint c = tid; c < width; c += stride) {
+#ifdef DF2_RMS_GS
+    const float h = residual[c / stride];
+#else
+    const float h = hr[c];
+#endif
+    const float v = float(bfloat(h * inv * norm_w[c]));
     if (a.write_f32) yr[c] = v;
-    if (a.write_frag) y_frag[frag_off(out_r, c, a.H)] = act_t(v);
+    if (a.write_frag) y_frag[frag_off(out_r, c, width)] = act_t(v);
   }
 }
 
 // 6. Context KV cache write: k_norm + NeoX RoPE -> ring buffer [cap, nkv, hd] (bf16).
 // Grid: (n_commit, nkv, 1), TG: 128 threads (hd == 128).
 struct Df2KvArgs { uint nkv, hd, pos0, cap; float eps, rope_theta; uint use_acc; };
+#ifdef DF2_KV4
+struct Df2KvLane { Df2KvArgs args; uint row0, count; };
+kernel void df2_kv_ctx4(device const float* kv_ctx [[buffer(0)]],
+                        device const float* k_norm [[buffer(1)]],
+                        device bfloat* k0 [[buffer(2)]], device bfloat* v0 [[buffer(3)]],
+                        device bfloat* k1 [[buffer(4)]], device bfloat* v1 [[buffer(5)]],
+                        device bfloat* k2 [[buffer(6)]], device bfloat* v2 [[buffer(7)]],
+                        device bfloat* k3 [[buffer(8)]], device bfloat* v3 [[buffer(9)]],
+                        constant Df2KvLane* lanes [[buffer(10)]],
+                        uint3 tg [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = tg.x, h = tg.y, z = tg.z;
+  if (row >= lanes[z].count) return;  // uniform across the threadgroup
+  constant Df2KvArgs& a = lanes[z].args;
+  kv_ctx += size_t(lanes[z].row0) * 2u * a.nkv * a.hd;
+  device bfloat* k_cache = z == 0 ? k0 : z == 1 ? k1 : z == 2 ? k2 : k3;
+  device bfloat* v_cache = z == 0 ? v0 : z == 1 ? v1 : z == 2 ? v2 : v3;
+#else
 kernel void df2_kv_ctx(device const float* kv_ctx [[buffer(0)]],
                        device const float* k_norm [[buffer(1)]],
                        device bfloat* k_cache [[buffer(2)]],
@@ -278,6 +428,7 @@ kernel void df2_kv_ctx(device const float* kv_ctx [[buffer(0)]],
                        uint tid [[thread_index_in_threadgroup]]) {
   const uint row = tg.x, h = tg.y;
   if (a.use_acc && row >= gpu_acc[1]) return;
+#endif
   const uint kv_dim = a.nkv * a.hd;
   device const float* kr = kv_ctx + size_t(row) * (2u * kv_dim) + h * a.hd;
   device const float* vr = kv_ctx + size_t(row) * (2u * kv_dim) + kv_dim + h * a.hd;
@@ -306,8 +457,8 @@ kernel void df2_kv_ctx(device const float* kv_ctx [[buffer(0)]],
 }
 
 // 7. Draft block QKV norm + NeoX RoPE -> Q [B, nh, hd] (f32), K_blk/V_blk [B, nkv, hd] (bf16).
-// Grid: (B, nh + nkv, 1), TG: 128 threads (hd == 128).
-struct Df2QkvArgs { uint nh, nkv, hd, pos0; float eps, rope_theta; uint use_acc; };
+// Grid: (block, nh + nkv, lanes), TG: 128 threads (hd == 128).
+struct Df2QkvArgs { uint nh, nkv, hd, pos0[8]; float eps, rope_theta; uint use_acc; };
 kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
                          device const float* q_norm [[buffer(1)]],
                          device const float* k_norm [[buffer(2)]],
@@ -316,10 +467,11 @@ kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
                          device bfloat* V_out [[buffer(5)]],
                          constant Df2QkvArgs& a [[buffer(6)]],
                          device const uint* gpu_acc [[buffer(7)]],
-                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint3 grid [[threadgroups_per_grid]],
+                         uint3 tg [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
-  const uint row = tg.x, idx = tg.y;
-  const uint pos0 = a.use_acc ? gpu_acc[3] : a.pos0;
+  const uint row = tg.z * grid.x + tg.x, idx = tg.y;
+  const uint pos0 = a.use_acc ? gpu_acc[3] : a.pos0[tg.z];
   const uint q_dim = a.nh * a.hd, kv_dim = a.nkv * a.hd;
   const uint tot_dim = q_dim + 2u * kv_dim;
   const bool is_q = (idx < a.nh);
@@ -340,7 +492,7 @@ kernel void df2_qkv_rope(device const float* qkv [[buffer(0)]],
 
   const uint half_d = a.hd >> 1;
   const uint d = tid % half_d;
-  const float freq = float(pos0 + row) * pow(a.rope_theta, -float(2u * d) / float(a.hd));
+  const float freq = float(pos0 + tg.x) * pow(a.rope_theta, -float(2u * d) / float(a.hd));
   const float cs = cos(freq), sn = sin(freq);
   const float rot = (tid < half_d) ? (xn[d] * cs - xn[d + half_d] * sn)
                                    : (xn[d + half_d] * cs + xn[d] * sn);
@@ -559,6 +711,49 @@ kernel void df2_attn_reduce(device const float* part_out [[buffer(0)]],
 
 // 9a. Exact Top-16 over V_valid logits (Stage 1: Grid (rows, n_blk, 1), TG 256).
 struct Df2TopkArgs { uint V_valid, V_pad, mapped, n_blk; };
+#ifdef DF2_SIMD_TOPK
+// Each SIMD group nominates its best (logit, original head index). All
+// eight groups independently reduce those eight nominees, so no broadcast
+// barrier is needed. Alternate slots: the next iteration's barrier protects
+// the previous read before its slot can be reused.
+template <uint N>
+static inline void df2_pick16(thread float (&lv)[N], thread uint (&li)[N],
+                              threadgroup float* sv, threadgroup uint* si,
+                              device float* values, device uint* indices,
+                              device const uint* ids_map, bool mapped, uint tid) {
+  const uint lane = tid & 31u;
+  for (uint k = 0; k < 16u; ++k) {
+    float v = lv[0];
+    uint id = li[0];
+    #pragma unroll
+    for (uint j = 1; j < N; ++j) {
+      const bool better = lv[j] > v || (lv[j] == v && li[j] < id);
+      v = better ? lv[j] : v;
+      id = better ? li[j] : id;
+    }
+    const float best = simd_max(v);
+    const uint idx = simd_min(v == best ? id : 0xffffffffu);
+    const uint base = (k & 1u) * 8u;
+    if (lane == 0u) {
+      sv[base + (tid >> 5)] = best;
+      si[base + (tid >> 5)] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint slot = base + (lane & 7u);
+    const float winner = simd_max(sv[slot]);
+    const uint pick = simd_min(sv[slot] == winner ? si[slot] : 0xffffffffu);
+    if (tid == 0u) {
+      values[k] = winner;
+      indices[k] = mapped && pick != 0xffffffffu ? ids_map[pick] : pick;
+    }
+    #pragma unroll
+    for (uint j = 0; j < N; ++j) {
+      if (li[j] == pick) { lv[j] = -INFINITY; li[j] = 0xffffffffu; }
+    }
+  }
+}
+#endif
+
 kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
                           device float* part_v [[buffer(1)]],
                           device uint* part_i [[buffer(2)]],
@@ -568,6 +763,25 @@ kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
   const uint row = tg.x, blk = tg.y;
   device const float* lr = logits + size_t(row) * a.V_pad;
   const uint stride = a.n_blk * 256u;
+#ifdef DF2_SIMD_TOPK
+#ifdef DF2_SUB_MERGE
+  constexpr uint slots = 8u;  // 16 blocks x 256 threads x 8 logits
+#else
+  constexpr uint slots = 16u;
+#endif
+  float lv[slots];
+  uint li[slots];
+  #pragma unroll
+  for (uint j = 0; j < slots; ++j) {
+    const uint v = blk * 256u + tid + j * stride;
+    lv[j] = v < a.V_valid ? lr[v] : -INFINITY;
+    li[j] = v < a.V_valid ? v : 0xffffffffu;
+  }
+  threadgroup float sv[16];
+  threadgroup uint si[16];
+  const size_t out = (size_t(row) * a.n_blk + blk) * 16u;
+  df2_pick16<slots>(lv, li, sv, si, part_v + out, part_i + out, part_i, false, tid);
+#else
   float lv[16];
   uint li[16];
   uint n = 0u;
@@ -604,6 +818,7 @@ kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (bj < n && bi == sm_i[0]) lv[bj] = -1e30f;
   }
+#endif
 }
 
 // 9b. Exact Top-16 Stage 2: merge n_blk x 16 partials -> [rows, 16] (maps through sub_ids if mapped).
@@ -617,6 +832,19 @@ kernel void df2_topk16_p2(device const float* part_v [[buffer(0)]],
                           uint tid [[thread_index_in_threadgroup]]) {
   const uint n_in = a.n_blk * 16u;
   const size_t in_base = size_t(row) * n_in;
+#ifdef DF2_SIMD_TOPK
+  float lv[4];
+  uint li[4];
+  #pragma unroll
+  for (uint j = 0; j < 4u; ++j) {
+    const uint i = tid + j * 256u;
+    lv[j] = i < n_in ? part_v[in_base + i] : -INFINITY;
+    li[j] = i < n_in ? part_i[in_base + i] : 0xffffffffu;
+  }
+  threadgroup float sv[16];
+  threadgroup uint si[16];
+  df2_pick16<4>(lv, li, sv, si, top_v + row * 16u, top_i + row * 16u, sub_ids, a.mapped != 0u, tid);
+#else
   float lv[4];
   uint li[4];
   uint n = 0u;
@@ -653,6 +881,7 @@ kernel void df2_topk16_p2(device const float* part_v [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (bj < n && bi == sm_i[0]) lv[bj] = -1e30f;
   }
+#endif
 }
 
 static inline ulong df2_mix64(ulong v) {
@@ -680,8 +909,16 @@ static inline float df2_gumbel_target(uint s0, uint s1, uint pos, uint t) {
 // 10. DFlash2 Candidate Path Selector (rank=256, top_k=16, greedy + coupled Gumbel-max).
 // Grid: (1, 1, 1), TG: 256 threads.
 struct Df2SelArgs { uint gamma, anchor_tok, pos0, seed0, seed1; float inv_temp, softcap; uint coupled; float scale; uint use_acc; };
-kernel void df2_select(device const float* unary [[buffer(0)]],
+kernel void df2_select(
+#ifdef DF2_SUB_MERGE
+                       device const float* part_v [[buffer(0)]],
+                       device const uint* part_i [[buffer(1)]],
+                       device const uint* sub_ids [[buffer(9)]],
+                       device uint* debug_ids [[buffer(10)]],
+#else
+                       device const float* unary [[buffer(0)]],
                        device const uint* cand_ids [[buffer(1)]],
+#endif
                        device const float* h_sel [[buffer(2)]],
                        device const bfloat* pred_cb [[buffer(3)]],
                        device const bfloat* succ_cb [[buffer(4)]],
@@ -694,10 +931,60 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
   const uint sg = tid >> 5;
   const uint lane = tid & 31u;
   const uint d0 = lane * 8u;
+#ifdef DF2_SUB_MERGE
+  // One SIMD group merges one row. Even and odd ranks split the 16 sorted
+  // lists into 32 sorted subsequences. Only the winning lane advances.
+  // Resolve ties in head space before mapping, exactly as in stage 2.
+  threadgroup float unary[256];
+  threadgroup uint cand_ids[256];
+  for (uint p = sg; p < a.gamma; p += 8u) {
+    float v[8];
+    uint id[8];
+    #pragma unroll
+    for (uint j = 0u; j < 8u; j++) {
+      const uint i = p * 256u + (lane >> 1) * 16u + (lane & 1u) + j * 2u;
+      v[j] = part_v[i];
+      id[j] = part_i[i];
+    }
+    uint mine = 0u;
+    float value = 0.0f;
+    for (uint k = 0u; k < 16u; k++) {
+      const float best = simd_max(v[0]);
+      const uint pick = simd_min(v[0] == best ? id[0] : 0xffffffffu);
+      if (lane == k) { mine = pick; value = best; }
+      if (id[0] == pick) {
+        #pragma unroll
+        for (uint j = 0u; j < 7u; j++) { v[j] = v[j + 1u]; id[j] = id[j + 1u]; }
+        v[7] = -INFINITY;
+        id[7] = 0xffffffffu;
+      }
+    }
+    if (lane < 16u) {
+      const uint i = p * 16u + lane;
+      const uint tok = mine == 0xffffffffu ? mine : sub_ids[mine];
+      unary[i] = value;
+      cand_ids[i] = tok;
+      debug_ids[i] = tok;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
   threadgroup float scores[16];
   threadgroup uint prev_tok;
   if (tid == 0u) prev_tok = a.use_acc ? gpu_acc[2] : a.anchor_tok;
   const uint pos0 = a.use_acc ? (gpu_acc[3] + 1u) : a.pos0;
+#ifdef DF2_SIMD_SEL
+  // The random draw depends on the candidate, not on the selected prefix.
+  // Prepare every draw in parallel while initializing prev_tok. The host
+  // bounds gamma by the 16-row decode tile (7 for the 5L overlay).
+  threadgroup float noise[256];
+  if (a.inv_temp > 0.0f && tid < a.gamma * 16u) {
+    const uint ct = cand_ids[tid];
+    const uint pos = pos0 + (tid >> 4);
+    noise[tid] = a.coupled ? df2_gumbel_target(a.seed0, a.seed1, pos, ct)
+                           : df2_gumbel(a.seed0, a.seed1, pos, ct);
+  }
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const float inv_cap = (a.softcap > 0.0f) ? (1.0f / a.softcap) : 0.0f;
@@ -719,6 +1006,24 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef DF2_SIMD_SEL
+    if (sg == 0u) {
+      const uint k = lane & 15u;
+      const float sc = scores[k];
+      const float val = a.inv_temp > 0.0f ? sc * a.scale * a.inv_temp + noise[p * 16u + k] : sc;
+      const float best = simd_max(val);
+      // Both halves vote on the same 16 candidates. Match the serial
+      // scan's first-index tie break, including greedy mode.
+      const uint pick = simd_min(val == best ? k : 16u) & 15u;
+      if (lane < 16u) sel_dbg[p * 17u + lane] = sc;
+      if (lane == 0u) {
+        const uint tok = cand_ids[p * 16u + pick];
+        sel_dbg[p * 17u + 16u] = float(pick);
+        draft_out[p] = tok;
+        prev_tok = tok;
+      }
+    }
+#else
     if (tid == 0u) {
       float mx = -1e30f;
       uint pick = 0u;
@@ -740,6 +1045,7 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
       draft_out[p] = tok;
       prev_tok = tok;
     }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }

@@ -15,7 +15,9 @@ gets a second read before it is gated.
 ## 2. Scope
 
 - One logical change. Stacked PRs name the PR they build on and land in order.
-- A new architecture, quantization format or major refactor was agreed in an issue first.
+- A new architecture, pack, quantization format or major refactor was agreed in an issue first.
+  A model proposal says which pack it could replace or what distinct use it covers. Decide
+  [active support](support.md) separately from accepting an implementation.
 - When two open PRs touch the same files, the review says which lands first; the other rebases and
   is gated again.
 
@@ -38,7 +40,11 @@ The PR keeps every rule in [CONTRIBUTING → Non-negotiables](../CONTRIBUTING.md
 - `ci-cpu` is green.
 - The Studio gate passed on the PR's merge commit, linked in the PR. The maintainer runs it after
   step 1: **Actions → studio-gate → Run workflow**, with the PR number and the "read the full diff" box
-  ticked. The result is posted back to the PR.
+  ticked. Select `active` for shared changes or `qwen4` for Qwen-only work. Use `all` to
+  investigate a legacy engine. Read the [coverage](development.md#verification--tests)
+  and the run log. A skipped pack has no result. The workflow posts back to the PR.
+- Check the affected paths beyond the standard tests. A repeatable score can still be wrong.
+  When a retired model exposes a shared failure, retain a small regression test in the active gate.
 - The golden score hash is unchanged. A change that alters numerics on purpose says so, reports
   KL / top-1 against the reference, and re-blesses the hash in the same PR.
 - A new push makes the approval and the gate result stale. Gate again.
@@ -47,7 +53,9 @@ The PR keeps every rule in [CONTRIBUTING → Non-negotiables](../CONTRIBUTING.md
 
 A PR that touches kernels, scheduling or GPU buffers shows before/after numbers from one machine
 (`bench`, `spec` or `pprof`), and wired GPU memory unchanged or explained. A shared-core change made
-for one device shows the gated device's numbers unchanged.
+for one device shows the gated device's numbers unchanged. Use paired runs on the affected workload.
+Reserve full protocol runs for meaningful changes to a published claim. Otherwise keep the dated
+measurement and link it as such.
 
 ## 7. Hardware the gate doesn't cover
 
@@ -69,7 +77,8 @@ output, keep it disabled until the issue is resolved.
 ## 8. Docs
 
 New flags and settings are documented next to the code and in the README. User-visible changes get a
-CHANGELOG entry.
+CHANGELOG entry. A support change updates the [active list](../README.md#models), CLI,
+[legacy records](support.md#legacy-packs), install guide and gate coverage together.
 
 ## 9. Merge
 

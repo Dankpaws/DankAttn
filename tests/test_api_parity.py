@@ -220,7 +220,48 @@ def _build_test_app(script_fn):
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 
+class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_burst_shares_wakeup_and_rearms(self):
+        class Loop:
+            def __init__(self):
+                self.ready = []
+
+            def call_soon_threadsafe(self, fn):
+                self.ready.append(fn)
+
+        loop = Loop()
+        q = asyncio.Queue()
+        send = ef.queue_callback(loop, q)
+        watch = ef.Watch(q, None)
+        for batch in ([("logprob", 1, -1, []), 1, 2, 3, 4, 5], [6], [{"error": "done"}]):
+            for item in batch:
+                send(item)
+                self.assertEqual(len(loop.ready), 1)
+            loop.ready.pop()()
+            self.assertEqual([await watch.get() for _ in batch], batch)
+            self.assertTrue(q.empty())
+
+    async def test_disconnect_before_buffered_token(self):
+        class Request:
+            async def is_disconnected(self):
+                return True
+
+        q = asyncio.Queue()
+        q.put_nowait(42)
+        watch = ef.Watch(q, Request())
+        watch.at -= 2
+        with self.assertRaises(ef.ClientGone):
+            await watch.get()
+
+
 class TestUsageAndStreamOptions(unittest.TestCase):
+    def test_sse_text_matches_full_encoder(self):
+        for field in ("content", "reasoning_content"):
+            for index in (0, 7):
+                for text in ("", "  ", 'a"b', "世界🌲", "\r\n\t\x00", "data: [DONE]\n\n"):
+                    args = ('id""', 123, 'model"\n', {field: text}, None, None, None, index)
+                    self.assertEqual(ef.make_sse_chunk(*args), ef._encode_chunk(*args))
+
     def test_make_usage_has_cached_tokens(self):
         u = ef.make_usage(
             dict(prompt=1000, reused=850, generated=42, rounds=10, accepted=30, prefill_ms=12.34, wall_ms=99.9),

@@ -3,6 +3,24 @@
 #include <cstdint>
 
 namespace dankattn::qwen_pf {
+// Remaining rows are outside this feed call. A whole ring of later
+// commits overwrites every slot, even when the initial position wraps.
+constexpr bool overwrite_ring(uint64_t remaining, uint32_t window) {
+  return window != 0 && remaining >= window;
+}
+constexpr bool need_last(uint64_t remaining, bool speculative, bool df2) {
+  return !remaining || (speculative && !df2);
+}
+
+// A late fork can skip only whole prefill tiles. Keep the sampling anchor
+// and, for DF2, enough real prompt rows to rebuild the entire draft window.
+// Plain MTP has no bounded window and cannot borrow a target-only checkpoint.
+constexpr uint32_t fork_limit(uint32_t prompt, bool spec, bool df2, uint32_t window, uint32_t mp) {
+  if (spec && (!df2 || !window)) return 0;
+  const uint32_t keep = spec ? window : 1u;
+  return prompt > keep ? (prompt - keep) / mp * mp : 0;
+}
+
 // Keep each cut inside one natural Model::feed step. Align intermediate
 // cuts for 32-row GDN tiles. A tiny remainder would use a different GDN
 // path (under 64), or even the decode path (under VMAX+1).
