@@ -195,6 +195,19 @@ Set `PACK` to the Hy4 pack directory and provide token ID files for these checks
 
 `hy4/test_gate.sh` stops the server on port 8341, runs the full regression suite (`vtest`, `ntest 4`, `ctest`, `jtest`, `bench`, `spec`) and restarts `:8341` with a smoke check.
 
+### Metal submission timing
+
+On a Metal 4 run, set `DANKATTN_MTL4_FB=1` for errors and queue delays over
+50 ms, or `2` for every feedback group. Both modes wait for feedback and can
+change scheduling. Leave feedback disabled for throughput measurements.
+
+For a single successful command with valid timestamps, match the
+`mtl4-submit` line to `mtl4-fb` by group number. The queue time in milliseconds
+is the sum of preparation, the CPU commit call and the signed interval from
+return to GPU start, up to rounding. A negative last interval means the GPU
+started before commit returned. Multi-command groups omit the split because
+the earliest GPU start may belong to another command.
+
 ### Checking token delivery gaps
 
 Capture the pool test twice with the same pack, prompts and sampling settings.
