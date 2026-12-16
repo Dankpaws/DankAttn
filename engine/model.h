@@ -242,6 +242,8 @@ struct Model {
   // shadow head and per-row bounds built at load from a 16-bit head; candidates recomputed with the head's mm2
   static constexpr uint32_t LP_CAP = 64;  // gathered fragments (2,048 rows); more falls back to the full head
   int lp_mode = 0;
+  bool lp_report_owner = false;
+  uint32_t lp_n = 0;
   bool lp_full = false;  // a caller reads the whole logits row (logprobs, exact lanes, grammar, TOL, debug)
   Lin lmq, lpw;
   id<MTLBuffer> lp_c = nil, lp_yh = nil, lp_tk = nil, lp_bits = nil, lp_slot = nil, lp_ctl = nil, lp_y = nil, lp_xn = nil;
@@ -513,6 +515,9 @@ struct Model {
   // share: another Model on the same pack whose device, pipelines and (read-only) weight buffers
   // this one reuses; it then only owns its own conversation state
   Model(const std::string& pack_dir, uint32_t capacity, const Model* share = nullptr, bool pool_storage = false);
+  ~Model();
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
   // Only the main pool slot can own placement heaps. Loaned views keep the
   // original K/V scale stride in this slot, so cap itself never shrinks.
   bool heap_kv = false;
