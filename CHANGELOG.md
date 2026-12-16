@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Qwen4 root-model startup refuses GPUs that report incompatible BF16 or INT8 cooperative matrix layouts instead of continuing to inference.
+- Prime can keep a long chat warm when workers arrive during a reply, including chats that started from a shared prefix. Returning turns get earlier prefill time while other clients decode.
 - Qwen4 can [continue a reasoning-only chat turn](docs/api.md#a-qwen4-turn-that-ends-during-reasoning) once within its original token limit. A repeated empty stop reports `empty_response` in JSON and streaming clients.
 - [Active support](docs/support.md) now covers Qwen4-35B-A3B Prime, Qwen4-35B-A3B W4 and Hy4-flash v4. The original Qwen4 W8, Inkling-2-Mini and ERNIE-5.5-Flash-Preview are legacy. The CLI keeps their names, labels them in `models` and `doctor`, and warns when you select one. No installed pack is replaced.
 - The Studio workflow defaults to the active packs. Shared matrix checks still run without legacy weights. Select `all` for Inkling and ERNIE checks.

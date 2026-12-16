@@ -48,6 +48,13 @@ constexpr Loan loan(uint32_t cap, uint32_t base, uint32_t lanes) {
   return {width, std::min(lanes, 3u)};
 }
 
+// Prefer a bounded suffix of this lane's own conversation. A sibling
+// borrowing a long system prompt is still a new request.
+constexpr bool warm_turn(size_t prompt, size_t reused, bool forked, size_t minimum) {
+  return !forked && reused >= minimum && reused > prompt / 2 &&
+         reused <= prompt && prompt - reused <= 16384;
+}
+
 template<class Groups>
 auto oldest_ready(Groups& groups) {
   auto best = groups.end();
