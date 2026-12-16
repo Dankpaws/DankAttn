@@ -903,7 +903,22 @@ class EngineProc:
         """
         start = time.monotonic()
         q = asyncio.Queue()
-        reader = Watch(q, request) if request is not None else q
+
+        # json_body has consumed the request. Through HTTP middleware a
+        # nonblocking is_disconnected() poll may never see a disconnect.
+        # Keep one receive pending even when the tree emits no frames.
+        async def watch_disconnect():
+            try:
+                while (await request.receive())["type"] != "http.disconnect":
+                    await asyncio.sleep(0)
+            except OSError:
+                pass  # Transport closed.
+            except Exception as exc:
+                q.put_nowait(exc)
+                return
+            q.put_nowait(ClientGone())
+
+        watcher = None
         deliver = queue_callback(asyncio.get_running_loop(), q)
         # After cancellation the demux can still receive a final ERR/END for this rid.
         closed = False
@@ -918,8 +933,12 @@ class EngineProc:
         try:
             rid = await self.submit_async(ids, max_new, False, temp, top_p, top_k, 0, cb,
                                           min_p=min_p, extra_stops=stops, minds=minds)
+            if request is not None:
+                watcher = asyncio.create_task(watch_disconnect())
             while True:
-                item = await reader.get()
+                item = await q.get()
+                if isinstance(item, Exception):
+                    raise item
                 if isinstance(item, dict):
                     rid = None
                     if "error" in item:
@@ -968,8 +987,14 @@ class EngineProc:
                     raise Unavailable(f"unexpected tree response: {item[0]}")
         finally:
             closed = True
-            if rid is not None:
-                await asyncio.to_thread(self.cancel, rid)
+            if watcher is not None:
+                watcher.cancel()
+            try:
+                if rid is not None:
+                    await asyncio.to_thread(self.cancel, rid)
+            finally:
+                if watcher is not None:
+                    await asyncio.gather(watcher, return_exceptions=True)
 
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
               group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None):
