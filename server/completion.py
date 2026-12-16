@@ -208,7 +208,7 @@ class EngineFailure(Exception):
 async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new,
                    stop_strs, parse_tools_for_sp, use_tools, tool_start=None,
                    tool_strip_re=None, tool_lookback=24, tool_stream_parser_factory=None,
-                   stream_usage_mode=None, tools_take_truncated=False):
+                   stream_usage_mode=None, tools_take_truncated=False, on_end=None):
     choices = [Choice(i, eid, q, sp, tool_stream_parser_factory() if tool_stream_parser_factory else None)
                for i, (eid, q, sp) in enumerate(lanes)]
     stream = body.get("stream", False)
@@ -230,6 +230,12 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
                             c.add_logprob(item)
                         continue
                     if isinstance(item, dict):
+                        # An adapter may continue this choice on the same queue.
+                        # Its new id owns cancellation until the next END.
+                        if on_end is not None and "error" not in item:
+                            item = await on_end(c, item)
+                            if item is None:
+                                continue
                         c.stats = item
                         if "error" in item:
                             raise EngineFailure(item["error"])
@@ -266,8 +272,8 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
                 async for event in source:
                     yield event
                 yield "data: [DONE]\n\n"
-        except (EngineFailure, ef.ToolCallError) as exc:
-            err = exc.body() if isinstance(exc, ef.ToolCallError) else ef.api_error(str(exc))[1]
+        except (EngineFailure, ef.ModelOutputError) as exc:
+            err = exc.body() if isinstance(exc, ef.ModelOutputError) else ef.api_error(str(exc))[1]
             yield "data: " + json.dumps({"error": err}, ensure_ascii=False) + "\n\n"
         except ef.ClientGone:
             return
@@ -284,8 +290,8 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
                     choices=[c.result for c in choices], usage=usage(choices))
     except EngineFailure as exc:
         return ef.error_response(str(exc))
-    except ef.ToolCallError as exc:
-        return ef.tool_call_error(exc)
+    except ef.ModelOutputError as exc:
+        return ef.model_output_error(exc)
     except ef.ClientGone:
         return Response(status_code=499)
 
