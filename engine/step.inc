@@ -968,7 +968,6 @@ double Model::finish(Rec& rc, std::map<std::string, double>* profile) {
     rc.mtl4_e = nil;
     rc.mtl4 = nullptr;
     if (lp_mode == 2) {  // test mode: the check totals, also for a server stopped by a signal
-      static uint32_t lp_n = 0;
       if (++lp_n % 200 == 0) lp_report();
     }
     return gpu_ms;
