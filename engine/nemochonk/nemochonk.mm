@@ -276,7 +276,6 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
-    if (use_mmp && bits == 80) defs.emplace("MMP_E4M3_BITS","1");
     p = m.C.pipe(operands(mm_src,bits,use_mmp,router),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
   MmArgs a;
