@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v2026.12.17
+
+- **Experimental Day-0 support for NemoChonk-Nano-95B-A7B-Preview (`nemochonk`):** Native Metal 4 engine (`build/dankattn-nemochonk`, port `:8345`) for `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active, 40 blocks: 32 Gated DeltaProduct + 8 DSA sparse-MQA with per-layer FP8 top-2048 indexers, 3-stream wide residuals, 512-expert top-10 latent MoE, depth-3 MTP speculative drafter, and Pixtral ViT vision overlay).
+- **Day-0 Hugging Face pack:** `dankattn pull nemochonk` / `dankattn run nemochonk --pull` downloads `Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn` (native MXFP4 routed experts, MXFP8 projections, BF16 recurrent/vision weights; Day-0 layout with potential pack refinements and full protocol v0.4 benchmarks to follow).
+- **Lineup note:** NemoChonk is being evaluated as a potential replacement for Hy4-Flash; if promoted, Hy4-Flash will move to legacy mode.
+- **Verified M5 Ultra (96 GB) Day-0 numbers:** 3K prefill **2,555.9 tok/s**, plain AR decode **53.0 tok/s**, MTP depth-3 speculative decode **90.5 tok/s** (79.5% acceptance), `vtest`/`pfcheck` **`0.000e+00`**, and `raw_code` / `chat_primes` / `long_3k` KL **3.25e-3 / 5.33e-3 / 2.54e-2** (100% top-1 on scored rows vs FP32 golden).
+- **Updater & Python environment:** `update.sh` and `dankattn update` now recognize and rebuild `nemochonk`; `tiktoken` (and `regex`) are added to `requirements.txt` and `requirements.lock` so Tekken v15 works out of the box after updating.
+
 ## v2026.12.16
 
 - [Release notes](docs/rc1-release-notes.md) cover Thousand Minds, native tools, long conversations and client migration.

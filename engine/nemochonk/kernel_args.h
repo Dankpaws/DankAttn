@@ -1,0 +1,60 @@
+// NemoChonk dispatch ABI. Compile with MTLMathModeSafe and precise functions.
+// Row-major FP32 activations (including mm2 outputs), BF16 weights and streams,
+// FP32 logits/biases. Frag outputs require round_up(M,16) rows. For mm2 use
+// fixed K partitions across M, red=1 then red=2 separated by a buffer barrier.
+#ifndef DANKATTN_NEMOCHONK_KERNEL_ARGS_H
+#define DANKATTN_NEMOCHONK_KERNEL_ARGS_H
+#ifdef __METAL_VERSION__
+typedef uint NcUint;
+#else
+#include <cstdint>
+using NcUint = std::uint32_t;
+#endif
+
+// Buffer order below. Launch exact grids. TG sizes are fixed across M.
+// nc_embed_repeat(ids:u32, table:bf16, streams)  threads (3072,M)
+// nc_wide_read_rmsnorm(streams, read, norm, out)  M groups of 256
+// nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
+// nc_clamped_relu2(x, y)  M*K threads
+// nc_mxfp8_quant_act(x, bytes:u8, scales:f16, qdq:bf16, args)
+//   (ceil(K/128),M) groups of 128. K divisible by 32. Always bind all outputs.
+//   Scale exponent saturates at the f16 limits [-24,15]. Zero blocks use 1.
+struct NcQuantArgs {
+  NcUint K, frag;  // 0 row-major, 1 frag_off (mm2 and mmpg)
+};
+
+// nc_moe_router_partials(shortcut, gate:bf16, partials[M,512,4])
+//   (512,4,M) groups of 32. Follow with a buffer barrier.
+// nc_moe_router_partials_pf(shortcut, gate:bf16, partials[M,512,4], M:u32)
+//   (512,4,ceil(M/8)) groups of 32 for M > MAXM. Same barrier as above.
+// nc_moe_router_top10(partials, biases, ids:u32, weights) M groups of 512
+// nc_moe_plan_lists(ids, slots, nslots, roff, rcnt, rlist, cidx, args, wtile, ind)
+//   One group of 512. All buffers uint. slots/roff/rcnt[512], nslots[1],
+//   rlist/cidx/wtile[M*10], ind[6] (two dispatches at byte offsets 0,12).
+//   mmpg rm=1, ldx=0 for W1, ldx=2 for W2. Use the same tile_rows for both.
+// nc_moe_combine_rmsnorm(experts[M*10,768], cidx, weights, norm, frag:bf16)
+//   M groups of 256. cidx maps [M,10] to compact rows.
+// nc_mtp_concat_norm(next_embedding:bf16, h, norm_e, norm_h, out[M,6144])
+//   (2,M) groups of 256. Pass already gathered next-token embeddings.
+struct NcPlanArgs {
+  NcUint M, topk, E, tile_rows, gx_gu, gx_dn;  // topk=10, E=512
+};
+
+// One contiguous sequence per dispatch. Zero both histories on slot reset.
+// nc_gdp_conv_silu(raw, conv:bf16, ring[slots,3,16896], mixed, args)
+//   16896 threads. raw/mixed [M,16896], Q|K|V. ring indexed by position % 3.
+// nc_gdp_prep_gates(mixed, decay, beta_logits, A_log, dt_bias, g, beta, args)
+//   (24,M) groups of 128. Normalizes Q,K in place. g[M,24], beta[M,24,3].
+// nc_gdp_decode_step / nc_gdp_prefill_chunk(mixed, g, beta, state, o, args)
+//   (24,16) groups of 128. state[slots,24,64,128], o[M,1536].
+// nc_gdp_ogate_norm(o, gate, norm, frag:bf16) (24,M) groups of 32.
+struct NcGdpArgs {
+  NcUint M, slot, pos;  // absolute position of first input token
+};
+
+#ifndef __METAL_VERSION__
+static_assert(sizeof(NcQuantArgs) == 8);
+static_assert(sizeof(NcPlanArgs) == 24);
+static_assert(sizeof(NcGdpArgs) == 12);
+#endif
+#endif

@@ -1,0 +1,162 @@
+"""Loopback OpenAI, Anthropic and Responses front end for the NemoChonk engine."""
+import argparse
+import asyncio
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+import time
+from types import SimpleNamespace
+import uuid
+
+import uvicorn
+from fastapi import FastAPI, Request
+
+from engine_frontend import (
+    BadRequest, EngineProc, PayloadTooLarge, Unavailable, add_security_args, bad_request,
+    effective_tools, install_security_middleware, json_body, parse_chat_params, payload_too_large,
+    queue_callback, register_common_routes, run_chat_completion_n, unavailable,
+)
+from nemochonk_pack import check_pack
+from nemochonk_chat import MIN_P, Reply, Tekken, encode_chat
+
+
+class NemoEngine(EngineProc):
+    """Keep EngineProc's protocol, resume and idle watchdog with explicit POSIX pipes."""
+
+    no_spec = False
+
+    def _submit(self, ids, max_new, spec, *args, **kwargs):
+        # The shared legacy completions route requests speculation by default.
+        return super()._submit(ids, max_new, spec and not self.no_spec, *args, **kwargs)
+
+    def _spawn(self):
+        reader, writer = os.pipe()
+        try:
+            out, child_out = os.pipe()
+            try:
+                # Python pipes are close-on-exec. Only the duplicated stdio survives.
+                pid = os.posix_spawn(self.cmd[0], self.cmd, self.env, file_actions=[
+                    (os.POSIX_SPAWN_DUP2, reader, 0), (os.POSIX_SPAWN_DUP2, child_out, 1)])
+            except OSError:
+                os.close(out)
+                raise
+            finally:
+                os.close(child_out)
+        except OSError:
+            os.close(writer)
+            raise
+        finally:
+            os.close(reader)
+        return SimpleNamespace(pid=pid, stdin=os.fdopen(writer, "wb"), stdout=os.fdopen(out, "rb"))
+
+    def _supervise(self):
+        exits = []
+        while True:
+            with self.state_cv:
+                self.state.update(state="starting", since=time.time())
+                self.state_cv.notify_all()
+            try:
+                self.engine = proc = self._spawn()
+            except OSError as exc:
+                print(f"engine launch failed: {exc}", file=sys.stderr, flush=True)
+                os._exit(1)
+            self.state["pid"] = proc.pid
+            with proc.stdin, proc.stdout:
+                self._demux(proc)
+            _, status = os.waitpid(proc.pid, 0)
+            with self.state_cv:
+                if self._sleep_req:
+                    self._sleep_req = False
+                    self.state.update(state="sleeping", pid=0, since=time.time())
+                    self.state_cv.notify_all()
+                    self.state_cv.wait_for(lambda: self._wake_req)
+                    self._wake_req = False
+                    continue
+            now = time.monotonic()
+            exits = [t for t in exits if now - t < self.CRASH_WINDOW_S] + [now]
+            print(f"engine exited with {os.waitstatus_to_exitcode(status)}", file=sys.stderr, flush=True)
+            if len(exits) >= self.CRASH_MAX:
+                os._exit(1)
+            self.state["restarts"] += 1
+            time.sleep(2)
+
+
+def create_app(args):
+    pack = Path(args.pack)
+    tok = Tekken(pack / "tekken.json")
+    vision = bool(check_pack(pack)["overlays"].get("vision"))
+    end = tok.special("[/THINK]")
+    eng = NemoEngine([args.engine, args.pack, "serve"],
+                     env=dict(os.environ, NEMOCHONK_CAP=str(args.cap), DANKATTN_CAP=str(args.cap)),
+                     default_stops=[tok.special("</s>")], think_end=end, think_force=[end],
+                     idle_unload_s=args.idle_unload)
+
+    eng.no_spec = args.no_spec
+
+    def encode(body):
+        return encode_chat(tok, body, vision=vision, allow_local_media=args.allow_local_media)
+
+    app = FastAPI()
+    install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key,
+                                max_body_mb=args.max_body_mb)
+    register_common_routes(app, eng, args.model_id, args.cap, lambda: 1, None, tok,
+                           encode_fn=lambda body: encode(body)[0],
+                           extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}})
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: Request):
+        lanes = []
+        try:
+            body = await json_body(request)
+            if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
+                return bad_request("messages must be a non-empty list")
+            p = parse_chat_params(body, default_temp=1.0, default_top_p=1.0, default_min_p=MIN_P)
+            ids, images = await asyncio.to_thread(encode, body)
+            if len(ids) >= args.cap:
+                return bad_request("prompt exceeds context capacity")
+            tools = effective_tools(body)[1]
+            await asyncio.to_thread(eng.ensure_awake)
+            loop = asyncio.get_running_loop()
+            for i in range(p["n"]):
+                q = asyncio.Queue()
+                eid = await eng.submit_async(
+                    ids, p["max_new"], not args.no_spec, p["temp"], p["top_p"], p["top_k"],
+                    (p["seed"] + i) % (1 << 64), eng.metered(queue_callback(loop, q)),
+                    think_budget=p["thinking_budget"] or 0, min_p=p["min_p"], vision_imgs=images,
+                    top_logprobs=p["top_logprobs"], penalties=p["penalties"])
+                lanes.append((eid, q, Reply(tok, tools)))
+        except PayloadTooLarge as exc:
+            return payload_too_large(str(exc))
+        except (BadRequest, Unavailable, struct.error, asyncio.CancelledError) as exc:
+            for eid, _, _ in lanes:
+                eng.cancel(eid)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return unavailable(str(exc)) if isinstance(exc, Unavailable) else bad_request(str(exc))
+        return await run_chat_completion_n(
+            request, body, eng, lanes, rid="chatcmpl-" + uuid.uuid4().hex[:16], created=int(time.time()),
+            model_id=args.model_id, max_new=p["max_new"], stop_strs=p["stop_strs"],
+            parse_tools_for_sp=Reply.parse, tools_take_truncated=True, use_tools=tools,
+            tool_start=Reply.START, tool_strip_re=re.compile(Reply.START + ".*", re.S),
+            stream_usage_mode=p["stream_usage_mode"])
+
+    return app
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pack", required=True)
+    ap.add_argument("--engine", default=str(Path(__file__).resolve().parents[1] / "build/dankattn-nemochonk"))
+    ap.add_argument("--cap", type=int, default=1048576)
+    ap.add_argument("--port", type=int, default=8345)
+    ap.add_argument("--model-id", default="nemochonk")
+    ap.add_argument("--no-spec", action="store_true")
+    ap.add_argument("--idle-unload", type=float, default=os.getenv("DANKATTN_IDLE_UNLOAD", "0"))
+    ap.add_argument("--allow-local-media", default=os.getenv("DANKATTN_ALLOW_LOCAL_MEDIA", ""))
+    add_security_args(ap)
+    args = ap.parse_args()
+    if not 1 <= args.cap <= 1048576:
+        ap.error("--cap must be between 1 and 1048576")
+    uvicorn.run(create_app(args), host="127.0.0.1", port=args.port, log_level="warning")

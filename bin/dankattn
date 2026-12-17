@@ -20,7 +20,7 @@ resolve_root() {
 ROOT="${DANKATTN_HOME:-$(resolve_root)}"
 
 # Keep legacy names available for downloads and single-pack auto-detection.
-ACTIVE_MODELS="qwen4-35b-prime qwen4-35b hy4"
+ACTIVE_MODELS="qwen4-35b-prime qwen4-35b hy4 nemochonk"
 LEGACY_MODELS="qwen4-35b-w8 inkling2 ernie55"
 MODELS="$ACTIVE_MODELS $LEGACY_MODELS"
 
@@ -69,6 +69,7 @@ family_meta() {
     qwen)     M_BIN="$ROOT/build/dankattn";          M_BUILD=qwen4;    M_SERVER=server/dankattn_server.py; M_DEFAULT_PORT=8344; M_LOG="$ROOT/qwen4-server.log" ;;
     inkling2) M_BIN="$ROOT/build/dankattn-inkling2"; M_BUILD=inkling2; M_SERVER=server/inkling2_server.py; M_DEFAULT_PORT=8342; M_LOG="$ROOT/inkling2-server.log" ;;
     hy4)      M_BIN="$ROOT/build/dankattn-hy4";      M_BUILD=hy4;      M_SERVER=server/hy4_server.py;      M_DEFAULT_PORT=8341; M_LOG="$ROOT/hy4-server.log" ;;
+    nemochonk) M_BIN="$ROOT/build/dankattn-nemochonk"; M_BUILD=nemochonk; M_SERVER=server/nemochonk_server.py; M_DEFAULT_PORT=8345; M_LOG="$ROOT/nemochonk-server.log" ;;
     ernie55)  M_BIN="$ROOT/build/dankattn-ernie55";  M_BUILD=ernie55;  M_SERVER=server/ernie55_server.py;  M_DEFAULT_PORT=8343; M_LOG="$ROOT/ernie55-server.log" ;;
     *) die "internal: unknown engine family '$1'" ;;
   esac
@@ -98,6 +99,8 @@ model_meta() {
     hy4-v3)
       M_NAME="hy4-v3"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3"
       M_PACK_DIRNAME="pack-g64-gptq-v3"; family_meta hy4 ;;
+    nemochonk|nemochonk-nano|mistral-5-nano)
+      M_NAME="nemochonk"; M_HF_REPO="Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn"; M_PACK_DIRNAME="nemochonk-pack"; M_MODEL_ID="nemochonk"; family_meta nemochonk ;;
     ernie55|ernie|ernie-5.5|ernie-5.5-flash)
       M_NAME="ernie55"; M_HF_REPO="Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32"
       M_PACK_DIRNAME="pack-ernie55-w2-g32-w8attn"; family_meta ernie55 ;;
@@ -111,17 +114,22 @@ model_meta() {
   esac
 }
 
+pack_format() {
+  "$(pick_python)" -c 'import json, sys; m=json.load(open(sys.argv[1])); print(m.get("format") or m.get("engine", ""))' "$1/manifest.json" 2>/dev/null || true
+}
+
 pack_meta() {
   # $1 = pack directory: the engine family comes from the manifest's format
   M_PACK_PATH="$(cd "$1" && pwd)"
   M_NAME="$(basename "$M_PACK_PATH")"
   M_HF_REPO=""
   M_PACK_DIRNAME="$M_NAME"
-  fmt="$("$(pick_python)" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("format", ""))' "$M_PACK_PATH/manifest.json" 2>/dev/null || true)"
+  fmt="$(pack_format "$M_PACK_PATH")"
   case "$fmt" in
     opus-pack-v0)          family_meta qwen ;;  # Qwen4 MoE / dense, Qwen3.8-Flash-Next (frozen format id)
     dankattn-inkling2-v1)  family_meta inkling2 ;;
     opus-hy4-pack-v0)      family_meta hy4 ;;
+    nemochonk)             family_meta nemochonk ;;
     dankattn-ernie55-v1)   family_meta ernie55 ;;
     *) die "$M_PACK_PATH: unknown pack format '${fmt:-none}' in manifest.json" ;;
   esac
@@ -134,6 +142,7 @@ find_pack() {
   case "$M_FAMILY" in
     inkling2) [ -n "${INK_PACK:-}" ] && { echo "$INK_PACK"; return 0; } ;;
     hy4)      [ -n "${HY4_PACK:-}" ] && { echo "$HY4_PACK"; return 0; } ;;
+    nemochonk) [ -n "${NEMOCHONK_PACK:-}" ] && { echo "$NEMOCHONK_PACK"; return 0; } ;;
     ernie55)  [ -n "${E5_PACK:-}" ] && { echo "$E5_PACK"; return 0; } ;;
     qwen)     p="${DANKATTN_PACK:-${OPUS_PACK:-}}"; [ -n "$p" ] && { echo "$p"; return 0; } ;;
   esac
@@ -279,6 +288,15 @@ ensure_binary() {
 }
 
 check_pack() {
+  # Native v1 stores a descriptor list with three ranges per tensor.
+  family=${M_FAMILY:-}
+  if [ "${2:-}" = auto ]; then
+    family=$(pack_format "$1")
+  fi
+  if [ "$family" = nemochonk ]; then
+    "$(pick_python)" "$ROOT/server/nemochonk_pack.py" "$1"
+    return $?
+  fi
   "$(pick_python)" "$ROOT/tools/check_pack.py" "$1"
 }
 
@@ -344,7 +362,7 @@ repo, dest = sys.argv[1], sys.argv[2]
 snapshot_download(repo_id=repo, local_dir=dest)
 ' "$M_HF_REPO" "$dest"
   fi
-  if ! problem="$(check_pack "$dest" 2>&1)"; then
+  if ! problem="$(check_pack "$dest" auto 2>&1)"; then
     die "Incomplete pack at $dest ($problem). Check the repository and retry the download."
   fi
   say "Ready: $dest"
@@ -465,6 +483,11 @@ cmd_run() {
       [ -n "$M_MODEL_ID" ] && set -- "$@" --model-id "$M_MODEL_ID"
       cd "$ROOT"
       exec "$py" "$M_SERVER" "$@" ;;
+    nemochonk)
+      pack=$(cd "$pack" && pwd)
+      cd "$ROOT"
+      exec "$py" "$M_SERVER" --pack "$pack" --engine "$M_BIN" --port "$port" \
+        --cap "${OPT_CAP:-${NEMOCHONK_CAP:-1048576}}" --idle-unload "$idle" ;;
     ernie55)
       resolve_ernie55_profile
       check_wired_limit 90112
@@ -546,6 +569,11 @@ cmd_serve() {
         export DANKATTN_PACK="$pack"
       fi
       exec sh "$ROOT/server/dankattn_serve.sh" "$action" ;;
+    nemochonk)
+      export NEMOCHONK_PORT="${OPT_PORT:-${NEMOCHONK_PORT:-$M_DEFAULT_PORT}}" DANKATTN_IDLE_UNLOAD="$idle"
+      export NEMOCHONK_CAP="${OPT_CAP:-${NEMOCHONK_CAP:-1048576}}"
+      if [ "$action" = start ]; then export NEMOCHONK_PACK="$pack"; fi
+      exec sh "$ROOT/server/nemochonk_serve.sh" "$action" ;;
     ernie55)
       port="${OPT_PORT:-${E5_PORT:-$M_DEFAULT_PORT}}"
       export E5_PORT="$port"
@@ -569,11 +597,12 @@ model_group() {
     p="$(find_pack "")"
     if [ ! -f "$p/manifest.json" ]; then
       st="not downloaded (run: dankattn pull $M_NAME)"
+      if [ "$M_FAMILY" = nemochonk ]; then st="local pack required ($p)"; fi
     elif problem="$(check_pack "$p" 2>&1)"; then
       st="installed ($p)"
     else
       st="incomplete ($p, $problem)"
-      if [ "$p" = "$ROOT/models/$M_PACK_DIRNAME" ]; then st="$st (retry: dankattn pull $M_NAME)"; fi
+      if [ -n "$M_HF_REPO" ] && [ "$p" = "$ROOT/models/$M_PACK_DIRNAME" ]; then st="$st (retry: dankattn pull $M_NAME)"; fi
       incomplete=1
     fi
     printf '  %-15s: %s\n' "$M_NAME" "$st"
@@ -581,6 +610,7 @@ model_group() {
       qwen)     resolve_qwen4_profile ;;
       inkling2) resolve_inkling2_profile ;;
       hy4)      resolve_hy4_profile 2>/dev/null ;;
+      nemochonk) P_TIER_NOTE="Mistral 5 Nano Preview, local pack, ${NEMOCHONK_CAP:-1048576} ctx" ;;
       ernie55)  resolve_ernie55_profile 2>/dev/null ;;
     esac
     if [ "$M_FAMILY" = hy4 ] || [ "$M_FAMILY" = ernie55 ]; then
@@ -600,7 +630,7 @@ model_status() {
   extra_packs="$(other_packs)"
   if [ -n "$extra_packs" ]; then echo "Other local packs"; fi
   for n in $extra_packs; do
-    if problem="$(check_pack "$ROOT/models/$n" 2>&1)"; then
+    if problem="$(check_pack "$ROOT/models/$n" auto 2>&1)"; then
       printf '  %-15s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
     else
       printf '  %-15s: incomplete (%s, %s)\n' "$n" "$ROOT/models/$n" "$problem"
@@ -650,7 +680,7 @@ cmd_doctor() {
   else
     echo "  Front end    : no .venv (run: sh $ROOT/tools/setup_venv.sh)"
   fi
-  for bin in dankattn dankattn-inkling2 dankattn-hy4 dankattn-ernie55; do
+  for bin in dankattn dankattn-inkling2 dankattn-hy4 dankattn-ernie55 dankattn-nemochonk; do
     if [ -x "$ROOT/build/$bin" ]; then
       echo "  Binary       : build/$bin (OK)"
     else
@@ -695,6 +725,7 @@ DankAttn — Native Metal 4 LLM inference engine for Apple Silicon
 Active packs
   qwen4-35b-prime    Qwen4-35B-A3B Prime, recommended on 64 GB+ Macs
   qwen4-35b          Qwen4-35B-A3B W4, fits 32 GB+ Macs
+  nemochonk          Mistral 5 Nano Preview (local pack)
   hy4                Hy4-flash, 96 GB+
 
 Legacy packs (no routine testing or promised fixes)
@@ -728,7 +759,7 @@ Usage:
 
 Options for run / serve:
   --pack <dir>           Path to model pack directory
-  --port <port>          HTTP port (default: 8344 qwen4, 8342 inkling2, 8341 hy4, 8343 ernie55)
+  --port <port>          HTTP port (default: 8344 qwen4, 8342 inkling2, 8341 hy4, 8343 ernie55, 8345 nemochonk)
   --cap <tokens>         Main slot context capacity (overrides auto-size)
   --lanes <n>            Concurrent lanes / side lanes (qwen4: off unless set)
   --side-cap <tokens>    Context of each lane / side lane (overrides auto-size)
