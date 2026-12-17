@@ -126,10 +126,10 @@ class Job:
         self.budget = body.get("budget_ms", limit)
         if type(self.budget) is not int or not 1 <= self.budget <= limit:
             raise BadRequest(f"budget_ms must be an integer from 1 to {limit}")
-        tokens = body.get("max_tokens", 1024)
+        tokens = body.get("max_tokens", 4096 if self.mode == "max" else 384)
         if type(tokens) is not int or tokens <= 0:
             raise BadRequest("max_tokens must be a positive integer")
-        self.tokens = min(tokens, 512 if self.mode == "max" else 384)
+        self.tokens = min(tokens, 8192 if self.mode == "max" else 384)
         self.inputs = _strings(body.get("candidates", []), "candidates", 8)
         self.jobs = _strings(body.get("jobs", []), "jobs", 6)
         if self.jobs and tool != "parallel":
@@ -197,8 +197,11 @@ class Job:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise asyncio.TimeoutError
-        # Bound each tree and leave time for review when nearing the deadline.
-        limit = min(self.tokens, max(1, int(remaining * 40)))
+        # Max mode uses the caller's allowance and the hard job timeout.
+        # Keep the short-stage heuristic for routine work.
+        limit = self.tokens
+        if self.mode != "max":
+            limit = min(limit, max(1, int(remaining * 40)))
         opts.update(messages=messages, n=width, max_tokens=limit, confidence_threshold=0.0)
         if choices:
             opts.update(enum_choices=list(choices), max_tokens=16, temperature=0)
@@ -230,7 +233,8 @@ class Job:
         self.usage["prompt_tokens"] += len(ids)
         self.usage["completion_tokens"] += generated
         self.usage["total_tokens"] += len(ids) + generated
-        self.meta["stages"].append(dict(stage=stage, n=width, scheduler=stats.get("scheduler", "minds"), shared_evals=stats.get("shared_evals", 0),
+        self.meta["stages"].append(dict(stage=stage, n=width, max_tokens=params["max_new"],
+                                        scheduler=stats.get("scheduler", "minds"), shared_evals=stats.get("shared_evals", 0),
                                         independent_evals=generated, elapsed_ms=round((time.monotonic()-start)*1000)))
         leaves = []
         for leaf in result["choices"]:
