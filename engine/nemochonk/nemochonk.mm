@@ -35,7 +35,7 @@ kernel void nc_raw(device const float* x [[buffer(0)]], device const bfloat* w [
 }
 kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buffer(1)]],
                     constant uint& k [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
-  f[frag_off(p.y,p.x,k)] = bfloat(x[p.y*k+p.x]);
+  if (p.x < k) f[frag_off(p.y,p.x,k)] = bfloat(x[p.y*k+p.x]);
 }
 kernel void nc_round(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
   x[i] = float(bfloat(x[i]));
@@ -168,7 +168,7 @@ struct Model::Impl {
     if (mx)
       run("nc_mxfp8_quant_act",grid(k/32,M*factor),32,
           {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1},4);
-    else run("nc_frag",grid(k/32,M),32,{x,f},k,2);
+    else run("nc_frag",grid((k/32+3)/4,M),128,{x,f},k,2);
     return f;
   }
   void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
@@ -436,7 +436,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     run("nc_wide_read_rmsnorm",grid(M),256,{streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x});
   };
   auto write = [&](const string& p, Buffer y) {
-    flat("nc_wide_write",D,{streams,y,raw(p+"write_logit",3,32),raw(p+"ret_logit",3,32)},M);
+    flat("nc_wide_write",D/4,{streams,y,raw(p+"write_logit",3,32),raw(p+"ret_logit",3,32)},M);
   };
   auto x=tmp("x"), shortcut=tmp("shortcut"), update=tmp("update");
   for (uint32_t b=0;b<layers;++b) {

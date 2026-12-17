@@ -12,41 +12,44 @@ kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
   for (uint s = 0; s < 3; ++s) streams[(3 * p.y + s) * 3072 + p.x] = x;
 }
 
-kernel void nc_wide_read_rmsnorm(device const bfloat* streams [[buffer(0)]],
+kernel void nc_wide_read_rmsnorm(device const bfloat4* streams [[buffer(0)]],
                                  device const float* logits [[buffer(1)]],
-                                 device const bfloat* norm [[buffer(2)]],
-                                 device float* out [[buffer(3)]],
+                                 device const bfloat4* norm [[buffer(2)]],
+                                 device float4* out [[buffer(3)]],
                                  uint m [[threadgroup_position_in_grid]],
                                  ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float sums[8];
-  float coeff[3], mix[12];
+  float coeff[3];
+  float4 mix[3];
   for (uint s = 0; s < 3; ++s) coeff[s] = float(bfloat(sigm(logits[s])));
+  const uint base = tid / 4 + (tid & 3) * 64;
   float ss = 0;
-  for (uint i = 0; i < 12; ++i) {
-    const uint d = tid + i * 256;
-    float x = 0;
+  for (uint i = 0; i < 3; ++i) {
+    const uint d = base + i * 256;
+    float4 x = 0.0f;
     for (uint s = 0; s < 3; ++s)
-      x = fma(coeff[s], float(streams[(3 * m + s) * 3072 + d]), x);
-    mix[i] = float(bfloat(x));
-    ss = fma(mix[i], mix[i], ss);
+      x = fma(float4(coeff[s]), float4(streams[(3 * m + s) * 768 + d]), x);
+    mix[i] = float4(bfloat4(x));
+    const float4 v = transpose_lane4(mix[i], tid);
+    for (uint j = 0; j < 4; ++j) ss = fma(v[j], v[j], ss);
   }
   const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
-  for (uint i = 0; i < 12; ++i) {
-    const uint d = tid + i * 256;
-    out[m * 3072 + d] = float(bfloat(mix[i] * r * float(norm[d])));
+  for (uint i = 0; i < 3; ++i) {
+    const uint d = base + i * 256;
+    out[m * 768 + d] = float4(bfloat4(mix[i] * r * float4(norm[d])));
   }
 }
 
-kernel void nc_wide_write(device bfloat* streams [[buffer(0)]],
-                          device const float* update [[buffer(1)]],
+kernel void nc_wide_write(device bfloat4* streams [[buffer(0)]],
+                          device const float4* update [[buffer(1)]],
                           device const float* write_logit [[buffer(2)]],
                           device const float* retention [[buffer(3)]],
                           uint2 p [[thread_position_in_grid]]) {
-  const float u = update[p.y * 3072 + p.x];
+  const float4 u = update[p.y * 768 + p.x];
   for (uint s = 0; s < 3; ++s) {
-    const uint i = (3 * p.y + s) * 3072 + p.x;
+    const uint i = (3 * p.y + s) * 768 + p.x;
     const float keep = 1.0f - 0.1f * sigm(-retention[s]);
-    streams[i] = bfloat(fma(u, 2.0f * sigm(write_logit[s]), float(streams[i]) * keep));
+    streams[i] = bfloat4(fma(u, float4(2.0f * sigm(write_logit[s])), float4(streams[i]) * keep));
   }
 }
 

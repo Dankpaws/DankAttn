@@ -14,7 +14,7 @@ using NcUint = std::uint32_t;
 // Buffer order below. Launch exact grids. TG sizes are fixed across M.
 // nc_embed_repeat(ids:u32, table:bf16, streams)  threads (3072,M)
 // nc_wide_read_rmsnorm(streams, read, norm, out)  M groups of 256
-// nc_wide_write(streams, update, write, retention)  threads (3072,M)
+// nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
 // nc_clamped_relu2(x, y)  M*K threads
 // nc_mxfp8_quant_act(x, bytes:u8, scales:f16, qdq:bf16, args)
 //   (K/32,M) groups of 32. K divisible by 32. Always bind all outputs.
