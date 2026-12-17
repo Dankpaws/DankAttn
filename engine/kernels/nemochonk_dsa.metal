@@ -153,15 +153,25 @@ kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid
   const uint last = a.p0 + a.first + min(r0 + NC_IDX_BQ, a.rows) - 1;
   if (last < 2048 || s0 > last) return;
 
-  threadgroup float4 keys[NC_IDX_BK][32];
+  // E4M3 values (including 2^-9) are exact in half. Stage twice as
+  // many keys in 8 KiB, widening before the original FP32 dot.
+  threadgroup half lut[256];
+  threadgroup half4 keys[NC_IDX_BK][32];
   threadgroup float scales[NC_IDX_BK], weights[NC_IDX_BQ * 4];
   const uint sg = t / 32, lane = t % 32;
-  for (uint j = sg; j < NC_IDX_BK; j += NC_IDX_BQ)
-    if (s0 + j <= last) keys[j][lane] = nc_expand(k[(s0 + j) * 32 + lane]);
+  lut[t] = half(nc_unpack8(uchar(t)));
   if (t < NC_IDX_BK && s0 + t <= last) scales[t] = ks[s0 + t];
   if (t < NC_IDX_BQ * 4 && r0 + t / 4 < a.rows) {
     const uint h = (a.first + r0) * 4 + t;
     weights[t] = nc_idx_weight(wi[h], qs[h]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint j = sg; j < NC_IDX_BK; j += NC_IDX_BQ) {
+    if (s0 + j <= last) {
+      const uchar4 x = k[(s0 + j) * 32 + lane];
+      keys[j][lane] = half4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -171,19 +181,25 @@ kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid
   float weight[4];
   #pragma unroll
   for (uint h = 0; h < 4; ++h) {
-    query[h] = nc_expand(q[(row * 4 + h) * 32 + lane]);
+    const uchar4 x = q[(row * 4 + h) * 32 + lane];
+    query[h] = float4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
     weight[h] = weights[sg * 4 + h];
   }
   scratch += size_t(r) * a.stride + s0;
   const uint n = min(uint(NC_IDX_BK), pos - s0 + 1);
+  // Route the same lane-zero result as nc_score to one lane per key for
+  // a single contiguous store, including the causal tail.
+  float result = 0;
   for (uint j = 0; j < n; ++j) {
-    float4 key = keys[j][lane];
+    float4 key = float4(keys[j][lane]);
     float score = 0;
     #pragma unroll
     for (uint h = 0; h < 4; ++h)
       score = nc_idx_accumulate(score, query[h], key, scales[j], weight[h]);
-    if (!lane) scratch[j] = nc_idx_bits(score);
+    const float first = simd_shuffle(score, ushort(0));
+    if (lane == j) result = first;
   }
+  if (lane < n) scratch[lane] = nc_idx_bits(result);
 }
 
 kernel void nc_idx_scores_small(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
@@ -394,7 +410,7 @@ template<bool Sparse, bool FP8>
 static inline void nc_dsa_prefill_row(device const float* q, device const uchar* K, device const uchar* V,
                                       device const float* sk, device const float* sv, device const uint* selected,
                                       device float* dst, constant NcDsaArgs& a, uint row, ushort sg, ushort l,
-                                      threadgroup float (*Sp)[16][32], threadgroup const float* lut) {
+                                      threadgroup float4 (*Sp)[4][32], threadgroup const float* lut) {
   const uint n = Sparse ? 2048u : a.p0 + row + 1;
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
   constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -445,12 +461,14 @@ static inline void nc_dsa_prefill_row(device const float* q, device const uchar*
       if (!c) op.run(q0, w, cs); else op.run(q1, w, cs);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = 0; i < 16; ++i) Sp[sg][i][l] = cs[i];
+    for (int i = 0; i < 4; ++i)
+      Sp[sg][i][l] = float4(cs[4*i], cs[4*i+1], cs[4*i+2], cs[4*i+3]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s[16];
-    for (int i = 0; i < 16; ++i) {
-      uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
-      s[i] = (Sparse || j < n) ? (Sp[0][i][l] + Sp[1][i][l] + Sp[2][i][l] + Sp[3][i][l]) / 16.0f : -INFINITY;
+    for (int i = 0; i < 4; ++i) {
+      const float4 scores = (Sp[0][i][l] + Sp[1][i][l] + Sp[2][i][l] + Sp[3][i][l]) / 16.0f;
+      for (int e = 0; e < 4; ++e)
+        s[4*i+e] = (Sparse || j0 + n0 + e + 16 * (i >> 1) < n) ? scores[e] : -INFINITY;
     }
     for (int r = 0; r < 2; ++r) {
       float next = mx[r];
@@ -470,29 +488,34 @@ static inline void nc_dsa_prefill_row(device const float* q, device const uchar*
       mx[r] = next;
     }
     for (int c = 0; c < 2; ++c) {
-      for (int u = 0; u < 2; ++u) for (int e = 0; e < 4; ++e) {
-        const ushort col = n0 + 16 * u + e;
-        const uint token = Sparse ? simd_shuffle(index, col) : j0 + col;
-        const uint base = token * 256 + sg * 64 + c * 32 + m0;
-        const bool live = Sparse || j0 + col < n;
-        // Lanes differing in bits 1:2 share a token and span four
-        // adjacent dimensions. Each loads one of the four 8-strided
-        // blocks, then broadcasts its packed bytes to the other three.
-        const uint part = m0 & 3;
-        uint packed = 0;
-        const float scale = FP8 ? simd_shuffle(vs, col) : 0.0f;
-        if (FP8 && live)
-          packed = ((device const uint*)V)[(base - part + 8 * part) / 4];
-        for (int b = 0; b < 4; ++b) {
-          const uint off = base + 8 * b;
-          float v = 0;
-          if (FP8) {
-            const uint bytes = simd_shuffle(packed, ushort((l & ~6u) | (b << 1)));
-            if (live) v = lut[uchar(bytes >> (8 * part))] * scale;
-          } else if (live) {
-            v = float(((device const bfloat*)V)[off]);
+      for (int u = 0; u < 2; ++u) {
+        const uint d = sg * 64 + c * 32;
+        if (FP8) {
+          // Two lanes per token load its full 32-byte slice. Exchange
+          // alternating words so each lane holds dimensions 8*b + [0,3]
+          // or 8*b + [4,7] for all b, according to lane bit 4.
+          const ushort part = m0 & 3, high = l >> 4;
+          const ushort col = n0 + 16 * u + part;
+          const uint token = Sparse ? simd_shuffle(index, col) : j0 + col;
+          uint4 x = uint4(0);
+          if (Sparse || j0 + col < n)
+            x = ((device const uint4*)V)[(token * 256 + d) / 16 + high];
+          const uint2 other = simd_shuffle_xor(high ? x.xz : x.yw, 16);
+          const uint4 words = high ? uint4(other, x.yw) : uint4(x.xz, other);
+          for (int e = 0; e < 4; ++e) {
+            const float scale = simd_shuffle(vs, ushort(n0 + 16 * u + e));
+            const uint4 bytes = simd_shuffle(words, ushort((l & ~6u) | (e << 1)));
+            for (int b = 0; b < 4; ++b)
+              w[u * 16 + b * 4 + e] = bfloat(lut[uchar(bytes[b] >> (8 * part))] * scale);
           }
-          w[u * 16 + b * 4 + e] = bfloat(v);
+        } else {
+          for (int e = 0; e < 4; ++e) {
+            const ushort col = n0 + 16 * u + e;
+            const uint token = Sparse ? simd_shuffle(index, col) : j0 + col;
+            for (int b = 0; b < 4; ++b)
+              w[u * 16 + b * 4 + e] = (Sparse || j0 + col < n)
+                  ? ((device const bfloat*)V)[token * 256 + d + m0 + 8 * b] : bfloat(0);
+          }
         }
       }
       if (!c) op.run(p, w, o0); else op.run(p, w, o1);
@@ -508,7 +531,7 @@ static inline void nc_dsa_prefill_row(device const float* q, device const uchar*
 
 kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_grid]],
                            ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
-  threadgroup float Sp[4][16][32];
+  threadgroup float4 Sp[4][4][32];
   // A chunk can straddle the top-k boundary. Specialize once per TG.
   const bool sparse = a.p0 + row >= 2048;
   // Amortize E4M3 expansion over all tiles in the row. Keep the same
