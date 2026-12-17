@@ -12,6 +12,29 @@ kernel void nc_layernorm_f32(device const float* x [[buffer(0)]], device const b
   threadgroup float sh[4];
   x += row * a.width;
   y += row * a.width;
+  if (a.width == 3072) {
+    device const float4* xv = (device const float4*)x;
+    device const bfloat4* wv = (device const bfloat4*)w;
+    device const bfloat4* bv = (device const bfloat4*)b;
+    device float4* yv = (device float4*)y;
+    const uint base = t / 4 + (t & 3) * 32;
+    float4 values[6];
+    float sum = 0;
+    for (uint i = 0; i < 6; ++i) {
+      values[i] = transpose_lane4(xv[base + i * 128], t);
+      for (uint j = 0; j < 4; ++j) sum += values[i][j];
+    }
+    const float mean = tg_sum(sum, sh, t, 128) / 3072.0f;
+    float var = 0;
+    for (uint i = 0; i < 6; ++i) {
+      const float4 z = values[i] - mean;
+      for (uint j = 0; j < 4; ++j) var = fma(z[j], z[j], var);
+    }
+    const float inv = rsqrt(tg_sum(var, sh, t, 128) / 3072.0f + 1e-6f);
+    for (uint d = t; d < 768; d += 128)
+      yv[d] = (xv[d] - mean) * inv * float4(wv[d]) + float4(bv[d]);
+    return;
+  }
   float sum = 0;
   for (uint d = t; d < a.width; d += 128) sum += x[d];
   float mean = tg_sum(sum, sh, t, 128) / float(a.width);

@@ -27,6 +27,20 @@ static inline uint frag_off(uint m, uint k, uint K) {
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 static inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
 
+// Transpose four float4s within each set of four consecutive SIMD lanes.
+// Lane j loads scalar columns (tid & ~3) + j * ntg + [0,3]. After the
+// transpose each lane has tid + [0,3] * ntg in scalar reduction order.
+static inline float4 transpose_lane4(float4 v, ushort tid) {
+  const bool odd = (tid & 1) != 0, high = (tid & 2) != 0;
+  const float2 a = simd_shuffle_xor(odd ? v.xz : v.yw, 1);
+  if (odd) v.xz = a;
+  else v.yw = a;
+  const float2 b = simd_shuffle_xor(high ? v.xy : v.zw, 2);
+  if (high) v.xy = b;
+  else v.zw = b;
+  return v;
+}
+
 // Deterministic threadgroup sum: simd_sum per simdgroup, then simdgroup partials in index order.
 static inline float tg_sum(float v, threadgroup float* tmp, ushort sg, ushort lane, ushort nsg) {
   v = simd_sum(v);
