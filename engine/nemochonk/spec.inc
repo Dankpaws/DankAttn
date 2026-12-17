@@ -22,7 +22,8 @@ struct Decoder {
   uint32_t feed(Rows ids, const std::atomic<bool>* cancel = nullptr) {
     while (!ids.empty()) {
       if (cancel && cancel->load()) break;
-      auto chunk = ids.first(std::min<size_t>(MAXM, ids.size()));
+      size_t lim = ids.size() > MAXM ? std::min<size_t>(PFM, ids.size() - 1) : ids.size();
+      auto chunk = ids.first(lim);
       catch_up(chunk.front(), false);
       ids = ids.subspan(chunk.size());
       m.step(chunk, ids.empty(), true);

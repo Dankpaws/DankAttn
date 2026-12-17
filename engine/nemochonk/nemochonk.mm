@@ -101,7 +101,7 @@ struct Model::Impl {
   Raw raw(const string& name, size_t n, uint32_t bits=16) { return weight(name,n,bits).data; }
 
   // Each named allocation has a fixed upper bound, independent of live M.
-  Buffer tmp(const string& key, size_t bytes = MAXM*D*4) {
+  Buffer tmp(const string& key, size_t bytes = PFM*D*4) {
     auto& b = scratch[key];
     if (!b) {
       auto sa = [m.C.dev heapBufferSizeAndAlignWithLength:bytes options:MTLResourceStorageModeShared];
@@ -163,7 +163,7 @@ struct Model::Impl {
     [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
   }
   Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1) {
-    constexpr size_t max_elems = MAXM * TOP_K * EXPERT_H;
+    constexpr size_t max_elems = PFM * TOP_K * EXPERT_H;
     Buffer f = tmp("frag",max_elems*2);
     if (mx)
       run("nc_mxfp8_quant_act",grid(k/32,M*factor),32,
@@ -176,7 +176,7 @@ struct Model::Impl {
   void dense(const string& p, Buffer x, Buffer y, uint32_t h);
   void moe(const string& p, Buffer shortcut, Buffer x, Buffer y);
   void gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool pf);
-  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8);
+  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf=false);
   void forward(Rows ids, bool want_logits, bool pf);
   uint32_t mtp(Rows ids, bool deeper, bool predict);
 };
@@ -185,7 +185,7 @@ struct Model::Impl {
 // directly from the original rows, preserving subnormals and outliers. MX
 // scales can underflow half, so specialize the two scale loads to UE8M0.
 // Fail closed if the shared source changes these operand layouts.
-static string operands(string src, uint32_t bits) {
+static string operands(string src, uint32_t bits, bool is_mmp=false) {
   auto replace = [&](string old, string next) {
     size_t i = src.find(old);
     if (i == string::npos) mtl::die("incompatible mm2 operand layout");
@@ -204,12 +204,42 @@ static inline uint4 nc_load_w(device const uint4* w, uint n, uint k, uint lane, 
 kernel void mm2()MSL");
     for (string ks : {"ks0 + u", "ks + PF"})
       replace("Wp[size_t("+ks+") * 32 * WV + v]", "nc_load_w(W,nf,width,l,v,"+ks+")");
+    if (is_mmp) {
+      size_t start = src.find("kernel void mmp(");
+      if (start == string::npos) mtl::die("missing mmp");
+      auto prefix = src.substr(0, start);
+      src.erase(0, start);
+      replace("Wpu[size_t(kc + uk) * 32 * WV + q]",
+              "nc_load_w(W, nf0 + (uf && has1 ? 1u : 0u), a.K, l, q, kc + uk)");
+      src = prefix + src;
+    }
   } else if (bits == 80) {
-    replace("device const half* Sp = S + size_t(nf)", "device const uchar* Sp = (device const uchar*)S + size_t(nf)");
-    for (int i=0;i<2;++i) {
-      replace("const device half* sp = Sp +", "const device uchar* sp = Sp +");
-      for (string index : {"n0 + q4","n0 + 16 + q4"})
-        replace("float(sp["+index+"])", "as_type<float>(uint(sp["+index+"]) << 23)");
+    if (is_mmp) {
+      size_t start = src.find("kernel void mmp(");
+      if (start == string::npos) mtl::die("missing mmp");
+      auto prefix = src.substr(0, start);
+      src.erase(0, start);
+      // Specialize the MMP_NF==2 && MMP_FAST==1 branch (second Sp0/Sp1 pair in mmp)
+      size_t s1 = src.find("device const half* Sp0 = S + size_t(nf0)");
+      size_t s2 = src.find("device const half* Sp0 = S + size_t(nf0)", s1 + 1);
+      if (s2 == string::npos) mtl::die("missing mmp fast Sp0");
+      auto pre2 = src.substr(0, s2);
+      src.erase(0, s2);
+      replace("device const half* Sp0 = S + size_t(nf0)", "device const uchar* Sp0 = (device const uchar*)S + size_t(nf0)");
+      replace("device const half* Sp1 = has1 ? S + size_t(nf0 + 1)", "device const uchar* Sp1 = has1 ? (device const uchar*)S + size_t(nf0 + 1)");
+      replace("const device half* sp0 = Sp0 + gi * 32;", "const device uchar* sp0 = Sp0 + gi * 32;");
+      replace("const device half* sp1 = Sp1 + gi * 32;", "const device uchar* sp1 = Sp1 + gi * 32;");
+      for (string pfx : {"sp0", "sp1"})
+        for (string idx : {"n0 + q4", "n0 + 16 + q4"})
+          replace("float(" + pfx + "[" + idx + "])", "as_type<float>(uint(" + pfx + "[" + idx + "]) << 23)");
+      src = prefix + pre2 + src;
+    } else {
+      replace("device const half* Sp = S + size_t(nf)", "device const uchar* Sp = (device const uchar*)S + size_t(nf)");
+      for (int i=0;i<2;++i) {
+        replace("const device half* sp = Sp +", "const device uchar* sp = Sp +");
+        for (string index : {"n0 + q4","n0 + 16 + q4"})
+          replace("float(sp["+index+"])", "as_type<float>(uint(sp["+index+"]) << 23)");
+      }
     }
   } else {
     replace("device const half* Sp = S + size_t(valid_nf", "device const uchar* Sp = (device const uchar*)S + size_t(valid_nf");
@@ -239,17 +269,20 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     return;
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
-  auto& p = pipes["mm"+std::to_string(bits)];
+  bool use_mmp = !grouped && M > MAXM;
+  string pkey = (use_mmp ? "mmp" : "mm") + std::to_string(bits);
+  auto& p = pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
     if (grouped) defs.insert({{"GROUPED","1"},{"MMP_CH","1"},{"MMP_NF","4"},{"MMP_FAST","1"}});
-    p = m.C.pipe(operands(mm_src,bits),grouped?"mmpg":"mm2",defs);
+    else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
+    p = m.C.pipe(operands(mm_src,bits,use_mmp),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
   Buffer x = packed ? input : frag(input,k,bits!=16,down?TOP_K:1);
   MmArgs a;
   a.N=n; a.K=k; a.M=M;
   // Fixed partitions for a given weight, with a separate ordered join.
-  a.ksplit = grouped || n == VOCAB ? 1 : 4;
+  a.ksplit = grouped || use_mmp || n == VOCAB ? 1 : 4;
   a.psplit = MAXM*n;
   a.red = a.ksplit > 1 ? 1 : 0;
   a.rm = grouped;
@@ -259,7 +292,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   Buffer part = tmp("partials",4*MAXM*QKV*4);
   Buffer dummy = tmp("dummy");
   auto dispatch = [&] {
-    auto e = rec.op(grouped ? "mmpg" : a.red==2 ? "mm2_join" : "mm2");
+    auto e = rec.op(grouped ? "mmpg" : use_mmp ? "mmp" : a.red==2 ? "mm2_join" : "mm2");
     [e setComputePipelineState:p];
     id<MTLBuffer> b[16] = {w.data.b, bits==16 ? dummy : w.aux.b, x, part, y, nil,
       tmp("slots"),tmp("nslots"),dummy,dummy,dummy,dummy,tmp("roff"),tmp("rcnt"),tmp("rlist"),tmp("wtile")};
@@ -268,6 +301,8 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     if (grouped) {
       [e dispatchThreadgroupsWithIndirectBuffer:tmp("ind") indirectBufferOffset:(down?12:0)
                            threadsPerThreadgroup:grid(128)];
+    } else if (use_mmp) {
+      [e dispatchThreadgroups:grid((n+63)/64,(M+127)/128) threadsPerThreadgroup:grid(256)];
     } else {
       [e setThreadgroupMemoryLength:16 atIndex:0];
       [e dispatchThreadgroups:grid(n/128,a.red==1?a.ksplit:1) threadsPerThreadgroup:grid(128)];
@@ -279,7 +314,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
 }
 
 void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h) {
-  auto a = tmp("dense",MAXM*DENSE_H*4);
+  auto a = tmp("dense",PFM*DENSE_H*4);
   mm(p+"w1",80,h,D,x,a);
   flat("nc_clamped_relu2",M*h,{a,a});
   flat("nc_round",M*h,{a});
@@ -293,8 +328,8 @@ void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
   run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
       tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
       NcPlanArgs{M,TOP_K,EXPERTS,16,EXPERT_H/128,LATENT/128},7);
-  auto lat=tmp("latent"), h=tmp("expert_h",MAXM*TOP_K*EXPERT_H*4);
-  auto z=tmp("expert_z",MAXM*TOP_K*LATENT*4), combined=tmp("combined");
+  auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+  auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
   mm(p+"down_proj",16,LATENT,D,shortcut,lat);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
   flat("nc_expert_relu",M*TOP_K*EXPERT_H,{h});
@@ -307,7 +342,7 @@ void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
 }
 
 void Model::Impl::gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool pf) {
-  auto qkv=tmp("qkv",MAXM*QKV*4), mixed=tmp("mixed",MAXM*QKV*4);
+  auto qkv=tmp("qkv",PFM*QKV*4), mixed=tmp("mixed",PFM*QKV*4);
   auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
   auto g=tmp("g"), beta=tmp("beta"), o=tmp("gdp_o"), f=tmp("ogate");
   mm(p+"wqkv",16,QKV,D,x,qkv);
@@ -323,8 +358,8 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool 
   mm(p+"wo",16,D,O_GATE,f,y,true);
 }
 
-void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8) {
-  auto q=tmp("q",MAXM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",MAXM*4096*4);
+void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf) {
+  auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=frag(x,D,true);
   mm(p+"mqa.wq",80,4096,D,f,q,true);
   mm(p+"mqa.wk",80,256,D,f,k,true);
@@ -344,21 +379,24 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   if (pos+M > INDEX_TOPK) {
     mm(i+"weights_proj",16,4,D,x,wi);
     NcIndexArgs ia{pos,0,pos+M,1};
-    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",size_t(MAXM)*m.cap*4)};
+    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",size_t(PFM)*m.cap*4)};
     run("nc_idx_scores",grid((ia.stride+7)/8,M),256,args,ia,7);
     run("nc_idx_score_topk2048",grid(M),256,args,ia,7);
   }
-  // Fixed 16-way split for every row including prefill and verification.
-  auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
-  run("nc_dsa_decode",grid(M,Q_HEADS,ASPLIT),32,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
-  run("nc_dsa_merge",grid(M,Q_HEADS),256,{part,o});
+  if (pf && M > MAXM) {
+    run("nc_dsa_prefill",grid(M),128,{q,kv.k,kv.v,kv.sk,kv.sv,sel,o},a,7);
+  } else {
+    auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
+    run("nc_dsa_decode",grid(M,Q_HEADS,ASPLIT),32,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
+    run("nc_dsa_merge",grid(M,Q_HEADS),256,{part,o});
+  }
   flat("nc_round",M*4096,{o});
   mm(p+"mqa.wo",80,D,4096,o,y);
 }
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
   uint32_t n=uint32_t(ids.size());
-  auto tokens=tmp("ids"), streams=tmp("streams",MAXM*3*D*2);
+  auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*2);
   memcpy(tokens.contents,ids.data(),n*4);
   begin(n);
   flat("nc_embed_repeat",D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
@@ -392,7 +430,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     read(p+"attn_",x);
     if (block.moe) read(p+"moe.short_",shortcut);
     if (block.gdp) gdp(p+"gdp.",x,update,block.cache,pf);
-    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV);
+    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
     read(p+"ffn_",x);
@@ -408,7 +446,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
 }
 
 uint32_t Model::Impl::mtp(Rows ids, bool deeper, bool predict) {
-  auto emb=tmp("next_embed"), concat=tmp("concat",MAXM*2*D*4);
+  auto emb=tmp("next_embed"), concat=tmp("concat",PFM*2*D*4);
   auto table=raw("embed.weight",size_t(VOCAB)*D);
   for (size_t r=0;r<ids.size();++r)
     memcpy((uint16_t*)emb.contents+r*D,(uint8_t*)table.b.contents+table.off+size_t(ids[r])*D*2,D*2);
@@ -422,7 +460,7 @@ uint32_t Model::Impl::mtp(Rows ids, bool deeper, bool predict) {
     run("nc_norm",grid(M),256,{src,raw("mtp."+name,D),dst});
   };
   norm(x,"attn_norm",input);
-  attention("mtp.",input,z,slot.draft,m.mtp_pos,MTP_FP8_KV);
+  attention("mtp.",input,z,slot.draft,m.mtp_pos,MTP_FP8_KV,M>MAXM);
   flat("nc_add",M*D,{x,z,r});
   flat("nc_round",M*D,{r});
   norm(x,"short_norm",shortcut);
@@ -515,7 +553,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   uint32_t ng=0, na=0;
   for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
   const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
-  constexpr size_t arena=160u<<20;
+  const size_t arena=(384u<<20) + size_t(PFM)*m.cap*4;
   // FP32 scales per 128 values. Reserve room for runtime constants,
   // page rounding and one full-resolution vision encode.
   size_t total=bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
@@ -581,16 +619,16 @@ void Model::restore() {
   memcpy(s.state.contents,impl->saved_state.contents,s.state.length);
   memcpy(s.conv.contents,impl->saved_conv.contents,s.conv.length);
 }
-static void validate(Rows ids, uint32_t remaining) {
-  if (ids.empty() || ids.size()>MAXM || ids.size()>remaining ||
+static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
+  if (ids.empty() || ids.size()>max_rows || ids.size()>remaining ||
       *std::max_element(ids.begin(),ids.end())>=VOCAB) mtl::die("invalid step");
 }
 void Model::step(Rows ids, bool want_logits, bool prefill) {
-  validate(ids,cap-pos);
+  validate(ids,cap-pos,want_logits ? MAXM : PFM);
   @autoreleasepool { impl->forward(ids,want_logits,prefill); }
 }
 uint32_t Model::draft(Rows ids, bool deeper, bool predict) {
-  validate(ids,cap-mtp_pos);
+  validate(ids,cap-mtp_pos,predict ? MAXM : PFM);
   if (!has_mtp || (deeper && ids.size()!=1)) mtl::die("invalid MTP step");
   @autoreleasepool { return impl->mtp(ids,deeper,predict); }
 }
