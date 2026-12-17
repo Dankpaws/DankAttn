@@ -104,7 +104,7 @@ def send(**message):
     print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
 
 
-DIRECTIVE = re.compile(r"\[dankattn(?: mode=(auto|direct|max))?(?: budget_ms=([1-9][0-9]{0,7}))?\]")
+DIRECTIVE = re.compile(r"\[dankattn(?: mode=(auto|direct|max))?(?: budget_ms=([1-9][0-9]{0,7}))?(?: max_tokens=([1-9][0-9]{0,3}))?\]")
 
 
 def session_limits(db, session_id, ceiling):
@@ -120,17 +120,20 @@ def session_limits(db, session_id, ceiling):
     if not row:
         raise ValueError("No persisted user turn for this session")
     line = (row[1] or "").partition("\n")[0].strip()
-    mode = None
+    mode = tokens = None
     if line.startswith("[dankattn "):
         directive = DIRECTIVE.fullmatch(line)
         if not directive:
             raise ValueError("Use [dankattn mode=max budget_ms=15000] on its own first line")
-        mode, budget = directive.groups()
+        mode, budget, tokens = directive.groups()
+        if tokens and (mode != "max" or int(tokens) > 8192):
+            raise ValueError("max_tokens requires mode=max and a value from 1 to 8192")
         if budget:
             ceiling = min(ceiling, int(budget))
     return {
         "turn_budget_ms": min(ceiling, 120000 if mode == "max" else 30000),
         "mode": mode,
+        "max_tokens": int(tokens) if tokens else None,
         "message": row[0],
         "key": hashlib.sha256(session_id.encode()).hexdigest(),
     }
@@ -147,6 +150,8 @@ def limit_turn(directory, payload, session=None):
         if session:
             if session["mode"]:
                 payload["mode"] = session["mode"]
+            if session.get("max_tokens"):
+                payload["max_tokens"] = session["max_tokens"]
             if limit.get("message") != session["message"]:
                 limit = session
         now = time.monotonic()
@@ -313,12 +318,24 @@ async def available(client, endpoint):
         return False
 
 
+async def notify_recovery(client, endpoint):
+    """Ask caching clients to list again once a missing native server returns."""
+    delay = 2
+    while True:
+        await asyncio.sleep(delay)
+        if await available(client, endpoint):
+            send(method="notifications/tools/list_changed")
+            return
+        delay = min(60, delay * 2)
+
+
 async def serve(args):
     reader = asyncio.StreamReader(limit=8 << 20)
     await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin
     )
     tasks = {}
+    recovery = None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=args.timeout_s)) as client:
         try:
             async for line in reader:
@@ -339,13 +356,19 @@ async def serve(args):
                         id=rid,
                         result={
                             "protocolVersion": "2025-11-25",
-                            "capabilities": {"tools": {}},
+                            "capabilities": {"tools": {"listChanged": True} if args.check_capabilities else {}},
                             "serverInfo": {"name": "dankattn", "version": "1.0.0"},
                         },
                     )
                 elif method == "tools/list":
+                    if recovery is not None:
+                        recovery.cancel()
+                        await asyncio.gather(recovery, return_exceptions=True)
+                        recovery = None
                     enabled = not args.check_capabilities or await available(client, args.endpoint)
                     send(id=rid, result={"tools": catalog(bool(args.opencode_db), args.allow_code) if enabled else []})
+                    if not enabled:
+                        recovery = asyncio.create_task(notify_recovery(client, args.endpoint))
                 elif method == "tools/call":
                     tasks[rid] = asyncio.create_task(call(args, client, rid, params))
                     tasks[rid].add_done_callback(lambda _, key=rid: tasks.pop(key, None))
@@ -354,6 +377,9 @@ async def serve(args):
                 else:
                     send(id=rid, error={"code": -32601, "message": "Method not found"})
         finally:
+            if recovery is not None:
+                recovery.cancel()
+                await asyncio.gather(recovery, return_exceptions=True)
             for task in tasks.values():
                 task.cancel()
             await asyncio.gather(*tasks.values(), return_exceptions=True)

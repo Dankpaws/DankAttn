@@ -96,8 +96,19 @@ class AdapterTests(unittest.TestCase):
                         "insert into session_message values(?,?,'user',?,1)",
                         (sid, mid, json.dumps({"text": text})),
                     )
+                for sid, directive in (("ses_long", "mode=max budget_ms=120000 max_tokens=4096"),
+                                       ("ses_auto", "mode=auto max_tokens=4096"),
+                                       ("ses_large", "mode=max max_tokens=8193")):
+                    conn.execute("insert into session_message values(?, 'msg', 'user', ?, 1)",
+                                 (sid, json.dumps({"text": "[dankattn " + directive + "]"})))
                 conn.commit()
                 now.return_value = 50
+                long = {"mode": "auto"}
+                adapter.limit_turn(state, long, adapter.session_limits(db, "ses_long", 120000))
+                self.assertEqual(long, {"mode": "max", "max_tokens": 4096, "budget_ms": 120000})
+                for sid in ("ses_auto", "ses_large"):
+                    with self.assertRaises(ValueError):
+                        adapter.session_limits(db, sid, 120000)
                 first = {"mode": "max"}
                 session = adapter.session_limits(db, "ses_a", 15000)
                 adapter.limit_turn(state, first, session)
@@ -130,3 +141,10 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await adapter.available(client, "http://localhost/v1"), enabled)
         response.status = 503
         self.assertFalse(await adapter.available(client, "http://localhost/v1"))
+
+    async def test_recovery_notifies_once_then_stops(self):
+        with patch.object(adapter, "available", side_effect=[False, False, True]), \
+             patch.object(adapter.asyncio, "sleep") as sleep, patch.object(adapter, "send") as send:
+            await adapter.notify_recovery(None, "http://localhost/v1")
+            self.assertEqual([c.args[0] for c in sleep.await_args_list], [2, 4, 8])
+            send.assert_called_once_with(method="notifications/tools/list_changed")
