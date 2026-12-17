@@ -43,11 +43,18 @@ static void exact(const Vec& ref, const Vec& got, const char* name) {
 
 static float activate(float y) { return bf(y / (1.f + std::exp(-y))); }
 
+static float dot(const float* x, const float* y);
+
+static void normalize(float* x) {
+  float inv = 1.f / std::sqrt(dot(x,x) + 1e-6f);
+  for (int d=0; d<D; ++d) x[d] = bf(x[d]*inv);
+}
+
 static void conv_test() {
   auto w = random_data(C*4, 1, true);
   auto ref = random_data(3*C, 3, true), ring = ref;
   int pos = 5;
-  for (int m : {512,512,17,31,32,33,1024,int(nemochonk::PFM)}) {
+  for (int m : {1,2,3,15,16,512,512,17,31,32,33,1024,int(nemochonk::PFM)}) {
     auto raw = random_data(m*C, 3);
     Vec expected(m*C), mixed(m*C);
     for (int t=0; t<m; ++t) {
@@ -59,6 +66,11 @@ static void conv_test() {
         expected[t*C+c] = activate(std::fma(x, w[4*c+3], y));
         ref[r*C+c] = x;
       }
+    }
+    // Original prep_gates assigns one query and three keys per head.
+    for (int t=0; t<m; ++t) for (int h=0; h<H; ++h) {
+      normalize(&expected[t*C+h*D]);
+      for (int j=0; j<3; ++j) normalize(&expected[t*C+(H+h*3+j)*D]);
     }
     for (int base=0; base<m; base+=Tile) {
       for (int c=0; c<C; c+=4) {
@@ -80,14 +92,17 @@ static void conv_test() {
         }
         if (!base) for (int j=0; j<3; ++j)
           for (int l=0; l<4; ++l)
-            ring[(pos+m+j)%3*C+c+l] = bf(raw[(m-3+j)*C+c+l]);
+            ring[(pos+m+j)%3*C+c+l] = m<=Tile ? x[j][l] : bf(raw[(m-3+j)*C+c+l]);
+        // The SIMD reduction runs once all 32 lanes have rounded SiLU.
+        if (c%128==124 && c<12288)
+          for (int t=base; t<std::min(base+Tile,m); ++t) normalize(&mixed[t*C+c-124]);
       }
     }
     exact(expected, mixed, "mixed");
     exact(ref, ring, "ring");
     pos += m;
   }
-  std::puts("conv 512+512, tile tails and full prefill mixed and ring bit-exact");
+  std::puts("fused conv + Q/K normalization and ring bit-exact");
 }
 
 // Use one deterministic sum order on both paths. The hardware simd_sum
@@ -100,9 +115,17 @@ static float dot(const float* x, const float* y) {
 
 static void recurrence(int m) {
   auto mixed = random_data(m*C, .15f, true);
-  auto g = random_data(m*H, .1f), beta = random_data(m*H*3, .5f);
-  for (auto& x : g) x = -std::abs(x);
-  for (auto& x : beta) x += .5f;
+  auto decay_in = random_data(m*H, 20), logits = random_data(m*H*3, 5);
+  auto a_log = random_data(H, 2), bias = random_data(H, 1);
+  auto softplus = [](float x) {
+    float u = std::exp(-std::abs(x)), v = 1.f+u;
+    return std::max(x,0.f) + (v==1.f ? u : std::log(v)*(u/(v-1.f)));
+  };
+  auto sigmoid = [](float x) { return 1.f/(1.f+std::exp(-x)); };
+  Vec g(m*H), beta(m*H*3);
+  for (int i=0; i<m*H; ++i)
+    g[i] = -std::exp(a_log[i%H])*softplus(decay_in[i]+bias[i%H]);
+  std::transform(logits.begin(),logits.end(),beta.begin(),sigmoid);
   auto ref = random_data(O*D, .1f), initial = ref;
   Vec expected(m*O);
   for (int t=0; t<m; ++t) for (int h=0; h<H; ++h) for (int v=0; v<V; ++v) {
@@ -119,6 +142,18 @@ static void recurrence(int m) {
     expected[t*O+h*V+v] = dot(s,x+h*D)*.08838834764831845f;
   }
 
+  // The final 16 groups per tile publish the four FP32 scalars together.
+  std::vector<Four> gates(m*H);
+  for (int base=0; base<m; base+=Tile) for (int group=C/128; group<C/128+Tile; ++group) {
+    int t = base+group-C/128;
+    if (t>=m) continue;
+    for (int lane=0; lane<24; ++lane) {
+      int i = t*24+lane;
+      float log_scale = -std::exp(a_log[lane])*softplus(decay_in[i]+bias[lane]);
+      gates[i] = {std::exp(log_scale),sigmoid(logits[3*i]),
+                  sigmoid(logits[3*i+1]),sigmoid(logits[3*i+2])};
+    }
+  }
   auto check = [&]<int Rows>() {
     Vec state = initial, out(m*O);
     constexpr bool db = Rows == 1;
@@ -128,9 +163,9 @@ static void recurrence(int m) {
         auto& bank = vectors[db ? (base/8)&1 : 0];
         int n = std::min(8,m-base);
         for (int sg=0; sg<4; ++sg) {
-          int offset = sg==3 ? h*128 : 3072+(h*3+sg)*128;
+          int offset = (sg==3 ? h : 24+h*3+sg)*32*4;
           for (int r=0; r<n; ++r) for (int d=0; d<D; ++d)
-            bank[r][sg][d] = db ? bf(mixed[(base+r)*C+offset+d]) : mixed[(base+r)*C+offset+d];
+            bank[r][sg][d] = bf(mixed[(base+r)*C+offset+d]);
         }
       };
       if (db) stage(0);
@@ -146,22 +181,25 @@ static void recurrence(int m) {
           float values[24][Rows], b[24];
           for (int lane=0; lane<n*3; ++lane) {
             int t = base+lane/3, j = lane%3;
-            std::copy_n(&mixed[t*C+12288+(h*3+j)*64+v],Rows,values[lane]);
+            int idx = db ? t*C+12288+(h*3+j)*64+v
+                         : 2*(12288/2+h*96+v/2+t*(C/2)+j*32);
+            for (int k=0; k<Rows; ++k) values[lane][k] = bf(mixed[idx+k]);
             b[lane] = beta[(t*24+h)*3+j];
           }
           for (int r=0; r<n; ++r) {
             int i = (base+r)*24+h;
-            float decay = std::exp(g[i]);
+            float decay = db ? std::exp(g[i]) : gates[i][0];
             for (int d=0; d<Rows*D; ++d) s[d] *= decay;
             for (int j=0; j<3; ++j) {
               int src = 3*r+j;
               for (int k=0; k<Rows; ++k) {
                 float* row = s+k*D;
-                float e = b[src]*(values[src][k]-dot(row,bank[r][j]));
+                float e = (db ? b[src] : gates[i][j+1])*(values[src][k]-dot(row,bank[r][j]));
                 for (int d=0; d<D; ++d) row[d] = std::fma(e,bank[r][j][d],row[d]);
               }
             }
-            for (int k=0; k<Rows; ++k) out[i*64+v+k] = dot(s+k*D,bank[r][3])*.08838834764831845f;
+            int dst = db ? i*64+v : 2*(i*32+v/2);
+            for (int k=0; k<Rows; ++k) out[dst+k] = dot(s+k*D,bank[r][3])*.08838834764831845f;
           }
         }
       }
@@ -186,5 +224,5 @@ static void recurrence(int m) {
 
 int main() {
   conv_test();
-  for (int m : {17,31,512,1024,int(nemochonk::PFM)}) recurrence(m);
+  for (int m : {1,2,7,8,9,16,17,31,512,1024,int(nemochonk::PFM)}) recurrence(m);
 }

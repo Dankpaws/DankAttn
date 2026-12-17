@@ -99,12 +99,15 @@ struct NcPlanArgs {
 //   24 groups of 1024. M <= NC_GDP_MAXM, out[M,1536] rounded to BF16 in FP32.
 // nc_gdp_conv_silu(raw, conv:bf16, ring[slots,3,16896], mixed, args)
 //   16896 threads. raw/mixed [M,16896], Q|K|V. ring indexed by position % 3.
-// nc_gdp_conv_silu_pf (same buffers, M > MAXM)
-//   (16896/128,ceil(M/16)) groups of 32, four channels per thread.
+// nc_gdp_conv_silu_pf (same buffers) (16896/128,ceil(M/16)) groups of 32.
+// nc_gdp_conv_silu_gates_pf(raw, conv:bf16, ring, mixed:bf16, decay,
+//   beta_logits, A_log, dt_bias, gates, args) (16896/128+16,ceil(M/16))
+//   groups of 32. Q,K normalized. gates[M,24,4] = exp(g), beta0..2.
+// nc_gdp_prefill_chunk(mixed:bf16, gates, state, o, args) (24,8) groups of 128.
 // nc_gdp_prep_gates(mixed, decay, beta_logits, A_log, dt_bias, g, beta, args)
 //   (24,M) groups of 128. Normalizes Q,K in place. g[M,24], beta[M,24,3].
-// nc_gdp_decode_step / nc_gdp_prefill_chunk[_db](mixed, g, beta, state, o, args)
-//   (24,8) for prefill_chunk, (24,16) for decode and _db, 128 threads.
+// nc_gdp_decode_step / nc_gdp_prefill_chunk_db(mixed, g, beta, state, o, args)
+//   (24,16) groups of 128.
 //   state[slots,24,64,128], o[M,1536].
 // nc_gdp_ogate_norm(o, gate, norm, out, packed:u32) (24,M) groups of 32.
 enum : NcUint { NC_CONV_TILE = 16, NC_GDP_MAXM = 16 };
