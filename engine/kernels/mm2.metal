@@ -1342,7 +1342,14 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   // All 4 simdgroups share the same 16 rows and each owns one 32-col N-fragment!
   // Zero Wt shared mem, zero W barriers; X (4 k-steps = 4 KB) is loaded cooperatively once
   // and shared across all 4 N-fragments (4x fewer scattered X gathers, 100% SG utilization).
-  threadgroup act4_t Xt[4][32][4];
+  // With two 4 KiB banks the next gather writes a different bank. Its
+  // publish barrier also retires every reader of the previous bank.
+#ifdef MMPG_DOUBLE_X
+  constexpr uint banks = 2;
+#else
+  constexpr uint banks = 1;
+#endif
+  threadgroup act4_t Xt[banks][4][32][4];
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
   if (z >= nslots[0]) return;
@@ -1390,16 +1397,17 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         if (u < nch)
           for (int q = 0; q < WV; q++) vp[u][q] = Wp[size_t(kc + u) * 32 * WV + q];
     }
+    const uint bank = (kc / 4u) % banks;
     if (sg < nch) {
       const uint ks_x = kc + sg;
 #ifdef CONTIG_X
       const device act4_t* xp4 = (const device act4_t*)(X + (ks_x * 32 + l) * 2);
-      for (int q = 0; q < 4; q++) Xt[sg][l][q] = xp4[q];
+      for (int q = 0; q < 4; q++) Xt[bank][sg][l][q] = xp4[q];
 #else
       for (int hh = 0; hh < 2; hh++)
         for (int r = 0; r < 2; r++) {
           const uint2 w = gok[r] ? *(const device uint2*)((const device act_t*)X + goff[hh][r] + ks_x * 512) : uint2(0);
-          Xt[sg][l][hh * 2 + r] = as_type<act4_t>(w);
+          Xt[bank][sg][l][hh * 2 + r] = as_type<act4_t>(w);
         }
 #endif
     }
@@ -1413,7 +1421,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         unpack_w(vp[u], wb);
 #endif
         for (int q = 0; q < 4; q++) {
-          const act4_t xv = Xt[u][l][q];
+          const act4_t xv = Xt[bank][u][l][q];
           xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
         }
         op.run(xa, wb, c);
@@ -1428,7 +1436,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #endif
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (banks == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (!valid_nf) return;
 #if WBITS == 40

@@ -76,14 +76,27 @@ int main() {
   using namespace nemochonk;
   using namespace dankattn;
   static_assert(uint64_t(MAX_CTX)*HEAD_DIM <= UINT32_MAX);
-  static_assert(uint64_t(PFM)*MAX_CTX*4 == 1ull<<31);
+  static_assert(score_bytes(4096) == uint64_t(PFM)*4096*4);
+  static_assert(score_bytes(MAX_CTX) == (256ull<<20));
+  static_assert(score_rows(MAX_CTX,4096) >= PFM && score_rows(MAX_CTX,MAX_CTX) == 64);
+  for (uint32_t cap : {4096u,65536u,65537u,MAX_CTX-1,MAX_CTX}) {
+    const uint32_t rows = score_rows(cap,cap);
+    assert(rows > 0);
+    uint32_t covered = 0;
+    for (uint32_t first=0; first<PFM; first+=rows) {
+      const auto count = std::min(rows,PFM-first);
+      assert(uint64_t(count)*cap*sizeof(uint32_t) <= score_bytes(cap));
+      covered += count;
+    }
+    assert(covered == PFM);
+  }
   Model m;
   sched::Inbox in;
   GpuSampler sampler;
   sched::Req q;
   q.flags=1;
   sched::samples.assign(16,100);
-  for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,2047u,2048u,2049u,MAX_CTX-8}) {
+  for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,PFM-1,PFM,PFM+1,PFM+MAXM,PFM+MAXM+1,2047u,2048u,2049u,MAX_CTX-8}) {
     q.ids.assign(n,100);
     for (auto limit : {0u,1u,2u,8u,UINT32_MAX}) {
       if (limit==UINT32_MAX && n!=MAX_CTX-8) continue;

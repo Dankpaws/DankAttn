@@ -41,8 +41,7 @@ kernel void nc_round(device float* x [[buffer(0)]], uint i [[thread_position_in_
   x[i] = float(bfloat(x[i]));
 }
 kernel void nc_expert_relu(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-  float y = max(0.f,float(bfloat(16.f*tanh(x[i]/16.f))));
-  x[i] = float(bfloat(y*y));
+  x[i] = nc_expert_activation(x[i]);
 }
 kernel void nc_add(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],
                    device float* z [[buffer(2)]], uint i [[thread_position_in_grid]]) {
@@ -162,12 +161,13 @@ struct Model::Impl {
     auto e = bind(name,args);
     [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
   }
-  Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1) {
+  Buffer frag(Buffer x, uint32_t k, bool mx, bool down=false) {
     constexpr size_t max_elems = PFM * TOP_K * EXPERT_H;
     Buffer f = tmp("frag",max_elems*2);
     if (mx)
-      run("nc_mxfp8_quant_act",grid((k/32+3)/4,M*factor),128,
-          {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1},4);
+      run("nc_mxfp8_quant_act",grid((k/32+3)/4,M*(down ? TOP_K : 1)),128,
+          {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},
+          NcQuantArgs{k,down && M > MAXM ? 2u : 1u},4);
     else run("nc_frag",grid((k/32+3)/4,M),128,{x,f},k,2);
     return f;
   }
@@ -185,7 +185,7 @@ struct Model::Impl {
 // directly from the original rows, preserving subnormals and outliers. MX
 // scales can underflow half, so specialize the two scale loads to UE8M0.
 // Fail closed if the shared source changes these operand layouts.
-static string operands(string src, uint32_t bits, bool is_mmp=false) {
+static string operands(string src, uint32_t bits, bool is_mmp=false, bool router=false) {
   auto replace = [&](string old, string next) {
     size_t i = src.find(old);
     if (i == string::npos) mtl::die("incompatible mm2 operand layout");
@@ -253,6 +253,9 @@ kernel void mm2()MSL");
               "as_type<float4>(uint4(*(const device uchar4*)(sp + "+index+")) << 23)");
     src = prefix + src;
   }
+  // The gate uses the same BF16 inputs but needs both original FP32
+  // accumulator stores for sigmoid and ranking, including near ties.
+  if (router) return src;
   auto round_all = [&](string old, string next) {
     size_t pos = 0;
     while ((pos = src.find(old, pos)) != string::npos) {
@@ -288,14 +291,19 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
   bool use_mmp = !grouped && M > MAXM;
   string pkey = (use_mmp ? "mmp" : "mm") + std::to_string(bits);
+  const bool router = use_mmp && bits == 16 && name.ends_with(".gate");
+  if (router) pkey += "_router";
+  if (grouped && M > MAXM) pkey += "_prefill";
   auto& p = pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
-    if (grouped) defs.insert({{"GROUPED","1"},{"MMP_CH","1"},{"MMP_NF","4"},{"MMP_FAST","1"}});
-    else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
-    p = m.C.pipe(operands(mm_src,bits,use_mmp),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
+    if (grouped) {
+      defs.insert({{"GROUPED","1"},{"MMP_CH","1"},{"MMP_NF","4"},{"MMP_FAST","1"}});
+      if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
+    } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
+    p = m.C.pipe(operands(mm_src,bits,use_mmp,router),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
-  Buffer x = packed ? input : frag(input,k,bits!=16,down?TOP_K:1);
+  Buffer x = packed ? input : frag(input,k,bits!=16,down);
   MmArgs a;
   a.N=n; a.K=k; a.M=M;
   // Fixed partitions for a given weight, with a separate ordered join.
@@ -338,12 +346,13 @@ void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h) {
 
 void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
   auto parts=tmp("router"), ids=tmp("top"), prob=tmp("prob"), cidx=tmp("cidx");
-  Args router{shortcut,raw(p+"gate",EXPERTS*D),parts};
-  if (M > MAXM)
-    run("nc_moe_router_partials_pf",grid(EXPERTS,4,(M+7)/8),32,router,M,3);
+  const bool prefill = M > MAXM;
+  if (prefill)
+    mm(p+"gate",16,EXPERTS,D,shortcut,parts);
   else
-    run("nc_moe_router_partials",grid(EXPERTS,4,M),32,router);
-  run("nc_moe_router_top10",grid(M),512,{parts,raw(p+"router_biases",EXPERTS,32),ids,prob});
+    run("nc_moe_router_partials",grid(EXPERTS,4,M),32,{shortcut,raw(p+"gate",EXPERTS*D),parts});
+  run("nc_moe_router_top10",grid(M),512,{parts,raw(p+"router_biases",EXPERTS,32),ids,prob},
+      uint32_t(prefill),4);
   run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
       tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
       NcPlanArgs{M,TOP_K,EXPERTS,16,EXPERT_H/128,LATENT/128},7);
@@ -351,7 +360,7 @@ void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
   mm(p+"down_proj",16,LATENT,D,shortcut,lat);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
-  flat("nc_expert_relu",M*TOP_K*EXPERT_H,{h});
+  if (!prefill) flat("nc_expert_relu",M*TOP_K*EXPERT_H,{h});
   mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,false,true);
   run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined});
   auto routed=tmp("routed"), shared=tmp("shared");
@@ -397,10 +406,16 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   run("nc_idx_fp8_quant_store",grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
   if (pos+M > INDEX_TOPK) {
     mm(i+"weights_proj",16,4,D,x,wi);
-    NcIndexArgs ia{pos,0,pos+M,1};
-    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",size_t(PFM)*m.cap*4)};
-    run("nc_idx_scores",grid((ia.stride+7)/8,M),256,args,ia,7);
-    run("nc_idx_score_topk2048",grid(M),256,args,ia,7);
+    const uint32_t stride = pos+M;
+    const size_t bytes = score_bytes(m.cap);
+    const uint32_t rows = score_rows(m.cap,stride);
+    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",bytes)};
+    for (uint32_t first=0; first<M; first+=rows) {
+      const uint32_t count = std::min(rows,M-first);
+      NcIndexArgs ia{pos,first,stride,1};
+      run("nc_idx_scores",grid((stride+7)/8,count),256,args,ia,7);
+      run("nc_idx_score_topk2048",grid(count),256,args,ia,7);
+    }
   }
   if (pf && M > MAXM) {
     run("nc_dsa_prefill",grid(M),128,{q,kv.k,kv.v,kv.sk,kv.sv,sel,o},a,7);
@@ -572,7 +587,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   uint32_t ng=0, na=0;
   for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
   const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
-  const size_t arena=(768u<<20) + size_t(PFM)*m.cap*4;
+  const size_t arena=scratch_bytes(m.cap);
   // FP32 scales per 128 values. Reserve room for runtime constants,
   // page rounding and one full-resolution vision encode.
   size_t total=bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))

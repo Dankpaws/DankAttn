@@ -252,7 +252,6 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
                            ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   threadgroup float Sp[4][16][32];
   uint pos = a.p0 + row, n = min(pos + 1, 2048u);
-  auto token = [&](uint j) -> uint { return pos < 2048 ? j : selected[row * 2048 + j]; };
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
   constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -271,13 +270,17 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
   }
   float mx[2] = {-INFINITY,-INFINITY}, den[2] = {0,0};
   for (uint j0 = 0; j0 < n; j0 += 32) {
+    // Each lane fetches one sparse index for both K and V. Shuffle
+    // before masking so all source lanes participate on partial tiles.
+    const uint index = pos < 2048 ? 0u : selected[row * 2048 + j0 + l];
     for (int i = 0; i < 16; ++i) cs[i] = 0;
     for (int c = 0; c < 2; ++c) {
       for (int b = 0; b < 4; ++b) {
-        uint j = j0 + m0 + 8 * b;
+        const ushort col = m0 + 8 * b;
+        const uint token = pos < 2048 ? j0 + col : simd_shuffle(index, col);
         for (int u = 0; u < 2; ++u) {
           uint d = sg * 64 + c * 32 + n0 + 16 * u;
-          float4 v = j < n ? nc_load4(K, sk, token(j), d, a.fp8) : float4(0);
+          float4 v = j0 + col < n ? nc_load4(K, sk, token, d, a.fp8) : float4(0);
           for (int e = 0; e < 4; ++e) w[u * 16 + b * 4 + e] = bfloat(v[e]);
         }
       }
@@ -310,12 +313,13 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
     }
     for (int c = 0; c < 2; ++c) {
       for (int u = 0; u < 2; ++u) for (int e = 0; e < 4; ++e) {
-        uint j = j0 + n0 + 16 * u + e;
+        const ushort col = n0 + 16 * u + e;
+        const uint token = pos < 2048 ? j0 + col : simd_shuffle(index, col);
         for (int b = 0; b < 4; ++b) {
           uint d = sg * 64 + c * 32 + m0 + 8 * b;
           float v = 0;
-          if (j < n) {
-            uint off = token(j) * 256 + d;
+          if (j0 + col < n) {
+            uint off = token * 256 + d;
             v = a.fp8 ? nc_unpack8(V[off]) * sv[off / 128] : float(((device const bfloat*)V)[off]);
           }
           w[u * 16 + b * 4 + e] = bfloat(v);
