@@ -40,10 +40,6 @@ kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buff
 kernel void nc_round(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
   x[i] = float(bfloat(x[i]));
 }
-kernel void nc_expert_relu(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-  float y = max(0.f,float(bfloat(16.f*tanh(x[i]/16.f))));
-  x[i] = float(bfloat(y*y));
-}
 kernel void nc_add(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],
                    device float* z [[buffer(2)]], uint i [[thread_position_in_grid]]) {
   z[i] = x[i]+y[i];
@@ -162,8 +158,15 @@ struct Model::Impl {
     auto e = bind(name,args);
     [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
   }
+  static constexpr size_t max_elems = PFM * TOP_K * EXPERT_H;
+  Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
+    static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
+    Buffer f = tmp("frag",max_elems*2);
+    run(expert ? "nc_expert_relu_mxfp8_frag" : "nc_relu2_mxfp8_frag",
+        grid(k/128,expert ? M*TOP_K : M),128,{x,f},k,2);
+    return f;
+  }
   Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1) {
-    constexpr size_t max_elems = PFM * TOP_K * EXPERT_H;
     Buffer f = tmp("frag",max_elems*2);
     if (mx)
       run("nc_mxfp8_quant_act",grid((k/32+3)/4,M*factor),128,
@@ -174,9 +177,9 @@ struct Model::Impl {
   void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
           Buffer input, Buffer y, bool packed=false, bool down=false);
   void dense(const string& p, Buffer x, Buffer y, uint32_t h);
-  void moe(const string& p, Buffer shortcut, Buffer x, Buffer y);
-  void gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool pf);
-  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf=false);
+  std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed);
+  void gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf);
+  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed=nil);
   void forward(Rows ids, bool want_logits, bool pf);
   uint32_t mtp(Rows ids, bool deeper, bool predict);
 };
@@ -332,11 +335,10 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
 void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h) {
   auto a = tmp("dense",PFM*DENSE_H*4);
   mm(p+"w1",80,h,D,x,a);
-  flat("nc_clamped_relu2",M*h,{a,a});
-  mm(p+"w2",80,D,h,a,y);
+  mm(p+"w2",80,D,h,relu_frag(a,h,false),y,true);
 }
 
-void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
+std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer packed) {
   auto parts=tmp("router"), ids=tmp("top"), prob=tmp("prob"), cidx=tmp("cidx");
   Args router{shortcut,raw(p+"gate",EXPERTS*D),parts};
   if (M > MAXM)
@@ -349,23 +351,22 @@ void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
       NcPlanArgs{M,TOP_K,EXPERTS,16,EXPERT_H/128,LATENT/128},7);
   auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
-  mm(p+"down_proj",16,LATENT,D,shortcut,lat);
+  mm(p+"down_proj",16,LATENT,D,packed ? packed : shortcut,lat,packed != nil);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
-  flat("nc_expert_relu",M*TOP_K*EXPERT_H,{h});
-  mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,false,true);
+  mm(p+"experts_w2",41,LATENT,EXPERT_H,relu_frag(h,EXPERT_H,true),z,true,true);
   run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined});
   auto routed=tmp("routed"), shared=tmp("shared");
   mm(p+"up_proj",16,D,LATENT,combined,routed,true);
   dense(p+"shared_",x,shared,SHARED_H);
-  flat("nc_add",M*D,{routed,shared,y});
+  return {routed,shared};
 }
 
-void Model::Impl::gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool pf) {
+void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf) {
   auto qkv=tmp("qkv",PFM*QKV*4), mixed=tmp("mixed",PFM*QKV*4);
   auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
   auto g=tmp("g"), beta=tmp("beta"), o=tmp("gdp_o"), f=tmp("ogate");
-  mm(p+"wqkv",16,QKV,D,x,qkv);
-  mm(p+"wo_gate",16,O_GATE,D,x,gate);
+  mm(p+"wqkv",16,QKV,D,packed,qkv,true);
+  mm(p+"wo_gate",16,O_GATE,D,packed,gate,true);
   mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
   mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
   NcGdpArgs a{M,cache,m.pos};
@@ -377,7 +378,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool 
   mm(p+"wo",16,D,O_GATE,f,y,true);
 }
 
-void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf) {
+void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed) {
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=frag(x,D,true);
   mm(p+"mqa.wq",80,4096,D,f,q,true);
@@ -392,7 +393,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   auto q8=tmp("q8"), qs=tmp("qs"), sel=tmp("selected");
   run("nc_layernorm_f32",grid(M),128,{x,raw(i+"q_in_norm_w",D),raw(i+"q_in_norm_b",D),norm},NcNormArgs{D},4);
   mm(i+"wq_b",80,512,D,norm,qi);
-  mm(i+"wk",16,128,D,x,ki);
+  mm(i+"wk",16,128,D,packed ? packed : x,ki,packed != nil);
   run("nc_layernorm_f32",grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
   run("nc_idx_fp8_quant_store",grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
   if (pos+M > INDEX_TOPK) {
@@ -436,30 +437,38 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     }
     begin(n);
   }
-  auto read = [&](const string& p, Buffer x) {
-    run("nc_wide_read_rmsnorm",grid(M),256,{streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x});
+  auto read = [&](const string& p, Buffer x, Buffer packed=nil) {
+    run(packed ? "nc_wide_read_rmsnorm_frag" : "nc_wide_read_rmsnorm",grid(M),256,
+        {streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x,packed});
   };
   auto write = [&](const string& p, Buffer y) {
     flat("nc_wide_write",D/4,{streams,y,raw(p+"write_logit",3,32),raw(p+"ret_logit",3,32)},M);
   };
   auto x=tmp("x"), shortcut=tmp("shortcut"), update=tmp("update");
+  // Both reads precede the mixer, which can also overwrite the generic frag buffer.
+  auto wide=tmp("wide_frag",PFM*D*2), short_f=tmp("short_frag",PFM*D*2);
   for (uint32_t b=0;b<layers;++b) {
     const auto& block=BLOCKS[b];
     string p=string(b<10?"b0":"b")+std::to_string(b)+".";
-    read(p+"attn_",x);
-    if (block.moe) read(p+"moe.short_",shortcut);
-    if (block.gdp) gdp(p+"gdp.",x,update,block.cache,pf);
-    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf);
+    read(p+"attn_",x,wide);
+    if (block.moe) read(p+"moe.short_",shortcut,short_f);
+    if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf);
+    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
     read(p+"ffn_",x);
-    if (block.moe) moe(p+"moe.",shortcut,x,update);
-    else dense(p+"dense.",x,update,DENSE_H);
-    write(p+"ffn_",update);
+    if (block.moe) {
+      auto [routed,shared] = moe(p+"moe.",shortcut,x,short_f);
+      flat("nc_wide_write_add",D/4,{streams,routed,shared,raw(p+"ffn_write_logit",3,32),
+                                    raw(p+"ffn_ret_logit",3,32)},M);
+    } else {
+      dense(p+"dense.",x,update,DENSE_H);
+      write(p+"ffn_",update);
+    }
   }
   auto h=tmp("hidden");
-  read("final.",h);
-  if (want_logits) mm("output.weight",16,VOCAB,D,h,m.logits);
+  read("final.",h,want_logits ? wide : nil);
+  if (want_logits) mm("output.weight",16,VOCAB,D,wide,m.logits,true);
   end();
   m.pos+=n;
 }
@@ -484,7 +493,8 @@ uint32_t Model::Impl::mtp(Rows ids, bool deeper, bool predict) {
   flat("nc_round",M*D,{r});
   norm(x,"short_norm",shortcut);
   norm(r,"ffn_norm",input);
-  moe("mtp.moe.",shortcut,input,z);
+  auto [routed,shared] = moe("mtp.moe.",shortcut,input,nil);
+  flat("nc_add",M*D,{routed,shared,z});
   flat("nc_add",M*D,{r,z,r});
   flat("nc_round",M*D,{r});
   norm(r,"out_norm",out);

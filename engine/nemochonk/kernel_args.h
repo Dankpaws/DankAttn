@@ -14,8 +14,11 @@ using NcUint = std::uint32_t;
 // Buffer order below. Launch exact grids. TG sizes are fixed across M.
 // nc_embed_repeat(ids:u32, table:bf16, streams)  threads (3072,M)
 // nc_wide_read_rmsnorm(streams, read, norm, out)  M groups of 256
+// nc_wide_read_rmsnorm_frag(streams, read, norm, out, frag:bf16)  same grid
 // nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
-// nc_clamped_relu2(x, y)  M*K threads
+// nc_wide_write_add(streams, routed, shared, write, retention)  same grid
+// nc_relu2_mxfp8_frag(x, frag:bf16, K:u32)  (K/128,M) groups of 128
+// nc_expert_relu_mxfp8_frag(x, frag:bf16, K:u32)  (K/128,M*10) groups of 128
 // nc_mxfp8_quant_act(x, bytes:u8, scales:f16, qdq:bf16, args)
 //   (ceil(K/128),M) groups of 128. K divisible by 32. Always bind all outputs.
 //   Scale exponent saturates at the f16 limits [-24,15]. Zero blocks use 1.
