@@ -372,18 +372,22 @@ void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer 
 }
 
 std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx) {
-  auto parts=tmp("router"), ids=tmp("top"), prob=tmp("prob"), cidx=tmp("cidx");
-  const bool prefill = M > MAXM;
-  if (prefill)
-    mm(p+"gate",16,EXPERTS,D,shortcut,parts);
-  else
-    run("nc_moe_router_partials",grid(EXPERTS,4,M),32,{shortcut,raw(p+"gate",EXPERTS*D),parts});
-  run("nc_moe_router_top10",grid(M),512,{parts,raw(p+"router_biases",EXPERTS,32),ids,prob},
-      uint32_t(prefill),4);
-  run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
-      tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
-      prefill ? NcPlanArgs{M,TOP_K,EXPERTS,16*expert_chunks(M),EXPERT_H/128,LATENT/128}
-              : NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},7);
+  auto logits=tmp("router",PFM*EXPERTS*4), prob=tmp("prob"), cidx=tmp("cidx");
+  auto bias=raw(p+"router_biases",EXPERTS,32);
+  if (M > MAXM) {
+    auto ids=tmp("top");
+    mm(p+"gate",16,EXPERTS,D,shortcut,logits);
+    run("nc_moe_router_top10",grid(M),512,{logits,bias,ids,prob});
+    run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
+        tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
+        NcPlanArgs{M,TOP_K,EXPERTS,16*expert_chunks(M),EXPERT_H/128,LATENT/128},7);
+  } else {
+    static_assert(MAXM == 16 && EXPERTS == 512 && TOP_K == 10);
+    run("nc_moe_router_scores",grid(EXPERTS,M),32,{shortcut,raw(p+"gate",EXPERTS*D),logits});
+    run("nc_moe_router_top10_plan",grid(1),M == 1 ? 32 : 512,
+        {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
+        NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},10);
+  }
   auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
   const bool use_mmp = M > MAXM;
