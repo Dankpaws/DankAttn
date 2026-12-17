@@ -22,16 +22,33 @@ static_assert(NC_ASPLIT == ASPLIT && NC_TOPK == INDEX_TOPK);
 // Glue for raw (non-fragment) projections, fragment conversion and the
 // single-stream residuals in MTP. All reductions have a fixed lane order.
 static constexpr char glue[] = R"MSL(
-kernel void nc_raw(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
-                   device float* y [[buffer(2)]], uint2 p [[threadgroup_position_in_grid]],
-                   uint2 size [[threadgroups_per_grid]], ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup float tmp[4];
-  device const float4* xv = (device const float4*)(x + p.y * 3072u);
-  device const bfloat4* wv = (device const bfloat4*)(w + p.x * 3072u);
-  float4 acc = 0.0f;
-  for (uint i = t; i < 768u; i += 128u) acc = fma(xv[i], float4(wv[i]), acc);
-  float s = tg_sum((acc.x + acc.y) + (acc.z + acc.w), tmp, t, ushort(128));
-  if (!t) y[p.y * size.x + p.x] = float(bfloat(s));
+// Eight rows share each weight load. Keep the original six FMAs per
+// lane and reduce all rows across the four SIMD groups with one barrier.
+kernel void nc_raw_pf(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
+                      device float* y [[buffer(2)]], constant uint& M [[buffer(3)]],
+                      uint2 p [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+                      ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup float partial[4][8];
+  const uint base = p.y * 8;
+  float4 acc[8] = {};
+  for (uint i = t; i < 768; i += 128) {
+    const float4 weight = float4(w[p.x * 768 + i]);
+    #pragma unroll
+    for (uint r = 0; r < 8; ++r)
+      if (base + r < M) acc[r] = fma(x[(base + r) * 768 + i], weight, acc[r]);
+  }
+  #pragma unroll
+  for (uint r = 0; r < 8; ++r) {
+    const float4 a = acc[r];
+    const float s = simd_sum((a.x + a.y) + (a.z + a.w));
+    if ((t & 31) == 0) partial[t / 32][r] = s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < 8 && base + t < M) {
+    float s = 0.0f;
+    for (uint sg = 0; sg < 4; ++sg) s += partial[sg][t];
+    y[(base + t) * size.x + p.x] = float(bfloat(s));
+  }
 }
 kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buffer(1)]],
                     constant uint& k [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
@@ -164,8 +181,10 @@ struct Model::Impl {
   Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
     Buffer f = tmp("frag",max_elems*2);
-    run(expert ? "nc_expert_relu_mxfp8_frag" : "nc_relu2_mxfp8_frag",
-        grid(k/128,expert ? M*TOP_K : M),128,{x,f},k,2);
+    const char* name = M > MAXM
+        ? (expert ? "nc_expert_relu_mxfp8_frag_pf" : "nc_relu2_mxfp8_frag_pf")
+        : (expert ? "nc_expert_relu_mxfp8_frag" : "nc_relu2_mxfp8_frag");
+    run(name,grid(k/128,expert ? M*TOP_K : M),128,{x,f},k,2);
     return f;
   }
   Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1) {
@@ -297,7 +316,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   }
   if (bits == 16 && n%32) {
     if (k != D) mtl::die("raw projection width");
-    run("nc_raw",grid(n,M),128,{input,w.data,y});
+    run("nc_raw_pf",grid(n,(M+7)/8),128,{input,w.data,y},M,3);
     return;
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");

@@ -47,7 +47,7 @@ static void conv_test() {
   auto w = random_data(C*4, 1, true);
   auto ref = random_data(3*C, 3, true), ring = ref;
   int pos = 5;
-  for (int m : {512,512,17,31,32,33,1024}) {
+  for (int m : {512,512,17,31,32,33,1024,int(nemochonk::PFM)}) {
     auto raw = random_data(m*C, 3);
     Vec expected(m*C), mixed(m*C);
     for (int t=0; t<m; ++t) {
@@ -87,7 +87,7 @@ static void conv_test() {
     exact(ref, ring, "ring");
     pos += m;
   }
-  std::puts("conv 512+512, tile tails and 1024 mixed and ring bit-exact");
+  std::puts("conv 512+512, tile tails and full prefill mixed and ring bit-exact");
 }
 
 // Use one deterministic sum order on both paths. The hardware simd_sum
@@ -176,5 +176,5 @@ static void recurrence(int m) {
 
 int main() {
   conv_test();
-  for (int m : {17,31,512,1024}) recurrence(m);
+  for (int m : {17,31,512,1024,int(nemochonk::PFM)}) recurrence(m);
 }

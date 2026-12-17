@@ -207,6 +207,36 @@ kernel void nc_expert_relu_mxfp8_frag(device const float* x [[buffer(0)]],
   nc_relu_quant<true>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
 }
 
+// Keep simd_max in nc_quant_value converged even when only a few
+// lanes have positive inputs. Only experts round the clamp to BF16.
+template<bool Expert>
+static inline void nc_relu_quant_pf(device const float* x, device bfloat* frag, uint K, uint2 p) {
+  const float u = x[p.y * K + p.x];
+  float v = 0.0f;
+  if (u > 0.0f) {
+    const float t = 16.0f * tanh(u * 0.0625f);
+    const float h = Expert ? float(bfloat(t)) : t;
+    v = float(bfloat(h * h));
+  }
+  float scale;
+  uchar code;
+  frag[frag_off(p.y, p.x, K)] = nc_quant_value(v, scale, code);
+}
+
+kernel void nc_relu2_mxfp8_frag_pf(device const float* x [[buffer(0)]],
+                                   device bfloat* frag [[buffer(1)]],
+                                   constant uint& K [[buffer(2)]],
+                                   uint2 p [[thread_position_in_grid]]) {
+  nc_relu_quant_pf<false>(x, frag, K, p);
+}
+
+kernel void nc_expert_relu_mxfp8_frag_pf(device const float* x [[buffer(0)]],
+                                         device bfloat* frag [[buffer(1)]],
+                                         constant uint& K [[buffer(2)]],
+                                         uint2 p [[thread_position_in_grid]]) {
+  nc_relu_quant_pf<true>(x, frag, K, p);
+}
+
 // Four fixed 768-column partitions. A separate dispatch joins them in
 // increasing K order, independent of expert popularity and batch size.
 kernel void nc_moe_router_partials(device const float* shortcut [[buffer(0)]],
