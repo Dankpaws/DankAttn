@@ -80,17 +80,23 @@ kernel void nc_mxfp8_quant_act(device const float* x [[buffer(0)]],
   const uint k = p.x * 32 + lane, i = p.y * a.K + k;
   const float v = x[i];
   const float scale = nc_scale(simd_max(abs(v)));
-  if (lane == 0) scales[i / 32] = half(scale);
+  const float inv_scale = as_type<float>((254u << 23) - as_type<uint>(scale));
   float rounded;
-  bytes[i] = nc_e4m3(v / scale, rounded);
-  qdq[a.frag ? frag_off(p.y, k, a.K) : i] = bfloat(rounded * scale);
+  const uchar code = nc_e4m3(v * inv_scale, rounded);
+  if (!a.frag) {
+    if (lane == 0) scales[i / 32] = half(scale);
+    bytes[i] = code;
+    qdq[i] = bfloat(rounded * scale);
+  } else {
+    qdq[frag_off(p.y, k, a.K)] = bfloat(rounded * scale);
+  }
 }
 
 kernel void nc_clamped_relu2(device const float* x [[buffer(0)]],
                              device float* y [[buffer(1)]],
                              uint i [[thread_position_in_grid]]) {
   const float h = max(0.0f, 16.0f * tanh(x[i] / 16.0f));
-  y[i] = h * h;
+  y[i] = float(bfloat(h * h));
 }
 
 // Four fixed 768-column partitions. A separate dispatch joins them in

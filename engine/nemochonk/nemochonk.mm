@@ -253,6 +253,23 @@ kernel void mm2()MSL");
               "as_type<float4>(uint4(*(const device uchar4*)(sp + "+index+")) << 23)");
     src = prefix + src;
   }
+  auto round_all = [&](string old, string next) {
+    size_t pos = 0;
+    while ((pos = src.find(old, pos)) != string::npos) {
+      src.replace(pos, old.size(), next);
+      pos += next.size();
+    }
+  };
+  round_all("Y[m * a.N + n] = s;",
+            "Y[m * a.N + n] = (a.N != 262144u ? float(bfloat(s)) : s);");
+  round_all("Y[m * a.N + nf * 32 + n0 + 16 * h + j] = acc[0][8 * h + 4 * r + j];",
+            "Y[m * a.N + nf * 32 + n0 + 16 * h + j] = (a.N != 262144u ? float(bfloat(acc[0][8 * h + 4 * r + j])) : acc[0][8 * h + 4 * r + j]);");
+  round_all("Y[m * a.N + n] = acc0[i];",
+            "Y[m * a.N + n] = (a.N != 262144u ? float(bfloat(acc0[i])) : acc0[i]);");
+  round_all("Y[m * a.N + n] = acc1[i];",
+            "Y[m * a.N + n] = (a.N != 262144u ? float(bfloat(acc1[i])) : acc1[i]);");
+  round_all("Y[size_t(r) * a.N + col] = val;",
+            "Y[size_t(r) * a.N + col] = (a.ldx != 2u ? float(bfloat(val)) : val);");
   return src;
 }
 
@@ -310,14 +327,12 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   };
   dispatch();
   if (a.ksplit > 1) { a.red=2; dispatch(); }
-  if (!down && n != VOCAB) flat("nc_round",M*n*(grouped?TOP_K:1),{y});
 }
 
 void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h) {
   auto a = tmp("dense",PFM*DENSE_H*4);
   mm(p+"w1",80,h,D,x,a);
   flat("nc_clamped_relu2",M*h,{a,a});
-  flat("nc_round",M*h,{a});
   mm(p+"w2",80,D,h,a,y);
 }
 
