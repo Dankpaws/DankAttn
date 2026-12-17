@@ -112,21 +112,32 @@ static inline float4 nc_expand(uchar4 x) {
   return float4(nc_unpack8(x.x), nc_unpack8(x.y), nc_unpack8(x.z), nc_unpack8(x.w));
 }
 
-// One SIMD group per dot product. Convert scores to unsigned sortable keys.
+// Both scoring paths must produce identical sortable bits for radix selection.
+static inline float nc_idx_weight(float w, float scale) {
+  return w * scale * 0.04419417382415922f;
+}
+
+static inline float nc_idx_accumulate(float score, float4 query, float4 key, float scale, float weight) {
+  float d = simd_sum(dot(query, key));
+  score += max(d * scale, 0.0f) * weight;
+  return score;
+}
+
+static inline uint nc_idx_bits(float score) {
+  uint bits = as_type<uint>(score);
+  return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+}
+
 static inline void nc_score(device const uchar4* q, device const uchar4* k, device const float* qs,
                             device const float* ks, device const float* wi, device uint* scratch,
                             uint row, uint s, uint lane) {
   float4 key = nc_expand(k[s * 32 + lane]);
   float score = 0;
   for (uint h = row * 4; h < row * 4 + 4; ++h) {
-    float d = simd_sum(dot(nc_expand(q[h * 32 + lane]), key));
-    float weight = wi[h] * qs[h] * 0.04419417382415922f;
-    score += max(d * ks[s], 0.0f) * weight;
+    float weight = nc_idx_weight(wi[h], qs[h]);
+    score = nc_idx_accumulate(score, nc_expand(q[h * 32 + lane]), key, ks[s], weight);
   }
-  if (!lane) {
-    uint bits = as_type<uint>(score);
-    scratch[s] = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
-  }
+  if (!lane) scratch[s] = nc_idx_bits(score);
 }
 
 #define NC_IDX_BUFFERS device const uchar4* q [[buffer(0)]], device const uchar4* k [[buffer(1)]], \
@@ -134,8 +145,49 @@ static inline void nc_score(device const uchar4* q, device const uchar4* k, devi
     device const float* wi [[buffer(4)]], device uint* selected [[buffer(5)]], \
     device uint* scratch [[buffer(6)]], constant NcIndexArgs& a [[buffer(7)]]
 
+// One SIMD group per row. Keep its four query heads in registers and
+// share expanded keys across rows without changing the lane-to-D mapping.
 kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
                           ushort t [[thread_index_in_threadgroup]]) {
+  const uint r0 = g.y * NC_IDX_BQ, s0 = g.x * NC_IDX_BK;
+  const uint last = a.p0 + a.first + min(r0 + NC_IDX_BQ, a.rows) - 1;
+  if (last < 2048 || s0 > last) return;
+
+  threadgroup float4 keys[NC_IDX_BK][32];
+  threadgroup float scales[NC_IDX_BK], weights[NC_IDX_BQ * 4];
+  const uint sg = t / 32, lane = t % 32;
+  for (uint j = sg; j < NC_IDX_BK; j += NC_IDX_BQ)
+    if (s0 + j <= last) keys[j][lane] = nc_expand(k[(s0 + j) * 32 + lane]);
+  if (t < NC_IDX_BK && s0 + t <= last) scales[t] = ks[s0 + t];
+  if (t < NC_IDX_BQ * 4 && r0 + t / 4 < a.rows) {
+    const uint h = (a.first + r0) * 4 + t;
+    weights[t] = nc_idx_weight(wi[h], qs[h]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint r = r0 + sg, row = a.first + r, pos = a.p0 + row;
+  if (r >= a.rows || pos < 2048 || s0 > pos) return;
+  float4 query[4];
+  float weight[4];
+  #pragma unroll
+  for (uint h = 0; h < 4; ++h) {
+    query[h] = nc_expand(q[(row * 4 + h) * 32 + lane]);
+    weight[h] = weights[sg * 4 + h];
+  }
+  scratch += size_t(r) * a.stride + s0;
+  const uint n = min(uint(NC_IDX_BK), pos - s0 + 1);
+  for (uint j = 0; j < n; ++j) {
+    float4 key = keys[j][lane];
+    float score = 0;
+    #pragma unroll
+    for (uint h = 0; h < 4; ++h)
+      score = nc_idx_accumulate(score, query[h], key, scales[j], weight[h]);
+    if (!lane) scratch[j] = nc_idx_bits(score);
+  }
+}
+
+kernel void nc_idx_scores_small(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
+                                ushort t [[thread_index_in_threadgroup]]) {
   uint row = a.first + g.y, pos = a.p0 + row, s = g.x * 8 + t / 32;
   if (pos >= 2048 && s <= pos)
     nc_score(q, k, qs, ks, wi, scratch + size_t(g.y) * a.stride, row, s, t % 32);

@@ -456,8 +456,15 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",bytes)};
     for (uint32_t first=0; first<M; first+=rows) {
       const uint32_t count = std::min(rows,M-first);
-      NcIndexArgs ia{pos,first,stride,1};
-      run("nc_idx_scores",grid((stride+7)/8,count),256,args,ia,7);
+      NcIndexArgs ia{pos,first,stride,1,count};
+      const uint32_t keys = pos+first+count;
+      if (keys > INDEX_TOPK) {
+        if (count <= MAXM)
+          run("nc_idx_scores_small",grid((keys+7)/8,count),256,args,ia,7);
+        else
+          run("nc_idx_scores",grid((keys+NC_IDX_BK-1)/NC_IDX_BK,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
+              32*NC_IDX_BQ,args,ia,7);
+      }
       run("nc_idx_score_topk2048",grid(count),256,args,ia,7);
     }
   }
