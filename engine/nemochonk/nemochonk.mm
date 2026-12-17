@@ -195,7 +195,7 @@ struct Model::Impl {
     const uint32_t rows = expert ? M*TOP_K : M;
     if (expert || M > MAXM)
       run(expert ? nc_expert_relu_mxfp8_frag_pf : nc_relu2_mxfp8_frag_pf,
-          grid(k/32,(rows+15)/16),expert ? 64 : 128,{x,f},NcFragArgs{k,rows},2);
+          grid(k/32,(rows+15)/16),64,{x,f},NcFragArgs{k,rows},2);
     else
       run(nc_relu2_mxfp8_frag,
           grid(k/128,rows),128,{x,f},k,2);
@@ -206,7 +206,7 @@ struct Model::Impl {
     if (M > MAXM) {
       const uint32_t rows = mx ? M*factor : M;
       run(mx ? nc_mxfp8_quant_act_pf : nc_frag_pf,grid(k/32,(rows+15)/16),
-          mx ? 128 : 64,{x,f},NcFragArgs{k,rows},2);
+          64,{x,f},NcFragArgs{k,rows},2);
     } else if (mx)
       run(nc_mxfp8_quant_act,grid((k/32+3)/4,M*factor),128,
           {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1u},4);

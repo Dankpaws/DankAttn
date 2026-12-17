@@ -442,62 +442,66 @@ kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buff
   if (p.x < k) f[frag_off(p.y,p.x,k)] = bfloat(x[p.y*k+p.x]);
 }
 
-// Each SIMD group quantizes four complete MX blocks. Pad by a quartet
-// to stagger banks on the transposed reads. All threads reach the barrier.
-template<bool Relu>
-static inline void nc_quant_frag_pf(device const float* x, device bfloat* frag,
-                                    constant NcFragArgs& a, uint2 p, ushort t,
-                                    threadgroup bfloat4* tile) {
-  const uint base = p.y * 16, col = p.x * 32;
-  #pragma unroll
-  for (uint r = t / 32; r < 16; r += 4) {
-    if (base + r < a.rows) {
-      const uint lane = t & 31;
-      const float u = x[(base + r) * a.K + col + lane];
-      float v = u;
-      if (Relu) {
-        v = 0.0f;
-        if (u > 0.0f) {
-          const float h = 16.0f * tanh(u * 0.0625f);
-          v = float(bfloat(h * h));
+// Round directly on the scaled E4M3 lattice. For positive magnitudes the
+// step is max(2^(floor(log2(v))-3), scale * 2^-9). Adding a power of two
+// with that FP32 ULP rounds to nearest even, then subtraction is exact.
+// Keep these operations separate (safe math). Only raw inputs can exceed
+// 448 * scale, since the ReLU paths are bounded by 256.
+template<bool Relu, bool Expert>
+static inline bfloat4 nc_quant_frag_quartet(float4 u) {
+  float4 v = u;
+  if (Relu) {
+    v = float4(0.0f);
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+      if (u[i] > 0.0f) {
+        // Both rounding orders saturate by 64 (BF16 midpoints at
+        // u ~= 55.44 before squaring and 60.99 after squaring).
+        float h = 16.0f;
+        if (u[i] < 64.0f) {
+          h = 16.0f * tanh(u[i] * 0.0625f);
+          if (Expert) h = float(bfloat(h));
         }
+        v[i] = float(bfloat(h * h));
       }
-      float scale;
-      uchar code;
-      ((threadgroup bfloat*)tile)[r * 36 + lane] = nc_quant_value(v, scale, code);
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t >= 64) return;
-  const uint2 q = nc_frag_pair(t);
-  const uint row = base + q.y;
-  if (row >= a.rows) return;
-  threadgroup bfloat4* src = tile + q.y * 9 + q.x / 4;
-  const bfloat4 hi = row + 8 < a.rows ? src[8 * 9] : bfloat4(bfloat(0.0f));
-  nc_store_pair(frag + frag_off(base, col, a.K) + t * 8, row, a.rows, src[0], hi);
+  // Bits 0, 1 and 4 of nc_frag_pair's word index span one MX block.
+  float4 mag = Relu ? v : abs(v);
+  float peak = max(max(mag.x, mag.y), max(mag.z, mag.w));
+  peak = max(peak, simd_shuffle_xor(peak, 1));
+  peak = max(peak, simd_shuffle_xor(peak, 2));
+  peak = max(peak, simd_shuffle_xor(peak, 16));
+  const float scale = nc_scale(peak);
+  if (!Relu) mag = min(mag, float4(448.0f * scale));
+  const uint4 exponent = as_type<uint4>(mag) & 0x7f800000u;
+  const uint min_bias = as_type<uint>(scale) + (14u << 23);
+  const float4 bias = as_type<float4>(max(exponent + (20u << 23), uint4(min_bias)));
+  const float4 rounded = (mag + bias) - bias;
+  return bfloat4(Relu ? rounded : copysign(rounded, v));
 }
 
-kernel void nc_relu2_mxfp8_frag_pf(device const float* x [[buffer(0)]],
+template<bool Relu, bool Expert>
+static inline void nc_quant_frag_pf(device const float4* x, device bfloat* frag,
+                                    constant NcFragArgs& a, uint2 p, ushort t) {
+  const uint2 q = nc_frag_pair(t);
+  const uint row = p.y * 16 + q.y;
+  const uint i = (row * a.K + p.x * 32 + q.x) / 4;
+  // Keep all shuffle partners active for the partial last fragment.
+  const float4 lo = row < a.rows ? x[i] : float4(0);
+  const float4 hi = row + 8 < a.rows ? x[i + 2 * a.K] : float4(0);
+  const bfloat4 y0 = nc_quant_frag_quartet<Relu, Expert>(lo);
+  const bfloat4 y1 = nc_quant_frag_quartet<Relu, Expert>(hi);
+  if (row < a.rows)
+    nc_store_pair(frag + frag_off(p.y * 16, p.x * 32, a.K) + t * 8, row, a.rows, y0, y1);
+}
+
+kernel void nc_relu2_mxfp8_frag_pf(device const float4* x [[buffer(0)]],
                                    device bfloat* frag [[buffer(1)]],
                                    constant NcFragArgs& a [[buffer(2)]],
                                    uint2 p [[threadgroup_position_in_grid]],
                                    ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup bfloat4 tile[16 * 9];
-  nc_quant_frag_pf<true>(x, frag, a, p, t, tile);
-}
-
-// Each lane owns one contiguous output word. In nc_frag_pair, bits
-// 0, 1 and 4 of t select the eight quartets of a single MX block.
-static inline bfloat4 nc_expert_quartet(float4 u) {
-  bfloat4 v = bfloat4(bfloat(0.0f));
-  #pragma unroll
-  for (uint i = 0; i < 4; ++i) {
-    if (u[i] > 0.0f) {
-      const float h = float(bfloat(16.0f * tanh(u[i] * 0.0625f)));
-      v[i] = bfloat(h * h);
-    }
-  }
-  return nc_quant_quartet<1, 2>(v);
+  nc_quant_frag_pf<true, false>(x, frag, a, p, t);
 }
 
 kernel void nc_expert_relu_mxfp8_frag_pf(device const float4* x [[buffer(0)]],
@@ -505,25 +509,15 @@ kernel void nc_expert_relu_mxfp8_frag_pf(device const float4* x [[buffer(0)]],
                                          constant NcFragArgs& a [[buffer(2)]],
                                          uint2 p [[threadgroup_position_in_grid]],
                                          ushort t [[thread_index_in_threadgroup]]) {
-  const uint2 q = nc_frag_pair(t);
-  const uint row = p.y * 16 + q.y;
-  const uint i = (row * a.K + p.x * 32 + q.x) / 4;
-  // Keep all shuffle partners active for the partial last fragment.
-  const float4 lo = row < a.rows ? x[i] : float4(0);
-  const float4 hi = row + 8 < a.rows ? x[i + 2 * a.K] : float4(0);
-  const bfloat4 y0 = nc_expert_quartet(lo);
-  const bfloat4 y1 = nc_expert_quartet(hi);
-  if (row < a.rows)
-    nc_store_pair(frag + frag_off(p.y * 16, p.x * 32, a.K) + t * 8, row, a.rows, y0, y1);
+  nc_quant_frag_pf<true, true>(x, frag, a, p, t);
 }
 
-kernel void nc_mxfp8_quant_act_pf(device const float* x [[buffer(0)]],
+kernel void nc_mxfp8_quant_act_pf(device const float4* x [[buffer(0)]],
                                   device bfloat* frag [[buffer(1)]],
                                   constant NcFragArgs& a [[buffer(2)]],
                                   uint2 p [[threadgroup_position_in_grid]],
                                   ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup bfloat4 tile[16 * 9];
-  nc_quant_frag_pf<false>(x, frag, a, p, t, tile);
+  nc_quant_frag_pf<false, false>(x, frag, a, p, t);
 }
 
 // One SIMD group per expert. Each half loads a different 768-column
