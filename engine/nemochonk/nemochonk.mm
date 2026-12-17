@@ -430,9 +430,12 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
       if (keys > INDEX_TOPK) {
         if (count <= MAXM)
           run("nc_idx_scores_small",grid((keys+7)/8,count),256,args,ia,7);
-        else
+        else {
+          // One FP8 table entry per thread and one output key per SIMD lane.
+          static_assert(32*NC_IDX_BQ == 256 && NC_IDX_BK == 32);
           run("nc_idx_scores",grid((keys+NC_IDX_BK-1)/NC_IDX_BK,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
               32*NC_IDX_BQ,args,ia,7);
+        }
       }
       run("nc_idx_score_topk2048",grid(count),count <= MAXM ? 1024 : 256,args,ia,7);
     }

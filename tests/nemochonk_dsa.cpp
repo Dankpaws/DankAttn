@@ -29,10 +29,13 @@ struct Cache {
     for (auto& x : scales) x = std::ldexp(1.f,-8-int(rng()%4));
     for (auto& x : values) x = bf(std::uniform_real_distribution<float>(-1,1)(rng));
   }
-  float expand(uint8_t x, int off) const {
+  static float unpack(uint8_t x) {
     unsigned m = x & 127;
     float v = m < 8 ? m/512.f : std::bit_cast<float>((m+960u)<<20);
-    return bf((x & 128 ? -v : v)*scales[off/128]);
+    return x & 128 ? -v : v;
+  }
+  float expand(uint8_t x, int off) const {
+    return bf(unpack(x)*scales[off/128]);
   }
   float get(int off, bool fp8) const {
     return fp8 ? expand(bytes[off],off) : values[off];
@@ -56,18 +59,19 @@ static void load(Tile& k, Tile& v, const Cache& K, const Cache& V, bool fp8,
         k[col*D+dim] = Sparse || j0+col<n ? K.get(token*D+dim,fp8) : 0;
       }
     }
-    for (int u=0; u<2; ++u) for (int e=0; e<4; ++e) {
-      uint32_t packed[T]{};
+    for (int u=0; u<2; ++u) {
+      uint32_t packed[T][4]{}, words[T][4];
       for (int l=0; l<T; ++l) {
-        int col = n0(l)+16*u+e, token = Sparse ? index[col] : j0+col;
-        int base = token*D+d+m0(l), part = m0(l)&3;
+        int col = n0(l)+16*u+(m0(l)&3), token = Sparse ? index[col] : j0+col;
         if (fp8 && (Sparse || j0+col<n))
-          std::memcpy(&packed[l],V.bytes.data()+base-part+8*part,4);
+          std::memcpy(packed[l],V.bytes.data()+token*D+d+16*(l>>4),16);
       }
-      for (int l=0; l<T; ++l) for (int b=0; b<4; ++b) {
+      for (int l=0; l<T; ++l) for (int b=0; b<4; ++b)
+        words[l][b] = packed[(l&15)+16*(b/2)][2*(b%2)+(l>>4)];
+      for (int l=0; l<T; ++l) for (int e=0; e<4; ++e) for (int b=0; b<4; ++b) {
         int col = n0(l)+16*u+e, token = Sparse ? index[col] : j0+col;
         int dim = d+m0(l)+8*b, off = token*D+dim;
-        uint8_t byte = packed[(l&~6)|(b<<1)] >> (8*(m0(l)&3));
+        uint8_t byte = words[(l&~6)|(e<<1)][b] >> (8*(m0(l)&3));
         float x = 0;
         if (Sparse || j0+col<n) x = fp8 ? V.expand(byte,off) : V.values[off];
         v[col*D+dim] = x;
@@ -215,6 +219,81 @@ static float tree_sum(float* v, int n) {
   for (int step=n/2; step; step/=2)
     for (int i=0; i<step; ++i) v[i]+=v[i+step];
   return v[0];
+}
+
+// Compare sortable bits with a direct four-head scan under the same
+// reduction tree. Include a slab offset, partial tile and untouched padding.
+static void check_scores(std::mt19937& rng) {
+  static_assert(NC_IDX_BK == 32);
+  constexpr unsigned first=5, rows=19, p0=2039, stride=2080;
+  Cache q(rng), k(rng);
+  float weights[(first+rows)*4];
+  for (auto& x : weights) x=std::uniform_real_distribution<float>(-2,2)(rng);
+  auto weight = [&](unsigned h) { return weights[h]*q.scales[h]*0.04419417382415922f; };
+  auto bits = [](float score) {
+    auto u=std::bit_cast<uint32_t>(score);
+    return u ^ (u>>31 ? ~0u : 0x80000000u);
+  };
+  auto dot = [](const float* a, const float* b) {
+    float lanes[32]{};
+    for (int d=0; d<128; ++d) lanes[d/4]+=a[d]*b[d];
+    return tree_sum(lanes,32);
+  };
+  _Float16 lut[256];
+  for (unsigned x=0; x<256; ++x) {
+    float v=Cache::unpack(x);
+    lut[x]=_Float16(v);
+    float staged=lut[x];
+    assert(!std::memcmp(&v,&staged,sizeof(v)));
+  }
+  Keys ref(rows*stride,~0u), got=ref;
+  for (unsigned r=0; r<rows; ++r) {
+    unsigned row=first+r, pos=p0+row;
+    if (pos<NC_TOPK) continue;
+    for (unsigned s=0; s<=pos; ++s) {
+      float score=0;
+      for (unsigned h=row*4; h<row*4+4; ++h) {
+        float a[128], b[128];
+        for (unsigned d=0; d<128; ++d) {
+          a[d]=Cache::unpack(q.bytes[h*128+d]);
+          b[d]=Cache::unpack(k.bytes[s*128+d]);
+        }
+        score+=std::max(dot(a,b)*k.scales[s],0.f)*weight(h);
+      }
+      ref[r*stride+s]=bits(score);
+    }
+  }
+  for (unsigned r0=0; r0<rows; r0+=NC_IDX_BQ) {
+    unsigned last=p0+first+std::min(rows,r0+NC_IDX_BQ)-1;
+    for (unsigned s0=0; s0<=last; s0+=NC_IDX_BK) {
+      _Float16 keys[NC_IDX_BK][128];
+      for (unsigned sg=0; sg<NC_IDX_BQ; ++sg)
+        for (unsigned j=sg; j<NC_IDX_BK && s0+j<=last; j+=NC_IDX_BQ)
+          for (unsigned d=0; d<128; ++d)
+            keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
+      for (unsigned sg=0; sg<NC_IDX_BQ; ++sg) {
+        unsigned r=r0+sg, row=first+r, pos=p0+row;
+        if (r>=rows || pos<NC_TOPK || s0>pos) continue;
+        float query[4][128], w[4], result[32];
+        for (unsigned h=0; h<4; ++h) {
+          w[h]=weight(row*4+h);
+          for (unsigned d=0; d<128; ++d)
+            query[h][d]=lut[q.bytes[(row*4+h)*128+d]];
+        }
+        unsigned n=std::min(unsigned(NC_IDX_BK),pos-s0+1);
+        for (unsigned j=0; j<n; ++j) {
+          float key[128], score=0;
+          std::copy_n(keys[j],128,key);
+          for (unsigned h=0; h<4; ++h)
+            score+=std::max(dot(query[h],key)*k.scales[s0+j],0.f)*w[h];
+          result[j]=score;
+        }
+        for (unsigned l=0; l<n; ++l) got[r*stride+s0+l]=bits(result[l]);
+      }
+    }
+  }
+  assert(ref==got);
+  std::puts("Tiled index scores bit-exact including causal tails and slab offset");
 }
 
 enum class Schedule { Original, Round6, Paired };
@@ -398,6 +477,7 @@ int main() {
   check_decode(decode_rng);
   Cache K(rng), V(rng);
   check_pair(K,V,decode_rng);
+  check_scores(decode_rng);
   Vec q(16*D);
   for (float& x : q) x = bf(std::uniform_real_distribution<float>(-1,1)(rng));
   for (bool fp8 : {false,true}) {

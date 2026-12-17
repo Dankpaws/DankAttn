@@ -13,7 +13,7 @@ using nc_u32 = uint32_t;
 // Bind buffers in listed order, followed by the indicated constant struct.
 struct NcNormArgs { nc_u32 width; };  // 3072 Q or 128 K (round result to BF16)
 struct NcDsaArgs { nc_u32 p0, fp8; }; // fp8=1 trunk, 0 MTP
-enum { NC_IDX_BQ = 8, NC_IDX_BK = 16 };
+enum { NC_IDX_BQ = 8, NC_IDX_BK = 32 };
 struct NcIndexArgs {
   nc_u32 p0, first, stride, prescored, rows; // first = local query offset of this slab
 };
