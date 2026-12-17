@@ -31,13 +31,13 @@ constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 //   Q [M,4,128], K input [M,128], K cache [cap,128], scales per 128.
 // nc_kv_store_fp8 (M,4)/32: k,v,K,V,Kscale,Vscale,NcDsaArgs
 // nc_kv_store_bf16 M/256: k,v,K,V,NcDsaArgs. K,V [cap,256].
-// nc_idx_score_topk2048 R/256: qi8,ki8,qs,ks,wi,selected,scratch,NcIndexArgs
+// nc_idx_score_topk2048 R/(1024 or 256): qi8,ki8,qs,ks,wi,selected,scratch,NcIndexArgs
 //   selected uint32[M,2048] (only first min(pos+1,2048) live), scratch
 //   uint32[R,stride], stride >= p0+first+R. Tile M in slabs of R rows.
 //   With prescored=1 and rows=R, first run nc_idx_scores
 //   (ceil((p0+first+R)/NC_IDX_BK),ceil(R/NC_IDX_BQ))/(32*NC_IDX_BQ)
 //   or nc_idx_scores_small (ceil((p0+first+R)/8),R)/256 with identical bindings.
-// nc_dsa_decode (M,16,16)/32 or nc_dsa_prefill M/128:
+// nc_dsa_decode (M,8,16)/256 or nc_dsa_prefill M/128:
 //   q,K,V,Kscale,Vscale,selected,dst,NcDsaArgs (dummy scales for BF16).
 //   q and final out [M,16,256]. Decode dst is partials [M,16,16,258].
 // nc_dsa_merge (M,16)/256: partials,out. Always merge for M <= 16.

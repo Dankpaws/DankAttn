@@ -421,14 +421,14 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
           run("nc_idx_scores",grid((keys+NC_IDX_BK-1)/NC_IDX_BK,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
               32*NC_IDX_BQ,args,ia,7);
       }
-      run("nc_idx_score_topk2048",grid(count),256,args,ia,7);
+      run("nc_idx_score_topk2048",grid(count),count <= MAXM ? 1024 : 256,args,ia,7);
     }
   }
   if (pf && M > MAXM) {
     run("nc_dsa_prefill",grid(M),128,{q,kv.k,kv.v,kv.sk,kv.sv,sel,o},a,7);
   } else {
     auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
-    run("nc_dsa_decode",grid(M,Q_HEADS,ASPLIT),32,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
+    run("nc_dsa_decode",grid(M,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
     run("nc_dsa_merge",grid(M,Q_HEADS),256,{part,o});
   }
   mm(p+"mqa.wo",80,D,4096,o,y);
