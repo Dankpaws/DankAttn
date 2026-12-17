@@ -312,7 +312,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     p = m.C.pipe(operands(mm_src,bits,use_mmp,router),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
-  Buffer x = packed ? input : frag(input,k,bits!=16,down);
+  Buffer x = packed ? input : frag(input,k,bits!=16,down?TOP_K:1);
   MmArgs a;
   a.N=n; a.K=k; a.M=M;
   // Fixed partitions for a given weight, with a separate ordered join.
