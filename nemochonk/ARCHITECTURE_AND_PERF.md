@@ -1,0 +1,79 @@
+# Mistral 5 Nano Preview on DankAttn
+
+NemoChonk 95B-A7B uses 72 sublayers grouped into 40 mixer blocks. The trunk has
+width 3,072, three residual streams, untied input and output matrices and a
+262,144-entry Tekken v15 vocabulary. The architectural context limit is 1,048,576
+tokens. The usable server capacity depends on the pack and available memory.
+
+## Execution order
+
+Each mixer reads a sigmoid-weighted sum of the streams. Round the gates and
+the sum to BF16 before RMSNorm. A write retains a fraction
+`1 − 0.1 sigmoid(−retention)` of each stream and adds the update scaled by
+`2 sigmoid(write)`. Accumulate in FP32 and store in BF16. The routed shortcut
+reads the streams before the mixer writes. The shared expert reads them after.
+
+| Component | Shape and state |
+| --- | --- |
+| 32 Gated DeltaProduct mixers | 24 heads, 128 key and 64 value channels, causal four-tap convolution. Decay the FP32 state once per token, apply three Householder updates, then read it. |
+| 8 sparse MQA mixers | 16 query heads of width 256, one KV head, no positional encoding. Four 128-wide index heads retain up to 2,048 causal keys. The trunk KV cache uses FP8 with power-of-two scales per 128 elements. |
+| 28 MoE blocks | Select 10 of 512 experts using biased sigmoid scores. Normalize the selected unbiased scores and multiply by 3.16. Route through width 768, normalize before projecting back and add the shared expert. Expert hidden width is 4,096. |
+| 4 dense FFNs | Hidden width 12,288. Dense, routed and shared FFNs all use squared ReLU after a 16-scaled tanh clamp. Four other blocks omit the FFN. |
+
+The native v1 pack keeps routed expert weights in checkpoint MXFP4 with the even
+element in the low nibble. MQA, index query, dense, shared and MTP input
+projections use MXFP8 with groups of 32. GDP, embeddings, output, latent
+projections and the vision tower retain BF16 weights. Router scores and final
+logits use FP32.
+
+## Optional overlays
+
+The MTP block concatenates normalized next-token embedding first and normalized
+target hidden state second. One sparse MQA and MoE block proposes up to three
+tokens sequentially with a separate BF16 KV cache. Verification must restore
+both recurrent and attention state on rejection.
+
+Pixtral uses 30 layers of width 2,048, bidirectional attention within each image
+and 2D rotary positions. Keep residuals in BF16 or FP32 because the last layer
+can exceed FP16 range. A channel-major 2×2 merge of 14-pixel patches gives
+one projected embedding per 28×28 region. Resize each side to a multiple of 28
+up to 1,540. The 448×336 reference image gives 12 rows of 16 image tokens.
+Each row ends in token 12 except the last, which ends in token 13. Only token
+10 receives a projected embedding.
+
+## Reproduction on Mac Studio
+
+Use the normal server requirements plus `mistral-common==2.0.0rc1` or
+`tiktoken` for the direct Tekken loader. Vision also needs `opencv-python-headless`.
+The gate interpreter needs PyTorch and safetensors. Point `PYTHON` at that
+environment. Stage separate native packs and the FP32/BF16 fixture pairs on disk.
+
+```sh
+python3 nemochonk/convert/pack_nemochonk.py --src "$CHECKPOINT" --out "$NEMOCHONK_MINI" --layers 2
+python3 nemochonk/convert/pack_nemochonk.py --src "$CHECKPOINT" --out "$NEMOCHONK_PACK" --with-mtp
+python3 nemochonk/convert/pack_vision.py --src "$CHECKPOINT" --out "$NEMOCHONK_PACK"
+export NEMOCHONK_MINI NEMOCHONK_PACK NEMOCHONK_FIXTURES NEMOCHONK_REF
+CAP=1048576 sh nemochonk/test_gate.sh
+```
+
+`NEMOCHONK_REF` contains `compare_fixtures.py`. The gate builds the engine,
+stops the NemoChonk server, checks exact single-row versus batched logits on
+the mini-pack, then dumps raw Paris, raw code, chat primes and long 3K prompts.
+Each mean KL against FP32 must be at most the corresponding BF16 mean KL.
+Top-1 agreement across all positions must reach 0.95. The long prompt exercises
+index selection and retains full logits for its final eight rows.
+
+The gate compares 32-token greedy and speculative outputs, checks MTP
+acceptance, runs the long-prompt benchmark and leaves the server running
+after a successful capacity and arithmetic smoke test. With a vision overlay,
+it also checks transcription of NEMO 42 from `NEMOCHONK_REF/test_image.png`. Logs and candidates
+stay under `build/nemochonk-gate.*`. The token-only fixture command cannot
+evaluate vision embeddings. Score vision separately from the final image-end
+token onward when image fixture input is available.
+
+## Benchmarks and provenance
+
+TBD — populate via recipe_provenance.py --render-card after Mac Studio pack & bench
+
+Record the pack hashes, source revision, hardware, OS, build flags, CAP, per-prompt
+KL and agreement, prefill and decode rates, and accepted versus proposed drafts.
