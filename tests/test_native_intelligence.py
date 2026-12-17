@@ -63,6 +63,32 @@ class Native(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
+    def test_candidate_allowance(self):
+        for mode, requested, expected in [
+            ("max", None, 4096), ("max", 8192, 8192), ("max", 65536, 8192),
+            ("max", 80, 80), ("auto", 4096, 384), ("direct", 4096, 384),
+        ]:
+            with self.subTest(mode=mode, requested=requested):
+                self.steps = [["42"]]
+                opts = {} if requested is None else {"max_tokens": requested}
+                result = self.call("solve", mode=mode, **opts)
+                self.assertEqual(self.engine.run_minds.await_args.kwargs["max_new"], expected)
+                self.assertEqual(result["metadata"]["stages"][0]["max_tokens"], expected)
+
+    def test_max_solve_delivers_beyond_old_limit(self):
+        answer = "a" * 768
+        self.steps = [[answer]]
+        result = self.call("solve", mode="max", max_tokens=1024)
+        self.assertEqual(result["answer"], answer)
+        self.assertEqual(result["finish_reason"], "stop")
+
+    def test_max_chat_keeps_explicit_long_candidate(self):
+        self.steps = [["42"]]
+        response = self.client.post("/v1/chat/completions", json=dict(
+            messages=self.messages, native=dict(tool="solve", mode="max"), max_tokens=4096))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.engine.run_minds.await_args.kwargs["max_new"], 4096)
+
     def test_execution_requires_operator_opt_in(self):
         with patch.dict(os.environ):
             os.environ.pop("DANKATTN_MINDS_ALLOW_CODE", None)

@@ -188,11 +188,17 @@ To exercise this path without touching shared sessions, set
 `"session_controls":true` and `"turn_budget_ms":30000` in the driver's config.
 The smoke test uses this mode with its disposable database.
 
-Set the provider model body to include `"native":"auto"` when tools are enabled. The server removes already used capabilities from the next optional choices for this turn. After a transform or verification, it leaves remaining work to the harness. To permit longer searches on explicit request, configure the shared adapter with `--turn-budget-ms 120000` and omit `--budget-ms`. The default stays at 30 seconds. Only a first-line user directive with `mode=max` unlocks the higher shared ceiling. The initial directive is visible to the agent. Controls act on a new message and cannot resize a running job.
+Set the provider model body to include `"native":"auto"` when tools are enabled. The server removes already used capabilities from the next optional choices for this turn. After a transform or verification, it leaves remaining work to the harness. To permit longer searches on explicit request, configure the shared adapter with `--turn-budget-ms 120000` and omit `--budget-ms`. The default stays at 30 seconds. Only a first-line user directive with `mode=max` unlocks the higher shared ceiling. For longer candidates use `[dankattn mode=max budget_ms=120000 max_tokens=4096]`
+on the first line. The optional token limit follows the budget if present and
+accepts 1–8192 in max mode. Only the user can set it in a managed turn.
+The initial directive is visible to the agent. Controls act on a new message and cannot resize a running job.
 
 For a shared endpoint that may roll back to an older build, add
 `--check-capabilities` to the adapter command. Each tools/list request checks
 the local models endpoint with a three-second timeout. It returns an empty
 catalog when the engine is unavailable or lacks native support. Clients may
-cache discovery. Reconnect the adapter after changing engines.
+cache discovery. After an empty listing the adapter checks again after two
+seconds, doubling the interval up to one minute. Once native support returns
+it sends `notifications/tools/list_changed` and stops polling. Reconnect the
+adapter if your client ignores the notification.
 The disposable driver accepts `"check_capabilities":true` for this test.

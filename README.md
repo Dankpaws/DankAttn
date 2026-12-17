@@ -34,6 +34,17 @@ Memory recommendations reflect the [automatic profiles](docs/install.md). Check 
 
 ## Benchmarks
 
+On December 16, 2026, [Qwen4 build b827413](docs/benchmarks/qwen4-rc1.md) ran the 110 SPEED-Bench prompts on a 96 GB M5 Ultra Mac Studio with a 64-core GPU. Each figure averages the two launch orders. Plain and speculative text matched on every prompt at both tested temperatures in both orders.
+
+| Pack | Plain tok/s | Speculative tok/s | Speedup |
+|---|---:|---:|---:|
+| Qwen4-35B-A3B Prime | 138.6 | 258.1 | 1.86× |
+| Qwen4-35B-A3B W4 | 142.0 | 282.7 | 1.99× |
+
+These are single-request decode rates. See [results by launch order and limits](docs/benchmarks/qwen4-rc1.md) for long conversations, concurrent delivery gaps and tool failures.
+
+### Earlier measurements
+
 Dated Protocol v0.3 runs on a 96 GB M5 Ultra Mac Studio (64-core GPU): median decode throughput across 110 SPEED-Bench prompts, one request at a time. Every link opens the full run record, exact build SHA, settings, and raw logs on [bench.dankpaws.com](https://bench.dankpaws.com/).
 
 | Active pack | Plain (tok/s) | Speculative (tok/s) | Speculation parity | Measured |
