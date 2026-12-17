@@ -267,7 +267,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   }
   if (bits == 16 && n%32) {
     if (k != D || n%4) mtl::die("raw projection shape");
-    run("nc_raw_pf",grid(n/4,(M+3)/4),128,{input,w.data,y},M,3);
+    run("nc_raw_pf",grid((n+23)/24,(M+31)/32),128,{input,w.data,y},NcRawArgs{n,M},3);
     return;
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");

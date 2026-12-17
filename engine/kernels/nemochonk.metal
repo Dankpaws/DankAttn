@@ -1,5 +1,6 @@
 // Dispatch dimensions and scratch layouts live in kernel_args.h.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 #include "common.metal"
 #include "../nemochonk/kernel_args.h"
@@ -207,44 +208,55 @@ kernel void nc_expert_relu_mxfp8_frag(device const float* x [[buffer(0)]],
   nc_relu_quant<true>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
 }
 
-// Narrow prefill projections (GDP decay/beta and index weights). Reuse
-// each activation across four outputs. Keep the original six FMAs per
-// lane, horizontal sum, simd_sum and ordered four-way reduction intact.
+// Raw BF16 prefill weights are row-major. A 32x24 tile covers decay
+// (24) and beta (72) without padding. Each SIMD group owns eight rows.
 kernel void nc_raw_pf(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
-                      device float4* y [[buffer(2)]], constant uint& M [[buffer(3)]],
-                      uint2 p [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+                      device float4* y [[buffer(2)]], constant NcRawArgs& a [[buffer(3)]],
+                      uint2 p [[threadgroup_position_in_grid]],
+                      ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup float4 partial[4][4];
-  const uint base = p.y * 4;
-  float4 acc[4][4] = {};
-  for (uint i = t; i < 768; i += 128) {
-    float4 weight[4];
-    #pragma unroll
-    for (uint c = 0; c < 4; ++c)
-      weight[c] = float4(w[(p.x * 4 + c) * 768 + i]);
-    #pragma unroll
-    for (uint r = 0; r < 4; ++r) {
-      const float4 v = x[min(base + r, M - 1u) * 768 + i];
-      #pragma unroll
-      for (uint c = 0; c < 4; ++c)
-        acc[r][c] = fma(v, weight[c], acc[r][c]);
-    }
-  }
+  threadgroup float4 xs[32][9], ws[24][9];  // K stride 32 + 4
+  const uint row = 32 * p.y, col = 24 * p.x;
+  const uint r = t / 8, k4 = t % 8;
+  simdgroup_float8x8 acc[3];
   #pragma unroll
-  for (uint r = 0; r < 4; ++r) {
-    float4 sums;
+  for (uint j = 0; j < 3; ++j)
+    acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  for (uint k = 0; k < 768; k += 8) {
     #pragma unroll
-    for (uint c = 0; c < 4; ++c) {
-      const float4 a = acc[r][c];
-      sums[c] = simd_sum((a.x + a.y) + (a.z + a.w));
+    for (uint i = r; i < 32; i += 16) {
+      xs[i][k4] = row + i < a.M ? x[(row + i) * 768 + k + k4] : float4(0);
+      if (i < 24)
+        ws[i][k4] = col + i < a.N ? float4(w[(col + i) * 768 + k + k4]) : float4(0);
     }
-    if ((t & 31) == 0) partial[t / 32][r] = sums;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint q = 0; q < 8; q += 2) {
+      simdgroup_float8x8 lhs;
+      simdgroup_load(lhs, (threadgroup float*)&xs[sg * 8][q], 36);
+      #pragma unroll
+      for (uint j = 0; j < 3; ++j) {
+        if (col + j * 8 < a.N) {
+          simdgroup_float8x8 rhs;
+          simdgroup_load(rhs, (threadgroup float*)&ws[j * 8][q], 36, ulong2(0), true);
+          simdgroup_multiply_accumulate(acc[j], lhs, rhs, acc[j]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+
+  // Reuse the activation tile to round once to BF16 and mask both tails,
+  // including the four-column index projection.
+  #pragma unroll
+  for (uint j = 0; j < 3; ++j)
+    simdgroup_store(acc[j], (threadgroup float*)&xs[sg * 8][j * 2], 36);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < 4 && base + t < M) {
-    float4 s = float4(0.0f);
-    for (uint sg = 0; sg < 4; ++sg) s += partial[sg][t];
-    y[(base + t) * size.x + p.x] = float4(bfloat4(s));
+  for (uint i = t; i < 32 * 6; i += 128) {
+    const uint m = row + i / 6, n = col + 4 * (i % 6);
+    if (m < a.M && n < a.N)
+      y[m * (a.N / 4) + n / 4] = float4(bfloat4(xs[i / 6][i % 6]));
   }
 }
 
