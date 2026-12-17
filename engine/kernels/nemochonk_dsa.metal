@@ -390,7 +390,9 @@ kernel void nc_dsa_decode(NC_ATTN_BUFFERS, uint3 g [[threadgroup_position_in_gri
   }
 }
 
-kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device float* out [[buffer(1)]],
+#include "nemochonk_quant.metal"
+
+kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device bfloat* frag [[buffer(1)]],
                          uint2 g [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
   uint h = g.x * 16 + g.y;
   part += h * 16 * 258;
@@ -401,7 +403,11 @@ kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device float* o
     den += f * part[i * 258 + 1];
     val += f * part[i * 258 + 2 + t];
   }
-  out[h * 256 + t] = float(bfloat(val / den));
+  // Each SIMD group covers one aligned MX block. Preserve the merge rounding.
+  const float v = float(bfloat(val / den));
+  float scale;
+  uchar code;
+  frag[frag_off(g.x, g.y * 256 + t, 4096)] = nc_quant_value(v, scale, code);
 }
 
 // One 16-head tile per query. Each of four SIMD groups computes 64

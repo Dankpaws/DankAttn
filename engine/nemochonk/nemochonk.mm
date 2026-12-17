@@ -454,7 +454,8 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
       run("nc_idx_score_topk2048",grid(count),count <= MAXM ? 1024 : 256,args,ia,7);
     }
   }
-  if (pf && M > MAXM) {
+  const bool merged = !(pf && M > MAXM);
+  if (!merged) {
     static_assert(Q_HEADS == 16 && KV_HEADS == 1 && HEAD_DIM == 256 && FP8_GROUP == 128);
     run("nc_dsa_prefill",grid(M),128,{q,kv.k,kv.v,kv.sk,kv.sv,sel,o},a,7);
   } else {
@@ -462,7 +463,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     run("nc_dsa_decode",grid(M,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
     run("nc_dsa_merge",grid(M,Q_HEADS),256,{part,o});
   }
-  mm(p+"mqa.wo",80,D,4096,o,y);
+  mm(p+"mqa.wo",80,D,4096,o,y,merged);
 }
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {

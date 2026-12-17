@@ -40,6 +40,6 @@ constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 // nc_dsa_decode (M,8,16)/256 or nc_dsa_prefill M/128:
 //   q,K,V,Kscale,Vscale,selected,dst,NcDsaArgs (dummy scales for BF16).
 //   q and final out [M,16,256]. Decode dst is partials [M,16,16,258].
-// nc_dsa_merge (M,16)/256: partials,out. Always merge for M <= 16.
+// nc_dsa_merge (M,16)/256: partials,MXFP8 QDQ BF16 fragments (K=4096).
 #endif
 #endif
