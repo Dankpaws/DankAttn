@@ -13,7 +13,7 @@ using nc_u32 = uint32_t;
 // Bind buffers in listed order, followed by the indicated constant struct.
 struct NcNormArgs { nc_u32 width; };  // 3072 Q or 128 K (round result to BF16)
 struct NcDsaArgs { nc_u32 p0, fp8; }; // fp8=1 trunk, 0 MTP
-enum { NC_IDX_BQ = 8, NC_IDX_BK = 32 };
+enum { NC_IDX_SG = 8, NC_IDX_BQ = 2 * NC_IDX_SG, NC_IDX_BK = 32 };
 struct NcIndexArgs {
   nc_u32 p0, first, stride, prescored, rows; // first = local query offset of this slab
 };
@@ -35,7 +35,7 @@ constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 //   selected uint32[M,2048] (only first min(pos+1,2048) live), scratch
 //   uint32[R,stride], stride >= p0+first+R. Tile M in slabs of R rows.
 //   With prescored=1 and rows=R, first run nc_idx_scores
-//   (ceil((p0+first+R)/NC_IDX_BK),ceil(R/NC_IDX_BQ))/(32*NC_IDX_BQ)
+//   (ceil((p0+first+R)/NC_IDX_BK),ceil(R/NC_IDX_BQ))/(32*NC_IDX_SG)
 //   or nc_idx_scores_small (ceil((p0+first+R)/8),R)/256 with identical bindings.
 // nc_dsa_decode (M,8,16)/256 or nc_dsa_prefill M/128:
 //   q,K,V,Kscale,Vscale,selected,dst,NcDsaArgs (dummy scales for BF16).

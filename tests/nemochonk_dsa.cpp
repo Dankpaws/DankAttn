@@ -50,15 +50,31 @@ static void load(Tile& k, Tile& v, const Cache& K, const Cache& V, bool fp8,
                  const int* selected, int j0, int n) {
   int index[T]{};
   if (Sparse) std::copy_n(selected+j0,T,index);
-  for (int sg=0; sg<4; ++sg) for (int c=0; c<2; ++c) {
-    int d = sg*64+c*32;
-    for (int l=0; l<T; ++l) for (int b=0; b<4; ++b) {
-      int col = m0(l)+8*b, token = Sparse ? index[col] : j0+col;
-      for (int u=0; u<2; ++u) for (int e=0; e<4; ++e) {
-        int dim = d+n0(l)+16*u+e;
-        k[col*D+dim] = Sparse || j0+col<n ? K.get(token*D+dim,fp8) : 0;
+  for (int sg=0; sg<4; ++sg) for (int b=0; b<4; ++b) {
+    uint32_t words[T][4]{};
+    for (int l=0; l<T; ++l) {
+      int col=m0(l)+8*b, token=Sparse ? index[col] : j0+col;
+      if (fp8 && (Sparse || j0+col<n))
+        std::memcpy(words[l],K.bytes.data()+token*D+sg*64+4*n0(l),16);
+    }
+    // Each shuffle exchanges the two words with a mismatched bit.
+    for (int bit : {1,2}) {
+      int mask=bit==1 ? 1 : 8;
+      for (int l=0; l<T; ++l) if (!(l&mask))
+        for (int w=0; w<4; ++w) if (w&bit)
+          std::swap(words[l][w],words[l^mask][w^bit]);
+    }
+    for (int l=0; l<T; ++l) {
+      int col=m0(l)+8*b, token=Sparse ? index[col] : j0+col;
+      for (int w=0; w<4; ++w) for (int e=0; e<4; ++e) {
+        int dim=sg*64+n0(l)+16*w+e, off=token*D+dim;
+        uint8_t byte=words[l][w]>>(8*e);
+        k[col*D+dim]=Sparse || j0+col<n ? (fp8 ? K.expand(byte,off) : K.values[off]) : 0;
       }
     }
+  }
+  for (int sg=0; sg<4; ++sg) for (int c=0; c<2; ++c) {
+    int d = sg*64+c*32;
     for (int u=0; u<2; ++u) {
       uint32_t packed[T][4]{}, words[T][4];
       for (int l=0; l<T; ++l) {
@@ -225,7 +241,7 @@ static float tree_sum(float* v, int n) {
 // reduction tree. Include a slab offset, partial tile and untouched padding.
 static void check_scores(std::mt19937& rng) {
   static_assert(NC_IDX_BK == 32);
-  constexpr unsigned first=5, rows=19, p0=2039, stride=2080;
+  constexpr unsigned first=5, rows=39, p0=2038, stride=2112;
   Cache q(rng), k(rng);
   float weights[(first+rows)*4];
   for (auto& x : weights) x=std::uniform_real_distribution<float>(-2,2)(rng);
@@ -267,28 +283,34 @@ static void check_scores(std::mt19937& rng) {
     unsigned last=p0+first+std::min(rows,r0+NC_IDX_BQ)-1;
     for (unsigned s0=0; s0<=last; s0+=NC_IDX_BK) {
       _Float16 keys[NC_IDX_BK][128];
-      for (unsigned sg=0; sg<NC_IDX_BQ; ++sg)
-        for (unsigned j=sg; j<NC_IDX_BK && s0+j<=last; j+=NC_IDX_BQ)
+      for (unsigned sg=0; sg<NC_IDX_SG; ++sg)
+        for (unsigned j=sg; j<NC_IDX_BK && s0+j<=last; j+=NC_IDX_SG)
           for (unsigned d=0; d<128; ++d)
             keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
-      for (unsigned sg=0; sg<NC_IDX_BQ; ++sg) {
-        unsigned r=r0+sg, row=first+r, pos=p0+row;
-        if (r>=rows || pos<NC_TOPK || s0>pos) continue;
-        float query[4][128], w[4], result[32];
-        for (unsigned h=0; h<4; ++h) {
-          w[h]=weight(row*4+h);
+      for (unsigned sg=0; sg<NC_IDX_SG; ++sg) {
+        unsigned r=r0+2*sg, row=first+r, pos=p0+row;
+        bool second=r+1<rows;
+        unsigned end=pos+second;
+        if (r>=rows || end<NC_TOPK || s0>end) continue;
+        float query[2][4][128], w[2][4], result[2][32];
+        for (unsigned i=0; i<2; ++i) for (unsigned h=0; h<4; ++h) {
+          unsigned head=(row+(second ? i : 0))*4+h;
+          w[i][h]=weight(head);
           for (unsigned d=0; d<128; ++d)
-            query[h][d]=lut[q.bytes[(row*4+h)*128+d]];
+            query[i][h][d]=lut[q.bytes[head*128+d]];
         }
-        unsigned n=std::min(unsigned(NC_IDX_BK),pos-s0+1);
+        unsigned n=std::min(unsigned(NC_IDX_BK),end-s0+1);
         for (unsigned j=0; j<n; ++j) {
-          float key[128], score=0;
+          float key[128], score[2]{};
           std::copy_n(keys[j],128,key);
-          for (unsigned h=0; h<4; ++h)
-            score+=std::max(dot(query[h],key)*k.scales[s0+j],0.f)*w[h];
-          result[j]=score;
+          for (unsigned h=0; h<4; ++h) for (unsigned i=0; i<2; ++i)
+            score[i]+=std::max(dot(query[i][h],key)*k.scales[s0+j],0.f)*w[i][h];
+          for (unsigned i=0; i<2; ++i) result[i][j]=score[i];
         }
-        for (unsigned l=0; l<n; ++l) got[r*stride+s0+l]=bits(result[l]);
+        for (unsigned l=0; l<32; ++l) {
+          if (pos>=NC_TOPK && s0+l<=pos) got[r*stride+s0+l]=bits(result[0][l]);
+          if (second && l<n) got[(r+1)*stride+s0+l]=bits(result[1][l]);
+        }
       }
     }
   }
