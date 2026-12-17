@@ -34,6 +34,8 @@ struct Model {
   std::string images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
                      const std::atomic<bool>* cancel = nullptr);
   void step(Rows ids, bool want_logits = true, bool prefill = false);
+  // One token per target row, valid until the next greedy step.
+  Rows step_greedy(Rows ids, bool prefill = false);
   // Depth zero advances the shifted prefix without projecting logits.
   Tokens draft_multi(Rows shifted, uint32_t depth);
   const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }

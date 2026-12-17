@@ -56,6 +56,13 @@ static float simd_shuffle_xor(float s, ushort mask) {
   values[current] = s;
   return !(current & mask) ? values[current ^ mask] : 0;
 }
+// Visit threads in descending order so thread zero receives the whole group.
+static inline NcWinner nc_group_best(NcWinner v, NcWinner* tmp, ushort tid) {
+  if (tid == 255) tmp[0] = v;
+  else tmp[0] = nc_best(tmp[0],v);
+  return tmp[0];
+}
+
 // Run SIMD groups in descending order so group zero sees all four winners.
 #define threadgroup static
 #define threadgroup_barrier(flags) ((void)0)
@@ -68,6 +75,34 @@ static float simd_shuffle_xor(float s, ushort mask) {
 #undef device
 #undef threadgroup_barrier
 #undef threadgroup
+
+static void check_greedy() {
+  std::vector<uint> bits(MAXM*VOCAB, std::bit_cast<uint>(-INFINITY));
+  std::vector<NcWinner> parts(MAXM*NC_LOGIT_PARTS);
+  uint tokens[MAXM];
+  std::mt19937 rng(42);
+  for (uint r=0; r<MAXM; ++r) {
+    uint* row=bits.data()+r*VOCAB;
+    if (r==1) row[VOCAB-1]=std::bit_cast<uint>(-1.f);
+    if (r==2) row[1023]=row[1024]=row[VOCAB-1]=std::bit_cast<uint>(42.f);
+    if (r==3) { row[255]=0x80000000u; row[256]=0; } // signed zero tie
+    if (r==4) { row[0]=0xffc00000u; row[1]=0x7f800000u; } // leading NaN wins
+    if (r==5) { row[1]=0x7fc00000u; row[2]=0; row[3]=1; } // subnormal wins
+    if (r>=6) std::generate(row,row+VOCAB,[&]{return rng();});
+    for (uint g=0; g<NC_LOGIT_PARTS; ++g)
+      for (int t=255; t>=0; --t)
+        nc_argmax_logits(bits.data(),parts.data(),{g,r},t);
+  }
+  for (uint r=0; r<MAXM; ++r) {
+    for (int t=255; t>=0; --t)
+      nc_argmax_logits_final(parts.data(),tokens,r,t);
+    const uint* row=bits.data()+r*VOCAB;
+    uint best=0;
+    for (uint i=1; i<VOCAB; ++i)
+      if (std::bit_cast<float>(row[i])>std::bit_cast<float>(row[best])) best=i;
+    assert(tokens[r]==best);
+  }
+}
 
 static std::vector<uint4> pack(const bfloat4* w, NcBf16Args a) {
   std::vector<uint4> packed(a.N*a.K/8);
@@ -216,6 +251,7 @@ static void check_lmhead(uint n, uint k, bool tie) {
 }
 
 int main() {
+  check_greedy();
   static_assert(VOCAB==NC_LM_PARTS*16);
   check_lmhead(4096,D,false);
   check_lmhead(4096,D,true);

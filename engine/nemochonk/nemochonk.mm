@@ -49,7 +49,7 @@ struct Model::Impl {
   // allocations lazy and checking each request against the original size.
   static constexpr std::string_view scratch_names[] = {
     "argmax_part", "attn_part", "beta", "beta_l", "cidx", "codes", "combined", "decay", "dense",
-    "draft_hidden", "draft_tokens", "dummy", "expert_h", "expert_z", "frag", "g", "gate", "gdp_o",
+    "draft_hidden", "draft_tokens", "dummy", "expert_h", "expert_z", "frag", "g", "gate", "gdp_o", "greedy_tokens",
     "hidden", "ids", "ind", "k", "ki", "latent", "logits", "mixed", "mtp_r", "mtp_x", "norm",
     "nslots", "o", "ogate", "partials", "prob", "q", "q8", "qi", "qkv", "qs", "rcnt", "rlist",
     "roff", "routed", "router", "scales", "scores", "selected", "shared", "short_frag", "shortcut",
@@ -72,7 +72,8 @@ struct Model::Impl {
   Scratch scratch[std::size(scratch_names)];
   // Fixed kernels share one index for the PSO and profiler name.
 #define NC_KERNELS(X) \
-  X(argmax_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(dsa_decode) X(dsa_merge) \
+  X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
+  X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(dsa_decode) X(dsa_merge) \
   X(dsa_prefill) X(embed_repeat) X(expert_relu_mxfp8_frag_pf) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
@@ -219,7 +220,7 @@ struct Model::Impl {
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
   void gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf);
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only=false);
-  void forward(Rows ids, bool want_logits, bool pf);
+  void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token);
 };
@@ -538,7 +539,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   mm(p+"mqa.wo",80,D,4096,o,y,merged);
 }
 
-void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
+void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   uint32_t n=uint32_t(ids.size());
   auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*2);
   memcpy(tokens.contents,ids.data(),n*4);
@@ -633,6 +634,13 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
   auto h=tmp("hidden");
   read("final.",h);
   if (want_logits) mm("output.weight",16,VOCAB,D,h,m.logits);
+  if (greedy) {
+    static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
+    static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
+    auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcWinner));
+    run(nc_argmax_logits,grid(NC_LOGIT_PARTS,M),256,{m.logits,part});
+    run(nc_argmax_logits_final,grid(M),256,{part,greedy});
+  }
   end();
   read_base=write_base;
   m.pos+=n;
@@ -819,6 +827,14 @@ static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
 void Model::step(Rows ids, bool want_logits, bool prefill) {
   validate(ids,cap-pos,want_logits ? MAXM : PFM);
   @autoreleasepool { impl->forward(ids,want_logits,prefill); }
+}
+Rows Model::step_greedy(Rows ids, bool prefill) {
+  validate(ids,cap-pos,MAXM);
+  @autoreleasepool {
+    auto tokens=impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t));
+    impl->forward(ids,true,prefill,tokens);
+    return Rows((const uint32_t*)tokens.contents,ids.size());
+  }
 }
 Tokens Model::draft_multi(Rows ids, uint32_t depth) {
   validate(ids,cap-mtp_pos,depth ? MAXM : PFM);

@@ -69,6 +69,12 @@ struct Model {
     pos+=ids.size();
     if (cancel && prefill==cancel_prefill) *cancel=true;
   }
+  uint32_t winners[MAXM];
+  Rows step_greedy(Rows ids, bool prefill=false) {
+    step(ids,true,prefill);
+    for (size_t i=0; i<ids.size(); ++i) winners[i]=ids[i]+1;
+    return Rows(winners,ids.size());
+  }
   Tokens draft_multi(Rows ids, uint32_t depth);
 
   // Stand in for the encoder while running the production draft_multi loop.
@@ -192,6 +198,17 @@ int main() {
     assert(probe.waits==1 && probe.predictions==depth && probe.cache_pass==(depth==0));
     assert(Tokens(probe.input,probe.input+3)==Tokens({20,30,40}));
     assert(probe.mtp_pos==3 && dec.pending==0);
+
+    Decoder greedy(probe,true,true);
+    auto last=greedy.feed(Tokens{10,20,39});
+    uint32_t anchor=greedy.winners[last];
+    assert(anchor==40);
+    Tokens emitted;
+    auto sample=[&](uint32_t row,uint32_t) { return greedy.winners[row]; };
+    auto emit=[&](uint32_t t) { emitted.push_back(t); return false; };
+    assert(!greedy.round(anchor,depth,sample,emit));
+    for (auto& t : expected) ++t;
+    assert(emitted==expected && greedy.accepted==depth && !probe.replays);
   }
   unsetenv("DANKATTN_MTP_DEPTH");
   {

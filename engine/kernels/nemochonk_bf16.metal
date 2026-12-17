@@ -83,3 +83,34 @@ kernel void nc_bf16_lmhead_argmax(device const float4* x [[buffer(0)]],
   if (!sg && !lane)
     partials[group] = nc_best(nc_best(tmp[0], tmp[1]), nc_best(tmp[2], tmp[3]));
 }
+
+// Shared with the fused draft head in nemochonk.metal.
+#ifdef __METAL_VERSION__
+static inline NcWinner nc_group_best(NcWinner v, threadgroup NcWinner* tmp, ushort tid);
+#endif
+
+// Read raw FP32 bits so signed zero, subnormals and NaNs follow nc_candidate.
+// Token indices are local to each row, including the special leading NaN.
+kernel void nc_argmax_logits(device const uint* logits [[buffer(0)]],
+                             device NcWinner* partials [[buffer(1)]],
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcWinner tmp[8];
+  const uint part = tg.y * NC_LOGIT_PARTS + tg.x;
+  NcWinner v{0, 0xffffffffu};
+#pragma clang loop unroll(full)
+  for (uint i = tid; i < 1024; i += 256)
+    v = nc_best(v, nc_candidate(logits[part * 1024 + i], tg.x * 1024 + i));
+  v = nc_group_best(v, tmp, tid);
+  if (!tid) partials[part] = v;
+}
+
+// Unlike nc_argmax_final's 16384 draft partials, one row fits in 256 threads.
+kernel void nc_argmax_logits_final(device const NcWinner* partials [[buffer(0)]],
+                                   device uint* tokens [[buffer(1)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcWinner tmp[8];
+  NcWinner v = nc_group_best(partials[row * NC_LOGIT_PARTS + tid], tmp, tid);
+  if (!tid) tokens[row] = v.token;
+}
