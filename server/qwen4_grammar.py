@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from json_schema_dfa import JsonSchemaDFA, _resolve_ref
+from json_schema_dfa import JsonSchemaDFA, _MaskIds, _resolve_ref
 from qwen4_tools import CALL_CLOSE, CALL_OPEN, _schema_type
 
 THINK_END = "\ufdd2"
@@ -222,16 +222,51 @@ class Q4Masker:
         if dfa.is_complete():
             return list(eos_ids)
         if hasattr(dfa, "allowed"):
+            if dfa.mode == "free":
+                key = ("q4free", eos_ids)
+                out = self.gcache.get(key)
+                if out is None:
+                    base = self.gcache.get(("q4free",))
+                    if base is None:
+                        base = self.gcache[("q4free",)] = _MaskIds(self.text_ids + [self.marker_ids[CALL_OPEN]])
+                    if eos_ids:
+                        base_set = set(base)
+                        extra = [e for e in eos_ids if e not in base_set]
+                        out = _MaskIds(base + extra) if extra else base
+                    else:
+                        out = base
+                    self.gcache[key] = out
+                return out
+            if cache is not None:
+                ekey = ("q4eos", dfa.cache_key(), eos_ids)
+                cached = cache.get(ekey)
+                if cached is not None:
+                    return cached
             out = dfa.allowed(self, cache)
-        else:  # JsonSchemaDFA: no markers inside JSON
-            key = ("json", dfa.cache_key())
-            out = cache.get(key) if cache is not None else None
-            if out is None:
-                out = self.json_allowed(dfa)
-                if cache is not None:
-                    cache[key] = out
-        if getattr(dfa, "accepts_eos", None) and dfa.accepts_eos():
-            out = out + [e for e in eos_ids if e not in out]
+            if getattr(dfa, "accepts_eos", None) and dfa.accepts_eos() and eos_ids:
+                out_set = set(out)
+                extra = [e for e in eos_ids if e not in out_set]
+                if extra:
+                    out = _MaskIds(out + extra)
+            if not isinstance(out, _MaskIds):
+                out = _MaskIds(out)
+            if cache is not None:
+                if len(cache) >= 512:
+                    cache.clear()
+                cache[ekey] = out
+            return out
+        # JsonSchemaDFA: no markers inside JSON
+        key = ("json", dfa.cache_key())
+        out = cache.get(key) if cache is not None else None
+        if out is None:
+            out = _MaskIds(self.json_allowed(dfa))
+            if cache is not None:
+                cache[key] = out
+        if getattr(dfa, "accepts_eos", None) and dfa.accepts_eos() and eos_ids:
+            out_set = set(out)
+            extra = [e for e in eos_ids if e not in out_set]
+            if extra:
+                out = _MaskIds(out + extra)
         return out
 
 
@@ -501,29 +536,36 @@ class ToolGrammar:
             key = ("q4free",)
             out = m.gcache.get(key)
             if out is None:
-                out = m.gcache[key] = m.text_ids + [m.marker_ids[CALL_OPEN]]
+                out = m.gcache[key] = _MaskIds(m.text_ids + [m.marker_ids[CALL_OPEN]])
             return out
-        if mode == "vstr":
-            stay, ends = m.vstr_classes(self.j)
-            out = m.safe_ids + stay
-            done = self.clone()
-            for ch in VALUE_END[self.j:]:
-                done.feed_char(ch)  # the state right after the value ends
-            return out + [tid for tid, rest in ends if not rest or done.clone().feed(rest)]
         key = self.cache_key()
         if cache is not None and key in cache:
             return cache[key]
+        if mode == "vstr":
+            stay, ends = m.vstr_classes(self.j)
+            done = self.clone()
+            for ch in VALUE_END[self.j:]:
+                done.feed_char(ch)  # the state right after the value ends
+            out = _MaskIds(m.safe_ids)
+            out.extend(stay)
+            out.extend(tid for tid, rest in ends if not rest or done.clone().feed(rest))
+            if cache is not None:
+                if len(cache) >= 512:
+                    cache.clear()
+                cache[key] = out
+            return out
         nx = self.next_chars()
         if nx is not None:
-            out = m.scan(self, nx)
+            out = _MaskIds(m.scan(self, nx))
         elif mode == "key":
             # a full-vocabulary scan here cost 0.4 s per mask, several times per tool call
             extend, close = m.name_classes()
-            out = extend + [t for t, s in close if self.accepts_token(s)]
+            out = _MaskIds(extend)
+            out.extend(t for t, s in close if self.accepts_token(s))
         elif mode == "vjson":
-            out = m.json_allowed(self.sub, outer=self)
+            out = _MaskIds(m.json_allowed(self.sub, outer=self))
         else:
-            out = [t for t in m.scan(self) if m.id_to_str[t] not in MARKERS]
+            out = _MaskIds(t for t in m.scan(self) if m.id_to_str[t] not in MARKERS)
         if cache is not None:
             if len(cache) >= 512:
                 cache.clear()

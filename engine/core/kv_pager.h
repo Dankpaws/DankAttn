@@ -348,7 +348,7 @@ class KvPager {
         if (mark_dirty) ls.hot_dirty[h] = 1;
         out[i] = global_of(s, h);
         stats_.hits++;
-      } else if (allow_overflow && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_) {
+      } else if (allow_overflow && !mark_dirty && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_) {
         out[i] = n_layers_ * pool_ + ovf_slot_[c];
         stats_.hits++;
       } else {
@@ -360,89 +360,133 @@ class KvPager {
       }
     }
     if (miss.empty()) return true;
-    // 2) place misses: free pool page, else the LRU page if unpinned (written back first if dirty),
-    //    else (synchronized resolves only) the overflow region
+    // 2) plan miss placements without mutating residency metadata yet: free pool page, else the LRU page if
+    //    unpinned (written back first if dirty), else (synchronized read-only resolves only) the overflow region
+    struct Plan {
+      uint32_t cold = INVALID;
+      uint32_t h = INVALID;
+      uint32_t victim = INVALID;
+      bool victim_dirty = false;
+      bool from_free = false;
+      uint32_t ovf = INVALID;
+    };
+    std::vector<Plan> plans;
+    plans.reserve(miss.size());
     std::vector<IoOp> writes, reads;
-    std::vector<std::pair<uint32_t, uint32_t>> placed;  // (cold, global page)
-    placed.reserve(miss.size());
+    size_t free_idx = ls.free_hot.size();
+    uint32_t lru_cur = ls.head;
+    uint32_t ovf_next = ovf_used_;
     bool short_of_room = false;
     for (uint32_t c : miss) {
-      uint32_t h = INVALID;
-      if (!ls.free_hot.empty()) {
-        h = ls.free_hot.back();
-        ls.free_hot.pop_back();
-      } else if (ls.head != INVALID && !ls.hot_pin[ls.head]) {
-        h = ls.head;
-        const uint32_t vc = ls.hot_to_cold[h];
-        if (vc != INVALID) {
-          if (ls.hot_dirty[h]) {
-            IoOp w;
-            w.fd = fd_;
-            w.offset = disk_off(s, vc);
-            w.is_write = true;
-            w.iov.push_back({pool_ptr(s, h), page_bytes_});
-            writes.push_back(std::move(w));
-            ls.cold_on_disk[vc] = 1;
-            stats_.pwrite_pages++;
-            stats_.pwrite_bytes += page_bytes_;
-          }
-          ls.cold_to_hot[vc] = INVALID;
-          stats_.evictions++;
-        }
-        lru_unlink(ls, h);
-        ls.hot_to_cold[h] = INVALID;
-        ls.hot_dirty[h] = 0;
-      }
-      uint8_t* dst = nullptr;
-      uint32_t gpage = INVALID;
-      if (h != INVALID) {
-        ls.cold_to_hot[c] = h;
-        ls.hot_to_cold[h] = c;
-        ls.hot_dirty[h] = mark_dirty ? 1 : 0;
-        lru_push_tail(ls, h);
-        ls.hot_pin[h] = 1;
-        ls.pinned.push_back(h);
-        dst = pool_ptr(s, h);
-        gpage = global_of(s, h);
-      } else if (allow_overflow && !mark_dirty && ovf_used_ < ovf_) {
-        const uint32_t o = ovf_used_++;
-        ovf_stamp_[c] = ovf_epoch_;
-        ovf_slot_[c] = o;
-        dst = ovf_ptr(o);
-        gpage = n_layers_ * pool_ + o;
-        stats_.overflow++;
-        stats_.overflow_peak = std::max(stats_.overflow_peak, ovf_used_);
+      Plan p;
+      p.cold = c;
+      if (free_idx > 0) {
+        p.h = ls.free_hot[--free_idx];
+        p.from_free = true;
+      } else if (lru_cur != INVALID && !ls.hot_pin[lru_cur]) {
+        p.h = lru_cur;
+        lru_cur = ls.next[lru_cur];
+        p.victim = ls.hot_to_cold[p.h];
+        p.victim_dirty = (p.victim != INVALID) && (ls.hot_dirty[p.h] != 0);
+      } else if (allow_overflow && !mark_dirty && ovf_next < ovf_) {
+        p.ovf = ovf_next++;
       } else {
         short_of_room = true;
         continue;
       }
-      stats_.misses++;
-      placed.push_back({c, gpage});
+      if (p.victim_dirty) {
+        IoOp w;
+        w.fd = fd_;
+        w.offset = disk_off(s, p.victim);
+        w.is_write = true;
+        w.iov.push_back({pool_ptr(s, p.h), page_bytes_});
+        writes.push_back(std::move(w));
+      }
       if (ls.cold_on_disk[c]) {
+        uint8_t* dst = (p.h != INVALID) ? pool_ptr(s, p.h) : ovf_ptr(p.ovf);
         IoOp r;
         r.fd = fd_;
         r.offset = disk_off(s, c);
         r.is_write = false;
         r.iov.push_back({dst, page_bytes_});
         reads.push_back(std::move(r));
+      }
+      plans.push_back(p);
+    }
+    if (short_of_room && (mark_dirty || allow_overflow)) return false;
+    coalesce(reads);
+    // 3) write dirty victims back BEFORE their pages are refilled, then read the misses. The lock stays held:
+    // a prefix-cache thread must not see a mapping whose bytes are still in flight (radix-shared pages).
+    // Residency metadata is committed only after I/O succeeds so a failure never leaves stale mappings.
+    if (!writes.empty() && !run_io(writes)) return false;
+    for (const Plan& p : plans) {
+      if (p.victim_dirty) {
+        ls.cold_on_disk[p.victim] = 1;
+        ls.hot_dirty[p.h] = 0;
+        stats_.pwrite_pages++;
+        stats_.pwrite_bytes += page_bytes_;
+      }
+    }
+    if (!reads.empty() && !run_io(reads)) {
+      // Reads may have partially overwritten target pool slots; evict targeted victims (dirty victims are
+      // already persisted above) and return their slots to free_hot without mapping any failed misses.
+      for (const Plan& p : plans) {
+        if (p.h != INVALID && !p.from_free) {
+          if (p.victim != INVALID) {
+            ls.cold_to_hot[p.victim] = INVALID;
+            stats_.evictions++;
+          }
+          lru_unlink(ls, p.h);
+          ls.hot_to_cold[p.h] = INVALID;
+          ls.hot_dirty[p.h] = 0;
+          ls.free_hot.push_back(p.h);
+        }
+      }
+      return false;
+    }
+    // 4) I/O succeeded: commit residency metadata and stats.
+    ls.free_hot.resize(free_idx);
+    ovf_used_ = ovf_next;
+    stats_.pread_ops += reads.size();
+    for (const Plan& p : plans) {
+      if (p.h != INVALID) {
+        if (!p.from_free) {
+          if (p.victim != INVALID) {
+            ls.cold_to_hot[p.victim] = INVALID;
+            stats_.evictions++;
+          }
+          lru_unlink(ls, p.h);
+          ls.hot_to_cold[p.h] = INVALID;
+          ls.hot_dirty[p.h] = 0;
+        }
+        ls.cold_to_hot[p.cold] = p.h;
+        ls.hot_to_cold[p.h] = p.cold;
+        ls.hot_dirty[p.h] = mark_dirty ? 1 : 0;
+        lru_push_tail(ls, p.h);
+        ls.hot_pin[p.h] = 1;
+        ls.pinned.push_back(p.h);
+        if (ovf_layer_ == s && ovf_stamp_[p.cold] == ovf_epoch_) ovf_stamp_[p.cold] = 0;
+      } else {
+        ovf_stamp_[p.cold] = ovf_epoch_;
+        ovf_slot_[p.cold] = p.ovf;
+        stats_.overflow++;
+        stats_.overflow_peak = std::max(stats_.overflow_peak, ovf_used_);
+      }
+      stats_.misses++;
+      if (ls.cold_on_disk[p.cold]) {
         stats_.pread_pages++;
         stats_.pread_bytes += page_bytes_;
       }
     }
-    coalesce(reads);
-    stats_.pread_ops += reads.size();
-    // 3) write dirty victims back BEFORE their pages are refilled, then read the misses. The lock stays held:
-    // a prefix-cache thread must not see a mapping whose bytes are still in flight (radix-shared pages).
-    if (!writes.empty() && !run_io(writes)) return false;
-    if (!reads.empty() && !run_io(reads)) return false;
     for (size_t i = 0; i < n; i++) {
       if (out[i] != INVALID) continue;
       const uint32_t c = colds[i];
       const uint32_t h = ls.cold_to_hot[c];
       if (h != INVALID) out[i] = global_of(s, h);
-      else if (allow_overflow && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_) out[i] = n_layers_ * pool_ + ovf_slot_[c];
+      else if (allow_overflow && !mark_dirty && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_)
+        out[i] = n_layers_ * pool_ + ovf_slot_[c];
     }
-    return !short_of_room || !mark_dirty;
+    return true;
   }
 
   // Lossless block read for SSD prefix-cache snapshots (from the arena if resident, else from the backing file).

@@ -11,7 +11,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import JsonSchemaDFA, VocabMasker, parse_response_format, schema_system_hint, validate_json_schema
+from json_schema_dfa import JsonSchemaDFA, VocabMasker, pack_u32_ids, parse_response_format, schema_system_hint, validate_json_schema
 from responses_compat import register_responses_routes
 
 # Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
@@ -1066,10 +1066,13 @@ class EngineProc:
     def send_mask(self, rid, allowed_ids):
         """Send an OPMK allowed-token-ID list for a constrained-decoding request."""
         n = len(allowed_ids)
-        pkt = struct.pack("<III", 0x4B4D504F, rid, n) + (struct.pack(f"<{n}I", *allowed_ids) if n else b"")
+        hdr = struct.pack("<III", 0x4B4D504F, rid, n)
+        payload = pack_u32_ids(allowed_ids) if n else b""
         try:
             with self.write_lock:
-                self.engine.stdin.write(pkt)
+                self.engine.stdin.write(hdr)
+                if payload:
+                    self.engine.stdin.write(payload)
                 self.engine.stdin.flush()
         except (OSError, ValueError):
             pass
@@ -1089,16 +1092,18 @@ class EngineProc:
 
     def send_spec_masks(self, rid, masks):
         """Send an OPSM speculative verify allowed-token mask batch."""
-        parts = [struct.pack("<III", 0x4D53504F, rid, len(masks))]
+        hdr = struct.pack("<III", 0x4D53504F, rid, len(masks))
+        chunks = []
         for m in masks:
             n = len(m)
-            parts.append(struct.pack("<I", n))
+            chunks.append(struct.pack("<I", n))
             if n:
-                parts.append(struct.pack(f"<{n}I", *m))
-        pkt = b"".join(parts)
+                chunks.append(pack_u32_ids(m))
         try:
             with self.write_lock:
-                self.engine.stdin.write(pkt)
+                self.engine.stdin.write(hdr)
+                for c in chunks:
+                    self.engine.stdin.write(c)
                 self.engine.stdin.flush()
         except (OSError, ValueError):
             pass
@@ -1129,14 +1134,23 @@ class EngineProc:
             cb(self._resumed_stats(rec, dict(reused=0, prompt=0, generated=0, rounds=0, accepted=0,
                                              length=False, prefill_ms=0.0, wall_ms=0.0)))
             return
-        self._send_cancel(rid)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.run_in_executor(None, self._send_cancel, rid)
+        else:
+            self._send_cancel(rid)
 
     def _send_cancel(self, rid):
         try:
             with self.write_lock:
-                self.engine.stdin.write(struct.pack("<II", 0x5843504F, rid))
-                self.engine.stdin.flush()
-        except (OSError, ValueError):
+                eng = self.engine
+                if eng is not None and eng.stdin is not None:
+                    eng.stdin.write(struct.pack("<II", 0x5843504F, rid))
+                    eng.stdin.flush()
+        except (OSError, ValueError, AttributeError):
             pass
 
 
@@ -1817,6 +1831,16 @@ async def get_vocab_masker_async(tok) -> VocabMasker:
     return await asyncio.to_thread(get_vocab_masker, tok)
 
 
+def _advance_think(buf: str, piece: str, close: str) -> tuple[bool, str, str]:
+    """Scan `buf + piece` for `close`, retaining at most `len(close) - 1` trailing chars."""
+    window = buf + piece
+    pos = window.find(close)
+    if pos >= 0:
+        return True, "", window[pos + len(close):]
+    keep = len(close) - 1
+    return False, (window[-keep:] if keep else ""), ""
+
+
 class ConstrainedDriver:
     """Drives OPMK token-level JSON-schema masks and OPFF jump-forward spans off the demux thread.
 
@@ -1905,12 +1929,9 @@ class ConstrainedDriver:
             return
         piece = self.tok.decode([tok_id], skip_special_tokens=False)
         if self.in_think:
-            self._think_buf += piece
-            if self.think_close in self._think_buf:
-                idx = self._think_buf.find(self.think_close) + len(self.think_close)
-                tail = self._think_buf[idx:]
+            closed, self._think_buf, tail = _advance_think(self._think_buf, piece, self.think_close)
+            if closed:
                 self.in_think = False
-                self._think_buf = ""
                 if tail:
                     self.dfa.feed(tail)
                 if not skip_send:
@@ -1937,12 +1958,9 @@ class ConstrainedDriver:
                 break
             piece = self.tok.decode([tid], skip_special_tokens=False)
             if c_think:
-                c_buf += piece
-                if self.think_close in c_buf:
-                    idx = c_buf.find(self.think_close) + len(self.think_close)
-                    tail = c_buf[idx:]
+                closed, c_buf, tail = _advance_think(c_buf, piece, self.think_close)
+                if closed:
                     c_think = False
-                    c_buf = ""
                     if tail and not c_dfa.feed(tail):
                         break
                 else:

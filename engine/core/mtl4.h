@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <map>
 #include <string>
@@ -303,43 +304,49 @@ struct Mtl4Runtime {
   // cb.error), so every commit carries one. Each commit needs its own MTL4CommitOptions: a reused options object
   // calls its handlers for the first commit only (measured 2026-12-02, macOS 27.0.1: 20 commits, 1 call; fresh
   // options, 20 calls), which is how v2026.12.01's pre-allocated options went silent after the first command
-  // buffer. The handler blocks are built once (fb_fast_handler, fb_timed_handler). On the default path
-  // (fb_level == 0) the handler sets an atomic error flag on failure and counts the call; no mutex or fb_cv wait.
-  // When DANKATTN_MTL4_FB=1/2 is set, the timed handler collects GPU start/end/busy timing and logs slow or all
-  // groups.
+  // buffer. On the default path (fb_level == 0) each commit's feedback block captures a shared_ptr<FbState>
+  // and its commit sequence number, setting an atomic error flag on failure and recording its completed seq;
+  // no mutex or cv wait. When DANKATTN_MTL4_FB=1/2 is set, the timed handler collects GPU start/end/busy timing
+  // and logs slow or all groups.
   struct FbGroup {
     double t_commit0 = 0, s0 = 1e300, e1 = 0, busy = 0, cmax = 0;
     double call0 = 0, returned0 = 0;
     int sent = 0, got = 0;
     NSError* err = nil;
   };
+  // Shared across Mtl4Runtime and every in-flight Metal commit feedback block so a late callback after
+  // ~Mtl4Runtime() can never touch freed memory.
+  static constexpr uint32_t FB_RING = 256;
+  struct FbState {
+    FbGroup g;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> has_err{false};
+    std::atomic<uint64_t> sent_n{0}, done_n{0};
+    std::atomic<uint64_t> completed_seq[FB_RING]{};
+    // GPU span of the current step from commit feedback (GPUStartTime/GPUEndTime of every command buffer it
+    // committed). The heap timestamps at indices 0/1 are not ordered after the step's concurrent dispatches, so
+    // on a long step (prefill) the end mark can land well before the last kernel finishes (measured 2026-12-04:
+    // 231-1014 ms for the same 8K prefill whose legacy-queue span is a steady ~1,095 ms). Reset in begin().
+    std::atomic<double> step_s0{1e300}, step_e1{0.0};
+    NSError* err = nil;
+    static void atomic_min(std::atomic<double>& a, double v) {
+      double c = a.load(std::memory_order_relaxed);
+      while (v < c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+    }
+    static void atomic_max(std::atomic<double>& a, double v) {
+      double c = a.load(std::memory_order_relaxed);
+      while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
+    }
+    static void atomic_max_u64(std::atomic<uint64_t>& a, uint64_t v) {
+      uint64_t c = a.load(std::memory_order_relaxed);
+      while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+  };
   int fb_level = 0;
   const char* fb_tag = "mtl4";
   uint64_t fb_id = 0;
-  FbGroup fb_g;
-  std::mutex fb_mu;
-  std::condition_variable fb_cv;
-  std::atomic<bool> fb_has_err{false};
-  // Fast path: the feedback handler runs on a Metal callback thread, and nothing orders it before the host sees
-  // ev signaled. Checking fb_has_err right after the event wait could miss a failed command buffer for one step,
-  // so its logits were sampled and streamed before the engine stopped. Every fast commit is counted (fb_sent_n)
-  // and every handler call too (fb_done_n); waits for an event also wait for the commits made before it.
-  std::atomic<uint64_t> fb_sent_n{0}, fb_done_n{0};
-  // GPU span of the current step from commit feedback (GPUStartTime/GPUEndTime of every command buffer it
-  // committed). The heap timestamps at indices 0/1 are not ordered after the step's concurrent dispatches, so
-  // on a long step (prefill) the end mark can land well before the last kernel finishes (measured 2026-12-04:
-  // 231-1014 ms for the same 8K prefill whose legacy-queue span is a steady ~1,095 ms). Reset in begin().
-  std::atomic<double> fb_step_s0{1e300}, fb_step_e1{0.0};
-  static void atomic_min(std::atomic<double>& a, double v) {
-    double c = a.load(std::memory_order_relaxed);
-    while (v < c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
-  }
-  static void atomic_max(std::atomic<double>& a, double v) {
-    double c = a.load(std::memory_order_relaxed);
-    while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {}
-  }
-  NSError* fb_err = nil;
-  void (^fb_fast_handler)(id<MTL4CommitFeedback>) = nil;
+  std::shared_ptr<FbState> fb_ = std::make_shared<FbState>();
   void (^fb_timed_handler)(id<MTL4CommitFeedback>) = nil;
   MTL4CommitOptions* fb_options(void (^h)(id<MTL4CommitFeedback>)) {
     MTL4CommitOptions* o = [MTL4CommitOptions new];
@@ -348,61 +355,103 @@ struct Mtl4Runtime {
   }
 
   ~Mtl4Runtime() {
-    if (enabled) wait_pending();
+    if (!enabled) return;
+    if (pending_async) wait_pending();
+    wait_copies();
+    if (ev && ev_val > 0 && ev.signaledValue < ev_val) {
+      const double t0 = dankattn::host_now();
+      while (ev.signaledValue < ev_val && !fb_->has_err.load(std::memory_order_acquire)) {
+        if (dankattn::host_now() - t0 > 10.0) break;
+        [ev waitUntilSignaledValue:ev_val timeoutMS:100];
+      }
+    }
+    if (fb_level == 0) {
+      fb_wait_reported(fb_->sent_n.load(std::memory_order_acquire), /*die_on_err=*/false);
+    } else {
+      std::unique_lock<std::mutex> lk(fb_->mu);
+      if (fb_->g.sent > fb_->g.got) {
+        fb_->cv.wait_for(lk, std::chrono::seconds(10), [&] { return fb_->g.got >= fb_->g.sent; });
+      }
+    }
   }
 
   void check_fb_error() {
-    if (!fb_has_err.load(std::memory_order_acquire)) return;
+    if (!fb_->has_err.load(std::memory_order_acquire)) return;
     NSError* err = nil;
     {
-      std::lock_guard<std::mutex> lk(fb_mu);
-      err = fb_err;
-      fb_err = nil;
-      fb_has_err.store(false, std::memory_order_release);
+      std::lock_guard<std::mutex> lk(fb_->mu);
+      err = fb_->err;
+      fb_->err = nil;
+      fb_->has_err.store(false, std::memory_order_release);
     }
     if (err) mtl::die((std::string(fb_tag) + ": MTL4 command buffer failed").c_str(), err);
   }
   // Fast path: wait until the first `upto` fast commits have reported (their command buffers already finished:
   // the caller waited for an event signaled after them), then check the error flag.
-  uint64_t fb_skew = 0;  // handler calls given up on after a 10 s timeout (host thread only), so it is paid once
-  void fb_wait_reported(uint64_t upto) {
+  uint64_t fb_acked_seq = 0;  // highest fast-path seq already reported or timed out (host thread only)
+  void fb_wait_reported(uint64_t upto, bool die_on_err = true) {
     if (fb_level != 0) return;  // the timed path waits for its feedback in fb_finish
-    if (fb_done_n.load(std::memory_order_acquire) + fb_skew < upto) {
+    auto advance = [&]() {
+      while (fb_acked_seq < upto) {
+        const uint64_t next = fb_acked_seq + 1u;
+        if (fb_->completed_seq[next & (FB_RING - 1u)].load(std::memory_order_acquire) < next) break;
+        fb_acked_seq = next;
+      }
+    };
+    advance();
+    if (fb_acked_seq < upto) {
       const double t0 = dankattn::host_now();
-      while (fb_done_n.load(std::memory_order_acquire) + fb_skew < upto) {
+      while (fb_acked_seq < upto) {
         if (dankattn::host_now() - t0 > 10.0) {
-          const uint64_t done = fb_done_n.load(std::memory_order_acquire) + fb_skew;
           fprintf(stderr, "%s: MTL4 commit feedback missing after 10 s (%llu of %llu)\n", fb_tag,
-                  (unsigned long long)done, (unsigned long long)upto);
-          if (done < upto) fb_skew += upto - done;
+                  (unsigned long long)fb_acked_seq, (unsigned long long)upto);
+          // Give up only on the timed-out range <= upto; late callbacks for those seqs record their own
+          // seq and can never prematurely satisfy a future commit seq > upto.
+          fb_acked_seq = upto;
           break;
         }
         std::this_thread::yield();
+        advance();
       }
     }
-    check_fb_error();
+    if (die_on_err) check_fb_error();
   }
   void fb_commit(id<MTL4CommandBuffer> cb) {
     id<MTL4CommandBuffer> one[1] = {cb};
     if (fb_level == 0) {
-      fb_sent_n.fetch_add(1, std::memory_order_relaxed);
-      [q4 commit:one count:1 options:fb_options(fb_fast_handler)];
+      const uint64_t seq = fb_->sent_n.fetch_add(1, std::memory_order_relaxed) + 1u;
+      std::shared_ptr<FbState> st = fb_;
+      [q4 commit:one count:1 options:fb_options(^(id<MTL4CommitFeedback> f) {
+        const double gs = f.GPUStartTime, ge = f.GPUEndTime;
+        if (gs > 0 && ge >= gs) {
+          FbState::atomic_min(st->step_s0, gs);
+          FbState::atomic_max(st->step_e1, ge);
+        }
+        if (f.error) {
+          std::lock_guard<std::mutex> lk(st->mu);
+          if (!st->err) st->err = f.error;
+          st->has_err.store(true, std::memory_order_release);
+        }
+        // after the error flag: a waiter that sees this seq also sees the flag
+        FbState::atomic_max_u64(st->completed_seq[seq & (FB_RING - 1u)], seq);
+        st->done_n.fetch_add(1, std::memory_order_release);
+      })];
       return;
     }
     bool first;
     {
-      std::lock_guard<std::mutex> lk(fb_mu);
-      first = fb_g.sent++ == 0;
-      if (first) fb_g.t_commit0 = dankattn::host_now();
+      std::lock_guard<std::mutex> lk(fb_->mu);
+      first = fb_->g.sent++ == 0;
+      if (first) fb_->g.t_commit0 = dankattn::host_now();
     }
     MTL4CommitOptions* opts = fb_options(fb_timed_handler);
     const double call = first ? dankattn::host_now() : 0;
     [q4 commit:one count:1 options:opts];
     if (first) {
       const double returned = dankattn::host_now();
-      std::lock_guard<std::mutex> lk(fb_mu);
-      fb_g.call0 = call;
-      fb_g.returned0 = returned;
+      std::lock_guard<std::mutex> lk(fb_->mu);
+      fb_->g.call0 = call;
+      fb_->g.returned0 = returned;
     }
   }
   // Wait for feedback when timed logging is enabled; on the default fast path only check the atomic error flag.
@@ -411,10 +460,10 @@ struct Mtl4Runtime {
       check_fb_error();
       return;
     }
-    std::unique_lock<std::mutex> lk(fb_mu);
-    FbGroup& g = fb_g;
+    std::unique_lock<std::mutex> lk(fb_->mu);
+    FbGroup& g = fb_->g;
     if (g.sent == 0) return;
-    if (!fb_cv.wait_for(lk, std::chrono::seconds(10), [&] { return g.got >= g.sent; }))
+    if (!fb_->cv.wait_for(lk, std::chrono::seconds(10), [&] { return g.got >= g.sent; }))
       fprintf(stderr, "%s: MTL4 commit feedback missing after 10 s (%d of %d)\n", fb_tag, g.got, g.sent);
     fb_id++;
     const double queue = (g.s0 - g.t_commit0) * 1e3, span = (g.e1 - g.s0) * 1e3;
@@ -465,39 +514,25 @@ struct Mtl4Runtime {
     gpu_ev = [dev newEvent];
     if (!gpu_ev) mtl::die("MTL4 newEvent failed");
 
-    Mtl4Runtime* self_ = this;
-    fb_fast_handler = ^(id<MTL4CommitFeedback> f) {
-      const double gs = f.GPUStartTime, ge = f.GPUEndTime;
-      if (gs > 0 && ge >= gs) {
-        atomic_min(self_->fb_step_s0, gs);
-        atomic_max(self_->fb_step_e1, ge);
-      }
-      if (f.error) {
-        std::lock_guard<std::mutex> lk(self_->fb_mu);
-        if (!self_->fb_err) self_->fb_err = f.error;
-        self_->fb_has_err.store(true, std::memory_order_release);
-      }
-      // after the error flag: a waiter that sees this count also sees the flag
-      self_->fb_done_n.fetch_add(1, std::memory_order_release);
-    };
+    std::shared_ptr<FbState> st = fb_;
     fb_timed_handler = ^(id<MTL4CommitFeedback> f) {
-      std::lock_guard<std::mutex> lk(self_->fb_mu);
-      FbGroup& g = self_->fb_g;
+      std::lock_guard<std::mutex> lk(st->mu);
+      FbGroup& g = st->g;
       const double s = f.GPUStartTime, e = f.GPUEndTime;
       if (s > 0 && e >= s) {
-        atomic_min(self_->fb_step_s0, s);
-        atomic_max(self_->fb_step_e1, e);
+        FbState::atomic_min(st->step_s0, s);
+        FbState::atomic_max(st->step_e1, e);
       }
       if (s > 0 && s < g.s0) g.s0 = s;
       if (e > g.e1) g.e1 = e;
       if (s > 0 && e > s) { g.busy += e - s; if (e - s > g.cmax) g.cmax = e - s; }
       if (f.error && !g.err) {
         g.err = f.error;
-        self_->fb_err = f.error;
-        self_->fb_has_err.store(true, std::memory_order_release);
+        st->err = f.error;
+        st->has_err.store(true, std::memory_order_release);
       }
       g.got++;
-      self_->fb_cv.notify_all();
+      st->cv.notify_all();
     };
 
     NSError* err = nil;
@@ -637,7 +672,7 @@ struct Mtl4Runtime {
     // step (2026-12-10). Keeps one CPU core busy while waiting. DANKATTN_SPIN_WAIT=0 sleeps as before.
     static const bool spin = !(getenv("DANKATTN_SPIN_WAIT") && atoi(getenv("DANKATTN_SPIN_WAIT")) == 0);
     if (spin)
-      while (ev.signaledValue < target && !fb_has_err.load(std::memory_order_acquire)) {
+      while (ev.signaledValue < target && !fb_->has_err.load(std::memory_order_acquire)) {
 #if defined(__arm64__)
         __asm__ __volatile__("yield");
 #endif
@@ -701,8 +736,8 @@ struct Mtl4Runtime {
     n_flush = 0;
     sl.max_used_cb = 0;
     ts_step_active = (record_ts || prof) && ts_heap != nil && ts_ms_per_tick > 0.0;
-    fb_step_s0.store(1e300, std::memory_order_relaxed);
-    fb_step_e1.store(0.0, std::memory_order_relaxed);
+    fb_->step_s0.store(1e300, std::memory_order_relaxed);
+    fb_->step_e1.store(0.0, std::memory_order_relaxed);
     prof_active = prof && ts_step_active;
     prof_open = false;
     prof_mark_started = false;
@@ -924,7 +959,7 @@ struct Mtl4Runtime {
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
     sl.pending_ev = target;
-    sl.fb_upto = fb_sent_n.load(std::memory_order_relaxed);
+    sl.fb_upto = fb_->sent_n.load(std::memory_order_relaxed);
     pending_async = true;
     cur_slot = (cur_slot + 1u) % SLOTS;
   }
@@ -969,7 +1004,7 @@ struct Mtl4Runtime {
     cur_enc = nil;
     [sl.cbs[cb_idx] endCommandBuffer];
     fb_commit(sl.cbs[cb_idx]);
-    out_fb_upto = fb_sent_n.load(std::memory_order_relaxed);
+    out_fb_upto = fb_->sent_n.load(std::memory_order_relaxed);
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
     return target;
@@ -1000,7 +1035,7 @@ struct Mtl4Runtime {
       }
     }
     if (tot_ms <= 0.0) {
-      const double fs0 = fb_step_s0.load(std::memory_order_acquire), fe1 = fb_step_e1.load(std::memory_order_acquire);
+      const double fs0 = fb_->step_s0.load(std::memory_order_acquire), fe1 = fb_->step_e1.load(std::memory_order_acquire);
       if (fs0 < 1e299 && fe1 >= fs0) tot_ms = (fe1 - fs0) * 1e3;
     }
     if (out_tot_ms) *out_tot_ms = tot_ms;
@@ -1016,7 +1051,7 @@ struct Mtl4Runtime {
     cur_enc = nil;
     [sl.cbs[cb_idx] endCommandBuffer];
     fb_commit(sl.cbs[cb_idx]);
-    const uint64_t upto = fb_sent_n.load(std::memory_order_relaxed);
+    const uint64_t upto = fb_->sent_n.load(std::memory_order_relaxed);
     const uint64_t target = ++ev_val;
     [q4 signalEvent:ev value:target];
     wait_event(target);
@@ -1025,7 +1060,7 @@ struct Mtl4Runtime {
     pending_async = false;
     fb_finish(fb_level > 0 ? dankattn::host_now() : 0.0);
     // every commit of this step has reported (fb_wait_reported / fb_finish above): its feedback span is complete
-    const double fs0 = fb_step_s0.load(std::memory_order_acquire), fe1 = fb_step_e1.load(std::memory_order_acquire);
+    const double fs0 = fb_->step_s0.load(std::memory_order_acquire), fe1 = fb_->step_e1.load(std::memory_order_acquire);
     static const bool heap_ts = getenv("DANKATTN_MTL4_HEAP_TS") != nullptr;  // old heap-timestamp reading, for A/B
     if (out_gpu_ms && !heap_ts && fs0 < 1e299 && fe1 >= fs0) {
       *out_gpu_ms = (fe1 - fs0) * 1e3;

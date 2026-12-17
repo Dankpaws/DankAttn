@@ -62,4 +62,21 @@ constexpr Slice slice(uint32_t pos, uint32_t total, uint32_t limit, uint32_t mp,
   const uint32_t rows = left <= step || left < 128 ? left : std::min(step, (left - 64u) / 32u * 32u);
   return {rows, pos + left - std::max(start, pos - pos % mp)};
 }
+
+// Rewind mtp_pos after a speculative verify round. DFlash2 uses its own
+// context ring and never writes the MTP KV cache, so mtp_pos must stay untouched.
+// Returns false on underflow; otherwise updates mtp_pos and keep_out.
+constexpr bool rewind_mtp_pos(bool has_df2, uint32_t& mtp_pos, uint32_t appended, uint32_t accepted,
+                              uint32_t jd, uint32_t& keep_out) {
+  if (has_df2) {
+    keep_out = 0;
+    return true;
+  }
+  const uint32_t keep = std::min(std::min(accepted, appended), jd);
+  const uint32_t drop = appended - keep;
+  if (drop > mtp_pos) return false;
+  mtp_pos -= drop;
+  keep_out = keep;
+  return true;
+}
 }  // namespace dankattn::qwen_pf

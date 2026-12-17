@@ -203,6 +203,9 @@ struct Model {
   Raw v_patch_b, v_pos_embed, v_merge_norm, v_merge_fc1_b, v_merge_fc2_b, v_merge_nl;
   std::vector<VLayer> VL;
   id<MTLBuffer> vis_idx_b = nil;
+  id<MTLBuffer> vis_tmp_buf = nil;
+  id<MTLBuffer> alloc_vis_buf(const float* embeds, uint32_t n_vis);
+  void free_vis_buf(__strong id<MTLBuffer>& buf);
   // Encode one image/video (pixels_bf16: [T*h*w, 3*ps*ps]) -> float32 [T*(h/2)*(w/2+1), H].
   std::vector<float> encode_vision(const uint16_t* pixels_bf16, uint32_t T, uint32_t h, uint32_t w,
                                    double* gpu_ms = nullptr);
@@ -302,7 +305,8 @@ struct Model {
                              const float* vis_embeds = nullptr, uint32_t n_vis = 0,
                              const int32_t* vis_idx = nullptr,
                              const Pos3D* pos3d_in = nullptr,
-                             bool need_head = true, bool async_ok = false);
+                             bool need_head = true, bool async_ok = false,
+                             id<MTLBuffer> vis_buf_in = nil);
   // Multi-lane batched decode / joint-verify step (total rows across batches <= MAXM).
   // Each batch appends toks to its slot's history/pos and returns one sampled/argmax token per row.
   struct LaneBatch {
@@ -316,8 +320,10 @@ struct Model {
                                    std::vector<float>* logits_out = nullptr);
   void reset() {
     if (mtl4.enabled) mtl4.wait_pending();
-    if (anchor_job.valid()) anchor_job.wait();
-    if (anchor_lanes_job.valid()) anchor_lanes_job.wait();
+    if (pf_job.valid()) { pf_job.wait(); pf_job = {}; }
+    if (anchor_job.valid()) { anchor_job.wait(); anchor_job = {}; }
+    if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_job = {}; }
+    pf_toks.clear();
     anchor_p0 = ~size_t(0);
     anchor_lanes_meta.clear();
     pos = 0; history.clear(); pos3d.clear(); mrope_delta = 0; drop_all_ckpts(); ring_floor = 0;

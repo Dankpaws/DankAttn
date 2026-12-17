@@ -14,9 +14,51 @@ Provides:
 """
 from __future__ import annotations
 
+import array
 import json
+import struct
+import sys
 from dataclasses import dataclass, field
 from typing import Any
+
+_U32_NATIVE_LE = sys.byteorder == "little" and array.array("I").itemsize == 4
+
+
+class _MaskIds(list):
+    """list[int] carrying a lazily packed little-endian uint32 wire payload."""
+
+    __slots__ = ("_u32_bytes",)
+
+    def __init__(self, iterable=()):
+        super().__init__(iterable)
+        self._u32_bytes: bytes | None = None
+
+
+def pack_u32_ids(ids) -> bytes:
+    """Pack uint32 token IDs into little-endian wire bytes, reusing cached bytes on _MaskIds."""
+    if isinstance(ids, _MaskIds):
+        b = ids._u32_bytes
+        if b is not None:
+            return b
+        n = len(ids)
+        if not n:
+            b = b""
+        elif n == 1:
+            b = struct.pack("<I", ids[0])
+        elif _U32_NATIVE_LE:
+            b = array.array("I", ids).tobytes()
+        else:
+            b = struct.pack(f"<{n}I", *ids)
+        ids._u32_bytes = b
+        return b
+    n = len(ids)
+    if not n:
+        return b""
+    if n == 1:
+        return struct.pack("<I", ids[0])
+    if _U32_NATIVE_LE:
+        return array.array("I", ids).tobytes()
+    return struct.pack(f"<{n}I", *ids)
 
 
 def _resolve_ref(schema: dict, root: dict, _depth: int = 0, flatten_all_of: bool = True) -> dict:
@@ -362,8 +404,8 @@ class JsonSchemaDFA:
             if ord(ch) < 0x20 or (0xD800 <= ord(ch) <= 0xDFFF):
                 self.dead = True
                 return False
-            self.str_buf += ch
             if self.str_is_key:
+                self.str_buf += ch
                 top = self.stack[-1]
                 if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=False):
                     self.dead = True
@@ -679,7 +721,7 @@ class VocabMasker:
             cached = cache.get(key)
             if cached is not None:
                 return cached
-        out: list[int] = []
+        out: list[int] = _MaskIds()
         for ch, items in self.by_first.items():
             if not dfa.accepts_token(ch):
                 continue

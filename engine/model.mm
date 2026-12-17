@@ -9,6 +9,7 @@
 #include "core/qwen_plan.h"
 #include "core/qwen_prefill.h"
 #include "core/prefill_rope.h"
+#include "core/spec_coord.h"
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -1133,8 +1134,19 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   iq = share ? share->iq : C.buf(size_t(M) * inh * ihd * 4);
   // Preserve a full-width row for each possible decode/verify row. Prefill
   // reuses the same storage with a stride based on the last live block.
-  const uint32_t requested = uint32_t(std::max(0, dankattn::env_i("DANKATTN_QSA_SLAB_ROWS", 0)));
-  const uint32_t sr = requested ? std::min(M, std::max({MAXM, 16u, requested})) : M;
+  // Default to a 512 MiB ceiling (512 rows at 1M context, full tile <= 128K);
+  // DANKATTN_QSA_SLAB_ROWS=0 restores uncapped full-tile storage.
+  const char* slab_env = getenv("DANKATTN_QSA_SLAB_ROWS");
+  uint32_t sr = M;
+  if (slab_env) {
+    const uint32_t requested = uint32_t(std::max(0, atoi(slab_env)));
+    if (requested) sr = std::min(M, std::max({MAXM, 16u, requested}));
+  } else {
+    const size_t blocks = std::max<size_t>(1, cap / ratio);
+    const size_t cap_words = (512ULL << 20) / sizeof(float);
+    const uint32_t auto_sr = uint32_t((std::min<size_t>(M, (cap_words + blocks - 1) / blocks) + 15u) / 16u * 16u);
+    sr = std::min(M, std::max({MAXM, 16u, auto_sr}));
+  }
   const size_t words = size_t(sr) * (cap / ratio + 1);
   scores = share ? share->scores : C.buf(words * sizeof(float));
   if (scores.length / sizeof(float) < size_t(std::min(M, std::max(MAXM, 16u))) * (cap / ratio))

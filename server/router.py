@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 import signal
@@ -140,20 +141,20 @@ class ModelRouter:
         return self.models.get(mid) if mid else None
 
     def _stop_active_sync(self):
-        if self.proc is None:
-            self.active_id = None
-            return
-        try:
-            self.proc.send_signal(signal.SIGTERM)
-            self.proc.wait(timeout=10)
-        except Exception:
-            try:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
+        proc = self.proc
         self.proc = None
         self.active_id = None
+        if proc is None:
+            return
+        try:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
 
     def _wait_ready_sync(self, port: int, timeout_s: float = 90.0) -> bool:
         deadline = time.monotonic() + timeout_s
@@ -217,7 +218,14 @@ def discover_models(models_dir: str, config_path: str | None) -> list[dict]:
 
 
 def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) -> FastAPI:
-    app = FastAPI()
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(router._stop_active_sync)
+
+    app = FastAPI(lifespan=lifespan)
     install_security_middleware(app, allow_hosts=allow_hosts, api_key=api_key, max_body_mb=max_body_mb)
 
     @app.get("/health")
@@ -254,20 +262,35 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
             return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=503)
 
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        backend_key = os.environ.get("DANKATTN_API_KEY", "") or api_key
+        if backend_key:
+            headers["Authorization"] = f"Bearer {backend_key}"
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}{path}", data=raw,
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers=headers, method="POST",
         )
         router.inflight += 1
         if body.get("stream"):
+            open_task = asyncio.create_task(asyncio.to_thread(urllib.request.urlopen, req, timeout=600.0))
             try:
-                resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=600.0)
+                resp = await asyncio.shield(open_task)
             except urllib.error.HTTPError as e:
                 router.inflight -= 1
                 return Response(content=e.read(), status_code=e.code, media_type="application/json")
             except Exception as e:
                 router.inflight -= 1
                 return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=502)
+            except BaseException:
+                router.inflight -= 1
+                def _close_abandoned(t):
+                    if not t.cancelled() and t.exception() is None:
+                        try:
+                            t.result().close()
+                        except Exception:
+                            pass
+                open_task.add_done_callback(_close_abandoned)
+                raise
 
             async def _stream():
                 try:

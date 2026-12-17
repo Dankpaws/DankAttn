@@ -260,7 +260,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     } else if (sparse && !dec(M) && attn_mma && attn_pf) {
       static const bool attn_pf4tg = !(getenv("DANKATTN_ATTN_PF4TG") && atoi(getenv("DANKATTN_ATTN_PF4TG")) == 0);
       static const bool attn_pf2 = !(getenv("DANKATTN_ATTN_PF2") && atoi(getenv("DANKATTN_ATTN_PF2")) == 0);
-      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 262140u);
+      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 4194300u);
       const bool use_pf2 = !use_pf4tg && attn_pf2 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512);
       e = rc.op("attn_rows_pf");
       [e setComputePipelineState:(use_pf4tg ? k_attn_rows_pf4_tg : (use_pf2 ? k_attn_rows_pf2 : k_attn_rows_pf))];
@@ -1039,7 +1039,8 @@ void Model::finish_plain_rows() {
 // Trunk forward over M tokens at positions pos.. . mode 0 commits every row; mode 1
 // (verify) leaves recurrent state, conv/PLE history and pos untouched until commit(j).
 std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms,
-                                     std::vector<float>* logits_out, std::map<std::string, double>* profile, Output output) {
+                                     std::vector<float>* logits_out, std::map<std::string, double>* profile, Output output,
+                                     bool save_h_tgt, bool commit_df2) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: invalid row count for this mode");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
@@ -1085,7 +1086,8 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   begin(rc, profile);
   const bool lp_full0 = lp_full;
   if (logits_out) lp_full = true;  // the caller reads every logit
-  const uint32_t MH = encode_trunk(rc, M, mode, p0, output);
+  const uint32_t MH = encode_trunk(rc, M, mode, p0, output, 0, save_h_tgt);
+  if (commit_df2 && has_df2) encode_df2_commit(rc, M, 0);
   lp_full = lp_full0;
   vis_rows = 0;
   const double ms = finish(rc, profile);
@@ -1228,7 +1230,7 @@ void Model::encode_embed(Rec& rc, uint32_t M) {
 
 // A chained plain step can resume after layer zero with its MoE output already injected.
 uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output,
-                             uint32_t first_layer) {
+                             uint32_t first_layer, bool save_h_tgt) {
   uint32_t pending = 0;
   if (!first_layer) encode_embed(rc, M);
   static const bool early_flush = !(getenv("DANKATTN_EARLY_FLUSH") && atoi(getenv("DANKATTN_EARLY_FLUSH")) == 0);
@@ -1241,31 +1243,37 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output 
     }
   }
   uint32_t MH = M;
+  static const bool pf_skip_htgt = dankattn::env_b("DANKATTN_PF_SKIP_HTGT", true);
+  const bool keep_h_tgt = dec(M) || !pf_skip_htgt || save_h_tgt || want_all;
+  const bool final_df2_tap = !rc.branch_logits && has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0;
+  auto emit_final_df2_tap = [&](id<MTLBuffer> src, bool barrier) {
+    struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
+    id<MTLComputeCommandEncoder> e = rc.op("df2.tap", barrier);
+    [e setComputePipelineState:k_df2_tap_mean];
+    [e setBuffer:src offset:0 atIndex:0];
+    [e setBuffer:df2_taps offset:0 atIndex:1];
+    [e setBytes:&ta length:sizeof ta atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  };
   if (!dec(M)) {
     // prefill: only the last row needs logits. Land the MoE output in h, keep every row's
-    // final streams for the MTP head, then run the mixer and lm_head on the last row.
+    // final streams in h_tgt only when needed (plain MTP / streak chunks), then run the mixer
+    // and lm_head on the last row.
     encode_hc_pre(rc, mix_norm, M, pending, moe_o);
-    copy(rc, h, 0, h_tgt, 0, M, H * HC);
+    if (keep_h_tgt) copy(rc, h, 0, h_tgt, 0, M, H * HC);
     pending = 0;
+    if (!keep_h_tgt && final_df2_tap) emit_final_df2_tap(h, true);
     if (output == Output::PrefillState) MH = 0;
     else if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
-      copy(rc, h_tgt, M - 1, h, 0, 1, H * HC);
+      copy(rc, keep_h_tgt ? h_tgt : h, M - 1, h, 0, 1, H * HC);
       MH = 1;
     }
   }
   if (MH) encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
   if (rc.branch_logits) return MH;  // branches save h directly and have no drafter
   if (dec(M)) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
-  if (has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0) {
-    struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
-    id<MTLComputeCommandEncoder> e = rc.op("df2.tap", !dec(M));
-    [e setComputePipelineState:k_df2_tap_mean];
-    [e setBuffer:(!dec(M) ? h_tgt : h) offset:0 atIndex:0];
-    [e setBuffer:df2_taps offset:0 atIndex:1];
-    [e setBytes:&ta length:sizeof ta atIndex:2];
-    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-  }
-  if (output != Output::Tokens) copy(rc, h_tgt, M - 1, h_last_row, 0, 1, H * HC);
+  if (keep_h_tgt && final_df2_tap) emit_final_df2_tap(!dec(M) ? h_tgt : h, !dec(M));
+  if (output != Output::Tokens) copy(rc, keep_h_tgt ? h_tgt : h, M - 1, h_last_row, 0, 1, H * HC);
   return MH;
 }
 
@@ -3175,10 +3183,18 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       }
     }
     double ms;
+    static const bool pf_fuse_df2 = dankattn::env_b("DANKATTN_PF_FUSE_DF2", true);
+    const bool need_h_tgt = with_mtp && !has_df2;
+    // Only elide complete dispatches. Keep the original commit shape
+    // for any slice contributing even one row to the final window.
+    const bool do_df2_commit =
+        with_mtp && has_df2 && !dankattn::qwen_pf::overwrite_ring(remaining, df2_window) && i2 + df2_window >= toks.size();
+    const bool fused_df2 = do_df2_commit && pf_fuse_df2;
     // Every non-final chunk has a known successor, including shifted MTP input.
     // Small decode tiles still need the mixer to materialize the final streams.
     auto out = forward(c, 0, &ms, nullptr, nullptr,
-                       need_last && i2 == toks.size() ? Output::PrefillLast : Output::PrefillState);
+                       need_last && i2 == toks.size() ? Output::PrefillLast : Output::PrefillState,
+                       need_h_tgt, fused_df2);
     if (need_last && i2 == toks.size()) {
       last = out.back();
       last_feed_row = uint32_t(out.size() - 1);
@@ -3186,11 +3202,11 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     if (st) st->prefill_ms += ms;
     if (with_mtp) {
       if (has_df2) {
-        // Only elide complete dispatches. Keep the original commit shape
-        // for any slice contributing even one row to the final window.
-        if (!dankattn::qwen_pf::overwrite_ring(remaining, df2_window) && i2 + df2_window >= toks.size()) {
-          df2_commit(uint32_t(c.size()), 0, &ms);
-          if (st) st->prefill_ms += ms;
+        if (do_df2_commit) {
+          if (!fused_df2) {
+            df2_commit(uint32_t(c.size()), 0, &ms);
+            if (st) st->prefill_ms += ms;
+          }
         } else {
           df2_ctx_pos += uint32_t(c.size());
           df2_valid_len = 0;
@@ -3354,8 +3370,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // the current tail last occurred in the context (Lookup). Where both propose a token and
   // disagree, the source with the higher measured acceptance wins. The verify and commit are
   // unchanged, so the emitted tokens are identical to plain decoding whatever the chain holds.
-  bool first = true;
-  uint32_t a_prev = 0, keep_prev = 0;
+  dankattn::spec::CommitState commit_st;
+  uint32_t keep_prev = 0;
   std::vector<uint32_t> t_acc;
   double acc_rate = 0.7;  // EMA of per-draft acceptance
   const auto loop_t0 = std::chrono::steady_clock::now();
@@ -3400,33 +3416,30 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     lk.cursor_pos = Lookup::NONE;
     lk.cursor_age = 0;
   }
-  bool pending = false;  // a verify is waiting for its commit
   auto is_stop = [&](uint32_t t) { return t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
   auto settle = [&] {    // commit the last verify and feed its accept pairs to the drafter
+    if (!commit_st.take_settle()) return;
     if (has_df2) {
       Rec rs;
       begin(rs, nullptr);
-      encode_commit(rs, a_prev + 1);
-      encode_df2_commit(rs, a_prev + 1, 0);
+      encode_commit(rs, commit_st.a_prev + 1);
+      encode_df2_commit(rs, commit_st.a_prev + 1, 0);
       finish(rs, nullptr);
-      pending = false;
-      first = true;
       return;
     }
-    ensure_kv_cap(size_t(mtp_pos) + t_acc.size(), size_t(pos) + a_prev + 1);
-    commit(a_prev + 1);
-    Rec rs;
-    begin(rs, nullptr);
-    for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
-    encode_mtp(rs, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
-    finish(rs, nullptr);
-    seed = ((const uint32_t*)draft_out.contents)[0];
-    pending = false;
-    first = true;
+    ensure_kv_cap(size_t(mtp_pos) + t_acc.size(), size_t(pos) + commit_st.a_prev + 1);
+    commit(commit_st.a_prev + 1);
+    if (!t_acc.empty()) {
+      Rec rs;
+      begin(rs, nullptr);
+      for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
+      encode_mtp(rs, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
+      finish(rs, nullptr);
+      seed = ((const uint32_t*)draft_out.contents)[0];
+    }
   };
   bool stopped = false;
   static const bool SINGLE_SYNC = !(getenv("DANKATTN_SINGLE_SYNC") && atoi(getenv("DANKATTN_SINGLE_SYNC")) == 0);
-  bool have_draft = false;
   std::vector<uint32_t> pre_d;
   float pre_dprob[16] = {};
   uint32_t pre_K = 0, pre_Keff = 0;
@@ -3439,7 +3452,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       tail.push_back(x);
       const auto bp = lk.plan_burst(tail, max_new - n, SROWS);
       if (bp.fire) {
-        if (pending) settle();
+        if (commit_st.pending) settle();
         const auto& src_buf = lk.buf_of(bp.src);
         std::vector<uint32_t> v{x};
         v.reserve(bp.rows);
@@ -3539,8 +3552,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             st->streak_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
           }
           x = nt;
-          first = true;
-          have_draft = false;
+          commit_st.on_burst_done();
           width = Df2Width{width.mode};
           bool go = true;
           for (uint32_t k = 0; k < a && go; k++) go = cb(v[k + 1]) && ++n < max_new;
@@ -3583,13 +3595,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     bool conf = false, m0ok = false;
     const float* dmg = (const float*)draft_m.contents;
     if (has_df2) {
-      if (have_draft) {
-        have_draft = false;
+      if (commit_st.take_prefetched_draft()) {
         K = std::min<uint32_t>(pre_K, std::max<uint32_t>(1u, EMAX));
         d.assign(pre_d.begin(), pre_d.begin() + K);
         for (uint32_t p = 0; p < K; p++) dprob[p] = pre_dprob[p];
         Keff = std::min<uint32_t>(pre_Keff, K);
-        appended = K - 1;
         if (st) st->drafts_made += K;
       } else {
         K = width.gamma(trained, EMAX);
@@ -3601,10 +3611,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         begin(rc, dprof_n ? &dprof : nullptr);
         // DANKATTN_COMMIT_OVL=0: the trunk replay layers, the drafter's context commit and its five K/V layers serialized again
         static const bool covl = !(getenv("DANKATTN_COMMIT_OVL") && atoi(getenv("DANKATTN_COMMIT_OVL")) == 0);
-        if (!first) {
+        if (commit_st.take_draft_commit()) {
           commit_overlap = covl;
-          encode_commit(rc, a_prev + 1);
-          encode_df2_commit(rc, a_prev + 1, 0);
+          encode_commit(rc, commit_st.a_prev + 1);
+          encode_df2_commit(rc, commit_st.a_prev + 1, 0);
           commit_overlap = false;
         }
         encode_df2_draft(rc, x, K);
@@ -3618,7 +3628,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           for (auto& [ms, k] : v) fprintf(stderr, " %s %.3f", k.c_str(), ms);
           fprintf(stderr, "\n");
         }
-        first = false;
+        commit_st.after_draft();
         const uint32_t* dd = (const uint32_t*)amax_i.contents;
         d.assign(dd, dd + K);
         Keff = K;
@@ -3664,24 +3674,24 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           draft_ms_last = dms;
         }
         if (st) st->draft_ms += dms;
-        appended = K - 1;
         if (st) st->drafts_made += K;
       }
     } else {
       K = std::min<uint32_t>(acc_rate > KTH ? MAXD : KLO, std::max<uint32_t>(1, EMAX));
-      m0ok = !first;  // draft 0's margin is known only when this round's accept call produced it
+      const bool do_commit = commit_st.needs_draft_commit();
+      m0ok = do_commit;  // draft 0's margin is known only when this round's accept call produced it
       // only where the head is unsure (K = KLO): at high acceptance the fixed deep chain is already
       // right and the estimates only cost rows
       conf = CONF_ON && (CONF_ALL || K == KLO);
       // The previous verify wrote accepted rows ahead of pos. Preserve
       // them if the bundled MTP calls cross the allocation boundary.
-      const size_t accepted_end = size_t(pos) + (first ? 0 : a_prev + 1);
-      ensure_kv_cap(size_t(mtp_pos) + (first ? 0 : t_acc.size()) + (K ? K - 1 : 0), accepted_end);
+      const size_t accepted_end = size_t(pos) + (do_commit ? commit_st.a_prev + 1 : 0);
+      ensure_kv_cap(size_t(mtp_pos) + (do_commit ? t_acc.size() : 0) + (K ? K - 1 : 0), accepted_end);
       Rec rc;
       begin(rc, nullptr);
       for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
-      if (!first) {
-        encode_commit(rc, a_prev + 1);
+      if (commit_st.take_draft_commit()) {
+        encode_commit(rc, commit_st.a_prev + 1);
         encode_mtp(rc, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
       } else {
         ((uint32_t*)draft_out.contents)[0] = seed;
@@ -3689,7 +3699,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       for (uint32_t k = 1; k < K; k++) encode_mtp(rc, 1, nullptr, seed_h, 0, int(k + 1), int(k));
       double dms = finish(rc, nullptr);
-      first = false;
+      commit_st.after_draft();
       const uint32_t* dd = (const uint32_t*)draft_out.contents;
       auto pc = [&](uint32_t i) { return conf && (i > 0 || m0ok) ? conf_rate[conf_bin(dmg[i])] : acc_rate; };
       if (conf) {
@@ -3726,17 +3736,21 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     std::vector<uint32_t> xmask;
     bool forced_round = !forced_q.empty();
     if (xh && !forced_round) {
+      auto abort_before_verify = [&] {
+        if (!has_df2) { mtp_pos -= appended; if (appended) mtp_synced = false; }
+        stopped = true;
+      };
       bool ff = false;
-      if (!xh->ctrl(ff, xmask)) { stopped = true; break; }
+      if (!xh->ctrl(ff, xmask)) { abort_before_verify(); break; }
       if (ff) {  // a forced span: emitted now, fed by this and the next verifies, then a mask follows
         bool go = true;
         for (uint32_t t : xmask) {
           forced_q.push_back(t);
           if (!(go = cb(t) && ++n < max_new)) break;
         }
-        if (!go) { stopped = true; break; }
+        if (!go) { abort_before_verify(); break; }
         bool ff2 = false;
-        if (!xh->ctrl(ff2, after_mask) || ff2) { stopped = true; break; }
+        if (!xh->ctrl(ff2, after_mask) || ff2) { abort_before_verify(); break; }
         forced_round = !forced_q.empty();
         xmask.clear();
       }
@@ -3939,9 +3953,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
       lk.on_verify_round(E, a, msrc.data(), mpos.data());
-      pending = false;
-      first = false;
-      a_prev = a;
+      commit_st.on_fused_verify(a);
       x = nt;
       bool go = true;
       for (uint32_t k = 0; k < a && go; k++) go = cb(c[k]) && ++n < max_new;
@@ -4006,7 +4018,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           }
         }
       }
-      have_draft = true;
+      commit_st.mark_prefetched_draft();
       if (on_round_yield && (!has_yield_work || has_yield_work())) on_round_yield();
       if (handoff_now) break;
       continue;
@@ -4026,7 +4038,12 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     bool nt_forced = false;  // exact: nt is a forced token already emitted
     if (xh) {
       std::vector<std::vector<uint32_t>> pm;
-      if (probed && !xh->probe_masks(pm)) { pending = true; a_prev = 0; stopped = true; break; }
+      if (probed && !xh->probe_masks(pm)) {
+        if (!has_df2) { mtp_pos -= appended; t_acc.clear(); mtp_synced = false; }
+        commit_st.mark_pending(0);
+        stopped = true;
+        break;
+      }
       const uint32_t p0 = pos;
       const size_t row_b = size_t(vocab) * 4;
       if (forced_round) {
@@ -4039,9 +4056,25 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           g[a] = xh->sample(logits, size_t(E) * row_b, &after_mask, p0 + 1 + E, E);
         }
       } else {
+        uint32_t n_cand = 1u;
+        while (n_cand <= E && (!xh->constrained || n_cand <= pm.size())) n_cand++;
+        std::vector<uint32_t> g_batch;
+        bool used_batch = false;
+        if (n_cand > 1u) {
+          std::vector<const std::vector<uint32_t>*> allows(n_cand, nullptr);
+          if (xh->constrained) {
+            allows[0] = &xmask;
+            for (uint32_t r = 1u; r < n_cand; r++) allows[r] = (r - 1u < pm.size()) ? &pm[r - 1u] : nullptr;
+          }
+          used_batch = xh->sample_batch(logits, vocab, allows, p0 + 1, n_cand, g_batch);
+        }
         for (uint32_t r = 0;; r++) {
-          const std::vector<uint32_t>* allow = r == 0 ? &xmask : (r - 1 < pm.size() ? &pm[r - 1] : nullptr);
-          g[r] = xh->sample(logits, size_t(r) * row_b, allow, p0 + 1 + r, r);
+          if (used_batch && r < g_batch.size()) {
+            g[r] = g_batch[r];
+          } else {
+            const std::vector<uint32_t>* allow = r == 0 ? &xmask : (r - 1 < pm.size() ? &pm[r - 1] : nullptr);
+            g[r] = xh->sample(logits, size_t(r) * row_b, allow, p0 + 1 + r, r);
+          }
           if (r < E && g[r] == c[r] && (!xh->constrained || r < pm.size()) && !is_stop(g[r])) continue;
           a = r;
           break;
@@ -4167,15 +4200,17 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
     lk.on_verify_round(E, a, msrc.data(), mpos.data());
-    pending = true;
-    // MTP cache: the chained calls appended pairs for d[0..K-2]; keep those that were accepted
-    const uint32_t keep = std::min(std::min(a, appended), jd);
-    mtp_pos -= appended - keep;
-    t_acc.clear();
-    for (uint32_t k = keep; k < a; k++) t_acc.push_back(c[k]);
-    t_acc.push_back(nt);
-    a_prev = a;
-    keep_prev = keep;
+    commit_st.mark_pending(a);
+    if (!has_df2) {
+      // MTP cache: the chained calls appended pairs for d[0..K-2]; keep those that were accepted
+      uint32_t keep = 0;
+      if (!dankattn::qwen_pf::rewind_mtp_pos(false, mtp_pos, appended, a, jd, keep))
+        mtl::die("mtp_pos underflow");
+      t_acc.clear();
+      for (uint32_t k = keep; k < a; k++) t_acc.push_back(c[k]);
+      t_acc.push_back(nt);
+      keep_prev = keep;
+    }
     x = nt;
     bool go = true;
     if (xh) {
@@ -4185,7 +4220,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       if (go && !nt_forced) { xh->lp(a, nt); go = cb(nt) && ++n < max_new; }
       if (!go) break;
       if (on_round_yield && (!has_yield_work || has_yield_work())) {
-        if (pending) settle();
+        if (commit_st.pending) settle();
         on_round_yield();
       }
       if (handoff_now) break;
@@ -4195,14 +4230,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (go) go = cb(nt) && ++n < max_new;
     if (!go) break;
     if (on_round_yield && (!has_yield_work || has_yield_work())) {
-      if (pending) settle();
+      if (commit_st.pending) settle();
       on_round_yield();
     }
     if (handoff_now) break;
   }
   // settle: commit the last verify and feed the accept pairs so the state is consistent
   (void)stopped;
-  if (pending) settle();
+  if (commit_st.pending) settle();
   return n;
 }
 
@@ -4525,8 +4560,10 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       acc[k].clear();
     } else {
       m.spec_level = (K[k] && a == K[k]) ? std::min<uint32_t>(m.spec_level + 1, 3) : 0;
-      const uint32_t appended = K[k] ? K[k] - 1 : 0, keep = std::min(a, appended);
-      m.mtp_pos -= appended - keep;
+      const uint32_t appended = K[k] ? K[k] - 1 : 0;
+      uint32_t keep = 0;
+      if (!dankattn::qwen_pf::rewind_mtp_pos(false, m.mtp_pos, appended, a, appended, keep))
+        mtl::die("mtp_pos underflow");
       acc[k].assign(t.begin() + 1 + keep, t.begin() + 1 + a);
       acc[k].push_back(nt);
       m.acc_src0 = row0[k] + keep;

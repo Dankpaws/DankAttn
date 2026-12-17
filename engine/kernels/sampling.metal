@@ -136,17 +136,19 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
 #ifdef DANK_SAMPLING_STANDALONE
 
 struct DankSampleArgs {
-  uint V;          // valid vocab size
-  uint use_mask;   // 1: apply bitmask[i >> 5] & (1u << (i & 31))
-  uint want_lp;    // 1: compute chosen_lp + top n_top logprobs
-  uint n_top;      // 0..20
-  float temp;      // <= 0: greedy
-  float top_p;     // (0, 1)
-  uint top_k;      // > 0
-  float min_p;     // > 0
-  uint s0, s1;     // seed lo/hi
-  uint pos;        // token position
-  uint selected;   // < V: logprobs for the token already sampled by the model
+  uint V;              // valid vocab size
+  uint use_mask;       // 1: apply bitmask[i >> 5] & (1u << (i & 31))
+  uint want_lp;        // 1: compute chosen_lp + top n_top logprobs
+  uint n_top;          // 0..20
+  float temp;          // <= 0: greedy
+  float top_p;         // (0, 1)
+  uint top_k;          // > 0
+  float min_p;         // > 0
+  uint s0, s1;         // seed lo/hi
+  uint pos;            // token position
+  uint selected;       // < V: logprobs for the token already sampled by the model
+  uint logits_stride;  // float stride between rows (0 for single row)
+  uint mask_words;     // uint32 stride between row masks (0 for single row)
 };
 
 struct DankSampleOut {
@@ -196,13 +198,19 @@ static inline float radix_kth_masked(device const float* r, device const uint* m
   return fkey_inv(pref_need[0]);
 }
 
-// Single-threadgroup (1024 threads) GPU masked sampler + exact logprobs / top-K logprobs.
-// Eliminates the 800 KB logits memcpy and 200k-element CPU scan on OPMK and logprobs requests.
-kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
-                                  device const uint* mask [[buffer(1)]],
-                                  device DankSampleOut* out [[buffer(2)]],
-                                  constant DankSampleArgs& a [[buffer(3)]],
+// One threadgroup (1024 threads) per row: GPU masked sampler + exact logprobs / top-K logprobs.
+// Eliminates the 800 KB logits memcpy and 200k-element CPU scan on OPMK and logprobs requests,
+// and batches speculative verify rows into a single GPU dispatch.
+kernel void dank_sample_masked_lp(device const float* logits [[buffer(0)]],
+                                  device const uint* masks [[buffer(1)]],
+                                  device DankSampleOut* outs [[buffer(2)]],
+                                  constant DankSampleArgs* args [[buffer(3)]],
+                                  uint row [[threadgroup_position_in_grid]],
                                   ushort tid [[thread_index_in_threadgroup]]) {
+  const DankSampleArgs a = args[row];
+  device const float* r = logits + size_t(row) * a.logits_stride;
+  device const uint* mask = masks + size_t(row) * a.mask_words;
+  device DankSampleOut* out = outs + row;
   constexpr ushort NTG = 1024;
   threadgroup float sh_v[32];
   threadgroup uint sh_i[32];
