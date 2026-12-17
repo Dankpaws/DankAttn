@@ -425,6 +425,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     }
   }
   if (pf && M > MAXM) {
+    static_assert(Q_HEADS == 16 && KV_HEADS == 1 && HEAD_DIM == 256 && FP8_GROUP == 128);
     run("nc_dsa_prefill",grid(M),128,{q,kv.k,kv.v,kv.sk,kv.sv,sel,o},a,7);
   } else {
     auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
