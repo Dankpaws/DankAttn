@@ -25,6 +25,7 @@ static_assert(sizeof(NcVitArgs)==8 && sizeof(NcLinearArgs)==12);
 constexpr unsigned NC_ASPLIT = 16, NC_TOPK = 2048;
 constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 // nc_layernorm_f32 M/128: x, BF16 w,b, y, NcNormArgs
+// nc_idx_key_store M/32: ki,ki8,ks,NcDsaArgs (no query needed)
 // nc_idx_fp8_quant_store M/32: qi,ki,qi8,ki8,qs,ks,NcDsaArgs
 //   Q [M,4,128], K input [M,128], K cache [cap,128], scales per 128.
 // nc_kv_store_fp8 (M,4)/32: k,v,K,V,Kscale,Vscale,NcDsaArgs
