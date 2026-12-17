@@ -84,8 +84,9 @@ def preprocess_image(url, allow_local_media=""):
     pixels -= np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
     pixels /= np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
     patches = pixels.reshape(rows * 2, 14, cols * 2, 14, 3).transpose(0, 2, 4, 1, 3)
-    # NemoChonk serve.inc reads contiguous [patch_row, patch_col, 3, 14, 14].
-    buf = _f32_to_bf16_bytes(patches)
+    # OPUS VisImg reserves 768 values per patch. The engine reads the
+    # contiguous 588-value CHW patches first, followed by whole-frame padding.
+    buf = _f32_to_bf16_bytes(patches).ljust(rows * cols * 4 * 768 * 2, b"\0")
     ids = ([10] * cols + [12]) * rows
     ids[-1] = 13
     return ids, dict(T=1, h=rows * 2, w=cols * 2, pixels_bf16=buf,
@@ -120,9 +121,6 @@ def encode_chat(tok, body, *, vision=True, allow_local_media=""):
                 tokens, image = preprocess_image(urls[0], allow_local_media)
             except Exception as e:
                 raise BadRequest(f"image preprocessing failed: {e}") from e
-            # The engine limits all images together to 64 Mi BF16 elements.
-            if sum(len(im["pixels_bf16"]) for im in images) + len(image["pixels_bf16"]) > 128 << 20:
-                raise BadRequest("combined image payload exceeds 128 MiB")
             images.append(dict(image, tok_off=len(ids)))
             ids.extend(tokens)
         control(f"[/{name}]")
