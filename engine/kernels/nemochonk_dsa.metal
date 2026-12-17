@@ -1,0 +1,311 @@
+#include <metal_stdlib>
+using namespace metal;
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#include "common.metal"
+#include "../nemochonk/dsa_args.h"
+
+kernel void nc_layernorm_f32(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+                             device const bfloat* b [[buffer(2)]], device float* y [[buffer(3)]],
+                             constant NcNormArgs& a [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                             ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup float sh[4];
+  x += row * a.width;
+  y += row * a.width;
+  float sum = 0;
+  for (uint d = t; d < a.width; d += 128) sum += x[d];
+  float mean = tg_sum(sum, sh, t, 128) / float(a.width);
+  float var = 0;
+  for (uint d = t; d < a.width; d += 128) {
+    float z = x[d] - mean;
+    var = fma(z, z, var);
+  }
+  float inv = rsqrt(tg_sum(var, sh, t, 128) / float(a.width) + 1e-6f);
+  for (uint d = t; d < a.width; d += 128) {
+    float z = (x[d] - mean) * inv * float(w[d]) + float(b[d]);
+    y[d] = a.width == 128 ? float(bfloat(z)) : z;
+  }
+}
+
+// E4M3FN: subnormal step 2^-9, exponent 15 remains finite through 0x7e.
+// Round discarded mantissa bits to nearest even including exponent carries.
+static inline uchar nc_pack8(float x) {
+  uint u = as_type<uint>(min(fabs(x), 448.0f));
+  uint m = u < 0x3c800000u ? uint(rint(as_type<float>(u) * 512.0f))
+                            : ((u + 0x7ffffu + ((u >> 20) & 1u)) >> 20) - 960u;
+  return uchar(m | ((as_type<uint>(x) >> 24) & 128u));
+}
+
+static inline float nc_unpack8(uchar x) {
+  uint m = uint(x) & 127u;
+  float v = m < 8 ? float(m) / 512.0f : as_type<float>((m + 960u) << 20);
+  return (x & 128) ? -v : v;
+}
+
+static inline void nc_quant128(device const float* src, device uchar* dst,
+                               device float* scales, uint group, uint lane) {
+  float4 v = ((device const float4*)src)[lane];
+  float4 av = fabs(v);
+  float peak = simd_max(max(max(av.x, av.y), max(av.z, av.w)));
+  float sc = as_type<float>((as_type<uint>(peak / 448.0f) + 0x7fffffu) & 0x7f800000u);
+  if (!lane) scales[group] = sc;
+  v *= sc == 0 ? 0.0f : 1.0f / sc;
+  ((device uchar4*)dst)[group * 32 + lane] =
+      uchar4(nc_pack8(v.x), nc_pack8(v.y), nc_pack8(v.z), nc_pack8(v.w));
+}
+
+kernel void nc_idx_fp8_quant_store(device const float* qi [[buffer(0)]], device const float* ki [[buffer(1)]],
+                                   device uchar* qi8 [[buffer(2)]], device uchar* ki8 [[buffer(3)]],
+                                   device float* qs [[buffer(4)]], device float* ks [[buffer(5)]],
+                                   constant NcDsaArgs& a [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+  for (uint h = 4 * row; h < 4 * row + 4; ++h) nc_quant128(qi + h * 128, qi8, qs, h, lane);
+  nc_quant128(ki + row * 128, ki8, ks, a.p0 + row, lane);
+}
+
+kernel void nc_kv_store_fp8(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                            device uchar* K [[buffer(2)]], device uchar* V [[buffer(3)]],
+                            device float* sk [[buffer(4)]], device float* sv [[buffer(5)]],
+                            constant NcDsaArgs& a [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+  uint i = g.x * 2 + (g.y & 1);
+  nc_quant128((g.y < 2 ? k : v) + i * 128, g.y < 2 ? K : V, g.y < 2 ? sk : sv, a.p0 * 2 + i, lane);
+}
+
+kernel void nc_kv_store_bf16(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                             device bfloat* K [[buffer(2)]], device bfloat* V [[buffer(3)]],
+                             constant NcDsaArgs& a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+  K[a.p0 * 256 + i] = bfloat(k[i]);
+  V[a.p0 * 256 + i] = bfloat(v[i]);
+}
+
+static inline float4 nc_expand(uchar4 x) {
+  return float4(nc_unpack8(x.x), nc_unpack8(x.y), nc_unpack8(x.z), nc_unpack8(x.w));
+}
+
+// One SIMD group per dot product. Convert scores to unsigned sortable keys.
+static inline void nc_score(device const uchar4* q, device const uchar4* k, device const float* qs,
+                            device const float* ks, device const float* wi, device uint* scratch,
+                            uint row, uint s, uint lane) {
+  float4 key = nc_expand(k[s * 32 + lane]);
+  float score = 0;
+  for (uint h = row * 4; h < row * 4 + 4; ++h) {
+    float d = simd_sum(dot(nc_expand(q[h * 32 + lane]), key));
+    float weight = wi[h] * qs[h] * 0.04419417382415922f;
+    score += max(d * ks[s], 0.0f) * weight;
+  }
+  if (!lane) {
+    uint bits = as_type<uint>(score);
+    scratch[s] = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+  }
+}
+
+#define NC_IDX_BUFFERS device const uchar4* q [[buffer(0)]], device const uchar4* k [[buffer(1)]], \
+    device const float* qs [[buffer(2)]], device const float* ks [[buffer(3)]], \
+    device const float* wi [[buffer(4)]], device uint* selected [[buffer(5)]], \
+    device uint* scratch [[buffer(6)]], constant NcIndexArgs& a [[buffer(7)]]
+
+kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
+                          ushort t [[thread_index_in_threadgroup]]) {
+  uint row = a.first + g.y, pos = a.p0 + row, s = g.x * 8 + t / 32;
+  if (pos >= 2048 && s <= pos)
+    nc_score(q, k, qs, ks, wi, scratch + size_t(g.y) * a.stride, row, s, t % 32);
+}
+
+kernel void nc_idx_score_topk2048(NC_IDX_BUFFERS, uint r [[threadgroup_position_in_grid]],
+                                  ushort t [[thread_index_in_threadgroup]]) {
+  uint row = a.first + r, n = a.p0 + row + 1;
+  selected += row * 2048;
+  if (n <= 2048) {
+    for (uint i = t; i < n; i += 256) selected[i] = i;
+    return;
+  }
+  scratch += size_t(r) * a.stride;
+  uint sg = t / 32, lane = t % 32;
+  if (!a.prescored) {
+    for (uint i = sg; i < n; i += 8) nc_score(q, k, qs, ks, wi, scratch, row, i, lane);
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+
+  // MSD radix selection. Only histogram increments are atomic. Prefix sums
+  // assign deterministic output slots, including ties at the cutoff.
+  threadgroup atomic_uint hist[256];
+  threadgroup uint cut, rank_left;
+  if (!t) { cut = 0; rank_left = 2048; }
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    atomic_store_explicit(hist + t, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint prefix = cut, mask = 0xffffff00u << shift;
+    for (uint i = t; i < n; i += 256) {
+      uint z = scratch[i];
+      if ((z & mask) == prefix) atomic_fetch_add_explicit(hist + ((z >> shift) & 255), 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!t) {
+      for (int b = 255; b >= 0; --b) {
+        uint count = atomic_load_explicit(hist + b, memory_order_relaxed);
+        if (rank_left <= count) { cut |= uint(b) << shift; break; }
+        rank_left -= count;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup uint greater[8], equal[8];
+  uint lo = n * t / 256, hi = n * (t + 1) / 256;
+  uint ng = 0, ne = 0;
+  for (uint i = lo; i < hi; ++i) {
+    ng += scratch[i] > cut;
+    ne += scratch[i] == cut;
+  }
+  uint gsum = simd_sum(ng), esum = simd_sum(ne);
+  if (!lane) { greater[sg] = gsum; equal[sg] = esum; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint go = simd_prefix_exclusive_sum(ng), eo = 2048 - rank_left + simd_prefix_exclusive_sum(ne);
+  for (uint j = 0; j < sg; ++j) { go += greater[j]; eo += equal[j]; }
+  for (uint i = lo; i < hi; ++i) {
+    if (scratch[i] > cut) selected[go++] = i;
+    else if (scratch[i] == cut && eo < 2048) selected[eo++] = i;
+  }
+}
+#undef NC_IDX_BUFFERS
+
+#define NC_ATTN_BUFFERS device const float* q [[buffer(0)]], device const uchar* K [[buffer(1)]], \
+    device const uchar* V [[buffer(2)]], device const float* sk [[buffer(3)]], \
+    device const float* sv [[buffer(4)]], device const uint* selected [[buffer(5)]], \
+    device float* dst [[buffer(6)]], constant NcDsaArgs& a [[buffer(7)]]
+
+static inline float4 nc_load4(device const uchar* cache, device const float* scales,
+                             uint token, uint d, uint fp8) {
+  uint off = token * 256 + d;
+  if (fp8) return nc_expand(((device const uchar4*)cache)[off / 4]) * scales[off / 128];
+  return float4(((device const bfloat4*)cache)[off / 4]);
+}
+
+// Each SIMD group owns a disjoint contiguous range. Empty splits emit
+// (-inf,0,zeros), so even the first token uses the same deterministic merge.
+kernel void nc_dsa_decode(NC_ATTN_BUFFERS, uint3 g [[threadgroup_position_in_grid]],
+                          ushort l [[thread_index_in_simdgroup]]) {
+  uint pos = a.p0 + g.x, n = min(pos + 1, 2048u), h = g.x * 16 + g.y;
+  uint begin = n * g.z / 16, end = n * (g.z + 1) / 16;
+  device const float4* qp = (device const float4*)(q + h * 256);
+  float4 q0 = qp[l], q1 = qp[l + 32], o0 = float4(0), o1 = float4(0);
+  float mx = -INFINITY, den = 0;
+  for (uint j = begin; j < end; ++j) {
+    uint s = pos < 2048 ? j : selected[g.x * 2048 + j];
+    float d = dot(q0, nc_load4(K, sk, s, l * 4, a.fp8))
+            + dot(q1, nc_load4(K, sk, s, l * 4 + 128, a.fp8));
+    float score = simd_sum(d) / 16.0f, next = max(mx, score);
+    float keep = exp(mx - next), p = exp(score - next);
+    den = den * keep + p;
+    o0 = o0 * keep + nc_load4(V, sv, s, l * 4, a.fp8) * p;
+    o1 = o1 * keep + nc_load4(V, sv, s, l * 4 + 128, a.fp8) * p;
+    mx = next;
+  }
+  device float* part = dst + (h * 16 + g.z) * 258;
+  if (!l) { part[0] = mx; part[1] = den; }
+  for (uint i = 0; i < 4; ++i) {
+    part[2 + l * 4 + i] = o0[i];
+    part[130 + l * 4 + i] = o1[i];
+  }
+}
+
+kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device float* out [[buffer(1)]],
+                         uint2 g [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+  uint h = g.x * 16 + g.y;
+  part += h * 16 * 258;
+  float mx = -INFINITY, den = 0, val = 0;
+  for (uint i = 0; i < 16; ++i) mx = max(mx, part[i * 258]);
+  for (uint i = 0; i < 16; ++i) {
+    float f = exp(part[i * 258] - mx);
+    den += f * part[i * 258 + 1];
+    val += f * part[i * 258 + 2 + t];
+  }
+  out[h * 256 + t] = val / den;
+}
+
+// One 16-head tile per query. Each of four SIMD groups computes 64
+// dimensions of QK, exchanges scores, and owns two 32-wide PV fragments.
+kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  threadgroup float Sp[4][16][32];
+  uint pos = a.p0 + row, n = min(pos + 1, 2048u);
+  auto token = [&](uint j) -> uint { return pos < 2048 ? j : selected[row * 2048 + j]; };
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+#define LEFT op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>()
+  auto q0 = LEFT; auto q1 = LEFT; auto p = LEFT;
+#undef LEFT
+  auto w = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+#define DEST op.template get_destination_cooperative_tensor<decltype(p), decltype(w), float>()
+  auto cs = DEST; auto o0 = DEST; auto o1 = DEST;
+#undef DEST
+  for (int i = 0; i < 16; ++i) {
+    uint h = m0 + 8 * ((i >> 2) & 1), d = sg * 64 + n0 + (i & 3) + 16 * (i >> 3);
+    uint off = (row * 16 + h) * 256 + d;
+    q0[i] = bfloat(q[off]); q1[i] = bfloat(q[off + 32]);
+    o0[i] = 0; o1[i] = 0;
+  }
+  float mx[2] = {-INFINITY,-INFINITY}, den[2] = {0,0};
+  for (uint j0 = 0; j0 < n; j0 += 32) {
+    for (int i = 0; i < 16; ++i) cs[i] = 0;
+    for (int c = 0; c < 2; ++c) {
+      for (int b = 0; b < 4; ++b) {
+        uint j = j0 + m0 + 8 * b;
+        for (int u = 0; u < 2; ++u) {
+          uint d = sg * 64 + c * 32 + n0 + 16 * u;
+          float4 v = j < n ? nc_load4(K, sk, token(j), d, a.fp8) : float4(0);
+          for (int e = 0; e < 4; ++e) w[u * 16 + b * 4 + e] = bfloat(v[e]);
+        }
+      }
+      if (!c) op.run(q0, w, cs); else op.run(q1, w, cs);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 16; ++i) Sp[sg][i][l] = cs[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s[16];
+    for (int i = 0; i < 16; ++i) {
+      uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
+      s[i] = j < n ? (Sp[0][i][l] + Sp[1][i][l] + Sp[2][i][l] + Sp[3][i][l]) / 16.0f : -INFINITY;
+    }
+    for (int r = 0; r < 2; ++r) {
+      float next = mx[r];
+      for (int i = 0; i < 16; ++i) if (((i >> 2) & 1) == r) next = max(next, s[i]);
+      next = max(next, simd_shuffle_xor(next, 1));
+      next = max(next, simd_shuffle_xor(next, 8));
+      float keep = exp(mx[r] - next), sum = 0;
+      for (int i = 0; i < 16; ++i) if (((i >> 2) & 1) == r) {
+        float prob = exp(s[i] - next);
+        sum += prob;
+        p[i] = bfloat(prob);
+        o0[i] *= keep; o1[i] *= keep;
+      }
+      sum += simd_shuffle_xor(sum, 1);
+      sum += simd_shuffle_xor(sum, 8);
+      den[r] = den[r] * keep + sum;
+      mx[r] = next;
+    }
+    for (int c = 0; c < 2; ++c) {
+      for (int u = 0; u < 2; ++u) for (int e = 0; e < 4; ++e) {
+        uint j = j0 + n0 + 16 * u + e;
+        for (int b = 0; b < 4; ++b) {
+          uint d = sg * 64 + c * 32 + m0 + 8 * b;
+          float v = 0;
+          if (j < n) {
+            uint off = token(j) * 256 + d;
+            v = a.fp8 ? nc_unpack8(V[off]) * sv[off / 128] : float(((device const bfloat*)V)[off]);
+          }
+          w[u * 16 + b * 4 + e] = bfloat(v);
+        }
+      }
+      if (!c) op.run(p, w, o0); else op.run(p, w, o1);
+    }
+  }
+  for (int i = 0; i < 16; ++i) {
+    uint r = (i >> 2) & 1, d = sg * 64 + n0 + (i & 3) + 16 * (i >> 3);
+    uint off = (row * 16 + m0 + 8 * r) * 256 + d;
+    dst[off] = o0[i] / den[r];
+    dst[off + 32] = o1[i] / den[r];
+  }
+}
+#undef NC_ATTN_BUFFERS
