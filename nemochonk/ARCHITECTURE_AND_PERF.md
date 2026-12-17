@@ -18,7 +18,7 @@ reads the streams before the mixer writes. The shared expert reads them after.
 | 32 Gated DeltaProduct mixers | 24 heads, 128 key and 64 value channels, causal four-tap convolution. Decay the FP32 state once per token, apply three Householder updates, then read it. |
 | 8 sparse MQA mixers | 16 query heads of width 256, one KV head, no positional encoding. Four 128-wide index heads retain up to 2,048 causal keys. The trunk KV cache uses FP8 with power-of-two scales per 128 elements. |
 | 28 MoE blocks | Select 10 of 512 experts using biased sigmoid scores. Normalize the selected unbiased scores and multiply by 3.16. Route through width 768, normalize before projecting back and add the shared expert. Expert hidden width is 4,096. |
-| 4 dense FFNs | Hidden width 12,288. Dense, routed and shared FFNs all use squared ReLU after a 16-scaled tanh clamp. Four other blocks omit the FFN. |
+| 4 dense FFNs | Hidden width 12,288. Dense, routed and shared FFNs all use squared ReLU after a 16-scaled tanh clamp. Eight other blocks omit the FFN. |
 
 The native v1 pack keeps routed expert weights in checkpoint MXFP4 with the even
 element in the low nibble. MQA, index query, dense, shared and MTP input

@@ -25,6 +25,7 @@ struct Decoder {
       size_t lim = ids.size() > MAXM ? std::min<size_t>(PFM, ids.size() - 1) : ids.size();
       auto chunk = ids.first(lim);
       catch_up(chunk.front(), false);
+      if (cancel && cancel->load()) break;
       ids = ids.subspan(chunk.size());
       m.step(chunk, ids.empty(), true);
       pending = uint32_t(chunk.size());
@@ -62,8 +63,11 @@ struct Decoder {
   // A mismatch becomes the next anchor. Replay only the committed prefix
   // from the pre-verify state so rejected rows cannot leak into the GDP.
   template<class Sample, class Emit>
-  bool round(uint32_t& anchor, uint32_t limit, Sample sample, Emit emit) {
+  bool round(uint32_t& anchor, uint32_t limit, Sample sample, Emit emit,
+             const std::atomic<bool>* cancel = nullptr) {
     auto v = propose(anchor, limit);
+    // Cancellation discards the whole request. The next Decoder resets the slot.
+    if (cancel && cancel->load()) return true;
     const uint32_t start = m.pos;
     if (v.size() > 1) m.save();
     m.step(v);
@@ -72,12 +76,13 @@ struct Decoder {
     uint32_t keep = 0;
     bool stop = false;
     do {
+      if (cancel && cancel->load()) return true;
       anchor = sample(keep, start + keep + 1);
       ++keep;
       stop = emit(anchor);
-      if (keep == v.size() || anchor != v[keep]) break;
+      if (stop || keep == v.size() || anchor != v[keep]) break;
       ++accepted;
-    } while (!stop);
+    } while (true);
     auto committed = Rows(v).first(keep);
     if (keep < v.size()) {
       m.restore();

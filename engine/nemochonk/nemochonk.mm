@@ -648,16 +648,24 @@ uint32_t Model::draft(Rows ids, bool deeper, bool predict) {
   @autoreleasepool { return impl->mtp(ids,deeper,predict); }
 }
 
-string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs) {
-  if (imgs.empty()) return {};
-  if (!impl->vision) return "vision overlay unavailable";
+string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
+                     const std::atomic<bool>* cancel) {
+  if (!imgs.empty() && !impl->vision) return "vision overlay unavailable";
   auto& s=impl->slot;
+  size_t cursor=0;
+  auto text_until = [&](size_t end) {
+    if (end<cursor || end>ids.size()) return false;
+    while (cursor<end) {
+      auto t=ids[cursor++];
+      if (t==IMG || t==IMG_BREAK || t==IMG_END) return false;
+    }
+    return true;
+  };
   for (auto& im : imgs) {
-    uint32_t h=im.h*PATCH, w=im.w*PATCH;
     if (im.T!=1 || !im.h || !im.w || im.h>MAX_IMAGE/PATCH || im.w>MAX_IMAGE/PATCH ||
         im.h%2 || im.w%2 || im.pixels.size()!=size_t(im.h)*im.w*768) return "invalid Pixtral frame";
-    size_t pos=im.tok_off;
-    if (!s.image_positions.empty() && s.image_positions.back()>=pos) return "overlapping images";
+    if (!text_until(im.tok_off)) return "overlapping images or unexpected image token";
+    auto& pos=cursor;
     for (uint32_t r=0;r<im.h/2;++r) {
       for (uint32_t c=0;c<im.w/2;++c) {
         if (pos>=ids.size() || ids[pos]!=IMG) return "missing image row";
@@ -665,6 +673,11 @@ string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs)
       }
       if (pos>=ids.size() || ids[pos++]!=(r+1==im.h/2 ? IMG_END : IMG_BREAK)) return "bad image separator";
     }
+  }
+  if (!text_until(ids.size())) return "unexpected image token";
+  for (auto& im : imgs) {
+    if (cancel && cancel->load()) return {};
+    uint32_t h=im.h*PATCH, w=im.w*PATCH;
     std::vector<float> chw(3*h*w);
     size_t i=0;
     for (uint32_t r=0;r<h;r+=PATCH)

@@ -128,8 +128,16 @@ def encode_chat(tok, body, *, vision=True, allow_local_media=""):
     try:
         messages = normalize_messages(body, keep_vision=True, object_arguments=True)
         tools = effective_tools(body)[0]
-        first = True
+        # Tekken combines adjacent text turns from the same user into one INST.
+        turns = []
         for msg in messages:
+            if (turns and msg["role"] == turns[-1]["role"] == "user"
+                    and isinstance(msg.get("content"), str) and isinstance(turns[-1].get("content"), str)):
+                turns[-1]["content"] += "\n\n" + msg["content"]
+            else:
+                turns.append(msg)
+        first = True
+        for msg in turns:
             role, content = msg["role"], msg.get("content")
             if role in ("system", "developer"):
                 block("SYSTEM_PROMPT", content)
@@ -168,22 +176,37 @@ def encode_chat(tok, body, *, vision=True, allow_local_media=""):
     return ids, images
 
 
+def _marker():
+    # The shared stop matcher sees these strings. Hex UUIDs collide with
+    # ordinary stops like "a" or "0" and can leak a partial UUID to SSE.
+    return "".join(chr(0xe000 + b) for b in uuid.uuid4().bytes)
+
+
 class Reply(Splitter):
     # Private delimiters prevent quoted [TOOL_CALLS] text from invoking a tool.
-    START = uuid.uuid4().hex
-    ARGS = uuid.uuid4().hex
+    START = _marker()
+    ARGS = _marker()
 
     def __init__(self, tok, tools=False):
         self.open_id = tok.special("[THINK]")
         self.eos = tok.special("</s>")
-        markers = {tok.special("[TOOL_CALLS]"): self.START, tok.special("[ARGS]"): self.ARGS} if tools else {}
+        self.tool_ids = {tok.special("[TOOL_CALLS]"): self.START, tok.special("[ARGS]"): self.ARGS}
+        markers = self.tool_ids if tools else {}
         super().__init__(tok, False, "[/THINK]", think_close_id=tok.special("[/THINK]"), markers=markers)
 
     def push(self, token):
         if token == self.eos:
             return "", ""
+        if token == self.think_close_id and not self.think:
+            return "", ""
+        if token in self.tool_ids and not self.think and not self.markers:
+            raise ToolCallError("malformed_tool_call", "unexpected tool control without tools")
         if token == self.open_id:
             pending = self._flush_at(token)
+            if self.think:
+                self.reasoning += pending
+                self.n_reasoning += 1
+                return pending, ""
             self.content += pending
             self.think = True
             self.n_reasoning += 1
@@ -198,9 +221,12 @@ class Reply(Splitter):
         for block in blocks:
             name, _, raw = block.partition(self.ARGS)
             try:
-                if not name.strip() or not isinstance(json.loads(raw), dict):
+                args = json.loads(raw)
+                if not name.strip() or not isinstance(args, dict) or self.ARGS in raw:
                     raise ValueError
-            except ValueError:
+                # Reject nonfinite numbers and unpaired Unicode surrogates.
+                json.dumps(args, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            except (ValueError, RecursionError):
                 if truncated:
                     return content, []
                 raise ToolCallError("malformed_tool_call", "expected name[ARGS] followed by a JSON object")
