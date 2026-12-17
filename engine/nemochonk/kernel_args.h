@@ -31,7 +31,11 @@ struct NcMxArgs {
 // nc_wide_read_rmsnorm_mxfp8(streams, read, norm, out, frag:bf16, keep_x:uint)  same grid
 // nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
 // nc_wide_write_add(streams, routed, shared, write, retention)  same grid
-// nc_raw_pf(x, w:bf16, y, M:u32)  (N/4,ceil(M/4)) groups of 128, K=3072
+// nc_raw_pf(x, w:bf16, y, args)  (ceil(N/24),ceil(M/32)) groups of 128, K=3072, N divisible by 4
+struct NcRawArgs {
+  NcUint N, M;
+};
+
 // ReLU _pf variants, nc_mxfp8_quant_act_pf and nc_frag_pf (x, frag:bf16, args)
 // (K/32,ceil(rows/16)) groups of 128 (64 for nc_frag_pf). rows includes expert expansion.
 struct NcFragArgs {
