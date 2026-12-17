@@ -36,6 +36,50 @@ kernel void nc_gdp_conv_silu(device const float* raw [[buffer(0)]],
   history[((end + 2) % 3) * NC_CHANNELS] = x2;
 }
 
+constant uint NC_C4 = NC_CHANNELS / 4;
+
+kernel void nc_gdp_conv_silu_pf(device const float4* raw [[buffer(0)]],
+                                device const bfloat4* conv [[buffer(1)]],
+                                device float4* ring [[buffer(2)]],
+                                device float4* mixed [[buffer(3)]],
+                                constant NcGdpArgs& a [[buffer(4)]],
+                                uint2 p [[thread_position_in_grid]]) {
+  const uint c = p.x, base = p.y * NC_CONV_TILE;
+  const uint stop = min(base + uint(NC_CONV_TILE), a.M);
+  device float4* history = ring + size_t(a.slot) * 3 * NC_C4 + c;
+  // Only tile zero accesses the ring. Other tiles can run in any order
+  // because the three preceding tokens are in the immutable projection.
+  float4 x0, x1, x2;
+  if (base == 0) {
+    x0 = history[(a.pos % 3) * NC_C4];
+    x1 = history[((a.pos + 1) % 3) * NC_C4];
+    x2 = history[((a.pos + 2) % 3) * NC_C4];
+  } else {
+    x0 = float4(bfloat4(raw[(base - 3) * NC_C4 + c]));
+    x1 = float4(bfloat4(raw[(base - 2) * NC_C4 + c]));
+    x2 = float4(bfloat4(raw[(base - 1) * NC_C4 + c]));
+  }
+  // Packed weights are [channel, tap]. Broadcast each tap across time.
+  const float4x4 w = transpose(float4x4(float4(conv[4*c]), float4(conv[4*c+1]),
+                                       float4(conv[4*c+2]), float4(conv[4*c+3])));
+  for (uint t = base; t < stop; ++t) {
+    const uint i = t * NC_C4 + c;
+    const float4 x3 = float4(bfloat4(raw[i]));
+    const float4 y = fma(x3, w[3], fma(x2, w[2], fma(x1, w[1], x0 * w[0])));
+    mixed[i] = float4(bfloat4(float4(silu(y.x), silu(y.y), silu(y.z), silu(y.w))));
+    x0 = x1;
+    x1 = x2;
+    x2 = x3;
+  }
+  // M > MAXM >= 3. Tile zero can publish the entire next history
+  // directly from the projection without waiting for the last tile.
+  if (base == 0) {
+    const uint end = a.pos + a.M;
+    for (uint j = 0; j < 3; ++j)
+      history[((end + j) % 3) * NC_C4] = float4(bfloat4(raw[(a.M - 3 + j) * NC_C4 + c]));
+  }
+}
+
 // log(1+u) with correction for the rounding of 1+u in the negative tail.
 static inline float nc_softplus(float x) {
   const float u = exp(-abs(x)), v = 1.0f + u;
@@ -148,6 +192,54 @@ kernel void nc_gdp_prefill_chunk(device const float* mixed [[buffer(0)]],
     }
     // No SG may start loading the next tile while peers still consume Q.
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  row[lane] = s;
+}
+
+// Long prefill only. Keep the original single-bank path for short final chunks.
+kernel void nc_gdp_prefill_chunk_db(device const float* mixed [[buffer(0)]],
+                                    device const float* g [[buffer(1)]],
+                                    device const float* beta [[buffer(2)]],
+                                    device float* state [[buffer(3)]],
+                                    device float* out [[buffer(4)]],
+                                    constant NcGdpArgs& a [[buffer(5)]],
+                                    uint2 p [[threadgroup_position_in_grid]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+  // prep_gates already rounded K/Q to BF16. Two alternating banks fit
+  // in the original 16 KiB. All arithmetic and recurrent state stay FP32.
+  threadgroup bfloat4 vectors[2][8][4][32];  // K0, K1, K2, Q
+  const uint h = p.x, v = p.y * 4 + sg;
+  device float4* row = (device float4*)state + ((size_t(a.slot) * 24 + h) * 64 + v) * 32;
+  float4 s = row[lane];
+  const uint offset = sg == 3 ? h * 128 : 3072 + (h * 3 + sg) * 128;
+  for (uint base = 0; base < a.M; base += 8) {
+    const uint bank = (base / 8) & 1, n = min(8u, a.M - base);
+    for (uint r = 0; r < n; ++r) {
+      device const float* x = mixed + (base + r) * NC_CHANNELS;
+      vectors[bank][r][sg][lane] = bfloat4(((device const float4*)(x + offset))[lane]);
+    }
+    float value = 0, b = 0, decay = 0;
+    if (lane < n * 3) {
+      const uint t = base + lane / 3, j = lane % 3;
+      value = mixed[t * NC_CHANNELS + NC_VBASE + (h * 3 + j) * 64 + v];
+      b = beta[(t * 24 + h) * 3 + j];
+    }
+    if (lane < n) decay = exp(g[(base + lane) * 24 + h]);
+    // Publishes this bank and retires all reads of the other bank.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0; r < n; ++r) {
+      const float4 k0 = float4(vectors[bank][r][0][lane]);
+      const float4 k1 = float4(vectors[bank][r][1][lane]);
+      const float4 k2 = float4(vectors[bank][r][2][lane]);
+      const float4 q = float4(vectors[bank][r][3][lane]);
+      const ushort src = ushort(3 * r);
+      s *= simd_shuffle(decay, ushort(r));
+      nc_delta(s, k0, simd_shuffle(value, src), simd_shuffle(b, src));
+      nc_delta(s, k1, simd_shuffle(value, ushort(src+1)), simd_shuffle(b, ushort(src+1)));
+      nc_delta(s, k2, simd_shuffle(value, ushort(src+2)), simd_shuffle(b, ushort(src+2)));
+      nc_readout(s, q, out + ((base + r) * 24 + h) * 64 + v, lane);
+    }
   }
   row[lane] = s;
 }

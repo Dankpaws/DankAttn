@@ -389,10 +389,20 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   NcGdpArgs a{M,cache,m.pos};
   // Overlap the snapshot or rollback with projections up to the first state access.
   m.gpu.fence_copies();
-  run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+  if (use_mmp) {
+    static_assert(QKV % (4*32) == 0 && MAXM >= 3);
+    const auto conv_grid = grid(QKV/(4*32),(M+NC_CONV_TILE-1)/NC_CONV_TILE);
+    run("nc_gdp_conv_silu_pf",conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+  } else {
+    run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+  }
   run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
       raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
-  run(pf?"nc_gdp_prefill_chunk":"nc_gdp_decode_step",grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
+  if (pf && use_mmp) {
+    run("nc_gdp_prefill_chunk_db",grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
+  } else {
+    run(pf?"nc_gdp_prefill_chunk":"nc_gdp_decode_step",grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
+  }
   run("nc_gdp_ogate_norm",grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp),4);
   mm(p+"wo",16,D,O_GATE,f,y,use_mmp);
 }
