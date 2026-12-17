@@ -304,6 +304,15 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     run("nc_mxfp8_mm",grid(n/16,(M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4);
     return;
   }
+  if (grouped && M <= MAXM) {
+    auto e = bind("nc_mxfp4_moe_mm",{w.data,w.aux,x,y,tmp("slots"),tmp("roff"),
+                                     tmp("rcnt"),tmp("rlist"),tmp("wtile")});
+    NcMx4Args a{n,k,down};
+    [e setBytes:&a length:sizeof(a) atIndex:9];
+    [e dispatchThreadgroupsWithIndirectBuffer:tmp("ind") indirectBufferOffset:(down?12:0)
+                         threadsPerThreadgroup:grid(128)];
+    return;
+  }
   bool use_mmp = !grouped && M > MAXM;
   string pkey = (use_mmp ? "mmp" : "mm") + std::to_string(bits);
   const bool router = use_mmp && bits == 16 && name.ends_with(".gate");
@@ -368,7 +377,8 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
       uint32_t(prefill),4);
   run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
       tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
-      NcPlanArgs{M,TOP_K,EXPERTS,16,EXPERT_H/128,LATENT/128},7);
+      prefill ? NcPlanArgs{M,TOP_K,EXPERTS,16,EXPERT_H/128,LATENT/128}
+              : NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},7);
   auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
   const bool use_mmp = M > MAXM;

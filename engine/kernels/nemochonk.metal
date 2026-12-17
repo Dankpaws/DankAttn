@@ -5,6 +5,7 @@ using namespace metal;
 #include "../nemochonk/kernel_args.h"
 #include "nemochonk_bf16.metal"
 #include "nemochonk_mxfp8.metal"
+#include "nemochonk_mxfp4.metal"
 
 kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
                             device const bfloat* table [[buffer(1)]],

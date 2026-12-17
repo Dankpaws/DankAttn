@@ -1,0 +1,167 @@
+// c++ -std=c++20 -O2 -Wno-attributes -Wno-unknown-pragmas tests/nemochonk_mxfp4.cpp -o /tmp/mx4 && /tmp/mx4
+#include "../engine/nemochonk/config.h"
+#include "../engine/nemochonk/kernel_args.h"
+#include <bit>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+using namespace nemochonk;
+using uint = uint32_t;
+using ushort = uint16_t;
+using uchar = uint8_t;
+using uint4 = std::array<uint,4>;
+struct uint2 { uint x,y; };
+struct bfloat {
+  ushort bits;
+  bfloat(float v=0) {
+    uint u = std::bit_cast<uint>(v);
+    bits = (u + 0x7fff + ((u >> 16) & 1)) >> 16;
+  }
+  operator float() const { return std::bit_cast<float>(uint(bits) << 16); }
+};
+using bfloat4 = std::array<bfloat,4>;
+struct float4 {
+  float x,y,z,w;
+  float4() = default;
+  float4(float a,float b,float c,float d): x(a),y(b),z(c),w(d) {}
+  explicit float4(bfloat4 a): float4(a[0],a[1],a[2],a[3]) {}
+};
+static float dot(float4 a,float4 b) {
+  return (a.x*b.x+a.y*b.y)+(a.z*b.z+a.w*b.w);
+}
+using std::fma;
+template<class T> T as_type(uint u) { return std::bit_cast<T>(u); }
+static uint frag_off(uint m,uint k,uint K) {
+  uint lane = ((k>>2)&1) | ((m&3)<<1) | (k&8) | ((m&4)<<2);
+  return (m/16*K/32+k/32)*512 + lane*16 + (k&3) + ((m&8)>>1) + ((k&16)>>1);
+}
+
+// Descending lane order computes the higher XOR partners first. Only
+// lanes with bits 0 and 3 clear publish the completed reduction.
+static uint current, stage;
+static float simd_shuffle_xor(float v,uint mask) {
+  static float values[32][32];
+  assert(stage<32 && mask==(stage%2 ? 8u : 1u));
+  auto& lanes = values[stage++];
+  lanes[current]=v;
+  return current & mask ? 0 : lanes[current ^ mask];
+}
+
+// First pass collects each lane's writes, second pass reads the full TG.
+static bool replay;
+static void barrier(float* part,uint rows,uint sg,uint n,uint k) {
+  static float shared[512];
+  if (!replay && !k)
+    for (uint r=0; r<rows; ++r)
+      for (uint j=0; j<4; ++j) {
+        uint i=(r*4+sg)*32+n+8*j;
+        shared[i]=part[i];
+      }
+  std::copy_n(shared,512,part);
+}
+#define threadgroup_barrier(flags) barrier(part,Rows,sg,n,k)
+#define device
+#define kernel
+#define threadgroup
+#define constant const
+#include "../engine/kernels/nemochonk_mxfp4.metal"
+#undef constant
+#undef threadgroup
+#undef kernel
+#undef device
+#undef threadgroup_barrier
+
+// Independent mmpg WBITS=41 unpack, one logical (n,k) at a time.
+static float reference(const uint4* w,const uchar* s,const float* x,uint n,uint K) {
+  constexpr float mag[] = {0,.5,1,1.5,2,3,4,6};
+  float sum=0;
+  for (uint g=0; g<K/32; ++g) {
+    uint tile=n/32*K+32*g;
+    float group=0;
+    for (uint k=0; k<32; ++k) {
+      uint lane=(n%4)*2+(n%8/4)*16+(k/4)%2+(k/8%2)*8;
+      uint i=k%4+4*(n%32/8)+16*(k/16);
+      uint byte=w[tile+lane][i/8] >> (8*(i%4));
+      uint q=(byte >> (i&4)) & 15;
+      group += x[g*32+k] * (q&8 ? -mag[q&7] : mag[q]);
+    }
+    sum=std::fma(group,std::ldexp(1.f,int(s[tile+n%32])-127),sum);
+  }
+  return sum;
+}
+
+static void check(NcMx4Args a) {
+  const uint N=a.N,K=a.K,stride=N*K/32;
+  std::mt19937 rng(41);
+  std::vector<uint4> w(3*stride);
+  std::vector<uchar> s(w.size());
+  for (auto& words:w) for (auto& v:words) v=rng();
+  // Bounded dyadic values keep the scalar reference exact in any sum order.
+  for (auto& v:s) v=122+rng()%5;
+  std::vector<float> x(MAXM*K);
+  for (auto& v:x) v=(int(rng()%31)-15)*.125f;
+
+  auto run = [&](uint count,uint off) {
+    uint slots[]={0,2}, roff[]={0,off}, rcnt[]={off,count};
+    std::vector<uint> list(off+count);
+    std::vector<bfloat4> frag(((off+count+15)/16)*16*K/4);
+    std::vector<float> y((off+count)*N,NAN);
+    for (uint i=0; i<count; ++i) {
+      uint token=list[off+i]=count-1-i;
+      uint src=a.down ? off+i : token;
+      for (uint k=0; k<K; ++k)
+        frag[frag_off(src,k,K)/4][k%4]=x[token*K+k];
+    }
+    uint tiles[]={1<<16,(1<<16)+1,(1<<16)+2,(1<<16)+3};
+    for (uint t=0; t<(count+3)/4; ++t)
+      for (uint nf=0; nf<N/32; ++nf)
+        for (bool second:{false,true}) {
+          replay=second;
+          for (uint sg=0; sg<4; ++sg)
+            for (int l=31; l>=0; --l) {
+              current=l;
+              stage=0;
+              nc_mxfp4_moe_mm(w.data(),s.data(),frag.data(),y.data(),slots,roff,rcnt,
+                              list.data(),tiles,a,{nf,t},sg,l);
+            }
+        }
+    for (uint i=0; i<off*N; ++i) assert(std::isnan(y[i]));
+    std::vector<float> result(count*N);
+    for (uint i=0; i<count; ++i)
+      std::copy_n(y.data()+(off+i)*N,N,result.data()+list[off+i]*N);
+    return result;
+  };
+  auto batch=run(MAXM,13);
+  float error=0;
+  bool rounded=false;
+  for (uint i=0; i<MAXM*N; ++i) {
+    float v=reference(w.data()+2*stride,s.data()+2*stride,x.data()+i/N*K,i%N,K);
+    rounded |= v!=float(bfloat(v));
+    assert(std::isfinite(batch[i]));
+    error=std::max(error,std::abs(batch[i]-(a.down?v:float(bfloat(v)))));
+  }
+  assert(rounded && error==0);
+  // Stress rounding with widely varying exponents and every tail length.
+  for (auto& v:s) v=100+rng()%48;
+  batch=run(MAXM,13);
+  float worst=0;
+  for (uint count=1; count<MAXM; ++count) {
+    auto small=run(count,count==1?0:5);
+    for (uint i=0; i<count*N; ++i) {
+      assert(std::isfinite(small[i]) && std::isfinite(batch[i]));
+      assert(std::bit_cast<uint>(small[i])==std::bit_cast<uint>(batch[i]));
+      worst=std::max(worst,std::abs(small[i]-batch[i]));
+    }
+  }
+  printf("W%u N=%u K=%u unpack max_abs %.3e M=1..16 max_abs %.3e\n",
+         a.down+1,N,K,error,worst);
+  assert(worst==0);
+}
+
+int main() {
+  check({EXPERT_H,LATENT,0});
+  check({LATENT,EXPERT_H,1});
+}
