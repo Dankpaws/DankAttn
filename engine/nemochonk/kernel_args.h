@@ -31,8 +31,12 @@ struct NcMxArgs {
 // nc_wide_read_rmsnorm_mxfp8(streams, read, norm, out, frag:bf16, keep_x:uint)  same grid
 // nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
 // nc_wide_write_add(streams, routed, shared, write, retention)  same grid
-// nc_raw_pf(x, w:bf16, y, M:u32)  (N,ceil(M/8)) groups of 128, K=3072
-// Both ReLU kernels have _pf variants with the same bindings and grid.
+// nc_raw_pf(x, w:bf16, y, M:u32)  (N/4,ceil(M/4)) groups of 128, K=3072
+// ReLU _pf variants, nc_mxfp8_quant_act_pf and nc_frag_pf (x, frag:bf16, args)
+// (K/32,ceil(rows/16)) groups of 128 (64 for nc_frag_pf). rows includes expert expansion.
+struct NcFragArgs {
+  NcUint K, rows;
+};
 // nc_relu2_mxfp8_frag(x, frag:bf16, K:u32)  (K/128,M) groups of 128
 // nc_expert_relu_mxfp8_frag(x, frag:bf16, K:u32)  (K/128,M*10) groups of 128
 // nc_mxfp8_quant_act(x, bytes:u8, scales:f16, qdq:bf16, args)

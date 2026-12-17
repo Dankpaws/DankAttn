@@ -19,42 +19,6 @@ using dankattn::Raw;
 static constexpr MTLSize grid(size_t x, size_t y=1, size_t z=1) { return {x,y,z}; }
 static_assert(NC_ASPLIT == ASPLIT && NC_TOPK == INDEX_TOPK);
 
-// Glue for raw (non-fragment) projections and fragment conversion.
-static constexpr char glue[] = R"MSL(
-// Eight rows share each weight load. Keep the original six FMAs per
-// lane and reduce all rows across the four SIMD groups with one barrier.
-kernel void nc_raw_pf(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
-                      device float* y [[buffer(2)]], constant uint& M [[buffer(3)]],
-                      uint2 p [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
-                      ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup float partial[4][8];
-  const uint base = p.y * 8;
-  float4 acc[8] = {};
-  for (uint i = t; i < 768; i += 128) {
-    const float4 weight = float4(w[p.x * 768 + i]);
-    #pragma unroll
-    for (uint r = 0; r < 8; ++r)
-      if (base + r < M) acc[r] = fma(x[(base + r) * 768 + i], weight, acc[r]);
-  }
-  #pragma unroll
-  for (uint r = 0; r < 8; ++r) {
-    const float4 a = acc[r];
-    const float s = simd_sum((a.x + a.y) + (a.z + a.w));
-    if ((t & 31) == 0) partial[t / 32][r] = s;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (t < 8 && base + t < M) {
-    float s = 0.0f;
-    for (uint sg = 0; sg < 4; ++sg) s += partial[sg][t];
-    y[(base + t) * size.x + p.x] = float(bfloat(s));
-  }
-}
-kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buffer(1)]],
-                    constant uint& k [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
-  if (p.x < k) f[frag_off(p.y,p.x,k)] = bfloat(x[p.y*k+p.x]);
-}
-)MSL";
-
 struct Weight {
   Raw data, scales, aux;
   uint32_t bits, n, k, experts;
@@ -164,15 +128,22 @@ struct Model::Impl {
   Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
     Buffer f = tmp("frag",max_elems*2);
-    const char* name = M > MAXM
-        ? (expert ? "nc_expert_relu_mxfp8_frag_pf" : "nc_relu2_mxfp8_frag_pf")
-        : (expert ? "nc_expert_relu_mxfp8_frag" : "nc_relu2_mxfp8_frag");
-    run(name,grid(k/128,expert ? M*TOP_K : M),128,{x,f},k,2);
+    const uint32_t rows = expert ? M*TOP_K : M;
+    if (M > MAXM)
+      run(expert ? "nc_expert_relu_mxfp8_frag_pf" : "nc_relu2_mxfp8_frag_pf",
+          grid(k/32,(rows+15)/16),128,{x,f},NcFragArgs{k,rows},2);
+    else
+      run(expert ? "nc_expert_relu_mxfp8_frag" : "nc_relu2_mxfp8_frag",
+          grid(k/128,rows),128,{x,f},k,2);
     return f;
   }
   Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1) {
     Buffer f = tmp("frag",max_elems*2);
-    if (mx)
+    if (M > MAXM) {
+      const uint32_t rows = mx ? M*factor : M;
+      run(mx ? "nc_mxfp8_quant_act_pf" : "nc_frag_pf",grid(k/32,(rows+15)/16),
+          mx ? 128 : 64,{x,f},NcFragArgs{k,rows},2);
+    } else if (mx)
       run("nc_mxfp8_quant_act",grid((k/32+3)/4,M*factor),128,
           {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1u},4);
     else run("nc_frag",grid((k/32+3)/4,M),128,{x,f},k,2);
@@ -295,8 +266,8 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     return;
   }
   if (bits == 16 && n%32) {
-    if (k != D) mtl::die("raw projection width");
-    run("nc_raw_pf",grid(n,(M+7)/8),128,{input,w.data,y},M,3);
+    if (k != D || n%4) mtl::die("raw projection shape");
+    run("nc_raw_pf",grid(n/4,(M+3)/4),128,{input,w.data,y},M,3);
     return;
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
@@ -667,7 +638,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   if (total>WIRED_LIMIT) mtl::die("NemoChonk wired budget exceeded");
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
   string root=mtl::tree_root()+"/engine/kernels/";
-  core=mtl::slurp(root+"nemochonk.metal")+"\n"+glue;
+  core=mtl::slurp(root+"nemochonk.metal");
   gdp_src=mtl::slurp(root+"nemochonk_gdp.metal");
   dsa_src=mtl::slurp(root+"nemochonk_dsa.metal");
   mm_src=mtl::slurp(root+"mm2.metal");
