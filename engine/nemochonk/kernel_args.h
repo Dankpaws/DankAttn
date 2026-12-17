@@ -42,10 +42,11 @@ struct NcQuantArgs {
   NcUint K, frag;  // 0 row-major, 1 frag_off, 2 expert ReLU followed by frag_off
 };
 
-// nc_moe_router_partials(shortcut, gate:bf16, partials[M,512,4])
-//   (512,4,M) groups of 32. Follow with a buffer barrier.
-// nc_moe_router_top10(input, biases, ids:u32, weights, logits:u32) M groups of 512
-//   logits=0 joins four partials. logits=1 consumes FP32 mmp output [M,512].
+// nc_moe_router_scores(shortcut, gate:bf16, logits[M,512]) (512,M) groups of 32.
+// nc_moe_router_top10_plan(logits, biases, weights, slots, roff, rcnt, rlist, cidx, wtile, ind, args)
+//   One group of 32 for M=1 or 512 for M=2..16. Same compact buffers as prefill.
+// Prefill uses mmp logits followed by two dispatches:
+// nc_moe_router_top10(logits, biases, ids:u32, weights) M groups of 512
 // nc_moe_plan_lists(ids, slots, nslots, roff, rcnt, rlist, cidx, args, wtile, ind)
 //   One group of 512. All buffers uint. slots/roff/rcnt[512], nslots[1],
 //   rlist/cidx/wtile[M*10], ind[6] (two dispatches at byte offsets 0,12).

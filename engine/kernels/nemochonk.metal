@@ -237,36 +237,155 @@ kernel void nc_expert_relu_mxfp8_frag_pf(device const float* x [[buffer(0)]],
   nc_relu_quant_pf<true>(x, frag, K, p);
 }
 
-// Four fixed 768-column partitions. A separate dispatch joins them in
-// increasing K order, independent of expert popularity and batch size.
-kernel void nc_moe_router_partials(device const float* shortcut [[buffer(0)]],
-                                   device const bfloat* gate [[buffer(1)]],
-                                   device float* partials [[buffer(2)]],
-                                   uint3 p [[threadgroup_position_in_grid]],
-                                   ushort lane [[thread_index_in_simdgroup]]) {
-  device const float4* xv = (device const float4*)(shortcut + p.z * 3072u + p.y * 768u);
-  device const bfloat4* wv = (device const bfloat4*)(gate + p.x * 3072u + p.y * 768u);
-  float4 acc = 0.0f;
-  for (uint k = lane; k < 192u; k += 32u) acc = fma(xv[k], float4(wv[k]), acc);
-  float sum = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
-  if (!lane) partials[(p.z * 512 + p.x) * 4 + p.y] = sum;
+// One SIMD group per expert. Each half loads a different 768-column
+// partition, two adjacent quartets per lane. Restore the original lane
+// order before simd_sum, then join the four partitions in increasing K.
+kernel void nc_moe_router_scores(device const float4* shortcut [[buffer(0)]],
+                                 device const uint4* gate [[buffer(1)]],
+                                 device float* logits [[buffer(2)]],
+                                 uint2 p [[threadgroup_position_in_grid]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+  float logit = 0;
+#pragma clang loop unroll(full)
+  for (uint pair = 0; pair < 2; ++pair) {
+    const uint base = (pair * 2 + lane / 16) * 96 + (lane & 15);
+    float4 lo = 0.0f, hi = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 6; ++i) {
+      const uint k = base + i * 16;
+      const uint4 w = gate[p.x * 384 + k];
+      const uint x = p.y * 768 + k * 2;
+      lo = fma(shortcut[x], float4(as_type<bfloat4>(w.xy)), lo);
+      hi = fma(shortcut[x + 1], float4(as_type<bfloat4>(w.zw)), hi);
+    }
+    const float a = (lo.x + lo.y) + (lo.z + lo.w);
+    const float b = (hi.x + hi.y) + (hi.z + hi.w);
+    for (ushort part = 0; part < 2; ++part) {
+      const ushort src = lane / 2 + part * 16;
+      const float even = simd_shuffle(a, src);
+      const float odd = simd_shuffle(b, src);
+      logit += simd_sum((lane & 1) ? odd : even);
+    }
+  }
+  if (!lane) logits[p.y * 512 + p.x] = logit;
 }
 
-kernel void nc_moe_router_top10(device const float* partials [[buffer(0)]],
+// One SIMD group per row selects all ten experts without TG barriers.
+// Each lane retains its 16 candidates. Ties always prefer the lowest ID.
+kernel void nc_moe_router_top10_plan(device const float* logits [[buffer(0)]],
+                                     device const float* bias [[buffer(1)]],
+                                     device float* weights [[buffer(2)]],
+                                     device uint* slots [[buffer(3)]],
+                                     device uint* roff [[buffer(4)]],
+                                     device uint* rcnt [[buffer(5)]],
+                                     device uint* rlist [[buffer(6)]],
+                                     device uint* cidx [[buffer(7)]],
+                                     device uint* wtile [[buffer(8)]],
+                                     device uint* ind [[buffer(9)]],
+                                     constant NcPlanArgs& a [[buffer(10)]],
+                                     ushort tid [[thread_index_in_threadgroup]],
+                                     ushort m [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup atomic_uint rows[512];
+  threadgroup uint offsets[512], totals[16];
+  if (a.M > 1) {
+    atomic_store_explicit(&rows[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  uint expert = 0;
+  if (m < a.M) {
+    float sigma[16], score[16];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i) {
+      const uint e = i * 32 + lane;
+      sigma[i] = sigm(logits[m * 512 + e]);
+      score[i] = sigma[i] + bias[e];
+    }
+    float sum = 0, selected = 0;
+    for (uint j = 0; j < 10; ++j) {
+      float best = -INFINITY, value = 0;
+      uint id = lane;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 16; ++i) {
+        if (score[i] > best) {
+          best = score[i];
+          id = i * 32 + lane;
+          value = sigma[i];
+        }
+      }
+      const float high = simd_max(best);
+      const uint pick = simd_min(best == high ? id : 512u);
+      const float v = simd_shuffle(value, ushort(pick & 31));
+      sum += v;
+      if (lane == j) { expert = pick; selected = v; }
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 16; ++i)
+        if (pick == i * 32 + lane) score[i] = -INFINITY;
+    }
+    if (lane < 10) weights[m * 10 + lane] = sum > 0 ? selected / sum * 3.16f : 0.0f;
+  }
+
+  // AR has ten distinct experts. Use top-k order directly for both GEMMs.
+  if (a.M == 1) {
+    if (lane < 10) {
+      slots[lane] = expert;
+      roff[lane] = lane;
+      cidx[lane] = lane;
+      rcnt[lane] = 1;
+      rlist[lane] = 0;
+      wtile[lane] = uint(lane) << 16;
+    }
+    if (!lane) {
+      ind[0] = a.gx_gu; ind[1] = 10; ind[2] = 1;
+      ind[3] = a.gx_dn; ind[4] = 10; ind[5] = 1;
+    }
+    return;
+  }
+
+  // At most one hit per row per expert. A bit mask gives both the count
+  // and a deterministic compact row index without a second atomic pass.
+  if (m < a.M && lane < 10)
+    atomic_fetch_or_explicit(&rows[expert], 1u << m, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint mask = atomic_load_explicit(&rows[tid], memory_order_relaxed);
+  const uint count = popcount(mask), tiles = (count + 3) / 4;
+  // Each field totals at most 16 * 10, so no carries between bytes.
+  const uint packed = (tiles << 16) | (count << 8) | uint(count != 0);
+  const uint inc = simd_prefix_inclusive_sum(packed);
+  if (lane == 31) totals[m] = inc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint prefix = inc - packed;
+  for (uint i = 0; i < m; ++i) prefix += totals[i];
+  const uint z = prefix & 255, offset = (prefix >> 8) & 255, tile = prefix >> 16;
+  offsets[tid] = offset;
+  if (count) {
+    slots[z] = tid;
+    roff[z] = offset;
+    rcnt[z] = count;
+    for (uint i = 0; i < tiles; ++i) wtile[tile + i] = (z << 16) | i;
+  }
+  if (tid == 511) {
+    ind[0] = a.gx_gu; ind[1] = tile + tiles; ind[2] = 1;
+    ind[3] = a.gx_dn; ind[4] = tile + tiles; ind[5] = 1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (m < a.M && lane < 10) {
+    const uint hits = atomic_load_explicit(&rows[expert], memory_order_relaxed);
+    const uint row = offsets[expert] + popcount(hits & ((1u << m) - 1));
+    rlist[row] = m;
+    cidx[m * 10 + lane] = row;
+  }
+}
+
+kernel void nc_moe_router_top10(device const float* logits [[buffer(0)]],
                                 device const float* bias [[buffer(1)]],
                                 device uint* ids [[buffer(2)]],
                                 device float* weights [[buffer(3)]],
-                                constant uint& logits [[buffer(4)]],
                                 uint m [[threadgroup_position_in_grid]],
                                 ushort e [[thread_index_in_threadgroup]]) {
   threadgroup float best[16], selected[10];
   threadgroup uint index[16], winner[10];
-  float logit = 0;
-  if (logits) logit = partials[m * 512 + e];
-  else {
-    for (uint k = 0; k < 4; ++k) logit += partials[(m * 512 + e) * 4 + k];
-  }
-  const float sigma = sigm(logit);
+  const float sigma = sigm(logits[m * 512 + e]);
   float score = sigma + bias[e];
   for (uint j = 0; j < 10; ++j) {
     const float high = simd_max(score);
@@ -301,27 +420,32 @@ kernel void nc_moe_router_top10(device const float* partials [[buffer(0)]],
 // floating-point combine, irrespective of the order rows enter a bucket.
 DANKATTN_DEFINE_PLAN_LISTS(nc_moe_plan_lists, NcPlanArgs)
 
-kernel void nc_moe_combine_rmsnorm(device const float* experts [[buffer(0)]],
+kernel void nc_moe_combine_rmsnorm(device const float4* experts [[buffer(0)]],
                                    device const uint* cidx [[buffer(1)]],
                                    device const float* weights [[buffer(2)]],
-                                   device const bfloat* norm [[buffer(3)]],
-                                   device bfloat* frag [[buffer(4)]],
+                                   device const bfloat4* norm [[buffer(3)]],
+                                   device bfloat4* frag [[buffer(4)]],
                                    constant uint& packed [[buffer(5)]],
                                    uint m [[threadgroup_position_in_grid]],
                                    ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float sums[8];
-  float x[3] = {0, 0, 0};
-  for (uint j = 10 * m; j < 10 * m + 10; ++j)
-    for (uint i = 0; i < 3; ++i)
-      x[i] = fma(weights[j], experts[cidx[j] * 768 + tid + i * 256], x[i]);
+  // Three lanes per quartet load the three 256-column stripes. Transpose
+  // only for RMS so each of the original 256 lanes squares in stripe order.
+  const uint d = tid / 4 + (tid & 3) * 64;
+  float4 x = 0.0f;
+  if (d < 192) {
+#pragma clang loop unroll(full)
+    for (uint j = 10 * m; j < 10 * m + 10; ++j)
+      x = fma(float4(weights[j]), experts[cidx[j] * 192 + d], x);
+  }
+  const float4 v = transpose_lane4(x, tid);
   float ss = 0;
-  for (uint i = 0; i < 3; ++i) ss = fma(x[i], x[i], ss);
+  for (uint i = 0; i < 3; ++i) ss = fma(v[i], v[i], ss);
   const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 768.0f + 1e-5f);
-  for (uint i = 0; i < 3; ++i) {
-    const uint d = tid + i * 256;
-    const bfloat v = bfloat(x[i] * r * float(norm[d]));
-    if (packed) frag[frag_off(m, d, 768)] = v;
-    else ((device float*)frag)[m * 768 + d] = float(v);
+  if (d < 192) {
+    const bfloat4 y = bfloat4(x * r * float4(norm[d]));
+    if (packed) frag[frag_off(m, d * 4, 768) / 4] = y;
+    else ((device float4*)frag)[m * 192 + d] = float4(y);
   }
 }
 
