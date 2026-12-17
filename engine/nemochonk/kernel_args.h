@@ -32,6 +32,9 @@ struct NcMxArgs {
 // nc_wide_write_read_rmsnorm[_frag|_mxfp8](streams, read, norm, out, update,
 //   shared, write, retention, [frag:bf16,] flags:uint2)  M groups of 256
 // flags = (add shared, keep out when emitting frag).
+// nc_wide_write_read_moe(streams, read, norm, out, update, shared, write, retention,
+//   frag:bf16, short_read, short_norm, shortcut, flags:uint2) M groups of 256
+// flags = (add shared, emit MX fragment). Both outputs are FP32 rows.
 // nc_raw_gdp_pf(frag:bf16, decay:bf16, beta:bf16, yd, yb, M:uint)
 // (2,ceil(M/32)) groups of 128. K=3072, N=24+72.
 // nc_raw_pf(x, w:bf16, y, args)  (ceil(N/24),ceil(M/32)) groups of 128, K=3072, N divisible by 4
@@ -54,8 +57,9 @@ struct NcQuantArgs {
 };
 
 // nc_moe_router_scores(shortcut, gate:bf16, logits[M,512]) (512,M) groups of 32.
+// nc_moe_router_top10_single(logits, biases, weights, slots) M=1, one group of 32.
 // nc_moe_router_top10_plan(logits, biases, weights, slots, roff, rcnt, rlist, cidx, wtile, ind, args)
-//   One group of 32 for M=1 or 512 for M=2..16. Same compact buffers as prefill.
+//   One group of 512 for M=2..16. M=2..4 skips wtile only.
 // Prefill uses mmp logits followed by two dispatches:
 // nc_moe_router_top10(logits, biases, ids:u32, weights) M groups of 512
 // nc_moe_plan_lists(ids, slots, nslots, roff, rcnt, rlist, cidx, args, wtile, ind)
@@ -63,8 +67,8 @@ struct NcQuantArgs {
 //   rlist/cidx/wtile[M*10], ind[6] (two dispatches at byte offsets 0,12).
 //   mmpg rm=1, ldx=0 for W1, ldx=2 for W2. Use the same tile_rows for both.
 // Both combine and ogate write FP32 rows for decode or BF16 fragments when packed.
-// nc_moe_combine_rmsnorm(experts[M*10,768], cidx, weights, norm, out, packed:u32)
-//   M groups of 256. cidx maps [M,10] to compact rows.
+// nc_moe_combine_rmsnorm(experts[M*10,768], cidx, weights, norm, out, flags:uint2)
+//   M groups of 256. flags = (packed, direct rank order). Only M=1 bypasses cidx.
 // nc_mtp_concat_norm_mxfp8(table:bf16, h, norm_e, norm_h, frag:bf16, ids:u32)
 //   (2,M) groups of 256. Gather table[ids[m]] during normalization.
 // nc_bf16_lmhead_argmax(x, w:bf16, partials, args) VOCAB/16 groups of 128.

@@ -331,9 +331,13 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
   } else {
     static_assert(MAXM == 16 && EXPERTS == 512 && TOP_K == 10);
     run("nc_moe_router_scores",grid(EXPERTS,M),32,{shortcut,raw(p+"gate",EXPERTS*D),logits});
-    run("nc_moe_router_top10_plan",grid(1),M == 1 ? 32 : 512,
-        {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
-        NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},10);
+    if (M == 1) {
+      run("nc_moe_router_top10_single",grid(1),32,{logits,bias,prob,tmp("slots")});
+    } else {
+      run("nc_moe_router_top10_plan",grid(1),512,
+          {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
+          NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},10);
+    }
   }
   auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
@@ -343,7 +347,8 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
   // Decode W1 writes W2-ready fragments into expert_h. Its own input uses tmp("frag").
   if (use_mmp) h=relu_frag(h,EXPERT_H,true);
   mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,true,true);
-  run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined},uint32_t(use_mmp),5);
+  run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined},
+      std::array<uint32_t,2>{uint32_t(use_mmp),uint32_t(M == 1)},5);
   auto routed=tmp("routed"), shared=tmp("shared");
   mm(p+"up_proj",16,D,LATENT,combined,routed,use_mmp);
   dense(p+"shared_",x,shared,SHARED_H,mx);
@@ -527,8 +532,17 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     const auto& block=BLOCKS[b];
     string p=string(b<10?"b0":"b")+std::to_string(b)+".";
     // All GDP prefill projections now consume the packed BF16 input.
-    read(p+"attn_",x,wide,block.gdp ? nil : mx,!(block.gdp && wide));
-    if (block.moe) read(p+"moe.short_",shortcut,short_f);
+    if (block.moe && M <= MAXM && pending.update) {
+      run("nc_wide_write_read_moe",grid(M),256,
+          {streams,raw(p+"attn_read_logit",3,32),raw(p+"attn_norm",D),x,
+           pending.update,pending.shared ? pending.shared : pending.update,pending.gain,pending.retention,
+           mx,raw(p+"moe.short_read_logit",3,32),raw(p+"moe.short_norm",D),shortcut},
+          std::array<uint32_t,2>{uint32_t(pending.shared != nil),uint32_t(!block.gdp)},12);
+      pending={};
+    } else {
+      read(p+"attn_",x,wide,block.gdp ? nil : mx,!(block.gdp && wide));
+      if (block.moe) read(p+"moe.short_",shortcut,short_f);
+    }
     if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf);
     else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx);
     write(p+"attn_",update);
