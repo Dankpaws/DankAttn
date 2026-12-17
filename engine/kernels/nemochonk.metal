@@ -100,10 +100,11 @@ kernel void nc_moe_router_partials(device const float* shortcut [[buffer(0)]],
                                    device float* partials [[buffer(2)]],
                                    uint3 p [[threadgroup_position_in_grid]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
-  float sum = 0;
-  for (uint k = p.y * 768 + lane; k < (p.y + 1) * 768; k += 32)
-    sum = fma(shortcut[p.z * 3072 + k], float(gate[p.x * 3072 + k]), sum);
-  sum = simd_sum(sum);
+  device const float4* xv = (device const float4*)(shortcut + p.z * 3072u + p.y * 768u);
+  device const bfloat4* wv = (device const bfloat4*)(gate + p.x * 3072u + p.y * 768u);
+  float4 acc = 0.0f;
+  for (uint k = lane; k < 192u; k += 32u) acc = fma(xv[k], float4(wv[k]), acc);
+  float sum = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
   if (!lane) partials[(p.z * 512 + p.x) * 4 + p.y] = sum;
 }
 
