@@ -1,7 +1,7 @@
 #!/bin/sh
 # Unified build script for DankAttn Metal 4 engines on Apple Silicon.
 # Usage:
-#   sh build.sh [all|qwen4|hy4|inkling2|ernie55|bench] [output_path] [extra clang flags...]
+#   sh build.sh [all|qwen4|hy4|inkling2|ernie55|nemochonk|bench] [output_path] [extra clang flags...]
 #   sh build.sh build/dankattn [extra clang flags...]   (Qwen engine to an explicit path)
 # qwen4 builds build/dankattn, the engine for Qwen4 (MoE and dense) and Qwen3.8-Flash-Next packs; `flash` and
 # `opus` are older names for the same target.
@@ -56,6 +56,7 @@ case "$target" in
     build_one "build/dankattn-hy4"      "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
     build_one "build/dankattn-inkling2" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $FRAMEWORKS -framework IOKit
     build_one "build/dankattn-ernie55"  "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
+    build_one "build/dankattn-nemochonk" "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
     build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
     ;;
   hy4)
@@ -66,6 +67,9 @@ case "$target" in
     ;;
   ernie55)
     build_one "${out:-build/dankattn-ernie55}" "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
+    ;;
+  nemochonk)
+    build_one "${out:-build/dankattn-nemochonk}" "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
     ;;
   qwen4|flash|opus)
     build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
@@ -88,7 +92,7 @@ case "$target" in
     mkdir -p build && $CXX -std=c++20 -O2 bench/cpuload.cpp -o build/cpuload.new && mv build/cpuload.new build/cpuload && echo "built build/cpuload"
     ;;
   *)
-    echo "usage: sh build.sh [all|qwen4|hy4|inkling2|ernie55|bench] [out] [extra clang flags...]" >&2
+    echo "usage: sh build.sh [all|qwen4|hy4|inkling2|ernie55|nemochonk|bench] [out] [extra clang flags...]" >&2
     exit 2
     ;;
 esac
