@@ -2,6 +2,7 @@
 // Execute the decode shader with CPU stand-ins for Metal types and SIMD shuffles.
 #include "../engine/nemochonk/config.h"
 #include "../engine/nemochonk/kernel_args.h"
+#include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -32,14 +33,14 @@ static float4 fma(float4 a, float4 b, float4 c) {
 }
 
 struct uint4 { uint2 xy, zw; };
-template<class T> static T as_type(uint2 v) { return std::bit_cast<T>(v); }
+template<class T, class U> static T as_type(U v) { return std::bit_cast<T>(v); }
 
 // Run the low half once to supply the high half's weight exchanges.
 // The descending pass then has all the partners needed by lane zero.
 static uint current, stage, step;
 static uint2 simd_shuffle_xor(uint2 v, ushort mask) {
-  static uint2 sent[D/256][32];
-  assert(mask == 16 && step < D/256);
+  static uint2 sent[4*D/256][32];
+  assert(mask == 16 && step < 4*D/256);
   auto& values = sent[step++];
   values[current] = v;
   return values[current ^ mask];
@@ -55,6 +56,9 @@ static float simd_shuffle_xor(float s, ushort mask) {
   values[current] = s;
   return !(current & mask) ? values[current ^ mask] : 0;
 }
+// Run SIMD groups in descending order so group zero sees all four winners.
+#define threadgroup static
+#define threadgroup_barrier(flags) ((void)0)
 #define device
 #define constant const
 #define kernel
@@ -62,12 +66,19 @@ static float simd_shuffle_xor(float s, ushort mask) {
 #undef kernel
 #undef constant
 #undef device
+#undef threadgroup_barrier
+#undef threadgroup
 
-static std::vector<float> run(const float4* x, const bfloat4* w, NcBf16Args a) {
-  std::vector<float> y(a.N*a.M, NAN);
+static std::vector<uint4> pack(const bfloat4* w, NcBf16Args a) {
   std::vector<uint4> packed(a.N*a.K/8);
   for (uint i=0; i<packed.size(); ++i)
     packed[i]={std::bit_cast<uint2>(w[2*i]),std::bit_cast<uint2>(w[2*i+1])};
+  return packed;
+}
+
+static std::vector<float> run(const float4* x, const bfloat4* w, NcBf16Args a) {
+  std::vector<float> y(a.N*a.M, NAN);
+  auto packed=pack(w,a);
   auto shader = a.M == 1 ? nc_bf16_mm : nc_bf16_verify;
   for (uint m=0; m<a.M; m+=4)
     for (uint n=0; n<a.N; ++n) {
@@ -151,7 +162,65 @@ static void check(uint k, bool exact) {
   }
 }
 
+static void check_lmhead(uint n, uint k, bool tie) {
+  std::mt19937 rng(17);
+  auto value = [&]() { return float(int(rng()%31)-15); };
+  std::vector<float4> x(k/4);
+  std::vector<bfloat4> w(n*k/4);
+  for (auto& q:x) q={value(),value(),value(),value()};
+  for (auto& q:w) q={value(),value(),value(),value()};
+  x[0]={1,1,1,1};
+  if (tie) {
+    // A BF16-rounded logit would incorrectly tie token zero with the maxima.
+    for (uint t:{0u, 13u, 14u, 15u, 16u, n-1}) {
+      std::fill_n(w.data()+t*k/4,k/4,bfloat4{});
+      w[t*k/4]={0x1p20f, float(t!=0), 0, 0};
+    }
+  }
+  NcBf16Args a{n,k,1,1};
+  auto logits=run(x.data(),w.data(),a);
+  NcWinner old{0,UINT32_MAX};
+  for (uint base=0; base<n; base+=1024) {
+    NcWinner part{0,UINT32_MAX};
+    for (uint lane=0; lane<256; ++lane)
+      for (uint i=base+lane; i<base+1024; i+=256)
+        part=nc_best(part,nc_candidate(std::bit_cast<uint>(logits[i]),i));
+    old=nc_best(old,part);
+  }
+  auto packed=pack(w.data(),a);
+  std::vector<NcWinner> parts(n/16);
+  for (uint g=0; g<n/16; ++g) {
+    for (int sg=3; sg>=0; --sg) {
+      auto visit = [&](uint lane) {
+        current=lane;
+        stage=step=0;
+        nc_bf16_lmhead_argmax(x.data(),packed.data(),parts.data(),a,g,sg,lane);
+        assert(step==4*k/256 && stage==20);
+      };
+      for (int l=15; l>=0; --l) visit(l);
+      for (int l=31; l>=0; --l) visit(l);
+    }
+    NcWinner ref{0,UINT32_MAX};
+    for (uint i=g*16; i<g*16+16; ++i)
+      ref=nc_best(ref,nc_candidate(std::bit_cast<uint>(logits[i]),i));
+    assert(ref.key==parts[g].key && ref.token==parts[g].token);
+  }
+  NcWinner winner{0,UINT32_MAX};
+  for (uint lane=0; lane<256; ++lane) {
+    NcWinner v=parts[lane];
+    for (uint i=lane+256; i<parts.size(); i+=256) v=nc_best(v,parts[i]);
+    winner=nc_best(winner,v);
+  }
+  assert(winner.token==old.token && winner.key==old.key);
+  if (tie) assert(winner.token==13);
+}
+
 int main() {
+  static_assert(VOCAB==NC_LM_PARTS*16);
+  check_lmhead(4096,D,false);
+  check_lmhead(4096,D,true);
+  check_lmhead(VOCAB,256,true);
+  puts("Fused LM head matched all partial winners and draft tokens");
   static_assert(LATENT%256==0 && O_GATE%256==0 && D%256==0 && MAXM==16);
   for (uint k:{LATENT,O_GATE,D}) {
     check(k,true);

@@ -325,14 +325,22 @@ kernel void nc_moe_combine_rmsnorm(device const float* experts [[buffer(0)]],
   }
 }
 
-kernel void nc_mtp_concat_norm(device const bfloat* table [[buffer(0)]],
-                               device const float* h [[buffer(1)]],
-                               device const bfloat* norm_e [[buffer(2)]],
-                               device const bfloat* norm_h [[buffer(3)]],
-                               device float* out [[buffer(4)]],
-                               device const uint* ids [[buffer(5)]],
-                               uint2 p [[threadgroup_position_in_grid]],
-                               ushort tid [[thread_index_in_threadgroup]]) {
+// A SIMD group owns a contiguous MX block on each iteration. Keep
+// the original BF16 boundary between RMS normalization and quantization.
+static inline bfloat nc_mtp_quant(float normalized) {
+  float scale;
+  uchar code;
+  return nc_quant_value(float(bfloat(normalized)), scale, code);
+}
+
+kernel void nc_mtp_concat_norm_mxfp8(device const bfloat* table [[buffer(0)]],
+                                     device const float* h [[buffer(1)]],
+                                     device const bfloat* norm_e [[buffer(2)]],
+                                     device const bfloat* norm_h [[buffer(3)]],
+                                     device bfloat* out [[buffer(4)]],
+                                     device const uint* ids [[buffer(5)]],
+                                     uint2 p [[threadgroup_position_in_grid]],
+                                     ushort tid [[thread_index_in_threadgroup]]) {
   device const bfloat* emb = table + ids[p.y] * 3072u;
   threadgroup float sums[8];
   float x[12], ss = 0;
@@ -345,8 +353,76 @@ kernel void nc_mtp_concat_norm(device const bfloat* table [[buffer(0)]],
   for (uint i = 0; i < 12; ++i) {
     const uint d = tid + i * 256;
     const float w = p.x == 0 ? float(norm_e[d]) : float(norm_h[d]);
-    out[(p.y * 2 + p.x) * 3072 + d] = float(bfloat(x[i] * r * w));
+    out[frag_off(p.y, p.x * 3072 + d, 6144)] = nc_mtp_quant(x[i] * r * w);
   }
+}
+
+// Inlined callers select the residual inputs and required output layouts.
+// Attention also needs FP32 rows for its index projections.
+static inline void nc_mtp_norm(device const float* x, device const bfloat* w,
+                               device const float* update, device const float* shared,
+                               device float* residual, device float* out, device bfloat* mx,
+                               uint m, ushort tid, threadgroup float* sums) {
+  float values[12], ss = 0;
+  for (uint i = 0; i < 12; ++i) {
+    const uint d = m * 3072 + tid + i * 256;
+    float v = x[d];
+    if (update) {
+      const float delta = shared ? update[d] + shared[d] : update[d];
+      v = float(bfloat(v + delta));
+      if (residual) residual[d] = v;
+    }
+    values[i] = v;
+    ss = fma(v, v, ss);
+  }
+  const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
+  for (uint i = 0; i < 12; ++i) {
+    const uint d = tid + i * 256;
+    const float y = values[i] * r * float(w[d]);
+    if (out) out[m * 3072 + d] = float(bfloat(y));
+    if (mx) mx[frag_off(m, d, 3072)] = nc_mtp_quant(y);
+  }
+}
+
+kernel void nc_mtp_attn_norm(device const float* x [[buffer(0)]],
+                             device const bfloat* w [[buffer(1)]],
+                             device float* out [[buffer(2)]],
+                             device bfloat* mx [[buffer(3)]],
+                             uint m [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_mtp_norm(x, w, nullptr, nullptr, nullptr, out, mx, m, tid, sums);
+}
+
+kernel void nc_mtp_short_norm(device const float* x [[buffer(0)]],
+                              device const bfloat* w [[buffer(1)]],
+                              device float* out [[buffer(2)]],
+                              uint m [[threadgroup_position_in_grid]],
+                              ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_mtp_norm(x, w, nullptr, nullptr, nullptr, out, nullptr, m, tid, sums);
+}
+
+kernel void nc_mtp_ffn_norm(device const float* x [[buffer(0)]],
+                            device const bfloat* w [[buffer(1)]],
+                            device const float* update [[buffer(2)]],
+                            device float* residual [[buffer(3)]],
+                            device bfloat* mx [[buffer(4)]],
+                            uint m [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_mtp_norm(x, w, update, nullptr, residual, nullptr, mx, m, tid, sums);
+}
+
+kernel void nc_mtp_out_norm(device const float* x [[buffer(0)]],
+                            device const bfloat* w [[buffer(1)]],
+                            device const float* update [[buffer(2)]],
+                            device const float* shared [[buffer(3)]],
+                            device float* out [[buffer(4)]],
+                            uint m [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_mtp_norm(x, w, update, shared, nullptr, out, nullptr, m, tid, sums);
 }
 
 // Reduce each SIMD group to its highest key and lowest matching token.
@@ -363,25 +439,12 @@ static inline NcWinner nc_group_best(NcWinner v, threadgroup NcWinner* tmp, usho
   return v;
 }
 
-kernel void nc_argmax_part(device const uint* logits [[buffer(0)]],
-                           device NcWinner* partials [[buffer(1)]],
-                           uint group [[threadgroup_position_in_grid]],
-                           ushort tid [[thread_index_in_threadgroup]]) {
-  threadgroup NcWinner tmp[8];
-  uint i = group * 1024 + tid;
-  NcWinner v = nc_candidate(logits[i], i);
-  for (uint j = 1; j < 4; ++j) {
-    i += 256;
-    v = nc_best(v, nc_candidate(logits[i], i));
-  }
-  v = nc_group_best(v, tmp, tid);
-  if (!tid) partials[group] = v;
-}
-
 kernel void nc_argmax_final(device const NcWinner* partials [[buffer(0)]],
                             device uint* token [[buffer(1)]],
                             ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup NcWinner tmp[8];
-  NcWinner v = nc_group_best(partials[tid], tmp, tid);
+  NcWinner v = partials[tid];
+  for (uint i = tid + 256; i < NC_LM_PARTS; i += 256) v = nc_best(v, partials[i]);
+  v = nc_group_best(v, tmp, tid);
   if (!tid) *token = v.token;
 }

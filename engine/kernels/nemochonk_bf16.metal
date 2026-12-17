@@ -2,7 +2,7 @@
 // Physical lanes i and i+16 load quartets (2i,2i+1) and (2i+32,2i+33).
 // Exchange the middle two so each accumulator still visits q, q+32, ...
 template<uint Rows>
-static inline void nc_bf16_tile(device const float4* x, device const uint4* w,
+static inline float nc_bf16_tile(device const float4* x, device const uint4* w,
                                device float* y, constant NcBf16Args& a,
                                uint m, uint n, ushort lane) {
   const uint stride = a.K / 4;
@@ -22,6 +22,7 @@ static inline void nc_bf16_tile(device const float4* x, device const uint4* w,
       acc[r] = fma(x[i + 32], second, acc[r]);
     }
   }
+  float first_row = 0;
 #pragma clang loop unroll(full)
   for (uint r = 0; r < Rows; ++r) {
     float s = (acc[r].x + acc[r].y) + (acc[r].z + acc[r].w);
@@ -29,8 +30,10 @@ static inline void nc_bf16_tile(device const float4* x, device const uint4* w,
 #pragma clang loop unroll(full)
     for (ushort mask = 8; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
     s += simd_shuffle_xor(s, ushort(16));
-    if (!lane) y[(m + r) * a.N + n] = a.logits ? s : float(bfloat(s));
+    if (!r) first_row = s;
+    if (y && !lane) y[(m + r) * a.N + n] = a.logits ? s : float(bfloat(s));
   }
+  return first_row;
 }
 
 kernel void nc_bf16_mm(device const float4* x [[buffer(0)]],
@@ -57,4 +60,26 @@ kernel void nc_bf16_verify(device const float4* x [[buffer(0)]],
     case 3: nc_bf16_tile<3>(x, w, y, a, m, n, lane); break;
     default: nc_bf16_tile<4>(x, w, y, a, m, n, lane); break;
   }
+}
+
+// Four consecutive logits per SIMD group. Use the same lane-zero result
+// as nc_bf16_mm, including the FP32 summation order and signed zero.
+kernel void nc_bf16_lmhead_argmax(device const float4* x [[buffer(0)]],
+                                  device const uint4* w [[buffer(1)]],
+                                  device NcWinner* partials [[buffer(2)]],
+                                  constant NcBf16Args& a [[buffer(3)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcWinner tmp[4];
+  NcWinner best{0, 0xffffffffu};
+  for (uint j = 0; j < 4; ++j) {
+    const uint n = group * 16 + sg * 4 + j;
+    const float s = nc_bf16_tile<1>(x, w, nullptr, a, 0, n, lane);
+    if (!lane) best = nc_best(best, nc_candidate(as_type<uint>(s), n));
+  }
+  if (!lane) tmp[sg] = best;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane)
+    partials[group] = nc_best(nc_best(tmp[0], tmp[1]), nc_best(tmp[2], tmp[3]));
 }

@@ -53,10 +53,11 @@ struct NcQuantArgs {
 // Both combine and ogate write FP32 rows for decode or BF16 fragments when packed.
 // nc_moe_combine_rmsnorm(experts[M*10,768], cidx, weights, norm, out, packed:u32)
 //   M groups of 256. cidx maps [M,10] to compact rows.
-// nc_mtp_concat_norm(table:bf16, h, norm_e, norm_h, out[M,6144], ids:u32)
+// nc_mtp_concat_norm_mxfp8(table:bf16, h, norm_e, norm_h, frag:bf16, ids:u32)
 //   (2,M) groups of 256. Gather table[ids[m]] during normalization.
-// nc_argmax_part(logits, partials) 256 groups of 256, four tokens per lane.
+// nc_bf16_lmhead_argmax(x, w:bf16, partials, args) VOCAB/16 groups of 128.
 // nc_argmax_final(partials, token) one group of 256.
+enum : NcUint { NC_LM_PARTS = 262144 / 16 };
 struct NcWinner { NcUint key, token; };
 
 // Order IEEE float bits as unsigned integers, including subnormals. Both

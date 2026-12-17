@@ -19,8 +19,7 @@ using dankattn::Raw;
 static constexpr MTLSize grid(size_t x, size_t y=1, size_t z=1) { return {x,y,z}; }
 static_assert(NC_ASPLIT == ASPLIT && NC_TOPK == INDEX_TOPK);
 
-// Glue for raw (non-fragment) projections, fragment conversion and the
-// single-stream residuals in MTP. All reductions have a fixed lane order.
+// Glue for raw (non-fragment) projections and fragment conversion.
 static constexpr char glue[] = R"MSL(
 // Eight rows share each weight load. Keep the original six FMAs per
 // lane and reduce all rows across the four SIMD groups with one barrier.
@@ -53,22 +52,6 @@ kernel void nc_raw_pf(device const float4* x [[buffer(0)]], device const bfloat4
 kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buffer(1)]],
                     constant uint& k [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
   if (p.x < k) f[frag_off(p.y,p.x,k)] = bfloat(x[p.y*k+p.x]);
-}
-kernel void nc_round(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-  x[i] = float(bfloat(x[i]));
-}
-kernel void nc_add(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],
-                   device float* z [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-  z[i] = x[i]+y[i];
-}
-kernel void nc_norm(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
-                    device float* y [[buffer(2)]], uint m [[threadgroup_position_in_grid]],
-                    ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup float tmp[8];
-  float s=0;
-  for (uint i=t;i<3072;i+=256) { float v=x[m*3072+i]; s=fma(v,v,s); }
-  float r=rsqrt(tg_sum(s,tmp,t,ushort(256))/3072.f+1e-5f);
-  for (uint i=t;i<3072;i+=256) y[m*3072+i]=float(bfloat(x[m*3072+i]*r*float(w[i])));
 }
 )MSL";
 
@@ -451,14 +434,21 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   string i=p+"idx.";
   auto qi=tmp("qi"), ki=tmp("ki"), wi=tmp("wi"), norm=tmp("norm");
   auto q8=tmp("q8"), qs=tmp("qs"), sel=tmp("selected");
-  run("nc_layernorm_f32",grid(M),128,{x,raw(i+"q_in_norm_w",D),raw(i+"q_in_norm_b",D),norm},NcNormArgs{D},4);
-  mm(i+"wq_b",80,512,D,norm,qi);
+  // Index keys survive for future queries. Queries are local to this step
+  // and only used when attention actually selects a sparse subset.
+  const bool select = !cache_only && pos+M > INDEX_TOPK;
+  if (select) {
+    run("nc_layernorm_f32",grid(M),128,{x,raw(i+"q_in_norm_w",D),raw(i+"q_in_norm_b",D),norm},NcNormArgs{D},4);
+    mm(i+"wq_b",80,512,D,norm,qi);
+  }
   const bool use_mmp = M > MAXM;
   mm(i+"wk",16,128,D,use_mmp && packed ? packed : x,ki,use_mmp && packed != nil);
   run("nc_layernorm_f32",grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
-  run("nc_idx_fp8_quant_store",grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
-  if (cache_only) return;
-  if (pos+M > INDEX_TOPK) {
+  if (!select) {
+    run("nc_idx_key_store",grid(M),32,{norm,kv.index,kv.scale},a,3);
+    if (cache_only) return;
+  } else {
+    run("nc_idx_fp8_quant_store",grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
     mm(i+"weights_proj",16,4,D,x,wi);
     const uint32_t stride = pos+M;
     const size_t bytes = score_bytes(m.cap);
@@ -551,41 +541,33 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
 }
 
 void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
-  auto concat=tmp("concat",PFM*2*D*4);
+  auto concat=tmp("frag",max_elems*2);
   auto table=raw("embed.weight",size_t(VOCAB)*D);
   auto out=tmp("draft_hidden"), x=tmp("mtp_x"), r=tmp("mtp_r"), z=tmp("update");
   auto input=tmp("x"), shortcut=tmp("shortcut");
-  run("nc_mtp_concat_norm",grid(2,M),256,{table,hidden,raw("mtp.norm_e",D),
+  // Routed experts overwrite frag before the shared expert consumes its input.
+  auto mx=tmp("wide_frag",PFM*D*2);
+  run("nc_mtp_concat_norm_mxfp8",grid(2,M),256,{table,hidden,raw("mtp.norm_e",D),
       raw("mtp.norm_h",D),concat,ids});
-  mm("mtp.linear",80,D,2*D,concat,x);
-  auto norm = [&](Buffer src, const string& name, Buffer dst) {
-    run("nc_norm",grid(M),256,{src,raw("mtp."+name,D),dst});
-  };
-  norm(x,"attn_norm",input);
-  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM,nil,nil,cache_only);
+  mm("mtp.linear",80,D,2*D,concat,x,true);
+  run("nc_mtp_attn_norm",grid(M),256,{x,raw("mtp.attn_norm",D),input,mx});
+  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM,nil,mx,cache_only);
   if (cache_only) return;
-  flat("nc_add",M*D,{x,z,r});
-  flat("nc_round",M*D,{r});
-  norm(x,"short_norm",shortcut);
-  norm(r,"ffn_norm",input);
-  auto [routed,shared] = moe("mtp.moe.",shortcut,input,nil);
-  flat("nc_add",M*D,{routed,shared,z});
-  flat("nc_add",M*D,{r,z,r});
-  flat("nc_round",M*D,{r});
-  norm(r,"out_norm",out);
+  run("nc_mtp_short_norm",grid(M),256,{x,raw("mtp.short_norm",D),shortcut});
+  run("nc_mtp_ffn_norm",grid(M),256,{x,raw("mtp.ffn_norm",D),z,r,mx});
+  auto [routed,shared] = moe("mtp.moe.",shortcut,nil,nil,mx);
+  run("nc_mtp_out_norm",grid(M),256,{r,raw("mtp.out_norm",D),routed,shared,out});
 }
 
 void Model::Impl::nc_argmax_vocab(Arg token) {
   static_assert(D % 256 == 0);
-  static_assert(VOCAB == 256*1024 && sizeof(NcWinner) == 8);
+  static_assert(VOCAB == NC_LM_PARTS*16 && sizeof(NcWinner) == 8);
   // Keep M intact for the next depth's hidden-row offset.
   Raw last{tmp("draft_hidden"),size_t(M-1)*D*4,D*4};
-  auto logits=tmp("draft_logits",VOCAB*4);
   auto& w=weight("output.weight",size_t(VOCAB)*D,16);
   if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
-  run("nc_bf16_mm",grid(VOCAB/4),128,{last,w.data,logits},NcBf16Args{VOCAB,D,1,1},3);
-  auto part=tmp("argmax_part",256*sizeof(NcWinner));
-  run("nc_argmax_part",grid(256),256,{logits,part});
+  auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcWinner));
+  run("nc_bf16_lmhead_argmax",grid(NC_LM_PARTS),128,{last,w.data,part},NcBf16Args{VOCAB,D,1,1},3);
   run("nc_argmax_final",grid(1),256,{part,token});
 }
 

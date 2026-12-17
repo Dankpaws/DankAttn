@@ -77,6 +77,12 @@ static inline void nc_quant128(device const float* src, device uchar* dst,
       uchar4(nc_pack8(v.x), nc_pack8(v.y), nc_pack8(v.z), nc_pack8(v.w));
 }
 
+kernel void nc_idx_key_store(device const float* ki [[buffer(0)]], device uchar* ki8 [[buffer(1)]],
+                             device float* ks [[buffer(2)]], constant NcDsaArgs& a [[buffer(3)]],
+                             uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+  nc_quant128(ki + row * 128, ki8, ks, a.p0 + row, lane);
+}
+
 kernel void nc_idx_fp8_quant_store(device const float* qi [[buffer(0)]], device const float* ki [[buffer(1)]],
                                    device uchar* qi8 [[buffer(2)]], device uchar* ki8 [[buffer(3)]],
                                    device float* qs [[buffer(4)]], device float* ks [[buffer(5)]],

@@ -125,6 +125,18 @@ static void test_argmax() {
           part=nc_best(part,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i));
       winner=nc_best(winner,part);
     }
+    NcWinner fused{0,UINT32_MAX};
+    for (uint32_t lane=0; lane<256; ++lane) {
+      NcWinner v{0,UINT32_MAX};
+      for (uint32_t g=lane; g<NC_LM_PARTS; g+=256) {
+        NcWinner part{0,UINT32_MAX};
+        for (uint32_t i=g*16; i<g*16+16; ++i)
+          part=nc_best(part,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i));
+        v=nc_best(v,part);
+      }
+      fused=nc_best(fused,v);
+    }
+    assert(fused.token==winner.token && fused.key==winner.key);
     assert(winner.token==std::max_element(logits.begin(),logits.end())-logits.begin());
   };
   check();
