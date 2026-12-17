@@ -1,6 +1,6 @@
 #!/bin/sh
 # Pull the latest DankAttn release (or branch) and rebuild any installed engine binaries.
-# Usage: sh update.sh [--main | --ref <tag|branch>] [qwen4|inkling2|hy4|ernie55|all]
+# Usage: sh update.sh [--main | --ref <tag|branch>] [qwen4|inkling2|hy4|ernie55|nemochonk|all]
 set -e
 cd "$(dirname "$0")"
 
@@ -16,13 +16,13 @@ main() {
         [ $# -ge 2 ] || { echo "error: --ref requires a tag or branch name" >&2; exit 64; }
         ref="$2"; shift 2 ;;
       -h|--help)
-        echo "Usage: sh update.sh [--main | --ref <tag|branch>] [qwen4|inkling2|hy4|ernie55|all]"
+        echo "Usage: sh update.sh [--main | --ref <tag|branch>] [qwen4|inkling2|hy4|ernie55|nemochonk|all]"
         echo "  Default: fast-forwards current branch, or advances a release-tag install to the latest v* tag."
         echo "  --main   Switch to / fast-forward origin/main (development HEAD)."
         echo "  --ref    Switch to a specific release tag or branch."
         exit 0
         ;;
-      qwen4|inkling2|hy4|ernie55|all|auto) target="$1"; shift ;;
+      qwen4|inkling2|hy4|ernie55|nemochonk|all|auto) target="$1"; shift ;;
       *) echo "Unknown option or target: $1" >&2; exit 64 ;;
     esac
   done
@@ -61,6 +61,10 @@ main() {
     sh ernie55/build_ernie55.sh
     built=1
   fi
+  if [ "$target" = "nemochonk" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-nemochonk ]; }; then
+    sh build.sh nemochonk
+    built=1
+  fi
   if [ "$target" = "qwen4" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn ]; }; then
     sh build.sh qwen4
     built=1
@@ -72,6 +76,7 @@ main() {
     echo "  sh inkling2/build_inkling2.sh   # Inkling-2-Mini"
     echo "  sh hy4/build_hy4.sh             # Hy4-flash"
     echo "  sh ernie55/build_ernie55.sh     # ERNIE-5.5-Flash-Preview"
+    echo "  sh build.sh nemochonk           # NemoChonk-Nano-95B-A7B-Preview (experimental)"
   fi
 
   echo "DankAttn updated: $before -> $after"

@@ -29,6 +29,10 @@ test that configuration on future releases. When a new pack does a job better, m
 point is to replace the one I used for that job. Adding another active pack makes sense
 when it serves a different workload or reaches Macs the current ones can't.
 
+**Experimental Day-0 candidate (`v2026.12.17`):** `nemochonk` (`NemoChonk-Nano-95B-A7B-Preview`)
+has experimental Day-0 support and is being evaluated as a potential replacement for `hy4`
+(Hy4-flash). If promoted, Hy4-flash will move to the legacy list below.
+
 If you have a candidate, [open a proposal](https://github.com/Dankpaws/DankAttn/issues/new?template=new-model-or-feature.yml)
 before doing a port. Tell me what you'd use it for, which pack it could replace or what
 it adds, and how we could catch wrong answers without benchmarking the whole model.

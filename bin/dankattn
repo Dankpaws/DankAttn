@@ -99,8 +99,8 @@ model_meta() {
     hy4-v3)
       M_NAME="hy4-v3"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3"
       M_PACK_DIRNAME="pack-g64-gptq-v3"; family_meta hy4 ;;
-    nemochonk|mistral-5-nano)
-      M_NAME="nemochonk"; M_HF_REPO=""; M_PACK_DIRNAME="nemochonk-pack"; M_MODEL_ID="nemochonk"; family_meta nemochonk ;;
+    nemochonk|nemochonk-nano|mistral-5-nano)
+      M_NAME="nemochonk"; M_HF_REPO="Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn"; M_PACK_DIRNAME="nemochonk-pack"; M_MODEL_ID="nemochonk"; family_meta nemochonk ;;
     ernie55|ernie|ernie-5.5|ernie-5.5-flash)
       M_NAME="ernie55"; M_HF_REPO="Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32"
       M_PACK_DIRNAME="pack-ernie55-w2-g32-w8attn"; family_meta ernie55 ;;
