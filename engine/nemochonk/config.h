@@ -6,7 +6,7 @@
 
 namespace nemochonk {
 inline constexpr char FAMILY[] = "nemochonk", BINARY[] = "build/dankattn-nemochonk";
-constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16, PFM = 1536;
+constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16, PFM = 2048;
 constexpr float NORM_EPS = 1e-5f, MAX_FORGET = .1f, INDEX_EPS = 1e-6f;
 constexpr uint32_t N_STREAMS = 3, N_SUBLAYERS = 72, N_BLOCKS = 40, N_GDP = 32, N_DSA = 8;
 constexpr uint32_t N_MOE = 28, N_DENSE = 4, N_NO_FFN = 8; // 40 mixers minus 32 FFNs in the checkpoint pattern
@@ -24,7 +24,7 @@ constexpr float VIT_THETA = 1e4f;
 constexpr uint32_t EOS = 2, IMG = 10, IMG_BREAK = 12, IMG_END = 13, THINK = 34, THINK_END = 35;
 constexpr uint64_t WIRED_LIMIT = 173ull << 29; // 86.5 GiB
 
-// One slab covers a full prefill chunk through 42K context. At 1M it
+// One slab covers a full prefill chunk through 32K context. At 1M it
 // holds 64 queries, reusing the same storage after each top-k dispatch.
 constexpr uint64_t score_bytes(uint32_t cap) {
   return std::min<uint64_t>(uint64_t(PFM)*cap*sizeof(uint32_t), 256u<<20);
