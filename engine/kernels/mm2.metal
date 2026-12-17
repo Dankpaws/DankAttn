@@ -930,11 +930,14 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #if defined(NC_PREFILL) && (WBITS == 80 || WBITS == 41)
 // UE8M0 scales can underflow half. Expand four adjacent exponent bytes
 // directly into FP32, preserving the scalar shift even for 0 and 255.
-static inline float4 nc_scale4(device const uchar* p) {
-  return as_type<float4>(uint4(*(device const uchar4*)p) << 23);
+// Keep prefetched scales packed until the corresponding matrix op.
+static inline uint2 nc_load_scales(device const uchar* p) {
+  return uint2(as_type<uint>(*(device const uchar4*)p),
+               as_type<uint>(*(device const uchar4*)(p + 16)));
 }
-static inline void nc_scales(device const uchar* p, thread float* s8) {
-  const float4 lo = nc_scale4(p), hi = nc_scale4(p + 16);
+static inline void nc_scales(uint2 packed, thread float* s8) {
+  const float4 lo = as_type<float4>(uint4(as_type<uchar4>(packed.x)) << 23);
+  const float4 hi = as_type<float4>(uint4(as_type<uchar4>(packed.y)) << 23);
   for (int q = 0; q < 4; ++q) { s8[q] = lo[q]; s8[q + 4] = hi[q]; }
 }
 #endif
@@ -1234,7 +1237,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         const uint gi = ks / KPG;
 #ifdef NC_PREFILL
         float s8[8];
-        nc_scales(Sp0 + gi * 32 + n0, s8);
+        nc_scales(nc_load_scales(Sp0 + gi * 32 + n0), s8);
 #else
         const device half* sp0 = Sp0 + gi * 32;
         float s8[8];
@@ -1243,7 +1246,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         for (int i = 0; i < 16; i++) { acc0[i] = fma(c0[i], s8[(i & 3) + 4 * (i >> 3)], acc0[i]); c0[i] = 0.0f; }
         if (has1) {
 #ifdef NC_PREFILL
-          nc_scales(Sp1 + gi * 32 + n0, s8);
+          nc_scales(nc_load_scales(Sp1 + gi * 32 + n0), s8);
 #else
           const device half* sp1 = Sp1 + gi * 32;
           for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp1[n0 + q4]); s8[4 + q4] = float(sp1[n0 + 16 + q4]); }
@@ -1496,7 +1499,11 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #ifdef CONTIG_X
   X += size_t((a.ldx == 2 ? (off >> 4) : 0u) + rb) * KS * 64;
 #else
+#ifdef NC_PREFILL
+  uint goff[CH][2];
+#else
   uint goff[CH][2][2];
+#endif
   bool gok[CH][2];
 #pragma clang loop unroll(full)
   for (uint t = 0; t < CH; ++t) {
@@ -1504,7 +1511,12 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
       const uint i = (rb + t) * 16u + m0 + 8u * r;
       gok[t][r] = i < count;
       const uint src = !gok[t][r] ? 0u : a.ldx == 0 ? rlist[off + i] : a.ldx == 1 ? i : off + i;
+#ifdef NC_PREFILL
+      // frag_off puts k bit 4 in offset bit 3 within the same lane.
+      goff[t][r] = frag_off(src, n0, a.K);
+#else
       for (int hh = 0; hh < 2; hh++) goff[t][hh][r] = frag_off(src, n0 + 16 * hh, a.K);
+#endif
     }
   }
 #endif
@@ -1532,6 +1544,13 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         if (u < nch)
           for (int q = 0; q < WV; q++) vp[u][q] = Wp[size_t(kc + u) * 32 * WV + q];
     }
+#ifdef NC_PREFILL
+    // Issue all four aligned scale pairs alongside vp, before the X gather.
+    uint2 scales[4];
+#pragma clang loop unroll(full)
+    for (uint u = 0; u < 4; ++u)
+      scales[u] = nc_load_scales(Sp + (kc + u) * 32 + n0);
+#endif
     const uint bank = (kc / 4u) % banks;
     if (sg < nch) {
       const uint ks_x = kc + sg;
@@ -1541,21 +1560,28 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #ifdef CONTIG_X
         const device act4_t* xp4 = (const device act4_t*)(X + ((t * KS + ks_x) * 32 + l) * 2);
         for (int q = 0; q < 4; q++) Xt[bank][t][sg][l][q] = xp4[q];
+#elif defined(NC_PREFILL)
+        for (int r = 0; r < 2; ++r) {
+          const device act_t* row = (const device act_t*)X + goff[t][r] + ks_x * 512;
+          for (int hh = 0; hh < 2; ++hh) {
+            const uint2 w = gok[t][r] ? *(const device uint2*)(row + 8 * hh) : uint2(0);
+            Xt[bank][t][sg][hh * 2 + r][l] = as_type<act4_t>(w);
+          }
+        }
 #else
         for (int hh = 0; hh < 2; hh++)
           for (int r = 0; r < 2; r++) {
             const uint2 w = gok[t][r] ? *(const device uint2*)((const device act_t*)X + goff[t][hh][r] + ks_x * 512) : uint2(0);
-#ifdef NC_PREFILL
-            Xt[bank][t][sg][hh * 2 + r][l] = as_type<act4_t>(w);
-#else
             Xt[bank][t][sg][l][hh * 2 + r] = as_type<act4_t>(w);
-#endif
           }
 #endif
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (valid_nf) {
+#ifdef NC_PREFILL
+#pragma clang loop unroll(full)
+#endif
       for (uint u = 0; u < nch; u++) {
         const uint ks = kc + u;
 #if WBITS == 40
@@ -1566,7 +1592,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #if WBITS != 40
 #ifdef NC_PREFILL
         float s8[8];
-        nc_scales(Sp + ks * 32 + n0, s8);
+        nc_scales(scales[u], s8);
 #else
         const device half* sp = Sp + (ks / KPG) * 32;
         const float4 s0 = float4(*(const device half4*)(sp + n0));
