@@ -72,15 +72,15 @@ NEMOCHONK_PACK=./nemochonk-pack NEMOCHONK_CAP=16384 server/nemochonk_serve.sh st
 
 Requires a Tekken v15 loader (`mistral-common==2.0.0rc1` or `tiktoken`) alongside the DankAttn server dependencies. Install `opencv-python-headless` for vision. Supports `reasoning_effort` (`low`, `high` default, `max`) and separates `reasoning_content` / Anthropic thinking blocks automatically.
 
-## Preliminary Day-0 Speeds (Unoptimized Baseline, M5 Ultra 96 GB)
+## Preliminary Day-0 Speeds (M5 Ultra 96 GB, `feat/nemochonk`)
 
-Early unoptimized Wave-1 bring-up numbers (full protocol v0.4 benchmark suite and Wave-3 prefill/decode kernel optimizations in progress):
+Early Day-0 bring-up and Wave-3 kernel numbers (full protocol v0.4 benchmark suite and additional optimizations in progress):
 
-| Workload | Day-0 Baseline | Notes |
+| Workload | Day-0 Result | Notes |
 | :--- | :---: | :--- |
-| Speculative decode (MTP depth-3, 128 tok) | **83.0 tok/s** | 1.80× vs AR; 79.5% draft acceptance (89/112) |
-| Plain AR decode (128 tok) | **46.2 tok/s** | 21.2 ms/tok GPU |
-| Prefill (3,072 tok, DSA active) | **387.6 tok/s** | Unoptimized `M=16` path; prefill kernel pass in progress |
+| Speculative decode (MTP depth-3, 128 tok) | **90.5 tok/s** | 1.71× vs AR; 79.5% draft acceptance (89/112) |
+| Plain AR decode (128 tok) | **53.0 tok/s** | 18.5 ms/tok GPU |
+| Prefill (3,072 tok, DSA active) | **2,555.9 tok/s** | `PFM=512` + `mmp` + `nc_dsa_prefill` (up from 387.6 tok/s initial baseline) |
 
 ## Attribution & License
 
