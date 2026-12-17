@@ -166,7 +166,7 @@ struct Model::Impl {
     constexpr size_t max_elems = PFM * TOP_K * EXPERT_H;
     Buffer f = tmp("frag",max_elems*2);
     if (mx)
-      run("nc_mxfp8_quant_act",grid(k/32,M*factor),32,
+      run("nc_mxfp8_quant_act",grid((k/32+3)/4,M*factor),128,
           {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1},4);
     else run("nc_frag",grid(k/32,M),32,{x,f},k,2);
     return f;
@@ -338,7 +338,11 @@ void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h) {
 
 void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
   auto parts=tmp("router"), ids=tmp("top"), prob=tmp("prob"), cidx=tmp("cidx");
-  run("nc_moe_router_partials",grid(EXPERTS,4,M),32,{shortcut,raw(p+"gate",EXPERTS*D),parts});
+  Args router{shortcut,raw(p+"gate",EXPERTS*D),parts};
+  if (M > MAXM)
+    run("nc_moe_router_partials_pf",grid(EXPERTS,4,(M+7)/8),32,router,M,3);
+  else
+    run("nc_moe_router_partials",grid(EXPERTS,4,M),32,router);
   run("nc_moe_router_top10",grid(M),512,{parts,raw(p+"router_biases",EXPERTS,32),ids,prob});
   run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
       tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},

@@ -65,7 +65,8 @@ static inline uchar nc_e4m3(float x, thread float& rounded) {
   const float a = min(abs(x), 448.0f);
   const int bin = max(int(as_type<uint>(a) >> 23) - 127 + 6, 0);
   const float step = as_type<float>(uint(127 - 9 + bin) << 23);
-  const float units = rint(a / step);
+  const float inv_step = as_type<float>(uint(127 + 9 - bin) << 23);
+  const float units = rint(a * inv_step);
   rounded = copysign(units * step, x);
   return uchar((bin * 8 + int(units)) | int((as_type<uint>(x) >> 24) & 128u));
 }
@@ -76,8 +77,11 @@ kernel void nc_mxfp8_quant_act(device const float* x [[buffer(0)]],
                                device bfloat* qdq [[buffer(3)]],
                                constant NcQuantArgs& a [[buffer(4)]],
                                uint2 p [[threadgroup_position_in_grid]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]]) {
-  const uint k = p.x * 32 + lane, i = p.y * a.K + k;
+  const uint k_blk = p.x * 4 + sg;
+  if (k_blk * 32 >= a.K) return;
+  const uint k = k_blk * 32 + lane, i = p.y * a.K + k;
   const float v = x[i];
   const float scale = nc_scale(simd_max(abs(v)));
   const float inv_scale = as_type<float>((254u << 23) - as_type<uint>(scale));
@@ -112,6 +116,32 @@ kernel void nc_moe_router_partials(device const float* shortcut [[buffer(0)]],
   for (uint k = lane; k < 192u; k += 32u) acc = fma(xv[k], float4(wv[k]), acc);
   float sum = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
   if (!lane) partials[(p.z * 512 + p.x) * 4 + p.y] = sum;
+}
+
+// Share each gate load across eight rows without changing the per-lane
+// FMA sequence or the reduction tree used by nc_moe_router_partials.
+kernel void nc_moe_router_partials_pf(device const float* shortcut [[buffer(0)]],
+                                      device const bfloat* gate [[buffer(1)]],
+                                      device float* partials [[buffer(2)]],
+                                      constant uint& M [[buffer(3)]],
+                                      uint3 p [[threadgroup_position_in_grid]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+  const uint first = p.z * 8;
+  device const float4* xv = (device const float4*)(shortcut + first * 3072u + p.y * 768u);
+  device const bfloat4* wv = (device const bfloat4*)(gate + p.x * 3072u + p.y * 768u);
+  float4 acc[8] = {};
+  for (uint k = lane; k < 192u; k += 32u) {
+    const float4 w = float4(wv[k]);
+    #pragma unroll
+    for (uint r = 0; r < 8; ++r)
+      if (first + r < M) acc[r] = fma(xv[r * (3072u / 4) + k], w, acc[r]);
+  }
+  #pragma unroll
+  for (uint r = 0; r < 8; ++r) {
+    const float4 a = acc[r];
+    const float sum = simd_sum((a.x + a.y) + (a.z + a.w));
+    if (!lane && first + r < M) partials[((first + r) * 512 + p.x) * 4 + p.y] = sum;
+  }
 }
 
 kernel void nc_moe_router_top10(device const float* partials [[buffer(0)]],
