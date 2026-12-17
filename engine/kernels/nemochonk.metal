@@ -15,6 +15,9 @@ kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
   for (uint s = 0; s < 3; ++s) streams[(3 * p.y + s) * 3072 + p.x] = x;
 }
 
+static inline bfloat4 nc_quant_quartet(bfloat4 y);
+
+template<bool MX>
 static inline void nc_read_norm(device const bfloat4* streams, device const float* logits,
                                 device const bfloat4* norm, device float4* out, device bfloat4* frag,
                                 uint m, ushort tid, threadgroup float* sums) {
@@ -36,9 +39,9 @@ static inline void nc_read_norm(device const bfloat4* streams, device const floa
   for (uint i = 0; i < 3; ++i) {
     const uint d = base + i * 256;
     const bfloat4 y = bfloat4(mix[i] * r * float4(norm[d]));
-    out[m * 768 + d] = float4(y);
+    if (out) out[m * 768 + d] = float4(y);
     // frag_off preserves the low two column bits, so a quartet is contiguous.
-    if (frag) frag[frag_off(m, d * 4, 3072) / 4] = y;
+    if (frag) frag[frag_off(m, d * 4, 3072) / 4] = MX ? nc_quant_quartet(y) : y;
   }
 }
 
@@ -49,7 +52,7 @@ kernel void nc_wide_read_rmsnorm(device const bfloat4* streams [[buffer(0)]],
                                  uint m [[threadgroup_position_in_grid]],
                                  ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float sums[8];
-  nc_read_norm(streams, logits, norm, out, nullptr, m, tid, sums);
+  nc_read_norm<false>(streams, logits, norm, out, nullptr, m, tid, sums);
 }
 
 kernel void nc_wide_read_rmsnorm_frag(device const bfloat4* streams [[buffer(0)]],
@@ -60,7 +63,19 @@ kernel void nc_wide_read_rmsnorm_frag(device const bfloat4* streams [[buffer(0)]
                                       uint m [[threadgroup_position_in_grid]],
                                       ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float sums[8];
-  nc_read_norm(streams, logits, norm, out, frag, m, tid, sums);
+  nc_read_norm<false>(streams, logits, norm, out, frag, m, tid, sums);
+}
+
+kernel void nc_wide_read_rmsnorm_mxfp8(device const bfloat4* streams [[buffer(0)]],
+                                       device const float* logits [[buffer(1)]],
+                                       device const bfloat4* norm [[buffer(2)]],
+                                       device float4* out [[buffer(3)]],
+                                       device bfloat4* frag [[buffer(4)]],
+                                       constant uint& keep_x [[buffer(5)]],
+                                       uint m [[threadgroup_position_in_grid]],
+                                       ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_read_norm<true>(streams, logits, norm, keep_x ? out : nullptr, frag, m, tid, sums);
 }
 
 static inline void nc_write_update(device bfloat4* streams, float4 u, device const float* write_logit,
@@ -111,12 +126,32 @@ static inline uchar nc_e4m3(float x, thread float& rounded) {
   return uchar((bin * 8 + int(units)) | int((as_type<uint>(x) >> 24) & 128u));
 }
 
-static inline bfloat nc_quant_value(float v, thread float& scale, thread uchar& code) {
-  scale = nc_scale(simd_max(abs(v)));
+static inline bfloat nc_quant_scaled(float v, float scale, thread uchar& code) {
   const float inv_scale = as_type<float>((254u << 23) - as_type<uint>(scale));
   float rounded;
   code = nc_e4m3(v * inv_scale, rounded);
   return bfloat(rounded * scale);
+}
+
+static inline bfloat nc_quant_value(float v, thread float& scale, thread uchar& code) {
+  scale = nc_scale(simd_max(abs(v)));
+  return nc_quant_scaled(v, scale, code);
+}
+
+// The eight lanes with matching low two bits own one 32-column MX block.
+// Reduce only those lanes, after the same BF16 rounding as the plain read.
+static inline bfloat4 nc_quant_quartet(bfloat4 y) {
+  const float4 a = abs(float4(y));
+  float peak = max(max(a.x, a.y), max(a.z, a.w));
+  peak = max(peak, simd_shuffle_xor(peak, 4));
+  peak = max(peak, simd_shuffle_xor(peak, 8));
+  peak = max(peak, simd_shuffle_xor(peak, 16));
+  const float scale = nc_scale(peak);
+  for (uint j = 0; j < 4; ++j) {
+    uchar code;
+    y[j] = nc_quant_scaled(float(y[j]), scale, code);
+  }
+  return y;
 }
 
 kernel void nc_mxfp8_quant_act(device const float* x [[buffer(0)]],

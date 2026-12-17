@@ -243,7 +243,7 @@ kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device float* o
     den += f * part[i * 258 + 1];
     val += f * part[i * 258 + 2 + t];
   }
-  out[h * 256 + t] = val / den;
+  out[h * 256 + t] = float(bfloat(val / den));
 }
 
 // One 16-head tile per query. Each of four SIMD groups computes 64
@@ -331,8 +331,8 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
   for (int i = 0; i < 16; ++i) {
     uint r = (i >> 2) & 1, d = sg * 64 + n0 + (i & 3) + 16 * (i >> 3);
     uint off = (row * 16 + m0 + 8 * r) * 256 + d;
-    dst[off] = o0[i] / den[r];
-    dst[off + 32] = o1[i] / den[r];
+    dst[off] = float(bfloat(o0[i] / den[r]));
+    dst[off + 32] = float(bfloat(o1[i] / den[r]));
   }
 }
 #undef NC_ATTN_BUFFERS
