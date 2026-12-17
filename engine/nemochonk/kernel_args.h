@@ -12,7 +12,8 @@ using NcUint = std::uint32_t;
 #endif
 
 // Buffer order below. Launch exact grids. TG sizes are fixed across M.
-// nc_bf16_mm(x, w:bf16, y, args) (N/4,ceil(M/4)) groups of 128.
+// nc_bf16_mm (M=1) or nc_bf16_verify (M>1), K divisible by 256.
+// (x, w:bf16, y, args) (N/4,ceil(M/4)) groups of 128.
 // x is already rounded to BF16. Only logits retain full FP32 precision.
 struct NcBf16Args {
   NcUint N, K, M, logits;

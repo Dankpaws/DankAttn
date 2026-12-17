@@ -31,15 +31,29 @@ static float4 fma(float4 a, float4 b, float4 c) {
           std::fma(a.z,b.z,c.z), std::fma(a.w,b.w,c.w)};
 }
 
+struct uint4 { uint2 xy, zw; };
+template<class T> static T as_type(uint2 v) { return std::bit_cast<T>(v); }
+
+// Run the low half once to supply the high half's weight exchanges.
+// The descending pass then has all the partners needed by lane zero.
+static uint current, stage, step;
+static uint2 simd_shuffle_xor(uint2 v, ushort mask) {
+  static uint2 sent[D/256][32];
+  assert(mask == 16 && step < D/256);
+  auto& values = sent[step++];
+  values[current] = v;
+  return values[current ^ mask];
+}
+
 // Only lane zero publishes. Visit lanes in descending order so every
 // higher partner in its reduction tree has already supplied its value.
-static uint current, stage;
 static float simd_shuffle_xor(float s, ushort mask) {
   static float partial[4*5][32];
-  assert(stage < 20 && mask == (16 >> (stage % 5)));
+  constexpr ushort masks[] = {8,4,2,1,16};
+  assert(stage < 20 && mask == masks[stage % 5]);
   auto& values = partial[stage++];
   values[current] = s;
-  return current < mask ? values[current ^ mask] : 0;
+  return !(current & mask) ? values[current ^ mask] : 0;
 }
 #define device
 #define constant const
@@ -51,14 +65,35 @@ static float simd_shuffle_xor(float s, ushort mask) {
 
 static std::vector<float> run(const float4* x, const bfloat4* w, NcBf16Args a) {
   std::vector<float> y(a.N*a.M, NAN);
+  std::vector<uint4> packed(a.N*a.K/8);
+  for (uint i=0; i<packed.size(); ++i)
+    packed[i]={std::bit_cast<uint2>(w[2*i]),std::bit_cast<uint2>(w[2*i+1])};
+  auto shader = a.M == 1 ? nc_bf16_mm : nc_bf16_verify;
   for (uint m=0; m<a.M; m+=4)
-    for (uint n=0; n<a.N; ++n)
-      for (int l=31; l>=0; --l) {
-        current=l;
-        stage=0;
-        nc_bf16_mm(x,w,y.data(),a,{n/4,m/4},n%4,l);
-      }
+    for (uint n=0; n<a.N; ++n) {
+      auto visit = [&](uint lane) {
+        current=lane;
+        stage=step=0;
+        shader(x,packed.data(),y.data(),a,{n/4,m/4},n%4,current);
+        assert(step == a.K/256);
+      };
+      for (int l=15; l>=0; --l) visit(l);
+      for (int l=31; l>=0; --l) visit(l);
+    }
   return y;
+}
+
+// Original bfloat4 shader, including its lane assignment and summation tree.
+static float baseline(const float4* x, const bfloat4* w, uint k) {
+  float sums[32];
+  for (uint lane=0; lane<32; ++lane) {
+    float4 acc{};
+    for (uint q=lane; q<k/4; q+=32) acc=fma(x[q],float4(w[q]),acc);
+    sums[lane]=(acc.x+acc.y)+(acc.z+acc.w);
+  }
+  for (uint mask=16; mask; mask>>=1)
+    for (uint i=0; i<mask; ++i) sums[i]+=sums[i+mask];
+  return sums[0];
 }
 
 // mm2 has one slice and four ordered splits (one for logits). Scalar
@@ -94,9 +129,10 @@ static void check(uint k, bool exact) {
   auto bf=run(x.data(),w.data(),{n,k,MAXM,0});
   for (uint i=0; i<n*MAXM; ++i) {
     assert(std::isfinite(fp[i]) && bf[i]==float(bfloat(fp[i])));
+    auto row=x.data()+i/n*k/4;
+    auto col=w.data()+i%n*k/4;
+    assert(std::bit_cast<uint>(fp[i])==std::bit_cast<uint>(baseline(row,col,k)));
     if (exact) {
-      auto row=x.data()+i/n*k/4;
-      auto col=w.data()+i%n*k/4;
       assert(fp[i]==mm2(row,col,k,1));
       assert(bf[i]==float(bfloat(mm2(row,col,k,4))));
     }
@@ -116,6 +152,7 @@ static void check(uint k, bool exact) {
 }
 
 int main() {
+  static_assert(LATENT%256==0 && O_GATE%256==0 && D%256==0 && MAXM==16);
   for (uint k:{LATENT,O_GATE,D}) {
     check(k,true);
     check(k,false);
