@@ -184,26 +184,7 @@ kernel void mm2()MSL");
     for (string ks : {"ks0 + u", "ks + PF"})
       replace("Wp[size_t("+ks+") * 32 * WV + v]", "nc_load_w(W,nf,width,l,v,"+ks+")");
   } else if (bits == 80) {
-    if (is_mmp) {
-      size_t start = src.find("kernel void mmp(");
-      if (start == string::npos) mtl::die("missing mmp");
-      auto prefix = src.substr(0, start);
-      src.erase(0, start);
-      // Specialize the MMP_NF==2 && MMP_FAST==1 branch (second Sp0/Sp1 pair in mmp)
-      size_t s1 = src.find("device const half* Sp0 = S + size_t(nf0)");
-      size_t s2 = src.find("device const half* Sp0 = S + size_t(nf0)", s1 + 1);
-      if (s2 == string::npos) mtl::die("missing mmp fast Sp0");
-      auto pre2 = src.substr(0, s2);
-      src.erase(0, s2);
-      replace("device const half* Sp0 = S + size_t(nf0)", "device const uchar* Sp0 = (device const uchar*)S + size_t(nf0)");
-      replace("device const half* Sp1 = has1 ? S + size_t(nf0 + 1)", "device const uchar* Sp1 = has1 ? (device const uchar*)S + size_t(nf0 + 1)");
-      replace("const device half* sp0 = Sp0 + gi * 32;", "const device uchar* sp0 = Sp0 + gi * 32;");
-      replace("const device half* sp1 = Sp1 + gi * 32;", "const device uchar* sp1 = Sp1 + gi * 32;");
-      for (string pfx : {"sp0", "sp1"})
-        for (string idx : {"n0 + q4", "n0 + 16 + q4"})
-          replace("float(" + pfx + "[" + idx + "])", "as_type<float>(uint(" + pfx + "[" + idx + "]) << 23)");
-      src = prefix + pre2 + src;
-    } else {
+    if (!is_mmp) {
       replace("device const half* Sp = S + size_t(nf)", "device const uchar* Sp = (device const uchar*)S + size_t(nf)");
       for (int i=0;i<2;++i) {
         replace("const device half* sp = Sp +", "const device uchar* sp = Sp +");
@@ -211,17 +192,6 @@ kernel void mm2()MSL");
           replace("float(sp["+index+"])", "as_type<float>(uint(sp["+index+"]) << 23)");
       }
     }
-  } else {
-    replace("device const half* Sp = S + size_t(valid_nf", "device const uchar* Sp = (device const uchar*)S + size_t(valid_nf");
-    size_t start = src.find("kernel void mmpg(");
-    if (start == string::npos) mtl::die("missing mmpg");
-    auto prefix = src.substr(0,start);
-    src.erase(0,start);
-    replace("const device half* sp = Sp +", "const device uchar* sp = Sp +");
-    for (string index : {"n0", "n0 + 16"})
-      replace("float4(*(const device half4*)(sp + "+index+"))",
-              "as_type<float4>(uint4(*(const device uchar4*)(sp + "+index+")) << 23)");
-    src = prefix + src;
   }
   // The gate uses the same BF16 inputs but needs both original FP32
   // accumulator stores for sigmoid and ranking, including near ties.
@@ -287,6 +257,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     return;
   }
   bool use_mmp = !grouped && M > MAXM;
+  if ((grouped || use_mmp) && (k%128 || n%(grouped ? 128 : 64))) mtl::die("incomplete prefill tile");
   string pkey = (use_mmp ? "mmp" : "mm") + std::to_string(bits);
   const bool router = use_mmp && bits == 16 && name.ends_with(".gate");
   if (router) pkey += "_router";
@@ -299,7 +270,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       defs.insert({{"GROUPED","1"},{"MMP_CH",std::to_string(ch)},{"MMP_NF","4"},{"MMP_FAST","1"}});
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
-    if (use_mmp && bits == 16) defs.emplace("MMP_ROW_MAJOR_BF16","1");
+    if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
     if (use_mmp && bits == 80) defs.emplace("MMP_E4M3_BITS","1");
     p = m.C.pipe(operands(mm_src,bits,use_mmp,router),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }

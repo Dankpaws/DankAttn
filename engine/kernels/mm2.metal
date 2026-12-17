@@ -899,6 +899,18 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
 }
 
+#if defined(NC_PREFILL) && (WBITS == 80 || WBITS == 41)
+// UE8M0 scales can underflow half. Expand four adjacent exponent bytes
+// directly into FP32, preserving the scalar shift even for 0 and 255.
+static inline float4 nc_scale4(device const uchar* p) {
+  return as_type<float4>(uint4(*(device const uchar4*)p) << 23);
+}
+static inline void nc_scales(device const uchar* p, thread float* s8) {
+  const float4 lo = nc_scale4(p), hi = nc_scale4(p + 16);
+  for (int q = 0; q < 4; ++q) { s8[q] = lo[q]; s8[q + 4] = hi[q]; }
+}
+#endif
+
 // mmp: prefill twin of mm2 for dense tensors (XMODE 0). A threadgroup owns one 32-column
 // fragment and 8 row blocks (128 rows), one per simdgroup. Each k-step's weight operand is
 // unpacked once into threadgroup memory and shared by the 8 simdgroups (mm2 unpacks it once
@@ -1076,7 +1088,11 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   threadgroup act4_t Wt[2][KC][8][32];
   const uint N32 = a.N / 32;
   const uint nf0 = tg.x * 2;
+#ifdef NC_PREFILL
+  constexpr bool has1 = true;  // host checks N % 64 and K % 128
+#else
   const bool has1 = (nf0 + 1) < N32;
+#endif
   const uint rb = tg.y * CH + sg;
   const uint KS = a.K / 32, G = a.K / (WBITS == 40 ? 16 : GS);
   const uint KPG = (WBITS == 40) ? 1u : (GS / 32u);
@@ -1095,26 +1111,49 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1), m0 = ((l >> 1) & 3) + 4 * (l >> 4);
   const uint uf = sg >> 2, uk = sg & 3u;
   device const WLOAD* Wpu = W + (size_t(nf0 + (uf && has1 ? 1u : 0u)) * KS * 32 + l) * WV;
+#ifdef NC_PREFILL
+  // Stage the next four K steps in registers during the current eight
+  // matmuls. Keep a single 16 KiB unpacked tile and both barriers.
+#if WBITS == 16
+  const uint row = (nf0 + uf) * 32 + (l >> 2);
+  const uint dst = ((l >> 1) & 6) | ((l & 1) << 3) | (l & 16);
+  device const uint4* next_w = W + size_t(row) * (a.K / 8) + uk * 4 + (l & 3);
+  const uint stride = a.K; // eight BF16 rows, in uint4 units
+  constexpr uint advance = KC * 4;
+#else
+  device const uint4* next_w = Wpu + uk * 32 * WV;
+  constexpr uint stride = 1, advance = KC * 32 * WV;
+  device const uchar* Sp0 = (device const uchar*)S + size_t(nf0) * G * 32;
+  device const uchar* Sp1 = Sp0 + G * 32;
+#endif
+  uint4 pending[WV];
+  for (uint q = 0; q < WV; ++q) pending[q] = next_w[q * stride];
+#else
   device const half* Sp0 = S + size_t(nf0) * G * 32;
   device const half* Sp1 = has1 ? S + size_t(nf0 + 1) * G * 32 : Sp0;
+#endif
   float acc0[16], acc1[16];
   for (int i = 0; i < 16; i++) { acc0[i] = 0.0f; acc1[i] = 0.0f; c0[i] = 0.0f; c1[i] = 0.0f; }
   for (uint kc = 0; kc < KS; kc += KC) {
+#ifdef NC_PREFILL
+    constexpr uint nch = KC;
+#else
     const uint nch = min(KC, KS - kc);
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (uk < nch && (uf == 0 || has1)) {
-#ifdef MMP_ROW_MAJOR_BF16
-      // Four adjacent lanes cover a contiguous 32-element row. Split
-      // each aligned 128-bit load between the two destination lanes.
-      const uint row = (nf0 + uf) * 32 + (l >> 2);
-      const uint col = (kc + uk) * 32 + (l & 3) * 8;
-      const uint dst = ((l >> 1) & 6) | ((l & 1) << 3) | (l & 16);
+#if defined(NC_PREFILL) && WBITS == 16
+      // Split each aligned 128-bit load between the two destination lanes.
       for (uint r = 0; r < 4; ++r) {
-        const uint4 pair = W[(size_t(row + 8*r) * a.K + col) / 8];
+        const uint4 pair = pending[r];
         const uint q = r + 2 * (l & 2);
         Wt[uf][uk][q][dst] = as_type<act4_t>(pair.xy);
         Wt[uf][uk][q][dst + 1] = as_type<act4_t>(pair.zw);
       }
+#else
+#ifdef NC_PREFILL
+      act_t e[32];
+      unpack_w(pending, e);
 #else
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
@@ -1126,11 +1165,19 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #else
       unpack_w(v, e);
 #endif
+#endif
       for (int q = 0; q < 8; q++)
         Wt[uf][uk][q][l] = act4_t(e[4 * q], e[4 * q + 1], e[4 * q + 2], e[4 * q + 3]);
 #endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef NC_PREFILL
+    // Even inactive row groups must supply their part of the next tile.
+    if (kc + KC < KS) {
+      next_w += advance;
+      for (uint q = 0; q < WV; ++q) pending[q] = next_w[q * stride];
+    }
+#endif
     if (!live) continue;
     for (uint u = 0; u < nch; u++) {
       const uint ks = kc + u;
@@ -1154,13 +1201,22 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #if WBITS != 40 && WBITS != 16
       if ((ks + 1) % KPG == 0) {
         const uint gi = ks / KPG;
+#ifdef NC_PREFILL
+        float s8[8];
+        nc_scales(Sp0 + gi * 32 + n0, s8);
+#else
         const device half* sp0 = Sp0 + gi * 32;
         float s8[8];
         for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp0[n0 + q4]); s8[4 + q4] = float(sp0[n0 + 16 + q4]); }
+#endif
         for (int i = 0; i < 16; i++) { acc0[i] = fma(c0[i], s8[(i & 3) + 4 * (i >> 3)], acc0[i]); c0[i] = 0.0f; }
         if (has1) {
+#ifdef NC_PREFILL
+          nc_scales(Sp1 + gi * 32 + n0, s8);
+#else
           const device half* sp1 = Sp1 + gi * 32;
           for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp1[n0 + q4]); s8[4 + q4] = float(sp1[n0 + 16 + q4]); }
+#endif
           for (int i = 0; i < 16; i++) { acc1[i] = fma(c1[i], s8[(i & 3) + 4 * (i >> 3)], acc1[i]); c1[i] = 0.0f; }
         }
       }
@@ -1374,7 +1430,12 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   constexpr uint banks = 1;
 #endif
   constexpr uint CH = MMP_CH;
+#if defined(NC_PREFILL) && !defined(CONTIG_X)
+  // Adjacent lanes gather/store one quartet each at unit stride.
+  threadgroup act4_t Xt[banks][CH][4][4][32];
+#else
   threadgroup act4_t Xt[banks][CH][4][32][4];
+#endif
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
   if (z >= nslots[0]) return;
@@ -1386,7 +1447,11 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   if (a.ldx == 1) X += size_t(z) * a.xstride;
   const uint N32 = a.N / 32u;
   const uint nf = tg.x * 4u + sg;
+#ifdef NC_PREFILL
+  constexpr bool valid_nf = true; // planner emits exactly N / 128 groups
+#else
   const bool valid_nf = (nf < N32);
+#endif
   const uint KS = a.K / 32u, G = a.K / (WBITS == 40 ? 16 : GS);
   const uint KPG = (WBITS == 40) ? 1u : (GS / 32u);
   const uint rows = min(16u * CH, count - rb * 16u);
@@ -1413,14 +1478,22 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   }
 #endif
   device const WLOAD* Wp = W + (size_t(valid_nf ? nf : 0u) * KS * 32 + l) * WV;
+#ifdef NC_PREFILL
+  device const uchar* Sp = (device const uchar*)S + size_t(nf) * G * 32;
+#else
   device const half* Sp = S + size_t(valid_nf ? nf : 0u) * G * 32;
+#endif
   float acc[CH][16];
   for (int i = 0; i < 16; i++) {
     c[i] = 0.0f;
     for (uint t = 0; t < CH; ++t) acc[t][i] = 0.0f;
   }
   for (uint kc = 0; kc < KS; kc += 4u) {
+#ifdef NC_PREFILL
+    constexpr uint nch = 4; // LATENT and EXPERT_H are multiples of 128
+#else
     const uint nch = min(4u, KS - kc);
+#endif
     WLOAD vp[4][WV];
     if (valid_nf) {
 #pragma clang loop unroll(full)
@@ -1441,7 +1514,11 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         for (int hh = 0; hh < 2; hh++)
           for (int r = 0; r < 2; r++) {
             const uint2 w = gok[t][r] ? *(const device uint2*)((const device act_t*)X + goff[t][hh][r] + ks_x * 512) : uint2(0);
+#ifdef NC_PREFILL
+            Xt[bank][t][sg][hh * 2 + r][l] = as_type<act4_t>(w);
+#else
             Xt[bank][t][sg][l][hh * 2 + r] = as_type<act4_t>(w);
+#endif
           }
 #endif
       }
@@ -1456,16 +1533,25 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         unpack_w(vp[u], wb);
 #endif
 #if WBITS != 40
+#ifdef NC_PREFILL
+        float s8[8];
+        nc_scales(Sp + ks * 32 + n0, s8);
+#else
         const device half* sp = Sp + (ks / KPG) * 32;
         const float4 s0 = float4(*(const device half4*)(sp + n0));
         const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
         const float s8[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
 #endif
+#endif
 #pragma clang loop unroll(full)
         for (uint t = 0; t < CH; ++t) {
           if (t * 16u >= rows) continue;
           for (int q = 0; q < 4; q++) {
+#if defined(NC_PREFILL) && !defined(CONTIG_X)
+            const act4_t xv = Xt[bank][t][u][q][l];
+#else
             const act4_t xv = Xt[bank][t][u][l][q];
+#endif
             xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
           }
           op.run(xa, wb, c);
