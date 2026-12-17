@@ -207,34 +207,145 @@ kernel void nc_expert_relu_mxfp8_frag(device const float* x [[buffer(0)]],
   nc_relu_quant<true>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
 }
 
-// Keep simd_max in nc_quant_value converged even when only a few
-// lanes have positive inputs. Only experts round the clamp to BF16.
-template<bool Expert>
-static inline void nc_relu_quant_pf(device const float* x, device bfloat* frag, uint K, uint2 p) {
-  const float u = x[p.y * K + p.x];
-  float v = 0.0f;
-  if (u > 0.0f) {
-    const float t = 16.0f * tanh(u * 0.0625f);
-    const float h = Expert ? float(bfloat(t)) : t;
-    v = float(bfloat(h * h));
+// Narrow prefill projections (GDP decay/beta and index weights). Reuse
+// each activation across four outputs. Keep the original six FMAs per
+// lane, horizontal sum, simd_sum and ordered four-way reduction intact.
+kernel void nc_raw_pf(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
+                      device float4* y [[buffer(2)]], constant uint& M [[buffer(3)]],
+                      uint2 p [[threadgroup_position_in_grid]], uint2 size [[threadgroups_per_grid]],
+                      ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup float4 partial[4][4];
+  const uint base = p.y * 4;
+  float4 acc[4][4] = {};
+  for (uint i = t; i < 768; i += 128) {
+    float4 weight[4];
+    #pragma unroll
+    for (uint c = 0; c < 4; ++c)
+      weight[c] = float4(w[(p.x * 4 + c) * 768 + i]);
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r) {
+      const float4 v = x[min(base + r, M - 1u) * 768 + i];
+      #pragma unroll
+      for (uint c = 0; c < 4; ++c)
+        acc[r][c] = fma(v, weight[c], acc[r][c]);
+    }
   }
-  float scale;
-  uchar code;
-  frag[frag_off(p.y, p.x, K)] = nc_quant_value(v, scale, code);
+  #pragma unroll
+  for (uint r = 0; r < 4; ++r) {
+    float4 sums;
+    #pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+      const float4 a = acc[r][c];
+      sums[c] = simd_sum((a.x + a.y) + (a.z + a.w));
+    }
+    if ((t & 31) == 0) partial[t / 32][r] = sums;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t < 4 && base + t < M) {
+    float4 s = float4(0.0f);
+    for (uint sg = 0; sg < 4; ++sg) s += partial[sg][t];
+    y[(base + t) * size.x + p.x] = float4(bfloat4(s));
+  }
+}
+
+// One 16x32 fragment consists of two 8x32 bands. Each contiguous
+// eight-bfloat word pairs quartets at rows r and r+8. Invert frag_off
+// for word t, so consecutive writers cover consecutive 16-byte stores.
+static inline uint2 nc_frag_pair(uint t) {
+  const uint lane = t >> 1;
+  return uint2((t & 1) * 16 + (lane & 1) * 4 + (lane & 8),
+               ((lane >> 1) & 3) + (lane >> 4) * 4);
+}
+
+static inline void nc_store_pair(device bfloat* out, uint row, uint rows,
+                                 bfloat4 lo, bfloat4 hi) {
+  if (row + 8 < rows)
+    *(device uint4*)out = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+  else
+    *(device bfloat4*)out = lo;
+}
+
+// Plain BF16 packing can gather the two quartets directly.
+kernel void nc_frag_pf(device const float4* x [[buffer(0)]],
+                       device bfloat* frag [[buffer(1)]],
+                       constant NcFragArgs& a [[buffer(2)]],
+                       uint2 p [[threadgroup_position_in_grid]],
+                       ushort t [[thread_index_in_threadgroup]]) {
+  const uint2 q = nc_frag_pair(t);
+  const uint row = p.y * 16 + q.y;
+  if (row >= a.rows) return;
+  const uint i = (row * a.K + p.x * 32 + q.x) / 4;
+  const bfloat4 lo = bfloat4(x[i]);
+  const bfloat4 hi = row + 8 < a.rows ? bfloat4(x[i + 2 * a.K]) : bfloat4(bfloat(0.0f));
+  nc_store_pair(frag + frag_off(p.y * 16, p.x * 32, a.K) + t * 8, row, a.rows, lo, hi);
+}
+
+kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buffer(1)]],
+                    constant uint& k [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
+  if (p.x < k) f[frag_off(p.y,p.x,k)] = bfloat(x[p.y*k+p.x]);
+}
+
+// Each SIMD group quantizes four complete MX blocks. Pad by a quartet
+// to stagger banks on the transposed reads. All threads reach the barrier.
+template<bool Relu, bool Expert>
+static inline void nc_quant_frag_pf(device const float* x, device bfloat* frag,
+                                    constant NcFragArgs& a, uint2 p, ushort t,
+                                    threadgroup bfloat4* tile) {
+  const uint base = p.y * 16, col = p.x * 32;
+  #pragma unroll
+  for (uint r = t / 32; r < 16; r += 4) {
+    if (base + r < a.rows) {
+      const uint lane = t & 31;
+      const float u = x[(base + r) * a.K + col + lane];
+      float v = u;
+      if (Relu) {
+        v = 0.0f;
+        if (u > 0.0f) {
+          const float h0 = 16.0f * tanh(u * 0.0625f);
+          const float h = Expert ? float(bfloat(h0)) : h0;
+          v = float(bfloat(h * h));
+        }
+      }
+      float scale;
+      uchar code;
+      ((threadgroup bfloat*)tile)[r * 36 + lane] = nc_quant_value(v, scale, code);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (t >= 64) return;
+  const uint2 q = nc_frag_pair(t);
+  const uint row = base + q.y;
+  if (row >= a.rows) return;
+  threadgroup bfloat4* src = tile + q.y * 9 + q.x / 4;
+  const bfloat4 hi = row + 8 < a.rows ? src[8 * 9] : bfloat4(bfloat(0.0f));
+  nc_store_pair(frag + frag_off(base, col, a.K) + t * 8, row, a.rows, src[0], hi);
 }
 
 kernel void nc_relu2_mxfp8_frag_pf(device const float* x [[buffer(0)]],
                                    device bfloat* frag [[buffer(1)]],
-                                   constant uint& K [[buffer(2)]],
-                                   uint2 p [[thread_position_in_grid]]) {
-  nc_relu_quant_pf<false>(x, frag, K, p);
+                                   constant NcFragArgs& a [[buffer(2)]],
+                                   uint2 p [[threadgroup_position_in_grid]],
+                                   ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup bfloat4 tile[16 * 9];
+  nc_quant_frag_pf<true, false>(x, frag, a, p, t, tile);
 }
 
 kernel void nc_expert_relu_mxfp8_frag_pf(device const float* x [[buffer(0)]],
                                          device bfloat* frag [[buffer(1)]],
-                                         constant uint& K [[buffer(2)]],
-                                         uint2 p [[thread_position_in_grid]]) {
-  nc_relu_quant_pf<true>(x, frag, K, p);
+                                         constant NcFragArgs& a [[buffer(2)]],
+                                         uint2 p [[threadgroup_position_in_grid]],
+                                         ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup bfloat4 tile[16 * 9];
+  nc_quant_frag_pf<true, true>(x, frag, a, p, t, tile);
+}
+
+kernel void nc_mxfp8_quant_act_pf(device const float* x [[buffer(0)]],
+                                  device bfloat* frag [[buffer(1)]],
+                                  constant NcFragArgs& a [[buffer(2)]],
+                                  uint2 p [[threadgroup_position_in_grid]],
+                                  ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup bfloat4 tile[16 * 9];
+  nc_quant_frag_pf<false, false>(x, frag, a, p, t, tile);
 }
 
 // Four fixed 768-column partitions. A separate dispatch joins them in
