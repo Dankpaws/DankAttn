@@ -1,11 +1,12 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string_view>
 
 namespace nemochonk {
 inline constexpr char FAMILY[] = "nemochonk", BINARY[] = "build/dankattn-nemochonk";
-constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16, PFM = 512;
+constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16, PFM = 1024;
 constexpr float NORM_EPS = 1e-5f, MAX_FORGET = .1f, INDEX_EPS = 1e-6f;
 constexpr uint32_t N_STREAMS = 3, N_SUBLAYERS = 72, N_BLOCKS = 40, N_GDP = 32, N_DSA = 8;
 constexpr uint32_t N_MOE = 28, N_DENSE = 4, N_NO_FFN = 8; // 40 mixers minus 32 FFNs in the checkpoint pattern
@@ -22,6 +23,21 @@ constexpr uint32_t PATCH = 14, MERGE = 2, MAX_IMAGE = 1540, MERGED_D = D_VIT * M
 constexpr float VIT_THETA = 1e4f;
 constexpr uint32_t EOS = 2, IMG = 10, IMG_BREAK = 12, IMG_END = 13, THINK = 34, THINK_END = 35;
 constexpr uint64_t WIRED_LIMIT = 173ull << 29; // 86.5 GiB
+
+// One slab covers a full prefill chunk through 64K context. At 1M it
+// holds 64 queries, reusing the same storage after each top-k dispatch.
+constexpr uint64_t score_bytes(uint32_t cap) {
+  return std::min<uint64_t>(uint64_t(PFM)*cap*sizeof(uint32_t), 256u<<20);
+}
+static_assert(score_bytes(MAX_CTX) >= MAX_CTX*sizeof(uint32_t));
+
+constexpr uint32_t score_rows(uint32_t cap, uint32_t stride) {
+  return uint32_t(score_bytes(cap) / sizeof(uint32_t) / stride);
+}
+
+constexpr uint64_t scratch_bytes(uint32_t cap) {
+  return (1280u<<20) + score_bytes(cap);
+}
 
 inline constexpr std::string_view PATTERN =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
