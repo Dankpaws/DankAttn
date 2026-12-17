@@ -73,7 +73,9 @@ struct NcQuantArgs {
 //   (2,M) groups of 256. Gather table[ids[m]] during normalization.
 // nc_bf16_lmhead_argmax(x, w:bf16, partials, args) VOCAB/16 groups of 128.
 // nc_argmax_final(partials, token) one group of 256.
-enum : NcUint { NC_LM_PARTS = 262144 / 16 };
+// nc_argmax_logits(logits, partials) (256,M) groups of 256.
+// nc_argmax_logits_final(partials, tokens) M groups of 256.
+enum : NcUint { NC_LM_PARTS = 262144 / 16, NC_LOGIT_PARTS = 256 };
 struct NcWinner { NcUint key, token; };
 
 // Order IEEE float bits as unsigned integers, including subnormals. Both

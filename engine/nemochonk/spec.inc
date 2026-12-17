@@ -3,13 +3,14 @@
 // except for the last label (the next anchor).
 struct Decoder {
   Model& m;
-  bool speculate;
+  bool speculate, greedy;
+  Rows winners;
   uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
   Tokens history;
   dankattn::lookup::Lookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
 
-  Decoder(Model& model, bool spec) : m(model), speculate(spec) {
+  Decoder(Model& model, bool spec, bool greedy_mode = false) : m(model), speculate(spec), greedy(greedy_mode) {
     if (speculate && m.has_mtp) {
       const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
       if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
@@ -35,7 +36,8 @@ struct Decoder {
       catch_up(chunk.front(), 0);
       if (cancel && cancel->load()) break;
       ids = ids.subspan(chunk.size());
-      m.step(chunk, ids.empty(), true);
+      if (greedy && ids.empty()) winners = m.step_greedy(chunk, true);
+      else m.step(chunk, ids.empty(), true);
       pending = uint32_t(chunk.size());
       history.insert(history.end(), chunk.begin(), chunk.end());
     }
@@ -82,7 +84,8 @@ struct Decoder {
     if (cancel && cancel->load()) return true;
     const uint32_t start = m.pos;
     if (v.size() > 1) m.save();
-    m.step(v);
+    if (greedy) winners = m.step_greedy(v);
+    else m.step(v);
     ++rounds;
     proposed += uint32_t(v.size() - 1);
     uint32_t keep = 0;
