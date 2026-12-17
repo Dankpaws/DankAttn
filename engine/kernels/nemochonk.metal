@@ -17,20 +17,45 @@ kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
 
 static inline bfloat4 nc_quant_quartet(bfloat4 y);
 
-template<bool MX>
-static inline void nc_read_norm(device const bfloat4* streams, device const float* logits,
+static inline bfloat4 nc_wide_updated(bfloat4 prev, float4 u, float gain, float keep) {
+  return bfloat4(fma(u, float4(gain), float4(prev) * keep));
+}
+
+template<bool MX, bool Write = false>
+static inline void nc_read_norm(device bfloat4* streams, device const float* logits,
                                 device const bfloat4* norm, device float4* out, device bfloat4* frag,
-                                uint m, ushort tid, threadgroup float* sums) {
-  float coeff[3];
+                                uint m, ushort tid, threadgroup float* sums,
+                                device const float4* update = nullptr, device const float4* add = nullptr,
+                                device const float* write_logit = nullptr, device const float* retention = nullptr) {
+  float coeff[3], gain[3], keep[3];
   float4 mix[3];
-  for (uint s = 0; s < 3; ++s) coeff[s] = float(bfloat(sigm(logits[s])));
+  for (uint s = 0; s < 3; ++s) {
+    coeff[s] = float(bfloat(sigm(logits[s])));
+    if (Write) {
+      gain[s] = 2.0f * sigm(write_logit[s]);
+      keep[s] = 1.0f - 0.1f * sigm(-retention[s]);
+    }
+  }
   const uint base = tid / 4 + (tid & 3) * 64;
   float ss = 0;
   for (uint i = 0; i < 3; ++i) {
     const uint d = base + i * 256;
+    float4 u = 0.0f;
+    if (Write) {
+      u = update[m * 768 + d];
+      if (add) u += add[m * 768 + d];
+    }
     float4 x = 0.0f;
-    for (uint s = 0; s < 3; ++s)
-      x = fma(float4(coeff[s]), float4(streams[(3 * m + s) * 768 + d]), x);
+    for (uint s = 0; s < 3; ++s) {
+      const uint k = (3 * m + s) * 768 + d;
+      bfloat4 v = streams[k];
+      if (Write) {
+        // Each quartet has one owner. Mix the same rounded BF16 value we store.
+        v = nc_wide_updated(v, u, gain[s], keep[s]);
+        streams[k] = v;
+      }
+      x = fma(float4(coeff[s]), float4(v), x);
+    }
     mix[i] = float4(bfloat4(x));
     const float4 v = transpose_lane4(mix[i], tid);
     for (uint j = 0; j < 4; ++j) ss = fma(v[j], v[j], ss);
@@ -45,7 +70,7 @@ static inline void nc_read_norm(device const bfloat4* streams, device const floa
   }
 }
 
-kernel void nc_wide_read_rmsnorm(device const bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_read_rmsnorm(device bfloat4* streams [[buffer(0)]],
                                  device const float* logits [[buffer(1)]],
                                  device const bfloat4* norm [[buffer(2)]],
                                  device float4* out [[buffer(3)]],
@@ -55,7 +80,7 @@ kernel void nc_wide_read_rmsnorm(device const bfloat4* streams [[buffer(0)]],
   nc_read_norm<false>(streams, logits, norm, out, nullptr, m, tid, sums);
 }
 
-kernel void nc_wide_read_rmsnorm_frag(device const bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_read_rmsnorm_frag(device bfloat4* streams [[buffer(0)]],
                                       device const float* logits [[buffer(1)]],
                                       device const bfloat4* norm [[buffer(2)]],
                                       device float4* out [[buffer(3)]],
@@ -66,7 +91,7 @@ kernel void nc_wide_read_rmsnorm_frag(device const bfloat4* streams [[buffer(0)]
   nc_read_norm<false>(streams, logits, norm, out, frag, m, tid, sums);
 }
 
-kernel void nc_wide_read_rmsnorm_mxfp8(device const bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)]],
                                        device const float* logits [[buffer(1)]],
                                        device const bfloat4* norm [[buffer(2)]],
                                        device float4* out [[buffer(3)]],
@@ -78,12 +103,45 @@ kernel void nc_wide_read_rmsnorm_mxfp8(device const bfloat4* streams [[buffer(0)
   nc_read_norm<true>(streams, logits, norm, keep_x ? out : nullptr, frag, m, tid, sums);
 }
 
+kernel void nc_wide_write_read_rmsnorm(device bfloat4* streams [[buffer(0)]],
+                                       device const float* logits [[buffer(1)]],
+                                       device const bfloat4* norm [[buffer(2)]],
+                                       device float4* out [[buffer(3)]],
+                                       device const float4* update [[buffer(4)]],
+                                       device const float4* shared [[buffer(5)]],
+                                       device const float* write_logit [[buffer(6)]],
+                                       device const float* retention [[buffer(7)]],
+                                       constant uint2& flags [[buffer(8)]],
+                                       uint m [[threadgroup_position_in_grid]],
+                                       ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_read_norm<false, true>(streams, logits, norm, out, nullptr, m, tid, sums,
+                            update, flags.x ? shared : nullptr, write_logit, retention);
+}
+
+kernel void nc_wide_write_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)]],
+                                             device const float* logits [[buffer(1)]],
+                                             device const bfloat4* norm [[buffer(2)]],
+                                             device float4* out [[buffer(3)]],
+                                             device const float4* update [[buffer(4)]],
+                                             device const float4* shared [[buffer(5)]],
+                                             device const float* write_logit [[buffer(6)]],
+                                             device const float* retention [[buffer(7)]],
+                                             device bfloat4* frag [[buffer(8)]],
+                                             constant uint2& flags [[buffer(9)]],
+                                             uint m [[threadgroup_position_in_grid]],
+                                             ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_read_norm<true, true>(streams, logits, norm, flags.y ? out : nullptr, frag, m, tid, sums,
+                           update, flags.x ? shared : nullptr, write_logit, retention);
+}
+
 static inline void nc_write_update(device bfloat4* streams, float4 u, device const float* write_logit,
                                    device const float* retention, uint2 p) {
   for (uint s = 0; s < 3; ++s) {
     const uint i = (3 * p.y + s) * 768 + p.x;
     const float keep = 1.0f - 0.1f * sigm(-retention[s]);
-    streams[i] = bfloat4(fma(u, float4(2.0f * sigm(write_logit[s])), float4(streams[i]) * keep));
+    streams[i] = nc_wide_updated(streams[i], u, 2.0f * sigm(write_logit[s]), keep);
   }
 }
 

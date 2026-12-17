@@ -486,17 +486,33 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     }
     begin(n);
   }
-  auto read = [&](const string& p, Buffer x, Buffer packed=nil, Buffer mx=nil, bool keep_x=true) {
-    if (mx) {
-      run("nc_wide_read_rmsnorm_mxfp8",grid(M),256,
-          {streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x,mx},uint32_t(keep_x),5);
-      return;
-    }
-    run(packed ? "nc_wide_read_rmsnorm_frag" : "nc_wide_read_rmsnorm",grid(M),256,
-        {streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x,packed});
+  // Every mixer/FFN output is followed by a read before its buffer is reused.
+  // Decode consumes that write on the first read only. MoE shortcuts then
+  // read the same committed streams as the mixer, before its own update.
+  struct WideWrite {
+    Buffer update, shared;
+    Raw gain, retention;
+  } pending{};
+  auto write = [&](const string& p, Buffer y, Buffer shared=nil) {
+    auto gain=raw(p+"write_logit",3,32), retention=raw(p+"ret_logit",3,32);
+    if (M <= MAXM) pending={y,shared,gain,retention};
+    else if (shared) flat("nc_wide_write_add",D/4,{streams,y,shared,gain,retention},M);
+    else flat("nc_wide_write",D/4,{streams,y,gain,retention},M);
   };
-  auto write = [&](const string& p, Buffer y) {
-    flat("nc_wide_write",D/4,{streams,y,raw(p+"write_logit",3,32),raw(p+"ret_logit",3,32)},M);
+  auto read = [&](const string& p, Buffer x, Buffer packed=nil, Buffer mx=nil, bool keep_x=true) {
+    auto logits=raw(p+"read_logit",3,32), norm=raw(p+"norm",D);
+    if (pending.update) {
+      std::array<uint32_t,2> flags{uint32_t(pending.shared != nil),uint32_t(keep_x)};
+      run(mx ? "nc_wide_write_read_rmsnorm_mxfp8" : "nc_wide_write_read_rmsnorm",grid(M),256,
+          {streams,logits,norm,x,pending.update,pending.shared ? pending.shared : pending.update,
+           pending.gain,pending.retention,mx},flags,mx ? 9 : 8);
+      pending={};
+    } else if (mx) {
+      run("nc_wide_read_rmsnorm_mxfp8",grid(M),256,{streams,logits,norm,x,mx},uint32_t(keep_x),5);
+    } else {
+      run(packed ? "nc_wide_read_rmsnorm_frag" : "nc_wide_read_rmsnorm",grid(M),256,
+          {streams,logits,norm,x,packed});
+    }
   };
   auto x=tmp("x"), shortcut=tmp("shortcut"), update=tmp("update");
   // Decode BF16 projections read x directly. Reuse the prefill scratch for
@@ -517,8 +533,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     read(p+"ffn_",x,nil,mx,false);
     if (block.moe) {
       auto [routed,shared] = moe(p+"moe.",shortcut,x,short_f,mx);
-      flat("nc_wide_write_add",D/4,{streams,routed,shared,raw(p+"ffn_write_logit",3,32),
-                                    raw(p+"ffn_ret_logit",3,32)},M);
+      write(p+"ffn_",routed,shared);
     } else {
       dense(p+"dense.",x,update,DENSE_H,mx);
       write(p+"ffn_",update);
