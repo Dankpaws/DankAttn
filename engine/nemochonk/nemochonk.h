@@ -6,8 +6,8 @@
 #include <span>
 
 // Integration boundary: pack v1, raw BF16 rows and mm2 MX codes with exact UE8M0 aux scales.
-// All engine-facing activations are row-major floats except BF16 streams,
-// embedding rows and the packed left operands. Target and MTP logits/hidden
+// Residual streams and row-major activations use FP32. Embedding rows
+// and packed left operands use BF16. Target and MTP logits/hidden
 // have distinct lifetimes. Each step completes before host sampling or restore.
 // OPUS VisImg pads each whole frame to 768 BF16 values per patch.
 // Read the first h*w*588 values as contiguous row-major CHW patches.

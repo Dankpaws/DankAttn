@@ -75,7 +75,7 @@ struct Model::Impl {
 #define NC_KERNELS(X) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
   X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(dsa_decode) X(dsa_merge) \
-  X(dsa_prefill) X(embed_repeat) X(expert_relu_mxfp8_frag_pf) X(frag) X(frag_pf) \
+  X(dsa_prefill) X(embed_repeat) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
   X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
@@ -86,7 +86,7 @@ struct Model::Impl {
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp8_mm) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
-  X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
+  X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
 #define NC_ID(fn) nc_##fn,
   enum PsoId { NC_KERNELS(NC_ID) pso_count };
@@ -100,7 +100,7 @@ struct Model::Impl {
   std::map<string,Pipeline> prefill_pipes;
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
-  const bool overlap_gdp = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
+  const bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
   // Each Joined dispatch waits for every preceding dispatch. Independent
   // dispatches share the last barrier and may run in either order.
   enum Order { Joined, Independent };
@@ -200,7 +200,7 @@ struct Model::Impl {
     Buffer f = tmp("frag",max_elems*2);
     const uint32_t rows = expert ? M*TOP_K : M;
     if (expert || M > MAXM)
-      run(expert ? nc_expert_relu_mxfp8_frag_pf : nc_relu2_mxfp8_frag_pf,
+      run(nc_relu2_mxfp8_frag_pf,
           grid(k/32,(rows+15)/16),64,{x,f},NcFragArgs{k,rows},2);
     else
       run(nc_relu2_mxfp8_frag,
@@ -238,7 +238,7 @@ struct Model::Impl {
 // directly from the original rows, preserving subnormals and outliers. MX
 // scales can underflow half, so specialize the two scale loads to UE8M0.
 // Fail closed if the shared source changes these operand layouts.
-static string operands(string src, uint32_t bits, bool is_mmp=false, bool router=false) {
+static string operands(string src, uint32_t bits, bool is_mmp=false, bool fp32=false) {
   auto replace = [&](string old, string next) {
     size_t i = src.find(old);
     if (i == string::npos) mtl::die("incompatible mm2 operand layout");
@@ -267,9 +267,8 @@ kernel void mm2()MSL");
       }
     }
   }
-  // The gate uses the same BF16 inputs but needs both original FP32
-  // accumulator stores for sigmoid and ranking, including near ties.
-  if (router) return src;
+  // MX products feed FP32 activations. Keep their accumulators intact.
+  if (fp32 || bits != 16) return src;
   auto round_all = [&](string old, string next) {
     size_t pos = 0;
     while ((pos = src.find(old, pos)) != string::npos) {
@@ -278,15 +277,13 @@ kernel void mm2()MSL");
     }
   };
   round_all("Y[m * a.N + n] = s;",
-            "Y[m * a.N + n] = (a.N != 262144u ? float(bfloat(s)) : s);");
+            "Y[m * a.N + n] = float(bfloat(s));");
   round_all("Y[m * a.N + nf * 32 + n0 + 16 * h + j] = acc[0][8 * h + 4 * r + j];",
-            "Y[m * a.N + nf * 32 + n0 + 16 * h + j] = (a.N != 262144u ? float(bfloat(acc[0][8 * h + 4 * r + j])) : acc[0][8 * h + 4 * r + j]);");
+            "Y[m * a.N + nf * 32 + n0 + 16 * h + j] = float(bfloat(acc[0][8 * h + 4 * r + j]));");
   round_all("Y[m * a.N + n] = acc0[i];",
-            "Y[m * a.N + n] = (a.N != 262144u ? float(bfloat(acc0[i])) : acc0[i]);");
+            "Y[m * a.N + n] = float(bfloat(acc0[i]));");
   round_all("Y[m * a.N + n] = acc1[i];",
-            "Y[m * a.N + n] = (a.N != 262144u ? float(bfloat(acc1[i])) : acc1[i]);");
-  round_all("Y[size_t(r) * a.N + col] = val;",
-            "Y[size_t(r) * a.N + col] = (a.ldx != 2u ? float(bfloat(val)) : val);");
+            "Y[m * a.N + n] = float(bfloat(acc1[i]));");
   return src;
 }
 
@@ -298,17 +295,22 @@ static constexpr uint32_t expert_chunks(uint32_t rows) {
 
 void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                      Buffer input, Buffer y, bool packed, bool down, Order order) {
-  if (order==Independent && (M>MAXM || (bits!=16 && !packed)))
-    mtl::die("overlap requires a single decode dispatch");
-  bool grouped = bits == 41;
+  const bool grouped = bits == 41;
+  // A sibling cannot implicitly pack into shared frag scratch. Only
+  // direct BF16 decode and prepacked single dispatches are eligible.
+  if (order == Independent && (M > MAXM ? grouped || !packed : bits != 16 && !packed))
+    mtl::die("overlap requires independent operands");
   size_t elems = size_t(n)*k*(grouped ? EXPERTS : 1);
   auto& w = weight(name,elems,bits);
   if (w.n != n || w.k != k || w.experts != (grouped ? EXPERTS : 1))
     mtl::die(("wrong matrix shape "+name).c_str());
+  // Keep residual updates, routed latent activations, router scores and
+  // logits in FP32. GDP internal projections and index keys retain BF16.
+  const bool fp32 = bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
   if (bits == 16 && M <= MAXM) {
     if (packed || n%4 || k%256) mtl::die("invalid BF16 decode layout");
     run(M == 1 ? nc_bf16_mm : nc_bf16_verify,grid(n/4,(M+3)/4),128,
-        {input,w.data,y},NcBf16Args{n,k,M,n==VOCAB},3,order);
+        {input,w.data,y},NcBf16Args{n,k,M,fp32},3,order);
     return;
   }
   if (bits == 16 && n%32) {
@@ -343,8 +345,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   bool use_mmp = !grouped && M > MAXM;
   if ((grouped || use_mmp) && (k%128 || n%(grouped ? 128 : 64))) mtl::die("incomplete prefill tile");
   string pkey = (use_mmp ? "mmp" : "mm") + std::to_string(bits);
-  const bool router = use_mmp && bits == 16 && name.ends_with(".gate");
-  if (router) pkey += "_router";
+  if (fp32) pkey += "_fp32";
   const uint32_t ch = expert_chunks(M);
   if (grouped && M > MAXM) pkey += "_prefill" + std::to_string(ch);
   auto& p = prefill_pipes[pkey];
@@ -355,7 +356,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
-    p = m.C.pipe(operands(mm_src,bits,use_mmp,router),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
+    p = m.C.pipe(operands(mm_src,bits,use_mmp,fp32),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
   MmArgs a;
   a.N=n; a.K=k; a.M=M;
@@ -370,7 +371,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   Buffer part = tmp("partials",4*MAXM*QKV*4);
   Buffer dummy = tmp("dummy");
   auto dispatch = [&] {
-    auto e = rec.op(grouped ? "mmpg" : use_mmp ? "mmp" : a.red==2 ? "mm2_join" : "mm2");
+    auto e = rec.op(grouped ? "mmpg" : use_mmp ? "mmp" : a.red==2 ? "mm2_join" : "mm2",order==Joined || a.red==2);
     last = pso_count;
     [e setComputePipelineState:p];
     id<MTLBuffer> b[16] = {w.data.b, bits==16 ? dummy : w.aux.b, x, part, y, nil,
@@ -416,11 +417,14 @@ void Model::Impl::route_plan(const string& p, Order order) {
 }
 
 std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx) {
+  auto lat=tmp("latent");
+  const bool pair = M > MAXM && packed && overlap_enabled && !rec.prof;
   if (M > MAXM) {
     auto logits=tmp("router",PFM*EXPERTS*4), prob=tmp("prob"), cidx=tmp("cidx");
     auto bias=raw(p+"router_biases",EXPERTS,32);
     auto ids=tmp("top");
-    mm(p+"gate",16,EXPERTS,D,shortcut,logits);
+    mm(p+"gate",16,EXPERTS,D,packed ? packed : shortcut,logits,packed != nil);
+    if (pair) mm(p+"down_proj",16,LATENT,D,packed,lat,true,false,Independent);
     run(nc_moe_router_top10,grid(M),512,{logits,bias,ids,prob});
     run(nc_moe_plan_lists,grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
         tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
@@ -429,10 +433,10 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
     route_scores(p,shortcut);
     route_plan(p);
   }
-  auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+  auto h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4);
   const bool use_mmp = M > MAXM;
-  mm(p+"down_proj",16,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
+  if (!pair) mm(p+"down_proj",16,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
   // Decode W1 writes W2-ready fragments into expert_h. Its own input uses tmp("frag").
   if (use_mmp) h=relu_frag(h,EXPERT_H,true);
@@ -442,14 +446,16 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
 
 std::pair<Buffer,Buffer> Model::Impl::finish_moe(const string& p, Buffer x, Buffer mx, Order order) {
   // When W2 ran alongside GDP output, the FFN read joins both. Combine
-  // can share its barrier. Up and shared W1 then start together.
+  // can share its barrier. Prefill can independently pair up and shared
+  // W1 because their packed inputs live in separate buffers.
   const bool use_mmp = M > MAXM;
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
   run(nc_moe_combine_rmsnorm,grid(M),256,{z,tmp("cidx"),tmp("prob"),raw(p+"expert_norm",LATENT),combined},
       std::array<uint32_t,2>{uint32_t(use_mmp),uint32_t(M == 1)},5,order);
   auto routed=tmp("routed"), shared=tmp("shared");
   mm(p+"up_proj",16,D,LATENT,combined,routed,use_mmp);
-  dense(p+"shared_",x,shared,SHARED_H,mx,order);
+  const bool pair = use_mmp && mx && overlap_enabled && !rec.prof;
+  dense(p+"shared_",x,shared,SHARED_H,mx,pair ? Independent : order);
   return {routed,shared};
 }
 
@@ -472,7 +478,9 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   auto g=tmp("g"), beta=tmp("beta"), f=tmp("ogate");
   const bool use_mmp = M > MAXM;
   mm(p+"wqkv",16,QKV,D,use_mmp && packed ? packed : x,qkv,use_mmp && packed != nil,false,order);
-  mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil,false,order);
+  const bool parallel_pf = overlap_enabled && use_mmp && packed && !rec.prof;
+  mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil,false,
+     parallel_pf ? Independent : order);
   if (use_mmp && packed) {
     static_assert(GDP_HEADS == 24 && K_HH == 3 && D == 3072);
     auto projection = [&](const char* name, uint32_t n) {
@@ -481,7 +489,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
       return w.data;
     };
     run(nc_raw_gdp_pf,grid(2,(M+31)/32),128,
-        {packed,projection("w_decay",24),projection("w_beta",72),decay,beta_l},M,5);
+        {packed,projection("w_decay",24),projection("w_beta",72),decay,beta_l},M,5,parallel_pf ? Independent : Joined);
   } else {
     mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
     mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l,false,false,order);
@@ -534,8 +542,9 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=mx ? mx : frag(x,D,true);
   if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true);
-  mm(p+"mqa.wk",80,256,D,f,k,true);
-  mm(p+"mqa.wv",80,256,D,f,v,true);
+  const Order kv_order = overlap_enabled && M > MAXM && !rec.prof ? Independent : Joined;
+  mm(p+"mqa.wk",80,256,D,f,k,true,false,cache_only ? Joined : kv_order);
+  mm(p+"mqa.wv",80,256,D,f,v,true,false,kv_order);
   NcDsaArgs a{pos,uint32_t(fp8)};
   if (fp8) run(nc_kv_store_fp8,grid(M,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv},a,6);
   else run(nc_kv_store_bf16,grid(M),256,{k,v,kv.k,kv.v},a,4);
@@ -594,7 +603,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   uint32_t n=uint32_t(ids.size());
-  auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*2);
+  auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
   memcpy(tokens.contents,ids.data(),n*4);
   begin(n);
   flat(nc_embed_repeat,D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
@@ -604,13 +613,9 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
     end();
     while (it != positions.end() && *it < m.pos+n) {
       auto src=slot.embeddings.data() + size_t(it-positions.begin())*D;
-      auto dst=(uint16_t*)streams.contents + (*it-m.pos)*3*D;
-      for (uint32_t j=0;j<D;++j) {
-        uint32_t u=std::bit_cast<uint32_t>(src[j]);
-        dst[j]=uint16_t((u+0x7fffu+((u>>16)&1))>>16);
-      }
-      memcpy(dst+D,dst,D*2);
-      memcpy(dst+2*D,dst,D*2);
+      auto dst=(float*)streams.contents + (*it-m.pos)*3*D;
+      for (uint32_t stream=0;stream<3;++stream)
+        memcpy(dst+stream*D,src,D*sizeof(float));
       ++it;
     }
     begin(n);
@@ -644,8 +649,8 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
     }
   };
   auto x=tmp("x"), shortcut=tmp("shortcut"), update=tmp("update");
-  // Decode BF16 projections read x directly. Reuse the prefill scratch for
-  // MX fragments, which must survive the routed experts' use of tmp("frag").
+  // After the mixer, reuse its fragment buffer for the FFN input. This
+  // survives routed W1, which uses tmp("frag") for its latent operands.
   Buffer scratch_f=tmp("wide_frag",PFM*D*2);
   Buffer wide=M > MAXM ? scratch_f : nil;
   Buffer short_f=M > MAXM ? tmp("short_frag",PFM*D*2) : nil;
@@ -660,29 +665,29 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
     const auto& block=BLOCKS[b];
     string p=string(b<10?"b0":"b")+std::to_string(b)+".";
     // All GDP prefill projections now consume the packed BF16 input.
-    if (block.moe && M <= MAXM && pending.update) {
-      run(nc_wide_write_read_moe,grid(M),256,
+    if (block.moe && pending.update) {
+      run(wide ? nc_wide_write_read_moe_pf : nc_wide_write_read_moe,grid(M),256,
           {streams,raw(p+"attn_read_logit",3,32),raw(p+"attn_norm",D),x,
            pending.update,pending.shared ? pending.shared : pending.update,pending.gain,pending.retention,
-           mx,raw(p+"moe.short_read_logit",3,32),raw(p+"moe.short_norm",D),shortcut},
+           scratch_f,raw(p+"moe.short_read_logit",3,32),raw(p+"moe.short_norm",D),short_f ? short_f : shortcut},
           std::array<uint32_t,2>{uint32_t(pending.shared != nil),uint32_t(!block.gdp)},12);
       pending={};
     } else {
       read(p+"attn_",x,wide,block.gdp ? nil : mx,!(block.gdp && wide));
       if (block.moe) read(p+"moe.short_",shortcut,short_f);
     }
-    const bool overlap = overlap_gdp && block.gdp && block.moe && !pf && M <= MAXM && !rec.prof;
+    const bool overlap = overlap_enabled && block.gdp && block.moe && !pf && M <= MAXM && !rec.prof;
     if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf,overlap ? p+"moe." : string{});
     else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
-    read(p+"ffn_",x,nil,mx,false);
+    read(p+"ffn_",x,nil,scratch_f,false);
     if (block.moe) {
-      auto [routed,shared] = overlap ? finish_moe(p+"moe.",x,mx,Independent)
-                                     : moe(p+"moe.",shortcut,x,short_f,mx);
+      auto [routed,shared] = overlap ? finish_moe(p+"moe.",x,scratch_f,Independent)
+                                     : moe(p+"moe.",shortcut,x,short_f,scratch_f);
       write(p+"ffn_",routed,shared);
     } else {
-      dense(p+"dense.",x,update,DENSE_H,mx);
+      dense(p+"dense.",x,update,DENSE_H,scratch_f);
       write(p+"ffn_",update);
     }
   }

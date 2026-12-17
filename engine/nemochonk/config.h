@@ -37,7 +37,8 @@ constexpr uint32_t score_rows(uint32_t cap, uint32_t stride) {
 
 constexpr uint64_t scratch_bytes(uint32_t cap) {
   // Reserve 1.25 MiB per prefill row including fixed buffers and alignment.
-  return uint64_t(PFM)*(1280u<<10) + score_bytes(cap);
+  // FP32 residual streams add two bytes per element over the BF16 arena.
+  return uint64_t(PFM)*((1280u<<10) + N_STREAMS*D*2) + score_bytes(cap);
 }
 
 inline constexpr std::string_view PATTERN =

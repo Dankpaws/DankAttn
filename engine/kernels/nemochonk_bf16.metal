@@ -31,7 +31,7 @@ static inline float nc_bf16_tile(device const float4* x, device const uint4* w,
     for (ushort mask = 8; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
     s += simd_shuffle_xor(s, ushort(16));
     if (!r) first_row = s;
-    if (y && !lane) y[(m + r) * a.N + n] = a.logits ? s : float(bfloat(s));
+    if (y && !lane) y[(m + r) * a.N + n] = a.fp32 ? s : float(bfloat(s));
   }
   return first_row;
 }

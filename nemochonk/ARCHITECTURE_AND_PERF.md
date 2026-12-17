@@ -7,10 +7,11 @@ tokens. The usable server capacity depends on the pack and available memory.
 
 ## Execution order
 
-Each mixer reads a sigmoid-weighted sum of the streams. Round the gates and
-the sum to BF16 before RMSNorm. A write retains a fraction
+Each mixer reads a sigmoid-weighted sum of the streams. Keep the streams,
+gates and weighted sum in FP32 through RMSNorm. Round the normalized
+inputs to BF16 for the mixer and shortcut. A write retains a fraction
 `1 − 0.1 sigmoid(−retention)` of each stream and adds the update scaled by
-`2 sigmoid(write)`. Accumulate in FP32 and store in BF16. The routed shortcut
+`2 sigmoid(write)`. Keep the updated streams in FP32. The routed shortcut
 reads the streams before the mixer writes. The shared expert reads them after.
 
 | Component | Shape and state |
@@ -26,13 +27,28 @@ projections use MXFP8 with groups of 32. GDP, embeddings, output, latent
 projections and the vision tower retain BF16 weights. Router scores and final
 logits use FP32.
 
+MXFP4 and MXFP8 projections keep FP32 accumulator outputs. The activation
+clamp and square run in FP32 before a single quantization to MXFP8. BF16
+projections back to the residual width and down to the routed latent width
+also retain FP32 results. The GDP internal projections remain BF16-rounded.
+The extra residual storage is 36 MiB at 2,048 rows, independent of context
+capacity. These arithmetic changes can change generated tokens. The pack
+format, checkpoint weights and reference fixtures are unchanged.
+
 ## Experimental shortcut overlap
 
 Set `DANKATTN_NC_OVERLAP=1` before launch to overlap the routed branch
-with GDP on Metal 4. The default is serial. Only the 20 GDP blocks with
-MoE use the new schedule, during decode and target verification (1–16
-rows). Prefill, sparse attention, MTP drafting and per-op profiling retain
-the serial schedule. Use ordinary unprofiled runs to measure throughput.
+with GDP on Metal 4. The default is serial. During decode and target verification (1–16 rows)
+the 20 GDP blocks with MoE use the schedule below. During prefill, the
+same flag groups independent GDP projections, sparse Q/K/V projections,
+router and latent projections, and the routed output and shared W1.
+Per-op profiling retains serial barriers. Use ordinary unprofiled runs
+to measure throughput.
+
+Both schedules read the three residual streams once per MoE block input.
+Prefill packs the mixer and shortcut operands together. The router and
+latent projection share the packed shortcut. Once the mixer finishes,
+its scratch buffer holds the packed FFN input.
 
 Each line below starts with a dispatch barrier. The next residual read
 waits for both expert outputs.
@@ -52,7 +68,8 @@ With the server stopped and the GPU reserved, run
 after building. Use at least 32 input tokens and leave 128 tokens free.
 The script compares full logits at each verification width and checks
 greedy output against speculative decoding at depths 1–4. Supply a pack
-with MTP and an independent baseline binary for release comparisons.
+with MTP. A separate baseline binary must use the same arithmetic.
+For comparisons across precision changes, use the FP32 fixture gate.
 
 ## Optional overlays
 

@@ -10,7 +10,7 @@ using namespace metal;
 
 kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
                             device const bfloat* table [[buffer(1)]],
-                            device bfloat* streams [[buffer(2)]],
+                            device float* streams [[buffer(2)]],
                             uint2 p [[thread_position_in_grid]]) {
   const bfloat x = table[ids[p.y] * 3072 + p.x];
   for (uint s = 0; s < 3; ++s) streams[(3 * p.y + s) * 3072 + p.x] = x;
@@ -19,24 +19,24 @@ kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
 template<ushort X, ushort Y>
 static inline bfloat4 nc_quant_quartet(bfloat4 y);
 
-static inline bfloat4 nc_wide_updated(bfloat4 prev, float4 u, float gain, float keep) {
-  return bfloat4(fma(u, float4(gain), float4(prev) * keep));
+static inline float4 nc_wide_updated(float4 prev, float4 u, float gain, float keep) {
+  return fma(u, float4(gain), prev * keep);
 }
 
 template<bool MX, bool Write = false, bool Shortcut = false>
-static inline void nc_read_norm(device bfloat4* streams, device const float* logits,
+static inline void nc_read_norm(device float4* streams, device const float* logits,
                                 device const bfloat4* norm, device float4* out, device bfloat4* frag,
                                 uint m, ushort tid, threadgroup float* sums,
                                 device const float4* update = nullptr, device const float4* add = nullptr,
                                 device const float* write_logit = nullptr, device const float* retention = nullptr,
                                 device const float* short_logits = nullptr, device const bfloat4* short_norm = nullptr,
-                                device float4* shortcut = nullptr) {
+                                device float4* shortcut = nullptr, device bfloat4* short_frag = nullptr) {
   float coeff[3], gain[3], keep[3];
   float4 mix[3], short_mix[3];
   float short_coeff[3], short_ss = 0;
   for (uint s = 0; s < 3; ++s) {
-    coeff[s] = float(bfloat(sigm(logits[s])));
-    if (Shortcut) short_coeff[s] = float(bfloat(sigm(short_logits[s])));
+    coeff[s] = sigm(logits[s]);
+    if (Shortcut) short_coeff[s] = sigm(short_logits[s]);
     if (Write) {
       gain[s] = 2.0f * sigm(write_logit[s]);
       keep[s] = 1.0f - 0.1f * sigm(-retention[s]);
@@ -54,20 +54,20 @@ static inline void nc_read_norm(device bfloat4* streams, device const float* log
     float4 x = 0.0f, sx = 0.0f;
     for (uint s = 0; s < 3; ++s) {
       const uint k = (3 * m + s) * 768 + d;
-      bfloat4 v = streams[k];
+      float4 v = streams[k];
       if (Write) {
-        // Each quartet has one owner. Mix the same rounded BF16 value we store.
+        // Each quartet has one owner. Keep the residual in FP32 across blocks.
         v = nc_wide_updated(v, u, gain[s], keep[s]);
         streams[k] = v;
       }
-      x = fma(float4(coeff[s]), float4(v), x);
-      if (Shortcut) sx = fma(float4(short_coeff[s]), float4(v), sx);
+      x = fma(float4(coeff[s]), v, x);
+      if (Shortcut) sx = fma(float4(short_coeff[s]), v, sx);
     }
-    mix[i] = float4(bfloat4(x));
+    mix[i] = x;
     const float4 v = transpose_lane4(mix[i], tid);
     for (uint j = 0; j < 4; ++j) ss = fma(v[j], v[j], ss);
     if (Shortcut) {
-      short_mix[i] = float4(bfloat4(sx));
+      short_mix[i] = sx;
       const float4 sv = transpose_lane4(short_mix[i], tid);
       for (uint j = 0; j < 4; ++j) short_ss = fma(sv[j], sv[j], short_ss);
     }
@@ -95,13 +95,17 @@ static inline void nc_read_norm(device bfloat4* streams, device const float* log
     const uint d = base + i * 256;
     const bfloat4 y = bfloat4(mix[i] * r * float4(norm[d]));
     if (out) out[m * 768 + d] = float4(y);
-    if (Shortcut) shortcut[m * 768 + d] = float4(bfloat4(short_mix[i] * short_r * float4(short_norm[d])));
+    if (Shortcut) {
+      const bfloat4 z = bfloat4(short_mix[i] * short_r * float4(short_norm[d]));
+      if (short_frag) short_frag[frag_off(m, d * 4, 3072) / 4] = z;
+      else shortcut[m * 768 + d] = float4(z);
+    }
     // frag_off preserves the low two column bits, so a quartet is contiguous.
     if (frag) frag[frag_off(m, d * 4, 3072) / 4] = MX ? nc_quant_quartet<4, 8>(y) : y;
   }
 }
 
-kernel void nc_wide_read_rmsnorm(device bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_read_rmsnorm(device float4* streams [[buffer(0)]],
                                  device const float* logits [[buffer(1)]],
                                  device const bfloat4* norm [[buffer(2)]],
                                  device float4* out [[buffer(3)]],
@@ -111,7 +115,7 @@ kernel void nc_wide_read_rmsnorm(device bfloat4* streams [[buffer(0)]],
   nc_read_norm<false>(streams, logits, norm, out, nullptr, m, tid, sums);
 }
 
-kernel void nc_wide_read_rmsnorm_frag(device bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_read_rmsnorm_frag(device float4* streams [[buffer(0)]],
                                       device const float* logits [[buffer(1)]],
                                       device const bfloat4* norm [[buffer(2)]],
                                       device float4* out [[buffer(3)]],
@@ -122,7 +126,7 @@ kernel void nc_wide_read_rmsnorm_frag(device bfloat4* streams [[buffer(0)]],
   nc_read_norm<false>(streams, logits, norm, out, frag, m, tid, sums);
 }
 
-kernel void nc_wide_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_read_rmsnorm_mxfp8(device float4* streams [[buffer(0)]],
                                        device const float* logits [[buffer(1)]],
                                        device const bfloat4* norm [[buffer(2)]],
                                        device float4* out [[buffer(3)]],
@@ -134,8 +138,8 @@ kernel void nc_wide_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)]],
   nc_read_norm<true>(streams, logits, norm, keep_x ? out : nullptr, frag, m, tid, sums);
 }
 
-// Attention and the MoE shortcut both read the same committed BF16 streams.
-kernel void nc_wide_write_read_moe(device bfloat4* streams [[buffer(0)]],
+// Attention and the MoE shortcut both read the same committed FP32 streams.
+kernel void nc_wide_write_read_moe(device float4* streams [[buffer(0)]],
                                     device const float* logits [[buffer(1)]],
                                     device const bfloat4* norm [[buffer(2)]],
                                     device float4* out [[buffer(3)]],
@@ -156,7 +160,30 @@ kernel void nc_wide_write_read_moe(device bfloat4* streams [[buffer(0)]],
                                  short_logits, short_norm, shortcut);
 }
 
-kernel void nc_wide_write_read_rmsnorm(device bfloat4* streams [[buffer(0)]],
+// Prefill packs both BF16 operands directly. Only sparse indexing
+// also consumes a row-major mixer input.
+kernel void nc_wide_write_read_moe_pf(device float4* streams [[buffer(0)]],
+                                    device const float* logits [[buffer(1)]],
+                                    device const bfloat4* norm [[buffer(2)]],
+                                    device float4* out [[buffer(3)]],
+                                    device const float4* update [[buffer(4)]],
+                                    device const float4* shared [[buffer(5)]],
+                                    device const float* write_logit [[buffer(6)]],
+                                    device const float* retention [[buffer(7)]],
+                                    device bfloat4* frag [[buffer(8)]],
+                                    device const float* short_logits [[buffer(9)]],
+                                    device const bfloat4* short_norm [[buffer(10)]],
+                                    device bfloat4* short_frag [[buffer(11)]],
+                                    constant uint2& flags [[buffer(12)]],
+                                    uint m [[threadgroup_position_in_grid]],
+                                    ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[16];
+  nc_read_norm<false, true, true>(streams, logits, norm, flags.y ? out : nullptr, frag, m, tid, sums,
+                                 update, flags.x ? shared : nullptr, write_logit, retention,
+                                 short_logits, short_norm, nullptr, short_frag);
+}
+
+kernel void nc_wide_write_read_rmsnorm(device float4* streams [[buffer(0)]],
                                        device const float* logits [[buffer(1)]],
                                        device const bfloat4* norm [[buffer(2)]],
                                        device float4* out [[buffer(3)]],
@@ -172,7 +199,7 @@ kernel void nc_wide_write_read_rmsnorm(device bfloat4* streams [[buffer(0)]],
                             update, flags.x ? shared : nullptr, write_logit, retention);
 }
 
-kernel void nc_wide_write_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_write_read_rmsnorm_mxfp8(device float4* streams [[buffer(0)]],
                                              device const float* logits [[buffer(1)]],
                                              device const bfloat4* norm [[buffer(2)]],
                                              device float4* out [[buffer(3)]],
@@ -189,7 +216,7 @@ kernel void nc_wide_write_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)
                            update, flags.x ? shared : nullptr, write_logit, retention);
 }
 
-kernel void nc_wide_write_read_rmsnorm_frag(device bfloat4* streams [[buffer(0)]],
+kernel void nc_wide_write_read_rmsnorm_frag(device float4* streams [[buffer(0)]],
                                             device const float* logits [[buffer(1)]],
                                             device const bfloat4* norm [[buffer(2)]],
                                             device float4* out [[buffer(3)]],
@@ -249,12 +276,10 @@ kernel void nc_mxfp8_quant_act(device const float* x [[buffer(0)]],
 }
 
 // One SIMD group per 32 contiguous columns, including compact expert rows.
-template<bool Expert>
 static inline void nc_relu_quant(device const float* x, device bfloat* frag, uint K, uint2 p) {
   const float t = 16.0f * tanh(x[p.y * K + p.x] / 16.0f);
-  // Only the expert path rounds the clamp before squaring.
-  const float h = max(0.0f, Expert ? float(bfloat(t)) : t);
-  const float v = float(bfloat(h * h));
+  const float h = max(0.0f, t);
+  const float v = h * h;
   float scale;
   uchar code;
   frag[frag_off(p.y, p.x, K)] = nc_quant_value(v, scale, code);
@@ -266,16 +291,7 @@ kernel void nc_relu2_mxfp8_frag(device const float* x [[buffer(0)]],
                                 uint2 p [[threadgroup_position_in_grid]],
                                 ushort sg [[simdgroup_index_in_threadgroup]],
                                 ushort lane [[thread_index_in_simdgroup]]) {
-  nc_relu_quant<false>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
-}
-
-kernel void nc_expert_relu_mxfp8_frag(device const float* x [[buffer(0)]],
-                                      device bfloat* frag [[buffer(1)]],
-                                      constant uint& K [[buffer(2)]],
-                                      uint2 p [[threadgroup_position_in_grid]],
-                                      ushort sg [[simdgroup_index_in_threadgroup]],
-                                      ushort lane [[thread_index_in_simdgroup]]) {
-  nc_relu_quant<true>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
+  nc_relu_quant(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
 }
 
 // Row-major raw BF16 fallback for the four-column index projection.
@@ -447,7 +463,7 @@ kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buff
 // with that FP32 ULP rounds to nearest even, then subtraction is exact.
 // Keep these operations separate (safe math). Only raw inputs can exceed
 // 448 * scale, since the ReLU paths are bounded by 256.
-template<bool Relu, bool Expert>
+template<bool Relu>
 static inline bfloat4 nc_quant_frag_quartet(float4 u) {
   float4 v = u;
   if (Relu) {
@@ -455,14 +471,12 @@ static inline bfloat4 nc_quant_frag_quartet(float4 u) {
     #pragma unroll
     for (uint i = 0; i < 4; ++i) {
       if (u[i] > 0.0f) {
-        // Both rounding orders saturate by 64 (BF16 midpoints at
-        // u ~= 55.44 before squaring and 60.99 after squaring).
+        // At and above 64 the squared result rounds to 256 in MXFP8.
         float h = 16.0f;
         if (u[i] < 64.0f) {
           h = 16.0f * tanh(u[i] * 0.0625f);
-          if (Expert) h = float(bfloat(h));
         }
-        v[i] = float(bfloat(h * h));
+        v[i] = h * h;
       }
     }
   }
@@ -481,7 +495,7 @@ static inline bfloat4 nc_quant_frag_quartet(float4 u) {
   return bfloat4(Relu ? rounded : copysign(rounded, v));
 }
 
-template<bool Relu, bool Expert>
+template<bool Relu>
 static inline void nc_quant_frag_pf(device const float4* x, device bfloat* frag,
                                     constant NcFragArgs& a, uint2 p, ushort t) {
   const uint2 q = nc_frag_pair(t);
@@ -490,8 +504,8 @@ static inline void nc_quant_frag_pf(device const float4* x, device bfloat* frag,
   // Keep all shuffle partners active for the partial last fragment.
   const float4 lo = row < a.rows ? x[i] : float4(0);
   const float4 hi = row + 8 < a.rows ? x[i + 2 * a.K] : float4(0);
-  const bfloat4 y0 = nc_quant_frag_quartet<Relu, Expert>(lo);
-  const bfloat4 y1 = nc_quant_frag_quartet<Relu, Expert>(hi);
+  const bfloat4 y0 = nc_quant_frag_quartet<Relu>(lo);
+  const bfloat4 y1 = nc_quant_frag_quartet<Relu>(hi);
   if (row < a.rows)
     nc_store_pair(frag + frag_off(p.y * 16, p.x * 32, a.K) + t * 8, row, a.rows, y0, y1);
 }
@@ -501,15 +515,7 @@ kernel void nc_relu2_mxfp8_frag_pf(device const float4* x [[buffer(0)]],
                                    constant NcFragArgs& a [[buffer(2)]],
                                    uint2 p [[threadgroup_position_in_grid]],
                                    ushort t [[thread_index_in_threadgroup]]) {
-  nc_quant_frag_pf<true, false>(x, frag, a, p, t);
-}
-
-kernel void nc_expert_relu_mxfp8_frag_pf(device const float4* x [[buffer(0)]],
-                                         device bfloat* frag [[buffer(1)]],
-                                         constant NcFragArgs& a [[buffer(2)]],
-                                         uint2 p [[threadgroup_position_in_grid]],
-                                         ushort t [[thread_index_in_threadgroup]]) {
-  nc_quant_frag_pf<true, true>(x, frag, a, p, t);
+  nc_quant_frag_pf<true>(x, frag, a, p, t);
 }
 
 kernel void nc_mxfp8_quant_act_pf(device const float4* x [[buffer(0)]],
@@ -517,7 +523,7 @@ kernel void nc_mxfp8_quant_act_pf(device const float4* x [[buffer(0)]],
                                   constant NcFragArgs& a [[buffer(2)]],
                                   uint2 p [[threadgroup_position_in_grid]],
                                   ushort t [[thread_index_in_threadgroup]]) {
-  nc_quant_frag_pf<false, false>(x, frag, a, p, t);
+  nc_quant_frag_pf<false>(x, frag, a, p, t);
 }
 
 // One SIMD group per expert. Each half loads a different 768-column

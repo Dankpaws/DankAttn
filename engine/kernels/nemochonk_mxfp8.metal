@@ -53,7 +53,7 @@ static inline void nc_mx_tile(device const bfloat4* x, device const uint4* w,
       float s = acc[r][j];
 #pragma clang loop unroll(full)
       for (ushort mask = 16; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
-      if (!lane) y[(m + r) * a.N + nf * 32 + col + 8 * j] = float(bfloat(s));
+      if (!lane) y[(m + r) * a.N + nf * 32 + col + 8 * j] = s;
     }
   }
 }

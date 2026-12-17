@@ -17,11 +17,11 @@ static inline void nc_mx4_store(device float* y, uint row, uint col, uint N, flo
 }
 
 // The final join gives one SIMD group a complete 32-column MX block.
-// Preserve both the old W1 store rounding and nc_relu_quant<true>.
+// Quantize once after the FP32 clamp and square, as in prefill.
 static inline void nc_mx4_store(device bfloat* frag, uint row, uint col, uint N, float v) {
-  const float t = 16.0f * tanh(float(bfloat(v)) / 16.0f);
-  const float h = max(0.0f, float(bfloat(t)));
-  const float u = float(bfloat(h * h));
+  const float t = 16.0f * tanh(v / 16.0f);
+  const float h = max(0.0f, t);
+  const float u = h * h;
   float scale;
   uchar code;
   frag[frag_off(row, col, N)] = nc_quant_value(u, scale, code);

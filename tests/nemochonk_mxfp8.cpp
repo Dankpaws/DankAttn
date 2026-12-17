@@ -105,8 +105,10 @@ static void check(uint K, bool exact) {
     return y;
   };
   auto ref=run(0,MAXM);
+  bool retains_low_bits=false;
   for (uint i=0; i<ref.size(); ++i) {
-    assert(std::isfinite(ref[i]) && ref[i]==float(bfloat(ref[i])));
+    assert(std::isfinite(ref[i]));
+    retains_low_bits |= ref[i] != float(bfloat(ref[i]));
     // Restricted magnitudes make the entire four-split reference exact.
     // Real matmul2d partials can round differently on unrestricted inputs.
     if (exact) {
@@ -117,9 +119,10 @@ static void check(uint K, bool exact) {
           part=std::fma(x[i/N*K+k],unpacked[i%N*K+k],part);
         sum+=part;
       }
-      assert(ref[i]==float(bfloat(sum)));
+      assert(ref[i]==sum);
     }
   }
+  assert(retains_low_bits);
   for (uint m=1; m<=MAXM; ++m) {
     auto prefix=run(0,m), single=run(m-1,1);
     for (uint i=0; i<m*N; ++i)

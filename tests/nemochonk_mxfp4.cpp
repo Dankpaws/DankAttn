@@ -77,16 +77,16 @@ static inline bfloat nc_quant_value(float v,float&,uchar&) {
   return bfloat(std::rint(x/step)*step*scale);
 }
 
-// Reconstruct the old row-major W1 store from the completed partials,
-// then run nc_relu_quant<true> for all lanes before replaying the SIMD group.
+// Reconstruct the FP32 W1 output from the completed partials,
+// then compute the unfused activation for all lanes before replaying the SIMD group.
 static void unfused(uint sg,float* y) {
   peak=0;
   for (uint l=0; l<32; ++l) {
     const float* p=shared+sg*128+l;
-    y[l]=float(bfloat((p[0]+p[32])+(p[64]+p[96])));
+    y[l]=(p[0]+p[32])+(p[64]+p[96]);
     float t=16.f*tanh(y[l]/16.f);
-    float h=max(0.f,float(bfloat(t)));
-    activated[l]=float(bfloat(h*h));
+    float h=max(0.f,t);
+    activated[l]=h*h;
     peak=max(peak,activated[l]);
   }
 }
@@ -205,7 +205,7 @@ static void check(NcMx4Args a) {
     float v=reference(w.data()+2*stride,s.data()+2*stride,x.data()+i/N*K,i%N,K);
     rounded |= v!=float(bfloat(v));
     assert(std::isfinite(batch[i]));
-    error=std::max(error,std::abs(batch[i]-(a.down?v:float(bfloat(v)))));
+    error=std::max(error,std::abs(batch[i]-v));
   }
   assert(rounded && error==0);
   if (!a.down) {

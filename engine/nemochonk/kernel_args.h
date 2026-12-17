@@ -1,5 +1,5 @@
 // NemoChonk dispatch ABI. Compile with MTLMathModeSafe and precise functions.
-// Row-major FP32 activations (including mm2 outputs), BF16 weights and streams,
+// Row-major FP32 activations (including mm2 outputs), FP32 streams, BF16 weights,
 // FP32 logits/biases. Frag outputs require round_up(M,16) rows. For mm2 use
 // fixed K partitions across M, red=1 then red=2 separated by a buffer barrier.
 #ifndef DANKATTN_NEMOCHONK_KERNEL_ARGS_H
@@ -14,9 +14,9 @@ using NcUint = std::uint32_t;
 // Buffer order below. Launch exact grids. TG sizes are fixed across M.
 // nc_bf16_mm (M=1) or nc_bf16_verify (M>1), K divisible by 256.
 // (x, w:bf16, y, args) (N/4,ceil(M/4)) groups of 128.
-// x is already rounded to BF16. Only logits retain full FP32 precision.
+// x is already rounded to BF16. fp32 keeps the accumulator without a BF16 store rounding.
 struct NcBf16Args {
-  NcUint N, K, M, logits;
+  NcUint N, K, M, fp32;
 };
 
 // nc_mxfp8_mm(frag:bf16, w:uint4, scales:u8, y, args)
@@ -35,6 +35,8 @@ struct NcMxArgs {
 // nc_wide_write_read_moe(streams, read, norm, out, update, shared, write, retention,
 //   frag:bf16, short_read, short_norm, shortcut, flags:uint2) M groups of 256
 // flags = (add shared, emit MX fragment). Both outputs are FP32 rows.
+// nc_wide_write_read_moe_pf uses the same bindings with two BF16
+// fragments at 8 and 11. flags.y also emits row-major x for the indexer.
 // nc_raw_gdp_pf(frag:bf16, decay:bf16, beta:bf16, yd, yb, M:uint)
 // (2,ceil(M/32)) groups of 128. K=3072, N=24+72.
 // nc_raw_pf(x, w:bf16, y, args)  (ceil(N/24),ceil(M/32)) groups of 128, K=3072, N divisible by 4
@@ -43,12 +45,11 @@ struct NcRawArgs {
 };
 
 // ReLU _pf variants, nc_mxfp8_quant_act_pf and nc_frag_pf (x, frag:bf16, args)
-// (K/32,ceil(rows/16)) groups of 128 (64 for nc_frag_pf and expert ReLU). rows includes expert expansion.
+// (K/32,ceil(rows/16)) groups of 64. rows includes expert expansion.
 struct NcFragArgs {
   NcUint K, rows;
 };
 // nc_relu2_mxfp8_frag(x, frag:bf16, K:u32)  (K/128,M) groups of 128
-// nc_expert_relu_mxfp8_frag(x, frag:bf16, K:u32)  (K/128,M*10) groups of 128
 // nc_mxfp8_quant_act(x, bytes:u8, scales:f16, qdq:bf16, args)
 //   (ceil(K/128),M) groups of 128. K divisible by 32. Always bind all outputs.
 //   Scale exponent saturates at the f16 limits [-24,15]. Zero blocks use 1.
