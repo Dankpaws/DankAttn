@@ -70,18 +70,9 @@ constant float E2M1_LUT[16] = {
 };
 #elif WBITS == 80
 static inline float decode_fp8_e4m3(uint b) {
-#ifdef MMP_E4M3_BITS
-  // Normal E4M3 values map exactly to FP32 by adding 127 - 7 to
-  // the exponent. Preserve signed zero and the original code-127 value.
-  const uint mag = b & 127u;
-  const float v = mag < 8u ? float(mag) * (1.0f / 512.0f)
-                           : as_type<float>((mag + 960u) << 20);
-  return (b & 128u) ? -v : v;
-#else
   const uint s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
   const float v = (e == 0u) ? (float(m) * (1.0f / 512.0f)) : ldexp(1.0f + float(m) * 0.125f, int(e) - 7);
   return s ? -v : v;
-#endif
 }
 #endif
 
@@ -109,6 +100,37 @@ constant act2_t W4_LUT256_BF[256] = { W4_BF_R64(0), W4_BF_R64(64), W4_BF_R64(128
 #undef W4_BF_R16
 #undef W4_BF_R4
 #undef W4_BF_E
+#endif
+
+#if defined(NC_PREFILL) && WBITS == 80
+// Exact BF16 bits for E4M3. The first eight magnitudes are m/512,
+// then the bias changes by 120 and the mantissa moves left four bits.
+// Keep code 127 at 480 as in decode_fp8_e4m3, and preserve negative zero.
+#define NC_E8(b) b, b+16, b+32, b+48, b+64, b+80, b+96, b+112
+#define NC_E32(b) NC_E8(b), NC_E8(b+128), NC_E8(b+256), NC_E8(b+384)
+#define NC_MAG(s) s, s+0x3b00, s+0x3b80, s+0x3bc0, s+0x3c00, s+0x3c20, s+0x3c40, s+0x3c60, \
+    NC_E8(s+0x3c80), NC_E8(s+0x3d00), NC_E8(s+0x3d80), \
+    NC_E32(s+0x3e00), NC_E32(s+0x4000), NC_E32(s+0x4200)
+constant ushort nc_e4m3_bits[256] = { NC_MAG(0), NC_MAG(0x8000) };
+#undef NC_MAG
+#undef NC_E32
+#undef NC_E8
+#elif defined(NC_PREFILL) && WBITS == 41
+// One BF16 pair per packed byte, low nibble first. The two halves
+// of each word occupy separate quartets in the matrix operand.
+#define NC_P(a, b) act2_t(act_t(a), act_t(b))
+#define NC_PAIR(h) NC_P(0.0f,h), NC_P(0.5f,h), NC_P(1.0f,h), NC_P(1.5f,h), \
+    NC_P(2.0f,h), NC_P(3.0f,h), NC_P(4.0f,h), NC_P(6.0f,h), \
+    NC_P(-0.0f,h), NC_P(-0.5f,h), NC_P(-1.0f,h), NC_P(-1.5f,h), \
+    NC_P(-2.0f,h), NC_P(-3.0f,h), NC_P(-4.0f,h), NC_P(-6.0f,h)
+constant act2_t nc_e2m1_pairs[256] = {
+  NC_PAIR(0.0f), NC_PAIR(0.5f), NC_PAIR(1.0f), NC_PAIR(1.5f),
+  NC_PAIR(2.0f), NC_PAIR(3.0f), NC_PAIR(4.0f), NC_PAIR(6.0f),
+  NC_PAIR(-0.0f), NC_PAIR(-0.5f), NC_PAIR(-1.0f), NC_PAIR(-1.5f),
+  NC_PAIR(-2.0f), NC_PAIR(-3.0f), NC_PAIR(-4.0f), NC_PAIR(-6.0f)
+};
+#undef NC_PAIR
+#undef NC_P
 #endif
 
 // Unpack one lane's k-step of W4 / W6 / W8 / NVFP4(40) / MXFP8(80) weights into 32 bfloats.
@@ -176,8 +198,14 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
   for (int j = 0; j < 4; j++)
 #pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
+#ifdef NC_PREFILL
+      const act2_t pair = nc_e2m1_pairs[(w4[j] >> (8 * i)) & 255u];
+      out[8 * j + i] = pair.x;
+      out[8 * j + 4 + i] = pair.y;
+#else
       out[8 * j + i] = act_t(E2M1_LUT[(w4[j] >> (8 * i)) & 15u]);
       out[8 * j + 4 + i] = act_t(E2M1_LUT[(w4[j] >> (8 * i + 4)) & 15u]);
+#endif
     }
 #elif WBITS == 40
   const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
@@ -1150,10 +1178,14 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         Wt[uf][uk][q][dst] = as_type<act4_t>(pair.xy);
         Wt[uf][uk][q][dst + 1] = as_type<act4_t>(pair.zw);
       }
-#else
-#ifdef NC_PREFILL
-      act_t e[32];
-      unpack_w(pending, e);
+#elif defined(NC_PREFILL) && WBITS == 80
+      // Expand each prefetched word straight into its shared quartet.
+#pragma clang loop unroll(full)
+      for (uint q = 0; q < 8; ++q) {
+        const uchar4 b = as_type<uchar4>(pending[q / 4][q % 4]);
+        Wt[uf][uk][q][l] = as_type<act4_t>(ushort4(nc_e4m3_bits[b.x], nc_e4m3_bits[b.y],
+                                                    nc_e4m3_bits[b.z], nc_e4m3_bits[b.w]));
+      }
 #else
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
@@ -1164,7 +1196,6 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       unpack_w(v, e, Spu + (2 * ks_u) * 32, Spu + (2 * ks_u + 1) * 32, m0);
 #else
       unpack_w(v, e);
-#endif
 #endif
       for (int q = 0; q < 8; q++)
         Wt[uf][uk][q][l] = act4_t(e[4 * q], e[4 * q + 1], e[4 * q + 2], e[4 * q + 3]);
