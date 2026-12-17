@@ -87,6 +87,58 @@ static inline float nc_softplus(float x) {
   return max(x, 0.0f) + (v == 1.0f ? u : log(v) * (u / (v - 1.0f)));
 }
 
+// Each SIMD group covers one complete 128-channel Q, K or V block.
+// The last M groups compute independent gates, one lane per head.
+kernel void nc_gdp_conv_silu_gates(device const float4* raw [[buffer(0)]],
+                                   device const bfloat4* conv [[buffer(1)]],
+                                   device float4* ring [[buffer(2)]],
+                                   device float4* mixed [[buffer(3)]],
+                                   device const float* decay [[buffer(4)]],
+                                   device const float* beta_logits [[buffer(5)]],
+                                   device const float* a_log [[buffer(6)]],
+                                   device const float* dt_bias [[buffer(7)]],
+                                   device float* g [[buffer(8)]],
+                                   device float* beta [[buffer(9)]],
+                                   constant NcGdpArgs& a [[buffer(10)]],
+                                   uint block [[threadgroup_position_in_grid]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+  if (block >= NC_C4 / 32) {
+    if (lane < 24) {
+      const uint i = (block - NC_C4 / 32) * 24 + lane;
+      g[i] = -exp(a_log[lane]) * nc_softplus(decay[i] + dt_bias[lane]);
+      for (uint j = 0; j < 3; ++j)
+        beta[i * 3 + j] = sigm(beta_logits[i * 3 + j]);
+    }
+    return;
+  }
+  const uint c = block * 32 + lane;
+  device float4* history = ring + size_t(a.slot) * 3 * NC_C4 + c;
+  float4 x0 = history[(a.pos % 3) * NC_C4];
+  float4 x1 = history[((a.pos + 1) % 3) * NC_C4];
+  float4 x2 = history[((a.pos + 2) % 3) * NC_C4];
+  const float4x4 w = transpose(float4x4(float4(conv[4*c]), float4(conv[4*c+1]),
+                                       float4(conv[4*c+2]), float4(conv[4*c+3])));
+  for (uint t = 0; t < a.M; ++t) {
+    const uint i = t * NC_C4 + c;
+    const float4 x3 = float4(bfloat4(raw[i]));
+    const float4 y = fma(x3, w[3], fma(x2, w[2], fma(x1, w[1], x0 * w[0])));
+    float4 x = float4(bfloat4(float4(silu(y.x), silu(y.y), silu(y.z), silu(y.w))));
+    if (block < NC_VBASE / 128) {
+      const float inv = rsqrt(simd_sum(dot(x, x)) + 1e-6f);
+      x = float4(bfloat4(x * inv));
+    }
+    mixed[i] = x;
+    x0 = x1;
+    x1 = x2;
+    x2 = x3;
+  }
+  const uint end = a.pos + a.M;
+  history = ring + size_t(a.dst) * 3 * NC_C4 + c;
+  history[(end % 3) * NC_C4] = x0;
+  history[((end + 1) % 3) * NC_C4] = x1;
+  history[((end + 2) % 3) * NC_C4] = x2;
+}
+
 kernel void nc_gdp_prep_gates(device float* mixed [[buffer(0)]],
                               device const float* decay [[buffer(1)]],
                               device const float* beta_logits [[buffer(2)]],
@@ -149,6 +201,59 @@ kernel void nc_gdp_decode_step(device const float* mixed [[buffer(0)]],
     nc_readout(s, ((device const float4*)(x + h * 128))[lane], out + i * 64 + v, lane);
   }
   rows[a.dst * 24 * 64 * 32] = s;
+}
+
+// One group per head. Each SIMD group owns two value rows separated
+// by 32, preserving the lane pairs of ogate_norm. Publish all tokens
+// together so verification needs only one barrier for the entire chunk.
+kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
+                                     device const float* g [[buffer(1)]],
+                                     device const float* beta [[buffer(2)]],
+                                     device float* state [[buffer(3)]],
+                                     device const float* gate [[buffer(4)]],
+                                     device const bfloat* norm [[buffer(5)]],
+                                     device float* out [[buffer(6)]],
+                                     constant NcGdpArgs& a [[buffer(7)]],
+                                     uint h [[threadgroup_position_in_grid]],
+                                     ushort sg [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float readout[NC_GDP_MAXM][64];
+  device float4* rows = (device float4*)state + (h * 64 + sg) * 32 + lane;
+  float4 s0 = rows[a.slot * 24 * 64 * 32];
+  float4 s1 = rows[a.slot * 24 * 64 * 32 + 32 * 32];
+  for (uint t = 0; t < a.M; ++t) {
+    const uint i = t * 24 + h;
+    device const float* x = mixed + t * NC_CHANNELS;
+    const float scale = exp(g[i]);
+    s0 *= scale;
+    s1 *= scale;
+    for (uint j = 0; j < 3; ++j) {
+      const uint k = h * 3 + j;
+      const float4 key = ((device const float4*)(x + 3072 + k * 128))[lane];
+      const float gain = beta[i * 3 + j];
+      device const float* v = x + NC_VBASE + k * 64 + sg;
+      nc_delta(s0, key, v[0], gain);
+      nc_delta(s1, key, v[32], gain);
+    }
+    const float4 q = ((device const float4*)(x + h * 128))[lane];
+    const float y0 = simd_sum(dot(s0, q)) * 0.08838834764831845f;
+    const float y1 = simd_sum(dot(s1, q)) * 0.08838834764831845f;
+    if (!lane) {
+      readout[t][sg] = y0;
+      readout[t][sg + 32] = y1;
+    }
+  }
+  rows[a.dst * 24 * 64 * 32] = s0;
+  rows[a.dst * 24 * 64 * 32 + 32 * 32] = s1;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < a.M) {
+    const uint d = h * 64 + lane, i = sg * 1536 + d;
+    const float x = float(bfloat(readout[sg][lane])) * silu(gate[i]);
+    const float y = float(bfloat(readout[sg][lane + 32])) * silu(gate[i + 32]);
+    const float r = rsqrt(simd_sum(fma(x, x, y * y)) / 64.0f + 1e-5f);
+    out[i] = float(bfloat(x * r * float(norm[d])));
+    out[i + 32] = float(bfloat(y * r * float(norm[d + 32])));
+  }
 }
 
 // Each SG updates two adjacent value rows in registers. Both use the

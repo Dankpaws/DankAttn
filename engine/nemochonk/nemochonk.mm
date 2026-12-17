@@ -400,24 +400,34 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
 void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf) {
   auto qkv=tmp("qkv",PFM*QKV*4), mixed=tmp("mixed",PFM*QKV*4);
   auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
-  auto g=tmp("g"), beta=tmp("beta"), o=tmp("gdp_o"), f=tmp("ogate");
+  auto g=tmp("g"), beta=tmp("beta"), f=tmp("ogate");
   const bool use_mmp = M > MAXM;
   mm(p+"wqkv",16,QKV,D,use_mmp && packed ? packed : x,qkv,use_mmp && packed != nil);
   mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil);
   mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
   mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
   NcGdpArgs a{M,read_base+cache,m.pos,write_base+cache};
-  if (use_mmp && read_base == write_base) {
-    static_assert(QKV % (4*32) == 0 && MAXM >= 3);
-    const auto conv_grid = grid(QKV/(4*32),(M+NC_CONV_TILE-1)/NC_CONV_TILE);
-    run("nc_gdp_conv_silu_pf",conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+  if (!pf && !use_mmp) {
+    static_assert(MAXM == NC_GDP_MAXM && DK == 128 && DV == 64 && K_HH == 3 && GDP_HEADS == 24);
+    run("nc_gdp_conv_silu_gates",grid(QKV/128+M),32,
+        {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
+         raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,10);
+    run("nc_gdp_decode_step_ogate",grid(GDP_HEADS),1024,
+        {mixed,g,beta,slot.state,gate,raw(p+"o_norm",O_GATE),f},a,7);
   } else {
-    run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+    auto o=tmp("gdp_o");
+    if (use_mmp && read_base == write_base) {
+      static_assert(QKV % (4*32) == 0 && MAXM >= 3);
+      const auto conv_grid = grid(QKV/(4*32),(M+NC_CONV_TILE-1)/NC_CONV_TILE);
+      run("nc_gdp_conv_silu_pf",conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+    } else {
+      run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+    }
+    run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
+        raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
+    run(pf?"nc_gdp_prefill_chunk":"nc_gdp_decode_step",grid(GDP_HEADS,pf?8:16),128,{mixed,g,beta,slot.state,o},a,5);
+    run("nc_gdp_ogate_norm",grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp),4);
   }
-  run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
-      raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
-  run(pf?"nc_gdp_prefill_chunk":"nc_gdp_decode_step",grid(GDP_HEADS,pf?8:16),128,{mixed,g,beta,slot.state,o},a,5);
-  run("nc_gdp_ogate_norm",grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp),4);
   mm(p+"wo",16,D,O_GATE,f,y,use_mmp);
 }
 
