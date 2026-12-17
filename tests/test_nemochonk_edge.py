@@ -301,8 +301,10 @@ class Edges(unittest.IsolatedAsyncioTestCase):
     def test_decoder(self):
         src = ROOT/"engine/nemochonk"
         request = (src/"serve.inc").read_text().split("static int serve(")[0]
-        images = (src/"nemochonk.mm").read_text().split("string Model::images(")[1].split("} // namespace")[0]
-        (self.root/"request_and_images.inc").write_text(request + "string Model::images(" + images)
+        model = (src/"nemochonk.mm").read_text()
+        validate = model[model.index("static void validate("):model.index("void Model::step(")]
+        methods = model[model.index("Tokens Model::draft_multi("):].split("} // namespace")[0]
+        (self.root/"decoder_methods.inc").write_text(request + validate + methods.replace("@autoreleasepool", ""))
         exe = self.root/"decoder"
         subprocess.run(["c++", "-std=c++20", "-I", ROOT, "-I", self.root,
                         ROOT/"tests/nemochonk_decoder.cpp", "-o", exe], check=True)

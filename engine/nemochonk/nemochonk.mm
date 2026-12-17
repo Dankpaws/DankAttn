@@ -178,7 +178,8 @@ struct Model::Impl {
   void gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool pf);
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf=false);
   void forward(Rows ids, bool want_logits, bool pf);
-  uint32_t mtp(Rows ids, bool deeper, bool predict);
+  void mtp(Arg ids, Arg hidden, uint32_t pos);
+  void nc_argmax_vocab(Arg token);
 };
 
 // The stock WBITS=16 unpack reads half fragments. Load two BF16 quartets
@@ -369,6 +370,8 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool 
   mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
   mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
   NcGdpArgs a{M,cache,m.pos};
+  // Overlap the snapshot or rollback with projections up to the first state access.
+  m.gpu.fence_copies();
   run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
   run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
       raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
@@ -464,22 +467,19 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
   m.pos+=n;
 }
 
-uint32_t Model::Impl::mtp(Rows ids, bool deeper, bool predict) {
-  auto emb=tmp("next_embed"), concat=tmp("concat",PFM*2*D*4);
+void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos) {
+  auto concat=tmp("concat",PFM*2*D*4);
   auto table=raw("embed.weight",size_t(VOCAB)*D);
-  for (size_t r=0;r<ids.size();++r)
-    memcpy((uint16_t*)emb.contents+r*D,(uint8_t*)table.b.contents+table.off+size_t(ids[r])*D*2,D*2);
-  begin(uint32_t(ids.size()));
   auto out=tmp("draft_hidden"), x=tmp("mtp_x"), r=tmp("mtp_r"), z=tmp("update");
   auto input=tmp("x"), shortcut=tmp("shortcut");
-  run("nc_mtp_concat_norm",grid(2,M),256,{emb,deeper?out:tmp("hidden"),raw("mtp.norm_e",D),
-      raw("mtp.norm_h",D),concat});
+  run("nc_mtp_concat_norm",grid(2,M),256,{table,hidden,raw("mtp.norm_e",D),
+      raw("mtp.norm_h",D),concat,ids});
   mm("mtp.linear",80,D,2*D,concat,x);
   auto norm = [&](Buffer src, const string& name, Buffer dst) {
     run("nc_norm",grid(M),256,{src,raw("mtp."+name,D),dst});
   };
   norm(x,"attn_norm",input);
-  attention("mtp.",input,z,slot.draft,m.mtp_pos,MTP_FP8_KV,M>MAXM);
+  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM);
   flat("nc_add",M*D,{x,z,r});
   flat("nc_round",M*D,{r});
   norm(x,"short_norm",shortcut);
@@ -488,15 +488,16 @@ uint32_t Model::Impl::mtp(Rows ids, bool deeper, bool predict) {
   flat("nc_add",M*D,{r,z,r});
   flat("nc_round",M*D,{r});
   norm(r,"out_norm",out);
-  // Compact the last hidden row for the next depth after this dispatch.
+}
+
+void Model::Impl::nc_argmax_vocab(Arg token) {
+  static_assert(VOCAB == 256*1024 && sizeof(NcWinner) == 8);
   auto logits=tmp("draft_logits",MAXM*VOCAB*4);
-  if (predict) mm("output.weight",16,VOCAB,D,out,logits);
-  end();
-  m.mtp_pos+=M;
-  if (!predict) return 0;
-  if (M>1) memcpy(out.contents,(float*)out.contents+(M-1)*D,D*4);
-  auto p=(float*)logits.contents+(M-1)*VOCAB;
-  return uint32_t(std::max_element(p,p+VOCAB)-p);
+  mm("output.weight",16,VOCAB,D,tmp("draft_hidden"),logits);
+  auto part=tmp("argmax_part",256*sizeof(NcWinner));
+  Raw last{logits,size_t(M-1)*VOCAB*4,VOCAB*4};
+  run("nc_argmax_part",grid(256),256,{last,part});
+  run("nc_argmax_final",grid(1),256,{part,token});
 }
 
 void Model::Impl::load(const string& dir, size_t& bytes) {
@@ -612,9 +613,10 @@ Model::Model(const string& pack,uint32_t capacity) : cap(capacity) {
   impl=std::make_unique<Impl>(*this,pack);
   reset();
 }
-Model::~Model()=default;
+Model::~Model() { gpu.wait_copies(); }
 
 void Model::reset() {
+  gpu.wait_copies();
   pos=mtp_pos=0;
   auto& s=impl->slot;
   memset(s.state.contents,0,s.state.length);
@@ -626,8 +628,8 @@ void Model::save() {
   auto& s=impl->slot;
   impl->saved_pos=pos;
   impl->saved_mtp=mtp_pos;
-  memcpy(impl->saved_state.contents,s.state.contents,s.state.length);
-  memcpy(impl->saved_conv.contents,s.conv.contents,s.conv.length);
+  gpu.copy_async({{s.state,0,impl->saved_state,0,s.state.length},
+                  {s.conv,0,impl->saved_conv,0,s.conv.length}});
 }
 void Model::restore() {
   auto& s=impl->slot;
@@ -635,8 +637,8 @@ void Model::restore() {
   // their sole visible length, including when a round crosses top-k.
   pos=impl->saved_pos;
   mtp_pos=impl->saved_mtp;
-  memcpy(s.state.contents,impl->saved_state.contents,s.state.length);
-  memcpy(s.conv.contents,impl->saved_conv.contents,s.conv.length);
+  gpu.copy_async({{impl->saved_state,0,s.state,0,s.state.length},
+                  {impl->saved_conv,0,s.conv,0,s.conv.length}});
 }
 static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
   if (ids.empty() || ids.size()>max_rows || ids.size()>remaining ||
@@ -646,10 +648,31 @@ void Model::step(Rows ids, bool want_logits, bool prefill) {
   validate(ids,cap-pos,want_logits ? MAXM : PFM);
   @autoreleasepool { impl->forward(ids,want_logits,prefill); }
 }
-uint32_t Model::draft(Rows ids, bool deeper, bool predict) {
-  validate(ids,cap-mtp_pos,predict ? MAXM : PFM);
-  if (!has_mtp || (deeper && ids.size()!=1)) mtl::die("invalid MTP step");
-  @autoreleasepool { return impl->mtp(ids,deeper,predict); }
+Tokens Model::draft_multi(Rows ids, uint32_t depth) {
+  validate(ids,cap-mtp_pos,depth ? MAXM : PFM);
+  if (!has_mtp || depth > MTP_DEPTH || (depth && depth-1 > cap-mtp_pos-ids.size()))
+    mtl::die("invalid MTP step");
+  @autoreleasepool {
+    auto& p=*impl;
+    auto input=p.tmp("ids");
+    memcpy(input.contents,ids.data(),ids.size_bytes());
+    p.begin(uint32_t(ids.size()));
+    p.mtp(input,p.tmp("hidden"),mtp_pos);
+    mtp_pos+=p.M;  // Only the shifted target prefix survives verification.
+    auto tokens=p.tmp("draft_tokens",MTP_DEPTH*sizeof(uint32_t));
+    for (uint32_t i=0;i<depth;++i) {
+      Raw token{tokens,i*sizeof(uint32_t),sizeof(uint32_t)};
+      p.nc_argmax_vocab(token);
+      if (i+1 == depth) break;
+      // Read the last normalized row before the next depth reuses draft_hidden.
+      Raw last{p.tmp("draft_hidden"),size_t(p.M-1)*D*4,D*4};
+      p.M=1;
+      p.mtp(token,last,mtp_pos+i);
+    }
+    p.end();
+    auto first=(const uint32_t*)tokens.contents;
+    return Tokens(first,first+depth);
+  }
 }
 
 string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
