@@ -81,10 +81,11 @@ static inline NcWinner nc_best(NcWinner a, NcWinner b) {
   return b.key > a.key || (b.key == a.key && b.token < a.token) ? b : a;
 }
 
+// nc_mxfp4_moe_single(w, scales, frag, y, slots, args) M=1 direct (N/32,10) groups of 128.
 // nc_mxfp4_moe_mm(w, scales, frag, y, slots, roff, rcnt, rlist, wtile, args)
 //   (N/32, sum ceil(rcnt/4)) indirect groups of 128, tile_rows=4.
 struct NcMx4Args {
-  NcUint N, K, down;
+  NcUint N, K, down, M;
 };
 
 struct NcPlanArgs {
@@ -115,7 +116,7 @@ struct NcGdpArgs {
 static_assert(sizeof(NcBf16Args) == 16);
 static_assert(sizeof(NcMxArgs) == 12);
 static_assert(sizeof(NcQuantArgs) == 8);
-static_assert(sizeof(NcMx4Args) == 12);
+static_assert(sizeof(NcMx4Args) == 16);
 static_assert(sizeof(NcPlanArgs) == 24);
 static_assert(sizeof(NcGdpArgs) == 16);
 #endif
