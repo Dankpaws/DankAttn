@@ -29,15 +29,18 @@ struct NcMxArgs {
 // nc_wide_read_rmsnorm(streams, read, norm, out)  M groups of 256
 // nc_wide_read_rmsnorm_frag(streams, read, norm, out, frag:bf16)  same grid
 // nc_wide_read_rmsnorm_mxfp8(streams, read, norm, out, frag:bf16, keep_x:uint)  same grid
-// nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
-// nc_wide_write_add(streams, routed, shared, write, retention)  same grid
+// nc_wide_write_read_rmsnorm[_frag|_mxfp8](streams, read, norm, out, update,
+//   shared, write, retention, [frag:bf16,] flags:uint2)  M groups of 256
+// flags = (add shared, keep out when emitting frag).
+// nc_raw_gdp_pf(frag:bf16, decay:bf16, beta:bf16, yd, yb, M:uint)
+// (2,ceil(M/32)) groups of 128. K=3072, N=24+72.
 // nc_raw_pf(x, w:bf16, y, args)  (ceil(N/24),ceil(M/32)) groups of 128, K=3072, N divisible by 4
 struct NcRawArgs {
   NcUint N, M;
 };
 
 // ReLU _pf variants, nc_mxfp8_quant_act_pf and nc_frag_pf (x, frag:bf16, args)
-// (K/32,ceil(rows/16)) groups of 128 (64 for nc_frag_pf). rows includes expert expansion.
+// (K/32,ceil(rows/16)) groups of 128 (64 for nc_frag_pf and expert ReLU). rows includes expert expansion.
 struct NcFragArgs {
   NcUint K, rows;
 };

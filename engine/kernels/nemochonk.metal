@@ -16,6 +16,7 @@ kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
   for (uint s = 0; s < 3; ++s) streams[(3 * p.y + s) * 3072 + p.x] = x;
 }
 
+template<ushort X, ushort Y>
 static inline bfloat4 nc_quant_quartet(bfloat4 y);
 
 static inline bfloat4 nc_wide_updated(bfloat4 prev, float4 u, float gain, float keep) {
@@ -67,7 +68,7 @@ static inline void nc_read_norm(device bfloat4* streams, device const float* log
     const bfloat4 y = bfloat4(mix[i] * r * float4(norm[d]));
     if (out) out[m * 768 + d] = float4(y);
     // frag_off preserves the low two column bits, so a quartet is contiguous.
-    if (frag) frag[frag_off(m, d * 4, 3072) / 4] = MX ? nc_quant_quartet(y) : y;
+    if (frag) frag[frag_off(m, d * 4, 3072) / 4] = MX ? nc_quant_quartet<4, 8>(y) : y;
   }
 }
 
@@ -137,31 +138,21 @@ kernel void nc_wide_write_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)
                            update, flags.x ? shared : nullptr, write_logit, retention);
 }
 
-static inline void nc_write_update(device bfloat4* streams, float4 u, device const float* write_logit,
-                                   device const float* retention, uint2 p) {
-  for (uint s = 0; s < 3; ++s) {
-    const uint i = (3 * p.y + s) * 768 + p.x;
-    const float keep = 1.0f - 0.1f * sigm(-retention[s]);
-    streams[i] = nc_wide_updated(streams[i], u, 2.0f * sigm(write_logit[s]), keep);
-  }
-}
-
-kernel void nc_wide_write(device bfloat4* streams [[buffer(0)]],
-                          device const float4* update [[buffer(1)]],
-                          device const float* write_logit [[buffer(2)]],
-                          device const float* retention [[buffer(3)]],
-                          uint2 p [[thread_position_in_grid]]) {
-  nc_write_update(streams, update[p.y * 768 + p.x], write_logit, retention, p);
-}
-
-kernel void nc_wide_write_add(device bfloat4* streams [[buffer(0)]],
-                              device const float4* routed [[buffer(1)]],
-                              device const float4* shared [[buffer(2)]],
-                              device const float* write_logit [[buffer(3)]],
-                              device const float* retention [[buffer(4)]],
-                              uint2 p [[thread_position_in_grid]]) {
-  const uint i = p.y * 768 + p.x;
-  nc_write_update(streams, routed[i] + shared[i], write_logit, retention, p);
+kernel void nc_wide_write_read_rmsnorm_frag(device bfloat4* streams [[buffer(0)]],
+                                            device const float* logits [[buffer(1)]],
+                                            device const bfloat4* norm [[buffer(2)]],
+                                            device float4* out [[buffer(3)]],
+                                            device const float4* update [[buffer(4)]],
+                                            device const float4* shared [[buffer(5)]],
+                                            device const float* write_logit [[buffer(6)]],
+                                            device const float* retention [[buffer(7)]],
+                                            device bfloat4* frag [[buffer(8)]],
+                                            constant uint2& flags [[buffer(9)]],
+                                            uint m [[threadgroup_position_in_grid]],
+                                            ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_read_norm<false, true>(streams, logits, norm, flags.y ? out : nullptr, frag, m, tid, sums,
+                            update, flags.x ? shared : nullptr, write_logit, retention);
 }
 
 // 448 = 1.75 * 2^8. Compare the significand directly to avoid log2
@@ -197,13 +188,14 @@ static inline bfloat nc_quant_value(float v, thread float& scale, thread uchar& 
   return nc_quant_scaled(v, scale, code);
 }
 
-// The eight lanes with matching low two bits own one 32-column MX block.
-// Reduce only those lanes, after the same BF16 rounding as the plain read.
+// X, Y and 16 are the lane bits selecting quartets within a 32-column
+// MX block. Wide reads use 4 and 8, paired fragment stores use 1 and 2.
+template<ushort X, ushort Y>
 static inline bfloat4 nc_quant_quartet(bfloat4 y) {
   const float4 a = abs(float4(y));
   float peak = max(max(a.x, a.y), max(a.z, a.w));
-  peak = max(peak, simd_shuffle_xor(peak, 4));
-  peak = max(peak, simd_shuffle_xor(peak, 8));
+  peak = max(peak, simd_shuffle_xor(peak, X));
+  peak = max(peak, simd_shuffle_xor(peak, Y));
   peak = max(peak, simd_shuffle_xor(peak, 16));
   const float scale = nc_scale(peak);
   for (uint j = 0; j < 4; ++j) {
@@ -266,14 +258,13 @@ kernel void nc_expert_relu_mxfp8_frag(device const float* x [[buffer(0)]],
   nc_relu_quant<true>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
 }
 
-// Raw BF16 prefill weights are row-major. A 32x24 tile covers decay
-// (24) and beta (72) without padding. Each SIMD group owns eight rows.
+// Row-major raw BF16 fallback for the four-column index projection.
 kernel void nc_raw_pf(device const float4* x [[buffer(0)]], device const bfloat4* w [[buffer(1)]],
                       device float4* y [[buffer(2)]], constant NcRawArgs& a [[buffer(3)]],
                       uint2 p [[threadgroup_position_in_grid]],
                       ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup float4 xs[32][9], ws[24][9];  // K stride 32 + 4
+  threadgroup float4 xs[2][32][9], ws[2][24][9];  // K stride 32 + 4
   const uint row = 32 * p.y, col = 24 * p.x;
   const uint r = t / 8, k4 = t % 8;
   simdgroup_float8x8 acc[3];
@@ -282,39 +273,38 @@ kernel void nc_raw_pf(device const float4* x [[buffer(0)]], device const bfloat4
     acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
   for (uint k = 0; k < 768; k += 8) {
+    const uint bank = (k / 8) & 1;
     #pragma unroll
     for (uint i = r; i < 32; i += 16) {
-      xs[i][k4] = row + i < a.M ? x[(row + i) * 768 + k + k4] : float4(0);
+      xs[bank][i][k4] = row + i < a.M ? x[(row + i) * 768 + k + k4] : float4(0);
       if (i < 24)
-        ws[i][k4] = col + i < a.N ? float4(w[(col + i) * 768 + k + k4]) : float4(0);
+        ws[bank][i][k4] = col + i < a.N ? float4(w[(col + i) * 768 + k + k4]) : float4(0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for (uint q = 0; q < 8; q += 2) {
       simdgroup_float8x8 lhs;
-      simdgroup_load(lhs, (threadgroup float*)&xs[sg * 8][q], 36);
+      simdgroup_load(lhs, (threadgroup float*)&xs[bank][sg * 8][q], 36);
       #pragma unroll
       for (uint j = 0; j < 3; ++j) {
         if (col + j * 8 < a.N) {
           simdgroup_float8x8 rhs;
-          simdgroup_load(rhs, (threadgroup float*)&ws[j * 8][q], 36, ulong2(0), true);
+          simdgroup_load(rhs, (threadgroup float*)&ws[bank][j * 8][q], 36, ulong2(0), true);
           simdgroup_multiply_accumulate(acc[j], lhs, rhs, acc[j]);
         }
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Reuse the activation tile to round once to BF16 and mask both tails,
-  // including the four-column index projection.
+  // The last step reads bank 1, so bank 0 can hold the output now.
   #pragma unroll
   for (uint j = 0; j < 3; ++j)
-    simdgroup_store(acc[j], (threadgroup float*)&xs[sg * 8][j * 2], 36);
+    simdgroup_store(acc[j], (threadgroup float*)&xs[0][sg * 8][j * 2], 36);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint i = t; i < 32 * 6; i += 128) {
     const uint m = row + i / 6, n = col + 4 * (i % 6);
     if (m < a.M && n < a.N)
-      y[m * (a.N / 4) + n / 4] = float4(bfloat4(xs[i / 6][i % 6]));
+      y[m * (a.N / 4) + n / 4] = float4(bfloat4(xs[0][i / 6][i % 6]));
   }
 }
 
@@ -333,6 +323,83 @@ static inline void nc_store_pair(device bfloat* out, uint row, uint rows,
     *(device uint4*)out = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
   else
     *(device bfloat4*)out = lo;
+}
+
+// GDP's 24 decay and 72 beta columns form two 48-column tiles. Read
+// the existing BF16 frag (x is already BF16-rounded) twice instead of
+// reading FP32 x four times. Each SIMD group computes 16x24. Alternating
+// 80x36 panels need only one barrier per K step, plus the final store.
+kernel void nc_raw_gdp_pf(device const uint4* frag [[buffer(0)]],
+                          device const bfloat4* decay [[buffer(1)]],
+                          device const bfloat4* beta [[buffer(2)]],
+                          device float4* yd [[buffer(3)]],
+                          device float4* yb [[buffer(4)]],
+                          constant uint& M [[buffer(5)]],
+                          uint2 p [[threadgroup_position_in_grid]],
+                          ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup float4 panels[2][80 * 9];
+  const uint row = p.y * 32, col = p.x * 48;
+  const uint2 pair = nc_frag_pair(t % 64);
+  const uint r = (t / 64) * 16 + pair.y;
+  const uint n = t / 8, k4 = t % 8;
+  simdgroup_float8x8 acc[2][3];
+  #pragma unroll
+  for (uint i = 0; i < 2; ++i) {
+    #pragma unroll
+    for (uint j = 0; j < 3; ++j)
+      acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+
+  for (uint k = 0; k < 96; ++k) {
+    threadgroup float4* panel = panels[k & 1];
+    const uint off = ((2 * p.y + t / 64) * 96 + k) * 64 + t % 64;
+    const uint4 word = row + r + 8 < M ? frag[off] :
+        uint4(row + r < M ? ((device const uint2*)frag)[2 * off] : uint2(0), uint2(0));
+    panel[r * 9 + pair.x / 4] = float4(as_type<bfloat4>(word.xy));
+    panel[(r + 8) * 9 + pair.x / 4] = float4(as_type<bfloat4>(word.zw));
+    #pragma unroll
+    for (uint j = 0; j < 48; j += 16) {
+      const uint c = col + n + j;
+      const uint u = k * 8 + k4;
+      panel[(32 + n + j) * 9 + k4] =
+          float4(c < 24 ? decay[c * 768 + u] : beta[(c - 24) * 768 + u]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint q = 0; q < 8; q += 2) {
+      simdgroup_float8x8 a, b;
+      simdgroup_load(a, (threadgroup float*)(panel + (sg / 2 * 16) * 9 + q), 36);
+      simdgroup_load(b, (threadgroup float*)(panel + (sg / 2 * 16 + 8) * 9 + q), 36);
+      #pragma unroll
+      for (uint j = 0; j < 3; ++j) {
+        simdgroup_float8x8 w;
+        const uint c = 32 + sg % 2 * 24 + j * 8;
+        simdgroup_load(w, (threadgroup float*)(panel + c * 9 + q), 36, ulong2(0), true);
+        simdgroup_multiply_accumulate(acc[0][j], a, w, acc[0][j]);
+        simdgroup_multiply_accumulate(acc[1][j], b, w, acc[1][j]);
+      }
+    }
+  }
+  // K ends in panel 1. Panel 0 is free after the last loop barrier.
+  #pragma unroll
+  for (uint i = 0; i < 2; ++i) {
+    #pragma unroll
+    for (uint j = 0; j < 3; ++j) {
+      const uint m = sg / 2 * 16 + i * 8, c = sg % 2 * 6 + j * 2;
+      simdgroup_store(acc[i][j], (threadgroup float*)&panels[0][m * 12 + c], 48);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  #pragma unroll
+  for (uint i = t; i < 32 * 12; i += 128) {
+    const uint m = row + i / 12, c = col / 4 + i % 12;
+    if (m < M) {
+      const float4 y = float4(bfloat4(panels[0][i]));
+      if (c < 6) yd[m * 6 + c] = y;
+      else yb[m * 18 + c - 6] = y;
+    }
+  }
 }
 
 // Plain BF16 packing can gather the two quartets directly.
@@ -357,7 +424,7 @@ kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buff
 
 // Each SIMD group quantizes four complete MX blocks. Pad by a quartet
 // to stagger banks on the transposed reads. All threads reach the barrier.
-template<bool Relu, bool Expert>
+template<bool Relu>
 static inline void nc_quant_frag_pf(device const float* x, device bfloat* frag,
                                     constant NcFragArgs& a, uint2 p, ushort t,
                                     threadgroup bfloat4* tile) {
@@ -371,8 +438,7 @@ static inline void nc_quant_frag_pf(device const float* x, device bfloat* frag,
       if (Relu) {
         v = 0.0f;
         if (u > 0.0f) {
-          const float h0 = 16.0f * tanh(u * 0.0625f);
-          const float h = Expert ? float(bfloat(h0)) : h0;
+          const float h = 16.0f * tanh(u * 0.0625f);
           v = float(bfloat(h * h));
         }
       }
@@ -397,16 +463,38 @@ kernel void nc_relu2_mxfp8_frag_pf(device const float* x [[buffer(0)]],
                                    uint2 p [[threadgroup_position_in_grid]],
                                    ushort t [[thread_index_in_threadgroup]]) {
   threadgroup bfloat4 tile[16 * 9];
-  nc_quant_frag_pf<true, false>(x, frag, a, p, t, tile);
+  nc_quant_frag_pf<true>(x, frag, a, p, t, tile);
 }
 
-kernel void nc_expert_relu_mxfp8_frag_pf(device const float* x [[buffer(0)]],
+// Each lane owns one contiguous output word. In nc_frag_pair, bits
+// 0, 1 and 4 of t select the eight quartets of a single MX block.
+static inline bfloat4 nc_expert_quartet(float4 u) {
+  bfloat4 v = bfloat4(bfloat(0.0f));
+  #pragma unroll
+  for (uint i = 0; i < 4; ++i) {
+    if (u[i] > 0.0f) {
+      const float h = float(bfloat(16.0f * tanh(u[i] * 0.0625f)));
+      v[i] = bfloat(h * h);
+    }
+  }
+  return nc_quant_quartet<1, 2>(v);
+}
+
+kernel void nc_expert_relu_mxfp8_frag_pf(device const float4* x [[buffer(0)]],
                                          device bfloat* frag [[buffer(1)]],
                                          constant NcFragArgs& a [[buffer(2)]],
                                          uint2 p [[threadgroup_position_in_grid]],
                                          ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup bfloat4 tile[16 * 9];
-  nc_quant_frag_pf<true, true>(x, frag, a, p, t, tile);
+  const uint2 q = nc_frag_pair(t);
+  const uint row = p.y * 16 + q.y;
+  const uint i = (row * a.K + p.x * 32 + q.x) / 4;
+  // Keep all shuffle partners active for the partial last fragment.
+  const float4 lo = row < a.rows ? x[i] : float4(0);
+  const float4 hi = row + 8 < a.rows ? x[i + 2 * a.K] : float4(0);
+  const bfloat4 y0 = nc_expert_quartet(lo);
+  const bfloat4 y1 = nc_expert_quartet(hi);
+  if (row < a.rows)
+    nc_store_pair(frag + frag_off(p.y * 16, p.x * 32, a.K) + t * 8, row, a.rows, y0, y1);
 }
 
 kernel void nc_mxfp8_quant_act_pf(device const float* x [[buffer(0)]],
@@ -415,7 +503,7 @@ kernel void nc_mxfp8_quant_act_pf(device const float* x [[buffer(0)]],
                                   uint2 p [[threadgroup_position_in_grid]],
                                   ushort t [[thread_index_in_threadgroup]]) {
   threadgroup bfloat4 tile[16 * 9];
-  nc_quant_frag_pf<false, false>(x, frag, a, p, t, tile);
+  nc_quant_frag_pf<false>(x, frag, a, p, t, tile);
 }
 
 // One SIMD group per expert. Each half loads a different 768-column
