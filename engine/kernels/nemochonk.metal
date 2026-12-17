@@ -1,0 +1,196 @@
+// Dispatch dimensions and scratch layouts live in kernel_args.h.
+#include <metal_stdlib>
+using namespace metal;
+#include "common.metal"
+#include "../nemochonk/kernel_args.h"
+
+kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
+                            device const bfloat* table [[buffer(1)]],
+                            device bfloat* streams [[buffer(2)]],
+                            uint2 p [[thread_position_in_grid]]) {
+  const bfloat x = table[ids[p.y] * 3072 + p.x];
+  for (uint s = 0; s < 3; ++s) streams[(3 * p.y + s) * 3072 + p.x] = x;
+}
+
+kernel void nc_wide_read_rmsnorm(device const bfloat* streams [[buffer(0)]],
+                                 device const float* logits [[buffer(1)]],
+                                 device const bfloat* norm [[buffer(2)]],
+                                 device float* out [[buffer(3)]],
+                                 uint m [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  float coeff[3], mix[12];
+  for (uint s = 0; s < 3; ++s) coeff[s] = float(bfloat(sigm(logits[s])));
+  float ss = 0;
+  for (uint i = 0; i < 12; ++i) {
+    const uint d = tid + i * 256;
+    float x = 0;
+    for (uint s = 0; s < 3; ++s)
+      x = fma(coeff[s], float(streams[(3 * m + s) * 3072 + d]), x);
+    mix[i] = float(bfloat(x));
+    ss = fma(mix[i], mix[i], ss);
+  }
+  const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
+  for (uint i = 0; i < 12; ++i) {
+    const uint d = tid + i * 256;
+    out[m * 3072 + d] = float(bfloat(mix[i] * r * float(norm[d])));
+  }
+}
+
+kernel void nc_wide_write(device bfloat* streams [[buffer(0)]],
+                          device const float* update [[buffer(1)]],
+                          device const float* write_logit [[buffer(2)]],
+                          device const float* retention [[buffer(3)]],
+                          uint2 p [[thread_position_in_grid]]) {
+  const float u = update[p.y * 3072 + p.x];
+  for (uint s = 0; s < 3; ++s) {
+    const uint i = (3 * p.y + s) * 3072 + p.x;
+    const float keep = 1.0f - 0.1f * sigm(-retention[s]);
+    streams[i] = bfloat(fma(u, 2.0f * sigm(write_logit[s]), float(streams[i]) * keep));
+  }
+}
+
+// 448 = 1.75 * 2^8. Compare the significand directly to avoid log2
+// rounding a value just above an exact block boundary down to that boundary.
+static inline float nc_scale(float amax) {
+  if (amax == 0.0f) return 1.0f;
+  const uint bits = as_type<uint>(amax);
+  const int e = int(bits >> 23) - 127 - 8 + int((bits & 0x7fffffu) > 0x600000u);
+  return as_type<float>(uint(clamp(e, -24, 15) + 127) << 23);
+}
+
+// Round the significand in units of its FP8 ULP. The subnormal bin and
+// first normal bin share a 2^-9 step. A rounded 16 carries into the exponent.
+static inline uchar nc_e4m3(float x, thread float& rounded) {
+  const float a = min(abs(x), 448.0f);
+  const int bin = max(int(as_type<uint>(a) >> 23) - 127 + 6, 0);
+  const float step = as_type<float>(uint(127 - 9 + bin) << 23);
+  const float units = rint(a / step);
+  rounded = copysign(units * step, x);
+  return uchar((bin * 8 + int(units)) | int((as_type<uint>(x) >> 24) & 128u));
+}
+
+kernel void nc_mxfp8_quant_act(device const float* x [[buffer(0)]],
+                               device uchar* bytes [[buffer(1)]],
+                               device half* scales [[buffer(2)]],
+                               device bfloat* qdq [[buffer(3)]],
+                               constant NcQuantArgs& a [[buffer(4)]],
+                               uint2 p [[threadgroup_position_in_grid]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+  const uint k = p.x * 32 + lane, i = p.y * a.K + k;
+  const float v = x[i];
+  const float scale = nc_scale(simd_max(abs(v)));
+  if (lane == 0) scales[i / 32] = half(scale);
+  float rounded;
+  bytes[i] = nc_e4m3(v / scale, rounded);
+  qdq[a.frag ? frag_off(p.y, k, a.K) : i] = bfloat(rounded * scale);
+}
+
+kernel void nc_clamped_relu2(device const float* x [[buffer(0)]],
+                             device float* y [[buffer(1)]],
+                             uint i [[thread_position_in_grid]]) {
+  const float h = max(0.0f, 16.0f * tanh(x[i] / 16.0f));
+  y[i] = h * h;
+}
+
+// Four fixed 768-column partitions. A separate dispatch joins them in
+// increasing K order, independent of expert popularity and batch size.
+kernel void nc_moe_router_partials(device const float* shortcut [[buffer(0)]],
+                                   device const bfloat* gate [[buffer(1)]],
+                                   device float* partials [[buffer(2)]],
+                                   uint3 p [[threadgroup_position_in_grid]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+  float sum = 0;
+  for (uint k = p.y * 768 + lane; k < (p.y + 1) * 768; k += 32)
+    sum = fma(shortcut[p.z * 3072 + k], float(gate[p.x * 3072 + k]), sum);
+  sum = simd_sum(sum);
+  if (!lane) partials[(p.z * 512 + p.x) * 4 + p.y] = sum;
+}
+
+kernel void nc_moe_router_top10(device const float* partials [[buffer(0)]],
+                                device const float* bias [[buffer(1)]],
+                                device uint* ids [[buffer(2)]],
+                                device float* weights [[buffer(3)]],
+                                uint m [[threadgroup_position_in_grid]],
+                                ushort e [[thread_index_in_threadgroup]]) {
+  threadgroup float best[16], selected[10];
+  threadgroup uint index[16], winner[10];
+  float logit = 0;
+  for (uint k = 0; k < 4; ++k) logit += partials[(m * 512 + e) * 4 + k];
+  const float sigma = sigm(logit);
+  float score = sigma + bias[e];
+  for (uint j = 0; j < 10; ++j) {
+    const float high = simd_max(score);
+    const uint id = simd_min(score == high ? uint(e) : 512u);
+    if ((e & 31) == 0) {
+      best[e / 32] = high;
+      index[e / 32] = id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e < 32) {
+      const float v = e < 16 ? best[e] : -INFINITY;
+      const float peak = simd_max(v);
+      const uint pick = simd_min(e < 16 && v == peak ? index[e] : 512u);
+      if (!e) winner[j] = pick;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e == winner[j]) {
+      selected[j] = sigma;
+      score = -INFINITY;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (e < 10) {
+    float sum = 0;
+    for (uint j = 0; j < 10; ++j) sum += selected[j];
+    ids[m * 10 + e] = winner[e];
+    weights[m * 10 + e] = sum > 0.0f ? selected[e] / sum * 3.16f : 0.0f;
+  }
+}
+
+// Integer histogram atomics only. cidx restores top-k order before any
+// floating-point combine, irrespective of the order rows enter a bucket.
+DANKATTN_DEFINE_PLAN_LISTS(nc_moe_plan_lists, NcPlanArgs)
+
+kernel void nc_moe_combine_rmsnorm(device const float* experts [[buffer(0)]],
+                                   device const uint* cidx [[buffer(1)]],
+                                   device const float* weights [[buffer(2)]],
+                                   device const bfloat* norm [[buffer(3)]],
+                                   device bfloat* frag [[buffer(4)]],
+                                   uint m [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  float x[3] = {0, 0, 0};
+  for (uint j = 10 * m; j < 10 * m + 10; ++j)
+    for (uint i = 0; i < 3; ++i)
+      x[i] = fma(weights[j], experts[cidx[j] * 768 + tid + i * 256], x[i]);
+  float ss = 0;
+  for (uint i = 0; i < 3; ++i) ss = fma(x[i], x[i], ss);
+  const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 768.0f + 1e-5f);
+  for (uint i = 0; i < 3; ++i) {
+    const uint d = tid + i * 256;
+    frag[frag_off(m, d, 768)] = bfloat(x[i] * r * float(norm[d]));
+  }
+}
+
+kernel void nc_mtp_concat_norm(device const bfloat* emb [[buffer(0)]],
+                               device const float* h [[buffer(1)]],
+                               device const bfloat* norm_e [[buffer(2)]],
+                               device const bfloat* norm_h [[buffer(3)]],
+                               device float* out [[buffer(4)]],
+                               uint2 p [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  float x[12], ss = 0;
+  for (uint i = 0; i < 12; ++i) {
+    const uint idx = p.y * 3072 + tid + i * 256;
+    x[i] = p.x == 0 ? float(emb[idx]) : h[idx];
+    ss = fma(x[i], x[i], ss);
+  }
+  const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
+  for (uint i = 0; i < 12; ++i) {
+    const uint d = tid + i * 256;
+    const float w = p.x == 0 ? float(norm_e[d]) : float(norm_h[d]);
+    out[(p.y * 2 + p.x) * 3072 + d] = float(bfloat(x[i] * r * w));
+  }
+}
