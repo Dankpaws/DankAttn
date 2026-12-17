@@ -77,18 +77,23 @@ done
 "$BIN" "$PACK" gen "$work/chat_primes.json" 32 >"$work/gen"
 cat "$work/gen"
 "$BIN" "$PACK" bench "$work/long_3k.json" 128
-"$BIN" "$PACK" spec "$work/chat_primes.json" 32 >"$work/spec" 2>"$work/spec.log"
+DANKATTN_MTP_DEPTH=3 "$BIN" "$PACK" spec "$work/chat_primes.json" 32 >"$work/spec" 2>"$work/spec.log"
 cat "$work/spec.log"
 cmp "$work/gen" "$work/spec"
 "$PY" - "$work/spec.log" <<'PY'
 import re, sys
-m = re.search(r"spec mtp rounds (\d+) accepted (\d+)/(\d+)", open(sys.argv[1]).read())
+m = re.search(r"spec mtp rounds (\d+) accepted (\d+)/(\d+).*depth 3 lookup rounds (\d+) proposed (\d+)", open(sys.argv[1]).read())
 if not m:
     sys.exit("no MTP acceptance report")
-rounds, accepted, proposed = map(int, m.groups())
-if not (0 < accepted <= proposed and 2 * rounds < proposed <= 3 * rounds):
+rounds, accepted, proposed, hits, copied = map(int, m.groups())
+if not (0 < accepted <= proposed and 2 * (rounds - hits) < proposed - copied <= 3 * (rounds - hits)):
     sys.exit("expected depth-3 MTP drafts with nonzero acceptance")
 PY
+"$BIN" "$PACK" gen "$work/raw_code.json" 128 >"$work/code.gen"
+for depth in 1 2 3 4; do
+  DANKATTN_MTP_DEPTH=$depth "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/code.spec.$depth"
+  cmp "$work/code.gen" "$work/code.spec.$depth"
+done
 sh "$SERVE" start
 sh "$SERVE" smoke
 if "$PY" -c 'import json, sys; sys.exit(not json.load(open(sys.argv[1]))["overlays"].get("vision"))' "$PACK/manifest.json"; then

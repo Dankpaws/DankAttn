@@ -17,7 +17,7 @@ constexpr uint32_t Q_HEADS = 16, KV_HEADS = 1, HEAD_DIM = 256, INDEX_HEADS = 4, 
 constexpr uint32_t INDEX_TOPK = 2048, FP8_GROUP = 128, ASPLIT = 16, MX_GROUP = 32;
 constexpr float ATTN_SCALE = 1.f / 16, ROUTED_SCALE = 3.16f, CLAMP = 16.f;
 constexpr uint32_t EXPERTS = 512, TOP_K = 10, LATENT = 768, EXPERT_H = 4096, SHARED_H = 4096;
-constexpr uint32_t DENSE_H = 12288, MTP_LAYERS = 1, MTP_DEPTH = 3;
+constexpr uint32_t DENSE_H = 12288, MTP_LAYERS = 1, MTP_DEPTH = 3, MAX_MTP_DEPTH = 4;
 constexpr uint32_t VIT_LAYERS = 30, D_VIT = 2048, VIT_HEADS = 16, VIT_DIM = 128;
 constexpr uint32_t PATCH = 14, MERGE = 2, MAX_IMAGE = 1540, MERGED_D = D_VIT * MERGE * MERGE;
 constexpr float VIT_THETA = 1e4f;

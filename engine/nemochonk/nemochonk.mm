@@ -73,7 +73,9 @@ struct Model::Impl {
   Model& m;
   Slot slot;
   uint32_t layers = 0, M = 0, saved_pos = 0, saved_mtp = 0;
-  Buffer saved_state, saved_conv;
+  // Each GDP buffer contains two banks of ng layers. Every dispatch
+  // consumes one full layer and overwrites its entire destination.
+  uint32_t ng = 0, read_base = 0, write_base = 0, saved_base = 0;
   std::shared_ptr<NcVision> vision;
   std::unordered_map<string,Weight> weights;
   std::vector<Buffer> files;
@@ -179,9 +181,9 @@ struct Model::Impl {
   void dense(const string& p, Buffer x, Buffer y, uint32_t h);
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed);
   void gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf);
-  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed=nil);
+  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed=nil, bool cache_only=false);
   void forward(Rows ids, bool want_logits, bool pf);
-  void mtp(Arg ids, Arg hidden, uint32_t pos);
+  void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token);
 };
 
@@ -386,9 +388,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil);
   mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
   mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
-  NcGdpArgs a{M,cache,m.pos};
-  // Overlap the snapshot or rollback with projections up to the first state access.
-  m.gpu.fence_copies();
+  NcGdpArgs a{M,read_base+cache,m.pos,write_base+cache};
   run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
   run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
       raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
@@ -397,10 +397,10 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   mm(p+"wo",16,D,O_GATE,f,y,use_mmp);
 }
 
-void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed) {
+void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, bool cache_only) {
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=frag(x,D,true);
-  mm(p+"mqa.wq",80,4096,D,f,q,true);
+  if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true);
   mm(p+"mqa.wk",80,256,D,f,k,true);
   mm(p+"mqa.wv",80,256,D,f,v,true);
   NcDsaArgs a{pos,uint32_t(fp8)};
@@ -416,6 +416,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   mm(i+"wk",16,128,D,use_mmp && packed ? packed : x,ki,use_mmp && packed != nil);
   run("nc_layernorm_f32",grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
   run("nc_idx_fp8_quant_store",grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
+  if (cache_only) return;
   if (pos+M > INDEX_TOPK) {
     mm(i+"weights_proj",16,4,D,x,wi);
     const uint32_t stride = pos+M;
@@ -496,10 +497,11 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
   read("final.",h);
   if (want_logits) mm("output.weight",16,VOCAB,D,h,m.logits);
   end();
+  read_base=write_base;
   m.pos+=n;
 }
 
-void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos) {
+void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
   auto concat=tmp("concat",PFM*2*D*4);
   auto table=raw("embed.weight",size_t(VOCAB)*D);
   auto out=tmp("draft_hidden"), x=tmp("mtp_x"), r=tmp("mtp_r"), z=tmp("update");
@@ -511,7 +513,8 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos) {
     run("nc_norm",grid(M),256,{src,raw("mtp."+name,D),dst});
   };
   norm(x,"attn_norm",input);
-  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM);
+  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM,nil,cache_only);
+  if (cache_only) return;
   flat("nc_add",M*D,{x,z,r});
   flat("nc_round",M*D,{r});
   norm(x,"short_norm",shortcut);
@@ -525,11 +528,14 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos) {
 
 void Model::Impl::nc_argmax_vocab(Arg token) {
   static_assert(VOCAB == 256*1024 && sizeof(NcWinner) == 8);
-  auto logits=tmp("draft_logits",MAXM*VOCAB*4);
-  mm("output.weight",16,VOCAB,D,tmp("draft_hidden"),logits);
+  // Keep M intact for the next depth's hidden-row offset.
+  Raw last{tmp("draft_hidden"),size_t(M-1)*D*4,D*4};
+  auto logits=tmp("draft_logits",VOCAB*4);
+  auto& w=weight("output.weight",size_t(VOCAB)*D,16);
+  if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
+  run("nc_bf16_mm",grid(VOCAB/4),128,{last,w.data,logits},NcBf16Args{VOCAB,D,1,1},3);
   auto part=tmp("argmax_part",256*sizeof(NcWinner));
-  Raw last{logits,size_t(M-1)*VOCAB*4,VOCAB*4};
-  run("nc_argmax_part",grid(256),256,{last,part});
+  run("nc_argmax_part",grid(256),256,{logits,part});
   run("nc_argmax_final",grid(1),256,{part,token});
 }
 
@@ -603,7 +609,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   if (!m.cap || m.cap>MAX_CTX) mtl::die("context out of range");
   size_t bytes=0;
   load(dir,bytes);
-  uint32_t ng=0, na=0;
+  uint32_t na=0;
   for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
   const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
   const size_t arena=scratch_bytes(m.cap);
@@ -623,11 +629,9 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   // Ctx::heap creates shared placement storage with MTLHazardTrackingModeTracked.
   heap=m.C.heap(arena);
   m.logits=tmp("logits",MAXM*VOCAB*4);
-  saved_state=tmp("saved_state",state_bytes);
-  saved_conv=tmp("saved_conv",conv_bytes);
   m.C.track=true;
-  slot.state=m.C.buf(state_bytes);
-  slot.conv=m.C.buf(conv_bytes);
+  slot.state=m.C.buf(2*state_bytes);
+  slot.conv=m.C.buf(2*conv_bytes);
   auto cache=[&](bool fp8) {
     auto buf=[&](size_t stride){ return m.C.buf(stride*m.cap); };
     return KV{buf(fp8?256:512),buf(fp8?256:512),fp8?buf(8):tmp("dummy"),
@@ -652,26 +656,25 @@ void Model::reset() {
   gpu.wait_copies();
   pos=mtp_pos=0;
   auto& s=impl->slot;
-  memset(s.state.contents,0,s.state.length);
-  memset(s.conv.contents,0,s.conv.length);
+  impl->read_base=impl->write_base=0;
+  memset(s.state.contents,0,s.state.length/2);
+  memset(s.conv.contents,0,s.conv.length/2);
   s.image_positions.clear();
   s.embeddings.clear();
 }
 void Model::save() {
-  auto& s=impl->slot;
+  // Preserve the current bank. The first step writes the other bank,
+  // and subsequent steps can update that bank in place (including vtest).
   impl->saved_pos=pos;
   impl->saved_mtp=mtp_pos;
-  gpu.copy_async({{s.state,0,impl->saved_state,0,s.state.length},
-                  {s.conv,0,impl->saved_conv,0,s.conv.length}});
+  impl->saved_base=impl->read_base;
+  impl->write_base=impl->ng-impl->read_base;
 }
 void Model::restore() {
-  auto& s=impl->slot;
-  // All KV and index caches are append-only. The absolute position is
-  // their sole visible length, including when a round crosses top-k.
+  // KV and index caches are append-only. Position limits their visible prefix.
   pos=impl->saved_pos;
   mtp_pos=impl->saved_mtp;
-  gpu.copy_async({{impl->saved_state,0,s.state,0,s.state.length},
-                  {impl->saved_conv,0,s.conv,0,s.conv.length}});
+  impl->read_base=impl->write_base=impl->saved_base;
 }
 static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
   if (ids.empty() || ids.size()>max_rows || ids.size()>remaining ||
@@ -683,16 +686,16 @@ void Model::step(Rows ids, bool want_logits, bool prefill) {
 }
 Tokens Model::draft_multi(Rows ids, uint32_t depth) {
   validate(ids,cap-mtp_pos,depth ? MAXM : PFM);
-  if (!has_mtp || depth > MTP_DEPTH || (depth && depth-1 > cap-mtp_pos-ids.size()))
+  if (!has_mtp || depth > MAX_MTP_DEPTH || (depth && depth-1 > cap-mtp_pos-ids.size()))
     mtl::die("invalid MTP step");
   @autoreleasepool {
     auto& p=*impl;
     auto input=p.tmp("ids");
     memcpy(input.contents,ids.data(),ids.size_bytes());
     p.begin(uint32_t(ids.size()));
-    p.mtp(input,p.tmp("hidden"),mtp_pos);
+    p.mtp(input,p.tmp("hidden"),mtp_pos,depth==0);
     mtp_pos+=p.M;  // Only the shifted target prefix survives verification.
-    auto tokens=p.tmp("draft_tokens",MTP_DEPTH*sizeof(uint32_t));
+    auto tokens=p.tmp("draft_tokens",MAX_MTP_DEPTH*sizeof(uint32_t));
     for (uint32_t i=0;i<depth;++i) {
       Raw token{tokens,i*sizeof(uint32_t),sizeof(uint32_t)};
       p.nc_argmax_vocab(token);

@@ -4,11 +4,19 @@
 struct Decoder {
   Model& m;
   bool speculate;
+  uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
   Tokens history;
   dankattn::lookup::Lookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
 
-  Decoder(Model& model, bool spec) : m(model), speculate(spec) { m.reset(); }
+  Decoder(Model& model, bool spec) : m(model), speculate(spec) {
+    if (speculate && m.has_mtp) {
+      const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
+      if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
+        mtp_depth = uint32_t(depth[0] - '0');
+    }
+    m.reset();
+  }
 
   Tokens catch_up(uint32_t anchor, uint32_t depth) {
     if (!pending || !speculate || !m.has_mtp) return {};
@@ -37,18 +45,29 @@ struct Decoder {
   Tokens propose(uint32_t anchor, uint32_t limit) {
     Tokens v{anchor};
     if (!speculate) return v;
-    uint32_t depth = std::min({limit, MTP_DEPTH, m.cap - m.pos - 1});
-    if (m.has_mtp) {
-      auto drafts = catch_up(anchor, depth);
-      v.insert(v.end(), drafts.begin(), drafts.end());
-    } else if (depth) {
+    const uint32_t room = std::min({limit, MAXM - 1, m.cap - m.pos - 1});
+    if (room && history.size() > lookup.N) {
       lookup.sync(history, false);
-      Tokens tail(history.end() - std::min<size_t>(history.size(), lookup.MAXLEN), history.end());
+      Tokens tail(history.end() - std::min<size_t>(history.size(), lookup.MAXLEN - 1), history.end());
       tail.push_back(anchor);
       uint32_t len;
       auto p = lookup.find(history, tail, &len);
-      while (p < history.size() && v.size() <= depth) v.push_back(history[p++]);
+      // With MTP, require a full draft before the current trigram.
+      // This avoids replacing it with a short, overlapping repetition.
+      const size_t available = p == lookup.NONE ? 0 : history.size() - p;
+      if (available && (!m.has_mtp || available >= mtp_depth + lookup.N - 1)) {
+        // Grow the verify span as the verbatim suffix grows.
+        auto count = std::min<size_t>({room, len, available});
+        v.insert(v.end(), history.begin() + p, history.begin() + p + count);
+        ++lookup_rounds;
+        lookup_tokens += uint32_t(count);
+        // Advance only committed MTP keys/values before step overwrites hidden.
+        catch_up(anchor, 0);
+        return v;
+      }
     }
+    auto drafts = catch_up(anchor, std::min(room, mtp_depth));
+    v.insert(v.end(), drafts.begin(), drafts.end());
     return v;
   }
 

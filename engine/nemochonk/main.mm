@@ -4,6 +4,7 @@
 #include "../core/scheduler.h"
 #include "../lookup.h"
 #include <charconv>
+#include <cstdlib>
 #include <numeric>
 #include <sstream>
 
@@ -139,8 +140,10 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   fprintf(stderr, "prefill %zu %.2f tok/s decode %u %.2f tok/s gpu %.2f ms\n",
           ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
   if (dec.speculate)
-    fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%)\n", m.has_mtp?"mtp":"lookup",
-            dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed));
+    fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%) depth %u lookup rounds %u proposed %u\n",
+            m.has_mtp?"mtp":"lookup",
+            dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed),
+            m.has_mtp ? dec.mtp_depth : 0, dec.lookup_rounds, dec.lookup_tokens);
   for (auto& [op,ms] : m.timings) fprintf(stderr,"%30s %.4f ms\n",op.c_str(),ms);
   return 0;
 }

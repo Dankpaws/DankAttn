@@ -31,6 +31,7 @@ kernel void nc_gdp_conv_silu(device const float* raw [[buffer(0)]],
     x2 = x3;
   }
   const uint end = a.pos + a.M;
+  history = ring + size_t(a.dst) * 3 * NC_CHANNELS + c;
   history[(end % 3) * NC_CHANNELS] = x0;
   history[((end + 1) % 3) * NC_CHANNELS] = x1;
   history[((end + 2) % 3) * NC_CHANNELS] = x2;
@@ -89,8 +90,9 @@ kernel void nc_gdp_decode_step(device const float* mixed [[buffer(0)]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]]) {
   const uint h = p.x, v = p.y * 4 + sg;
-  device float4* row = (device float4*)state + ((size_t(a.slot) * 24 + h) * 64 + v) * 32;
-  float4 s = row[lane];
+  const uint i4 = (h * 64 + v) * 32 + lane;
+  device float4* rows = (device float4*)state + i4;
+  float4 s = rows[a.slot * 24 * 64 * 32];
   for (uint t = 0; t < a.M; ++t) {
     const uint i = t * 24 + h;
     device const float* x = mixed + t * NC_CHANNELS;
@@ -102,7 +104,7 @@ kernel void nc_gdp_decode_step(device const float* mixed [[buffer(0)]],
     }
     nc_readout(s, ((device const float4*)(x + h * 128))[lane], out + i * 64 + v, lane);
   }
-  row[lane] = s;
+  rows[a.dst * 24 * 64 * 32] = s;
 }
 
 // Chunk-contiguous staging as in gdn_chunk, with 24 expanded steps per
@@ -121,8 +123,9 @@ kernel void nc_gdp_prefill_chunk(device const float* mixed [[buffer(0)]],
                                  ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float4 vectors[8][4][32];  // K0, K1, K2, Q
   const uint h = p.x, v = p.y * 4 + sg;
-  device float4* row = (device float4*)state + ((size_t(a.slot) * 24 + h) * 64 + v) * 32;
-  float4 s = row[lane];
+  const uint i4 = (h * 64 + v) * 32 + lane;
+  device float4* rows = (device float4*)state + i4;
+  float4 s = rows[a.slot * 24 * 64 * 32];
   const uint offset = sg == 3 ? h * 128 : 3072 + (h * 3 + sg) * 128;
   for (uint base = 0; base < a.M; base += 8) {
     const uint n = min(8u, a.M - base);
@@ -149,7 +152,7 @@ kernel void nc_gdp_prefill_chunk(device const float* mixed [[buffer(0)]],
     // No SG may start loading the next tile while peers still consume Q.
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  row[lane] = s;
+  rows[a.dst * 24 * 64 * 32] = s;
 }
 
 kernel void nc_gdp_ogate_norm(device const float* out [[buffer(0)]],
