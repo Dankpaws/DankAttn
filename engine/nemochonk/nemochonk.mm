@@ -4,6 +4,7 @@
 #include "kernel_args.h"
 #include "dsa_args.h"
 #include "vision.h"
+#include "../core/config.h"
 #include "../core/runtime.h"
 #include "../mm_args.h"
 #include <bit>
@@ -99,6 +100,10 @@ struct Model::Impl {
   std::map<string,Pipeline> prefill_pipes;
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
+  const bool overlap_gdp = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
+  // Each Joined dispatch waits for every preceding dispatch. Independent
+  // dispatches share the last barrier and may run in either order.
+  enum Order { Joined, Independent };
   dankattn::ResidencyKeeper keeper;
 
   Impl(Model& model, const string& dir);
@@ -150,8 +155,8 @@ struct Model::Impl {
     Arg(const Raw& r) : b(r.b), off(r.off) {}
   };
   using Args = std::initializer_list<Arg>;
-  Encoder bind(PsoId kernel, Args args, const void* bytes=nullptr, size_t length=0, int index=-1) {
-    auto e = rec.op(names[kernel]);
+  Encoder bind(PsoId kernel, Args args, const void* bytes=nullptr, size_t length=0, int index=-1, Order order=Joined) {
+    auto e = rec.op(names[kernel], order==Joined);
     if (last != kernel) {
       [e setComputePipelineState:psos[kernel]];
       last = kernel;
@@ -181,8 +186,8 @@ struct Model::Impl {
     return e;
   }
   template<class A = uint32_t>
-  void run(PsoId kernel, MTLSize groups, uint32_t threads, Args args, A a = {}, int index = -1) {
-    auto e = bind(kernel,args,&a,sizeof(a),index);
+  void run(PsoId kernel, MTLSize groups, uint32_t threads, Args args, A a = {}, int index = -1, Order order=Joined) {
+    auto e = bind(kernel,args,&a,sizeof(a),index,order);
     [e dispatchThreadgroups:groups threadsPerThreadgroup:grid(threads)];
   }
   void flat(PsoId kernel, uint32_t n, Args args, uint32_t rows=1) {
@@ -202,7 +207,7 @@ struct Model::Impl {
           grid(k/128,rows),128,{x,f},k,2);
     return f;
   }
-  Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1) {
+  Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1, Order order=Joined) {
     Buffer f = tmp("frag",max_elems*2);
     if (M > MAXM) {
       const uint32_t rows = mx ? M*factor : M;
@@ -210,15 +215,19 @@ struct Model::Impl {
           64,{x,f},NcFragArgs{k,rows},2);
     } else if (mx)
       run(nc_mxfp8_quant_act,grid((k/32+3)/4,M*factor),128,
-          {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1u},4);
+          {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1u},4,order);
     else run(nc_frag,grid((k/32+3)/4,M),128,{x,f},k,2);
     return f;
   }
   void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
-          Buffer input, Buffer y, bool packed=false, bool down=false);
-  void dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx);
+          Buffer input, Buffer y, bool packed=false, bool down=false, Order order=Joined);
+  void dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order=Joined);
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
-  void gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf);
+  void gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf,
+           const string& route);
+  void route_scores(const string& p, Buffer shortcut);
+  void route_plan(const string& p, Order order=Joined);
+  std::pair<Buffer,Buffer> finish_moe(const string& p, Buffer x, Buffer mx, Order order);
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only=false);
   void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
@@ -288,7 +297,9 @@ static constexpr uint32_t expert_chunks(uint32_t rows) {
 }
 
 void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
-                     Buffer input, Buffer y, bool packed, bool down) {
+                     Buffer input, Buffer y, bool packed, bool down, Order order) {
+  if (order==Independent && (M>MAXM || (bits!=16 && !packed)))
+    mtl::die("overlap requires a single decode dispatch");
   bool grouped = bits == 41;
   size_t elems = size_t(n)*k*(grouped ? EXPERTS : 1);
   auto& w = weight(name,elems,bits);
@@ -297,7 +308,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (bits == 16 && M <= MAXM) {
     if (packed || n%4 || k%256) mtl::die("invalid BF16 decode layout");
     run(M == 1 ? nc_bf16_mm : nc_bf16_verify,grid(n/4,(M+3)/4),128,
-        {input,w.data,y},NcBf16Args{n,k,M,n==VOCAB},3);
+        {input,w.data,y},NcBf16Args{n,k,M,n==VOCAB},3,order);
     return;
   }
   if (bits == 16 && n%32) {
@@ -310,21 +321,21 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (bits == 80 && M <= MAXM) {
     if (n%32 || k%32) mtl::die("invalid MXFP8 decode layout");
     if (M == 1)
-      run(nc_mxfp8_mm_m1,grid(n/8),64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4);
+      run(nc_mxfp8_mm_m1,grid(n/8),64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     else
-      run(nc_mxfp8_mm,grid(n/16,(M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4);
+      run(nc_mxfp8_mm,grid(n/16,(M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     return;
   }
   if (grouped && M == 1) {
     run(down ? nc_mxfp4_moe_single : nc_mxfp4_moe_single_relu_frag,grid(n/32,TOP_K),128,
-        {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down,M},5);
+        {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down,M},5,order);
     return;
   }
   if (grouped && M <= MAXM) {
     NcMx4Args a{n,k,down,M};
     auto e = bind(down ? nc_mxfp4_moe_mm : nc_mxfp4_moe_mm_relu_frag,
                   {w.data,w.aux,x,y,tmp("slots"),tmp("roff"),
-                   tmp("rcnt"),tmp("rlist"),tmp("wtile")},&a,sizeof(a),9);
+                   tmp("rcnt"),tmp("rlist"),tmp("wtile")},&a,sizeof(a),9,order);
     [e dispatchThreadgroupsWithIndirectBuffer:tmp("ind") indirectBufferOffset:(down?12:0)
                          threadsPerThreadgroup:grid(128)];
     return;
@@ -380,16 +391,34 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (a.ksplit > 1) { a.red=2; dispatch(); }
 }
 
-void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx) {
+void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order) {
   auto a = tmp("dense",PFM*DENSE_H*4);
-  mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil);
+  mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil,false,order);
   mm(p+"w2",80,D,h,relu_frag(a,h,false),y,true);
 }
 
-std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx) {
+void Model::Impl::route_scores(const string& p, Buffer shortcut) {
+  static_assert(MAXM == 16 && EXPERTS == 512 && TOP_K == 10);
+  run(nc_moe_router_scores,grid(EXPERTS,M),32,
+      {shortcut,raw(p+"gate",EXPERTS*D),tmp("router",PFM*EXPERTS*4)});
+}
+
+void Model::Impl::route_plan(const string& p, Order order) {
   auto logits=tmp("router",PFM*EXPERTS*4), prob=tmp("prob"), cidx=tmp("cidx");
   auto bias=raw(p+"router_biases",EXPERTS,32);
+  if (M == 1) {
+    run(nc_moe_router_top10_single,grid(1),32,{logits,bias,prob,tmp("slots")},0u,-1,order);
+  } else {
+    run(nc_moe_router_top10_plan,grid(1),512,
+        {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
+        NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},10,order);
+  }
+}
+
+std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx) {
   if (M > MAXM) {
+    auto logits=tmp("router",PFM*EXPERTS*4), prob=tmp("prob"), cidx=tmp("cidx");
+    auto bias=raw(p+"router_biases",EXPERTS,32);
     auto ids=tmp("top");
     mm(p+"gate",16,EXPERTS,D,shortcut,logits);
     run(nc_moe_router_top10,grid(M),512,{logits,bias,ids,prob});
@@ -397,39 +426,53 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
         tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
         NcPlanArgs{M,TOP_K,EXPERTS,16*expert_chunks(M),EXPERT_H/128,LATENT/128},7);
   } else {
-    static_assert(MAXM == 16 && EXPERTS == 512 && TOP_K == 10);
-    run(nc_moe_router_scores,grid(EXPERTS,M),32,{shortcut,raw(p+"gate",EXPERTS*D),logits});
-    if (M == 1) {
-      run(nc_moe_router_top10_single,grid(1),32,{logits,bias,prob,tmp("slots")});
-    } else {
-      run(nc_moe_router_top10_plan,grid(1),512,
-          {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
-          NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},10);
-    }
+    route_scores(p,shortcut);
+    route_plan(p);
   }
   auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
-  auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
+  auto z=tmp("expert_z",PFM*TOP_K*LATENT*4);
   const bool use_mmp = M > MAXM;
   mm(p+"down_proj",16,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
   // Decode W1 writes W2-ready fragments into expert_h. Its own input uses tmp("frag").
   if (use_mmp) h=relu_frag(h,EXPERT_H,true);
   mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,true,true);
-  run(nc_moe_combine_rmsnorm,grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined},
-      std::array<uint32_t,2>{uint32_t(use_mmp),uint32_t(M == 1)},5);
+  return finish_moe(p,x,mx,Joined);
+}
+
+std::pair<Buffer,Buffer> Model::Impl::finish_moe(const string& p, Buffer x, Buffer mx, Order order) {
+  // When W2 ran alongside GDP output, the FFN read joins both. Combine
+  // can share its barrier. Up and shared W1 then start together.
+  const bool use_mmp = M > MAXM;
+  auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
+  run(nc_moe_combine_rmsnorm,grid(M),256,{z,tmp("cidx"),tmp("prob"),raw(p+"expert_norm",LATENT),combined},
+      std::array<uint32_t,2>{uint32_t(use_mmp),uint32_t(M == 1)},5,order);
   auto routed=tmp("routed"), shared=tmp("shared");
   mm(p+"up_proj",16,D,LATENT,combined,routed,use_mmp);
-  dense(p+"shared_",x,shared,SHARED_H,mx);
+  dense(p+"shared_",x,shared,SHARED_H,mx,order);
   return {routed,shared};
 }
 
-void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf) {
+void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf,
+                      const string& route) {
+  // The shortcut reads the pre-mixer residual. Pair router/down with
+  // GDP projections, plan/quant with conv, W1 with recurrence and W2
+  // with output. W1 consumes frag before the shared expert reuses it.
+  const bool overlap = !route.empty();
+  const Order order = overlap ? Independent : Joined;
+  Buffer latent=nil, input=nil, h=nil;
+  if (overlap) {
+    latent=tmp("latent");
+    h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+    route_scores(route,tmp("shortcut"));
+    mm(route+"down_proj",16,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
+  }
   auto qkv=tmp("qkv",PFM*QKV*4), mixed=tmp("mixed",PFM*QKV*4);
   auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
   auto g=tmp("g"), beta=tmp("beta"), f=tmp("ogate");
   const bool use_mmp = M > MAXM;
-  mm(p+"wqkv",16,QKV,D,use_mmp && packed ? packed : x,qkv,use_mmp && packed != nil);
-  mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil);
+  mm(p+"wqkv",16,QKV,D,use_mmp && packed ? packed : x,qkv,use_mmp && packed != nil,false,order);
+  mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil,false,order);
   if (use_mmp && packed) {
     static_assert(GDP_HEADS == 24 && K_HH == 3 && D == 3072);
     auto projection = [&](const char* name, uint32_t n) {
@@ -440,8 +483,8 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
     run(nc_raw_gdp_pf,grid(2,(M+31)/32),128,
         {packed,projection("w_decay",24),projection("w_beta",72),decay,beta_l},M,5);
   } else {
-    mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
-    mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
+    mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
+    mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l,false,false,order);
   }
   NcGdpArgs a{M,read_base+cache,m.pos,write_base+cache};
   if (!pf && !use_mmp) {
@@ -449,8 +492,15 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
     run(nc_gdp_conv_silu_gates,grid(QKV/128+M),32,
         {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
          raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,10);
+    if (overlap) {
+      route_plan(route,Independent);
+      input=frag(latent,LATENT,true,1,Independent);
+    }
     run(nc_gdp_decode_step_ogate,grid(GDP_HEADS),1024,
         {mixed,g,beta,slot.state,gate,raw(p+"o_norm",O_GATE),f},a,7);
+    if (overlap) {
+      mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
+    }
   } else {
     auto o=tmp("gdp_o");
     if (pf) {
@@ -475,6 +525,9 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
     run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp),4);
   }
   mm(p+"wo",16,D,O_GATE,f,y,use_mmp);
+  if (overlap) {
+    mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
+  }
 }
 
 void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only) {
@@ -618,13 +671,15 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
       read(p+"attn_",x,wide,block.gdp ? nil : mx,!(block.gdp && wide));
       if (block.moe) read(p+"moe.short_",shortcut,short_f);
     }
-    if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf);
+    const bool overlap = overlap_gdp && block.gdp && block.moe && !pf && M <= MAXM && !rec.prof;
+    if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf,overlap ? p+"moe." : string{});
     else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
     read(p+"ffn_",x,nil,mx,false);
     if (block.moe) {
-      auto [routed,shared] = moe(p+"moe.",shortcut,x,short_f,mx);
+      auto [routed,shared] = overlap ? finish_moe(p+"moe.",x,mx,Independent)
+                                     : moe(p+"moe.",shortcut,x,short_f,mx);
       write(p+"ffn_",routed,shared);
     } else {
       dense(p+"dense.",x,update,DENSE_H,mx);

@@ -26,6 +26,34 @@ projections use MXFP8 with groups of 32. GDP, embeddings, output, latent
 projections and the vision tower retain BF16 weights. Router scores and final
 logits use FP32.
 
+## Experimental shortcut overlap
+
+Set `DANKATTN_NC_OVERLAP=1` before launch to overlap the routed branch
+with GDP on Metal 4. The default is serial. Only the 20 GDP blocks with
+MoE use the new schedule, during decode and target verification (1–16
+rows). Prefill, sparse attention, MTP drafting and per-op profiling retain
+the serial schedule. Use ordinary unprofiled runs to measure throughput.
+
+Each line below starts with a dispatch barrier. The next residual read
+waits for both expert outputs.
+
+| GDP and shared path | Routed path |
+| --- | --- |
+| QKV, gate, decay and beta projections | Router scores and latent projection |
+| Convolution and gate preparation | Top-10 plan and latent quantization |
+| Recurrent step and output gate | Expert W1 |
+| Output projection | Expert W2 |
+| Residual write and shared input read | Combine and normalize |
+| Shared W1 | Routed output projection |
+| Shared activation then W2, ordered | |
+
+With the server stopped and the GPU reserved, run
+`sh nemochonk/test_overlap.sh PACK LONG_PROMPT.json [BASELINE_BIN]`
+after building. Use at least 32 input tokens and leave 128 tokens free.
+The script compares full logits at each verification width and checks
+greedy output against speculative decoding at depths 1–4. Supply a pack
+with MTP and an independent baseline binary for release comparisons.
+
 ## Optional overlays
 
 The MTP block concatenates normalized next-token embedding first and normalized
