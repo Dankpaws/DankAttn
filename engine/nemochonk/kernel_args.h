@@ -89,7 +89,8 @@ struct NcPlanArgs {
 // nc_gdp_prep_gates(mixed, decay, beta_logits, A_log, dt_bias, g, beta, args)
 //   (24,M) groups of 128. Normalizes Q,K in place. g[M,24], beta[M,24,3].
 // nc_gdp_decode_step / nc_gdp_prefill_chunk[_db](mixed, g, beta, state, o, args)
-//   (24,16) groups of 128. state[slots,24,64,128], o[M,1536].
+//   (24,8) for prefill_chunk, (24,16) for decode and _db, 128 threads.
+//   state[slots,24,64,128], o[M,1536].
 // nc_gdp_ogate_norm(o, gate, norm, out, packed:u32) (24,M) groups of 32.
 enum : NcUint { NC_CONV_TILE = 16 };
 struct NcGdpArgs {

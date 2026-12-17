@@ -151,11 +151,8 @@ kernel void nc_gdp_decode_step(device const float* mixed [[buffer(0)]],
   rows[a.dst * 24 * 64 * 32] = s;
 }
 
-// Chunk-contiguous staging as in gdn_chunk, with 24 expanded steps per
-// tile. Keep the small 4x128 state stripe in registers across all tiles.
-// Direct FP32 updates avoid a BF16 projection of the recurrent state.
-// Each SG loads one vector per token. Four SGs share the staged vectors,
-// while lanes 0..23 of each SG prefetch that value row's scalar inputs.
+// Each SG updates two adjacent value rows in registers. Both use the
+// same gates and FP32 K/Q tile, with independent reductions in row order.
 kernel void nc_gdp_prefill_chunk(device const float* mixed [[buffer(0)]],
                                  device const float* g [[buffer(1)]],
                                  device const float* beta [[buffer(2)]],
@@ -166,10 +163,11 @@ kernel void nc_gdp_prefill_chunk(device const float* mixed [[buffer(0)]],
                                  ushort sg [[simdgroup_index_in_threadgroup]],
                                  ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float4 vectors[8][4][32];  // K0, K1, K2, Q
-  const uint h = p.x, v = p.y * 4 + sg;
+  const uint h = p.x, v = p.y * 8 + sg * 2;
   const uint i4 = (h * 64 + v) * 32 + lane;
   device float4* rows = (device float4*)state + i4;
-  float4 s = rows[a.slot * 24 * 64 * 32];
+  float4 s0 = rows[a.slot * 24 * 64 * 32];
+  float4 s1 = rows[a.slot * 24 * 64 * 32 + 32];
   const uint offset = sg == 3 ? h * 128 : 3072 + (h * 3 + sg) * 128;
   for (uint base = 0; base < a.M; base += 8) {
     const uint n = min(8u, a.M - base);
@@ -177,26 +175,37 @@ kernel void nc_gdp_prefill_chunk(device const float* mixed [[buffer(0)]],
       device const float* x = mixed + (base + r) * NC_CHANNELS;
       vectors[r][sg][lane] = ((device const float4*)(x + offset))[lane];
     }
-    float value = 0, b = 0, decay = 0;
+    float2 value = float2(0);
+    float b = 0, decay = 0;
     if (lane < n * 3) {
       const uint t = base + lane / 3, j = lane % 3;
-      value = mixed[t * NC_CHANNELS + NC_VBASE + (h * 3 + j) * 64 + v];
+      value = ((device const float2*)(mixed + t * NC_CHANNELS + NC_VBASE + (h * 3 + j) * 64))[v / 2];
       b = beta[(t * 24 + h) * 3 + j];
     }
     if (lane < n) decay = exp(g[(base + lane) * 24 + h]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r = 0; r < n; ++r) {
-      s *= simd_shuffle(decay, ushort(r));
+      const float scale = simd_shuffle(decay, ushort(r));
+      s0 *= scale;
+      s1 *= scale;
       for (uint j = 0; j < 3; ++j) {
         const ushort src = ushort(3 * r + j);
-        nc_delta(s, vectors[r][j][lane], simd_shuffle(value, src), simd_shuffle(b, src));
+        const float4 key = vectors[r][j][lane];
+        const float2 val = simd_shuffle(value, src);
+        const float gain = simd_shuffle(b, src);
+        nc_delta(s0, key, val.x, gain);
+        nc_delta(s1, key, val.y, gain);
       }
-      nc_readout(s, vectors[r][3][lane], out + ((base + r) * 24 + h) * 64 + v, lane);
+      const float4 q = vectors[r][3][lane];
+      device float* y = out + ((base + r) * 24 + h) * 64 + v;
+      nc_readout(s0, q, y, lane);
+      nc_readout(s1, q, y + 1, lane);
     }
     // No SG may start loading the next tile while peers still consume Q.
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  rows[a.dst * 24 * 64 * 32] = s;
+  rows[a.dst * 24 * 64 * 32] = s0;
+  rows[a.dst * 24 * 64 * 32 + 32] = s1;
 }
 
 // Long prefill only. Keep the original single-bank path for short final chunks.

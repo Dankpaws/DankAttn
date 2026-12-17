@@ -248,10 +248,12 @@ kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device float* o
 
 // One 16-head tile per query. Each of four SIMD groups computes 64
 // dimensions of QK, exchanges scores, and owns two 32-wide PV fragments.
-kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_grid]],
-                           ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
-  threadgroup float Sp[4][16][32];
-  uint pos = a.p0 + row, n = min(pos + 1, 2048u);
+template<bool Sparse>
+static inline void nc_dsa_prefill_row(device const float* q, device const uchar* K, device const uchar* V,
+                                      device const float* sk, device const float* sv, device const uint* selected,
+                                      device float* dst, constant NcDsaArgs& a, uint row, ushort sg, ushort l,
+                                      threadgroup float (*Sp)[16][32]) {
+  const uint n = Sparse ? 2048u : a.p0 + row + 1;
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
   constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -270,17 +272,16 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
   }
   float mx[2] = {-INFINITY,-INFINITY}, den[2] = {0,0};
   for (uint j0 = 0; j0 < n; j0 += 32) {
-    // Each lane fetches one sparse index for both K and V. Shuffle
-    // before masking so all source lanes participate on partial tiles.
-    const uint index = pos < 2048 ? 0u : selected[row * 2048 + j0 + l];
+    // Sparse rows always have 64 full tiles. Dense rows never read selected.
+    const uint index = Sparse ? selected[row * 2048 + j0 + l] : 0u;
     for (int i = 0; i < 16; ++i) cs[i] = 0;
     for (int c = 0; c < 2; ++c) {
       for (int b = 0; b < 4; ++b) {
         const ushort col = m0 + 8 * b;
-        const uint token = pos < 2048 ? j0 + col : simd_shuffle(index, col);
+        const uint token = Sparse ? simd_shuffle(index, col) : j0 + col;
         for (int u = 0; u < 2; ++u) {
           uint d = sg * 64 + c * 32 + n0 + 16 * u;
-          float4 v = j0 + col < n ? nc_load4(K, sk, token, d, a.fp8) : float4(0);
+          float4 v = (Sparse || j0 + col < n) ? nc_load4(K, sk, token, d, a.fp8) : float4(0);
           for (int e = 0; e < 4; ++e) w[u * 16 + b * 4 + e] = bfloat(v[e]);
         }
       }
@@ -292,7 +293,7 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
     float s[16];
     for (int i = 0; i < 16; ++i) {
       uint j = j0 + n0 + (i & 3) + 16 * (i >> 3);
-      s[i] = j < n ? (Sp[0][i][l] + Sp[1][i][l] + Sp[2][i][l] + Sp[3][i][l]) / 16.0f : -INFINITY;
+      s[i] = (Sparse || j < n) ? (Sp[0][i][l] + Sp[1][i][l] + Sp[2][i][l] + Sp[3][i][l]) / 16.0f : -INFINITY;
     }
     for (int r = 0; r < 2; ++r) {
       float next = mx[r];
@@ -314,13 +315,24 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
     for (int c = 0; c < 2; ++c) {
       for (int u = 0; u < 2; ++u) for (int e = 0; e < 4; ++e) {
         const ushort col = n0 + 16 * u + e;
-        const uint token = pos < 2048 ? j0 + col : simd_shuffle(index, col);
+        const uint token = Sparse ? simd_shuffle(index, col) : j0 + col;
+        const uint base = token * 256 + sg * 64 + c * 32 + m0;
+        const bool live = Sparse || j0 + col < n;
+        // Lanes differing in bits 1:2 share a token and span four
+        // adjacent dimensions. Each loads one of the four 8-strided
+        // blocks, then broadcasts its packed bytes to the other three.
+        const uint part = m0 & 3;
+        uint packed = 0;
+        if (a.fp8 && live)
+          packed = ((device const uint*)V)[(base - part + 8 * part) / 4];
         for (int b = 0; b < 4; ++b) {
-          uint d = sg * 64 + c * 32 + m0 + 8 * b;
+          const uint off = base + 8 * b;
           float v = 0;
-          if (j0 + col < n) {
-            uint off = token * 256 + d;
-            v = a.fp8 ? nc_unpack8(V[off]) * sv[off / 128] : float(((device const bfloat*)V)[off]);
+          if (a.fp8) {
+            const uint bytes = simd_shuffle(packed, ushort((l & ~6u) | (b << 1)));
+            if (live) v = nc_unpack8(uchar(bytes >> (8 * part))) * sv[off / 128];
+          } else if (live) {
+            v = float(((device const bfloat*)V)[off]);
           }
           w[u * 16 + b * 4 + e] = bfloat(v);
         }
@@ -334,5 +346,15 @@ kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_g
     dst[off] = float(bfloat(o0[i] / den[r]));
     dst[off + 32] = float(bfloat(o1[i] / den[r]));
   }
+}
+
+kernel void nc_dsa_prefill(NC_ATTN_BUFFERS, uint row [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  threadgroup float Sp[4][16][32];
+  // A chunk can straddle the top-k boundary. Specialize once per TG.
+  if (a.p0 + row < 2048)
+    nc_dsa_prefill_row<false>(q, K, V, sk, sv, selected, dst, a, row, sg, l, Sp);
+  else
+    nc_dsa_prefill_row<true>(q, K, V, sk, sv, selected, dst, a, row, sg, l, Sp);
 }
 #undef NC_ATTN_BUFFERS

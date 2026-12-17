@@ -103,8 +103,8 @@ static void recurrence(int m) {
   auto g = random_data(m*H, .1f), beta = random_data(m*H*3, .5f);
   for (auto& x : g) x = -std::abs(x);
   for (auto& x : beta) x += .5f;
-  auto ref = random_data(O*D, .1f), state = ref;
-  Vec expected(m*O), out(m*O);
+  auto ref = random_data(O*D, .1f), initial = ref;
+  Vec expected(m*O);
   for (int t=0; t<m; ++t) for (int h=0; h<H; ++h) for (int v=0; v<V; ++v) {
     const float* x = mixed.data()+t*C;
     float* s = ref.data()+(h*V+v)*D;
@@ -119,59 +119,69 @@ static void recurrence(int m) {
     expected[t*O+h*V+v] = dot(s,x+h*D)*.08838834764831845f;
   }
 
-  float vectors[2][8][4][D];
-  for (int h=0; h<H; ++h) for (int group=0; group<V/4; ++group) {
-    auto stage = [&](int base) {
-      auto& bank = vectors[(base/8)&1];
-      int n = std::min(8,m-base);
-      for (int sg=0; sg<4; ++sg) {
-        int offset = sg==3 ? h*128 : 3072+(h*3+sg)*128;
-        for (int r=0; r<n; ++r) for (int d=0; d<D; ++d)
-          bank[r][sg][d] = bf(mixed[(base+r)*C+offset+d]);
-      }
-    };
-    stage(0);
-    for (int base=0; base<m; base+=8) {
-      // Model the next tile arriving before peers finish reading this one.
-      if (base+8 < m) stage(base+8);
-      const auto& bank = vectors[(base/8)&1];
-      int n = std::min(8,m-base);
-      for (int sg=0; sg<4; ++sg) {
-        int v = group*4+sg;
-        float* s = state.data()+(h*64+v)*128;
-        float values[24], b[24];
-        for (int lane=0; lane<n*3; ++lane) {
-          int t = base+lane/3, j = lane%3;
-          values[lane] = mixed[t*C+12288+(h*3+j)*64+v];
-          b[lane] = beta[(t*24+h)*3+j];
+  auto check = [&]<int Rows>() {
+    Vec state = initial, out(m*O);
+    constexpr bool db = Rows == 1;
+    float vectors[db ? 2 : 1][8][4][D];
+    for (int h=0; h<H; ++h) for (int group=0; group<V/(4*Rows); ++group) {
+      auto stage = [&](int base) {
+        auto& bank = vectors[db ? (base/8)&1 : 0];
+        int n = std::min(8,m-base);
+        for (int sg=0; sg<4; ++sg) {
+          int offset = sg==3 ? h*128 : 3072+(h*3+sg)*128;
+          for (int r=0; r<n; ++r) for (int d=0; d<D; ++d)
+            bank[r][sg][d] = db ? bf(mixed[(base+r)*C+offset+d]) : mixed[(base+r)*C+offset+d];
         }
-        for (int r=0; r<n; ++r) {
-          int i = (base+r)*24+h;
-          float decay = std::exp(g[i]);
-          for (int d=0; d<D; ++d) s[d] *= decay;
-          for (int j=0; j<3; ++j) {
-            int src = 3*r+j;
-            float e = b[src]*(values[src]-dot(s,bank[r][j]));
-            for (int d=0; d<D; ++d) s[d] = std::fma(e,bank[r][j][d],s[d]);
+      };
+      if (db) stage(0);
+      for (int base=0; base<m; base+=8) {
+        // Model the next tile arriving before peers finish reading this one.
+        if (!db) stage(base);
+        else if (base+8 < m) stage(base+8);
+        const auto& bank = vectors[db ? (base/8)&1 : 0];
+        int n = std::min(8,m-base);
+        for (int sg=0; sg<4; ++sg) {
+          int v = (group*4+sg)*Rows;
+          float* s = state.data()+(h*64+v)*128;
+          float values[24][Rows], b[24];
+          for (int lane=0; lane<n*3; ++lane) {
+            int t = base+lane/3, j = lane%3;
+            std::copy_n(&mixed[t*C+12288+(h*3+j)*64+v],Rows,values[lane]);
+            b[lane] = beta[(t*24+h)*3+j];
           }
-          out[i*64+v] = dot(s,bank[r][3])*.08838834764831845f;
+          for (int r=0; r<n; ++r) {
+            int i = (base+r)*24+h;
+            float decay = std::exp(g[i]);
+            for (int d=0; d<Rows*D; ++d) s[d] *= decay;
+            for (int j=0; j<3; ++j) {
+              int src = 3*r+j;
+              for (int k=0; k<Rows; ++k) {
+                float* row = s+k*D;
+                float e = b[src]*(values[src][k]-dot(row,bank[r][j]));
+                for (int d=0; d<D; ++d) row[d] = std::fma(e,bank[r][j][d],row[d]);
+              }
+            }
+            for (int k=0; k<Rows; ++k) out[i*64+v+k] = dot(s+k*D,bank[r][3])*.08838834764831845f;
+          }
         }
       }
     }
-  }
-  auto rel = [](const Vec& x, const Vec& y) {
-    double err = 0, norm = 0;
-    for (size_t i=0; i<x.size(); ++i) {
-      double diff = double(x[i])-y[i];
-      err += diff*diff;
-      norm += double(x[i])*x[i];
-    }
-    return std::sqrt(err/norm);
+    auto rel = [](const Vec& x, const Vec& y) {
+      double err = 0, norm = 0;
+      for (size_t i=0; i<x.size(); ++i) {
+        double diff = double(x[i])-y[i];
+        err += diff*diff;
+        norm += double(x[i])*x[i];
+      }
+      return std::sqrt(err/norm);
+    };
+    double o = rel(expected,out), s = rel(ref,state);
+    std::printf("prefill rows/SG=%d M=%d rel L2 output %.3e state %.3e\n",Rows,m,o,s);
+    exact(expected,out,"prefill output");
+    exact(ref,state,"prefill state");
   };
-  double o = rel(expected,out), s = rel(ref,state);
-  std::printf("prefill M=%d rel L2 output %.3e state %.3e\n",m,o,s);
-  exact(expected,out,"prefill output");
-  exact(ref,state,"prefill state");
+  check.template operator()<2>();
+  check.template operator()<1>();
 }
 
 int main() {
