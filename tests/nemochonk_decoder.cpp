@@ -270,7 +270,7 @@ int main() {
   sched::samples={THINK,100,THINK_END,100,100,100,100,100};
   request(m,in,q,sampler);
   assert(in.generated==8 && m.replays==1);
-  q.flags=129; q.ids.assign(1025,100);
+  q.flags=129; q.ids.assign(PFM+1,100);
   m.cancel=&q.cancel;
   for (bool pf : {true,false}) {
     m.cancel_prefill=pf;
