@@ -17,7 +17,7 @@ using NcUint = std::uint32_t;
 // nc_wide_write(streams, update, write, retention)  threads (3072,M)
 // nc_clamped_relu2(x, y)  M*K threads
 // nc_mxfp8_quant_act(x, bytes:u8, scales:f16, qdq:bf16, args)
-//   (K/32,M) groups of 32. K divisible by 32. Always bind all outputs.
+//   (ceil(K/128),M) groups of 128. K divisible by 32. Always bind all outputs.
 //   Scale exponent saturates at the f16 limits [-24,15]. Zero blocks use 1.
 struct NcQuantArgs {
   NcUint K, frag;  // 0 row-major, 1 frag_off (mm2 and mmpg)
@@ -25,6 +25,8 @@ struct NcQuantArgs {
 
 // nc_moe_router_partials(shortcut, gate:bf16, partials[M,512,4])
 //   (512,4,M) groups of 32. Follow with a buffer barrier.
+// nc_moe_router_partials_pf(shortcut, gate:bf16, partials[M,512,4], M:u32)
+//   (512,4,ceil(M/8)) groups of 32 for M > MAXM. Same barrier as above.
 // nc_moe_router_top10(partials, biases, ids:u32, weights) M groups of 512
 // nc_moe_plan_lists(ids, slots, nslots, roff, rcnt, rlist, cidx, args, wtile, ind)
 //   One group of 512. All buffers uint. slots/roff/rcnt[512], nslots[1],
