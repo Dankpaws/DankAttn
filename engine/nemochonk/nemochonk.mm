@@ -129,11 +129,11 @@ struct Model::Impl {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
     Buffer f = tmp("frag",max_elems*2);
     const uint32_t rows = expert ? M*TOP_K : M;
-    if (M > MAXM)
+    if (expert || M > MAXM)
       run(expert ? "nc_expert_relu_mxfp8_frag_pf" : "nc_relu2_mxfp8_frag_pf",
           grid(k/32,(rows+15)/16),expert ? 64 : 128,{x,f},NcFragArgs{k,rows},2);
     else
-      run(expert ? "nc_expert_relu_mxfp8_frag" : "nc_relu2_mxfp8_frag",
+      run("nc_relu2_mxfp8_frag",
           grid(k/128,rows),128,{x,f},k,2);
     return f;
   }
@@ -248,13 +248,14 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     return;
   }
   if (grouped && M == 1) {
-    run("nc_mxfp4_moe_single",grid(n/32,TOP_K),128,
+    run(down ? "nc_mxfp4_moe_single" : "nc_mxfp4_moe_single_relu_frag",grid(n/32,TOP_K),128,
         {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down,M},5);
     return;
   }
   if (grouped && M <= MAXM) {
-    auto e = bind("nc_mxfp4_moe_mm",{w.data,w.aux,x,y,tmp("slots"),tmp("roff"),
-                                     tmp("rcnt"),tmp("rlist"),tmp("wtile")});
+    auto e = bind(down ? "nc_mxfp4_moe_mm" : "nc_mxfp4_moe_mm_relu_frag",
+                  {w.data,w.aux,x,y,tmp("slots"),tmp("roff"),
+                   tmp("rcnt"),tmp("rlist"),tmp("wtile")});
     NcMx4Args a{n,k,down,M};
     [e setBytes:&a length:sizeof(a) atIndex:9];
     [e dispatchThreadgroupsWithIndirectBuffer:tmp("ind") indirectBufferOffset:(down?12:0)
@@ -339,7 +340,9 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
   const bool use_mmp = M > MAXM;
   mm(p+"down_proj",16,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
-  mm(p+"experts_w2",41,LATENT,EXPERT_H,relu_frag(h,EXPERT_H,true),z,true,true);
+  // Decode W1 writes W2-ready fragments into expert_h. Its own input uses tmp("frag").
+  if (use_mmp) h=relu_frag(h,EXPERT_H,true);
+  mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,true,true);
   run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined},uint32_t(use_mmp),5);
   auto routed=tmp("routed"), shared=tmp("shared");
   mm(p+"up_proj",16,D,LATENT,combined,routed,use_mmp);

@@ -87,6 +87,8 @@ static inline NcWinner nc_best(NcWinner a, NcWinner b) {
 // nc_mxfp4_moe_single(w, scales, frag, y, slots, args) M=1 direct (N/32,10) groups of 128.
 // nc_mxfp4_moe_mm(w, scales, frag, y, slots, roff, rcnt, rlist, wtile, args)
 //   (N/32, sum ceil(rcnt/4)) indirect groups of 128, tile_rows=4.
+// W2 (down=1) writes row-major FP32. W1 (down=0) uses the _relu_frag
+// variants with identical bindings and writes compact BF16 fragments to y.
 struct NcMx4Args {
   NcUint N, K, down, M;
 };
