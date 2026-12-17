@@ -29,9 +29,19 @@ logits use FP32.
 ## Optional overlays
 
 The MTP block concatenates normalized next-token embedding first and normalized
-target hidden state second. One sparse MQA and MoE block proposes up to three
-tokens sequentially with a separate BF16 KV cache. Verification must restore
-both recurrent and attention state on rejection.
+target hidden state second. One sparse MQA and MoE block proposes tokens
+sequentially with a separate BF16 KV cache. Set `DANKATTN_MTP_DEPTH` to
+1 through 4 to tune the draft length. Missing or invalid values default to 3.
+Only the final shifted row goes through the draft vocabulary projection.
+
+Speculative decoding checks the committed history for a matching trigram
+first. With MTP enabled, the earlier continuation must have room for the
+configured depth before the current trigram. Lookup proposes at most the
+matched suffix length, capped at 15 tokens. MTP still updates its KV and
+index caches on lookup hits. The target verifies every proposal. GDP writes
+verification results to the alternate state and convolution bank, so rejection
+can restore the previous bank and cache positions before replaying the
+committed prefix. The CLI reports lookup rounds alongside total acceptance.
 
 Pixtral uses 30 layers of width 2,048, bidirectional attention within each image
 and 2D rotary positions. Keep residuals in BF16 or FP32 because the last layer

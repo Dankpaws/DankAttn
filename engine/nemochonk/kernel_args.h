@@ -86,7 +86,7 @@ struct NcPlanArgs {
 //   (24,16) groups of 128. state[slots,24,64,128], o[M,1536].
 // nc_gdp_ogate_norm(o, gate, norm, out, packed:u32) (24,M) groups of 32.
 struct NcGdpArgs {
-  NcUint M, slot, pos;  // absolute position of first input token
+  NcUint M, slot, pos, dst;  // read slot, absolute start position, write slot
 };
 
 #ifndef __METAL_VERSION__
@@ -95,6 +95,6 @@ static_assert(sizeof(NcMxArgs) == 12);
 static_assert(sizeof(NcQuantArgs) == 8);
 static_assert(sizeof(NcMx4Args) == 12);
 static_assert(sizeof(NcPlanArgs) == 24);
-static_assert(sizeof(NcGdpArgs) == 12);
+static_assert(sizeof(NcGdpArgs) == 16);
 #endif
 #endif
