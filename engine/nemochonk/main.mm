@@ -116,16 +116,39 @@ static int check(Model& m, Tokens ids, bool pf) {
   return different ? 1 : 0;
 }
 
+// Independent lanes let the compiler vectorize the vocabulary scan. Only
+// rescan the winning block, keeping the first index on ties across blocks.
+static uint32_t greedy_token(const float* p) {
+  constexpr uint32_t block = 1024, lanes = 16;
+  static_assert(VOCAB % block == 0 && block % lanes == 0);
+  float best = p[0];
+  uint32_t start = 0;
+  for (uint32_t i = 0; i < VOCAB; i += block) {
+    std::array<float, lanes> maxima;
+    maxima.fill(best);
+    for (uint32_t j = i; j < i + block; j += lanes)
+      for (uint32_t k = 0; k < lanes; ++k)
+        maxima[k] = std::max(maxima[k], p[j+k]);
+    float value = *std::max_element(maxima.begin(), maxima.end());
+    if (value > best) {
+      best = value;
+      start = i;
+    }
+  }
+  if (best != best) return 0;  // A leading NaN wins the original scalar scan.
+  return uint32_t(std::find(p+start, p+start+block, best) - p);
+}
+
 static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   Decoder dec(m, mode == "spec");
   m.profile = mode == "pprof";
   auto start = dankattn::host_now();
   auto r = dec.feed(ids);
   auto greedy = [&](uint32_t i, uint32_t) {
-    auto p = m.row(i);
-    return uint32_t(std::max_element(p,p+VOCAB) - p);
+    return greedy_token(m.row(i));
   };
   uint32_t anchor = greedy(r,m.pos), count = 0;
+  double prefill_gpu_ms = m.gpu_ms;
   auto mid = dankattn::host_now();
   m.profile = mode == "dprof";
   auto emit = [&](uint32_t t) {
@@ -139,6 +162,8 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   double dt = dankattn::host_now() - mid;
   fprintf(stderr, "prefill %zu %.2f tok/s decode %u %.2f tok/s gpu %.2f ms\n",
           ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
+  if (count > 1)
+    fprintf(stderr, "decode tokens %u wall %.2f ms gpu %.2f ms\n", count-1, dt*1000, m.gpu_ms-prefill_gpu_ms);
   if (dec.speculate)
     fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%) depth %u lookup rounds %u proposed %u\n",
             m.has_mtp?"mtp":"lookup",
