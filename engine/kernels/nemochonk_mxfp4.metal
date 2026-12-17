@@ -9,20 +9,38 @@ static inline float4 nc_mx4_quartet(uint w) {
                 nc_e2m1[(w >> 16) & 15], nc_e2m1[(w >> 24) & 15]);
 }
 
+// Defined later in nemochonk.metal.
+static inline bfloat nc_quant_value(float v, thread float& scale, thread uchar& code);
+
+static inline void nc_mx4_store(device float* y, uint row, uint col, uint N, float v) {
+  y[row * N + col] = v;
+}
+
+// The final join gives one SIMD group a complete 32-column MX block.
+// Preserve both the old W1 store rounding and nc_relu_quant<true>.
+static inline void nc_mx4_store(device bfloat* frag, uint row, uint col, uint N, float v) {
+  const float t = 16.0f * tanh(float(bfloat(v)) / 16.0f);
+  const float h = max(0.0f, float(bfloat(t)));
+  const float u = float(bfloat(h * h));
+  float scale;
+  uchar code;
+  frag[frag_off(row, col, N)] = nc_quant_value(u, scale, code);
+}
+
 // Rows only controls register reuse. Every token sees the same K stripes,
 // lane tree and final join, even when the planner permutes its compact row.
-template<uint Rows, bool Single = false>
+template<uint Rows, bool Down, bool Single = false, typename Out>
 static inline void nc_mx4_tile(device const uint4* w, device const uchar* scales,
-                              device const bfloat4* x, device float* y,
+                              device const bfloat4* x, device Out* y,
                               device const uint* rlist, constant NcMx4Args& a,
-                              threadgroup float* part, uint row, ushort sg, ushort lane) {
+                              threadgroup float* part, uint row, uint col, ushort sg, ushort lane) {
   const uint n = ((lane >> 1) & 3) + 4 * (lane >> 4);
   const uint k = 4 * (lane & 1) + (lane & 8);
   uint base[Rows];
   float acc[Rows][4] = {};
 #pragma clang loop unroll(full)
   for (uint r = 0; r < Rows; ++r)
-    base[r] = frag_off(a.down ? row + r : (Single ? 0 : rlist[row + r]), k, a.K) / 4;
+    base[r] = frag_off(Down ? row + r : (Single ? 0 : rlist[row + r]), k, a.K) / 4;
 
   // Each 32-wide stripe spans 32 uint4s, 32 scales and 128 bfloat4s.
   // Walk every fourth stripe and share its unpacked weights across Rows.
@@ -61,7 +79,7 @@ static inline void nc_mx4_tile(device const uint4* w, device const uchar* scales
   if (sg < Rows) {
     threadgroup const float* p = part + sg * 128 + lane;
     const float v = (p[0] + p[32]) + (p[64] + p[96]);
-    y[(row + sg) * a.N + lane] = a.down ? v : float(bfloat(v));
+    nc_mx4_store(y, row + sg, col + lane, a.N, v);
   }
 }
 
@@ -78,8 +96,49 @@ kernel void nc_mxfp4_moe_single(device const uint4* w [[buffer(0)]],
                                 ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[4 * 32];
   const uint offset = (slots[tg.y] * (a.N / 32) + tg.x) * a.K;
-  nc_mx4_tile<1, true>(w + offset, scales + offset, x, y + tg.x * 32,
-                      nullptr, a, part, tg.y, sg, lane);
+  nc_mx4_tile<1, true, true>(w + offset, scales + offset, x, y,
+                             nullptr, a, part, tg.y, tg.x * 32, sg, lane);
+}
+
+kernel void nc_mxfp4_moe_single_relu_frag(
+    device const uint4* w [[buffer(0)]],
+    device const uchar* scales [[buffer(1)]],
+    device const bfloat4* x [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    device const uint* slots [[buffer(4)]],
+    constant NcMx4Args& a [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[4 * 32];
+  const uint offset = (slots[tg.y] * (a.N / 32) + tg.x) * a.K;
+  nc_mx4_tile<1, false, true>(w + offset, scales + offset, x, y,
+                             nullptr, a, part, tg.y, tg.x * 32, sg, lane);
+}
+
+template<bool Down, typename Out>
+static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
+                             device const bfloat4* x, device Out* y, device const uint* slots,
+                             device const uint* roff, device const uint* rcnt,
+                             device const uint* rlist, device const uint* wtile,
+                             constant NcMx4Args& a, threadgroup float* part,
+                             uint2 tg, ushort sg, ushort lane) {
+  // Each token visits an expert at most once. For M <= 4 every active
+  // expert has exactly one tile, so tile and slot prefixes coincide.
+  const uint tile = a.M <= 4 ? tg.y << 16 : wtile[tg.y];
+  const uint z = tile >> 16, start = (tile & 65535) * 4;
+  const uint row = roff[z] + start;
+  // Each N fragment occupies K uint4s and K UE8M0 bytes.
+  const uint offset = (slots[z] * (a.N / 32) + tg.x) * a.K;
+  w += offset;
+  scales += offset;
+  const uint col = tg.x * 32;
+  switch (rcnt[z] - start) {
+    case 1: nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 2: nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 3: nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    default: nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+  }
 }
 
 kernel void nc_mxfp4_moe_mm(device const uint4* w [[buffer(0)]],
@@ -96,20 +155,23 @@ kernel void nc_mxfp4_moe_mm(device const uint4* w [[buffer(0)]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[4 * 4 * 32];
-  // Each token visits an expert at most once. For M <= 4 every active
-  // expert has exactly one tile, so tile and slot prefixes coincide.
-  const uint tile = a.M <= 4 ? tg.y << 16 : wtile[tg.y];
-  const uint z = tile >> 16, start = (tile & 65535) * 4;
-  const uint row = roff[z] + start;
-  // Each N fragment occupies K uint4s and K UE8M0 bytes.
-  const uint offset = (slots[z] * (a.N / 32) + tg.x) * a.K;
-  w += offset;
-  scales += offset;
-  y += tg.x * 32;
-  switch (rcnt[z] - start) {
-    case 1: nc_mx4_tile<1>(w, scales, x, y, rlist, a, part, row, sg, lane); break;
-    case 2: nc_mx4_tile<2>(w, scales, x, y, rlist, a, part, row, sg, lane); break;
-    case 3: nc_mx4_tile<3>(w, scales, x, y, rlist, a, part, row, sg, lane); break;
-    default: nc_mx4_tile<4>(w, scales, x, y, rlist, a, part, row, sg, lane); break;
-  }
+  nc_mx4_mm<true>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane);
+}
+
+kernel void nc_mxfp4_moe_mm_relu_frag(
+    device const uint4* w [[buffer(0)]],
+    device const uchar* scales [[buffer(1)]],
+    device const bfloat4* x [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    device const uint* slots [[buffer(4)]],
+    device const uint* roff [[buffer(5)]],
+    device const uint* rcnt [[buffer(6)]],
+    device const uint* rlist [[buffer(7)]],
+    device const uint* wtile [[buffer(8)]],
+    constant NcMx4Args& a [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[4 * 4 * 32];
+  nc_mx4_mm<false>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane);
 }

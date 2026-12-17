@@ -33,6 +33,8 @@ static float dot(float4 a,float4 b) {
   return (a.x*b.x+a.y*b.y)+(a.z*b.z+a.w*b.w);
 }
 using std::fma;
+using std::max;
+using std::tanh;
 template<class T> T as_type(uint u) { return std::bit_cast<T>(u); }
 static uint frag_off(uint m,uint k,uint K) {
   uint lane = ((k>>2)&1) | ((m&3)<<1) | (k&8) | ((m&4)<<2);
@@ -52,8 +54,43 @@ static float simd_shuffle_xor(float v,uint mask) {
 
 // First pass collects each lane's writes, second pass reads the full TG.
 static bool replay;
+static float shared[512];
+static float activated[32], peak;
+static bfloat quantize(float v,float amax) {
+  // E4M3 step in original units, including the shared subnormal bin.
+  int e=amax ? std::clamp(int(std::ceil(std::log2(double(amax)/448))),-24,15) : 0;
+  if (!v) return bfloat(0);
+  int step=max(e-9,std::ilogb(v)-3);
+  return bfloat(std::ldexp(std::rint(std::ldexp(v,-step)),step));
+}
+static inline bfloat nc_quant_value(float v,float&,uchar&) {
+  if (!replay) return bfloat(0);
+  assert(std::bit_cast<uint>(v)==std::bit_cast<uint>(activated[current]));
+  // Mirror nc_scale and nc_e4m3 for nonnegative values. The reference
+  // above uses the mathematical exponent and rounds in unscaled units.
+  uint bits=std::bit_cast<uint>(peak);
+  int e=int(bits>>23)-135+int((bits&0x7fffffu)>0x600000u);
+  float scale=peak ? std::ldexp(1.f,std::clamp(e,-24,15)) : 1.f;
+  float x=std::min(v/scale,448.f);
+  int bin=max(int(std::bit_cast<uint>(x)>>23)-121,0);
+  float step=std::ldexp(1.f,bin-9);
+  return bfloat(std::rint(x/step)*step*scale);
+}
+
+// Reconstruct the old row-major W1 store from the completed partials,
+// then run nc_relu_quant<true> for all lanes before replaying the SIMD group.
+static void unfused(uint sg,float* y) {
+  peak=0;
+  for (uint l=0; l<32; ++l) {
+    const float* p=shared+sg*128+l;
+    y[l]=float(bfloat((p[0]+p[32])+(p[64]+p[96])));
+    float t=16.f*tanh(y[l]/16.f);
+    float h=max(0.f,float(bfloat(t)));
+    activated[l]=float(bfloat(h*h));
+    peak=max(peak,activated[l]);
+  }
+}
 static void barrier(float* part,uint rows,uint sg,uint n,uint k) {
-  static float shared[512];
   if (!replay && !k)
     for (uint r=0; r<rows; ++r)
       for (uint j=0; j<4; ++j) {
@@ -63,6 +100,7 @@ static void barrier(float* part,uint rows,uint sg,uint n,uint k) {
   std::copy_n(shared,rows*128,part);
 }
 #define threadgroup_barrier(flags) barrier(part,Rows,sg,n,k)
+#define thread
 #define device
 #define kernel
 #define threadgroup
@@ -72,6 +110,7 @@ static void barrier(float* part,uint rows,uint sg,uint n,uint k) {
 #undef threadgroup
 #undef kernel
 #undef device
+#undef thread
 #undef threadgroup_barrier
 
 // Independent mmpg WBITS=41 unpack, one logical (n,k) at a time.
@@ -110,6 +149,7 @@ static void check(NcMx4Args a) {
     std::vector<uint> list(off+count);
     std::vector<bfloat4> frag(((off+count+15)/16)*16*K/4);
     std::vector<float> y((off+count)*N,NAN);
+    std::vector<bfloat> packed(a.down ? 0 : ((off+count+15)/16)*16*N,bfloat(-1));
     for (uint i=0; i<count; ++i) {
       uint token=list[off+i]=count-1-i;
       uint src=a.down ? off+i : token;
@@ -121,16 +161,37 @@ static void check(NcMx4Args a) {
       for (uint nf=0; nf<N/32; ++nf)
         for (bool second:{false,true}) {
           replay=second;
-          for (uint sg=0; sg<4; ++sg)
+          for (uint sg=0; sg<4; ++sg) {
+            uint row=off+t*4+sg;
+            bool check_frag=!a.down && replay && row<off+count;
+            if (check_frag) unfused(sg,y.data()+row*N+nf*32);
             for (int l=31; l>=0; --l) {
               current=l;
               stage=0;
-              if (rows==1)
+              uint2 tg{nf,rows<=4 ? 1u : t};
+              auto wt=rows<=4 ? nullptr : tiles;
+              if (!a.down) {
+                if (rows==1)
+                  nc_mxfp4_moe_single_relu_frag(w.data(),s.data(),frag.data(),packed.data(),
+                                                slots,a,{nf,off},sg,l);
+                else
+                  nc_mxfp4_moe_mm_relu_frag(w.data(),s.data(),frag.data(),packed.data(),
+                                            slots,roff,rcnt,list.data(),wt,a,tg,sg,l);
+              } else if (rows==1)
                 nc_mxfp4_moe_single(w.data(),s.data(),frag.data(),y.data(),slots,a,{nf,off},sg,l);
               else nc_mxfp4_moe_mm(w.data(),s.data(),frag.data(),y.data(),slots,roff,rcnt,
-                              list.data(),rows<=4 ? nullptr : tiles,a,{nf,rows<=4 ? 1u : t},sg,l);
+                                    list.data(),wt,a,tg,sg,l);
             }
+            if (check_frag)
+              for (uint l=0; l<32; ++l)
+                assert(packed[frag_off(row,nf*32+l,N)].bits==quantize(activated[l],peak).bits);
+          }
         }
+    if (!a.down)
+      for (uint row=0; row<packed.size()/N; ++row)
+        if (row<off || row>=off+count)
+          for (uint col=0; col<N; ++col)
+            assert(packed[frag_off(row,col,N)].bits==bfloat(-1).bits);
     for (uint i=0; i<off*N; ++i) assert(std::isnan(y[i]));
     std::vector<float> result(count*N);
     for (uint i=0; i<count; ++i)
@@ -147,6 +208,13 @@ static void check(NcMx4Args a) {
     error=std::max(error,std::abs(batch[i]-(a.down?v:float(bfloat(v)))));
   }
   assert(rounded && error==0);
+  if (!a.down) {
+    // Include tiny and zero blocks alongside unsaturated tanh inputs.
+    for (uint i=0; i<s.size(); ++i)
+      s[i]=i%32==0 ? 0 : 100+rng()%17;
+    std::fill_n(s.begin()+2*stride,K,0);
+    run(4,15,4);
+  }
   // Stress rounding with widely varying exponents and every tail length.
   for (auto& v:s) v=100+rng()%48;
   batch=run(MAXM,13);
@@ -160,7 +228,7 @@ static void check(NcMx4Args a) {
     }
   float worst=0;
   for (uint count=1; count<MAXM; ++count) {
-    auto small=run(count,count==1?0:5);
+    auto small=run(count,count==1?0:5,max(count,5u));
     for (uint i=0; i<count*N; ++i) {
       assert(std::isfinite(small[i]) && std::isfinite(batch[i]));
       assert(std::bit_cast<uint>(small[i])==std::bit_cast<uint>(batch[i]));
@@ -170,9 +238,12 @@ static void check(NcMx4Args a) {
   printf("W%u N=%u K=%u unpack max_abs %.3e M=1..16 max_abs %.3e\n",
          a.down+1,N,K,error,worst);
   assert(worst==0);
+  if (!a.down) puts("Fused vs unfused expert MXFP8 fragments bit-identical");
 }
 
 int main() {
   check({EXPERT_H,LATENT,0,MAXM});
   check({LATENT,EXPERT_H,1,MAXM});
+  check({768,3072,0,MAXM});
+  check({3072,768,1,MAXM});
 }
