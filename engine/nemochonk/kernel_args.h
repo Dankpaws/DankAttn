@@ -18,6 +18,12 @@ struct NcBf16Args {
   NcUint N, K, M, logits;
 };
 
+// nc_mxfp8_mm(frag:bf16, w:uint4, scales:u8, y, args)
+// (N/16,ceil(M/4)) groups of 128. N and K are multiples of 32.
+struct NcMxArgs {
+  NcUint N, K, M;
+};
+
 // nc_embed_repeat(ids:u32, table:bf16, streams)  threads (3072,M)
 // nc_wide_read_rmsnorm(streams, read, norm, out)  M groups of 256
 // nc_wide_read_rmsnorm_frag(streams, read, norm, out, frag:bf16)  same grid
@@ -79,6 +85,7 @@ struct NcGdpArgs {
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(NcBf16Args) == 16);
+static_assert(sizeof(NcMxArgs) == 12);
 static_assert(sizeof(NcQuantArgs) == 8);
 static_assert(sizeof(NcPlanArgs) == 24);
 static_assert(sizeof(NcGdpArgs) == 12);
