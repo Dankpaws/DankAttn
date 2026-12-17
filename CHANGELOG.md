@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Qwen4 keeps a checkpoint at the end of each prompt, so a conversation that comes back without the previous reply's reasoning resumes there instead of prefilling again from the last prefill chunk boundary (up to 4,095 tokens on 64 GB+ Macs). At most two such checkpoints are kept per conversation (including their saved DFlash2 draft window when speculative decoding is active). A rewound request matches in-memory reuse of the same conversation rather than a cold run bit for bit.
+
 ## v2026.12.16
 
 - [Release notes](docs/rc1-release-notes.md) cover Thousand Minds, native tools, long conversations and client migration.

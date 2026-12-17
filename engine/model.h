@@ -77,7 +77,7 @@ struct BranchSlot {
   std::vector<uint32_t> history;  // only the PLE n-gram suffix is needed
 };
 
-struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of CKPT)
+struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of CKPT) or at a prompt end
   uint32_t pos = 0, conv_par = 0, ple_par = 0;
   id<MTLBuffer> blob = nil;               // per layer S, convh, plehist, then the last-row hidden
   id<MTLBuffer> df2_blob = nil;           // optional complete draft K/V ring

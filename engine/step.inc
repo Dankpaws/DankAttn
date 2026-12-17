@@ -2083,10 +2083,17 @@ void Model::save_ckpt() {
   for (size_t bp : branch_pts)
     if (c.pos <= bp && bp < size_t(c.pos) + CKPT) c.pinned = ++pin_tick;
   ckpts.push_back(c);
-  // keep the ckpt_keep newest (8), plus every ckpt_far (8192) tokens further back (~120 MB each)
+  // keep the ckpt_keep newest grid checkpoints (8), plus every ckpt_far (8192) tokens further back
+  // (~120 MB each, plus 10 MiB when a DFlash2 draft window is saved), plus the two newest prompt ends
+  // (off-grid, saved by generate)
+  std::vector<CkptPos> at;
+  at.reserve(ckpts.size());
+  for (auto& k : ckpts) at.push_back({k.pos, k.pinned});
+  const auto keep = ckpt_retain(at, CKPT, ckpt_keep, ckpt_far, 2);
   std::vector<Checkpoint> kept;
+  kept.reserve(ckpts.size());
   for (size_t i = 0; i < ckpts.size(); i++) {
-    if (i + ckpt_keep >= ckpts.size() || ckpts[i].pos % ckpt_far == 0 || ckpts[i].pinned) kept.push_back(ckpts[i]);
+    if (keep[i]) kept.push_back(ckpts[i]);
     else recycle_ckpt(ckpts[i]);
   }
   ckpts.swap(kept);
@@ -3327,6 +3334,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     x = suffix.back();
   } else {
     x = feed(suffix, spec, st);
+  }
+  // Checkpoint the end of the prompt. A client that sends the reply back without its reasoning diverges exactly
+  // here; without this checkpoint the next request rewinds to the last prefill chunk boundary (a multiple of MP)
+  // and prefills up to MP - 1 tokens again. With exact constrained sampling (xh && !xh->observe), pos ends one
+  // token short of the prompt end because the last token is verified separately as the masked anchor.
+  if (pos >= CKPT && pos % CKPT != 0 && ckpt_below(pos) != pos) {
+    assert(!spec || !has_df2 || dankattn::qwen_pf::ring_complete(pos, df2_ctx_pos, df2_valid_len, df2_window));
+    save_ckpt();
   }
   if (getenv("DANKATTN_PFT"))
     fprintf(stderr, "prefill: setup %.0f ms; %zu tokens, wall %.0f ms, GPU %.0f ms, host prep %.0f ms, encode %.0f ms\n",
