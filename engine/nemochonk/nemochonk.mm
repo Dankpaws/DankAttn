@@ -362,16 +362,25 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
         {mixed,g,beta,slot.state,gate,raw(p+"o_norm",O_GATE),f},a,7);
   } else {
     auto o=tmp("gdp_o");
-    if (use_mmp && read_base == write_base) {
-      static_assert(QKV % (4*32) == 0 && MAXM >= 3);
-      const auto conv_grid = grid(QKV/(4*32),(M+NC_CONV_TILE-1)/NC_CONV_TILE);
-      run("nc_gdp_conv_silu_pf",conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+    if (pf) {
+      static_assert(QKV % 128 == 0 && NC_CONV_TILE >= 3);
+      const auto conv_grid = grid(QKV/128+NC_CONV_TILE,(M+NC_CONV_TILE-1)/NC_CONV_TILE);
+      // Reuse mixed as BF16 scratch and g as [scale, beta0, beta1, beta2].
+      run("nc_gdp_conv_silu_gates_pf",conv_grid,32,
+          {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
+           raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},a,9);
+      run("nc_gdp_prefill_chunk",grid(GDP_HEADS,8),128,{mixed,g,slot.state,o},a,4);
     } else {
-      run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+      if (use_mmp && read_base == write_base) {
+        const auto conv_grid = grid(QKV/128,(M+NC_CONV_TILE-1)/NC_CONV_TILE);
+        run("nc_gdp_conv_silu_pf",conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+      } else {
+        run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+      }
+      run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
+          raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
+      run("nc_gdp_decode_step",grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
     }
-    run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
-        raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
-    run(pf?"nc_gdp_prefill_chunk":"nc_gdp_decode_step",grid(GDP_HEADS,pf?8:16),128,{mixed,g,beta,slot.state,o},a,5);
     run("nc_gdp_ogate_norm",grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp),4);
   }
   mm(p+"wo",16,D,O_GATE,f,y,use_mmp);

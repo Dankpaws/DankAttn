@@ -39,13 +39,13 @@ kernel void nc_gdp_conv_silu(device const float* raw [[buffer(0)]],
 
 constant uint NC_C4 = NC_CHANNELS / 4;
 
-kernel void nc_gdp_conv_silu_pf(device const float4* raw [[buffer(0)]],
-                                device const bfloat4* conv [[buffer(1)]],
-                                device float4* ring [[buffer(2)]],
-                                device float4* mixed [[buffer(3)]],
-                                constant NcGdpArgs& a [[buffer(4)]],
-                                uint2 p [[thread_position_in_grid]]) {
-  const uint c = p.x, base = p.y * NC_CONV_TILE;
+// Tile over time without re-reading the ring at tile boundaries.
+template<bool Normalize, typename T>
+static inline void nc_gdp_conv_tile(device const float4* raw, device const bfloat4* conv,
+                                    device float4* ring, device T* mixed,
+                                    constant NcGdpArgs& a, uint2 p, ushort lane) {
+  const uint base = p.y * NC_CONV_TILE;
+  const uint c = p.x * 32 + lane;
   const uint stop = min(base + uint(NC_CONV_TILE), a.M);
   device float4* history = ring + size_t(a.slot) * 3 * NC_C4 + c;
   // Only tile zero accesses the ring. Other tiles can run in any order
@@ -67,24 +67,77 @@ kernel void nc_gdp_conv_silu_pf(device const float4* raw [[buffer(0)]],
     const uint i = t * NC_C4 + c;
     const float4 x3 = float4(bfloat4(raw[i]));
     const float4 y = fma(x3, w[3], fma(x2, w[2], fma(x1, w[1], x0 * w[0])));
-    mixed[i] = float4(bfloat4(float4(silu(y.x), silu(y.y), silu(y.z), silu(y.w))));
+    bfloat4 x = bfloat4(float4(silu(y.x), silu(y.y), silu(y.z), silu(y.w)));
+    if (Normalize && p.x < NC_VBASE / 128) {
+      const float4 z = float4(x);
+      const float inv = rsqrt(simd_sum(dot(z, z)) + 1e-6f);
+      x = bfloat4(z * inv);
+    }
+    mixed[i] = T(x);
     x0 = x1;
     x1 = x2;
     x2 = x3;
   }
-  // M > MAXM >= 3. Tile zero can publish the entire next history
-  // directly from the projection without waiting for the last tile.
+  // Tile zero owns publication even when the source and destination alias.
+  // Short calls retain any unconsumed history in the sliding window.
   if (base == 0) {
     const uint end = a.pos + a.M;
-    for (uint j = 0; j < 3; ++j)
-      history[((end + j) % 3) * NC_C4] = float4(bfloat4(raw[(a.M - 3 + j) * NC_C4 + c]));
+    history = ring + size_t(a.dst) * 3 * NC_C4 + c;
+    if (stop == a.M) {
+      history[(end % 3) * NC_C4] = x0;
+      history[((end + 1) % 3) * NC_C4] = x1;
+      history[((end + 2) % 3) * NC_C4] = x2;
+    } else {
+      for (uint j = 0; j < 3; ++j)
+        history[((end + j) % 3) * NC_C4] = float4(bfloat4(raw[(a.M - 3 + j) * NC_C4 + c]));
+    }
   }
+}
+
+// Large non-prefill batches still use separate FP32 gate preparation.
+kernel void nc_gdp_conv_silu_pf(device const float4* raw [[buffer(0)]],
+                                device const bfloat4* conv [[buffer(1)]],
+                                device float4* ring [[buffer(2)]],
+                                device float4* mixed [[buffer(3)]],
+                                constant NcGdpArgs& a [[buffer(4)]],
+                                uint2 p [[threadgroup_position_in_grid]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+  nc_gdp_conv_tile<false>(raw, conv, ring, mixed, a, p, lane);
 }
 
 // log(1+u) with correction for the rounding of 1+u in the negative tail.
 static inline float nc_softplus(float x) {
   const float u = exp(-abs(x)), v = 1.0f + u;
   return max(x, 0.0f) + (v == 1.0f ? u : log(v) * (u / (v - 1.0f)));
+}
+
+// One SIMD group per 128 channels, plus one per token for the gates.
+// Q/K and V are already BF16 at their last rounding boundary.
+kernel void nc_gdp_conv_silu_gates_pf(
+    device const float4* raw [[buffer(0)]],
+    device const bfloat4* conv [[buffer(1)]],
+    device float4* ring [[buffer(2)]],
+    device bfloat4* mixed [[buffer(3)]],
+    device const float* decay [[buffer(4)]],
+    device const float* beta_logits [[buffer(5)]],
+    device const float* a_log [[buffer(6)]],
+    device const float* dt_bias [[buffer(7)]],
+    device float4* gates [[buffer(8)]],
+    constant NcGdpArgs& a [[buffer(9)]],
+    uint2 p [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  const uint base = p.y * NC_CONV_TILE;
+  if (p.x >= NC_C4 / 32) {
+    const uint t = base + (p.x - NC_C4 / 32);
+    if (t < a.M && lane < 24) {
+      const uint i = t * 24 + lane;
+      const float g = -exp(a_log[lane]) * nc_softplus(decay[i] + dt_bias[lane]);
+      gates[i] = float4(exp(g), sigm(beta_logits[i * 3]),
+                        sigm(beta_logits[i * 3 + 1]), sigm(beta_logits[i * 3 + 2]));
+    }
+    return;
+  }
+  nc_gdp_conv_tile<true>(raw, conv, ring, mixed, a, p, lane);
 }
 
 // Each SIMD group covers one complete 128-channel Q, K or V block.
@@ -256,55 +309,51 @@ kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
   }
 }
 
-// Each SG updates two adjacent value rows in registers. Both use the
-// same gates and FP32 K/Q tile, with independent reductions in row order.
-kernel void nc_gdp_prefill_chunk(device const float* mixed [[buffer(0)]],
-                                 device const float* g [[buffer(1)]],
-                                 device const float* beta [[buffer(2)]],
-                                 device float* state [[buffer(3)]],
-                                 device float* out [[buffer(4)]],
-                                 constant NcGdpArgs& a [[buffer(5)]],
+// Each SG updates two adjacent value rows in registers. A single 8 KiB
+// tile shares the rounded keys and queries. Widen before all arithmetic.
+kernel void nc_gdp_prefill_chunk(device const bfloat4* mixed [[buffer(0)]],
+                                 device const float4* gates [[buffer(1)]],
+                                 device float* state [[buffer(2)]],
+                                 device float2* out [[buffer(3)]],
+                                 constant NcGdpArgs& a [[buffer(4)]],
                                  uint2 p [[threadgroup_position_in_grid]],
                                  ushort sg [[simdgroup_index_in_threadgroup]],
                                  ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float4 vectors[8][4][32];  // K0, K1, K2, Q
+  threadgroup bfloat4 vectors[8][4][32];  // K0, K1, K2, Q
   const uint h = p.x, v = p.y * 8 + sg * 2;
   const uint i4 = (h * 64 + v) * 32 + lane;
   device float4* rows = (device float4*)state + i4;
   float4 s0 = rows[a.slot * 24 * 64 * 32];
   float4 s1 = rows[a.slot * 24 * 64 * 32 + 32];
-  const uint offset = sg == 3 ? h * 128 : 3072 + (h * 3 + sg) * 128;
+  const uint offset = (sg == 3 ? h : 24 + h * 3 + sg) * 32 + lane;
+  device const bfloat2* values = (device const bfloat2*)mixed + NC_VBASE / 2 + h * 96 + v / 2;
   for (uint base = 0; base < a.M; base += 8) {
     const uint n = min(8u, a.M - base);
-    for (uint r = 0; r < n; ++r) {
-      device const float* x = mixed + (base + r) * NC_CHANNELS;
-      vectors[r][sg][lane] = ((device const float4*)(x + offset))[lane];
-    }
+    for (uint r = 0; r < n; ++r)
+      vectors[r][sg][lane] = mixed[(base + r) * NC_C4 + offset];
     float2 value = float2(0);
-    float b = 0, decay = 0;
-    if (lane < n * 3) {
-      const uint t = base + lane / 3, j = lane % 3;
-      value = ((device const float2*)(mixed + t * NC_CHANNELS + NC_VBASE + (h * 3 + j) * 64))[v / 2];
-      b = beta[(t * 24 + h) * 3 + j];
-    }
-    if (lane < n) decay = exp(g[(base + lane) * 24 + h]);
+    if (lane < n * 3)
+      value = float2(values[(base + lane / 3) * (NC_CHANNELS / 2) + (lane % 3) * 32]);
+    float4 gate = float4(0);
+    if (lane < n) gate = gates[(base + lane) * 24 + h];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r = 0; r < n; ++r) {
-      const float scale = simd_shuffle(decay, ushort(r));
-      s0 *= scale;
-      s1 *= scale;
+      const float4 params = simd_shuffle(gate, ushort(r));
+      s0 *= params.x;
+      s1 *= params.x;
+      #pragma unroll
       for (uint j = 0; j < 3; ++j) {
         const ushort src = ushort(3 * r + j);
-        const float4 key = vectors[r][j][lane];
+        const float4 key = float4(vectors[r][j][lane]);
         const float2 val = simd_shuffle(value, src);
-        const float gain = simd_shuffle(b, src);
+        const float gain = params[j + 1];
         nc_delta(s0, key, val.x, gain);
         nc_delta(s1, key, val.y, gain);
       }
-      const float4 q = vectors[r][3][lane];
-      device float* y = out + ((base + r) * 24 + h) * 64 + v;
-      nc_readout(s0, q, y, lane);
-      nc_readout(s1, q, y + 1, lane);
+      const float4 q = float4(vectors[r][3][lane]);
+      const float y0 = simd_sum(dot(s0, q)) * 0.08838834764831845f;
+      const float y1 = simd_sum(dot(s1, q)) * 0.08838834764831845f;
+      if (!lane) out[((base + r) * 24 + h) * 32 + v / 2] = float2(y0, y1);
     }
     // No SG may start loading the next tile while peers still consume Q.
     threadgroup_barrier(mem_flags::mem_threadgroup);
