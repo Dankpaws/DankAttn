@@ -142,6 +142,8 @@ class Q4Masker:
             else:
                 self.jsafe_ids.append(tid)
         self.gcache: dict = {}
+        self._q4free_base_set: frozenset[int] | None = None
+        self._q4free_extras: list[tuple] = []
         # second level: first char -> second char -> [(id, text)], so one test rejects a whole group
         self.by_two: dict[str, dict[str, list[tuple[int, str]]]] = {}
         for ch, items in self.by_first.items():
@@ -223,19 +225,36 @@ class Q4Masker:
             return list(eos_ids)
         if hasattr(dfa, "allowed"):
             if dfa.mode == "free":
-                key = ("q4free", eos_ids)
+                base = self.gcache.get(("q4free",))
+                if base is None:
+                    base = self.gcache[("q4free",)] = _MaskIds(self.text_ids + [self.marker_ids[CALL_OPEN]])
+                    self._q4free_base_set = frozenset(base)
+                elif self._q4free_base_set is None:
+                    self._q4free_base_set = frozenset(base)
+                if not eos_ids:
+                    return base
+                canon_eos = tuple(dict.fromkeys(eos_ids))
+                extra = tuple(e for e in canon_eos if e not in self._q4free_base_set)
+                if not extra:
+                    return base
+                key = ("q4free", extra)
                 out = self.gcache.get(key)
-                if out is None:
-                    base = self.gcache.get(("q4free",))
-                    if base is None:
-                        base = self.gcache[("q4free",)] = _MaskIds(self.text_ids + [self.marker_ids[CALL_OPEN]])
-                    if eos_ids:
-                        base_set = set(base)
-                        extra = [e for e in eos_ids if e not in base_set]
-                        out = _MaskIds(base + extra) if extra else base
-                    else:
-                        out = base
+                if out is not None:
+                    return out
+                if cache is not None:
+                    out = cache.get(key)
+                    if out is not None:
+                        return out
+                out = _MaskIds(base + list(extra))
+                # Cap process-global free-text variants so varying per-request stop tokens
+                # cannot retain unbounded multi-MiB masks across the server's lifetime.
+                if len(self._q4free_extras) < 8:
+                    self._q4free_extras.append(key)
                     self.gcache[key] = out
+                elif cache is not None:
+                    if len(cache) >= 512:
+                        cache.clear()
+                    cache[key] = out
                 return out
             if cache is not None:
                 ekey = ("q4eos", dfa.cache_key(), eos_ids)

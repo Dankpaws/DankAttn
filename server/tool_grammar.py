@@ -10,14 +10,14 @@ from json_schema_dfa import JsonSchemaDFA
 
 
 def wants_tool_grammar(eff_tools: list[dict] | None, tc_mode: str) -> bool:
-    """True when tool_choice requires a tool call ('required' or 'named')."""
-    if not eff_tools or tc_mode not in ("required", "named"):
+    """True when tool_choice requires a tool call ('required', 'named', or 'function')."""
+    if not eff_tools or tc_mode not in ("required", "named", "function"):
         return False
     return True
 
 
 def _selected_tools(eff_tools: list[dict], tc_mode: str, tc_name: str | None) -> list[dict]:
-    if tc_mode == "named" and tc_name:
+    if tc_mode in ("named", "function") and tc_name:
         picked = [t for t in eff_tools if (t.get("function") or {}).get("name") == tc_name]
         if not picked:
             raise ValueError(f"tool_choice names unknown tool {tc_name!r}")
@@ -212,10 +212,20 @@ class Hy4ToolGrammar:
         c._dead = self._dead
         return c
 
+    def _val_close_prefix_len(self) -> int:
+        """Length of the longest suffix of _buf that is a proper prefix of VAL_CLOSE (0..len(VAL_CLOSE)-1)."""
+        vc = self.VAL_CLOSE
+        lim = min(len(self._buf), len(vc) - 1)
+        for k in range(lim, 0, -1):
+            if self._buf.endswith(vc[:k]):
+                return k
+        return 0
+
     def cache_key(self) -> tuple:
         if self._dead:
             return ("h4tool_dead",)
-        return ("h4tool", self._phase, self._idx, self._buf, self._tool, self._key, self._seen, self._calls)
+        buf_key = self._val_close_prefix_len() if self._phase == "val" else self._buf
+        return ("h4tool", self._phase, self._idx, buf_key, self._tool, self._key, self._seen, self._calls)
 
     def is_complete(self) -> bool:
         return (not self._dead) and self._phase == "done" and self._calls >= 1
@@ -358,6 +368,8 @@ class Hy4ToolGrammar:
                 self._buf = ""
                 self._phase = "arg_or_close"
                 self._idx = 0
+            elif len(self._buf) > len(self.VAL_CLOSE) * 2:
+                self._buf = self._buf[-len(self.VAL_CLOSE):]
             return True
         self._dead = True
         return False

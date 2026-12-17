@@ -74,8 +74,10 @@ class SamLookup {
         st[q].link = st[cur].link = clone;
       }
     }
-    // Propagate freshest endpos (preserving prev_endpos) up the suffix link chain
-    for (int32_t u = st[cur].link; u > 0 && st[u].endpos < pos; u = st[u].link) {
+    // Propagate freshest endpos (preserving prev_endpos) up the suffix link chain,
+    // bounded to 64 steps (matching find()'s max window) to prevent O(n^2) stalls on repetitive prompts.
+    uint32_t steps = 0u;
+    for (int32_t u = st[cur].link; u > 0 && st[u].endpos < pos && steps < 64u; u = st[u].link, steps++) {
       st[u].prev_endpos = st[u].endpos;
       st[u].endpos = pos;
     }

@@ -56,6 +56,8 @@ static uint32_t feed(hy4::Model& m, const std::vector<uint32_t>& toks, uint32_t&
 // token); a request whose prompt continues a file's history restores it and prefills only the rest.
 // HY4_PCACHE=<dir> (default <tree>/pcache, 0 = off), HY4_PCACHE_GB (LRU budget, default 40), HY4_PCACHE_FREE_GB
 // (the disk keeps at least this much free, default 15: the Mac had 21 GiB free on 2026-11-19).
+static std::vector<std::vector<std::pair<uint32_t, uint64_t>>>& slot_imgs();
+
 struct PrefixCache : dankattn::pcache::AsyncCache {
   static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
   hy4::Model::PrefixLoad load_res;
@@ -81,6 +83,7 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
         [this, &m](const std::string& p) { m.load_prefix_into(0, p, load_res); },
         [this, &m](double* ms) -> uint32_t {
           if (ms) *ms = load_res.ms;
+          if (!slot_imgs().empty()) slot_imgs()[0].clear();
           return m.apply_prefix_load(0, std::move(load_res));
         });
   }
@@ -88,12 +91,17 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
   uint32_t finish_load(hy4::Model& m) {
     return AsyncCache::finish_load([this, &m](double* ms) -> uint32_t {
       if (ms) *ms = load_res.ms;
+      if (!slot_imgs().empty()) slot_imgs()[0].clear();
       return m.apply_prefix_load(0, std::move(load_res));
     });
   }
 
   bool save(hy4::Model& m, const std::string& protect = "", bool async = false) {
     if (!on) return false;
+    // Exclude multimodal prefixes until the SSD cache format carries image fingerprints & MRoPE state.
+    if (!slot_imgs().empty() && !slot_imgs()[0].empty()) return false;
+    // Fence any cancelled async prefill writes before exposing slot 0 buffers to the SSD snapshot writer.
+    if (m.mtl4.enabled) m.mtl4.wait_pending();
     auto snap = std::make_shared<hy4::Model::PrefixSnap>(m.snapshot_prefix(0));
     if (snap->pos < PC_MIN) return false;
     const size_t need = size_t(snap->pos) * 8600 + (size_t(140) << 20);
@@ -141,7 +149,7 @@ static std::vector<std::vector<std::pair<uint32_t, uint64_t>>>& slot_imgs() {
   return s;
 }
 
-static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
+static bool emit_tok(hy4::Model& m, Active& a, uint32_t t, uint32_t pending_feed = 0u) {
   put(a.q->rid, t);
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
@@ -149,7 +157,7 @@ static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
   if (a.guard.push(t, hy4::cfg().loop_guard)) { a.looped = true; a.length = true; return true; }
   const uint32_t spos = (a.slot == m.cur_slot) ? m.pos : m.slots_[a.slot].pos;
   const uint32_t scap = (a.slot == m.cur_slot) ? m.cap : m.slots_[a.slot].cap;
-  if (a.n >= a.q->max_new || spos + 1 >= scap) { a.length = true; return true; }
+  if (a.n >= a.q->max_new || spos + pending_feed + 1u >= scap) { a.length = true; return true; }
   return a.q->cancel.load();
 }
 
@@ -205,6 +213,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
   auto& in = inbox_state();
   for (;;) {
     ReqP q;
+    std::vector<uint32_t> cancelled_rids;
     {
       std::lock_guard<std::mutex> g(in.mu);
       if (in.queue.empty()) return;
@@ -213,8 +222,10 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
       for (auto it = in.queue.begin(); it != in.queue.end();) {
         ReqP cand = *it;
         if (cand->cancel.load()) {
+          cancelled_rids.push_back(cand->rid);
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -223,13 +234,15 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
                            std::to_string(m.slots_.size()) + " lanes");
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
-        if ((cand->flags & 32) && !cand->imgs.empty() && !m.has_vision) {
+        if ((cand->flags & 32) && (cand->has_images || !cand->imgs.empty()) && !m.has_vision) {
           error(cand->rid, "hy4: pack has no vision tower");
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -237,6 +250,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
           error(cand->rid, "empty prompt");
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -244,6 +258,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
           error(cand->rid, why);
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -252,6 +267,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
                                std::to_string(m.slots_[0].cap));
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -263,15 +279,19 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
         }
         ++it;
       }
-      if (!found) return;
+      if (!found && cancelled_rids.empty()) return;
     }
+    for (uint32_t crid : cancelled_rids) {
+      dankattn::proto::send_end(crid, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f, 0.0f);
+    }
+    if (!q) return;
     const int sl = pick_free_slot(m, *q, slot_busy);
     if (sl < 0) {
       in.push_front(q);
       return;
     }
     PrefixCache& pc = pcache();
-    if (sl == 0 && pc.on) {
+    if (sl == 0 && pc.on && q->imgs.empty() && !q->has_images) {
       m.use_slot(0);
       const uint32_t c0 = m.resumable(q->ids);
       uint32_t keep = 0;
@@ -351,8 +371,10 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
   const uint32_t tok_in = a.b;
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
   const uint32_t cmax = std::min(sp.emax, room);
-  auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
+  uint32_t ff_pending = 0u;
+  auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t, ++ff_pending); };
   auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
+    ff_pending = 0u;
     uint32_t sx = 0, ss = 0;
     a.b = feed(m, ftoks, sx, ss, nullptr, &a.q->cancel);
     const size_t r = (ftoks.size() > hy4::MAXM) ? 0u : (ftoks.size() - 1u);
@@ -422,7 +444,8 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
         return dankattn::sched::sample_rows_exact_gpu(
             *a.q, gpu_sampler(), m.C, m.logits, 0u, m.lm_head.N, m.vocab, n_rows, allows,
             m.default_min_p, pos0, out_rows, &m.mtl4);
-      });
+      },
+      m.vocab);
   return res.stopped;
 }
 

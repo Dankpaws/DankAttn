@@ -115,7 +115,7 @@ DEFAULT_SPECS = [
 
 
 class ModelRouter:
-    def __init__(self, models: list[dict], python_bin: str, idle_unload_s: float = 0.0):
+    def __init__(self, models: list[dict], python_bin: str, idle_unload_s: float = 0.0, api_key: str = ""):
         self.models: dict[str, dict] = {}
         self.alias_map: dict[str, str] = {}
         for m in models:
@@ -125,7 +125,9 @@ class ModelRouter:
                 self.alias_map[a] = m["id"]
         self.python_bin = python_bin
         self.idle_unload_s = idle_unload_s
+        self.api_key = api_key
         self.active_id: str | None = None
+        self.active_backend_key: str = ""
         self.proc: subprocess.Popen | None = None
         self.inflight = 0
         self.switch_lock = asyncio.Lock()
@@ -144,6 +146,7 @@ class ModelRouter:
         proc = self.proc
         self.proc = None
         self.active_id = None
+        self.active_backend_key = ""
         if proc is None:
             return
         try:
@@ -189,8 +192,12 @@ class ModelRouter:
             ]
             if self.idle_unload_s > 0:
                 cmd += ["--idle-unload", str(self.idle_unload_s)]
-            self.proc = subprocess.Popen(cmd, env={**spec.get("env", {}), **os.environ})  # the caller's env wins
+            env = {**spec.get("env", {}), **os.environ}  # the caller's env wins
+            if self.api_key and not env.get("DANKATTN_API_KEY"):
+                env["DANKATTN_API_KEY"] = self.api_key
+            self.proc = subprocess.Popen(cmd, env=env)
             self.active_id = spec["id"]
+            self.active_backend_key = env.get("DANKATTN_API_KEY", "")
             ok = await asyncio.to_thread(self._wait_ready_sync, spec["port"])
             if not ok:
                 await asyncio.to_thread(self._stop_active_sync)
@@ -263,7 +270,7 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
 
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
-        backend_key = os.environ.get("DANKATTN_API_KEY", "") or api_key
+        backend_key = router.active_backend_key or os.environ.get("DANKATTN_API_KEY", "") or api_key
         if backend_key:
             headers["Authorization"] = f"Bearer {backend_key}"
         req = urllib.request.Request(
@@ -359,7 +366,7 @@ def main():
     args = ap.parse_args()
 
     models = discover_models(os.path.expanduser(args.models_dir), args.config)
-    router = ModelRouter(models, sys.executable, idle_unload_s=args.idle_unload)
+    router = ModelRouter(models, sys.executable, idle_unload_s=args.idle_unload, api_key=args.api_key)
     app = build_app(router, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 

@@ -352,6 +352,8 @@ RESP_TREE_FRONTIER = 0xFFFFFFF6
 RESP_TREE_LEAF = 0xFFFFFFF5
 RESP_TREE_STATS = 0xFFFFFFF4
 MAX_MINDS_SEEDS = 4096
+MAX_IDS = 4 << 20
+MAX_STOPS = 4096
 MAX_MASK_IDS = 1 << 20
 MAX_OPBM_BYTES = 256 << 20
 _MINDS_PRUNE_MODES = ("multiplicity", "logprob", "mean_logprob")
@@ -360,6 +362,10 @@ _TREE_STATS_V2 = struct.Struct("<ffII")
 
 
 def _opus_base(rid, ids, max_new, flags, stops, temp, top_p, top_k, seed):
+    if len(ids) > MAX_IDS:
+        raise ValueError(f"prompt length {len(ids)} exceeds protocol limit {MAX_IDS}")
+    if len(stops) > MAX_STOPS:
+        raise ValueError(f"stop list length {len(stops)} exceeds protocol limit {MAX_STOPS}")
     req = struct.pack("<III", 0x5355504F, rid, len(ids)) + struct.pack(f"<{len(ids)}I", *ids)
     req += struct.pack("<III", max_new, flags, len(stops)) + struct.pack(f"<{len(stops)}I", *stops)
     return req + struct.pack("<ffIQ", temp, top_p, top_k, seed)
@@ -745,8 +751,15 @@ class EngineProc:
                   f"(prompt {len(rec['ids'])}, remaining {rec['max_new'] - len(gen)})", file=sys.stderr, flush=True)
             try:
                 with self.write_lock:
-                    self.engine.stdin.write(pkt)
-                    self.engine.stdin.flush()
+                    with self.streams_lock:
+                        if rid not in self.reqs or rid not in self.streams:
+                            continue
+                    eng = self.engine
+                    stdin = eng.stdin if eng is not None else None
+                    if stdin is None:
+                        raise OSError("engine stdin closed")
+                    stdin.write(pkt)
+                    stdin.flush()
             except Exception:
                 with self.streams_lock:
                     self._release_foreground_locked(rid)
@@ -1070,10 +1083,14 @@ class EngineProc:
         payload = pack_u32_ids(allowed_ids) if n else b""
         try:
             with self.write_lock:
-                self.engine.stdin.write(hdr)
+                eng = self.engine
+                stdin = eng.stdin if eng is not None else None
+                if stdin is None:
+                    return
+                stdin.write(hdr)
                 if payload:
-                    self.engine.stdin.write(payload)
-                self.engine.stdin.flush()
+                    stdin.write(payload)
+                stdin.flush()
         except (OSError, ValueError):
             pass
 
@@ -1085,8 +1102,12 @@ class EngineProc:
         pkt = struct.pack("<III", 0x4646504F, rid, n) + struct.pack(f"<{n}I", *tok_ids)
         try:
             with self.write_lock:
-                self.engine.stdin.write(pkt)
-                self.engine.stdin.flush()
+                eng = self.engine
+                stdin = eng.stdin if eng is not None else None
+                if stdin is None:
+                    return
+                stdin.write(pkt)
+                stdin.flush()
         except (OSError, ValueError):
             pass
 
@@ -1101,10 +1122,14 @@ class EngineProc:
                 chunks.append(pack_u32_ids(m))
         try:
             with self.write_lock:
-                self.engine.stdin.write(hdr)
+                eng = self.engine
+                stdin = eng.stdin if eng is not None else None
+                if stdin is None:
+                    return
+                stdin.write(hdr)
                 for c in chunks:
-                    self.engine.stdin.write(c)
-                self.engine.stdin.flush()
+                    stdin.write(c)
+                stdin.flush()
         except (OSError, ValueError):
             pass
 
@@ -1129,6 +1154,8 @@ class EngineProc:
                 cb = self.streams.pop(rid)
                 rec = self.reqs.pop(rid)
             else:
+                # Disqualify from automatic resume if the engine crashes before END/ERR arrives.
+                self.reqs.pop(rid, None)
                 cb = None
         if cb is not None:
             cb(self._resumed_stats(rec, dict(reused=0, prompt=0, generated=0, rounds=0, accepted=0,
@@ -1678,6 +1705,8 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             return bad_request("prompt must be a non-empty string or token-ID list")
         if not ids:
             return bad_request("empty prompt")
+        if len(ids) > MAX_IDS:
+            return bad_request(f"prompt length {len(ids)} exceeds protocol limit {MAX_IDS}")
         if prompt_text is None and not all(0 <= x < vocab_n for x in ids):
             return bad_request(f"prompt token IDs must be integers in [0, {vocab_n})")
         try:
@@ -1747,7 +1776,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             for eid, _ in lanes:
                 eng.cancel(eid)
             return unavailable(str(e))
-        except struct.error as e:
+        except (struct.error, ValueError) as e:
             for eid, _ in lanes:
                 eng.cancel(eid)
             return bad_request(f"request does not fit the engine protocol: {e}")

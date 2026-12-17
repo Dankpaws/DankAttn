@@ -59,18 +59,24 @@ struct GpuSampler {
     const uint32_t words = (vocab + 31u) / 32u;
     const uint32_t req_words = need_mask ? (words * rows) : std::max(words, 64u);
     bool alloc = false;
+    std::vector<id<MTLBuffer>> old_bufs;
     if (!mask_buf || req_words > cap_words) {
-      cap_words = std::max(req_words, 64u);
+      if (mask_buf) old_bufs.push_back(mask_buf);
+      const uint32_t grow_words = need_mask ? std::max(req_words, words * std::max(rows, 16u)) : req_words;
+      cap_words = std::max({grow_words, cap_words * 2u, 64u});
       mask_buf = C.buf(size_t(cap_words) * 4u);
       alloc = true;
     }
     if (!out_buf || !args_buf || rows > cap_rows) {
-      cap_rows = std::max(rows, 16u);
+      if (out_buf) old_bufs.push_back(out_buf);
+      if (args_buf) old_bufs.push_back(args_buf);
+      cap_rows = std::max({rows, cap_rows * 2u, 16u});
       out_buf = C.buf(size_t(cap_rows) * sizeof(Out));
       args_buf = C.buf(size_t(cap_rows) * sizeof(Args));
       alloc = true;
     }
     if (mtl4 && mtl4->enabled && (alloc || reg_mtl4 != mtl4)) {
+      if (reg_mtl4 == mtl4 && !old_bufs.empty()) mtl4->remove_buffers(old_bufs);
       mtl4->add_buffers({mask_buf, out_buf, args_buf});
       reg_mtl4 = mtl4;
     }

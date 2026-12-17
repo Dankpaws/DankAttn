@@ -618,7 +618,21 @@ kernel void attn_rows(device const float* q [[buffer(0)]], device const float* g
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
   const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
+#ifdef ATTN_TILE_SPLITS
+  // Partition in complete 32-key tensor tiles (TT) across S splits so boundary lengths like
+  // 2049 keys schedule 65 tiles instead of 95 (+46% wasted tiles), while staying identical for
+  // multiples of 32*S (e.g. 2048). Since nsplits guarantees S <= ceil(ntok / 32), every split
+  // gets at least one full tile and only the final split can have a masked tail.
+  const uint ntiles = (ntok + TT - 1u) / TT;
+  const uint base_t = ntiles / S;
+  const uint rem_t = ntiles - base_t * S;
+  const uint t0 = sp * base_t + min(sp, rem_t);
+  const uint t1 = t0 + base_t + (sp < rem_t ? 1u : 0u);
+  const uint j_begin = min(ntok, t0 * TT);
+  const uint j_end = min(ntok, t1 * TT);
+#else
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
+#endif
   const float scale = rsqrt(float(a.hd));
   float qv[8];
   for (int i = 0; i < 8; i++) qv[i] = q[(row * a.nh + h) * a.hd + lane * 8 + i];
@@ -687,7 +701,21 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
   const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
+#ifdef ATTN_TILE_SPLITS
+  // Partition in complete 32-key tensor tiles (TT) across S splits so boundary lengths like
+  // 2049 keys schedule 65 tiles instead of 95 (+46% wasted tiles), while staying identical for
+  // multiples of 32*S (e.g. 2048). Since nsplits guarantees S <= ceil(ntok / 32), every split
+  // gets at least one full tile and only the final split can have a masked tail.
+  const uint ntiles = (ntok + TT - 1u) / TT;
+  const uint base_t = ntiles / S;
+  const uint rem_t = ntiles - base_t * S;
+  const uint t0 = sp * base_t + min(sp, rem_t);
+  const uint t1 = t0 + base_t + (sp < rem_t ? 1u : 0u);
+  const uint j_begin = min(ntok, t0 * TT);
+  const uint j_end = min(ntok, t1 * TT);
+#else
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
+#endif
   const float scale = rsqrt(float(HD));
   auto tokof = [&](uint j) -> uint {
     if (all) return j;

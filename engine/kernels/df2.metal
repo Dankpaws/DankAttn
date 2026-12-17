@@ -990,18 +990,24 @@ kernel void df2_select(
   const float inv_cap = (a.softcap > 0.0f) ? (1.0f / a.softcap) : 0.0f;
   for (uint p = 0u; p < a.gamma; p++) {
     const uint pt = prev_tok;
-    device const bfloat4* pr = (device const bfloat4*)(pred_cb + size_t(pt) * 256u + d0);
-    device const float4* hs = (device const float4*)(h_sel + size_t(p) * 256u + d0);
-    const float4 ph0 = float4(pr[0]) * hs[0];
-    const float4 ph1 = float4(pr[1]) * hs[1];
+    float4 ph0 = float4(0.0f), ph1 = float4(0.0f);
+    if (pt != 0xffffffffu) {
+      device const bfloat4* pr = (device const bfloat4*)(pred_cb + size_t(pt) * 256u + d0);
+      device const float4* hs = (device const float4*)(h_sel + size_t(p) * 256u + d0);
+      ph0 = float4(pr[0]) * hs[0];
+      ph1 = float4(pr[1]) * hs[1];
+    }
     for (uint it = 0u; it < 2u; it++) {
       const uint k = sg + it * 8u;
       const uint cid = cand_ids[size_t(p) * 16u + k];
-      device const bfloat4* sr = (device const bfloat4*)(succ_cb + size_t(cid) * 256u + d0);
-      const float prod = simd_sum(dot(ph0, float4(sr[0])) + dot(ph1, float4(sr[1])));
+      float prod = 0.0f;
+      if (cid != 0xffffffffu) {
+        device const bfloat4* sr = (device const bfloat4*)(succ_cb + size_t(cid) * 256u + d0);
+        prod = simd_sum(dot(ph0, float4(sr[0])) + dot(ph1, float4(sr[1])));
+      }
       if (lane == 0u) {
-        float sc = unary[size_t(p) * 16u + k] + prod;
-        if (a.softcap > 0.0f) sc = tanh(sc * inv_cap) * a.softcap;
+        float sc = (cid == 0xffffffffu) ? -INFINITY : (unary[size_t(p) * 16u + k] + prod);
+        if (cid != 0xffffffffu && a.softcap > 0.0f) sc = tanh(sc * inv_cap) * a.softcap;
         scores[k] = sc;
       }
     }

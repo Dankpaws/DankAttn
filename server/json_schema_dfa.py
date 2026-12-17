@@ -258,6 +258,7 @@ class JsonSchemaDFA:
         self.mode: str = "value"  # "value"|"string"|"str_esc"|"str_u1".."str_u4"|"num_sign"|"num_zero"|"num_int"|"num_dot"|"num_frac"|"num_e"|"num_esign"|"num_exp"|"lit"|"done"
         self.cur_schema: dict = self.schema
         self.str_buf: str = ""
+        self.str_u_hex: str = ""
         self.str_is_key: bool = False
         self.lit_target: str = ""
         self.lit_pos: int = 0
@@ -298,6 +299,7 @@ class JsonSchemaDFA:
             id(self.cur_schema),
             self.str_is_key,
             self.str_buf if need_str_buf else "",
+            self.str_u_hex if need_str_buf else "",
             self.lit_target,
             self.lit_pos,
             self.num_is_int,
@@ -312,6 +314,7 @@ class JsonSchemaDFA:
         c.mode = self.mode
         c.cur_schema = self.cur_schema
         c.str_buf = self.str_buf
+        c.str_u_hex = self.str_u_hex
         c.str_is_key = self.str_is_key
         c.lit_target = self.lit_target
         c.lit_pos = self.lit_pos
@@ -416,7 +419,18 @@ class JsonSchemaDFA:
             if ch not in _ESCAPES:
                 self.dead = True
                 return False
-            self.mode = "str_u1" if ch == "u" else "string"
+            if ch == "u":
+                self.str_u_hex = ""
+                self.mode = "str_u1"
+                return True
+            if self.str_is_key:
+                _ESC_CHAR = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+                self.str_buf += _ESC_CHAR[ch]
+                top = self.stack[-1]
+                if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=False):
+                    self.dead = True
+                    return False
+            self.mode = "string"
             return True
 
         if self.mode.startswith("str_u"):
@@ -424,7 +438,23 @@ class JsonSchemaDFA:
                 self.dead = True
                 return False
             step = int(self.mode[-1])
-            self.mode = "string" if step == 4 else f"str_u{step + 1}"
+            if self.str_is_key:
+                self.str_u_hex += ch
+            if step == 4:
+                if self.str_is_key:
+                    cp = int(self.str_u_hex, 16)
+                    self.str_u_hex = ""
+                    if 0xD800 <= cp <= 0xDFFF:
+                        self.dead = True
+                        return False
+                    self.str_buf += chr(cp)
+                    top = self.stack[-1]
+                    if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=False):
+                        self.dead = True
+                        return False
+                self.mode = "string"
+            else:
+                self.mode = f"str_u{step + 1}"
             return True
 
         if self.mode == "lit":
@@ -722,10 +752,13 @@ class VocabMasker:
             if cached is not None:
                 return cached
         out: list[int] = _MaskIds()
+        eos_set = set(eos_ids) if eos_ids else None
         for ch, items in self.by_first.items():
             if not dfa.accepts_token(ch):
                 continue
             for tid, s in items:
+                if eos_set and tid in eos_set:
+                    continue
                 if len(s) == 1 or dfa.accepts_token(s):
                     out.append(tid)
         if cache is not None:

@@ -71,11 +71,13 @@ kernel void qvit_qkv_rope(device float* y [[buffer(0)]], device const float* b [
   };
   if (x >= 2u * npair) {
     const uint c = x - 2u * npair;
-    yr[2u * a.H + c] += b[2u * a.H + c];
+    const float val = yr[2u * a.H + c] + b[2u * a.H + c];
     if (a.pack) {
       const uint head = c / a.hd, d = c % a.hd;
-      P(2, head, d) = bfloat(yr[2u * a.H + c]);
+      P(2, head, d) = bfloat(val);
       if (d < QVIT_HDP - a.hd) P(2, head, a.hd + d) = bfloat(0.0f);
+    } else {
+      yr[2u * a.H + c] = val;
     }
     return;
   }
@@ -89,12 +91,15 @@ kernel void qvit_qkv_rope(device float* y [[buffer(0)]], device const float* b [
   const float inv = precise::pow(a.theta, -float(2u * (j % quarter)) / float(half_));
   const float ang = p * inv;
   const float cs = precise::cos(ang), sn = precise::sin(ang);
-  yr[i0] = v0 * cs - v1 * sn;
-  yr[i1] = v1 * cs + v0 * sn;
+  const float r0 = v0 * cs - v1 * sn;
+  const float r1 = v1 * cs + v0 * sn;
   if (a.pack) {
-    P(which, head, j) = bfloat(yr[i0]);
-    P(which, head, j + half_) = bfloat(yr[i1]);
+    P(which, head, j) = bfloat(r0);
+    P(which, head, j + half_) = bfloat(r1);
     if (j < QVIT_HDP - a.hd) P(which, head, a.hd + j) = bfloat(0.0f);
+  } else {
+    yr[i0] = r0;
+    yr[i1] = r1;
   }
 }
 

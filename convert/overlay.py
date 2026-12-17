@@ -79,5 +79,10 @@ man["rel_mse"].update(rel)
 man["precision"] += f"; overlay: /{pat}/ at W{bits} g{gs}"
 json.dump(man, open(os.path.join(out, "manifest.json"), "w"), indent=1)
 if sidecar_name:
-    write_overlay_manifest(base, sidecar_name, {"files": W.files, "tensors": W.tensors, "precision": f"W{bits} g{gs}", "pattern": pat})
+    rel_files = [os.path.relpath(os.path.join(out, f), base) for f in W.files]
+    write_overlay_manifest(
+        base, sidecar_name, "precision_overlay", rel_files, W.tensors,
+        arch=man.get("arch", ""),
+        meta={"precision": f"W{bits} g{gs}", "pattern": pat},
+    )
 print("overlay", W.files)

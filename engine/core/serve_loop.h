@@ -59,7 +59,7 @@ inline ExactSpecResult run_exact_spec_round(
     EmitFn&& emit_tok, IsStopFn&& is_stop_tok, FeedFFBatchFn&& feed_ff_batch,
     VerifyStepFn&& verify_step, RollbackCancelFn&& rollback_cancel,
     SampleRowFn&& sample_row, CommitRoundFn&& commit_round,
-    SampleBatchFn&& sample_batch = NoopSampleBatch{}) {
+    SampleBatchFn&& sample_batch = NoopSampleBatch{}, uint32_t vocab = UINT32_MAX) {
   ExactSpecResult res;
   const bool constrained = (q.flags & 64u) != 0u;
   const bool want_lp = (q.flags & 128u) != 0u;
@@ -75,6 +75,12 @@ inline ExactSpecResult run_exact_spec_round(
       return res;
     }
     if (is_ff) {
+      for (uint32_t t : mask0) {
+        if (t >= vocab) {
+          res.stopped = true;
+          return res;
+        }
+      }
       res.did_ff = true;
       std::vector<uint32_t> batch;
       batch.reserve(1u + mask0.size());

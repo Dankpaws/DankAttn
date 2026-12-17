@@ -667,7 +667,14 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   }
 
   // scratch (M <= MR rows; non-overlapping Engram / Attention / FFN phases alias in scratch_heap)
-  if (hy4::cfg().dense_attn) selmax = cap;
+  if (hy4::cfg().dense_attn) {
+    selmax = cap;
+    if (has_dfly && selmax > DSELMAX) {
+      fprintf(stderr, "hy4: HY4_DENSE (selmax=%u) exceeds DFly2 DSELMAX (%u); disabling DFly2 speculation\n",
+              selmax, DSELMAX);
+      has_dfly = false;
+    }
+  }
   MR = std::max<uint32_t>(MAXM, hy4::cfg().mp / 16 * 16);
   const uint32_t MRp = MR;
   auto B = [&](size_t n) { return C.buf(n); };
@@ -1475,6 +1482,10 @@ void Model::truncate(uint32_t n) {
   if (mtl4.enabled) mtl4.wait_pending();
   if (n >= pos) return;
   if (!can_truncate(n)) mtl::die("truncate: past the sliding rings (needs a checkpoint or a re-prefill)");
+  // Advance ring_floor monotonically based on the highest position written so repeated
+  // truncations can never rewind past already-overwritten sliding-window ring rows.
+  if (pos > RING - window - MR)
+    ring_floor = std::max(ring_floor, pos - (RING - window - MR));
   pos = n;
   history.resize(n);
   if (pos3d.size() > n) pos3d.resize(n);
@@ -1569,6 +1580,12 @@ uint32_t Model::resume(const std::vector<uint32_t>& prompt) {
   pos = c.pos;
   ring_floor = c.pos;
   history.resize(c.pos);
+  if (pos3d.size() > c.pos) pos3d.resize(c.pos);
+  if (pos3d.empty()) mrope_delta = 0;
+  else {
+    const Pos3D& b = pos3d.back();
+    mrope_delta = int32_t(std::max({b.t, b.h, b.w}) + 1u) - int32_t(c.pos);
+  }
   return c.pos;
 }
 
@@ -1837,6 +1854,8 @@ uint32_t Model::apply_prefix_load(int slot, PrefixLoad&& pl) {
   history = std::move(pl.history);
   pos = pl.pos;
   ring_floor = pl.ring_floor;
+  pos3d.clear();
+  mrope_delta = 0;
   drop_all_ckpts();
   slots_[cur_slot].has_df_src = false;
   if (paged_kv) commit_kv_blocks(cur_slot);
@@ -2190,7 +2209,9 @@ void Model::use_slot(int i) {
   if (mtl4.enabled) mtl4.wait_pending();
   if (pf_job.valid()) { pf_job.wait(); pf_job = {}; }
   if (anchor_job.valid()) { anchor_job.wait(); anchor_job = {}; }
-  if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_job = {}; anchor_lanes_meta.clear(); }
+  // Preserve batch-wide anchor_lanes_job / anchor_lanes_meta across slot switches:
+  // joint speculation prefetches all lanes' anchors before switching slots to assemble verify batches,
+  // and step_lanes() validates (slot, pos, tok) against anchor_lanes_meta before consuming.
   anchor_p0 = ~size_t(0);
   pf_toks.clear();
   Slot& o = slots_[cur_slot];

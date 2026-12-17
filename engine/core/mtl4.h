@@ -405,8 +405,7 @@ struct Mtl4Runtime {
         if (dankattn::host_now() - t0 > 10.0) {
           fprintf(stderr, "%s: MTL4 commit feedback missing after 10 s (%llu of %llu)\n", fb_tag,
                   (unsigned long long)fb_acked_seq, (unsigned long long)upto);
-          // Give up only on the timed-out range <= upto; late callbacks for those seqs record their own
-          // seq and can never prematurely satisfy a future commit seq > upto.
+          if (die_on_err) mtl::die((std::string(fb_tag) + ": MTL4 commit feedback timed out").c_str());
           fb_acked_seq = upto;
           break;
         }
@@ -637,6 +636,12 @@ struct Mtl4Runtime {
     [own_rs requestResidency];
   }
 
+  void remove_buffers(const std::vector<id<MTLBuffer>>& bufs) {
+    if (!enabled || !own_rs || bufs.empty()) return;
+    for (id<MTLBuffer> b : bufs) if (b) [own_rs removeAllocation:b];
+    [own_rs commit];
+  }
+
   // Register buffers with the MTL4 command queue without pinning them in wired RAM
   // (e.g. unwired drafter or vision weight files).
   void add_unwired_buffers(const std::vector<id<MTLBuffer>>& bufs) {
@@ -668,15 +673,21 @@ struct Mtl4Runtime {
   }
 
   void wait_event(uint64_t target) {
-    // Poll rather than sleep on the event: the scheduler wake-up after the GPU finishes cost ~0.07 ms per decode
-    // step (2026-12-10). Keeps one CPU core busy while waiting. DANKATTN_SPIN_WAIT=0 sleeps as before.
+    // Hybrid spin-then-block: spin briefly (default 1.5 ms, covering fast decode steps without the
+    // ~0.07 ms OS wake-up cost), then fall back to blocking wait so long prefills don't burn a CPU core.
+    // DANKATTN_SPIN_WAIT=0 sleeps immediately; DANKATTN_SPIN_US=0 restores unbounded spin.
     static const bool spin = !(getenv("DANKATTN_SPIN_WAIT") && atoi(getenv("DANKATTN_SPIN_WAIT")) == 0);
-    if (spin)
+    static const double spin_s = getenv("DANKATTN_SPIN_US") ? (atof(getenv("DANKATTN_SPIN_US")) * 1e-6) : 0.0015;
+    if (spin && ev.signaledValue < target) {
+      const double t0 = spin_s > 0.0 ? dankattn::host_now() : 0.0;
+      uint32_t iters = 0u;
       while (ev.signaledValue < target && !fb_->has_err.load(std::memory_order_acquire)) {
 #if defined(__arm64__)
         __asm__ __volatile__("yield");
 #endif
+        if (spin_s > 0.0 && (++iters & 1023u) == 0u && (dankattn::host_now() - t0) >= spin_s) break;
       }
+    }
     while (ev.signaledValue < target) {
       check_fb_error();
       [ev waitUntilSignaledValue:target timeoutMS:100];
@@ -967,7 +978,8 @@ struct Mtl4Runtime {
   // Early-commit the current MTL4CommandBuffer, signal a CPU-visible MTLSharedEvent (without
   // stalling the GPU!), and open the next command buffer ordered behind it on q4. Optionally
   // writes a mid-step GPU timestamp at index 2 so verify vs commit+draft time can be split.
-  id<MTLComputeCommandEncoder> flush_and_signal(id<MTLSharedEvent> sev, uint64_t val, bool record_mid_ts = false) {
+  id<MTLComputeCommandEncoder> flush_and_signal(id<MTLSharedEvent> sev, uint64_t val, bool record_mid_ts = false,
+                                                uint64_t* out_fb_seq = nullptr) {
     if (!enabled) return (id<MTLComputeCommandEncoder>)proxy;
     if (cb_idx + 1u >= MAX_CBS) mtl::die("MTL4: flush_and_signal exceeded MAX_CBS");
     StepSlot& sl = slots[cur_slot];
@@ -979,6 +991,7 @@ struct Mtl4Runtime {
     [proxy endEncoding];
     [sl.cbs[cb_idx] endCommandBuffer];
     fb_commit(sl.cbs[cb_idx]);
+    if (out_fb_seq) *out_fb_seq = fb_->sent_n.load(std::memory_order_relaxed);
     const uint64_t mid = ++gpu_ev_val;
     [q4 signalEvent:gpu_ev value:mid];
     [q4 signalEvent:sev value:val];

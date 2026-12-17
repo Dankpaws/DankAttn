@@ -296,6 +296,9 @@ inline bool sample_or_jump_forward_gpu(
       if (!inbox.pop_ctrl(req.rid, req.cancel, is_ff, ctrl_ids)) return false;
       if (is_ff) {
         if (ctrl_ids.empty()) continue;
+        for (uint32_t t : ctrl_ids) {
+          if (t >= vocab) return false;
+        }
         std::vector<uint32_t> fed;
         fed.reserve(ctrl_ids.size());
         bool stopped = false;

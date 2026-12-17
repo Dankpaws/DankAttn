@@ -88,7 +88,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       [rc.cb encodeWaitForEvent:ple_event value:ple_wait];
     }
   }
-  const int df2_tap = (has_df2 && !rc.branch_logits && &l >= L.data() && &l < L.data() + nL)
+  const int df2_tap = (has_df2 && !rc.branch_logits && !rc.skip_df2_taps && &l >= L.data() && &l < L.data() + nL)
                           ? df2_tap_at_layer[size_t(&l - L.data())] : -1;
   if (l.ple) {
     const bool landed = pending != 0;
@@ -786,9 +786,9 @@ void Model::prepare_sampling_rows(uint32_t ahead) {
 void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                         const Lin* head) {
   hc_block(rc, dn, up, norm, M, pending, moe_o);
-  if (rc.branch_logits) {
-    // Thousand Minds samples the full FP32 rows on the host. Leave amax_* untouched.
-    mm(rc, "mm.lm.head", lm_head, xf, logits, M);
+  if (rc.branch_logits || rc.logits_only) {
+    // Thousand Minds and exact non-observe verification resample full FP32 logits directly.
+    mm(rc, "mm.lm.head", head ? *head : lm_head, xf, logits, M);
     return;
   }
   const bool mapped = head && head == &mtp_head && has_sub_head;
@@ -1245,7 +1245,7 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output 
   uint32_t MH = M;
   static const bool pf_skip_htgt = dankattn::env_b("DANKATTN_PF_SKIP_HTGT", true);
   const bool keep_h_tgt = dec(M) || !pf_skip_htgt || save_h_tgt || want_all;
-  const bool final_df2_tap = !rc.branch_logits && has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0;
+  const bool final_df2_tap = !rc.branch_logits && !rc.skip_df2_taps && has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0;
   auto emit_final_df2_tap = [&](id<MTLBuffer> src, bool barrier) {
     struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
     id<MTLComputeCommandEncoder> e = rc.op("df2.tap", barrier);
@@ -2014,7 +2014,12 @@ size_t Model::df2_ckpt_bytes() const {
 }
 
 void Model::recycle_ckpt(Checkpoint& c) {
-  if (c.blob) { ckpt_pool.push_back(c.blob); c.blob = nil; }
+  static constexpr size_t CKPT_POOL_MAX = 4;
+  if (c.blob) {
+    if (ckpt_pool.size() < CKPT_POOL_MAX) ckpt_pool.push_back(c.blob);
+    else df2_ckpt_drop.push_back(c.blob);
+    c.blob = nil;
+  }
   if (c.df2_blob) {
     if (df2_ckpt_pool.size() < DF2_CKPT_POOL_MAX) df2_ckpt_pool.push_back(c.df2_blob);
     else df2_ckpt_drop.push_back(c.df2_blob);
@@ -2918,10 +2923,14 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     auto attention = [&](uint32_t i, bool reduce, bool barrier) {
       Model& m = batch.empty() ? *this : *batch[i].model;
       Model& scratch = parallel && !tiled ? m : *this;
-      const bool split = m.df2_ctx_pos + (gpu_acc ? VMAX : 0u) > 128u;
+      const uint32_t eff_ctx = m.df2_ctx_pos + (gpu_acc ? VMAX : 0u);
+      const bool split = eff_ctx > 128u;
       if (reduce && !split) return false;
+      const uint32_t n_splits = !split ? 1u
+                                       : (all_split ? 8u
+                                                    : (eff_ctx <= 256u ? 2u : (eff_ctx <= 512u ? 4u : 8u)));
       struct { uint32_t row0, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{
-          i * block, df2_nh, df2_nkv, df2_hd, m.df2_ctx_pos, df2_cap, df2_window, split ? 8u : 1u, use_acc};
+          i * block, df2_nh, df2_nkv, df2_hd, m.df2_ctx_pos, df2_cap, df2_window, n_splits, use_acc};
       // Offset only shared scratch. Each partial has 128 values plus max and sum.
       const NSUInteger row = tiled ? i * block : 0u;
       const NSUInteger q = row * df2_nh * df2_hd * sizeof(float);
@@ -3445,9 +3454,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   uint32_t pre_K = 0, pre_Keff = 0;
   std::deque<uint32_t> forced_q;      // exact: forced tokens (OPFF) already emitted, not yet fed
   std::vector<uint32_t> after_mask;   // exact: the mask for the token after the forced span
+  bool has_after_mask = false;        // exact: after_mask is loaded and awaiting the final forced anchor
   while (n < max_new) {
     if (!xh && LK_ON && (lk.has_prediction() || SMIN > 0) && max_new - n >= 16) {
-      lk.sync_history(history);
+      lk.sync_history_append(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
       tail.push_back(x);
       const auto bp = lk.plan_burst(tail, max_new - n, SROWS);
@@ -3491,7 +3501,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             fed += m;
             uint32_t k = 0;  // row off + k is the first whose argmax does not confirm the next burst token in this chunk
             while (k + 1 < m && g[k] == v[off + k + 1]) k++;
-            const bool more = k + 1 == m && off + m < nr && g[k] == v[off + m];  // every row confirmed; burst goes on
+            const uint32_t a_cut = cut_accept(v.data() + 1, off + k, n, max_new);
+            if (a_cut < off + k) k = (a_cut > off) ? (a_cut - off) : 0u;
+            const bool stop_after = (a_cut < off + k) || is_stop(g[k]) ||
+                                    (off + k + 1u < nr && cut_accept(v.data() + 1, off + k + 1u, n, max_new) < off + k + 1u);
+            const bool more = !stop_after && k + 1 == m && off + m < nr && g[k] == v[off + m];  // every row confirmed; burst goes on
             a = off + k;
             nt = g[k];
             if (burst_prefix || k + 1 == m) {
@@ -3734,7 +3748,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     // exact speculation: the anchor's control message (after drafting, so the front end works meanwhile)
     std::vector<uint32_t> xmask;
-    bool forced_round = !forced_q.empty();
+    bool forced_round = !forced_q.empty() || has_after_mask;
     if (xh && !forced_round) {
       auto abort_before_verify = [&] {
         if (!has_df2) { mtp_pos -= appended; if (appended) mtp_synced = false; }
@@ -3743,15 +3757,22 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       bool ff = false;
       if (!xh->ctrl(ff, xmask)) { abort_before_verify(); break; }
       if (ff) {  // a forced span: emitted now, fed by this and the next verifies, then a mask follows
+        bool bad_tok = false;
+        for (uint32_t t : xmask) {
+          if (t >= vocab) { bad_tok = true; break; }
+        }
+        if (bad_tok) { abort_before_verify(); break; }
         bool go = true;
         for (uint32_t t : xmask) {
           forced_q.push_back(t);
+          xh->note_forced(t);
           if (!(go = cb(t) && ++n < max_new)) break;
         }
         if (!go) { abort_before_verify(); break; }
         bool ff2 = false;
         if (!xh->ctrl(ff2, after_mask) || ff2) { abort_before_verify(); break; }
-        forced_round = !forced_q.empty();
+        has_after_mask = true;
+        forced_round = !forced_q.empty() || has_after_mask;
         xmask.clear();
       }
     }
@@ -3777,7 +3798,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       msrc.assign(c.size(), Lookup::SRC_NONE);
       mpos.assign(c.size(), Lookup::NONE);
     } else if (LK_ON) {
-      lk.sync_history(history);
+      lk.sync_history_append(history);
       std::vector<uint32_t> tail(history.end() - std::min<size_t>(history.size(), Lookup::MAXLEN), history.end());
       tail.push_back(x);
       auto mlk = lk.find(tail);
@@ -3901,7 +3922,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       [ea dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
       const uint64_t acc_target = ++df2_acc_val;
-      rv.mtl4_e = mtl4->flush_and_signal(df2_acc_ev, acc_target, /*record_mid_ts=*/true);
+      uint64_t acc_fb_seq = 0;
+      rv.mtl4_e = mtl4->flush_and_signal(df2_acc_ev, acc_target, /*record_mid_ts=*/true, &acc_fb_seq);
       static const bool covl = !(getenv("DANKATTN_COMMIT_OVL") && atoi(getenv("DANKATTN_COMMIT_OVL")) == 0);
       commit_overlap = covl;
       encode_commit(rv, MV, df2_gpu_acc);
@@ -3920,6 +3942,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         mtl4->check_fb_error();
         [df2_acc_ev waitUntilSignaledValue:acc_target timeoutMS:100];
       }
+      // Confirm verify command buffer feedback before consuming GPU acceptance metadata or publishing tokens.
+      if (acc_fb_seq > 0) mtl4->fb_wait_reported(acc_fb_seq);
       if (rows_grp) {
         dispatch_group_wait(rows_grp, DISPATCH_TIME_FOREVER);
         ple_wait = 0;
@@ -3958,7 +3982,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       bool go = true;
       for (uint32_t k = 0; k < a && go; k++) go = cb(c[k]) && ++n < max_new;
       if (go) go = cb(nt) && ++n < max_new;
-      if (go && LK_ON) lk.sync_history(history);  // overlapped with GPU commit + df2_draft
+      if (go && LK_ON) lk.sync_history_append(history);  // overlapped with GPU commit + df2_draft
 
       double tot_ms = 0.0, vms_split = 0.0;
       mtl4->wait_deferred(ev_target, fb_upto, &tot_ms, &vms_split);
@@ -4025,6 +4049,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     Rec rv;
     begin(rv, nullptr);
+    rv.logits_only = (xh != nullptr && !xh->observe);
     encode_trunk(rv, MV, 1, pos);
     const double vms = finish(rv, nullptr);
     if (rows_grp) {  // the GPU passed the PLE wait, so the fetch is done; no later step waits
@@ -4054,6 +4079,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           nt_forced = true;
         } else {
           g[a] = xh->sample(logits, size_t(E) * row_b, &after_mask, p0 + 1 + E, E);
+          has_after_mask = false;
         }
       } else {
         uint32_t n_cand = 1u;

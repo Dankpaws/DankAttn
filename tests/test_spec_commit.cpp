@@ -4,6 +4,7 @@
 // cancelled exact speculation (EOF on xh->ctrl(), forced-token stop, probe_masks abort),
 // single-sync fused rounds, burst-edit, and round yields for both DFlash2 and MTP.
 #include "core/spec_coord.h"
+#include "core/proto.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -443,6 +444,128 @@ void test_single_sync_burst_and_yield() {
   }
 }
 
+// Exact forced-span boundary regression (C1): a forced span of length 16 (VMAX=16, EMAX=15)
+// empties forced_q when popping the 16th forced token as nt_forced, while after_mask is
+// still unconsumed. Tracking has_after_mask explicitly prevents calling ctrl() again (deadlock).
+void test_exact_forced_span_boundaries() {
+  constexpr uint32_t VMAX = 16;
+  for (uint32_t flen : {1u, 15u, 16u, 17u, 31u, 32u, 33u}) {
+    // Frontend sends: (1) OPFF of length flen, (2) OPMK after_mask, (3) OPMK for next token.
+    struct Ctrl { bool ff; std::vector<uint32_t> ids; };
+    std::deque<Ctrl> inbox;
+    std::vector<uint32_t> ff_toks(flen);
+    for (uint32_t i = 0; i < flen; i++) ff_toks[i] = 100u + i;
+    inbox.push_back({true, ff_toks});
+    inbox.push_back({false, {42u}});  // after_mask
+    inbox.push_back({false, {43u}});  // mask after token 42
+
+    std::deque<uint32_t> forced_q;
+    std::vector<uint32_t> after_mask;
+    bool has_after_mask = false;
+    uint32_t n = 0;
+    const uint32_t max_new = flen + 2u;  // all forced tokens + 42 + 43
+    uint32_t emitted_42 = 0, emitted_43 = 0;
+    uint32_t rounds = 0;
+
+    while (n < max_new && rounds < 20u) {
+      rounds++;
+      const uint32_t EMAX = std::min<uint32_t>(VMAX - 1u, max_new - n - 1u);
+      bool forced_round = !forced_q.empty() || has_after_mask;
+      std::vector<uint32_t> xmask;
+      if (!forced_round) {
+        assert(!inbox.empty());  // would deadlock in production!
+        auto msg = std::move(inbox.front());
+        inbox.pop_front();
+        if (msg.ff) {
+          for (uint32_t t : msg.ids) {
+            forced_q.push_back(t);
+            if (++n >= max_new) break;
+          }
+          assert(!inbox.empty());
+          auto msg2 = std::move(inbox.front());
+          inbox.pop_front();
+          assert(!msg2.ff);
+          after_mask = std::move(msg2.ids);
+          has_after_mask = true;
+          forced_round = !forced_q.empty() || has_after_mask;
+        } else {
+          xmask = std::move(msg.ids);
+        }
+      }
+      uint32_t E = 0;
+      if (forced_round) {
+        while (!forced_q.empty() && E < EMAX) {
+          forced_q.pop_front();
+          E++;
+        }
+      }
+      uint32_t nt = 0;
+      bool nt_forced = false;
+      if (forced_round) {
+        if (!forced_q.empty()) {
+          nt = forced_q.front();
+          forced_q.pop_front();
+          nt_forced = true;
+        } else {
+          assert(has_after_mask);
+          nt = after_mask[0];
+          has_after_mask = false;
+        }
+      } else {
+        nt = xmask[0];
+      }
+      if (!nt_forced) {
+        if (nt == 42u) emitted_42++;
+        if (nt == 43u) emitted_43++;
+        n++;
+      }
+    }
+    assert(n == max_new);
+    assert(emitted_42 == 1u && emitted_43 == 1u);
+    assert(forced_q.empty() && !has_after_mask && inbox.empty());
+  }
+}
+
+void test_proto_validation_wave1() {
+  using namespace dankattn::proto;
+  Request q;
+  q.ids = {1, 2, 3};
+  q.force = {4, 5};
+  q.prediction = {6, UINT32_MAX, 7};
+  assert(bad_token_ids(q, 10u).empty());
+
+  q.force = {4, 10u};
+  assert(!bad_token_ids(q, 10u).empty());
+  q.force = {4};
+
+  q.prediction = {6, UINT32_MAX, 10u};
+  assert(!bad_token_ids(q, 10u).empty());
+
+  // Overflowing 32-bit image dimensions must be rejected as Eof instead of wrapping uint64_t.
+  FILE* f = tmpfile();
+  assert(f != nullptr);
+  auto wr = [&](const void* p, size_t n) { assert(fwrite(p, 1, n, f) == n); };
+  const uint32_t magic = MAGIC_REQ, rid = 1u, nids = 1u, tok = 1u;
+  const uint32_t max_new = 4u, flags = 32u, nstops = 0u;
+  struct { float temp, top_p; uint32_t top_k; uint64_t seed; } __attribute__((packed)) sp{0.0f, 1.0f, 0u, 1ull};
+  const uint32_t n_imgs = 1u;
+  // 2^31 * 2^31 * 4 * 768 wraps uint64_t to 0!
+  const uint32_t hdr4[4] = {1u << 31, 1u << 31, 4u, 0u};
+  const uint64_t ih = 0x1234ull;
+  wr(&magic, 4); wr(&rid, 4); wr(&nids, 4); wr(&tok, 4);
+  wr(&max_new, 4); wr(&flags, 4); wr(&nstops, 4);
+  wr(&sp, sizeof sp);
+  wr(&n_imgs, 4); wr(hdr4, 16); wr(&ih, 8);
+  rewind(f);
+
+  Request out_q;
+  uint32_t ctrl_rid = 0;
+  ReadOpts opts;
+  opts.keep_images = true;
+  assert(read_packet(out_q, ctrl_rid, opts, f) == PacketKind::Eof);
+  fclose(f);
+}
+
 }  // namespace
 
 int main() {
@@ -452,6 +575,8 @@ int main() {
   test_exact_forced_token_stop();
   test_exact_probe_masks_abort();
   test_single_sync_burst_and_yield();
+  test_exact_forced_span_boundaries();
+  test_proto_validation_wave1();
   printf("ALL SPEC COMMIT TESTS PASSED\n");
   return 0;
 }

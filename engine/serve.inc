@@ -353,7 +353,7 @@ uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::S
 // (T = 1), its patches in merge-window order, 768 bf16 values each, and its <|image_pad|> run starts at tok_off.
 std::string vision_spans(const qwen::Model& m, const Req& q, std::vector<qwen::Model::VisSpan>& sp) {
   sp.clear();
-  if (q.imgs.empty()) return "";
+  if (!q.has_images && q.imgs.empty()) return "";
   if (!m.vision) return "this pack has no vision tower (<pack>/vision)";
   for (const auto& im : q.imgs) {
     if (im.T != 1) return "video input is not supported (image T must be 1)";
@@ -420,6 +420,9 @@ struct ServeHook : qwen::ExactHook {
   }
   void lp(uint32_t row, uint32_t tok) override {
     if ((q.flags & 128u) && row < lps.size()) dankattn::proto::send_logprob(q.rid, tok, lps[row].first, lps[row].second);
+  }
+  void note_forced(uint32_t tok) override {
+    if (q.flags & 256u) q.seen_counts[tok]++;
   }
 };
 

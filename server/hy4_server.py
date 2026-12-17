@@ -20,7 +20,7 @@ from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, Hy4StreamToolParser, PayloadTooLarge, PrefixSplicer, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, env_alias, get_vocab_masker_async, install_security_middleware,
     is_prediction_workset, json_body, make_jinja_env, normalize_messages, parse_chat_params, parse_prediction, payload_too_large,
-    register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
+    register_common_routes, queue_callback, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
 from vision_preproc import MAX_IMAGES, extract_image_urls, preprocess_image
 from parallel_2d import register_2d_routes
@@ -231,6 +231,7 @@ async def chat(request: Request):
             )
 
             def _make_track(q_ref, h_ref, c_ref):
+                push = queue_callback(loop, q_ref)
                 def track(item):
                     if isinstance(item, tuple) and item:
                         tag = item[0]
@@ -251,7 +252,7 @@ async def chat(request: Request):
                             c_ref.close()
                         if "error" not in item:
                             splicer.hold(h_ref)
-                    loop.call_soon_threadsafe(q_ref.put_nowait, item)
+                    push(item)
                 return track
 
             cb = eng.metered(_make_track(q, held_ids, cdrv))

@@ -84,7 +84,10 @@ def tquant(w, bits, gs, clip=True, imp=None):
     imp: optional per-input-channel importance [K] (or [N, K]); the clip search then
     minimises the importance-weighted squared error (diagonal-Hessian proxy)."""
     N, K = w.shape
-    qmax, qmin = (7, -8) if bits == 4 else ((31, -32) if bits == 6 else (127, -128))
+    _QBOUNDS = {2: (1, -2), 3: (3, -4), 4: (7, -8), 6: (31, -32), 8: (127, -128)}
+    if bits not in _QBOUNDS:
+        raise ValueError(f"tquant: unsupported quantization bit width {bits} (supported: {sorted(_QBOUNDS)})")
+    qmax, qmin = _QBOUNDS[bits]
     g = w.reshape(N, K // gs, gs)
     amax = g.abs().amax(-1).clamp_min(1e-12)
     best = amax / qmax

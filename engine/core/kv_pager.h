@@ -337,11 +337,14 @@ class KvPager {
       std::fill(call_stamp_.begin(), call_stamp_.end(), 0u);
       call_epoch_ = 1;
     }
+    // Validate all cold page IDs up front before mutating any hit pins or dirty flags.
+    for (size_t i = 0; i < n; i++) {
+      if (colds[i] >= num_cold_) return false;
+    }
     // 1) hits (pin them first so nothing below evicts a page this call needs)
     std::vector<uint32_t> miss;
     for (size_t i = 0; i < n; i++) {
       const uint32_t c = colds[i];
-      if (c >= num_cold_) return false;
       const uint32_t h = ls.cold_to_hot[c];
       if (h != INVALID) {
         pin(ls, h);
@@ -542,16 +545,25 @@ class KvPager {
         ls.hot_dirty[h] = 1;
         continue;
       }
-      // a partial last page keeps the rest of the page as it is on disk (or zero)
+      // Ensure a newly published backing page always has a full page_bytes_ extent on disk
+      // so subsequent full-page reads in ensure() never hit a short-read EOF.
+      // When cold_on_disk[c] is already 1, the full page already exists on disk and trailing bytes stay intact.
+      std::vector<uint8_t> zero_pad;
       IoOp w;
       w.fd = fd_;
       w.offset = disk_off(s, c);
       w.is_write = true;
       w.iov.push_back({const_cast<uint8_t*>(p + o), len});
+      size_t wrote_bytes = len;
+      if (len < page_bytes_ && !ls.cold_on_disk[c]) {
+        zero_pad.assign(page_bytes_ - len, 0u);
+        w.iov.push_back({zero_pad.data(), zero_pad.size()});
+        wrote_bytes = page_bytes_;
+      }
       if (!run_one(w)) return false;
       ls.cold_on_disk[c] = 1;
       stats_.pwrite_pages++;
-      stats_.pwrite_bytes += len;
+      stats_.pwrite_bytes += wrote_bytes;
     }
     return true;
   }

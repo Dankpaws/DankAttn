@@ -1054,7 +1054,8 @@ int main(ink2::Model& m) {
               return dankattn::sched::sample_rows_exact_gpu(
                   *a.q, gpu_sampler(), m.C, m.b_logits, 0u, m.vocab_pad, m.vocab_valid, n_rows, allows,
                   0.0f, pos0, out_rows, &m.mtl4);
-            });
+            },
+            m.vocab_valid);
         if (res.stopped) done[idx] = true;
       }
 

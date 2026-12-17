@@ -159,6 +159,7 @@ struct Request {
   std::vector<std::vector<uint32_t>> fpr_suffixes;  // inkling2 mode == 2 per-lane section prompts
   std::vector<uint32_t> ids, stops, force;
   std::vector<VisImg> imgs;
+  bool has_images = false;  // true when wire packet carried n_imgs > 0 even if keep_images=false
   uint32_t budget = 0, think_end = 0;
   float temp = 0.0f, top_p = 1.0f, min_p = -1.0f;
   uint32_t top_k = 0;
@@ -357,13 +358,18 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
   if (out_req.flags & 32u) {
     uint32_t n_imgs = 0;
     if (!rd(&n_imgs, 4, in) || n_imgs > MAX_IMGS) return PacketKind::Eof;
+    out_req.has_images = (n_imgs > 0u);
     if (opts.keep_images) out_req.imgs.resize(n_imgs);
     std::vector<uint16_t> scratch;
     for (uint32_t k = 0; k < n_imgs; k++) {
       uint32_t hdr4[4];
       uint64_t ih = 0;
       if (!rd(hdr4, 16, in) || !rd(&ih, 8, in)) return PacketKind::Eof;
-      const uint64_t npix64 = uint64_t(hdr4[0]) * hdr4[1] * hdr4[2] * 768ull;
+      constexpr uint64_t MAX_PATCHES = MAX_NPIX / 768ull;
+      if (hdr4[0] > MAX_PATCHES || hdr4[1] > MAX_PATCHES || hdr4[2] > MAX_PATCHES) return PacketKind::Eof;
+      const uint64_t p01 = uint64_t(hdr4[0]) * uint64_t(hdr4[1]);
+      if (p01 > MAX_PATCHES || (hdr4[2] != 0u && p01 > MAX_PATCHES / uint64_t(hdr4[2]))) return PacketKind::Eof;
+      const uint64_t npix64 = p01 * uint64_t(hdr4[2]) * 768ull;
       if (npix64 > MAX_NPIX) return PacketKind::Eof;
       const size_t npix = size_t(npix64);
       if (opts.keep_images) {
@@ -422,6 +428,10 @@ inline std::string bad_token_ids(const Request& q, uint32_t vocab) {
   for (const auto& s : q.fpr_suffixes)
     for (size_t i = 0; i < s.size(); i++)
       if (s[i] >= vocab) return why("suffix", i, s[i]);
+  for (size_t i = 0; i < q.force.size(); i++)
+    if (q.force[i] >= vocab) return why("force", i, q.force[i]);
+  for (size_t i = 0; i < q.prediction.size(); i++)
+    if (q.prediction[i] != UINT32_MAX && q.prediction[i] >= vocab) return why("prediction", i, q.prediction[i]);
   return {};
 }
 

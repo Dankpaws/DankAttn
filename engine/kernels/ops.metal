@@ -866,20 +866,23 @@ static inline void route_choices(device const float* y, uint E, uint topk, ushor
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 8; j++) {
     const uint e = lane + 32 * j;
-    p[j] = e < E ? y[e] : -INFINITY;
+    const float raw = e < E ? y[e] : -INFINITY;
+    p[j] = isfinite(raw) ? raw : -INFINITY;
     mx = max(mx, p[j]);
   }
   mx = simd_max(mx);
+  const bool mx_ok = isfinite(mx);
   float den = 0.0f;
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 8; j++) {
     const uint e = lane + 32 * j;
-    p[j] = e < E ? exp(p[j] - mx) : 0.0f;
+    p[j] = e < E ? (mx_ok ? exp(p[j] - mx) : 1.0f) : 0.0f;
     den += p[j];
   }
   den = simd_sum(den);
+  const bool den_ok = (den > 0.0f && isfinite(den));
 #pragma clang loop unroll(full)
-  for (uint j = 0; j < 8; j++) p[j] = (lane + 32 * j) < E ? p[j] / den : -1.0f;
+  for (uint j = 0; j < 8; j++) p[j] = (lane + 32 * j) < E ? (den_ok ? (p[j] / den) : 0.0f) : -1.0f;
   for (uint k = 0; k < topk; k++) {
     float bv = -2.0f;
     uint bi = 0xFFFFFFFFu;
@@ -889,6 +892,7 @@ static inline void route_choices(device const float* y, uint E, uint topk, ushor
     const float m = simd_max(bv);
     bi = simd_min(bv == m ? bi : 0xFFFFFFFFu);
     bv = m;
+    if (bi >= E) { bi = min(k, E > 0u ? (E - 1u) : 0u); bv = 0.0f; }
     if (lane == k) { my_w = bv; my_i = bi; }
     tot += bv;
 #pragma clang loop unroll(full)
@@ -1470,7 +1474,7 @@ kernel void sample_rows(device const float* lg [[buffer(0)]], device uint* out [
   threadgroup uint cand_i[64];
   threadgroup float cand_v[64];
   device const float* r = lg + size_t(row) * a.N;
-  const uint K = min(top_k, 64u);
+  const uint K = min(min(top_k, 64u), a.N);
   if (K == 0) return;
   // exact K-th largest key: 4-pass 8-bit radix select
   uint prefix = 0, mask = 0, need = K;
@@ -1651,7 +1655,7 @@ kernel void sample_merge(device const float* lg [[buffer(0)]], device uint* out 
                          constant RowSamp* rs [[buffer(4)]], device const uint* cand [[buffer(5)]], TGARGS) {
   float temp, top_p; uint top_k, seed_lo, seed_hi, pos;
   if (!samp_row(a, rs, row, temp, top_p, top_k, seed_lo, seed_hi, pos)) return;
-  const uint K = min(top_k, 64u);
+  const uint K = min(min(top_k, 64u), a.N);
   if (K == 0) return;
   threadgroup uint sk[SCAND], si[SCAND];
   threadgroup uint cand_i[64];
@@ -1695,7 +1699,7 @@ kernel void sample_merge(device const float* lg [[buffer(0)]], device uint* out 
         for (uint j = 16u; j > 0u; j >>= 1) bitonic_reg_step(tid, mk, mi, k2, j);
       }
     }
-    if (tid < K) { cand_i[tid] = mi; cand_v[tid] = r[mi]; }
+    if (tid < K) { cand_i[tid] = mi; cand_v[tid] = (mi < a.N) ? r[mi] : -INFINITY; }
   } else {
     // P == 2048 with ntid == 1024 (2 elements per thread, both halves aligned to 32-lane simdgroups)
     const uint i0 = tid, i1 = uint(tid) + uint(ntid);
@@ -1733,7 +1737,7 @@ kernel void sample_merge(device const float* lg [[buffer(0)]], device uint* out 
         bitonic_reg_step(i1, mk1, mi1, k2, j);
       }
     }
-    if (tid < K) { cand_i[tid] = mi0; cand_v[tid] = r[mi0]; }
+    if (tid < K) { cand_i[tid] = mi0; cand_v[tid] = (mi0 < a.N) ? r[mi0] : -INFINITY; }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {  // from here on sample_rows' code
