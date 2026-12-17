@@ -5,7 +5,7 @@
 
 namespace nemochonk {
 inline constexpr char FAMILY[] = "nemochonk", BINARY[] = "build/dankattn-nemochonk";
-constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16, PFM = 128;
+constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16, PFM = 512;
 constexpr float NORM_EPS = 1e-5f, MAX_FORGET = .1f, INDEX_EPS = 1e-6f;
 constexpr uint32_t N_STREAMS = 3, N_SUBLAYERS = 72, N_BLOCKS = 40, N_GDP = 32, N_DSA = 8;
 constexpr uint32_t N_MOE = 28, N_DENSE = 4, N_NO_FFN = 8; // 40 mixers minus 32 FFNs in the checkpoint pattern

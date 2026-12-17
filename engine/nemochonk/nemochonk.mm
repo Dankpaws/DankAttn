@@ -553,7 +553,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   uint32_t ng=0, na=0;
   for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
   const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
-  const size_t arena=(384u<<20) + size_t(PFM)*m.cap*4;
+  const size_t arena=(768u<<20) + size_t(PFM)*m.cap*4;
   // FP32 scales per 128 values. Reserve room for runtime constants,
   // page rounding and one full-resolution vision encode.
   size_t total=bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
