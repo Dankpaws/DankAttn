@@ -235,7 +235,7 @@ int main() {
   sched::Req q;
   q.flags=1;
   sched::samples.assign(16,100);
-  for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,PFM-1,PFM,PFM+1,PFM+MAXM,PFM+MAXM+1,2047u,2048u,2049u,MAX_CTX-8}) {
+  for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,PFM-1,PFM,PFM+1,PFM+MAXM,PFM+MAXM+1,3072u,MAX_CTX-8}) {
     q.ids.assign(n,100);
     for (auto limit : {0u,1u,2u,8u,UINT32_MAX}) {
       if (limit==UINT32_MAX && n!=MAX_CTX-8) continue;

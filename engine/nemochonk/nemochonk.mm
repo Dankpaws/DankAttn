@@ -229,15 +229,6 @@ static inline uint4 nc_load_w(device const uint4* w, uint n, uint k, uint lane, 
 kernel void mm2()MSL");
     for (string ks : {"ks0 + u", "ks + PF"})
       replace("Wp[size_t("+ks+") * 32 * WV + v]", "nc_load_w(W,nf,width,l,v,"+ks+")");
-    if (is_mmp) {
-      size_t start = src.find("kernel void mmp(");
-      if (start == string::npos) mtl::die("missing mmp");
-      auto prefix = src.substr(0, start);
-      src.erase(0, start);
-      replace("Wpu[size_t(kc + uk) * 32 * WV + q]",
-              "nc_load_w(W, nf0 + (uf && has1 ? 1u : 0u), a.K, l, q, kc + uk)");
-      src = prefix + src;
-    }
   } else if (bits == 80) {
     if (is_mmp) {
       size_t start = src.find("kernel void mmp(");
@@ -301,6 +292,12 @@ kernel void mm2()MSL");
   return src;
 }
 
+// A second row fragment amortizes expert unpacking once the average
+// list spans at least one full fragment. Keep short prefills at 16 rows.
+static constexpr uint32_t expert_chunks(uint32_t rows) {
+  return rows * TOP_K >= 16 * EXPERTS ? 2 : 1;
+}
+
 void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                      Buffer input, Buffer y, bool packed, bool down) {
   bool grouped = bits == 41;
@@ -339,14 +336,17 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   string pkey = (use_mmp ? "mmp" : "mm") + std::to_string(bits);
   const bool router = use_mmp && bits == 16 && name.ends_with(".gate");
   if (router) pkey += "_router";
-  if (grouped && M > MAXM) pkey += "_prefill";
+  const uint32_t ch = expert_chunks(M);
+  if (grouped && M > MAXM) pkey += "_prefill" + std::to_string(ch);
   auto& p = pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
     if (grouped) {
-      defs.insert({{"GROUPED","1"},{"MMP_CH","1"},{"MMP_NF","4"},{"MMP_FAST","1"}});
+      defs.insert({{"GROUPED","1"},{"MMP_CH",std::to_string(ch)},{"MMP_NF","4"},{"MMP_FAST","1"}});
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
+    if (use_mmp && bits == 16) defs.emplace("MMP_ROW_MAJOR_BF16","1");
+    if (use_mmp && bits == 80) defs.emplace("MMP_E4M3_BITS","1");
     p = m.C.pipe(operands(mm_src,bits,use_mmp,router),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
   MmArgs a;
@@ -399,7 +399,7 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
       uint32_t(prefill),4);
   run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
       tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
-      prefill ? NcPlanArgs{M,TOP_K,EXPERTS,16,EXPERT_H/128,LATENT/128}
+      prefill ? NcPlanArgs{M,TOP_K,EXPERTS,16*expert_chunks(M),EXPERT_H/128,LATENT/128}
               : NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},7);
   auto lat=tmp("latent"), h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");

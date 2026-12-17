@@ -70,9 +70,18 @@ constant float E2M1_LUT[16] = {
 };
 #elif WBITS == 80
 static inline float decode_fp8_e4m3(uint b) {
+#ifdef MMP_E4M3_BITS
+  // Normal E4M3 values map exactly to FP32 by adding 127 - 7 to
+  // the exponent. Preserve signed zero and the original code-127 value.
+  const uint mag = b & 127u;
+  const float v = mag < 8u ? float(mag) * (1.0f / 512.0f)
+                           : as_type<float>((mag + 960u) << 20);
+  return (b & 128u) ? -v : v;
+#else
   const uint s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
   const float v = (e == 0u) ? (float(m) * (1.0f / 512.0f)) : ldexp(1.0f + float(m) * 0.125f, int(e) - 7);
   return s ? -v : v;
+#endif
 }
 #endif
 
@@ -1094,6 +1103,19 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     const uint nch = min(KC, KS - kc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (uk < nch && (uf == 0 || has1)) {
+#ifdef MMP_ROW_MAJOR_BF16
+      // Four adjacent lanes cover a contiguous 32-element row. Split
+      // each aligned 128-bit load between the two destination lanes.
+      const uint row = (nf0 + uf) * 32 + (l >> 2);
+      const uint col = (kc + uk) * 32 + (l & 3) * 8;
+      const uint dst = ((l >> 1) & 6) | ((l & 1) << 3) | (l & 16);
+      for (uint r = 0; r < 4; ++r) {
+        const uint4 pair = W[(size_t(row + 8*r) * a.K + col) / 8];
+        const uint q = r + 2 * (l & 2);
+        Wt[uf][uk][q][dst] = as_type<act4_t>(pair.xy);
+        Wt[uf][uk][q][dst + 1] = as_type<act4_t>(pair.zw);
+      }
+#else
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
       act_t e[32];
@@ -1106,6 +1128,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #endif
       for (int q = 0; q < 8; q++)
         Wt[uf][uk][q][l] = act4_t(e[4 * q], e[4 * q + 1], e[4 * q + 2], e[4 * q + 3]);
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live) continue;
@@ -1337,24 +1360,26 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #ifndef MMP_FAST
 #define MMP_FAST 0
 #endif
-#if MMP_CH == 1 && MMP_NF == 4 && MMP_FAST == 1
-  // Small-count MoE prefill/verify (16 rows x 128 cols per TG, 4 simdgroups):
-  // All 4 simdgroups share the same 16 rows and each owns one 32-col N-fragment!
-  // Zero Wt shared mem, zero W barriers; X (4 k-steps = 4 KB) is loaded cooperatively once
+#if (MMP_CH == 1 || (MMP_CH == 2 && WBITS == 41 && GS == 32 && defined(MMPG_DOUBLE_X))) && MMP_NF == 4 && MMP_FAST == 1
+  // CH=2 reuses each unpack and scale pair for two 16-row fragments.
+  // GS=32 resets c after each op, so only acc needs a second copy.
+  // All 4 simdgroups share the same rows and each owns one 32-col N-fragment!
+  // Zero Wt shared mem, zero W barriers; X (4 KB per 16 rows) is loaded cooperatively once
   // and shared across all 4 N-fragments (4x fewer scattered X gathers, 100% SG utilization).
-  // With two 4 KiB banks the next gather writes a different bank. Its
+  // With two banks the next gather writes a different bank. Its
   // publish barrier also retires every reader of the previous bank.
 #ifdef MMPG_DOUBLE_X
   constexpr uint banks = 2;
 #else
   constexpr uint banks = 1;
 #endif
-  threadgroup act4_t Xt[banks][4][32][4];
+  constexpr uint CH = MMP_CH;
+  threadgroup act4_t Xt[banks][CH][4][32][4];
   uint z = tg.z, ty = tg.y;
   if (a.rm) { const uint wt = wtile[tg.y]; z = wt >> 16; ty = wt & 0xFFFFu; }
   if (z >= nslots[0]) return;
   const uint count = a.ldx == 1 ? a.M : rcnt[z], off = a.ldx == 1 ? z * a.M : roff[z];
-  const uint rb = ty;
+  const uint rb = ty * CH;
   if (rb * 16u >= count) return;
   W += size_t(slots[z]) * a.wstride;
   S += size_t(slots[z]) * a.sstride;
@@ -1364,7 +1389,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   const bool valid_nf = (nf < N32);
   const uint KS = a.K / 32u, G = a.K / (WBITS == 40 ? 16 : GS);
   const uint KPG = (WBITS == 40) ? 1u : (GS / 32u);
-  const uint Mloc = min(16u, count - rb * 16u);
+  const uint rows = min(16u * CH, count - rb * 16u);
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -1375,19 +1400,25 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #ifdef CONTIG_X
   X += size_t((a.ldx == 2 ? (off >> 4) : 0u) + rb) * KS * 64;
 #else
-  uint goff[2][2];
-  bool gok[2];
-  for (int r = 0; r < 2; r++) {
-    const uint i = rb * 16u + m0 + 8u * r;
-    gok[r] = i < count;
-    const uint src = !gok[r] ? 0u : a.ldx == 0 ? rlist[off + i] : a.ldx == 1 ? i : off + i;
-    for (int hh = 0; hh < 2; hh++) goff[hh][r] = frag_off(src, n0 + 16 * hh, a.K);
+  uint goff[CH][2][2];
+  bool gok[CH][2];
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < CH; ++t) {
+    for (int r = 0; r < 2; r++) {
+      const uint i = (rb + t) * 16u + m0 + 8u * r;
+      gok[t][r] = i < count;
+      const uint src = !gok[t][r] ? 0u : a.ldx == 0 ? rlist[off + i] : a.ldx == 1 ? i : off + i;
+      for (int hh = 0; hh < 2; hh++) goff[t][hh][r] = frag_off(src, n0 + 16 * hh, a.K);
+    }
   }
 #endif
   device const WLOAD* Wp = W + (size_t(valid_nf ? nf : 0u) * KS * 32 + l) * WV;
   device const half* Sp = S + size_t(valid_nf ? nf : 0u) * G * 32;
-  float acc[16];
-  for (int i = 0; i < 16; i++) { acc[i] = 0.0f; c[i] = 0.0f; }
+  float acc[CH][16];
+  for (int i = 0; i < 16; i++) {
+    c[i] = 0.0f;
+    for (uint t = 0; t < CH; ++t) acc[t][i] = 0.0f;
+  }
   for (uint kc = 0; kc < KS; kc += 4u) {
     const uint nch = min(4u, KS - kc);
     WLOAD vp[4][WV];
@@ -1400,16 +1431,20 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     const uint bank = (kc / 4u) % banks;
     if (sg < nch) {
       const uint ks_x = kc + sg;
+#pragma clang loop unroll(full)
+      for (uint t = 0; t < CH; ++t) {
+        if (t * 16u >= rows) continue;
 #ifdef CONTIG_X
-      const device act4_t* xp4 = (const device act4_t*)(X + (ks_x * 32 + l) * 2);
-      for (int q = 0; q < 4; q++) Xt[bank][sg][l][q] = xp4[q];
+        const device act4_t* xp4 = (const device act4_t*)(X + ((t * KS + ks_x) * 32 + l) * 2);
+        for (int q = 0; q < 4; q++) Xt[bank][t][sg][l][q] = xp4[q];
 #else
-      for (int hh = 0; hh < 2; hh++)
-        for (int r = 0; r < 2; r++) {
-          const uint2 w = gok[r] ? *(const device uint2*)((const device act_t*)X + goff[hh][r] + ks_x * 512) : uint2(0);
-          Xt[bank][sg][l][hh * 2 + r] = as_type<act4_t>(w);
-        }
+        for (int hh = 0; hh < 2; hh++)
+          for (int r = 0; r < 2; r++) {
+            const uint2 w = gok[t][r] ? *(const device uint2*)((const device act_t*)X + goff[t][hh][r] + ks_x * 512) : uint2(0);
+            Xt[bank][t][sg][l][hh * 2 + r] = as_type<act4_t>(w);
+          }
 #endif
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (valid_nf) {
@@ -1420,39 +1455,50 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #else
         unpack_w(vp[u], wb);
 #endif
-        for (int q = 0; q < 4; q++) {
-          const act4_t xv = Xt[bank][u][l][q];
-          xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
-        }
-        op.run(xa, wb, c);
 #if WBITS != 40
-        if ((ks + 1) % KPG == 0) {
-          const device half* sp = Sp + (ks / KPG) * 32;
-          const float4 s0 = float4(*(const device half4*)(sp + n0));
-          const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
-          const float s8[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
-          for (int i = 0; i < 16; i++) { acc[i] = fma(c[i], s8[(i & 3) + 4 * (i >> 3)], acc[i]); c[i] = 0.0f; }
-        }
+        const device half* sp = Sp + (ks / KPG) * 32;
+        const float4 s0 = float4(*(const device half4*)(sp + n0));
+        const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
+        const float s8[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
 #endif
+#pragma clang loop unroll(full)
+        for (uint t = 0; t < CH; ++t) {
+          if (t * 16u >= rows) continue;
+          for (int q = 0; q < 4; q++) {
+            const act4_t xv = Xt[bank][t][u][l][q];
+            xa[4 * q] = xv.x; xa[4 * q + 1] = xv.y; xa[4 * q + 2] = xv.z; xa[4 * q + 3] = xv.w;
+          }
+          op.run(xa, wb, c);
+#if WBITS != 40
+          if ((ks + 1) % KPG == 0) {
+            for (int i = 0; i < 16; i++) { acc[t][i] = fma(c[i], s8[(i & 3) + 4 * (i >> 3)], acc[t][i]); c[i] = 0.0f; }
+          }
+#endif
+        }
       }
     }
     if (banks == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (!valid_nf) return;
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < CH; ++t) {
+    if (t * 16u >= rows) continue;
 #if WBITS == 40
-  for (int i = 0; i < 16; i++) acc[i] = c[i];
+    for (int i = 0; i < 16; i++) acc[t][i] = c[i];
 #endif
-  const uint nb = nf * 32u, row0 = off + rb * 16u;
+    const uint nb = nf * 32u, row0 = off + (rb + t) * 16u;
+    const uint Mloc = min(16u, rows - 16u * t);
 #if EPI == 3
-  epi3_regs(acc, nb, Mloc, row0, n0, m0, E0, a);
-  return;
+    epi3_regs(acc[t], nb, Mloc, row0, n0, m0, E0, a);
+    continue;
 #endif
-  device float* Yb = Y + size_t(row0) * a.N;
-  for (int i = 0; i < 16; i++) {
-    const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
-    if (m < Mloc) Yb[m * a.N + n] = acc[i];
+    device float* Yb = Y + size_t(row0) * a.N;
+    for (int i = 0; i < 16; i++) {
+      const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
+      if (m < Mloc) Yb[m * a.N + n] = acc[t][i];
+    }
+    epilogue(Yb, a.N, nb, Mloc, row0, l, E0 - 0, E1, E2, a);
   }
-  epilogue(Yb, a.N, nb, Mloc, row0, l, E0 - 0, E1, E2, a);
 #elif defined(MMP_I8) && MMP_I8 == 1 && MMP_NF == 2 && MMP_FAST == 1
   // INT8-activation grouped MoE prefill (2x NAX throughput on M5, half X gather bandwidth,
   // zero W8->bf16 unpack): X holds int8 frags from frag_q8, P holds per-(row,group) float scales.
