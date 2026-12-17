@@ -1,0 +1,628 @@
+#define DANKATTN_MTL4_IMPL
+#include "nemochonk.h"
+#include "pack_format.h"
+#include "kernel_args.h"
+#include "dsa_args.h"
+#include "vision.h"
+#include "../core/runtime.h"
+#include "../mm_args.h"
+#include <bit>
+#include <cmath>
+#include <unordered_map>
+
+namespace nemochonk {
+using std::string;
+using Buffer = id<MTLBuffer>;
+using Encoder = id<MTLComputeCommandEncoder>;
+using Pipeline = id<MTLComputePipelineState>;
+using dankattn::Raw;
+static constexpr MTLSize grid(size_t x, size_t y=1, size_t z=1) { return {x,y,z}; }
+static_assert(NC_ASPLIT == ASPLIT && NC_TOPK == INDEX_TOPK);
+
+// Glue for raw (non-fragment) projections, fragment conversion and the
+// single-stream residuals in MTP. All reductions have a fixed lane order.
+static constexpr char glue[] = R"MSL(
+kernel void nc_raw(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+                   device float* y [[buffer(2)]], uint2 p [[threadgroup_position_in_grid]],
+                   uint2 size [[threadgroups_per_grid]], uint l [[thread_index_in_simdgroup]]) {
+  float s = 0;
+  for (uint i=l; i<3072; i+=32) s = fma(x[p.y*3072+i],float(w[p.x*3072+i]),s);
+  s = simd_sum(s);
+  if (!l) y[p.y*size.x+p.x] = float(bfloat(s));
+}
+kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buffer(1)]],
+                    constant uint& k [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
+  f[frag_off(p.y,p.x,k)] = bfloat(x[p.y*k+p.x]);
+}
+kernel void nc_round(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+  x[i] = float(bfloat(x[i]));
+}
+kernel void nc_expert_relu(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+  float y = max(0.f,float(bfloat(16.f*tanh(x[i]/16.f))));
+  x[i] = float(bfloat(y*y));
+}
+kernel void nc_add(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                   device float* z [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  z[i] = x[i]+y[i];
+}
+kernel void nc_norm(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+                    device float* y [[buffer(2)]], uint m [[threadgroup_position_in_grid]],
+                    ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup float tmp[8];
+  float s=0;
+  for (uint i=t;i<3072;i+=256) { float v=x[m*3072+i]; s=fma(v,v,s); }
+  float r=rsqrt(tg_sum(s,tmp,t,ushort(256))/3072.f+1e-5f);
+  for (uint i=t;i<3072;i+=256) y[m*3072+i]=float(bfloat(x[m*3072+i]*r*float(w[i])));
+}
+)MSL";
+
+struct Weight {
+  Raw data, scales, aux;
+  uint32_t bits, n, k, experts;
+};
+struct KV {
+  Buffer k, v, sk, sv, index, scale;
+};
+struct Slot {
+  Buffer state, conv;
+  std::vector<KV> trunk;
+  KV draft;
+  Tokens image_positions;
+  std::vector<float> embeddings;
+};
+struct Model::Impl {
+  Model& m;
+  Slot slot;
+  uint32_t layers = 0, M = 0, saved_pos = 0, saved_mtp = 0;
+  Buffer saved_state, saved_conv;
+  std::shared_ptr<NcVision> vision;
+  std::unordered_map<string,Weight> weights;
+  std::vector<Buffer> files;
+  id<MTLHeap> heap;
+  size_t used = 0;
+  std::map<string,Buffer> scratch;
+  std::map<string,Pipeline> pipes;
+  string core, gdp_src, dsa_src, mm_src;
+  dankattn::Rec rec;
+  dankattn::ResidencyKeeper keeper;
+
+  Impl(Model& model, const string& dir);
+  void load(const string& dir, size_t& bytes);
+  Weight& weight(const string& name, size_t elements, uint32_t bits) {
+    auto it = weights.find(name);
+    size_t bytes = elements * (bits == 41 ? 4 : bits == 80 ? 8 : bits) / 8;
+    if (it == weights.end() || it->second.data.bytes != bytes || it->second.bits != bits)
+      mtl::die(("missing or malformed tensor " + name).c_str());
+    return it->second;
+  }
+  Raw raw(const string& name, size_t n, uint32_t bits=16) { return weight(name,n,bits).data; }
+
+  // Each named allocation has a fixed upper bound, independent of live M.
+  Buffer tmp(const string& key, size_t bytes = MAXM*D*4) {
+    auto& b = scratch[key];
+    if (!b) {
+      auto sa = [m.C.dev heapBufferSizeAndAlignWithLength:bytes options:MTLResourceStorageModeShared];
+      used = (used+sa.align-1) & ~(sa.align-1);
+      if (used+sa.size > heap.size) mtl::die("scratch arena exhausted");
+      b = [heap newBufferWithLength:bytes options:MTLResourceStorageModeShared offset:used];
+      if (!b) mtl::die("scratch buffer allocation");
+      used += sa.size;
+    }
+    if (b.length < bytes) mtl::die(("scratch overflow " + key).c_str());
+    return b;
+  }
+  void begin(uint32_t rows) {
+    M = rows;
+    rec.prof = m.profile;
+    rec.mtl4 = &m.gpu;
+    rec.mtl4_e = m.gpu.begin(false, MTL4VisibilityOptionNone, true, rec.prof);
+  }
+  void end() {
+    double ms = 0;
+    m.gpu.commit_and_wait(&ms);
+    rec.mtl4_e = nil;
+    if (rec.prof) m.gpu.resolve_prof(m.timings);
+    m.gpu_ms += ms;
+    mtl::last_use() = mtl::now_s();
+  }
+  struct Arg {
+    Buffer b;
+    size_t off;
+    Arg(Buffer x) : b(x), off(0) {}
+    Arg(Raw r) : b(r.b), off(r.off) {}
+  };
+  using Args = std::initializer_list<Arg>;
+  Encoder bind(const char* name, Args args) {
+    auto& p = pipes[name];
+    if (!p) {
+      string fn(name);
+      bool dsa = fn.starts_with("nc_dsa") || fn.starts_with("nc_kv") ||
+                 fn.starts_with("nc_idx") || fn == "nc_layernorm_f32";
+      p = m.C.pipe(dsa ? dsa_src : fn.starts_with("nc_gdp") ? gdp_src : core,fn);
+    }
+    auto e = rec.op(name);
+    [e setComputePipelineState:p];
+    size_t i=0;
+    for (auto& a : args) {
+      if (a.b) [e setBuffer:a.b offset:a.off atIndex:i];
+      ++i;
+    }
+    return e;
+  }
+  template<class A = uint32_t>
+  void run(const char* name, MTLSize groups, uint32_t threads, Args args, A a = {}, int index = -1) {
+    auto e = bind(name,args);
+    if (index >= 0) [e setBytes:&a length:sizeof(a) atIndex:index];
+    [e dispatchThreadgroups:groups threadsPerThreadgroup:grid(threads)];
+  }
+  void flat(const char* name, uint32_t n, Args args, uint32_t rows=1) {
+    auto e = bind(name,args);
+    [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
+  }
+  Buffer frag(Buffer x, uint32_t k, bool mx, uint32_t factor=1) {
+    constexpr size_t max_elems = MAXM * TOP_K * EXPERT_H;
+    Buffer f = tmp("frag",max_elems*2);
+    if (mx)
+      run("nc_mxfp8_quant_act",grid(k/32,M*factor),32,
+          {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1},4);
+    else run("nc_frag",grid(k/32,M),32,{x,f},k,2);
+    return f;
+  }
+  void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
+          Buffer input, Buffer y, bool packed=false, bool down=false);
+  void dense(const string& p, Buffer x, Buffer y, uint32_t h);
+  void moe(const string& p, Buffer shortcut, Buffer x, Buffer y);
+  void gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool pf);
+  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8);
+  void forward(Rows ids, bool want_logits, bool pf);
+  uint32_t mtp(Rows ids, bool deeper, bool predict);
+};
+
+// The stock WBITS=16 unpack reads half fragments. Load two BF16 quartets
+// directly from the original rows, preserving subnormals and outliers. MX
+// scales can underflow half, so specialize the two scale loads to UE8M0.
+// Fail closed if the shared source changes these operand layouts.
+static string operands(string src, uint32_t bits) {
+  auto replace = [&](string old, string next) {
+    size_t i = src.find(old);
+    if (i == string::npos) mtl::die("incompatible mm2 operand layout");
+    src.replace(i,old.size(),next);
+  };
+  if (bits == 16) {
+    replace("const half4 h0 = as_type<half4>(v[j].xy), h1 = as_type<half4>(v[j].zw);",
+            "const bfloat4 h0 = as_type<bfloat4>(v[j].xy), h1 = as_type<bfloat4>(v[j].zw);");
+    replace("kernel void mm2(", R"MSL(
+static inline uint4 nc_load_w(device const uint4* w, uint n, uint k, uint lane, uint v, uint ks) {
+  uint row = n*32 + ((lane>>1)&3) + 4*(lane>>4) + 16*(v&1);
+  uint col = ks*32 + 4*(lane&1) + (lane&8) + 16*(v>>1);
+  device const uint2* p = (device const uint2*)w + (size_t(row)*k+col)/4;
+  return uint4(p[0],p[2*k]);
+}
+kernel void mm2()MSL");
+    for (string ks : {"ks0 + u", "ks + PF"})
+      replace("Wp[size_t("+ks+") * 32 * WV + v]", "nc_load_w(W,nf,width,l,v,"+ks+")");
+  } else if (bits == 80) {
+    replace("device const half* Sp = S + size_t(nf)", "device const uchar* Sp = (device const uchar*)S + size_t(nf)");
+    for (int i=0;i<2;++i) {
+      replace("const device half* sp = Sp +", "const device uchar* sp = Sp +");
+      for (string index : {"n0 + q4","n0 + 16 + q4"})
+        replace("float(sp["+index+"])", "as_type<float>(uint(sp["+index+"]) << 23)");
+    }
+  } else {
+    replace("device const half* Sp = S + size_t(valid_nf", "device const uchar* Sp = (device const uchar*)S + size_t(valid_nf");
+    size_t start = src.find("kernel void mmpg(");
+    if (start == string::npos) mtl::die("missing mmpg");
+    auto prefix = src.substr(0,start);
+    src.erase(0,start);
+    replace("const device half* sp = Sp +", "const device uchar* sp = Sp +");
+    for (string index : {"n0", "n0 + 16"})
+      replace("float4(*(const device half4*)(sp + "+index+"))",
+              "as_type<float4>(uint4(*(const device uchar4*)(sp + "+index+")) << 23)");
+    src = prefix + src;
+  }
+  return src;
+}
+
+void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
+                     Buffer input, Buffer y, bool packed, bool down) {
+  bool grouped = bits == 41;
+  size_t elems = size_t(n)*k*(grouped ? EXPERTS : 1);
+  auto& w = weight(name,elems,bits);
+  if (w.n != n || w.k != k || w.experts != (grouped ? EXPERTS : 1))
+    mtl::die(("wrong matrix shape "+name).c_str());
+  if (bits == 16 && n%32) {
+    if (k != D) mtl::die("raw projection width");
+    run("nc_raw",grid(n,M),32,{input,w.data,y});
+    return;
+  }
+  if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
+  auto& p = pipes["mm"+std::to_string(bits)];
+  if (!p) {
+    std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
+    if (grouped) defs.insert({{"GROUPED","1"},{"MMP_CH","1"},{"MMP_NF","4"},{"MMP_FAST","1"}});
+    p = m.C.pipe(operands(mm_src,bits),grouped?"mmpg":"mm2",defs);
+  }
+  Buffer x = packed ? input : frag(input,k,bits!=16,down?TOP_K:1);
+  MmArgs a;
+  a.N=n; a.K=k; a.M=M;
+  // Fixed partitions for a given weight, with a separate ordered join.
+  a.ksplit = grouped || n == VOCAB ? 1 : 4;
+  a.psplit = MAXM*n;
+  a.red = a.ksplit > 1 ? 1 : 0;
+  a.rm = grouped;
+  a.ldx = down ? 2 : 0;
+  a.wstride = n*k/32;
+  a.sstride = n*k/64; // mm2 advances a half* before viewing UE8M0
+  Buffer part = tmp("partials",4*MAXM*QKV*4);
+  Buffer dummy = tmp("dummy");
+  auto dispatch = [&] {
+    auto e = rec.op(grouped ? "mmpg" : a.red==2 ? "mm2_join" : "mm2");
+    [e setComputePipelineState:p];
+    id<MTLBuffer> b[16] = {w.data.b, bits==16 ? dummy : w.aux.b, x, part, y, nil,
+      tmp("slots"),tmp("nslots"),dummy,dummy,dummy,dummy,tmp("roff"),tmp("rcnt"),tmp("rlist"),tmp("wtile")};
+    NSUInteger offsets[16] = {w.data.off, bits==16 ? 0 : w.aux.off};
+    m.gpu.bind_baked(b,offsets,16,5,&a,sizeof a);
+    if (grouped) {
+      [e dispatchThreadgroupsWithIndirectBuffer:tmp("ind") indirectBufferOffset:(down?12:0)
+                           threadsPerThreadgroup:grid(128)];
+    } else {
+      [e setThreadgroupMemoryLength:16 atIndex:0];
+      [e dispatchThreadgroups:grid(n/128,a.red==1?a.ksplit:1) threadsPerThreadgroup:grid(128)];
+    }
+  };
+  dispatch();
+  if (a.ksplit > 1) { a.red=2; dispatch(); }
+  if (!down && n != VOCAB) flat("nc_round",M*n*(grouped?TOP_K:1),{y});
+}
+
+void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h) {
+  auto a = tmp("dense",MAXM*DENSE_H*4);
+  mm(p+"w1",80,h,D,x,a);
+  flat("nc_clamped_relu2",M*h,{a,a});
+  flat("nc_round",M*h,{a});
+  mm(p+"w2",80,D,h,a,y);
+}
+
+void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
+  auto parts=tmp("router"), ids=tmp("top"), prob=tmp("prob"), cidx=tmp("cidx");
+  run("nc_moe_router_partials",grid(EXPERTS,4,M),32,{shortcut,raw(p+"gate",EXPERTS*D),parts});
+  run("nc_moe_router_top10",grid(M),512,{parts,raw(p+"router_biases",EXPERTS,32),ids,prob});
+  run("nc_moe_plan_lists",grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
+      tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
+      NcPlanArgs{M,TOP_K,EXPERTS,16,EXPERT_H/128,LATENT/128},7);
+  auto lat=tmp("latent"), h=tmp("expert_h",MAXM*TOP_K*EXPERT_H*4);
+  auto z=tmp("expert_z",MAXM*TOP_K*LATENT*4), combined=tmp("combined");
+  mm(p+"down_proj",16,LATENT,D,shortcut,lat);
+  mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
+  flat("nc_expert_relu",M*TOP_K*EXPERT_H,{h});
+  mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,false,true);
+  run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined});
+  auto routed=tmp("routed"), shared=tmp("shared");
+  mm(p+"up_proj",16,D,LATENT,combined,routed,true);
+  dense(p+"shared_",x,shared,SHARED_H);
+  flat("nc_add",M*D,{routed,shared,y});
+}
+
+void Model::Impl::gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool pf) {
+  auto qkv=tmp("qkv",MAXM*QKV*4), mixed=tmp("mixed",MAXM*QKV*4);
+  auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
+  auto g=tmp("g"), beta=tmp("beta"), o=tmp("gdp_o"), f=tmp("ogate");
+  mm(p+"wqkv",16,QKV,D,x,qkv);
+  mm(p+"wo_gate",16,O_GATE,D,x,gate);
+  mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
+  mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
+  NcGdpArgs a{M,cache,m.pos};
+  run("nc_gdp_conv_silu",grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+  run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
+      raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
+  run(pf?"nc_gdp_prefill_chunk":"nc_gdp_decode_step",grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
+  run("nc_gdp_ogate_norm",grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f});
+  mm(p+"wo",16,D,O_GATE,f,y,true);
+}
+
+void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8) {
+  auto q=tmp("q",MAXM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",MAXM*4096*4);
+  auto f=frag(x,D,true);
+  mm(p+"mqa.wq",80,4096,D,f,q,true);
+  mm(p+"mqa.wk",80,256,D,f,k,true);
+  mm(p+"mqa.wv",80,256,D,f,v,true);
+  NcDsaArgs a{pos,uint32_t(fp8)};
+  if (fp8) run("nc_kv_store_fp8",grid(M,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv},a,6);
+  else run("nc_kv_store_bf16",grid(M),256,{k,v,kv.k,kv.v},a,4);
+
+  string i=p+"idx.";
+  auto qi=tmp("qi"), ki=tmp("ki"), wi=tmp("wi"), norm=tmp("norm");
+  auto q8=tmp("q8"), qs=tmp("qs"), sel=tmp("selected");
+  run("nc_layernorm_f32",grid(M),128,{x,raw(i+"q_in_norm_w",D),raw(i+"q_in_norm_b",D),norm},NcNormArgs{D},4);
+  mm(i+"wq_b",80,512,D,norm,qi);
+  mm(i+"wk",16,128,D,x,ki);
+  run("nc_layernorm_f32",grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
+  run("nc_idx_fp8_quant_store",grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
+  if (pos+M > INDEX_TOPK) {
+    mm(i+"weights_proj",16,4,D,x,wi);
+    NcIndexArgs ia{pos,0,pos+M,1};
+    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",size_t(MAXM)*m.cap*4)};
+    run("nc_idx_scores",grid((ia.stride+7)/8,M),256,args,ia,7);
+    run("nc_idx_score_topk2048",grid(M),256,args,ia,7);
+  }
+  // Fixed 16-way split for every row including prefill and verification.
+  auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
+  run("nc_dsa_decode",grid(M,Q_HEADS,ASPLIT),32,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
+  run("nc_dsa_merge",grid(M,Q_HEADS),256,{part,o});
+  flat("nc_round",M*4096,{o});
+  mm(p+"mqa.wo",80,D,4096,o,y);
+}
+
+void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
+  uint32_t n=uint32_t(ids.size());
+  auto tokens=tmp("ids"), streams=tmp("streams",MAXM*3*D*2);
+  memcpy(tokens.contents,ids.data(),n*4);
+  begin(n);
+  flat("nc_embed_repeat",D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
+  auto& positions=slot.image_positions;
+  auto it=std::lower_bound(positions.begin(),positions.end(),m.pos);
+  if (it != positions.end() && *it < m.pos+M) {
+    end();
+    while (it != positions.end() && *it < m.pos+n) {
+      auto src=slot.embeddings.data() + size_t(it-positions.begin())*D;
+      auto dst=(uint16_t*)streams.contents + (*it-m.pos)*3*D;
+      for (uint32_t j=0;j<D;++j) {
+        uint32_t u=std::bit_cast<uint32_t>(src[j]);
+        dst[j]=uint16_t((u+0x7fffu+((u>>16)&1))>>16);
+      }
+      memcpy(dst+D,dst,D*2);
+      memcpy(dst+2*D,dst,D*2);
+      ++it;
+    }
+    begin(n);
+  }
+  auto read = [&](const string& p, Buffer x) {
+    run("nc_wide_read_rmsnorm",grid(M),256,{streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x});
+  };
+  auto write = [&](const string& p, Buffer y) {
+    flat("nc_wide_write",D,{streams,y,raw(p+"write_logit",3,32),raw(p+"ret_logit",3,32)},M);
+  };
+  auto x=tmp("x"), shortcut=tmp("shortcut"), update=tmp("update");
+  for (uint32_t b=0;b<layers;++b) {
+    const auto& block=BLOCKS[b];
+    string p=string(b<10?"b0":"b")+std::to_string(b)+".";
+    read(p+"attn_",x);
+    if (block.moe) read(p+"moe.short_",shortcut);
+    if (block.gdp) gdp(p+"gdp.",x,update,block.cache,pf);
+    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV);
+    write(p+"attn_",update);
+    if (!block.moe && !block.dense) continue;
+    read(p+"ffn_",x);
+    if (block.moe) moe(p+"moe.",shortcut,x,update);
+    else dense(p+"dense.",x,update,DENSE_H);
+    write(p+"ffn_",update);
+  }
+  auto h=tmp("hidden");
+  read("final.",h);
+  if (want_logits) mm("output.weight",16,VOCAB,D,h,m.logits);
+  end();
+  m.pos+=n;
+}
+
+uint32_t Model::Impl::mtp(Rows ids, bool deeper, bool predict) {
+  auto emb=tmp("next_embed"), concat=tmp("concat",MAXM*2*D*4);
+  auto table=raw("embed.weight",size_t(VOCAB)*D);
+  for (size_t r=0;r<ids.size();++r)
+    memcpy((uint16_t*)emb.contents+r*D,(uint8_t*)table.b.contents+table.off+size_t(ids[r])*D*2,D*2);
+  begin(uint32_t(ids.size()));
+  auto out=tmp("draft_hidden"), x=tmp("mtp_x"), r=tmp("mtp_r"), z=tmp("update");
+  auto input=tmp("x"), shortcut=tmp("shortcut");
+  run("nc_mtp_concat_norm",grid(2,M),256,{emb,deeper?out:tmp("hidden"),raw("mtp.norm_e",D),
+      raw("mtp.norm_h",D),concat});
+  mm("mtp.linear",80,D,2*D,concat,x);
+  auto norm = [&](Buffer src, const string& name, Buffer dst) {
+    run("nc_norm",grid(M),256,{src,raw("mtp."+name,D),dst});
+  };
+  norm(x,"attn_norm",input);
+  attention("mtp.",input,z,slot.draft,m.mtp_pos,MTP_FP8_KV);
+  flat("nc_add",M*D,{x,z,r});
+  flat("nc_round",M*D,{r});
+  norm(x,"short_norm",shortcut);
+  norm(r,"ffn_norm",input);
+  moe("mtp.moe.",shortcut,input,z);
+  flat("nc_add",M*D,{r,z,r});
+  flat("nc_round",M*D,{r});
+  norm(r,"out_norm",out);
+  // Compact the last hidden row for the next depth after this dispatch.
+  auto logits=tmp("draft_logits",MAXM*VOCAB*4);
+  if (predict) mm("output.weight",16,VOCAB,D,out,logits);
+  end();
+  m.mtp_pos+=M;
+  if (!predict) return 0;
+  if (M>1) memcpy(out.contents,(float*)out.contents+(M-1)*D,D*4);
+  auto p=(float*)logits.contents+(M-1)*VOCAB;
+  return uint32_t(std::max_element(p,p+VOCAB)-p);
+}
+
+void Model::Impl::load(const string& dir, size_t& bytes) {
+  NSDictionary* j=dankattn::jload(dir+"/manifest.json");
+  layers=[j[@"n_layers_packed"] unsignedIntValue];
+  if (![j[@"engine"] isEqual:@"nemochonk"] || [j[@"format_version"] intValue]!=pack::version ||
+      [j[@"n_blocks"] intValue]!=N_BLOCKS || !layers || layers>N_BLOCKS)
+    mtl::die("incompatible NemoChonk manifest");
+  NSArray* names=j[@"files"];
+  if (![names isKindOfClass:NSArray.class] || !names.count || names.count>102)
+    mtl::die("invalid shard list");
+  uint32_t shard=0;
+  for (NSString* file in names) {
+    if (![file isKindOfClass:NSString.class]) mtl::die("invalid filename");
+    string name=file.UTF8String;
+    mtl::check_pack_filename(name);
+    if (name.size()!=[file lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) mtl::die("invalid filename");
+    bool vit=name=="pack-vision-00.bin", mtp=name=="pack-mtp-00.bin";
+    if (vit || mtp) {
+      if (![j[@"overlays"][vit ? @"vision" : @"mtp"] isEqual:file]) mtl::die("invalid overlay");
+    } else {
+      char expected[32];
+      snprintf(expected,sizeof expected,"pack-%02u.bin",shard++);
+      if (name!=expected) mtl::die("invalid trunk shard order");
+    }
+    string path=dir+"/"+name;
+    struct stat st{};
+    if (lstat(path.c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<int64_t(sizeof(pack::Header)) ||
+        uint64_t(st.st_size)>WIRED_LIMIT-bytes) mtl::die("invalid or oversized shard");
+    if (vit) {
+      bytes+=st.st_size;
+      files.push_back(nil);
+      continue;
+    }
+    size_t length=0;
+    Buffer b=dankattn::mmap_file(m.C.dev,path,length,MAP_SHARED);
+    bytes+=length;
+    uint32_t index=uint32_t(files.size());
+    files.push_back(b);
+    auto h=(const pack::Header*)b.contents;
+    if (length<sizeof(*h) || memcmp(h->magic,pack::magic,8) || h->format_version!=pack::version ||
+        h->file_bytes!=length || h->table_offset<sizeof(*h) || h->table_offset%16 ||
+        h->table_offset>length || length-h->table_offset!=size_t(h->tensor_count)*sizeof(pack::TensorDesc))
+      mtl::die("invalid pack header");
+    auto table=(const pack::TensorDesc*)((const uint8_t*)b.contents+h->table_offset);
+    for (uint32_t i=0;i<h->tensor_count;++i) {
+      auto& d=table[i];
+      if (!memchr(d.name,0,sizeof d.name)) mtl::die("invalid tensor name");
+      string key=d.name;
+      if (key.starts_with("mtp.")!=mtp) mtl::die("misplaced tensor");
+      auto slice=[&](size_t off,size_t n) -> Raw {
+        if (!off && !n) return {};
+        if (off<sizeof(*h) || off%16 || off>h->table_offset || n>h->table_offset-off)
+          mtl::die(("invalid tensor range "+key).c_str());
+        return {mtl::checked_file(files,index,off,n,key),off,n};
+      };
+      if (d.rank<1 || d.rank>4 || (d.bits==41 && (d.rank!=3 || d.shape[0]!=EXPERTS)))
+        mtl::die("invalid tensor dimensions");
+      Weight w{slice(d.off,d.bytes),slice(d.soff,d.sbytes),slice(d.aux_off,d.aux_bytes),d.bits,
+               d.rank>=2 ? d.shape[d.rank-2] : 1u,d.shape[d.rank-1],d.experts};
+      if (!weights.emplace(key,w).second) mtl::die("duplicate pack tensor");
+    }
+    m.has_mtp |= mtp;
+  }
+  if (!shard) mtl::die("missing trunk");
+  vision=nc_vision_load(m.C,dir);
+}
+
+Model::Impl::Impl(Model& model, const string& dir) : m(model) {
+  if (!m.cap || m.cap>MAX_CTX) mtl::die("context out of range");
+  size_t bytes=0;
+  load(dir,bytes);
+  uint32_t ng=0, na=0;
+  for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
+  const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
+  constexpr size_t arena=160u<<20;
+  // FP32 scales per 128 values. Reserve room for runtime constants,
+  // page rounding and one full-resolution vision encode.
+  size_t total=bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
+               +(64u<<20)+(vision ? (1ull<<30) : 0);
+  mtl::check_wired_limit(total,m.C.dev);
+  if (total>WIRED_LIMIT) mtl::die("NemoChonk wired budget exceeded");
+  fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
+  string root=mtl::tree_root()+"/engine/kernels/";
+  core=mtl::slurp(root+"nemochonk.metal")+"\n"+glue;
+  gdp_src=mtl::slurp(root+"nemochonk_gdp.metal");
+  dsa_src=mtl::slurp(root+"nemochonk_dsa.metal");
+  mm_src=mtl::slurp(root+"mm2.metal");
+  // mtl::Ctx::pipe uses MTLMathModeSafe + MTLMathFloatingPointFunctionsPrecise.
+  // Ctx::heap creates shared placement storage with MTLHazardTrackingModeTracked.
+  heap=m.C.heap(arena);
+  m.logits=tmp("logits",MAXM*VOCAB*4);
+  saved_state=tmp("saved_state",state_bytes);
+  saved_conv=tmp("saved_conv",conv_bytes);
+  m.C.track=true;
+  slot.state=m.C.buf(state_bytes);
+  slot.conv=m.C.buf(conv_bytes);
+  auto cache=[&](bool fp8) {
+    auto buf=[&](size_t stride){ return m.C.buf(stride*m.cap); };
+    return KV{buf(fp8?256:512),buf(fp8?256:512),fp8?buf(8):tmp("dummy"),
+              fp8?buf(8):tmp("dummy"),buf(128),buf(4)};
+  };
+  for (uint32_t a=0;a<na;++a) slot.trunk.push_back(cache(true));
+  if (m.has_mtp) slot.draft=cache(false);
+  m.C.track=false;
+  m.gpu.init(m.C.dev);
+  m.gpu.add_heap(heap);
+  m.gpu.add_buffers(files);
+  m.gpu.add_buffers(m.C.made);
+  keeper.start({m.gpu.own_rs},1000);
+}
+Model::Model(const string& pack,uint32_t capacity) : cap(capacity) {
+  impl=std::make_unique<Impl>(*this,pack);
+  reset();
+}
+Model::~Model()=default;
+
+void Model::reset() {
+  pos=mtp_pos=0;
+  auto& s=impl->slot;
+  memset(s.state.contents,0,s.state.length);
+  memset(s.conv.contents,0,s.conv.length);
+  s.image_positions.clear();
+  s.embeddings.clear();
+}
+void Model::save() {
+  auto& s=impl->slot;
+  impl->saved_pos=pos;
+  impl->saved_mtp=mtp_pos;
+  memcpy(impl->saved_state.contents,s.state.contents,s.state.length);
+  memcpy(impl->saved_conv.contents,s.conv.contents,s.conv.length);
+}
+void Model::restore() {
+  auto& s=impl->slot;
+  // All KV and index caches are append-only. The absolute position is
+  // their sole visible length, including when a round crosses top-k.
+  pos=impl->saved_pos;
+  mtp_pos=impl->saved_mtp;
+  memcpy(s.state.contents,impl->saved_state.contents,s.state.length);
+  memcpy(s.conv.contents,impl->saved_conv.contents,s.conv.length);
+}
+static void validate(Rows ids, uint32_t remaining) {
+  if (ids.empty() || ids.size()>MAXM || ids.size()>remaining ||
+      *std::max_element(ids.begin(),ids.end())>=VOCAB) mtl::die("invalid step");
+}
+void Model::step(Rows ids, bool want_logits, bool prefill) {
+  validate(ids,cap-pos);
+  @autoreleasepool { impl->forward(ids,want_logits,prefill); }
+}
+uint32_t Model::draft(Rows ids, bool deeper, bool predict) {
+  validate(ids,cap-mtp_pos);
+  if (!has_mtp || (deeper && ids.size()!=1)) mtl::die("invalid MTP step");
+  @autoreleasepool { return impl->mtp(ids,deeper,predict); }
+}
+
+string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs) {
+  if (imgs.empty()) return {};
+  if (!impl->vision) return "vision overlay unavailable";
+  auto& s=impl->slot;
+  for (auto& im : imgs) {
+    uint32_t h=im.h*PATCH, w=im.w*PATCH;
+    if (im.T!=1 || !im.h || !im.w || im.h>MAX_IMAGE/PATCH || im.w>MAX_IMAGE/PATCH ||
+        im.h%2 || im.w%2 || im.pixels.size()!=size_t(im.h)*im.w*768) return "invalid Pixtral frame";
+    size_t pos=im.tok_off;
+    if (!s.image_positions.empty() && s.image_positions.back()>=pos) return "overlapping images";
+    for (uint32_t r=0;r<im.h/2;++r) {
+      for (uint32_t c=0;c<im.w/2;++c) {
+        if (pos>=ids.size() || ids[pos]!=IMG) return "missing image row";
+        s.image_positions.push_back(uint32_t(pos++));
+      }
+      if (pos>=ids.size() || ids[pos++]!=(r+1==im.h/2 ? IMG_END : IMG_BREAK)) return "bad image separator";
+    }
+    std::vector<float> chw(3*h*w);
+    size_t i=0;
+    for (uint32_t r=0;r<h;r+=PATCH)
+      for (uint32_t c=0;c<w;c+=PATCH)
+        for (uint32_t ch=0;ch<3;++ch)
+          for (uint32_t y=0;y<PATCH;++y)
+            for (uint32_t x=0;x<PATCH;++x)
+              chw[(ch*h+r+y)*w+c+x]=std::bit_cast<float>(uint32_t(im.pixels[i++])<<16);
+    string error;
+    auto v=nc_vision_encode_images(*impl->vision,{{chw.data(),h,w}},&error);
+    if (!error.empty()) return error;
+    if (v.size()!=size_t(h/28)*(w/28)*D) return "wrong vision output shape";
+    s.embeddings.insert(s.embeddings.end(),v.begin(),v.end());
+  }
+  return {};
+}
+} // namespace nemochonk

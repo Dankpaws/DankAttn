@@ -1,0 +1,168 @@
+#include "nemochonk.h"
+#include "../core/cli.h"
+#include "../core/config.h"
+#include "../core/scheduler.h"
+#include "../lookup.h"
+#include <numeric>
+#include <sstream>
+
+namespace nemochonk {
+#include "spec.inc"
+#include "serve.inc"
+
+static Tokens read_tokens(const std::string& path) {
+  if (!path.ends_with(".json")) return dankattn::cli::read_ids(path);
+  id json = dankattn::jload(path);
+  id ids = [json isKindOfClass:NSDictionary.class] ? json[@"tokens"] : json;
+  if (![ids isKindOfClass:NSArray.class]) mtl::die("expected token array");
+  Tokens v;
+  for (id t in ids) {
+    if (![t isKindOfClass:NSNumber.class] || [t doubleValue] != [t unsignedIntValue] ||
+        [t unsignedIntValue] >= VOCAB) mtl::die("invalid token");
+    v.push_back([t unsignedIntValue]);
+  }
+  return v;
+}
+
+// The comparator uses full logits on short inputs and the last eight rows
+// on long ones. Keep top-20 for every row without retaining T*V floats.
+static int dump(Model& m, Rows ids, const char* path) {
+  size_t n = ids.size(), keep = n <= 256 ? n : 8;
+  Tokens rows(keep), order(VOCAB), top;
+  std::iota(rows.begin(), rows.end(), n - keep);
+  std::iota(order.begin(), order.end(), 0);
+  std::vector<float> logits, values;
+  logits.reserve(keep * VOCAB);
+  for (size_t i = 0; i < n; i += MAXM) {
+    auto chunk = ids.subspan(i, std::min<size_t>(MAXM, n-i));
+    m.step(chunk);
+    for (size_t r = 0; r < chunk.size(); ++r) {
+      auto p = m.row(r);
+      if (!std::all_of(p, p + VOCAB, [](float x){return std::isfinite(x);}))
+        mtl::die("nonfinite logits");
+      std::partial_sort(order.begin(), order.begin()+20, order.end(), [&](auto a, auto b) {
+        return p[a] == p[b] ? a < b : p[a] > p[b];
+      });
+      for (size_t j = 0; j < 20; ++j) {
+        top.push_back(order[j]);
+        values.push_back(p[order[j]]);
+      }
+      if (i+r >= n-keep) logits.insert(logits.end(), p, p+VOCAB);
+    }
+  }
+  std::ostringstream s;
+  size_t off = 0;
+  auto field = [&](const char* key, const char* type, size_t h, size_t w = 0) {
+    s << (off ? "," : "{") << "\"" << key << "\":{\"dtype\":\"" << type << "\",\"shape\":[" << h;
+    if (w) s << "," << w;
+    s << "],\"data_offsets\":[" << off;
+    off += h * (w ? w : 1) * 4;
+    s << "," << off << "]}";
+  };
+  field("tokens","I32",n);
+  field("logits_rows","I32",keep);
+  field("logits","F32",keep,VOCAB);
+  field("top20_ids","I32",n,20);
+  field("top20_logits","F32",n,20);
+  s << "}";
+  auto hdr = s.str();
+  while (hdr.size()%8) hdr += ' ';
+  uint64_t bytes = hdr.size();
+  FILE* f = fopen(path,"wb");
+  if (!f) mtl::die("cannot create fixture");
+  auto write = [&](const auto& v) {
+    if (fwrite(v.data(), sizeof(v[0]), v.size(), f) != v.size()) mtl::die("fixture write");
+  };
+  write(std::array{bytes});
+  write(hdr);
+  write(ids);
+  write(rows);
+  write(logits);
+  write(top);
+  write(values);
+  if (fclose(f)) mtl::die("fixture close");
+  return 0;
+}
+
+static int check(Model& m, Tokens ids, bool pf) {
+  while (ids.size() < MAXM) ids.push_back(uint32_t(1000 + ids.size()));
+  float worst = 0;
+  bool different = false;
+  for (size_t i = 0; i < ids.size(); i += MAXM) {
+    auto chunk = Rows(ids).subspan(i, std::min<size_t>(MAXM, ids.size()-i));
+    m.save();
+    std::vector<float> ref;
+    ref.reserve(chunk.size()*VOCAB);
+    for (auto t : chunk) {
+      m.step(Rows(&t,1));
+      ref.insert(ref.end(), m.row(0), m.row(1));
+    }
+    m.restore();
+    m.step(chunk, true, pf);
+    auto diff = dankattn::cli::compare_logits(ref.data(), m.row(0), ref.size());
+    different |= diff.n_diff || memcmp(ref.data(), m.row(0), ref.size()*4);
+    worst = std::max(worst, diff.max_abs);
+  }
+  printf("%s M=1 vs M=16 max_abs %.3e %s\n", pf ? "pfcheck" : "vtest", worst, different?"FAIL":"PASS");
+  return different ? 1 : 0;
+}
+
+static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
+  Decoder dec(m, mode == "spec");
+  m.profile = mode == "pprof";
+  auto start = dankattn::host_now();
+  auto r = dec.feed(ids);
+  auto greedy = [&](uint32_t i, uint32_t) {
+    auto p = m.row(i);
+    return uint32_t(std::max_element(p,p+VOCAB) - p);
+  };
+  uint32_t anchor = greedy(r,m.pos), count = 0;
+  auto mid = dankattn::host_now();
+  m.profile = mode == "dprof";
+  auto emit = [&](uint32_t t) {
+    if (t == EOS && mode != "bench" && mode != "dprof") return true;
+    if (mode == "gen" || dec.speculate) printf("%s%u", count ? " " : "", t);
+    return ++count >= n;
+  };
+  if (mode != "pprof" && n && !emit(anchor))
+    while (!dec.round(anchor, n-count-1, greedy, emit)) {}
+  if (mode == "gen" || dec.speculate) puts("");
+  double dt = dankattn::host_now() - mid;
+  fprintf(stderr, "prefill %zu %.2f tok/s decode %u %.2f tok/s gpu %.2f ms\n",
+          ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
+  if (dec.speculate)
+    fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%)\n", m.has_mtp?"mtp":"lookup",
+            dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed));
+  for (auto& [op,ms] : m.timings) fprintf(stderr,"%30s %.4f ms\n",op.c_str(),ms);
+  return 0;
+}
+} // namespace nemochonk
+
+int main(int argc, char** argv) {
+  using namespace nemochonk;
+  @autoreleasepool {
+    if (argc < 3) mtl::die("usage: dankattn-nemochonk PACK MODE [ids.bin|tokens.json] [count|out.safetensors]");
+    std::string mode = argv[2];
+    uint32_t cap = dankattn::env_u_alias("DANKATTN_CAP","NEMOCHONK_CAP",0);
+    if (mode == "serve") {
+      Model m(argv[1], cap ? cap : MAX_CTX);
+      return serve(m);
+    }
+    bool test = mode == "vtest" || mode == "pfcheck";
+    bool fixture = mode == "dump-fixtures";
+    if (!fixture && !test && mode != "gen" && mode != "spec" && mode != "bench" &&
+        mode != "dprof" && mode != "pprof") mtl::die("unknown mode");
+    if (fixture && argc < 5) mtl::die("dump-fixtures requires tokens.json and output path");
+    Tokens ids = argc >= 4 ? read_tokens(argv[3]) : Tokens{1,1000,1001};
+    if (ids.empty() || ids.size() > MAX_CTX || *std::max_element(ids.begin(),ids.end()) >= VOCAB)
+      mtl::die("bad prompt");
+    uint64_t n = test || fixture || mode == "pprof" ? 0 : argc > 4 ? strtoull(argv[4],nullptr,10) : 32;
+    if (n > MAX_CTX || n + ids.size() > MAX_CTX) mtl::die("context overflow");
+    if (!cap) cap = std::max<uint32_t>(MAXM, uint32_t(ids.size()+n));
+    if (cap < ids.size()+n || (test && cap < MAXM)) mtl::die("insufficient CAP");
+    Model m(argv[1],cap);
+    if (test) return check(m,ids,mode=="pfcheck");
+    if (fixture) return dump(m,ids,argv[4]);
+    return generate(m,ids,uint32_t(n),mode);
+  }
+}
