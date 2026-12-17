@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v2026.12.16
+
+- [Release notes](docs/rc1-release-notes.md) cover Thousand Minds, native tools, long conversations and client migration.
+- Native max mode allows up to 8,192 tokens per candidate. The OpenChamber adapter can refresh an empty tool list when native service returns.
+
+- Eligible Qwen4 pools now allocate worker KV as requests arrive. A 1M slot on Prime can still lend capacity to three 249,856-token workers. Set `DANKATTN_LAZY_KV=0` to restore eager allocation. [Measurement details](docs/benchmarks/qwen4-rc1.md)
+
 - Qwen4 root-model startup refuses GPUs that report incompatible BF16 or INT8 cooperative matrix layouts instead of continuing to inference.
 - Prime can keep a long chat warm when workers arrive during a reply, including chats that started from a shared prefix. Returning turns get earlier prefill time while other clients decode.
 - Qwen4 can [continue a reasoning-only chat turn](docs/api.md#a-qwen4-turn-that-ends-during-reasoning) once within its original token limit. A repeated empty stop reports `empty_response` in JSON and streaming clients.

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="322" viewBox="0 0 840 322" role="img" aria-labelledby="title desc">
+<title id="title">Qwen4 single-request decode on M5 Ultra</title>
+<desc id="desc">Plain and speculative throughput for Prime and W4. Bars start at zero. Each value averages two launch orders.</desc>
+<rect width="840" height="322" rx="14" fill="#101e2b"/>
+<g fill="#f4f9ff" font-family="system-ui, sans-serif" font-size="16">
+<text x="28" y="39" font-size="23" font-weight="650">Qwen4 decode · tokens per second</text>
+<text x="28" y="66" fill="#b5c8dc">110 prompts · M5 Ultra 96 GB · b827413 · Dec 16, 2026</text>
+<path d="M196.0 92v181" stroke="#32485c"/><text x="196.0" y="299" fill="#b5c8dc" text-anchor="middle">0</text>
+<path d="M287.0 92v181" stroke="#32485c"/><text x="287.0" y="299" fill="#b5c8dc" text-anchor="middle">50</text>
+<path d="M378.0 92v181" stroke="#32485c"/><text x="378.0" y="299" fill="#b5c8dc" text-anchor="middle">100</text>
+<path d="M469.0 92v181" stroke="#32485c"/><text x="469.0" y="299" fill="#b5c8dc" text-anchor="middle">150</text>
+<path d="M560.0 92v181" stroke="#32485c"/><text x="560.0" y="299" fill="#b5c8dc" text-anchor="middle">200</text>
+<path d="M651.0 92v181" stroke="#32485c"/><text x="651.0" y="299" fill="#b5c8dc" text-anchor="middle">250</text>
+<path d="M742.0 92v181" stroke="#32485c"/><text x="742.0" y="299" fill="#b5c8dc" text-anchor="middle">300</text>
+<text x="28" y="118">Prime plain</text><rect x="196" y="98" width="252.3" height="27" rx="4" fill="#91b9ff"/><text x="458.3" y="118" font-weight="650">138.6</text>
+<text x="28" y="159">Prime speculative</text><rect x="196" y="139" width="469.7" height="27" rx="4" fill="#53dec5"/><text x="675.7" y="159" font-weight="650">258.1</text>
+<text x="28" y="216">W4 plain</text><rect x="196" y="196" width="258.4" height="27" rx="4" fill="#91b9ff"/><text x="464.4" y="216" font-weight="650">142.0</text>
+<text x="28" y="257">W4 speculative</text><rect x="196" y="237" width="514.5" height="27" rx="4" fill="#53dec5"/><text x="720.5" y="257" font-weight="650">282.7</text>
+</g></svg>

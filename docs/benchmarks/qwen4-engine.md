@@ -1,5 +1,7 @@
 # Qwen4 engine measurements
 
+See the [December 16 Qwen4 measurements](qwen4-rc1.md) for build `b827413`. The experiments below describe earlier builds.
+
 On 2026-12-11, four simultaneous requests on Prime went from **69.0 to 114.7 tokens/s** with identical output. The initial kernel experiment improved a one-row GPU step by about 1%. A later single-row implementation reached **131.64 tokens/s greedy** and **130.08 tokens/s sampled** with speculation off. These tests exercise different parts of the engine.
 
 All measurements used the same M5 Ultra (64 GPU cores, 96 GB, macOS 27.0.1), Prime `pack-w8mix-cp` and the default build with 4,096 prefill rows. The production server was paused. The [run log](data/2026-12-11-qwen4-engine/runs.txt) includes cold runs, timing spread, buffer sizes and token hashes.
