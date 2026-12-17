@@ -1,11 +1,17 @@
-// CPU harness. The Python test supplies the production request and image functions.
+// CPU harness. The Python test supplies the production request, draft and image functions.
 #include "engine/core/proto.h"
 #include "engine/lookup.h"
 #include "engine/nemochonk/config.h"
+#include "engine/nemochonk/kernel_args.h"
 #include "engine/nemochonk/vision.h"
 #include <bit>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <span>
+
+namespace mtl { [[noreturn]] void die(const char*) { std::abort(); } }
 
 namespace dankattn {
 struct GpuSampler {};
@@ -60,24 +66,97 @@ struct Model {
     pos+=ids.size();
     if (cancel && prefill==cancel_prefill) *cancel=true;
   }
-  uint32_t draft(Rows ids, bool deeper, bool predict) {
-    assert(has_mtp && !ids.empty() && ids.size() <= (predict ? MAXM : PFM));
-    assert(deeper ? ids.size()==1 : mtp_pos+ids.size()==pos);
-    mtp_pos+=ids.size();
-    assert(mtp_pos<=cap);
-    return draft_token;
+  Tokens draft_multi(Rows ids, uint32_t depth);
+
+  // Stand in for the encoder while running the production draft_multi loop.
+  struct Buffer { uint32_t* contents; };
+  struct Raw { Buffer b; size_t off=0, bytes=0; };
+  uint32_t input[PFM], output[MTP_DEPTH], hidden, draft_hidden;
+  uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
+  bool chain=false;
+  Buffer tmp(std::string_view key, size_t bytes=0) {
+    if (key=="ids") return {input};
+    if (key=="hidden") return {&hidden};
+    if (key=="draft_hidden") return {&draft_hidden};
+    assert(key=="draft_tokens" && bytes==sizeof(output));
+    return {output};
   }
+  void begin(uint32_t rows) {
+    assert(!M && mtp_pos+rows==pos);
+    M=rows;
+    predictions=0;
+  }
+  void mtp(Buffer ids, Buffer h, uint32_t start) {
+    assert(ids.contents==input && h.contents==&hidden && start==mtp_pos);
+    next=input[M-1]+1;
+    last_rows=M;
+  }
+  void mtp(Raw ids, Raw h, uint32_t start) {
+    assert(M==1 && predictions && start==pos+predictions-1 && start<cap);
+    assert(ids.b.contents==output && ids.off==(predictions-1)*4);
+    assert(h.b.contents==&draft_hidden && h.off==(last_rows-1)*D*4);
+    next=output[predictions-1]+1;
+    last_rows=M;
+  }
+  void nc_argmax_vocab(Raw token) {
+    assert(M && predictions<MTP_DEPTH && token.b.contents==output && token.off==predictions*4);
+    output[predictions++]=chain ? next : draft_token;
+  }
+  void end() { assert(M && mtp_pos==pos); M=0; ++waits; }
 };
 #include "engine/nemochonk/spec.inc"
-#include "request_and_images.inc"
+#include "decoder_methods.inc"
+}
+
+// Exercise the kernel's actual ordering helpers over the two reduction passes.
+static void test_argmax() {
+  using namespace nemochonk;
+  std::vector<float> logits(VOCAB, -std::numeric_limits<float>::infinity());
+  auto check = [&] {
+    NcWinner winner{0,UINT32_MAX};
+    for (uint32_t base=0;base<VOCAB;base+=1024) {
+      NcWinner part{0,UINT32_MAX};
+      for (uint32_t lane=0;lane<256;++lane)
+        for (uint32_t i=base+lane;i<base+1024;i+=256)
+          part=nc_best(part,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i));
+      winner=nc_best(winner,part);
+    }
+    assert(winner.token==std::max_element(logits.begin(),logits.end())-logits.begin());
+  };
+  check();
+  logits.back()=-1;
+  check();
+  logits[255]=logits[256]=logits[1024]=-1;
+  check();
+  logits[999]=-0.f;
+  logits[1000]=0.f;
+  check();
+  logits[3]=std::numeric_limits<float>::quiet_NaN();
+  logits[2047]=logits[2048]=logits.back()=42;
+  check();
+  logits[0]=logits[3];
+  check();
 }
 
 int main() {
+  test_argmax();
   using namespace nemochonk;
   using namespace dankattn;
   static_assert(uint64_t(MAX_CTX)*HEAD_DIM <= UINT32_MAX);
   static_assert(uint64_t(PFM)*MAX_CTX*4 == 1ull<<31);
   Model m;
+  for (uint32_t depth=0;depth<=MTP_DEPTH;++depth) {
+    Model probe;
+    probe.chain=true;
+    Decoder dec(probe,true);
+    dec.feed(Tokens{10,20,30});
+    Tokens expected{40,41,42,43};
+    expected.resize(depth+1);
+    assert(dec.propose(40,depth)==expected);
+    assert(probe.waits==1 && probe.predictions==depth);
+    assert(Tokens(probe.input,probe.input+3)==Tokens({20,30,40}));
+    assert(probe.mtp_pos==3 && dec.pending==0);
+  }
   sched::Inbox in;
   GpuSampler sampler;
   sched::Req q;
@@ -89,7 +168,7 @@ int main() {
       if (limit==UINT32_MAX && n!=MAX_CTX-8) continue;
       q.max_new=limit;
       request(m,in,q,sampler);
-      assert(in.generated==std::min(limit,MAX_CTX-n));
+      assert(in.generated==std::min(limit,MAX_CTX-n) && m.restores==0);
       assert(m.pos==n+(in.generated ? in.generated-1 : 0));
     }
   }

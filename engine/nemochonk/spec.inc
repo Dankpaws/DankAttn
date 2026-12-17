@@ -10,12 +10,12 @@ struct Decoder {
 
   Decoder(Model& model, bool spec) : m(model), speculate(spec) { m.reset(); }
 
-  uint32_t catch_up(uint32_t anchor, bool predict) {
-    if (!pending || !speculate || !m.has_mtp) return 0;
+  Tokens catch_up(uint32_t anchor, uint32_t depth) {
+    if (!pending || !speculate || !m.has_mtp) return {};
     Tokens shifted(history.end() - pending + 1, history.end());
     shifted.push_back(anchor);
     pending = 0;
-    return m.draft(shifted, false, predict);
+    return m.draft_multi(shifted, depth);
   }
 
   // Also used for forced spans. Leave the final chunk's logits available.
@@ -24,7 +24,7 @@ struct Decoder {
       if (cancel && cancel->load()) break;
       size_t lim = ids.size() > MAXM ? std::min<size_t>(PFM, ids.size() - 1) : ids.size();
       auto chunk = ids.first(lim);
-      catch_up(chunk.front(), false);
+      catch_up(chunk.front(), 0);
       if (cancel && cancel->load()) break;
       ids = ids.subspan(chunk.size());
       m.step(chunk, ids.empty(), true);
@@ -39,15 +39,8 @@ struct Decoder {
     if (!speculate) return v;
     uint32_t depth = std::min({limit, MTP_DEPTH, m.cap - m.pos - 1});
     if (m.has_mtp) {
-      uint32_t t = catch_up(anchor, depth > 0);
-      // Keep only the shifted target prefix. Subsequent depths append
-      // temporary rows using the previous depth's normalized output.
-      uint32_t committed = m.mtp_pos;
-      for (uint32_t i = 0; i < depth; ++i) {
-        v.push_back(t);
-        if (i + 1 < depth) t = m.draft(Rows(&v.back(), 1), true, true);
-      }
-      m.mtp_pos = committed;
+      auto drafts = catch_up(anchor, depth);
+      v.insert(v.end(), drafts.begin(), drafts.end());
     } else if (depth) {
       lookup.sync(history, false);
       Tokens tail(history.end() - std::min<size_t>(history.size(), lookup.MAXLEN), history.end());

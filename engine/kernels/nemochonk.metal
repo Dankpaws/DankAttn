@@ -217,18 +217,20 @@ kernel void nc_moe_combine_rmsnorm(device const float* experts [[buffer(0)]],
   }
 }
 
-kernel void nc_mtp_concat_norm(device const bfloat* emb [[buffer(0)]],
+kernel void nc_mtp_concat_norm(device const bfloat* table [[buffer(0)]],
                                device const float* h [[buffer(1)]],
                                device const bfloat* norm_e [[buffer(2)]],
                                device const bfloat* norm_h [[buffer(3)]],
                                device float* out [[buffer(4)]],
+                               device const uint* ids [[buffer(5)]],
                                uint2 p [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]]) {
+  device const bfloat* emb = table + ids[p.y] * 3072u;
   threadgroup float sums[8];
   float x[12], ss = 0;
   for (uint i = 0; i < 12; ++i) {
-    const uint idx = p.y * 3072 + tid + i * 256;
-    x[i] = p.x == 0 ? float(emb[idx]) : h[idx];
+    const uint d = tid + i * 256;
+    x[i] = p.x == 0 ? float(emb[d]) : h[p.y * 3072 + d];
     ss = fma(x[i], x[i], ss);
   }
   const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
@@ -237,4 +239,41 @@ kernel void nc_mtp_concat_norm(device const bfloat* emb [[buffer(0)]],
     const float w = p.x == 0 ? float(norm_e[d]) : float(norm_h[d]);
     out[(p.y * 2 + p.x) * 3072 + d] = float(bfloat(x[i] * r * w));
   }
+}
+
+// Reduce each SIMD group to its highest key and lowest matching token.
+// Only the first SIMD group needs to combine the eight group winners.
+static inline NcWinner nc_simd_best(NcWinner v) {
+  uint key = simd_max(v.key);
+  return {key, simd_min(v.key == key ? v.token : 0xffffffffu)};
+}
+static inline NcWinner nc_group_best(NcWinner v, threadgroup NcWinner* tmp, ushort tid) {
+  v = nc_simd_best(v);
+  if (!(tid & 31)) tmp[tid >> 5] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32) v = nc_simd_best(tmp[tid & 7]);
+  return v;
+}
+
+kernel void nc_argmax_part(device const uint* logits [[buffer(0)]],
+                           device NcWinner* partials [[buffer(1)]],
+                           uint group [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcWinner tmp[8];
+  uint i = group * 1024 + tid;
+  NcWinner v = nc_candidate(logits[i], i);
+  for (uint j = 1; j < 4; ++j) {
+    i += 256;
+    v = nc_best(v, nc_candidate(logits[i], i));
+  }
+  v = nc_group_best(v, tmp, tid);
+  if (!tid) partials[group] = v;
+}
+
+kernel void nc_argmax_final(device const NcWinner* partials [[buffer(0)]],
+                            device uint* token [[buffer(1)]],
+                            ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcWinner tmp[8];
+  NcWinner v = nc_group_best(partials[tid], tmp, tid);
+  if (!tid) *token = v.token;
 }

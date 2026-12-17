@@ -41,8 +41,24 @@ struct NcQuantArgs {
 // Both combine and ogate write FP32 rows for decode or BF16 fragments when packed.
 // nc_moe_combine_rmsnorm(experts[M*10,768], cidx, weights, norm, out, packed:u32)
 //   M groups of 256. cidx maps [M,10] to compact rows.
-// nc_mtp_concat_norm(next_embedding:bf16, h, norm_e, norm_h, out[M,6144])
-//   (2,M) groups of 256. Pass already gathered next-token embeddings.
+// nc_mtp_concat_norm(table:bf16, h, norm_e, norm_h, out[M,6144], ids:u32)
+//   (2,M) groups of 256. Gather table[ids[m]] during normalization.
+// nc_argmax_part(logits, partials) 256 groups of 256, four tokens per lane.
+// nc_argmax_final(partials, token) one group of 256.
+struct NcWinner { NcUint key, token; };
+
+// Order IEEE float bits as unsigned integers, including subnormals. Both
+// zeros tie. A sequential max_element ignores NaNs except at token zero.
+static inline NcWinner nc_candidate(NcUint bits, NcUint token) {
+  NcUint mag = bits & 0x7fffffffu;
+  if (mag > 0x7f800000u) return {token == 0 ? 0xffffffffu : 0u, token};
+  if (!mag) bits = 0;
+  return {bits & 0x80000000u ? ~bits : bits ^ 0x80000000u, token};
+}
+static inline NcWinner nc_best(NcWinner a, NcWinner b) {
+  return b.key > a.key || (b.key == a.key && b.token < a.token) ? b : a;
+}
+
 struct NcPlanArgs {
   NcUint M, topk, E, tile_rows, gx_gu, gx_dn;  // topk=10, E=512
 };
