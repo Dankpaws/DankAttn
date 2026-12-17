@@ -131,7 +131,7 @@ struct Model::Impl {
     const uint32_t rows = expert ? M*TOP_K : M;
     if (M > MAXM)
       run(expert ? "nc_expert_relu_mxfp8_frag_pf" : "nc_relu2_mxfp8_frag_pf",
-          grid(k/32,(rows+15)/16),128,{x,f},NcFragArgs{k,rows},2);
+          grid(k/32,(rows+15)/16),expert ? 64 : 128,{x,f},NcFragArgs{k,rows},2);
     else
       run(expert ? "nc_expert_relu_mxfp8_frag" : "nc_relu2_mxfp8_frag",
           grid(k/128,rows),128,{x,f},k,2);
@@ -355,8 +355,19 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   const bool use_mmp = M > MAXM;
   mm(p+"wqkv",16,QKV,D,use_mmp && packed ? packed : x,qkv,use_mmp && packed != nil);
   mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil);
-  mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
-  mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
+  if (use_mmp && packed) {
+    static_assert(GDP_HEADS == 24 && K_HH == 3 && D == 3072);
+    auto projection = [&](const char* name, uint32_t n) {
+      auto& w = weight(p+name,n*D,16);
+      if (w.n != n || w.k != D || w.experts != 1) mtl::die("wrong GDP projection shape");
+      return w.data;
+    };
+    run("nc_raw_gdp_pf",grid(2,(M+31)/32),128,
+        {packed,projection("w_decay",24),projection("w_beta",72),decay,beta_l},M,5);
+  } else {
+    mm(p+"w_decay",16,GDP_HEADS,D,x,decay);
+    mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l);
+  }
   NcGdpArgs a{M,read_base+cache,m.pos,write_base+cache};
   if (!pf && !use_mmp) {
     static_assert(MAXM == NC_GDP_MAXM && DK == 128 && DV == 64 && K_HH == 3 && GDP_HEADS == 24);
@@ -473,7 +484,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     begin(n);
   }
   // Every mixer/FFN output is followed by a read before its buffer is reused.
-  // Decode consumes that write on the first read only. MoE shortcuts then
+  // The first read consumes that write exactly once. MoE shortcuts then
   // read the same committed streams as the mixer, before its own update.
   struct WideWrite {
     Buffer update, shared;
@@ -481,17 +492,17 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
   } pending{};
   auto write = [&](const string& p, Buffer y, Buffer shared=nil) {
     auto gain=raw(p+"write_logit",3,32), retention=raw(p+"ret_logit",3,32);
-    if (M <= MAXM) pending={y,shared,gain,retention};
-    else if (shared) flat("nc_wide_write_add",D/4,{streams,y,shared,gain,retention},M);
-    else flat("nc_wide_write",D/4,{streams,y,gain,retention},M);
+    pending={y,shared,gain,retention};
   };
   auto read = [&](const string& p, Buffer x, Buffer packed=nil, Buffer mx=nil, bool keep_x=true) {
     auto logits=raw(p+"read_logit",3,32), norm=raw(p+"norm",D);
     if (pending.update) {
       std::array<uint32_t,2> flags{uint32_t(pending.shared != nil),uint32_t(keep_x)};
-      run(mx ? "nc_wide_write_read_rmsnorm_mxfp8" : "nc_wide_write_read_rmsnorm",grid(M),256,
+      const char* kernel = mx ? "nc_wide_write_read_rmsnorm_mxfp8" :
+                           packed ? "nc_wide_write_read_rmsnorm_frag" : "nc_wide_write_read_rmsnorm";
+      run(kernel,grid(M),256,
           {streams,logits,norm,x,pending.update,pending.shared ? pending.shared : pending.update,
-           pending.gain,pending.retention,mx},flags,mx ? 9 : 8);
+           pending.gain,pending.retention,mx ? mx : packed},flags,(mx || packed) ? 9 : 8);
       pending={};
     } else if (mx) {
       run("nc_wide_read_rmsnorm_mxfp8",grid(M),256,{streams,logits,norm,x,mx},uint32_t(keep_x),5);
@@ -510,7 +521,8 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
   for (uint32_t b=0;b<layers;++b) {
     const auto& block=BLOCKS[b];
     string p=string(b<10?"b0":"b")+std::to_string(b)+".";
-    read(p+"attn_",x,wide,block.gdp ? nil : mx);
+    // All GDP prefill projections now consume the packed BF16 input.
+    read(p+"attn_",x,wide,block.gdp ? nil : mx,!(block.gdp && wide));
     if (block.moe) read(p+"moe.short_",shortcut,short_f);
     if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf);
     else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx);
