@@ -13,14 +13,15 @@ using nc_u32 = uint32_t;
 // Bind buffers in listed order, followed by the indicated constant struct.
 struct NcNormArgs { nc_u32 width; };  // 3072 Q or 128 K (round result to BF16)
 struct NcDsaArgs { nc_u32 p0, fp8; }; // fp8=1 trunk, 0 MTP
+enum { NC_IDX_BQ = 8, NC_IDX_BK = 16 };
 struct NcIndexArgs {
-  nc_u32 p0, first, stride, prescored; // first = local query offset of this slab
+  nc_u32 p0, first, stride, prescored, rows; // first = local query offset of this slab
 };
 struct NcVitArgs { nc_u32 rows, cols; }; // patch grid
 struct NcLinearArgs { nc_u32 M, N, K; };
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(NcDsaArgs)==8 && sizeof(NcIndexArgs)==16 && sizeof(NcNormArgs)==4);
+static_assert(sizeof(NcDsaArgs)==8 && sizeof(NcIndexArgs)==20 && sizeof(NcNormArgs)==4);
 static_assert(sizeof(NcVitArgs)==8 && sizeof(NcLinearArgs)==12);
 constexpr unsigned NC_ASPLIT = 16, NC_TOPK = 2048;
 constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
@@ -33,8 +34,9 @@ constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 // nc_idx_score_topk2048 R/256: qi8,ki8,qs,ks,wi,selected,scratch,NcIndexArgs
 //   selected uint32[M,2048] (only first min(pos+1,2048) live), scratch
 //   uint32[R,stride], stride >= p0+first+R. Tile M in slabs of R rows.
-//   Optionally run nc_idx_scores (ceil(stride/8),R)/256 with identical
-//   bindings first and prescored=1 for more parallelism on long contexts.
+//   With prescored=1 and rows=R, first run nc_idx_scores
+//   (ceil((p0+first+R)/NC_IDX_BK),ceil(R/NC_IDX_BQ))/(32*NC_IDX_BQ)
+//   or nc_idx_scores_small (ceil((p0+first+R)/8),R)/256 with identical bindings.
 // nc_dsa_decode (M,16,16)/32 or nc_dsa_prefill M/128:
 //   q,K,V,Kscale,Vscale,selected,dst,NcDsaArgs (dummy scales for BF16).
 //   q and final out [M,16,256]. Decode dst is partials [M,16,16,258].
