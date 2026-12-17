@@ -290,8 +290,9 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (w.n != n || w.k != k || w.experts != (grouped ? EXPERTS : 1))
     mtl::die(("wrong matrix shape "+name).c_str());
   if (bits == 16 && M <= MAXM) {
-    if (packed || n%4 || k%128) mtl::die("invalid BF16 decode layout");
-    run("nc_bf16_mm",grid(n/4,(M+3)/4),128,{input,w.data,y},NcBf16Args{n,k,M,n==VOCAB},3);
+    if (packed || n%4 || k%256) mtl::die("invalid BF16 decode layout");
+    run(M == 1 ? "nc_bf16_mm" : "nc_bf16_verify",grid(n/4,(M+3)/4),128,
+        {input,w.data,y},NcBf16Args{n,k,M,n==VOCAB},3);
     return;
   }
   if (bits == 16 && n%32) {
@@ -548,6 +549,7 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
 }
 
 void Model::Impl::nc_argmax_vocab(Arg token) {
+  static_assert(D % 256 == 0);
   static_assert(VOCAB == 256*1024 && sizeof(NcWinner) == 8);
   // Keep M intact for the next depth's hidden-row offset.
   Raw last{tmp("draft_hidden"),size_t(M-1)*D*4,D*4};

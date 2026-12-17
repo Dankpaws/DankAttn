@@ -1,34 +1,55 @@
 // Decode only. All producers supply BF16-rounded values in FP32 rows.
-// Lane l owns quartets l, l+32, ... for every M. Rows only changes reuse.
+// Physical lanes i and i+16 load quartets (2i,2i+1) and (2i+32,2i+33).
+// Exchange the middle two so each accumulator still visits q, q+32, ...
 template<uint Rows>
-static inline void nc_bf16_tile(device const float4* x, device const bfloat4* w,
+static inline void nc_bf16_tile(device const float4* x, device const uint4* w,
                                device float* y, constant NcBf16Args& a,
                                uint m, uint n, ushort lane) {
   const uint stride = a.K / 4;
+  const bool odd = lane >= 16;
+  const uint q = 2 * (lane & 15) + uint(odd);
   float4 acc[Rows] = {};
-#pragma clang loop unroll_count(4)
-  for (uint q = lane; q < stride; q += 32) {
-    const float4 weight = float4(w[n * stride + q]);
+#pragma clang loop unroll_count(2)
+  for (uint base = 0; base < stride; base += 64) {
+    const uint4 pair = w[(n * stride + base) / 2 + lane];
+    const uint2 other = simd_shuffle_xor(odd ? pair.xy : pair.zw, ushort(16));
+    const float4 first = float4(as_type<bfloat4>(odd ? other : pair.xy));
+    const float4 second = float4(as_type<bfloat4>(odd ? pair.zw : other));
 #pragma clang loop unroll(full)
-    for (uint r = 0; r < Rows; ++r)
-      acc[r] = fma(x[(m + r) * stride + q], weight, acc[r]);
+    for (uint r = 0; r < Rows; ++r) {
+      const uint i = (m + r) * stride + base + q;
+      acc[r] = fma(x[i], first, acc[r]);
+      acc[r] = fma(x[i + 32], second, acc[r]);
+    }
   }
 #pragma clang loop unroll(full)
   for (uint r = 0; r < Rows; ++r) {
     float s = (acc[r].x + acc[r].y) + (acc[r].z + acc[r].w);
+    // Logical masks 16,8,4,2,1 under the lane permutation above.
 #pragma clang loop unroll(full)
-    for (ushort mask = 16; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
+    for (ushort mask = 8; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
+    s += simd_shuffle_xor(s, ushort(16));
     if (!lane) y[(m + r) * a.N + n] = a.logits ? s : float(bfloat(s));
   }
 }
 
 kernel void nc_bf16_mm(device const float4* x [[buffer(0)]],
-                       device const bfloat4* w [[buffer(1)]],
+                       device const uint4* w [[buffer(1)]],
                        device float* y [[buffer(2)]],
                        constant NcBf16Args& a [[buffer(3)]],
                        uint2 tg [[threadgroup_position_in_grid]],
                        ushort sg [[simdgroup_index_in_threadgroup]],
                        ushort lane [[thread_index_in_simdgroup]]) {
+  nc_bf16_tile<1>(x, w, y, a, 0, tg.x * 4 + sg, lane);
+}
+
+kernel void nc_bf16_verify(device const float4* x [[buffer(0)]],
+                           device const uint4* w [[buffer(1)]],
+                           device float* y [[buffer(2)]],
+                           constant NcBf16Args& a [[buffer(3)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
   const uint m = tg.y * 4, n = tg.x * 4 + sg;
   switch (a.M - m) {
     case 1: nc_bf16_tile<1>(x, w, y, a, m, n, lane); break;
