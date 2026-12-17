@@ -178,10 +178,10 @@ struct Model::Impl {
   }
   void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
           Buffer input, Buffer y, bool packed=false, bool down=false);
-  void dense(const string& p, Buffer x, Buffer y, uint32_t h);
-  std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed);
+  void dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx);
+  std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
   void gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf);
-  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed=nil, bool cache_only=false);
+  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only=false);
   void forward(Rows ids, bool want_logits, bool pf);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token);
@@ -363,13 +363,13 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (a.ksplit > 1) { a.red=2; dispatch(); }
 }
 
-void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h) {
+void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx) {
   auto a = tmp("dense",PFM*DENSE_H*4);
-  mm(p+"w1",80,h,D,x,a);
+  mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil);
   mm(p+"w2",80,D,h,relu_frag(a,h,false),y,true);
 }
 
-std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer packed) {
+std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx) {
   auto parts=tmp("router"), ids=tmp("top"), prob=tmp("prob"), cidx=tmp("cidx");
   const bool prefill = M > MAXM;
   if (prefill)
@@ -391,7 +391,7 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
   run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined},uint32_t(use_mmp),5);
   auto routed=tmp("routed"), shared=tmp("shared");
   mm(p+"up_proj",16,D,LATENT,combined,routed,use_mmp);
-  dense(p+"shared_",x,shared,SHARED_H);
+  dense(p+"shared_",x,shared,SHARED_H,mx);
   return {routed,shared};
 }
 
@@ -419,9 +419,9 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   mm(p+"wo",16,D,O_GATE,f,y,use_mmp);
 }
 
-void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, bool cache_only) {
+void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only) {
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
-  auto f=frag(x,D,true);
+  auto f=mx ? mx : frag(x,D,true);
   if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true);
   mm(p+"mqa.wk",80,256,D,f,k,true);
   mm(p+"mqa.wv",80,256,D,f,v,true);
@@ -459,7 +459,6 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     run("nc_dsa_decode",grid(M,Q_HEADS,ASPLIT),32,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
     run("nc_dsa_merge",grid(M,Q_HEADS),256,{part,o});
   }
-  flat("nc_round",M*4096,{o});
   mm(p+"mqa.wo",80,D,4096,o,y);
 }
 
@@ -486,7 +485,12 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     }
     begin(n);
   }
-  auto read = [&](const string& p, Buffer x, Buffer packed=nil) {
+  auto read = [&](const string& p, Buffer x, Buffer packed=nil, Buffer mx=nil, bool keep_x=true) {
+    if (mx) {
+      run("nc_wide_read_rmsnorm_mxfp8",grid(M),256,
+          {streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x,mx},uint32_t(keep_x),5);
+      return;
+    }
     run(packed ? "nc_wide_read_rmsnorm_frag" : "nc_wide_read_rmsnorm",grid(M),256,
         {streams,raw(p+"read_logit",3,32),raw(p+"norm",D),x,packed});
   };
@@ -494,24 +498,28 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf) {
     flat("nc_wide_write",D/4,{streams,y,raw(p+"write_logit",3,32),raw(p+"ret_logit",3,32)},M);
   };
   auto x=tmp("x"), shortcut=tmp("shortcut"), update=tmp("update");
-  // Both reads precede the mixer, which can also overwrite the generic frag buffer.
-  auto wide=tmp("wide_frag",PFM*D*2), short_f=tmp("short_frag",PFM*D*2);
+  // Decode BF16 projections read x directly. Reuse the prefill scratch for
+  // MX fragments, which must survive the routed experts' use of tmp("frag").
+  Buffer scratch_f=tmp("wide_frag",PFM*D*2);
+  Buffer wide=M > MAXM ? scratch_f : nil;
+  Buffer short_f=M > MAXM ? tmp("short_frag",PFM*D*2) : nil;
+  Buffer mx=M <= MAXM ? scratch_f : nil;
   for (uint32_t b=0;b<layers;++b) {
     const auto& block=BLOCKS[b];
     string p=string(b<10?"b0":"b")+std::to_string(b)+".";
-    read(p+"attn_",x,wide);
+    read(p+"attn_",x,wide,block.gdp ? nil : mx);
     if (block.moe) read(p+"moe.short_",shortcut,short_f);
     if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf);
-    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide);
+    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
-    read(p+"ffn_",x);
+    read(p+"ffn_",x,nil,mx,false);
     if (block.moe) {
-      auto [routed,shared] = moe(p+"moe.",shortcut,x,short_f);
+      auto [routed,shared] = moe(p+"moe.",shortcut,x,short_f,mx);
       flat("nc_wide_write_add",D/4,{streams,routed,shared,raw(p+"ffn_write_logit",3,32),
                                     raw(p+"ffn_ret_logit",3,32)},M);
     } else {
-      dense(p+"dense.",x,update,DENSE_H);
+      dense(p+"dense.",x,update,DENSE_H,mx);
       write(p+"ffn_",update);
     }
   }
@@ -535,7 +543,7 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
     run("nc_norm",grid(M),256,{src,raw("mtp."+name,D),dst});
   };
   norm(x,"attn_norm",input);
-  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM,nil,cache_only);
+  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM,nil,nil,cache_only);
   if (cache_only) return;
   flat("nc_add",M*D,{x,z,r});
   flat("nc_round",M*D,{r});

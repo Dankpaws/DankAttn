@@ -28,6 +28,7 @@ struct NcMxArgs {
 // nc_embed_repeat(ids:u32, table:bf16, streams)  threads (3072,M)
 // nc_wide_read_rmsnorm(streams, read, norm, out)  M groups of 256
 // nc_wide_read_rmsnorm_frag(streams, read, norm, out, frag:bf16)  same grid
+// nc_wide_read_rmsnorm_mxfp8(streams, read, norm, out, frag:bf16, keep_x:uint)  same grid
 // nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
 // nc_wide_write_add(streams, routed, shared, write, retention)  same grid
 // nc_relu2_mxfp8_frag(x, frag:bf16, K:u32)  (K/128,M) groups of 128
