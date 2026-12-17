@@ -13,13 +13,9 @@ kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
   for (uint s = 0; s < 3; ++s) streams[(3 * p.y + s) * 3072 + p.x] = x;
 }
 
-kernel void nc_wide_read_rmsnorm(device const bfloat4* streams [[buffer(0)]],
-                                 device const float* logits [[buffer(1)]],
-                                 device const bfloat4* norm [[buffer(2)]],
-                                 device float4* out [[buffer(3)]],
-                                 uint m [[threadgroup_position_in_grid]],
-                                 ushort tid [[thread_index_in_threadgroup]]) {
-  threadgroup float sums[8];
+static inline void nc_read_norm(device const bfloat4* streams, device const float* logits,
+                                device const bfloat4* norm, device float4* out, device bfloat4* frag,
+                                uint m, ushort tid, threadgroup float* sums) {
   float coeff[3];
   float4 mix[3];
   for (uint s = 0; s < 3; ++s) coeff[s] = float(bfloat(sigm(logits[s])));
@@ -37,7 +33,40 @@ kernel void nc_wide_read_rmsnorm(device const bfloat4* streams [[buffer(0)]],
   const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
   for (uint i = 0; i < 3; ++i) {
     const uint d = base + i * 256;
-    out[m * 768 + d] = float4(bfloat4(mix[i] * r * float4(norm[d])));
+    const bfloat4 y = bfloat4(mix[i] * r * float4(norm[d]));
+    out[m * 768 + d] = float4(y);
+    // frag_off preserves the low two column bits, so a quartet is contiguous.
+    if (frag) frag[frag_off(m, d * 4, 3072) / 4] = y;
+  }
+}
+
+kernel void nc_wide_read_rmsnorm(device const bfloat4* streams [[buffer(0)]],
+                                 device const float* logits [[buffer(1)]],
+                                 device const bfloat4* norm [[buffer(2)]],
+                                 device float4* out [[buffer(3)]],
+                                 uint m [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_read_norm(streams, logits, norm, out, nullptr, m, tid, sums);
+}
+
+kernel void nc_wide_read_rmsnorm_frag(device const bfloat4* streams [[buffer(0)]],
+                                      device const float* logits [[buffer(1)]],
+                                      device const bfloat4* norm [[buffer(2)]],
+                                      device float4* out [[buffer(3)]],
+                                      device bfloat4* frag [[buffer(4)]],
+                                      uint m [[threadgroup_position_in_grid]],
+                                      ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[8];
+  nc_read_norm(streams, logits, norm, out, frag, m, tid, sums);
+}
+
+static inline void nc_write_update(device bfloat4* streams, float4 u, device const float* write_logit,
+                                   device const float* retention, uint2 p) {
+  for (uint s = 0; s < 3; ++s) {
+    const uint i = (3 * p.y + s) * 768 + p.x;
+    const float keep = 1.0f - 0.1f * sigm(-retention[s]);
+    streams[i] = bfloat4(fma(u, float4(2.0f * sigm(write_logit[s])), float4(streams[i]) * keep));
   }
 }
 
@@ -46,12 +75,17 @@ kernel void nc_wide_write(device bfloat4* streams [[buffer(0)]],
                           device const float* write_logit [[buffer(2)]],
                           device const float* retention [[buffer(3)]],
                           uint2 p [[thread_position_in_grid]]) {
-  const float4 u = update[p.y * 768 + p.x];
-  for (uint s = 0; s < 3; ++s) {
-    const uint i = (3 * p.y + s) * 768 + p.x;
-    const float keep = 1.0f - 0.1f * sigm(-retention[s]);
-    streams[i] = bfloat4(fma(u, float4(2.0f * sigm(write_logit[s])), float4(streams[i]) * keep));
-  }
+  nc_write_update(streams, update[p.y * 768 + p.x], write_logit, retention, p);
+}
+
+kernel void nc_wide_write_add(device bfloat4* streams [[buffer(0)]],
+                              device const float4* routed [[buffer(1)]],
+                              device const float4* shared [[buffer(2)]],
+                              device const float* write_logit [[buffer(3)]],
+                              device const float* retention [[buffer(4)]],
+                              uint2 p [[thread_position_in_grid]]) {
+  const uint i = p.y * 768 + p.x;
+  nc_write_update(streams, routed[i] + shared[i], write_logit, retention, p);
 }
 
 // 448 = 1.75 * 2^8. Compare the significand directly to avoid log2
@@ -75,6 +109,14 @@ static inline uchar nc_e4m3(float x, thread float& rounded) {
   return uchar((bin * 8 + int(units)) | int((as_type<uint>(x) >> 24) & 128u));
 }
 
+static inline bfloat nc_quant_value(float v, thread float& scale, thread uchar& code) {
+  scale = nc_scale(simd_max(abs(v)));
+  const float inv_scale = as_type<float>((254u << 23) - as_type<uint>(scale));
+  float rounded;
+  code = nc_e4m3(v * inv_scale, rounded);
+  return bfloat(rounded * scale);
+}
+
 kernel void nc_mxfp8_quant_act(device const float* x [[buffer(0)]],
                                device uchar* bytes [[buffer(1)]],
                                device half* scales [[buffer(2)]],
@@ -86,25 +128,46 @@ kernel void nc_mxfp8_quant_act(device const float* x [[buffer(0)]],
   const uint k_blk = p.x * 4 + sg;
   if (k_blk * 32 >= a.K) return;
   const uint k = k_blk * 32 + lane, i = p.y * a.K + k;
-  const float v = x[i];
-  const float scale = nc_scale(simd_max(abs(v)));
-  const float inv_scale = as_type<float>((254u << 23) - as_type<uint>(scale));
-  float rounded;
-  const uchar code = nc_e4m3(v * inv_scale, rounded);
+  float scale;
+  uchar code;
+  const bfloat value = nc_quant_value(x[i], scale, code);
   if (!a.frag) {
     if (lane == 0) scales[i / 32] = half(scale);
     bytes[i] = code;
-    qdq[i] = bfloat(rounded * scale);
+    qdq[i] = value;
   } else {
-    qdq[frag_off(p.y, k, a.K)] = bfloat(rounded * scale);
+    qdq[frag_off(p.y, k, a.K)] = value;
   }
 }
 
-kernel void nc_clamped_relu2(device const float* x [[buffer(0)]],
-                             device float* y [[buffer(1)]],
-                             uint i [[thread_position_in_grid]]) {
-  const float h = max(0.0f, 16.0f * tanh(x[i] / 16.0f));
-  y[i] = float(bfloat(h * h));
+// One SIMD group per 32 contiguous columns, including compact expert rows.
+template<bool Expert>
+static inline void nc_relu_quant(device const float* x, device bfloat* frag, uint K, uint2 p) {
+  const float t = 16.0f * tanh(x[p.y * K + p.x] / 16.0f);
+  // Only the expert path rounds the clamp before squaring.
+  const float h = max(0.0f, Expert ? float(bfloat(t)) : t);
+  const float v = float(bfloat(h * h));
+  float scale;
+  uchar code;
+  frag[frag_off(p.y, p.x, K)] = nc_quant_value(v, scale, code);
+}
+
+kernel void nc_relu2_mxfp8_frag(device const float* x [[buffer(0)]],
+                                device bfloat* frag [[buffer(1)]],
+                                constant uint& K [[buffer(2)]],
+                                uint2 p [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+  nc_relu_quant<false>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
+}
+
+kernel void nc_expert_relu_mxfp8_frag(device const float* x [[buffer(0)]],
+                                      device bfloat* frag [[buffer(1)]],
+                                      constant uint& K [[buffer(2)]],
+                                      uint2 p [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+  nc_relu_quant<true>(x, frag, K, uint2(p.x * 128 + sg * 32 + lane, p.y));
 }
 
 // Four fixed 768-column partitions. A separate dispatch joins them in
