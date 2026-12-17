@@ -91,7 +91,7 @@ if not (0 < accepted <= proposed and 2 * rounds < proposed <= 3 * rounds):
 PY
 sh "$SERVE" start
 sh "$SERVE" smoke
-if [ -f "$PACK/pack-vision-00.bin" ]; then
+if "$PY" -c 'import json, sys; sys.exit(not json.load(open(sys.argv[1]))["overlays"].get("vision"))' "$PACK/manifest.json"; then
   "$PY" - "$REF/test_image.png" "$NEMOCHONK_PORT" <<'PY'
 import base64, json, os, re, sys
 from pathlib import Path

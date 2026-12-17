@@ -3,6 +3,7 @@
 #include "../core/config.h"
 #include "../core/scheduler.h"
 #include "../lookup.h"
+#include <charconv>
 #include <numeric>
 #include <sstream>
 
@@ -11,13 +12,20 @@ namespace nemochonk {
 #include "serve.inc"
 
 static Tokens read_tokens(const std::string& path) {
-  if (!path.ends_with(".json")) return dankattn::cli::read_ids(path);
+  if (!path.ends_with(".json")) {
+    auto data = mtl::slurp(path);
+    if (data.size() % sizeof(uint32_t)) mtl::die("partial binary token");
+    Tokens ids(data.size() / sizeof(uint32_t));
+    if (!ids.empty()) memcpy(ids.data(), data.data(), data.size());
+    return ids;
+  }
   id json = dankattn::jload(path);
   id ids = [json isKindOfClass:NSDictionary.class] ? json[@"tokens"] : json;
   if (![ids isKindOfClass:NSArray.class]) mtl::die("expected token array");
   Tokens v;
   for (id t in ids) {
-    if (![t isKindOfClass:NSNumber.class] || [t doubleValue] != [t unsignedIntValue] ||
+    if (![t isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)t) == CFBooleanGetTypeID() ||
+        [t doubleValue] != [t unsignedIntValue] ||
         [t unsignedIntValue] >= VOCAB) mtl::die("invalid token");
     v.push_back([t unsignedIntValue]);
   }
@@ -156,7 +164,15 @@ int main(int argc, char** argv) {
     Tokens ids = argc >= 4 ? read_tokens(argv[3]) : Tokens{1,1000,1001};
     if (ids.empty() || ids.size() > MAX_CTX || *std::max_element(ids.begin(),ids.end()) >= VOCAB)
       mtl::die("bad prompt");
-    uint64_t n = test || fixture || mode == "pprof" ? 0 : argc > 4 ? strtoull(argv[4],nullptr,10) : 32;
+    uint64_t n = 0;
+    if (!test && !fixture && mode != "pprof") {
+      n = 32;
+      if (argc > 4) {
+        const char* end = argv[4] + strlen(argv[4]);
+        auto parsed = std::from_chars(argv[4], end, n);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) mtl::die("invalid token count");
+      }
+    }
     if (n > MAX_CTX || n + ids.size() > MAX_CTX) mtl::die("context overflow");
     if (!cap) cap = std::max<uint32_t>(MAXM, uint32_t(ids.size()+n));
     if (cap < ids.size()+n || (test && cap < MAXM)) mtl::die("insufficient CAP");

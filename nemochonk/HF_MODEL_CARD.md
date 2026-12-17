@@ -34,8 +34,8 @@ Preserves the checkpoint's native serving precision (no re-quantization of route
 - **Routed MoE experts (28 layers + MTP, 512 experts, top-10, latent 768 → hidden 4096)**: Native **MXFP4** (E2M1, group size 32, exact UE8M0 power-of-two scales)
 - **Sparse-MQA (`wq/wk/wv/wo`), indexer `wq_b`, dense FFNs, shared experts, MTP linear/MQA/shared**: Native **MXFP8** (E4M3FN, group size 32, exact UE8M0 power-of-two scales matching checkpoint `qscale_weight`)
 - **GDP recurrent mixers, latent `down_proj`/`up_proj`, indexer `wk`/`weights_proj`, embeddings, `lm_head`, norms, Pixtral ViT overlay**: **BF16** (FP32 router logits/biases, GDP decay/beta, and wide-residual FMA)
-- **KV caches**: Runtime FP8 (128-group power-of-two scales) on the 8 trunk DSA sparse-MQA layers (`~4 KB/tok` + `~2 KB/tok` FP8 indexer K cache); BF16 KV on the MTP block
-- **Speculative decoding**: Native depth-3 MTP (`pack-mtp-00.bin`) + 3-gram prefix lookup
+- **KV caches**: Runtime FP8 (128-group power-of-two scales) on the 8 trunk DSA sparse-MQA layers (`~4 KB/tok` + `~1 KB/tok` FP8 indexer K cache); BF16 KV on the MTP block
+- **Speculative decoding**: Native depth-3 MTP (`pack-mtp-00.bin`) with 3-gram prefix lookup when the overlay is absent
 
 ### Preliminary Quality & Determinism (Day-0, vs PyTorch FP32 Golden Reference)
 
@@ -54,7 +54,7 @@ Measured on Mac Studio (M5 Ultra, 96 GB) against the standalone PyTorch FP32 gol
 ## Hardware & Memory Requirements
 
 - **Apple Silicon with Metal 4 / `MetalPerformancePrimitives`** (Mac Studio M5 Ultra 96 GB recommended; `iogpu.wired_limit_mb=90112`).
-- **Unified Memory (Day-0 pack):** **~71.5 GiB** wired estimate at `cap=4096` (~77.7 GiB at native 1M context with both overlays). *Note: This Day-0 pack currently includes redundant FP16 compatibility buffers (~16 GiB) that are slated for cleanup in a follow-up pack revision.*
+- **Unified Memory (Day-0 pack):** **~72.1 GiB** wired estimate at `cap=4096` (~80.3 GiB at native 1M context with both overlays). *Note: This Day-0 pack currently includes redundant FP16 compatibility buffers (~12.5 GiB) that are slated for cleanup in a follow-up pack revision.*
 - **Storage:** **~70 GiB** on SSD (`pack-00.bin`..`pack-17.bin` + `pack-mtp-00.bin` + `pack-vision-00.bin`).
 
 ## Quickstart
@@ -67,10 +67,10 @@ sh build.sh nemochonk
 hf download Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn --local-dir ./nemochonk-pack
 
 # 3. Start OpenAI / Anthropic-compatible server on :8345
-NEMOCHONK_PACK=./nemochonk-pack DANKATTN_CAP=16384 server/nemochonk_serve.sh start
+NEMOCHONK_PACK=./nemochonk-pack NEMOCHONK_CAP=16384 server/nemochonk_serve.sh start
 ```
 
-Requires a Tekken v15 loader (`mistral-common==2.0.0rc1` or `tiktoken`) alongside the DankAttn server dependencies. Supports `reasoning_effort` (`low`, `high` default, `max`) and separates `reasoning_content` / Anthropic thinking blocks automatically.
+Requires a Tekken v15 loader (`mistral-common==2.0.0rc1` or `tiktoken`) alongside the DankAttn server dependencies. Install `opencv-python-headless` for vision. Supports `reasoning_effort` (`low`, `high` default, `max`) and separates `reasoning_content` / Anthropic thinking blocks automatically.
 
 ## Preliminary Day-0 Speeds (Unoptimized Baseline, M5 Ultra 96 GB)
 

@@ -114,13 +114,17 @@ model_meta() {
   esac
 }
 
+pack_format() {
+  "$(pick_python)" -c 'import json, sys; m=json.load(open(sys.argv[1])); print(m.get("format") or m.get("engine", ""))' "$1/manifest.json" 2>/dev/null || true
+}
+
 pack_meta() {
   # $1 = pack directory: the engine family comes from the manifest's format
   M_PACK_PATH="$(cd "$1" && pwd)"
   M_NAME="$(basename "$M_PACK_PATH")"
   M_HF_REPO=""
   M_PACK_DIRNAME="$M_NAME"
-  fmt="$("$(pick_python)" -c 'import json, sys; m=json.load(open(sys.argv[1])); print(m.get("format") or m.get("engine", ""))' "$M_PACK_PATH/manifest.json" 2>/dev/null || true)"
+  fmt="$(pack_format "$M_PACK_PATH")"
   case "$fmt" in
     opus-pack-v0)          family_meta qwen ;;  # Qwen4 MoE / dense, Qwen3.8-Flash-Next (frozen format id)
     dankattn-inkling2-v1)  family_meta inkling2 ;;
@@ -285,24 +289,12 @@ ensure_binary() {
 
 check_pack() {
   # Native v1 stores a descriptor list with three ranges per tensor.
-  if [ "${M_FAMILY:-}" = nemochonk ] || grep -Eq '"engine"[[:space:]]*:[[:space:]]*"nemochonk"' "$1/manifest.json"; then
-    "$(pick_python)" - "$1" <<'PYTHON'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-m = json.loads((p / "manifest.json").read_text())
-if m.get("engine") != "nemochonk" or m.get("format_version") != 1 or not m.get("tensors"):
-    sys.exit("expected a NemoChonk v1 pack")
-sizes = []
-for name in m["files"]:
-    if pathlib.Path(name).name != name or not (p / name).is_file():
-        sys.exit(f"invalid or missing shard {name}")
-    sizes.append((p / name).stat().st_size)
-for t in m["tensors"]:
-    for prefix in ("", "s", "aux_"):
-        i, off, n = t["file"], t[prefix+"off"], t[prefix+"bytes"]
-        if not 0 <= i < len(sizes) or min(off, n) < 0 or off + n > sizes[i]:
-            sys.exit("invalid NemoChonk shard range")
-PYTHON
+  family=${M_FAMILY:-}
+  if [ "${2:-}" = auto ]; then
+    family=$(pack_format "$1")
+  fi
+  if [ "$family" = nemochonk ]; then
+    "$(pick_python)" "$ROOT/server/nemochonk_pack.py" "$1"
     return $?
   fi
   "$(pick_python)" "$ROOT/tools/check_pack.py" "$1"
@@ -370,7 +362,7 @@ repo, dest = sys.argv[1], sys.argv[2]
 snapshot_download(repo_id=repo, local_dir=dest)
 ' "$M_HF_REPO" "$dest"
   fi
-  if ! problem="$(check_pack "$dest" 2>&1)"; then
+  if ! problem="$(check_pack "$dest" auto 2>&1)"; then
     die "Incomplete pack at $dest ($problem). Check the repository and retry the download."
   fi
   say "Ready: $dest"
@@ -638,7 +630,7 @@ model_status() {
   extra_packs="$(other_packs)"
   if [ -n "$extra_packs" ]; then echo "Other local packs"; fi
   for n in $extra_packs; do
-    if problem="$(check_pack "$ROOT/models/$n" 2>&1)"; then
+    if problem="$(check_pack "$ROOT/models/$n" auto 2>&1)"; then
       printf '  %-15s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
     else
       printf '  %-15s: incomplete (%s, %s)\n' "$n" "$ROOT/models/$n" "$problem"

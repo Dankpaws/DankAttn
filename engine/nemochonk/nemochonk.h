@@ -31,7 +31,8 @@ struct Model {
   void reset();
   void save();
   void restore();
-  std::string images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs);
+  std::string images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
+                     const std::atomic<bool>* cancel = nullptr);
   void step(Rows ids, bool want_logits = true, bool prefill = false);
   uint32_t draft(Rows shifted, bool deeper, bool predict);
   const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }

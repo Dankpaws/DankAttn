@@ -18,11 +18,18 @@ from engine_frontend import (
     effective_tools, install_security_middleware, json_body, parse_chat_params, payload_too_large,
     queue_callback, register_common_routes, run_chat_completion_n, unavailable,
 )
+from nemochonk_pack import check_pack
 from nemochonk_chat import MIN_P, Reply, Tekken, encode_chat
 
 
 class NemoEngine(EngineProc):
     """Keep EngineProc's protocol, resume and idle watchdog with explicit POSIX pipes."""
+
+    no_spec = False
+
+    def _submit(self, ids, max_new, spec, *args, **kwargs):
+        # The shared legacy completions route requests speculation by default.
+        return super()._submit(ids, max_new, spec and not self.no_spec, *args, **kwargs)
 
     def _spawn(self):
         reader, writer = os.pipe()
@@ -79,12 +86,14 @@ class NemoEngine(EngineProc):
 def create_app(args):
     pack = Path(args.pack)
     tok = Tekken(pack / "tekken.json")
-    vision = (pack / "pack-vision-00.bin").is_file()
+    vision = bool(check_pack(pack)["overlays"].get("vision"))
     end = tok.special("[/THINK]")
     eng = NemoEngine([args.engine, args.pack, "serve"],
                      env=dict(os.environ, NEMOCHONK_CAP=str(args.cap), DANKATTN_CAP=str(args.cap)),
                      default_stops=[tok.special("</s>")], think_end=end, think_force=[end],
                      idle_unload_s=args.idle_unload)
+
+    eng.no_spec = args.no_spec
 
     def encode(body):
         return encode_chat(tok, body, vision=vision, allow_local_media=args.allow_local_media)

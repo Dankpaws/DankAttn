@@ -14,7 +14,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
 
   bool constrained = q.flags & 64u, thinking = q.flags & 4u;
   Decoder dec(m, (q.flags & 1u) && !constrained);
-  bad = m.images(q.ids, q.imgs);
+  bad = m.images(q.ids, q.imgs, &q.cancel);
   if (!bad.empty()) return error(bad);
   uint32_t row = dec.feed(q.ids, &q.cancel);
   double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -26,7 +26,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     std::vector<std::pair<uint32_t, float>> tops;
     auto t = sched::sample_row_exact(q, sampler, m.C, m.logits, size_t(r)*VOCAB*4, VOCAB,
         constrained ? &mask : nullptr, .005f, pos, lp, tops, &m.gpu);
-    if ((q.flags & 128u) && !sched::is_stop_token(EOS, q, t))
+    if (!q.cancel && (q.flags & 128u) && !sched::is_stop_token(EOS, q, t))
       proto::send_logprob(q.rid, t, lp, tops);
     return t;
   };
@@ -47,11 +47,12 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     if (have_anchor && !force && !constrained) {
       auto room = max_new - count - 1;
       if (thinking && thoughts < q.budget) room = std::min(room, q.budget - thoughts - 1);
-      if (dec.round(anchor, room, sample, emit)) break;
+      if (dec.round(anchor, room, sample, emit, &q.cancel)) break;
       continue;
     }
     if (have_anchor) {
-      row = dec.feed(Rows(&anchor, 1));
+      row = dec.feed(Rows(&anchor, 1), &q.cancel);
+      if (q.cancel) break;
       have_anchor = false;
     }
     bool jump = false;

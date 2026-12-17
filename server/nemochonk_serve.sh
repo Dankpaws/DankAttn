@@ -7,6 +7,17 @@ CAP=${NEMOCHONK_CAP:-1048576}
 LOG=$T/nemochonk-server.log
 PY=${PYTHON:-$T/.venv/bin/python}
 [ -x "$PY" ] || PY=${PYTHON:-python3}
+# Accept both "start --pack DIR" and "--pack DIR [start]".
+[ "$#" -gt 0 ] || { echo "expected an action or --pack DIR" >&2; exit 64; }
+action=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --pack) [ "$#" -ge 2 ] || { echo "--pack requires a directory" >&2; exit 64; }
+            PACK=$2; shift 2 ;;
+    *) [ -z "$action" ] || { echo "unexpected argument: $1" >&2; exit 64; }
+       action=$1; shift ;;
+  esac
+done
 case "$PORT" in ''|*[!0-9]*) exit 64 ;; esac
 url=http://127.0.0.1:$PORT
 health() { curl -fs -m 2 "$url/health" >/dev/null; }
@@ -50,7 +61,7 @@ start() {
   echo "start failed; see $LOG" >&2
   return 1
 }
-case "${1:-}" in
+case "${action:-start}" in
   start) start ;;
   stop) stop ;;
   restart) stop; start ;;
@@ -74,5 +85,5 @@ answer = d["choices"][0]["message"]["content"] or ""
 print(answer, d["usage"])
 if not re.search(r"\b323\b", answer):
     sys.exit("smoke failed")' ;;
-  *) echo "usage: $0 start|stop|restart|status|logs|smoke" >&2; exit 64 ;;
+  *) echo "usage: $0 [--pack DIR] start|stop|restart|status|logs|smoke" >&2; exit 64 ;;
 esac
