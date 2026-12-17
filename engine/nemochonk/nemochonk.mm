@@ -249,13 +249,13 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   }
   if (grouped && M == 1) {
     run("nc_mxfp4_moe_single",grid(n/32,TOP_K),128,
-        {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down},5);
+        {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down,M},5);
     return;
   }
   if (grouped && M <= MAXM) {
     auto e = bind("nc_mxfp4_moe_mm",{w.data,w.aux,x,y,tmp("slots"),tmp("roff"),
                                      tmp("rcnt"),tmp("rlist"),tmp("wtile")});
-    NcMx4Args a{n,k,down};
+    NcMx4Args a{n,k,down,M};
     [e setBytes:&a length:sizeof(a) atIndex:9];
     [e dispatchThreadgroupsWithIndirectBuffer:tmp("ind") indirectBufferOffset:(down?12:0)
                          threadsPerThreadgroup:grid(128)];

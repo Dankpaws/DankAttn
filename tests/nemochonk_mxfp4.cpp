@@ -104,7 +104,8 @@ static void check(NcMx4Args a) {
   std::vector<float> x(MAXM*K);
   for (auto& v:x) v=(int(rng()%31)-15)*.125f;
 
-  auto run = [&](uint count,uint off,bool single=false) {
+  auto run = [&](uint count,uint off,uint rows=MAXM) {
+    a.M=rows;
     uint slots[]={0,2}, roff[]={0,off}, rcnt[]={off,count};
     std::vector<uint> list(off+count);
     std::vector<bfloat4> frag(((off+count+15)/16)*16*K/4);
@@ -124,10 +125,10 @@ static void check(NcMx4Args a) {
             for (int l=31; l>=0; --l) {
               current=l;
               stage=0;
-              if (single)
+              if (rows==1)
                 nc_mxfp4_moe_single(w.data(),s.data(),frag.data(),y.data(),slots,a,{nf,off},sg,l);
               else nc_mxfp4_moe_mm(w.data(),s.data(),frag.data(),y.data(),slots,roff,rcnt,
-                              list.data(),tiles,a,{nf,t},sg,l);
+                              list.data(),rows<=4 ? nullptr : tiles,a,{nf,rows<=4 ? 1u : t},sg,l);
             }
         }
     for (uint i=0; i<off*N; ++i) assert(std::isnan(y[i]));
@@ -149,9 +150,14 @@ static void check(NcMx4Args a) {
   // Stress rounding with widely varying exponents and every tail length.
   for (auto& v:s) v=100+rng()%48;
   batch=run(MAXM,13);
-  auto direct=run(1,1,true);
-  for (uint i=0; i<N; ++i)
-    assert(std::bit_cast<uint>(direct[i])==std::bit_cast<uint>(batch[i]));
+  // No tile list for short batches. Exercise every expert occupancy,
+  // including singleton experts in multi-token batches.
+  for (uint rows=1; rows<=4; ++rows)
+    for (uint count=1; count<=rows; ++count) {
+      auto small=run(count,rows,rows);
+      for (uint i=0; i<count*N; ++i)
+        assert(std::bit_cast<uint>(small[i])==std::bit_cast<uint>(batch[i]));
+    }
   float worst=0;
   for (uint count=1; count<MAXM; ++count) {
     auto small=run(count,count==1?0:5);
@@ -167,6 +173,6 @@ static void check(NcMx4Args a) {
 }
 
 int main() {
-  check({EXPERT_H,LATENT,0});
-  check({LATENT,EXPERT_H,1});
+  check({EXPERT_H,LATENT,0,MAXM});
+  check({LATENT,EXPERT_H,1,MAXM});
 }

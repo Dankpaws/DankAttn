@@ -24,20 +24,24 @@ static inline void nc_mx4_tile(device const uint4* w, device const uchar* scales
   for (uint r = 0; r < Rows; ++r)
     base[r] = frag_off(a.down ? row + r : (Single ? 0 : rlist[row + r]), k, a.K) / 4;
 
-  for (uint ks = sg; ks < a.K / 32; ks += 4) {
-    const uint4 v = w[ks * 32 + lane];
+  // Each 32-wide stripe spans 32 uint4s, 32 scales and 128 bfloat4s.
+  // Walk every fourth stripe and share its unpacked weights across Rows.
+  w += lane;
+  scales += n;
+  for (uint stripe = sg * 32; stripe < a.K; stripe += 128) {
+    const uint4 v = w[stripe];
     float4 lo[Rows], hi[Rows];
 #pragma clang loop unroll(full)
     for (uint r = 0; r < Rows; ++r) {
-      lo[r] = float4(x[base[r] + ks * 128]);
-      hi[r] = float4(x[base[r] + ks * 128 + 2]);
+      lo[r] = float4(x[base[r] + stripe * 4]);
+      hi[r] = float4(x[base[r] + stripe * 4 + 2]);
     }
 #pragma clang loop unroll(full)
     for (uint j = 0; j < 4; ++j) {
       const uint shift = (j & 1) * 4;
       const float4 u = nc_mx4_quartet(v[j / 2] >> shift);
       const float4 t = nc_mx4_quartet(v[2 + j / 2] >> shift);
-      const float s = as_type<float>(uint(scales[ks * 32 + n + 8 * j]) << 23);
+      const float s = as_type<float>(uint(scales[stripe + 8 * j]) << 23);
 #pragma clang loop unroll(full)
       for (uint r = 0; r < Rows; ++r)
         acc[r][j] = fma(dot(u, lo[r]) + dot(t, hi[r]), s, acc[r][j]);
@@ -92,7 +96,10 @@ kernel void nc_mxfp4_moe_mm(device const uint4* w [[buffer(0)]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[4 * 4 * 32];
-  const uint tile = wtile[tg.y], z = tile >> 16, start = (tile & 65535) * 4;
+  // Each token visits an expert at most once. For M <= 4 every active
+  // expert has exactly one tile, so tile and slot prefixes coincide.
+  const uint tile = a.M <= 4 ? tg.y << 16 : wtile[tg.y];
+  const uint z = tile >> 16, start = (tile & 65535) * 4;
   const uint row = roff[z] + start;
   // Each N fragment occupies K uint4s and K UE8M0 bytes.
   const uint offset = (slots[z] * (a.N / 32) + tg.x) * a.K;
