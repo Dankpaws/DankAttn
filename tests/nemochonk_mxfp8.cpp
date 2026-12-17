@@ -97,7 +97,10 @@ static void check(uint K, bool exact) {
         for (int lane=31; lane>=0; --lane) {
           current=lane;
           stage=0;
-          nc_mxfp8_mm(frag.data(),w.data(),scales.data(),y.data(),{N,K,M},{g/4,m/4},g%4,lane);
+          if (M == 1)
+            nc_mxfp8_mm_m1(frag.data(),w.data(),scales.data(),y.data(),{N,K,M},{g/2,0},g%2,lane);
+          else
+            nc_mxfp8_mm(frag.data(),w.data(),scales.data(),y.data(),{N,K,M},{g/4,m/4},g%4,lane);
         }
     return y;
   };

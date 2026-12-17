@@ -58,6 +58,19 @@ static inline void nc_mx_tile(device const bfloat4* x, device const uint4* w,
   }
 }
 
+// Keep multi-row register requirements out of single-token decode.
+// Two independent SIMD groups cover eight output columns per threadgroup.
+kernel void nc_mxfp8_mm_m1(device const bfloat4* x [[buffer(0)]],
+                           device const uint4* w [[buffer(1)]],
+                           device const uchar* scales [[buffer(2)]],
+                           device float* y [[buffer(3)]],
+                           constant NcMxArgs& a [[buffer(4)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+  nc_mx_tile<1>(x, w, scales, y, a, 0, tg.x * 2 + sg, lane);
+}
+
 kernel void nc_mxfp8_mm(device const bfloat4* x [[buffer(0)]],
                         device const uint4* w [[buffer(1)]],
                         device const uchar* scales [[buffer(2)]],
