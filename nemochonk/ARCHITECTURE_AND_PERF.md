@@ -79,14 +79,40 @@ sequentially with a separate BF16 KV cache. Set `DANKATTN_MTP_DEPTH` to
 1 through 4 to tune the draft length. Missing or invalid values default to 3.
 Only the final shifted row goes through the draft vocabulary projection.
 
-Speculative decoding checks the committed history for a matching trigram
-first. With MTP enabled, the earlier continuation must have room for the
-configured depth before the current trigram. Lookup proposes at most the
-matched suffix length, capped at 15 tokens. MTP still updates its KV and
-index caches on lookup hits. The target verifies every proposal. GDP writes
-verification results to the alternate state and convolution bank, so rejection
-can restore the previous bank and cache positions before replaying the
-committed prefix. The CLI reports lookup rounds alongside total acceptance.
+Lookup tries a matching trigram before MTP. With MTP enabled the earlier
+continuation needs room for the configured depth before the current trigram.
+The match length caps the proposal at up to 15 tokens. MTP still advances
+its shifted KV and index caches on lookup hits and single-token rounds.
+
+By default, verification of up to five input rows writes intermediate GDP
+matrices and convolution rings into four additional banks (120.75 MiB on
+the full pack). On a mismatch the decoder selects the bank after the last
+committed input. The target KV and hidden rows are already in order. The
+mismatching target sample becomes the next anchor. Longer lookup spans,
+packs that would exceed the engine's wired budget, and
+`DANKATTN_NC_PREFIX=0` use two-bank restore and replay for partial commits.
+Run `prefixcheck` with a prompt and at least 35 rows of capacity to compare
+consecutive partial commits with direct execution.
+
+Set `DANKATTN_NC_ADAPTIVE=1` without an explicit valid `DANKATTN_MTP_DEPTH`
+to let each request probe depths 1–3 and single-token decode. The controller
+starts at depth 2 and scores expected committed rows per millisecond using
+conditional acceptance at each reached draft position. It measures proposal,
+verification and recovery time separately from sampling. An alternative
+needs a 5% lead for three observations to switch. If single-token decode
+wins, the next eight non-lookup rounds advance MTP caches without drafting.
+Lookup uses a fixed depth-3 availability threshold and tracks its own yield
+and time by match-length bucket and proposed span. The CLI reports the
+actual depth histogram, lookup acceptance, prefix selections and replays.
+
+`DANKATTN_NC_CONSTRAINED=1` opts masked requests into speculation when the
+request enables it. A disallowed first draft reduces verification to the
+anchor. Each target sample consumes its own mask, including after an accepted
+draft. A forced span interrupts verification and is fed once. Masks and
+forced spans work with speculation disabled as well. Chat requests with
+`response_format` set to `json_object` or `json_schema` use the shared
+grammar driver from the first token. They skip the thinking budget and
+disable forced spans when returning logprobs.
 
 Pixtral uses 30 layers of width 2,048, bidirectional attention within each image
 and 2D rotary positions. Keep residuals in BF16 or FP32 because the last layer
@@ -119,8 +145,10 @@ Top-1 agreement across all positions must reach 0.95. The long prompt exercises
 index selection and retains full logits for its final eight rows.
 
 The gate compares 32-token greedy and speculative outputs, checks MTP
-acceptance, runs the long-prompt benchmark and leaves the server running
-after a successful capacity and arithmetic smoke test. With a vision overlay,
+acceptance, runs the long-prompt benchmark and compares adaptive and replay
+outputs with AR. It checks consecutive partial commits, seeded sampling,
+logprobs, mask interruptions and HTTP schemas. It leaves the test server
+running with constrained speculation enabled. With a vision overlay,
 it also checks transcription of NEMO 42 from `NEMOCHONK_REF/test_image.png`. Logs and candidates
 stay under `build/nemochonk-gate.*`. The token-only fixture command cannot
 evaluate vision embeddings. Score vision separately from the final image-end

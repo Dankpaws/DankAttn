@@ -14,8 +14,8 @@ import uvicorn
 from fastapi import FastAPI, Request
 
 from engine_frontend import (
-    BadRequest, EngineProc, PayloadTooLarge, Unavailable, add_security_args, bad_request,
-    effective_tools, install_security_middleware, json_body, parse_chat_params, payload_too_large,
+    BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable, add_security_args, bad_request,
+    effective_tools, get_vocab_masker_async, install_security_middleware, json_body, parse_chat_params, payload_too_large,
     queue_callback, register_common_routes, run_chat_completion_n, unavailable,
 )
 from nemochonk_pack import check_pack
@@ -83,6 +83,18 @@ class NemoEngine(EngineProc):
             time.sleep(2)
 
 
+def constrained_callback(driver, deliver):
+    # NemoChonk requests one control per committed token, including during
+    # speculative verification. Logprob records never advance the grammar.
+    def track(item):
+        if isinstance(item, int):
+            driver.on_token(item)
+        elif isinstance(item, dict):
+            driver.close()
+        deliver(item)
+    return track
+
+
 def create_app(args):
     pack = Path(args.pack)
     tok = Tekken(pack / "tekken.json")
@@ -107,7 +119,7 @@ def create_app(args):
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
-        lanes = []
+        lanes, drivers = [], []
         try:
             body = await json_body(request)
             if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
@@ -117,19 +129,34 @@ def create_app(args):
             if len(ids) >= args.cap:
                 return bad_request("prompt exceeds context capacity")
             tools = effective_tools(body)[1]
+            rf = p["response_format"]
+            masker = await get_vocab_masker_async(tok) if rf else None
+            # The prompt ends outside [THINK]. JSON starts immediately, so a
+            # forced [/THINK] at the budget boundary would corrupt the grammar.
+            budget = 0 if rf else (p["thinking_budget"] or 0)
             await asyncio.to_thread(eng.ensure_awake)
             loop = asyncio.get_running_loop()
             for i in range(p["n"]):
                 q = asyncio.Queue()
+                cb = queue_callback(loop, q)
+                if rf:
+                    driver = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops),
+                                               allow_ff=p["top_logprobs"] is None, masker=masker)
+                    drivers.append(driver)
+                    cb = constrained_callback(driver, cb)
                 eid = await eng.submit_async(
                     ids, p["max_new"], not args.no_spec, p["temp"], p["top_p"], p["top_k"],
-                    (p["seed"] + i) % (1 << 64), eng.metered(queue_callback(loop, q)),
-                    think_budget=p["thinking_budget"] or 0, min_p=p["min_p"], vision_imgs=images,
+                    (p["seed"] + i) % (1 << 64), eng.metered(cb),
+                    constrained=bool(rf), think_budget=budget, min_p=p["min_p"], vision_imgs=images,
                     top_logprobs=p["top_logprobs"], penalties=p["penalties"])
                 lanes.append((eid, q, Reply(tok, tools)))
+                if rf:
+                    driver.start(eid)
         except PayloadTooLarge as exc:
             return payload_too_large(str(exc))
         except (BadRequest, Unavailable, struct.error, asyncio.CancelledError) as exc:
+            for driver in drivers:
+                driver.close()
             for eid, _, _ in lanes:
                 eng.cancel(eid)
             if isinstance(exc, asyncio.CancelledError):

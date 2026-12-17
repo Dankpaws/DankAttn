@@ -94,8 +94,41 @@ for depth in 1 2 3 4; do
   DANKATTN_MTP_DEPTH=$depth "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/code.spec.$depth"
   cmp "$work/code.gen" "$work/code.spec.$depth"
 done
-sh "$SERVE" start
+(
+  unset DANKATTN_MTP_DEPTH
+  DANKATTN_NC_ADAPTIVE=1 DANKATTN_NC_PREFIX=1 "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/adaptive" 2>"$work/adaptive.log"
+  cat "$work/adaptive.log"
+  grep -Eq "^policy adaptive .*prefix selections [1-9]" "$work/adaptive.log"
+  cmp "$work/code.gen" "$work/adaptive"
+  DANKATTN_NC_PREFIX=0 "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/replay"
+  cmp "$work/code.gen" "$work/replay"
+)
+DANKATTN_NC_PREFIX=1 "$BIN" "$PACK" prefixcheck "$work/chat_primes.json"
+DANKATTN_NC_PREFIX=1 "$PY" nemochonk/check_spec.py "$BIN" "$PACK" "$work/chat_primes.json" "$work/gen"
+DANKATTN_NC_CONSTRAINED=1 sh "$SERVE" start
 sh "$SERVE" smoke
+"$PY" - "$NEMOCHONK_PORT" <<'PY'
+import json, os, sys
+from urllib.request import Request, urlopen
+
+schema = dict(type="object", required=["answer"], additionalProperties=False,
+              properties={"answer": dict(type="string", enum=["north", "south"])})
+for logprobs in (False, True):
+    body = dict(messages=[dict(role="user", content="Choose north or south.")],
+                response_format=dict(type="json_schema", json_schema=dict(name="direction", schema=schema)),
+                temperature=0, max_tokens=48, logprobs=logprobs)
+    req = Request(f"http://127.0.0.1:{sys.argv[1]}/v1/chat/completions", json.dumps(body).encode(),
+                  {"Content-Type": "application/json"})
+    if os.getenv("DANKATTN_API_KEY"):
+        req.add_header("Authorization", "Bearer " + os.environ["DANKATTN_API_KEY"])
+    with urlopen(req, timeout=120) as response:
+        choice = json.load(response)["choices"][0]
+    if json.loads(choice["message"]["content"]) not in ({"answer": "north"}, {"answer": "south"}):
+        sys.exit("schema smoke failed")
+    if logprobs and not choice.get("logprobs", {}).get("content"):
+        sys.exit("missing constrained logprobs")
+print("schema smoke PASS")
+PY
 if "$PY" -c 'import json, sys; sys.exit(not json.load(open(sys.argv[1]))["overlays"].get("vision"))' "$PACK/manifest.json"; then
   "$PY" - "$REF/test_image.png" "$NEMOCHONK_PORT" <<'PY'
 import base64, json, os, re, sys

@@ -1,4 +1,5 @@
 #include "nemochonk.h"
+#include "policy.h"
 #include "../core/cli.h"
 #include "../core/config.h"
 #include "../core/scheduler.h"
@@ -116,6 +117,45 @@ static int check(Model& m, Tokens ids, bool pf) {
   return different ? 1 : 0;
 }
 
+// Compare a chain of partial commits with the same tokens fed directly.
+// Poison the rejected suffix so stale convolution, KV or hidden rows show up
+// on the next step. Each keep length starts at all three ring offsets.
+static int prefix_check(Model& m, Tokens ids) {
+  constexpr uint32_t width = MAX_MTP_DEPTH + 1;
+  std::vector<float> reference;
+  Tokens drafts;
+  for (bool verify : {false, true}) {
+    m.reset();
+    size_t offset = 0;
+    for (uint32_t round = 0; round <= 3 * MAX_MTP_DEPTH; ++round) {
+      uint32_t keep = 1 + round % MAX_MTP_DEPTH;
+      Tokens chunk;
+      for (uint32_t i = 0; i < keep; ++i) chunk.push_back(ids[(m.pos+i)%ids.size()]);
+      if (verify) {
+        m.save();
+        chunk.resize(width, 1000 + round);
+      }
+      m.step(chunk);
+      if (verify && !m.select_prefix(keep)) mtl::die("GDP prefix capture unavailable");
+      if (verify) {
+        if (memcmp(reference.data()+offset, m.row(0), size_t(keep)*VOCAB*sizeof(float)))
+          mtl::die("GDP prefix logit mismatch");
+      } else reference.insert(reference.end(), m.row(0), m.row(keep));
+      offset += size_t(keep)*VOCAB;
+      if (m.has_mtp) {
+        Tokens shifted(chunk.begin()+1, chunk.begin()+keep);
+        shifted.push_back(ids[m.pos%ids.size()]);
+        auto next = m.draft_multi(shifted, 1);
+        if (verify) {
+          if (next.front() != drafts[round]) mtl::die("GDP prefix MTP mismatch");
+        } else drafts.push_back(next.front());
+      }
+    }
+  }
+  puts("prefixcheck PASS");
+  return 0;
+}
+
 static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   Decoder dec(m, mode == "spec", true);
   m.profile = mode == "pprof";
@@ -149,11 +189,17 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
           ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
   if (count > 1)
     fprintf(stderr, "decode tokens %u wall %.2f ms gpu %.2f ms\n", count-1, dt*1000, m.gpu_ms-prefill_gpu_ms);
-  if (dec.speculate)
+  if (dec.speculate) {
     fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%) depth %u lookup rounds %u proposed %u\n",
             m.has_mtp?"mtp":"lookup",
             dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed),
             m.has_mtp ? dec.mtp_depth : 0, dec.lookup_rounds, dec.lookup_tokens);
+    fprintf(stderr, "policy %s AR %u MTP depths 1..4 %u %u %u %u lookup accepted %u "
+                    "prefix selections %u replays %u draft %.2f verify %.2f recovery %.2f ms\n",
+            dec.policy.enabled ? "adaptive" : "fixed", dec.by_depth[0], dec.by_depth[1],
+            dec.by_depth[2], dec.by_depth[3], dec.by_depth[4], dec.policy.lookup_accepted,
+            dec.prefix_selections, dec.replays, dec.draft_ms, dec.verify_ms, dec.replay_ms);
+  }
   for (auto& [op,ms] : m.timings) fprintf(stderr,"%30s %.4f ms\n",op.c_str(),ms);
   return 0;
 }
@@ -169,7 +215,7 @@ int main(int argc, char** argv) {
       Model m(argv[1], cap ? cap : MAX_CTX);
       return serve(m);
     }
-    bool test = mode == "vtest" || mode == "pfcheck";
+    bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";
     if (!fixture && !test && mode != "gen" && mode != "spec" && mode != "bench" &&
         mode != "dprof" && mode != "pprof") mtl::die("unknown mode");
@@ -187,6 +233,12 @@ int main(int argc, char** argv) {
       }
     }
     if (n > MAX_CTX || n + ids.size() > MAX_CTX) mtl::die("context overflow");
+    if (mode == "prefixcheck") {
+      constexpr uint32_t required = 3 * MAX_MTP_DEPTH * (MAX_MTP_DEPTH+1) / 2 + MAX_MTP_DEPTH+1;
+      if (cap && cap < required) mtl::die("insufficient prefixcheck CAP");
+      Model m(argv[1],cap ? cap : required);
+      return prefix_check(m,ids);
+    }
     if (!cap) cap = std::max<uint32_t>(MAXM, uint32_t(ids.size()+n));
     if (cap < ids.size()+n || (test && cap < MAXM)) mtl::die("insufficient CAP");
     Model m(argv[1],cap);

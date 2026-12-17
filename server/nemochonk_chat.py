@@ -30,6 +30,7 @@ class Tekken:
                     raise ValueError("expected Tekken v15")
                 self.special = self.native.get_special_token
                 self.size = self.native.n_words
+                self.offset = self.native.num_special_tokens
                 return
 
         # Tekken ranks are byte strings. token_str is lossy for partial UTF-8.
@@ -50,6 +51,14 @@ class Tekken:
 
     def get_vocab_size(self, **kwargs):
         return self.size
+
+    def get_vocab(self):
+        # VocabMasker should only sample ordinary text. Byte keys keep distinct
+        # UTF-8 fragments from collapsing to the same replacement character.
+        if self.native:
+            return {self.native.id_to_byte_piece(i): i for i in range(self.offset, self.size)}
+        return {self.bpe.decode_single_token_bytes(i): i + self.offset
+                for i in range(self.size - self.offset)}
 
     def encode(self, text, add_special_tokens=False):
         if self.native:

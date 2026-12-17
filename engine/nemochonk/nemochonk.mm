@@ -38,8 +38,9 @@ struct Model::Impl {
   Model& m;
   Slot slot;
   uint32_t layers = 0, M = 0, saved_pos = 0, saved_mtp = 0;
-  // Each GDP buffer contains two banks of ng layers. Every dispatch
-  // consumes one full layer and overwrites its entire destination.
+  // Each GDP bank holds ng layers. Every dispatch overwrites its
+  // entire destination, so only the initial bank needs clearing.
+  uint32_t banks = 2, prefixes = 0;
   uint32_t ng = 0, read_base = 0, write_base = 0, saved_base = 0;
   std::shared_ptr<NcVision> vision;
   std::unordered_map<string,Weight> weights;
@@ -494,7 +495,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
     mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
     mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l,false,false,order);
   }
-  NcGdpArgs a{M,read_base+cache,m.pos,write_base+cache};
+  NcGdpArgs a{M,read_base+cache,m.pos,write_base+cache,prefixes ? ng : 0u};
   if (!pf && !use_mmp) {
     static_assert(MAXM == NC_GDP_MAXM && DK == 128 && DV == 64 && K_HH == 3 && GDP_HEADS == 24);
     run(nc_gdp_conv_silu_gates,grid(QKV/128+M),32,
@@ -603,6 +604,9 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   uint32_t n=uint32_t(ids.size());
+  // Only the first forward after save reads and writes different banks.
+  static_assert(NC_GDP_PREFIXES == MAX_MTP_DEPTH && NC_GDP_PREFIXES + 1 <= MAXM);
+  prefixes = !pf && banks > 2 && read_base != write_base && n <= NC_GDP_PREFIXES + 1 ? n-1 : 0;
   auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
   memcpy(tokens.contents,ids.data(),n*4);
   begin(n);
@@ -815,6 +819,15 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   // page rounding and one full-resolution vision encode.
   size_t total=bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
                +(64u<<20)+(vision ? (1ull<<30) : 0);
+  if (dankattn::env_b_alias("DANKATTN_NC_PREFIX",nullptr,true)) {
+    const size_t extra=NC_GDP_PREFIXES*(state_bytes+conv_bytes);
+    if (total+extra<=WIRED_LIMIT) {
+      banks+=NC_GDP_PREFIXES;
+      total+=extra;
+    } else {
+      fprintf(stderr,"nemochonk GDP prefixes exceed wired budget, using replay\n");
+    }
+  }
   mtl::check_wired_limit(total,m.C.dev);
   if (total>WIRED_LIMIT) mtl::die("NemoChonk wired budget exceeded");
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
@@ -834,8 +847,8 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   heap=m.C.heap(arena);
   m.logits=tmp("logits",MAXM*VOCAB*4);
   m.C.track=true;
-  slot.state=m.C.buf(2*state_bytes);
-  slot.conv=m.C.buf(2*conv_bytes);
+  slot.state=m.C.buf(banks*state_bytes);
+  slot.conv=m.C.buf(banks*conv_bytes);
   auto cache=[&](bool fp8) {
     auto buf=[&](size_t stride){ return m.C.buf(stride*m.cap); };
     return KV{buf(fp8?256:512),buf(fp8?256:512),fp8?buf(8):tmp("dummy"),
@@ -861,21 +874,33 @@ void Model::reset() {
   pos=mtp_pos=0;
   auto& s=impl->slot;
   impl->read_base=impl->write_base=0;
-  memset(s.state.contents,0,s.state.length/2);
-  memset(s.conv.contents,0,s.conv.length/2);
+  impl->prefixes=0;
+  memset(s.state.contents,0,s.state.length/impl->banks);
+  memset(s.conv.contents,0,s.conv.length/impl->banks);
   s.image_positions.clear();
   s.embeddings.clear();
 }
 void Model::save() {
-  // Preserve the current bank. The first step writes the other bank,
+  // Preserve the current bank. The first step writes the next bank,
   // and subsequent steps can update that bank in place (including vtest).
   impl->saved_pos=pos;
   impl->saved_mtp=mtp_pos;
   impl->saved_base=impl->read_base;
-  impl->write_base=impl->ng-impl->read_base;
+  impl->prefixes=0;
+  impl->write_base=(impl->read_base+impl->ng)%(impl->banks*impl->ng);
+}
+bool Model::select_prefix(uint32_t keep) {
+  if (!keep || keep>impl->prefixes) return false;
+  impl->read_base=impl->write_base=nc_gdp_prefix_slot(impl->write_base,impl->ng,keep);
+  impl->prefixes=0;
+  // Target KV and hidden rows already contain the prefix. Shifted MTP
+  // still ends at the pre-verify position and catches up on the next draft.
+  pos=impl->saved_pos+keep;
+  return true;
 }
 void Model::restore() {
   // KV and index caches are append-only. Position limits their visible prefix.
+  impl->prefixes=0;
   pos=impl->saved_pos;
   mtp_pos=impl->saved_mtp;
   impl->read_base=impl->write_base=impl->saved_base;

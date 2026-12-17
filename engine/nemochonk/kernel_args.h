@@ -122,10 +122,19 @@ struct NcPlanArgs {
 //   (24,16) groups of 128.
 //   state[slots,24,64,128], o[M,1536].
 // nc_gdp_ogate_norm(o, gate, norm, out, packed:u32) (24,M) groups of 32.
-enum : NcUint { NC_CONV_TILE = 16, NC_GDP_MAXM = 16 };
+enum : NcUint { NC_CONV_TILE = 16, NC_GDP_MAXM = 16, NC_GDP_PREFIXES = 4 };
 struct NcGdpArgs {
   NcUint M, slot, pos, dst;  // read slot, absolute start position, write slot
+  NcUint prefix_stride;      // layers per bank, zero disables prefix stores
 };
+
+// The saved bank precedes dst. Nonfinal prefixes follow dst, wrapping
+// at most once and preserving the layer offset within the bank.
+static inline NcUint nc_gdp_prefix_slot(NcUint dst, NcUint stride, NcUint keep) {
+  const NcUint end = (2 + NC_GDP_PREFIXES) * stride;
+  const NcUint slot = dst + keep * stride;
+  return slot < end ? slot : slot - end;
+}
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(NcBf16Args) == 16);
@@ -133,6 +142,6 @@ static_assert(sizeof(NcMxArgs) == 12);
 static_assert(sizeof(NcQuantArgs) == 8);
 static_assert(sizeof(NcMx4Args) == 16);
 static_assert(sizeof(NcPlanArgs) == 24);
-static_assert(sizeof(NcGdpArgs) == 16);
+static_assert(sizeof(NcGdpArgs) == 20);
 #endif
 #endif

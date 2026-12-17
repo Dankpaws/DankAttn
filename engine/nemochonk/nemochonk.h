@@ -30,6 +30,9 @@ struct Model {
   ~Model();
   void reset();
   void save();
+  // After save and one verification step, commit a nonempty proper
+  // prefix. False leaves state unchanged for restore and replay.
+  bool select_prefix(uint32_t keep);
   void restore();
   std::string images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
                      const std::atomic<bool>* cancel = nullptr);

@@ -181,6 +181,14 @@ kernel void nc_gdp_conv_silu_gates(device const float4* raw [[buffer(0)]],
       x = float4(bfloat4(x * inv));
     }
     mixed[i] = x;
+    if (a.prefix_stride && t + 1 < a.M) {
+      const uint slot = nc_gdp_prefix_slot(a.dst, a.prefix_stride, t + 1);
+      device float4* prefix = ring + size_t(slot) * 3 * NC_C4 + c;
+      const uint next = a.pos + t + 1;
+      prefix[(next % 3) * NC_C4] = x1;
+      prefix[((next + 1) % 3) * NC_C4] = x2;
+      prefix[((next + 2) % 3) * NC_C4] = x3;
+    }
     x0 = x1;
     x1 = x2;
     x2 = x3;
@@ -287,6 +295,11 @@ kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
       device const float* v = x + NC_VBASE + k * 64 + sg;
       nc_delta(s0, key, v[0], gain);
       nc_delta(s1, key, v[32], gain);
+    }
+    if (a.prefix_stride && t + 1 < a.M) {
+      const uint slot = nc_gdp_prefix_slot(a.dst, a.prefix_stride, t + 1);
+      rows[slot * 24 * 64 * 32] = s0;
+      rows[slot * 24 * 64 * 32 + 32 * 32] = s1;
     }
     const float4 q = ((device const float4*)(x + h * 128))[lane];
     const float y0 = simd_sum(dot(s0, q)) * 0.08838834764831845f;
