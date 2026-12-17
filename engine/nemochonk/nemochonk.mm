@@ -24,11 +24,14 @@ static_assert(NC_ASPLIT == ASPLIT && NC_TOPK == INDEX_TOPK);
 static constexpr char glue[] = R"MSL(
 kernel void nc_raw(device const float* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
                    device float* y [[buffer(2)]], uint2 p [[threadgroup_position_in_grid]],
-                   uint2 size [[threadgroups_per_grid]], uint l [[thread_index_in_simdgroup]]) {
-  float s = 0;
-  for (uint i=l; i<3072; i+=32) s = fma(x[p.y*3072+i],float(w[p.x*3072+i]),s);
-  s = simd_sum(s);
-  if (!l) y[p.y*size.x+p.x] = float(bfloat(s));
+                   uint2 size [[threadgroups_per_grid]], ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup float tmp[4];
+  device const float4* xv = (device const float4*)(x + p.y * 3072u);
+  device const bfloat4* wv = (device const bfloat4*)(w + p.x * 3072u);
+  float4 acc = 0.0f;
+  for (uint i = t; i < 768u; i += 128u) acc = fma(xv[i], float4(wv[i]), acc);
+  float s = tg_sum((acc.x + acc.y) + (acc.z + acc.w), tmp, t, ushort(128));
+  if (!t) y[p.y * size.x + p.x] = float(bfloat(s));
 }
 kernel void nc_frag(device const float* x [[buffer(0)]], device bfloat* f [[buffer(1)]],
                     constant uint& k [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
@@ -232,7 +235,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     mtl::die(("wrong matrix shape "+name).c_str());
   if (bits == 16 && n%32) {
     if (k != D) mtl::die("raw projection width");
-    run("nc_raw",grid(n,M),32,{input,w.data,y});
+    run("nc_raw",grid(n,M),128,{input,w.data,y});
     return;
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
