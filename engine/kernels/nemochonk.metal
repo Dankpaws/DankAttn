@@ -23,16 +23,20 @@ static inline bfloat4 nc_wide_updated(bfloat4 prev, float4 u, float gain, float 
   return bfloat4(fma(u, float4(gain), float4(prev) * keep));
 }
 
-template<bool MX, bool Write = false>
+template<bool MX, bool Write = false, bool Shortcut = false>
 static inline void nc_read_norm(device bfloat4* streams, device const float* logits,
                                 device const bfloat4* norm, device float4* out, device bfloat4* frag,
                                 uint m, ushort tid, threadgroup float* sums,
                                 device const float4* update = nullptr, device const float4* add = nullptr,
-                                device const float* write_logit = nullptr, device const float* retention = nullptr) {
+                                device const float* write_logit = nullptr, device const float* retention = nullptr,
+                                device const float* short_logits = nullptr, device const bfloat4* short_norm = nullptr,
+                                device float4* shortcut = nullptr) {
   float coeff[3], gain[3], keep[3];
-  float4 mix[3];
+  float4 mix[3], short_mix[3];
+  float short_coeff[3], short_ss = 0;
   for (uint s = 0; s < 3; ++s) {
     coeff[s] = float(bfloat(sigm(logits[s])));
+    if (Shortcut) short_coeff[s] = float(bfloat(sigm(short_logits[s])));
     if (Write) {
       gain[s] = 2.0f * sigm(write_logit[s]);
       keep[s] = 1.0f - 0.1f * sigm(-retention[s]);
@@ -47,7 +51,7 @@ static inline void nc_read_norm(device bfloat4* streams, device const float* log
       u = update[m * 768 + d];
       if (add) u += add[m * 768 + d];
     }
-    float4 x = 0.0f;
+    float4 x = 0.0f, sx = 0.0f;
     for (uint s = 0; s < 3; ++s) {
       const uint k = (3 * m + s) * 768 + d;
       bfloat4 v = streams[k];
@@ -57,16 +61,41 @@ static inline void nc_read_norm(device bfloat4* streams, device const float* log
         streams[k] = v;
       }
       x = fma(float4(coeff[s]), float4(v), x);
+      if (Shortcut) sx = fma(float4(short_coeff[s]), float4(v), sx);
     }
     mix[i] = float4(bfloat4(x));
     const float4 v = transpose_lane4(mix[i], tid);
     for (uint j = 0; j < 4; ++j) ss = fma(v[j], v[j], ss);
+    if (Shortcut) {
+      short_mix[i] = float4(bfloat4(sx));
+      const float4 sv = transpose_lane4(short_mix[i], tid);
+      for (uint j = 0; j < 4; ++j) short_ss = fma(sv[j], sv[j], short_ss);
+    }
   }
-  const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
+  float r, short_r = 0;
+  if (Shortcut) {
+    // Two independent tg_sum reductions in the same order, sharing a barrier.
+    const float a = simd_sum(ss), b = simd_sum(short_ss);
+    if (!(tid & 31)) {
+      sums[tid / 32] = a;
+      sums[8 + tid / 32] = b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0, short_total = 0;
+    for (uint i = 0; i < 8; ++i) {
+      total += sums[i];
+      short_total += sums[8 + i];
+    }
+    r = rsqrt(total / 3072.0f + 1e-5f);
+    short_r = rsqrt(short_total / 3072.0f + 1e-5f);
+  } else {
+    r = rsqrt(tg_sum(ss, sums, tid, 256) / 3072.0f + 1e-5f);
+  }
   for (uint i = 0; i < 3; ++i) {
     const uint d = base + i * 256;
     const bfloat4 y = bfloat4(mix[i] * r * float4(norm[d]));
     if (out) out[m * 768 + d] = float4(y);
+    if (Shortcut) shortcut[m * 768 + d] = float4(bfloat4(short_mix[i] * short_r * float4(short_norm[d])));
     // frag_off preserves the low two column bits, so a quartet is contiguous.
     if (frag) frag[frag_off(m, d * 4, 3072) / 4] = MX ? nc_quant_quartet<4, 8>(y) : y;
   }
@@ -103,6 +132,28 @@ kernel void nc_wide_read_rmsnorm_mxfp8(device bfloat4* streams [[buffer(0)]],
                                        ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float sums[8];
   nc_read_norm<true>(streams, logits, norm, keep_x ? out : nullptr, frag, m, tid, sums);
+}
+
+// Attention and the MoE shortcut both read the same committed BF16 streams.
+kernel void nc_wide_write_read_moe(device bfloat4* streams [[buffer(0)]],
+                                    device const float* logits [[buffer(1)]],
+                                    device const bfloat4* norm [[buffer(2)]],
+                                    device float4* out [[buffer(3)]],
+                                    device const float4* update [[buffer(4)]],
+                                    device const float4* shared [[buffer(5)]],
+                                    device const float* write_logit [[buffer(6)]],
+                                    device const float* retention [[buffer(7)]],
+                                    device bfloat4* frag [[buffer(8)]],
+                                    device const float* short_logits [[buffer(9)]],
+                                    device const bfloat4* short_norm [[buffer(10)]],
+                                    device float4* shortcut [[buffer(11)]],
+                                    constant uint2& flags [[buffer(12)]],
+                                    uint m [[threadgroup_position_in_grid]],
+                                    ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[16];
+  nc_read_norm<true, true, true>(streams, logits, norm, out, flags.y ? frag : nullptr, m, tid, sums,
+                                 update, flags.x ? shared : nullptr, write_logit, retention,
+                                 short_logits, short_norm, shortcut);
 }
 
 kernel void nc_wide_write_read_rmsnorm(device bfloat4* streams [[buffer(0)]],
@@ -510,6 +561,52 @@ kernel void nc_moe_router_scores(device const float4* shortcut [[buffer(0)]],
 
 // One SIMD group per row selects all ten experts without TG barriers.
 // Each lane retains its 16 candidates. Ties always prefer the lowest ID.
+static inline uint nc_select_top10(device const float* logits, device const float* bias,
+                                    device float* weights, ushort lane) {
+  float score[16];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; ++i) {
+    const uint e = i * 32 + lane;
+    score[i] = sigm(logits[e]) + bias[e];
+  }
+  uint expert = 0;
+  for (uint j = 0; j < 10; ++j) {
+    // Reduce scores independently of the ID tie break. Only the winning
+    // rank needs its unbiased sigmoid, so keep it out of the search loop.
+    float peak[4];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i)
+      peak[i] = fmax(fmax(score[i], score[i + 4]), fmax(score[i + 8], score[i + 12]));
+    const float best = fmax(-INFINITY, fmax(fmax(peak[0], peak[1]), fmax(peak[2], peak[3])));
+    const float high = simd_max(best);
+    uint hits = 0;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i)
+      hits |= score[i] == best ? (1u << i) : 0u;
+    const uint id = best > -INFINITY ? ctz(hits) * 32 + lane : lane;
+    const uint pick = simd_min(best == high ? id : 512u);
+    if (lane == j) expert = high > -INFINITY ? pick : 512u;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i)
+      if (pick == i * 32 + lane) score[i] = -INFINITY;
+  }
+  const float selected = expert < 512 ? sigm(logits[expert]) : 0.0f;
+  float sum = 0;
+#pragma clang loop unroll(full)
+  for (ushort j = 0; j < 10; ++j) sum += simd_shuffle(selected, j);
+  if (lane < 10) weights[lane] = sum > 0 ? selected / sum * 3.16f : 0.0f;
+  return expert & 511u;
+}
+
+kernel void nc_moe_router_top10_single(device const float* logits [[buffer(0)]],
+                                        device const float* bias [[buffer(1)]],
+                                        device float* weights [[buffer(2)]],
+                                        device uint* slots [[buffer(3)]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+  const uint expert = nc_select_top10(logits, bias, weights, lane);
+  if (lane < 10) slots[lane] = expert;
+}
+
 kernel void nc_moe_router_top10_plan(device const float* logits [[buffer(0)]],
                                      device const float* bias [[buffer(1)]],
                                      device float* weights [[buffer(2)]],
@@ -526,59 +623,10 @@ kernel void nc_moe_router_top10_plan(device const float* logits [[buffer(0)]],
                                      ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup atomic_uint rows[512];
   threadgroup uint offsets[512], totals[16];
-  if (a.M > 1) {
-    atomic_store_explicit(&rows[tid], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  atomic_store_explicit(&rows[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   uint expert = 0;
-  if (m < a.M) {
-    float sigma[16], score[16];
-#pragma clang loop unroll(full)
-    for (uint i = 0; i < 16; ++i) {
-      const uint e = i * 32 + lane;
-      sigma[i] = sigm(logits[m * 512 + e]);
-      score[i] = sigma[i] + bias[e];
-    }
-    float sum = 0, selected = 0;
-    for (uint j = 0; j < 10; ++j) {
-      float best = -INFINITY, value = 0;
-      uint id = lane;
-#pragma clang loop unroll(full)
-      for (uint i = 0; i < 16; ++i) {
-        if (score[i] > best) {
-          best = score[i];
-          id = i * 32 + lane;
-          value = sigma[i];
-        }
-      }
-      const float high = simd_max(best);
-      const uint pick = simd_min(best == high ? id : 512u);
-      const float v = simd_shuffle(value, ushort(pick & 31));
-      sum += v;
-      if (lane == j) { expert = pick; selected = v; }
-#pragma clang loop unroll(full)
-      for (uint i = 0; i < 16; ++i)
-        if (pick == i * 32 + lane) score[i] = -INFINITY;
-    }
-    if (lane < 10) weights[m * 10 + lane] = sum > 0 ? selected / sum * 3.16f : 0.0f;
-  }
-
-  // AR has ten distinct experts. Use top-k order directly for both GEMMs.
-  if (a.M == 1) {
-    if (lane < 10) {
-      slots[lane] = expert;
-      roff[lane] = lane;
-      cidx[lane] = lane;
-      rcnt[lane] = 1;
-      rlist[lane] = 0;
-      wtile[lane] = uint(lane) << 16;
-    }
-    if (!lane) {
-      ind[0] = a.gx_gu; ind[1] = 10; ind[2] = 1;
-      ind[3] = a.gx_dn; ind[4] = 10; ind[5] = 1;
-    }
-    return;
-  }
+  if (m < a.M) expert = nc_select_top10(logits + m * 512, bias, weights + m * 10, lane);
 
   // At most one hit per row per expert. A bit mask gives both the count
   // and a deterministic compact row index without a second atomic pass.
@@ -600,7 +648,9 @@ kernel void nc_moe_router_top10_plan(device const float* logits [[buffer(0)]],
     slots[z] = tid;
     roff[z] = offset;
     rcnt[z] = count;
-    for (uint i = 0; i < tiles; ++i) wtile[tile + i] = (z << 16) | i;
+    if (a.M > 4) {
+      for (uint i = 0; i < tiles; ++i) wtile[tile + i] = (z << 16) | i;
+    }
   }
   if (tid == 511) {
     ind[0] = a.gx_gu; ind[1] = tile + tiles; ind[2] = 1;
@@ -663,7 +713,7 @@ kernel void nc_moe_combine_rmsnorm(device const float4* experts [[buffer(0)]],
                                    device const float* weights [[buffer(2)]],
                                    device const bfloat4* norm [[buffer(3)]],
                                    device bfloat4* frag [[buffer(4)]],
-                                   constant uint& packed [[buffer(5)]],
+                                   constant uint2& flags [[buffer(5)]],
                                    uint m [[threadgroup_position_in_grid]],
                                    ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float sums[8];
@@ -674,7 +724,7 @@ kernel void nc_moe_combine_rmsnorm(device const float4* experts [[buffer(0)]],
   if (d < 192) {
 #pragma clang loop unroll(full)
     for (uint j = 10 * m; j < 10 * m + 10; ++j)
-      x = fma(float4(weights[j]), experts[cidx[j] * 192 + d], x);
+      x = fma(float4(weights[j]), experts[(flags.y ? j : cidx[j]) * 192 + d], x);
   }
   const float4 v = transpose_lane4(x, tid);
   float ss = 0;
@@ -682,7 +732,7 @@ kernel void nc_moe_combine_rmsnorm(device const float4* experts [[buffer(0)]],
   const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 768.0f + 1e-5f);
   if (d < 192) {
     const bfloat4 y = bfloat4(x * r * float4(norm[d]));
-    if (packed) frag[frag_off(m, d * 4, 768) / 4] = y;
+    if (flags.x) frag[frag_off(m, d * 4, 768) / 4] = y;
     else ((device float4*)frag)[m * 192 + d] = float4(y);
   }
 }
