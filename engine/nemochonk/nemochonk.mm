@@ -298,6 +298,12 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     return;
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
+  Buffer x = packed ? input : frag(input,k,bits!=16,down ? TOP_K : 1);
+  if (bits == 80 && M <= MAXM) {
+    if (n%32 || k%32) mtl::die("invalid MXFP8 decode layout");
+    run("nc_mxfp8_mm",grid(n/16,(M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4);
+    return;
+  }
   bool use_mmp = !grouped && M > MAXM;
   string pkey = (use_mmp ? "mmp" : "mm") + std::to_string(bits);
   const bool router = use_mmp && bits == 16 && name.ends_with(".gate");
@@ -312,7 +318,6 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     p = m.C.pipe(operands(mm_src,bits,use_mmp,router),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
-  Buffer x = packed ? input : frag(input,k,bits!=16,down);
   MmArgs a;
   a.N=n; a.K=k; a.M=M;
   // Fixed partitions for a given weight, with a separate ordered join.
