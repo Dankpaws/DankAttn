@@ -12,6 +12,12 @@ using NcUint = std::uint32_t;
 #endif
 
 // Buffer order below. Launch exact grids. TG sizes are fixed across M.
+// nc_bf16_mm(x, w:bf16, y, args) (N/4,ceil(M/4)) groups of 128.
+// x is already rounded to BF16. Only logits retain full FP32 precision.
+struct NcBf16Args {
+  NcUint N, K, M, logits;
+};
+
 // nc_embed_repeat(ids:u32, table:bf16, streams)  threads (3072,M)
 // nc_wide_read_rmsnorm(streams, read, norm, out)  M groups of 256
 // nc_wide_write(streams, update, write, retention)  threads (768,M), four columns per thread
@@ -32,7 +38,8 @@ struct NcQuantArgs {
 //   One group of 512. All buffers uint. slots/roff/rcnt[512], nslots[1],
 //   rlist/cidx/wtile[M*10], ind[6] (two dispatches at byte offsets 0,12).
 //   mmpg rm=1, ldx=0 for W1, ldx=2 for W2. Use the same tile_rows for both.
-// nc_moe_combine_rmsnorm(experts[M*10,768], cidx, weights, norm, frag:bf16)
+// Both combine and ogate write FP32 rows for decode or BF16 fragments when packed.
+// nc_moe_combine_rmsnorm(experts[M*10,768], cidx, weights, norm, out, packed:u32)
 //   M groups of 256. cidx maps [M,10] to compact rows.
 // nc_mtp_concat_norm(next_embedding:bf16, h, norm_e, norm_h, out[M,6144])
 //   (2,M) groups of 256. Pass already gathered next-token embeddings.
@@ -47,12 +54,13 @@ struct NcPlanArgs {
 //   (24,M) groups of 128. Normalizes Q,K in place. g[M,24], beta[M,24,3].
 // nc_gdp_decode_step / nc_gdp_prefill_chunk(mixed, g, beta, state, o, args)
 //   (24,16) groups of 128. state[slots,24,64,128], o[M,1536].
-// nc_gdp_ogate_norm(o, gate, norm, frag:bf16) (24,M) groups of 32.
+// nc_gdp_ogate_norm(o, gate, norm, out, packed:u32) (24,M) groups of 32.
 struct NcGdpArgs {
   NcUint M, slot, pos;  // absolute position of first input token
 };
 
 #ifndef __METAL_VERSION__
+static_assert(sizeof(NcBf16Args) == 16);
 static_assert(sizeof(NcQuantArgs) == 8);
 static_assert(sizeof(NcPlanArgs) == 24);
 static_assert(sizeof(NcGdpArgs) == 12);

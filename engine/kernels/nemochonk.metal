@@ -3,6 +3,7 @@
 using namespace metal;
 #include "common.metal"
 #include "../nemochonk/kernel_args.h"
+#include "nemochonk_bf16.metal"
 
 kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
                             device const bfloat* table [[buffer(1)]],
@@ -197,6 +198,7 @@ kernel void nc_moe_combine_rmsnorm(device const float* experts [[buffer(0)]],
                                    device const float* weights [[buffer(2)]],
                                    device const bfloat* norm [[buffer(3)]],
                                    device bfloat* frag [[buffer(4)]],
+                                   constant uint& packed [[buffer(5)]],
                                    uint m [[threadgroup_position_in_grid]],
                                    ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float sums[8];
@@ -209,7 +211,9 @@ kernel void nc_moe_combine_rmsnorm(device const float* experts [[buffer(0)]],
   const float r = rsqrt(tg_sum(ss, sums, tid, 256) / 768.0f + 1e-5f);
   for (uint i = 0; i < 3; ++i) {
     const uint d = tid + i * 256;
-    frag[frag_off(m, d, 768)] = bfloat(x[i] * r * float(norm[d]));
+    const bfloat v = bfloat(x[i] * r * float(norm[d]));
+    if (packed) frag[frag_off(m, d, 768)] = v;
+    else ((device float*)frag)[m * 768 + d] = float(v);
   }
 }
 

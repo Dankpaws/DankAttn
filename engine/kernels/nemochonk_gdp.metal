@@ -156,12 +156,19 @@ kernel void nc_gdp_ogate_norm(device const float* out [[buffer(0)]],
                               device const float* gate [[buffer(1)]],
                               device const bfloat* norm [[buffer(2)]],
                               device bfloat* frag [[buffer(3)]],
+                              constant uint& packed [[buffer(4)]],
                               uint2 p [[threadgroup_position_in_grid]],
                               ushort lane [[thread_index_in_simdgroup]]) {
   const uint d = p.x * 64 + lane, i = p.y * 1536 + d;
   const float x = float(bfloat(out[i])) * silu(gate[i]);
   const float y = float(bfloat(out[i + 32])) * silu(gate[i + 32]);
   const float r = rsqrt(simd_sum(fma(x, x, y * y)) / 64.0f + 1e-5f);
-  frag[frag_off(p.y, d, 1536)] = bfloat(x * r * float(norm[d]));
-  frag[frag_off(p.y, d + 32, 1536)] = bfloat(y * r * float(norm[d + 32]));
+  const bfloat a = bfloat(x * r * float(norm[d])), b = bfloat(y * r * float(norm[d + 32]));
+  if (packed) {
+    frag[frag_off(p.y, d, 1536)] = a;
+    frag[frag_off(p.y, d + 32, 1536)] = b;
+  } else {
+    ((device float*)frag)[i] = float(a);
+    ((device float*)frag)[i + 32] = float(b);
+  }
 }

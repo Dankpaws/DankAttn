@@ -280,6 +280,11 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   auto& w = weight(name,elems,bits);
   if (w.n != n || w.k != k || w.experts != (grouped ? EXPERTS : 1))
     mtl::die(("wrong matrix shape "+name).c_str());
+  if (bits == 16 && M <= MAXM) {
+    if (packed || n%4 || k%128) mtl::die("invalid BF16 decode layout");
+    run("nc_bf16_mm",grid(n/4,(M+3)/4),128,{input,w.data,y},NcBf16Args{n,k,M,n==VOCAB},3);
+    return;
+  }
   if (bits == 16 && n%32) {
     if (k != D) mtl::die("raw projection width");
     run("nc_raw",grid(n,M),128,{input,w.data,y});
@@ -353,9 +358,10 @@ void Model::Impl::moe(const string& p, Buffer shortcut, Buffer x, Buffer y) {
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
   flat("nc_expert_relu",M*TOP_K*EXPERT_H,{h});
   mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,false,true);
-  run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined});
+  const bool packed = M > MAXM;
+  run("nc_moe_combine_rmsnorm",grid(M),256,{z,cidx,prob,raw(p+"expert_norm",LATENT),combined},uint32_t(packed),5);
   auto routed=tmp("routed"), shared=tmp("shared");
-  mm(p+"up_proj",16,D,LATENT,combined,routed,true);
+  mm(p+"up_proj",16,D,LATENT,combined,routed,packed);
   dense(p+"shared_",x,shared,SHARED_H);
   flat("nc_add",M*D,{routed,shared,y});
 }
@@ -373,8 +379,9 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer y, uint32_t cache, bool 
   run("nc_gdp_prep_gates",grid(GDP_HEADS,M),128,{mixed,decay,beta_l,raw(p+"a_log",GDP_HEADS,32),
       raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
   run(pf?"nc_gdp_prefill_chunk":"nc_gdp_decode_step",grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
-  run("nc_gdp_ogate_norm",grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f});
-  mm(p+"wo",16,D,O_GATE,f,y,true);
+  const bool packed = M > MAXM;
+  run("nc_gdp_ogate_norm",grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(packed),4);
+  mm(p+"wo",16,D,O_GATE,f,y,packed);
 }
 
 void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf) {
