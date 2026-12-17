@@ -60,7 +60,7 @@ static void barrier(float* part,uint rows,uint sg,uint n,uint k) {
         uint i=(r*4+sg)*32+n+8*j;
         shared[i]=part[i];
       }
-  std::copy_n(shared,512,part);
+  std::copy_n(shared,rows*128,part);
 }
 #define threadgroup_barrier(flags) barrier(part,Rows,sg,n,k)
 #define device
@@ -104,7 +104,7 @@ static void check(NcMx4Args a) {
   std::vector<float> x(MAXM*K);
   for (auto& v:x) v=(int(rng()%31)-15)*.125f;
 
-  auto run = [&](uint count,uint off) {
+  auto run = [&](uint count,uint off,bool single=false) {
     uint slots[]={0,2}, roff[]={0,off}, rcnt[]={off,count};
     std::vector<uint> list(off+count);
     std::vector<bfloat4> frag(((off+count+15)/16)*16*K/4);
@@ -124,7 +124,9 @@ static void check(NcMx4Args a) {
             for (int l=31; l>=0; --l) {
               current=l;
               stage=0;
-              nc_mxfp4_moe_mm(w.data(),s.data(),frag.data(),y.data(),slots,roff,rcnt,
+              if (single)
+                nc_mxfp4_moe_single(w.data(),s.data(),frag.data(),y.data(),slots,a,{nf,off},sg,l);
+              else nc_mxfp4_moe_mm(w.data(),s.data(),frag.data(),y.data(),slots,roff,rcnt,
                               list.data(),tiles,a,{nf,t},sg,l);
             }
         }
@@ -147,6 +149,9 @@ static void check(NcMx4Args a) {
   // Stress rounding with widely varying exponents and every tail length.
   for (auto& v:s) v=100+rng()%48;
   batch=run(MAXM,13);
+  auto direct=run(1,1,true);
+  for (uint i=0; i<N; ++i)
+    assert(std::bit_cast<uint>(direct[i])==std::bit_cast<uint>(batch[i]));
   float worst=0;
   for (uint count=1; count<MAXM; ++count) {
     auto small=run(count,count==1?0:5);

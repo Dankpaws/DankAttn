@@ -247,6 +247,11 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     run("nc_mxfp8_mm",grid(n/16,(M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4);
     return;
   }
+  if (grouped && M == 1) {
+    run("nc_mxfp4_moe_single",grid(n/32,TOP_K),128,
+        {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down},5);
+    return;
+  }
   if (grouped && M <= MAXM) {
     auto e = bind("nc_mxfp4_moe_mm",{w.data,w.aux,x,y,tmp("slots"),tmp("roff"),
                                      tmp("rcnt"),tmp("rlist"),tmp("wtile")});

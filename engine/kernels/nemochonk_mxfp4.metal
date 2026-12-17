@@ -11,7 +11,7 @@ static inline float4 nc_mx4_quartet(uint w) {
 
 // Rows only controls register reuse. Every token sees the same K stripes,
 // lane tree and final join, even when the planner permutes its compact row.
-template<uint Rows>
+template<uint Rows, bool Single = false>
 static inline void nc_mx4_tile(device const uint4* w, device const uchar* scales,
                               device const bfloat4* x, device float* y,
                               device const uint* rlist, constant NcMx4Args& a,
@@ -22,7 +22,7 @@ static inline void nc_mx4_tile(device const uint4* w, device const uchar* scales
   float acc[Rows][4] = {};
 #pragma clang loop unroll(full)
   for (uint r = 0; r < Rows; ++r)
-    base[r] = frag_off(a.down ? row + r : rlist[row + r], k, a.K) / 4;
+    base[r] = frag_off(a.down ? row + r : (Single ? 0 : rlist[row + r]), k, a.K) / 4;
 
   for (uint ks = sg; ks < a.K / 32; ks += 4) {
     const uint4 v = w[ks * 32 + lane];
@@ -59,6 +59,23 @@ static inline void nc_mx4_tile(device const uint4* w, device const uchar* scales
     const float v = (p[0] + p[32]) + (p[64] + p[96]);
     y[(row + sg) * a.N + lane] = a.down ? v : float(bfloat(v));
   }
+}
+
+// With one token the router emits ten distinct slots in rank order.
+// W1 always reads token zero, W2 reads the corresponding compact row.
+kernel void nc_mxfp4_moe_single(device const uint4* w [[buffer(0)]],
+                                device const uchar* scales [[buffer(1)]],
+                                device const bfloat4* x [[buffer(2)]],
+                                device float* y [[buffer(3)]],
+                                device const uint* slots [[buffer(4)]],
+                                constant NcMx4Args& a [[buffer(5)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float part[4 * 32];
+  const uint offset = (slots[tg.y] * (a.N / 32) + tg.x) * a.K;
+  nc_mx4_tile<1, true>(w + offset, scales + offset, x, y + tg.x * 32,
+                      nullptr, a, part, tg.y, sg, lane);
 }
 
 kernel void nc_mxfp4_moe_mm(device const uint4* w [[buffer(0)]],
