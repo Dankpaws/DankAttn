@@ -67,6 +67,16 @@ struct Model::Impl {
   uint32_t active_lane = 0;
   uint32_t total_gdp_banks = 2;
   uint32_t total_kv_cap = 0;
+  // Global shared-prefix checkpoints for multi-lane swarm forking (GDP + trunk KV snapshot).
+  struct SharedPrefix {
+    Tokens tokens;
+    std::vector<unsigned char> gdp;   // state_bytes + conv_bytes
+    std::vector<unsigned char> kv;    // na * tokens.size() * 660 bytes
+    uint64_t last_used = 0;
+  };
+  std::vector<SharedPrefix> shared_prefixes;
+  uint32_t max_shared_prefixes = 4;
+  uint64_t shared_prefix_clock = 0;
   void sync_active_to_lane() {
     if (lanes.empty()) return;
     auto& L = lanes[active_lane];
@@ -1995,6 +2005,98 @@ Rows Model::step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy) {
     if (!greedy) return {};
     return Rows((const uint32_t*)tokens.contents, lanes.size());
   }
+}
+
+void Model::save_shared_prefix(uint32_t lane, Rows tokens) {
+  if (lane >= impl->lanes.size() || tokens.size() < 128 || !impl->max_shared_prefixes) return;
+  impl->sync_active_to_lane();
+  const auto& L = impl->lanes[lane];
+  const uint32_t n = uint32_t(tokens.size());
+  if (n != L.pos || n > L.cap) return;
+  gpu.wait_copies();
+  // Deduplicate exact match.
+  for (auto& sp : impl->shared_prefixes) {
+    if (sp.tokens.size() == n && std::equal(sp.tokens.begin(), sp.tokens.end(), tokens.begin())) {
+      sp.last_used = ++impl->shared_prefix_clock;
+      return;
+    }
+  }
+  Impl::SharedPrefix* dst = nullptr;
+  if (impl->shared_prefixes.size() < impl->max_shared_prefixes) {
+    dst = &impl->shared_prefixes.emplace_back();
+  } else {
+    dst = &*std::min_element(impl->shared_prefixes.begin(), impl->shared_prefixes.end(),
+                             [](const auto& a, const auto& b) { return a.last_used < b.last_used; });
+  }
+  dst->tokens.assign(tokens.begin(), tokens.end());
+  dst->last_used = ++impl->shared_prefix_clock;
+  const size_t state_bank = impl->slot.state.length / impl->total_gdp_banks;
+  const size_t conv_bank = impl->slot.conv.length / impl->total_gdp_banks;
+  const size_t bank_idx = L.read_base / impl->ng;
+  dst->gdp.resize(state_bank + conv_bank);
+  memcpy(dst->gdp.data(), static_cast<const char*>(impl->slot.state.contents) + bank_idx * state_bank, state_bank);
+  memcpy(dst->gdp.data() + state_bank, static_cast<const char*>(impl->slot.conv.contents) + bank_idx * conv_bank, conv_bank);
+  const size_t na = impl->slot.trunk.size();
+  dst->kv.resize(na * size_t(n) * 660);
+  unsigned char* out = dst->kv.data();
+  for (size_t a = 0; a < na; ++a) {
+    const auto& kv = impl->slot.trunk[a];
+    auto copy_out = [&](Buffer b, size_t stride) {
+      memcpy(out, static_cast<const char*>(b.contents) + size_t(L.kv_base) * stride, size_t(n) * stride);
+      out += size_t(n) * stride;
+    };
+    copy_out(kv.k, 256);
+    copy_out(kv.v, 256);
+    copy_out(kv.sk, 8);
+    copy_out(kv.sv, 8);
+    copy_out(kv.index, 128);
+    copy_out(kv.scale, 4);
+  }
+}
+
+uint32_t Model::fork_shared_prefix(uint32_t lane, Rows ids) {
+  if (lane >= impl->lanes.size() || ids.size() < 129 || impl->shared_prefixes.empty()) return 0;
+  Impl::SharedPrefix* best = nullptr;
+  for (auto& sp : impl->shared_prefixes) {
+    const size_t n = sp.tokens.size();
+    if (n < ids.size() && (!best || n > best->tokens.size()) &&
+        n < impl->lanes[lane].cap &&
+        std::equal(sp.tokens.begin(), sp.tokens.end(), ids.begin())) {
+      best = &sp;
+    }
+  }
+  if (!best) return 0;
+  best->last_used = ++impl->shared_prefix_clock;
+  set_active_lane(lane);
+  gpu.wait_copies();
+  auto& L = impl->lanes[lane];
+  const uint32_t n = uint32_t(best->tokens.size());
+  const size_t state_bank = impl->slot.state.length / impl->total_gdp_banks;
+  const size_t conv_bank = impl->slot.conv.length / impl->total_gdp_banks;
+  const size_t bank_idx = L.gdp_base / impl->ng;
+  memcpy(static_cast<char*>(impl->slot.state.contents) + bank_idx * state_bank, best->gdp.data(), state_bank);
+  memcpy(static_cast<char*>(impl->slot.conv.contents) + bank_idx * conv_bank, best->gdp.data() + state_bank, conv_bank);
+  const size_t na = impl->slot.trunk.size();
+  const unsigned char* src = best->kv.data();
+  for (size_t a = 0; a < na; ++a) {
+    auto& kv = impl->slot.trunk[a];
+    auto copy_in = [&](Buffer b, size_t stride) {
+      memcpy(static_cast<char*>(b.contents) + size_t(L.kv_base) * stride, src, size_t(n) * stride);
+      src += size_t(n) * stride;
+    };
+    copy_in(kv.k, 256);
+    copy_in(kv.v, 256);
+    copy_in(kv.sk, 8);
+    copy_in(kv.sv, 8);
+    copy_in(kv.index, 128);
+    copy_in(kv.scale, 4);
+  }
+  pos = n;
+  mtp_pos = 0;
+  impl->read_base = impl->write_base = L.gdp_base;
+  impl->prefixes = 0;
+  impl->sync_active_to_lane();
+  return n;
 }
 
 // Like step_prefill_with_mtp, but the last label is already inside ids.

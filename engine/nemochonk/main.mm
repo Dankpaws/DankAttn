@@ -465,10 +465,13 @@ static int lane_check(Model& m) {
   int rc = 0;
   rc |= run_case("short-2", {16, 24}, 4);
   if (L >= 4) rc |= run_case("short-4", {8, 17, 33, 64}, 4);
+  if (L >= 8) rc |= run_case("short-8", {8, 12, 16, 20, 24, 28, 32, 40}, 3);
   if (m.lane_capacity(0) >= 2100 && m.lane_capacity(1) >= 2100)
     rc |= run_case("mixed-sparse", {2052, 64}, 3);
   if (L >= 4 && m.lane_capacity(1) >= 2100)
     rc |= run_case("sparse-4", {2048, 2049, 2060, 128}, 3);
+  if (L >= 8 && m.lane_capacity(1) >= 2100)
+    rc |= run_case("sparse-8", {2048, 2049, 2060, 128, 2100, 64, 2055, 32}, 2);
   return rc;
 }
 
@@ -505,6 +508,58 @@ static int lane_bench(Model& m, uint32_t B, uint32_t ctx, uint32_t steps) {
          B, ctx, steps, agg, agg / B, wall_ms / steps, gpu_ms / steps);
   return 0;
 }
+
+// Verify shared-prefix forking bit-for-bit against cold prefill and benchmark 8-agent swarm TTFT.
+static int swarm_check(Model& m, uint32_t B, uint32_t prefix_len, uint32_t suffix_len) {
+  if (B < 2 || B > m.lane_count()) mtl::die("swarmcheck requires DANKATTN_NC_LANES >= B");
+  Tokens prefix(prefix_len);
+  for (uint32_t i = 0; i < prefix_len; ++i) prefix[i] = uint32_t(1000 + (i * 131 + 7) % 30000);
+  std::vector<Tokens> prompts(B);
+  for (uint32_t b = 0; b < B; ++b) {
+    prompts[b] = prefix;
+    for (uint32_t j = 0; j < suffix_len; ++j)
+      prompts[b].push_back(uint32_t(20000 + b * 503 + j * 17));
+  }
+  // Reference: cold prefill of lane 1 on lane 0, then 1 decode step.
+  m.reset_lane(0);
+  Decoder ref_d(m, false, false);
+  uint32_t ref_row = ref_d.feed(prompts[1]);
+  std::vector<float> ref_logits(m.row(ref_row), m.row(ref_row + 1));
+
+  // Swarm: lane 0 prefills prefix -> save_shared_prefix -> lanes 1..B-1 fork + prefill suffix.
+  const auto t0 = std::chrono::steady_clock::now();
+  m.reset_lane(0);
+  Decoder d0(m, false, false);
+  d0.feed(prefix);
+  m.save_shared_prefix(0, prefix);
+  const auto t_prefix = std::chrono::steady_clock::now();
+  d0.feed(Rows(prompts[0]).subspan(prefix_len));
+  float worst = 0;
+  bool diff_any = false;
+  for (uint32_t b = 1; b < B; ++b) {
+    m.reset_lane(b);
+    uint32_t forked = m.fork_shared_prefix(b, prompts[b]);
+    if (forked != prefix_len) mtl::die("swarmcheck expected full prefix fork");
+    Decoder db(m, false, false);
+    // Reset decoder pos to forked state (Decoder ctor called reset; restore forked state).
+    uint32_t f2 = m.fork_shared_prefix(b, prompts[b]);
+    (void)f2;
+    uint32_t r = db.feed(Rows(prompts[b]).subspan(prefix_len));
+    if (b == 1) {
+      auto d = dankattn::cli::compare_logits(ref_logits.data(), m.row(r), VOCAB);
+      worst = d.max_abs;
+      diff_any = d.n_diff || memcmp(ref_logits.data(), m.row(r), VOCAB * sizeof(float));
+    }
+  }
+  const auto t_end = std::chrono::steady_clock::now();
+  const double pf_ms = std::chrono::duration<double, std::milli>(t_prefix - t0).count();
+  const double total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+  const double cold_est_ms = pf_ms * B;
+  printf("swarmcheck B=%u prefix=%u suffix=%u max_abs=%.3e %s | shared_pf=%.1f ms total_all=%0.1f ms (vs cold_est=%.1f ms, %.2fx)\n",
+         B, prefix_len, suffix_len, worst, diff_any ? "FAIL" : "PASS",
+         pf_ms, total_ms, cold_est_ms, cold_est_ms / total_ms);
+  return diff_any ? 1 : 0;
+}
 } // namespace nemochonk
 
 int main(int argc, char** argv) {
@@ -539,6 +594,14 @@ int main(int argc, char** argv) {
       uint32_t req = std::max<uint32_t>(ctx + steps + 16, 1024);
       Model m(argv[1], cap ? cap : req);
       return lane_bench(m, B, ctx, steps);
+    }
+    if (mode == "swarmcheck") {
+      uint32_t B = argc > 3 ? uint32_t(atoi(argv[3])) : 8;
+      uint32_t plen = argc > 4 ? uint32_t(atoi(argv[4])) : 8192;
+      uint32_t slen = argc > 5 ? uint32_t(atoi(argv[5])) : 64;
+      uint32_t req = std::max<uint32_t>(plen + slen + 64, 2048);
+      Model m(argv[1], cap ? cap : req);
+      return swarm_check(m, B, plen, slen);
     }
     bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";

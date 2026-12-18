@@ -280,7 +280,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const uint32_t max_new_primary = std::min(q->max_new, primary_cap - uint32_t(q->ids.size()));
       const size_t need = q->ids.size() + size_t(max_new_primary);
       int chosen = -1;
-      if (!q->imgs.empty()) {
+      bool any_occupied = false;
+      for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
+      if (!q->imgs.empty() || !any_occupied) {
         if (!lanes[0].occupied) chosen = 0;
       } else {
         // Prefer smallest free side lane that fits, preserving primary lane 0 for long contexts.
@@ -317,6 +319,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       m.set_active_lane(L.lane);
       L.dec = std::make_unique<Decoder>(m, L.spec, L.gpu_greedy,
           (L.lane == 0 && q->imgs.empty()) ? Rows(q->ids) : Rows{});
+      if (!m.pos && q->imgs.empty()) {
+        const uint32_t forked = m.fork_shared_prefix(L.lane, q->ids);
+        if (forked) {
+          L.dec->history.assign(q->ids.begin(), q->ids.begin() + forked);
+          L.dec->pending = 0;
+          L.dec->speculate = false;
+        }
+      }
       L.reused = m.pos;
       L.prompt_off = m.pos;
       if (!q->imgs.empty()) {
@@ -460,39 +470,78 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     ActiveLane* pf_lane = nullptr;
     for (auto& L : lanes) {
       if (!L.occupied || !L.prefilling || L.q->cancel) continue;
+      // Check if another lane just published a shared prefix we can fork right now.
+      if (L.q->imgs.empty() && L.prompt_off == 0) {
+        const uint32_t forked = m.fork_shared_prefix(L.lane, L.q->ids);
+        if (forked) {
+          L.reused = forked;
+          L.prompt_off = forked;
+          L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + forked);
+          L.dec->pending = 0;
+          L.dec->speculate = false;
+        }
+      }
       if (!pf_lane || L.start < pf_lane->start) pf_lane = &L;
     }
     if (pf_lane) {
       auto& L = *pf_lane;
-      const size_t slice = decoding_count > 0 ? pf_slice : PFM;
+      size_t slice = decoding_count > 0 ? pf_slice : PFM;
+      // Single-flight swarm prefix detection: if another waiting/prefilling lane shares
+      // a common prefix > L.prompt_off, stop cleanly on that boundary and publish a checkpoint.
+      size_t shared_boundary = 0;
+      if (L.q->imgs.empty()) {
+        auto check_peer = [&](const Tokens& peer) {
+          const size_t lim = std::min(L.q->ids.size(), peer.size());
+          size_t k = 0;
+          while (k < lim && L.q->ids[k] == peer[k]) ++k;
+          if (k == L.q->ids.size()) k = k > 0 ? k - 1 : 0; // strict prefix so at least 1 token remains
+          if (k >= 128 && k > L.prompt_off && (!shared_boundary || k < shared_boundary))
+            shared_boundary = k;
+        };
+        for (const auto& O : lanes) {
+          if (&O != &L && O.occupied && O.prefilling && O.q->imgs.empty() && O.prompt_off < L.q->ids.size())
+            check_peer(O.q->ids);
+        }
+        if (shared_boundary && shared_boundary - L.prompt_off < slice)
+          slice = shared_boundary - L.prompt_off;
+      }
       m.set_active_lane(L.lane);
       auto res = L.dec->feed_slice(Rows(L.q->ids).subspan(L.prompt_off), slice, &L.q->cancel);
       L.prompt_off += res.consumed;
       if (L.q->cancel) {
         finish_lane(L);
-      } else if (L.prompt_off >= L.q->ids.size()) {
-        L.prefilling = false;
-        L.row = res.row;
-        L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
-        if (L.lane == 0 && L.q->imgs.empty()) m.save_prompt(L.q->ids, L.dec->pending, L.spec);
-        poll_ctrl(L);
-        if (L.closed) {
-          finish_lane(L);
-        } else if (L.invalid) {
-          finish_lane(L, L.jump ? "invalid jump token" : "invalid mask");
-        } else if (!L.waiting_ctrl && !L.jump) {
-          L.anchor = sample_live_row(L, L.row, m.pos,
-              L.gpu_greedy && L.row < L.dec->winners.size(),
-              L.gpu_greedy && L.row < L.dec->winners.size() ? L.dec->winners[L.row] : 0u);
-          L.ctrl_ready = false;
-          if (emit_tok(L, L.anchor)) finish_lane(L);
-          else L.have_anchor = true;
-        } else {
-          L.saved_logits.assign(m.row(L.row), m.row(L.row + 1));
-          L.has_saved_logits = true;
-          if (L.gpu_greedy && L.row < L.dec->winners.size()) {
-            L.saved_greedy = L.dec->winners[L.row];
-            L.has_saved_greedy = true;
+      } else {
+        if (L.q->imgs.empty() && L.prompt_off >= 128 &&
+            (L.prompt_off == shared_boundary ||
+             (L.prompt_off < L.q->ids.size() && (L.prompt_off % 4096) == 0))) {
+          m.save_shared_prefix(L.lane, Rows(L.q->ids).first(L.prompt_off));
+        }
+        if (L.prompt_off >= L.q->ids.size()) {
+          if (L.q->imgs.empty() && L.q->ids.size() >= 128)
+            m.save_shared_prefix(L.lane, Rows(L.q->ids));
+          L.prefilling = false;
+          L.row = res.row;
+          L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
+          if (L.lane == 0 && L.q->imgs.empty()) m.save_prompt(L.q->ids, L.dec->pending, L.spec);
+          poll_ctrl(L);
+          if (L.closed) {
+            finish_lane(L);
+          } else if (L.invalid) {
+            finish_lane(L, L.jump ? "invalid jump token" : "invalid mask");
+          } else if (!L.waiting_ctrl && !L.jump) {
+            L.anchor = sample_live_row(L, L.row, m.pos,
+                L.gpu_greedy && L.row < L.dec->winners.size(),
+                L.gpu_greedy && L.row < L.dec->winners.size() ? L.dec->winners[L.row] : 0u);
+            L.ctrl_ready = false;
+            if (emit_tok(L, L.anchor)) finish_lane(L);
+            else L.have_anchor = true;
+          } else {
+            L.saved_logits.assign(m.row(L.row), m.row(L.row + 1));
+            L.has_saved_logits = true;
+            if (L.gpu_greedy && L.row < L.dec->winners.size()) {
+              L.saved_greedy = L.dec->winners[L.row];
+              L.has_saved_greedy = true;
+            }
           }
         }
       }

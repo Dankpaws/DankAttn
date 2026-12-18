@@ -67,6 +67,12 @@ struct Model {
   // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
   // Leaves logits in row(0..B-1); returns greedy winners when greedy=true.
   Rows step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy = false);
+  // Shared-prefix checkpoint cache across concurrent lanes (zero redundant prefill).
+  // Saves the active lane's GDP bank + trunk KV [0..pos) for tokens[0..pos).
+  void save_shared_prefix(uint32_t lane, Rows tokens);
+  // Attempts to fork the longest strict prefix checkpoint (< ids.size()) into `lane`.
+  // Returns matched token count (0 on miss). Copies GDP + trunk KV [0..matched) into `lane`.
+  uint32_t fork_shared_prefix(uint32_t lane, Rows ids);
   // Depth zero advances the shifted prefix without projecting logits.
   Tokens draft_multi(Rows shifted, uint32_t depth, float fourth_margin = 0);
   const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }
