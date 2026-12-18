@@ -9,7 +9,9 @@
 #include "core/qwen_plan.h"
 #include "core/qwen_prefill.h"
 #include "core/prefill_rope.h"
+#include "core/ckpt_retain.h"
 #include <bit>
+#include <cassert>
 #include <charconv>
 #include <cmath>
 #include <cstring>

@@ -26,6 +26,8 @@
 - **Verified M5 Ultra (96 GB) Day-0 numbers:** 3K prefill **2,555.9 tok/s**, plain AR decode **53.0 tok/s**, MTP depth-3 speculative decode **90.5 tok/s** (79.5% acceptance), `vtest`/`pfcheck` **`0.000e+00`**, and `raw_code` / `chat_primes` / `long_3k` KL **3.25e-3 / 5.33e-3 / 2.54e-2** (100% top-1 on scored rows vs FP32 golden).
 - **Updater & Python environment:** `update.sh` and `dankattn update` now recognize and rebuild `nemochonk`; `tiktoken` (and `regex`) are added to `requirements.txt` and `requirements.lock` so Tekken v15 works out of the box after updating.
 
+- Qwen4 keeps a checkpoint at the end of each prompt, so a conversation that comes back without the previous reply's reasoning resumes there instead of prefilling again from the last prefill chunk boundary (up to 4,095 tokens on 64 GB+ Macs). At most two such checkpoints are kept per conversation (including their saved DFlash2 draft window when speculative decoding is active). A rewound request matches in-memory reuse of the same conversation rather than a cold run bit for bit.
+
 ## v2026.12.16
 
 - [Release notes](docs/rc1-release-notes.md) cover Thousand Minds, native tools, long conversations and client migration.

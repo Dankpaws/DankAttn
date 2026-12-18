@@ -1,3 +1,4 @@
+#include "core/ckpt_retain.h"
 #include "core/qwen_prefill.h"
 #include <array>
 #include <cassert>
@@ -108,18 +109,28 @@ struct Model {
     ckpts.clear();
     drain_df2_drop();
   }
+  uint32_t ckpt_below(uint32_t limit) const {
+    uint32_t best = 0;
+    for (const auto& c : ckpts)
+      if (c.pos <= limit && c.pos <= pos()) best = std::max(best, c.pos);
+    return best;
+  }
   void save_ckpt() {
     Checkpoint c{pos(), 0, acquire(pool, hash), nullptr};
     if (pf::ring_complete(pos(), ctx, valid, window)) c.df2_blob = acquire_df2(ring);
     ckpts.push_back(std::move(c));
-    // Short retention exercises pruning without a huge prompt.
-    for (size_t i = 0; i + 2 < ckpts.size();) {
-      if (ckpts[i].pinned || ckpts[i].pos % 8192 == 0) ++i;
-      else {
-        recycle(ckpts[i]);
-        ckpts.erase(ckpts.begin() + i);
-      }
+    // Short retention exercises pruning without a huge prompt, using the shared ckpt_retain helper.
+    std::vector<qwen::CkptPos> at;
+    at.reserve(ckpts.size());
+    for (const auto& k : ckpts) at.push_back({k.pos, k.pinned});
+    const auto keep = qwen::ckpt_retain(at, CKPT, 2, 8192, 2);
+    std::vector<Checkpoint> kept;
+    kept.reserve(ckpts.size());
+    for (size_t i = 0; i < ckpts.size(); ++i) {
+      if (keep[i]) kept.push_back(std::move(ckpts[i]));
+      else recycle(ckpts[i]);
     }
+    ckpts.swap(kept);
     drain_df2_drop();
   }
   void pin(Checkpoint& c) {
@@ -216,6 +227,10 @@ struct Model {
     }
     const uint32_t reuse = pos();
     if (reuse < end) feed(q, end, spec);
+    if (pos() >= CKPT && pos() % CKPT != 0 && ckpt_below(pos()) != pos()) {
+      assert(!spec || pf::ring_complete(pos(), ctx, valid, window));
+      save_ckpt();
+    }
     return reuse;
   }
   uint32_t resume_to(const Tokens& q) {
@@ -277,8 +292,89 @@ void test_lane_rotation_pool_cap() {
   }
 }
 
+void test_prompt_end_rewind() {
+  // Multi-turn dropped-reasoning rewind: turn 1 ends off-grid past the wrapped draft ring,
+  // emits a reply, and turn 2 diverges right at the old prompt end with < window new tokens.
+  const auto p1 = Reference{}.branch(9000, 30);
+  const auto p1_with_reply = p1.branch(9600, 30);
+  const auto p2 = p1.branch(9050, 31);
+  Model m;
+  assert(m.generate(p1.history) == 0);
+  m.check(p1);
+  assert(m.ckpts.back().pos == 9000 && m.ckpts.back().df2_blob);
+  assert(*m.ckpts.back().df2_blob == p1.ring);
+  // Advance past the prompt end (simulating decoded reply tokens that wrap the ring further).
+  m.feed(p1_with_reply.history, p1_with_reply.history.size());
+  m.check(p1_with_reply);
+  assert(m.generate(p2.history) == 9000);
+  m.check(p2);
+
+  // Donor fork at admission can borrow an off-grid prompt-end checkpoint with a saved window.
+  const auto shared_follow = p1.branch(9500, 32);
+  Model borrower;
+  assert(borrower.admit(shared_follow.history, &m) == 9000);
+  assert(borrower.df2_ready == 0);
+  borrower.check(shared_follow);
+
+  // Masked anchor at 10240 and 10241 after an off-grid prompt end (8500), with and without a saved draft window.
+  const auto split8192 = Reference{}.branch(8192, 40);
+  const auto off8500 = split8192.branch(8500, 40);
+  const auto off8500_reply = off8500.branch(9100, 40);
+  for (bool saved : {false, true}) for (uint32_t length : {10240u, 10241u}) {
+    Model mr;
+    assert(mr.generate(off8500.history, false, saved) == 0);
+    mr.check(off8500, saved);
+    assert(mr.ckpts.back().pos == 8500 && bool(mr.ckpts.back().df2_blob) == saved);
+    mr.feed(off8500_reply.history, off8500_reply.history.size(), saved);
+    const auto head = off8500.branch(length - 1, 41);
+    const auto prompt = head.branch(length, 41);
+    // With saved df2_blob, 8500 is usable directly even though < 2048 rows follow.
+    // Without saved df2_blob, 8500 lacks 2048 refill rows so rewind falls back to 8192 (if 10241) or 4096 (if 10240).
+    const uint32_t expected = saved ? 8500u : (length == 10241u ? 8192u : 4096u);
+    assert(mr.generate(prompt.history, true) == expected);
+    mr.check(head);
+    mr.feed(prompt.history, length);
+    mr.check(prompt);
+  }
+  // Without a saved draft window, 8500 becomes usable again once >= 2048 rows follow before the masked anchor.
+  {
+    Model mr;
+    assert(mr.generate(off8500.history, false, false) == 0);
+    assert(mr.ckpts.back().pos == 8500 && !mr.ckpts.back().df2_blob);
+    mr.feed(off8500_reply.history, off8500_reply.history.size(), false);
+    const auto head = off8500.branch(8500 + window, 42);
+    const auto prompt = head.branch(8500 + window + 1, 42);
+    assert(mr.generate(prompt.history, true) == 8500);
+    mr.check(head);
+    mr.feed(prompt.history, prompt.history.size());
+    mr.check(prompt);
+  }
+
+  // Rotation past 2 off-grid prompt ends recycles DF2 buffers without leaks and keeps grid newest window intact.
+  Model rot;
+  const auto r1 = Reference{}.branch(5000, 50);
+  const auto r2 = r1.branch(9001, 50);
+  const auto r3 = r2.branch(13002, 50);
+  const auto r4 = r3.branch(17003, 50);
+  assert(rot.generate(r1.history) == 0);
+  assert(rot.generate(r2.history) == 5000);
+  assert(rot.generate(r3.history) == 9001);
+  assert(rot.generate(r4.history) == 13002);
+  rot.check(r4);
+  size_t off_count = 0, with_df2 = 0;
+  for (const auto& ck : rot.ckpts) {
+    if (ck.pos % CKPT != 0) ++off_count;
+    if (ck.df2_blob) ++with_df2;
+  }
+  assert(off_count == 2);
+  assert(rot.ckpts.back().pos == 17003);
+  assert(rot.df2_pool.size() <= Model::DF2_CKPT_POOL_MAX && rot.df2_drop.empty());
+  assert(rot.resident.size() == with_df2 + rot.df2_pool.size());
+}
+
 int main() {
   test_lane_rotation_pool_cap();
+  test_prompt_end_rewind();
   const auto early = Reference{}.branch(4096, 1);
   const auto split = early.branch(8192, 1);
   const auto replay = split.branch(9000, 1);
@@ -310,11 +406,14 @@ int main() {
   }
 
   // #65: keep private copies, then force the donor to overwrite both buffers.
-  worker.keep_fork_checkpoint(main_slot);
-  auto& kept = worker.ckpts.back();
-  const auto& original = main_slot.ckpts.back();
-  assert(original.pinned && !kept.pinned && kept.blob != original.blob);
-  assert(kept.df2_blob && kept.df2_blob != original.df2_blob);
+  Model forked;
+  forked.fork_prefix(main_slot, 8192);
+  forked.keep_fork_checkpoint(main_slot);
+  auto& kept = forked.ckpts.back();
+  const auto* original = &main_slot.ckpts.front();
+  for (const auto& ck : main_slot.ckpts) if (ck.pos == 8192) original = &ck;
+  assert(original->pos == 8192 && original->pinned && !kept.pinned && kept.blob != original->blob);
+  assert(kept.df2_blob && kept.df2_blob != original->df2_blob);
   Model vision;
   vision.fork_prefix(main_slot, 8192, false);
   vision.ctx = 0;  // matches borrow_vision_text (serve.inc)
@@ -331,13 +430,13 @@ int main() {
   vision.check(image);
   main_slot.reset();
   const auto other = Reference{}.branch(9000, 7);
-  main_slot.feed(other.history, 9000);
+  main_slot.generate(other.history);
   main_slot.check(other);
   assert(main_slot.pool.empty() && main_slot.df2_pool.empty());
   assert(*main_slot.ckpts.back().blob != *kept.blob);
   assert(*main_slot.ckpts.back().df2_blob != *kept.df2_blob);
-  assert(worker.restore_ckpt(8192));
-  worker.check(split);
+  assert(forked.restore_ckpt(8192));
+  forked.check(split);
 
   // A masked anchor belongs to verify. Compare the entire state just before
   // that first draft read, then commit the anchor and check again.
