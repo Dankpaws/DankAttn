@@ -117,6 +117,63 @@ static int check(Model& m, Tokens ids, bool pf) {
   return different ? 1 : 0;
 }
 
+// Exercise large-M prefill boundaries (M > MAXM) which vtest/pfcheck skip.
+// Optionally save/compare exact logits against a baseline build via
+// DANKATTN_NC_PFCHECK_SAVE or DANKATTN_NC_PFCHECK_REF.
+static int pfcheck_large(Model& m) {
+  std::vector<size_t> sizes{17, 32, 128, 819, 820, 2048};
+  if (PFM > 2048) sizes.push_back(PFM);
+  const size_t max_n = sizes.back();
+  Tokens ids(max_n);
+  for (size_t i = 0; i < max_n; ++i) ids[i] = uint32_t(1000 + (i * 131 + 7) % 30000);
+  const char* save_path = getenv("DANKATTN_NC_PFCHECK_SAVE");
+  const char* ref_path = getenv("DANKATTN_NC_PFCHECK_REF");
+  FILE* fsave = save_path && *save_path ? fopen(save_path, "wb") : nullptr;
+  FILE* fref = ref_path && *ref_path ? fopen(ref_path, "rb") : nullptr;
+  if (save_path && *save_path && !fsave) mtl::die("cannot open DANKATTN_NC_PFCHECK_SAVE");
+  if (ref_path && *ref_path && !fref) mtl::die("cannot open DANKATTN_NC_PFCHECK_REF");
+  int rc = 0;
+  for (size_t n : sizes) {
+    if (n + 2 > m.cap) continue;
+    auto sub = Rows(ids).first(n);
+    Decoder trial(m, false, false);
+    auto last = trial.feed(sub);
+    std::vector<float> pf_logits(m.row(last), m.row(last + 1));
+    uint32_t top_pf = uint32_t(std::max_element(pf_logits.begin(), pf_logits.end()) - pf_logits.begin());
+    // Follow-up M=1 decode step verifies GDP + KV/index state continuity.
+    m.step(Rows(&top_pf, 1));
+    std::vector<float> next_logits(m.row(0), m.row(1));
+    uint32_t top_next = uint32_t(std::max_element(next_logits.begin(), next_logits.end()) - next_logits.begin());
+    if (fsave) {
+      fwrite(pf_logits.data(), sizeof(float), VOCAB, fsave);
+      fwrite(next_logits.data(), sizeof(float), VOCAB, fsave);
+    }
+    if (fref) {
+      std::vector<float> r_pf(VOCAB), r_next(VOCAB);
+      if (fread(r_pf.data(), sizeof(float), VOCAB, fref) == VOCAB &&
+          fread(r_next.data(), sizeof(float), VOCAB, fref) == VOCAB) {
+        auto d1 = dankattn::cli::compare_logits(r_pf.data(), pf_logits.data(), VOCAB);
+        auto d2 = dankattn::cli::compare_logits(r_next.data(), next_logits.data(), VOCAB);
+        uint32_t r_top1 = uint32_t(std::max_element(r_pf.begin(), r_pf.end()) - r_pf.begin());
+        uint32_t r_top2 = uint32_t(std::max_element(r_next.begin(), r_next.end()) - r_next.begin());
+        bool ok = (top_pf == r_top1) && (top_next == r_top2) && d1.max_abs < 5e-2f && d2.max_abs < 5e-2f;
+        bool exact = (d1.n_diff == 0 && d2.n_diff == 0);
+        printf("pfcheck-large n=%4zu ref_max_abs=%.3e next_max_abs=%.3e top1=%u/%u next=%u/%u %s%s\n",
+               n, d1.max_abs, d2.max_abs, top_pf, r_top1, top_next, r_top2,
+               ok ? "PASS" : "FAIL", exact ? " (EXACT)" : "");
+        if (!ok) rc = 1;
+      } else {
+        printf("pfcheck-large n=%4zu top1=%u next=%u (no ref entry)\n", n, top_pf, top_next);
+      }
+    } else {
+      printf("pfcheck-large n=%4zu top1=%u next=%u (saved=%d)\n", n, top_pf, top_next, fsave ? 1 : 0);
+    }
+  }
+  if (fsave) fclose(fsave);
+  if (fref) fclose(fref);
+  return rc;
+}
+
 // Compare the exact same prefill boundaries, with and without intervening
 // generation. A single cold prefill can change floating point reduction order.
 static int resume_check(Model& m) {
@@ -203,6 +260,56 @@ static int resume_check(Model& m) {
     if (m.pos || m.resume_prompt(prompts.back(),spec)) mtl::die("stale resume after miss");
     printf("resumecheck n=%zu spec=%d PASS\n",n,spec);
   }
+#ifdef __OBJC__
+  // Compare with uninterrupted decode, including a stop during verification
+  // and a length stop that needs the final emitted anchor committed.
+  if (!m.lineages.empty()) for (bool spec : {false,true}) for (bool length : {false,true}) {
+    const auto root=Rows(ids).first(17);
+    const Tokens suffix{EOS,777,888};
+    m.reset();
+    m.select_lineage(root,spec,32);
+    Decoder live(m,spec,false,root);
+    live.feed(root);
+    m.save_prompt(root,live.pending,spec);
+    uint32_t anchor=55555;
+    for (uint32_t i=0;i<4;++i)
+      live.round(anchor,4,[&](uint32_t,uint32_t){ return 55556u+i; },
+                 [&](uint32_t){ return i==3; });
+    if (length) live.feed(Rows(&anchor,1));
+    auto committed=live.history;
+    if (committed.size()<=root.size() || committed.size()!=m.pos)
+      mtl::die("bad assistant history");
+    const auto last=live.pending-1;
+    std::vector<float> raw(m.row(last),m.row(last+1));
+    m.save_assistant(committed,live.pending,spec);
+    live.feed(suffix);
+    std::vector<float> expected(m.row(0),m.row(suffix.size()));
+    auto drafts=live.catch_up(1234,3);
+
+    if (m.lineages.size()>1) {
+      const Tokens side{42u+2u*spec+length};
+      m.select_lineage(side,spec,0);
+      if (!m.active) mtl::die("side request evicted primary");
+      Decoder helper(m,spec,false,side);
+      if (m.pos) mtl::die("unexpected side hit");
+      helper.feed(side);
+      m.save_prompt(side,helper.pending,spec);
+    }
+    auto next=committed;
+    if (length) next.insert(next.end(),suffix.begin(),suffix.end());
+    m.select_lineage(next,spec,8);
+    Decoder resumed(m,spec,false,next);
+    if (m.active || resumed.history!=committed || m.pos!=committed.size())
+      mtl::die("missed assistant boundary");
+    if (!length && memcmp(raw.data(),m.row(0),VOCAB*sizeof(float)))
+      mtl::die("assistant exact retry logit mismatch");
+    resumed.feed(suffix);
+    if (memcmp(expected.data(),m.row(0),expected.size()*sizeof(float)) ||
+        resumed.catch_up(1234,3)!=drafts) mtl::die("assistant continuation mismatch");
+    printf("resumecheck assistant spec=%d length=%d lineages=%zu PASS\n",
+           spec,length,m.lineages.size());
+  }
+#endif
   return 0;
 }
 
@@ -316,6 +423,12 @@ int main(int argc, char** argv) {
       if (cap && cap < 8256) mtl::die("insufficient resumecheck CAP");
       Model m(argv[1],cap ? cap : 8256);
       return resume_check(m);
+    }
+    if (mode == "pfcheck-large") {
+      uint32_t req = std::max<uint32_t>(2100, PFM + 16);
+      if (cap && cap < req) mtl::die("insufficient pfcheck-large CAP");
+      Model m(argv[1], cap ? cap : req);
+      return pfcheck_large(m);
     }
     bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";

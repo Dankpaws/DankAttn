@@ -40,8 +40,8 @@ kernel void nc_gdp_conv_silu(device const float* raw [[buffer(0)]],
 constant uint NC_C4 = NC_CHANNELS / 4;
 
 // Tile over time without re-reading the ring at tile boundaries.
-template<bool Normalize, typename T>
-static inline void nc_gdp_conv_tile(device const float4* raw, device const bfloat4* conv,
+template<bool Normalize, typename T, typename Raw>
+static inline void nc_gdp_conv_tile(device const Raw* raw, device const bfloat4* conv,
                                     device float4* ring, device T* mixed,
                                     constant NcGdpArgs& a, uint2 p, ushort lane) {
   const uint base = p.y * NC_CONV_TILE;
@@ -95,14 +95,16 @@ static inline void nc_gdp_conv_tile(device const float4* raw, device const bfloa
 }
 
 // Large non-prefill batches still use separate FP32 gate preparation.
-kernel void nc_gdp_conv_silu_pf(device const float4* raw [[buffer(0)]],
+kernel void nc_gdp_conv_silu_pf(device const bfloat4* raw [[buffer(0)]],
                                 device const bfloat4* conv [[buffer(1)]],
                                 device float4* ring [[buffer(2)]],
                                 device float4* mixed [[buffer(3)]],
-                                constant NcGdpArgs& a [[buffer(4)]],
+                                constant NcGdpConvArgs& args [[buffer(4)]],
                                 uint2 p [[threadgroup_position_in_grid]],
                                 ushort lane [[thread_index_in_simdgroup]]) {
-  nc_gdp_conv_tile<false>(raw, conv, ring, mixed, a, p, lane);
+  constant NcGdpArgs& a = args.seq;
+  if (args.raw_bf16) nc_gdp_conv_tile<false>(raw, conv, ring, mixed, a, p, lane);
+  else nc_gdp_conv_tile<false>((device const float4*)raw, conv, ring, mixed, a, p, lane);
 }
 
 // log(1+u) with correction for the rounding of 1+u in the negative tail.
@@ -114,7 +116,7 @@ static inline float nc_softplus(float x) {
 // One SIMD group per 128 channels, plus one per token for the gates.
 // Q/K and V are already BF16 at their last rounding boundary.
 kernel void nc_gdp_conv_silu_gates_pf(
-    device const float4* raw [[buffer(0)]],
+    device const bfloat4* raw [[buffer(0)]],
     device const bfloat4* conv [[buffer(1)]],
     device float4* ring [[buffer(2)]],
     device bfloat4* mixed [[buffer(3)]],
@@ -123,9 +125,10 @@ kernel void nc_gdp_conv_silu_gates_pf(
     device const float* a_log [[buffer(6)]],
     device const float* dt_bias [[buffer(7)]],
     device float4* gates [[buffer(8)]],
-    constant NcGdpArgs& a [[buffer(9)]],
+    constant NcGdpConvArgs& args [[buffer(9)]],
     uint2 p [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]]) {
+  constant NcGdpArgs& a = args.seq;
   const uint base = p.y * NC_CONV_TILE;
   if (p.x >= NC_C4 / 32) {
     const uint t = base + (p.x - NC_C4 / 32);
@@ -137,7 +140,8 @@ kernel void nc_gdp_conv_silu_gates_pf(
     }
     return;
   }
-  nc_gdp_conv_tile<true>(raw, conv, ring, mixed, a, p, lane);
+  if (args.raw_bf16) nc_gdp_conv_tile<true>(raw, conv, ring, mixed, a, p, lane);
+  else nc_gdp_conv_tile<true>((device const float4*)raw, conv, ring, mixed, a, p, lane);
 }
 
 static inline device NcGdpTapeRow* nc_tape(device float* mixed, constant NcGdpArgs& a, uint t) {
@@ -439,6 +443,7 @@ kernel void nc_gdp_prefill_chunk(device const bfloat4* mixed [[buffer(0)]],
   device const bfloat2* values = (device const bfloat2*)mixed + NC_VBASE / 2 + h * 96 + v / 2;
   for (uint base = 0; base < a.M; base += 8) {
     const uint n = min(8u, a.M - base);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint r = 0; r < n; ++r)
       vectors[r][sg][lane] = mixed[(base + r) * NC_C4 + offset];
     float2 value = float2(0);
@@ -463,10 +468,12 @@ kernel void nc_gdp_prefill_chunk(device const bfloat4* mixed [[buffer(0)]],
       const float4 q = float4(vectors[r][3][lane]);
       const float y0 = simd_sum(dot(s0, q)) * 0.08838834764831845f;
       const float y1 = simd_sum(dot(s1, q)) * 0.08838834764831845f;
-      if (!lane) out[((base + r) * 24 + h) * 32 + v / 2] = float2(y0, y1);
+      if (!lane) {
+        const uint i = ((base + r) * 24 + h) * 32 + v / 2;
+        if (a.M > NC_GDP_MAXM) ((device bfloat2*)out)[i] = bfloat2(float2(y0, y1));
+        else out[i] = float2(y0, y1);
+      }
     }
-    // No SG may start loading the next tile while peers still consume Q.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   rows[a.dst * 24 * 64 * 32] = s0;
   rows[a.dst * 24 * 64 * 32 + 32] = s1;
@@ -524,15 +531,20 @@ kernel void nc_gdp_ogate_norm(device const float* out [[buffer(0)]],
                               device const float* gate [[buffer(1)]],
                               device const bfloat* norm [[buffer(2)]],
                               device bfloat* frag [[buffer(3)]],
-                              constant uint& packed [[buffer(4)]],
+                              constant NcGdpNormArgs& args [[buffer(4)]],
                               uint2 p [[threadgroup_position_in_grid]],
                               ushort lane [[thread_index_in_simdgroup]]) {
   const uint d = p.x * 64 + lane, i = p.y * 1536 + d;
-  const float x = float(bfloat(out[i])) * silu(gate[i]);
-  const float y = float(bfloat(out[i + 32])) * silu(gate[i + 32]);
+  // Large prefill already rounded the readout at the recurrence store.
+  const float ox = args.readout_bf16 ? float(((device const bfloat*)out)[i]) : float(bfloat(out[i]));
+  const float oy = args.readout_bf16 ? float(((device const bfloat*)out)[i + 32]) : float(bfloat(out[i + 32]));
+  const float gx = args.gate_bf16 ? float(((device const bfloat*)gate)[i]) : gate[i];
+  const float gy = args.gate_bf16 ? float(((device const bfloat*)gate)[i + 32]) : gate[i + 32];
+  const float x = ox * silu(gx);
+  const float y = oy * silu(gy);
   const float r = rsqrt(simd_sum(fma(x, x, y * y)) / 64.0f + 1e-5f);
   const bfloat a = bfloat(x * r * float(norm[d])), b = bfloat(y * r * float(norm[d + 32]));
-  if (packed) {
+  if (args.packed) {
     frag[frag_off(p.y, d, 1536)] = a;
     frag[frag_off(p.y, d + 32, 1536)] = b;
   } else {

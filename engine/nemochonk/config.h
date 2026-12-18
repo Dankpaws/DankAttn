@@ -1,12 +1,22 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <string_view>
+#include <type_traits>
+#include "dsa_args.h"
 
 namespace nemochonk {
 inline constexpr char FAMILY[] = "nemochonk", BINARY[] = "build/dankattn-nemochonk";
-constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16, PFM = 2048;
+constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAXM = 16;
+#ifndef DANKATTN_NC_PFM
+#define DANKATTN_NC_PFM 2048
+#endif
+constexpr uint32_t PFM = DANKATTN_NC_PFM;
+static_assert(PFM >= 2048 && PFM <= 4096 && PFM % 16 == 0,
+              "NemoChonk prefill capacity must be 2048..4096 in whole 16-row fragments");
 constexpr float NORM_EPS = 1e-5f, MAX_FORGET = .1f, INDEX_EPS = 1e-6f;
 constexpr uint32_t N_STREAMS = 3, N_SUBLAYERS = 72, N_BLOCKS = 40, N_GDP = 32, N_DSA = 8;
 constexpr uint32_t N_MOE = 28, N_DENSE = 4, N_NO_FFN = 8; // 40 mixers minus 32 FFNs in the checkpoint pattern
@@ -24,15 +34,43 @@ constexpr float VIT_THETA = 1e4f;
 constexpr uint32_t EOS = 2, IMG = 10, IMG_BREAK = 12, IMG_END = 13, THINK = 34, THINK_END = 35;
 constexpr uint64_t WIRED_LIMIT = 173ull << 29; // 86.5 GiB
 
-// One slab covers a full prefill chunk through 32K context. At 1M it
-// holds 64 queries, reusing the same storage after each top-k dispatch.
-constexpr uint64_t score_bytes(uint32_t cap) {
-  return std::min<uint64_t>(uint64_t(PFM)*cap*sizeof(uint32_t), 256u<<20);
+constexpr uint32_t score_stride(uint32_t width, uint32_t parts) {
+  return 2*width + 3 + 257*parts;
 }
-static_assert(score_bytes(MAX_CTX) >= MAX_CTX*sizeof(uint32_t));
+
+// Include the widest metadata layout so even a tiny override can hold
+// a complete query tile at the maximum configured context.
+constexpr uint64_t score_tile_bytes(uint32_t cap) {
+  return uint64_t(NC_IDX_BQ)*score_stride(cap,32)*sizeof(uint32_t);
+}
+
+inline uint64_t requested_score_bytes(uint32_t cap, uint64_t available) {
+  uint32_t mb = cap >= 65536 && available >= (1024ull<<20) ? 1024 : 256;
+  if (const char* value = std::getenv("DANKATTN_NC_SCORE_MB")) {
+    const char* end = value + std::string_view(value).size();
+    uint32_t parsed = 0;
+    auto result = std::from_chars(value,end,parsed);
+    if (result.ec == std::errc{} && result.ptr == end && parsed) mb = parsed;
+  }
+  const uint64_t full = uint64_t(PFM)*score_stride(cap,4)*sizeof(uint32_t);
+  return std::min({available,full,std::max(score_tile_bytes(cap),uint64_t(mb)<<20)});
+}
+
+constexpr uint64_t score_bytes(uint32_t cap, uint64_t available = WIRED_LIMIT) {
+  if (!cap) return 0;
+  // Compile-time arena estimates retain the original environment-free limit.
+  if (std::is_constant_evaluated())
+    return std::min<uint64_t>({available,uint64_t(PFM)*cap*sizeof(uint32_t),256u<<20});
+  return requested_score_bytes(cap,available);
+}
 
 constexpr uint32_t score_rows(uint32_t cap, uint32_t stride) {
   return uint32_t(score_bytes(cap) / sizeof(uint32_t) / stride);
+}
+
+constexpr uint32_t score_batch_rows(uint64_t bytes, uint32_t stride, uint32_t rows) {
+  const uint64_t fit = bytes / sizeof(uint32_t) / stride;
+  return fit >= rows ? rows : uint32_t(fit / NC_IDX_BQ * NC_IDX_BQ);
 }
 
 constexpr uint64_t scratch_bytes(uint32_t cap) {

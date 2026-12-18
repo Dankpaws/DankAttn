@@ -1,6 +1,7 @@
 // Linux CPU models of decode splits, radix selection and prefill attention.
 // c++ -std=c++20 -O2 -ffp-contract=off tests/nemochonk_dsa.cpp -o /tmp/dsa && /tmp/dsa
 #include "../engine/nemochonk/dsa_args.h"
+#include "../engine/nemochonk/config.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -84,16 +85,98 @@ static void load(Tile& k, Tile& v, const Cache& K, const Cache& V, bool fp8,
       }
       for (int l=0; l<T; ++l) for (int b=0; b<4; ++b)
         words[l][b] = packed[(l&15)+16*(b/2)][2*(b%2)+(l>>4)];
+      uint32_t tokens[T][4]{};
+      for (int l=0; l<T; ++l) for (int part=0; part<4; ++part)
+        for (int b=0; b<4; ++b)
+          tokens[l][part] |= ((words[l][b]>>(8*part))&255u)<<(8*b);
+      for (int bit : {1,2}) {
+        int mask=bit<<1;
+        for (int l=0; l<T; ++l) if (!(l&mask))
+          for (int w=0; w<4; ++w) if (w&bit)
+            std::swap(tokens[l][w],tokens[l^mask][w^bit]);
+      }
       for (int l=0; l<T; ++l) for (int e=0; e<4; ++e) for (int b=0; b<4; ++b) {
         int col = n0(l)+16*u+e, token = Sparse ? index[col] : j0+col;
         int dim = d+m0(l)+8*b, off = token*D+dim;
-        uint8_t byte = words[(l&~6)|(e<<1)][b] >> (8*(m0(l)&3));
+        uint8_t byte = tokens[l][e] >> (8*b);
         float x = 0;
         if (Sparse || j0+col<n) x = fp8 ? V.expand(byte,off) : V.values[off];
         v[col*D+dim] = x;
       }
     }
   }
+}
+
+// Compare the former four-lane softmax per head with the shared
+// eight-lane version. Use the same order for the FP32 denominator.
+static void check_prefill_exchange(std::mt19937 rng) {
+  using Quad = std::array<float,4>;
+  Quad scores[4][4][T], prob[4][T];
+  float mx[16], den[16]{}, keep[16], ref_mx[16], ref_den[16]{};
+  std::fill_n(mx,16,-INFINITY);
+  std::fill_n(ref_mx,16,-INFINITY);
+  for (int count=32; count>0; --count) {
+    float logits[16][T], ref[16][T];
+    for (int l=0; l<T; ++l) for (int i=0; i<4; ++i) {
+      int h=m0(l)+8*(i&1), col=n0(l)+16*(i>>1);
+      for (int e=0; e<4; ++e) {
+        float sum=0;
+        for (int sg=0; sg<4; ++sg) {
+          float x=std::uniform_real_distribution<float>(-64,64)(rng);
+          scores[sg][2*(i&1)+(l>>4)][(l&15)+16*(i>>1)][e]=x;
+          sum+=x;
+        }
+        logits[h][col+e]=col+e<count ? sum/16 : -INFINITY;
+      }
+    }
+    for (int sg=0; sg<4; ++sg) {
+      Quad s[T];
+      float peak[T], sums[T]{};
+      for (int l=0; l<T; ++l) {
+        peak[l]=mx[4*sg+((l>>1)&3)];
+        for (int e=0; e<4; ++e) {
+          float x=0;
+          for (int k=0; k<4; ++k) x+=scores[k][sg][l][e];
+          s[l][e]=n0(l)+16*(l>>4)+e<count ? x/16 : -INFINITY;
+          peak[l]=std::max(peak[l],s[l][e]);
+        }
+      }
+      for (int bit : {16,1,8}) for (int l=0; l<T; ++l) if (!(l&bit))
+        peak[l]=peak[l^bit]=std::max(peak[l],peak[l^bit]);
+      for (int l=0; l<T; ++l) for (int e=0; e<4; ++e) {
+        float x=std::exp(s[l][e]-peak[l]);
+        prob[sg][l][e]=bf(x);
+        sums[l&15]+=x;
+      }
+      for (int bit : {1,8}) for (int l=0; l<16; ++l) if (!(l&bit))
+        sums[l]+=sums[l^bit];
+      for (int l=0; l<T; ++l) if (l<16 && n0(l)==0) {
+        int h=4*sg+(l>>1);
+        keep[h]=std::exp(mx[h]-peak[l]);
+        den[h]=den[h]*keep[h]+sums[l];
+        mx[h]=peak[l];
+      }
+    }
+    for (int h=0; h<16; ++h) {
+      float next=std::max(ref_mx[h],*std::max_element(logits[h],logits[h]+T));
+      float scale=std::exp(ref_mx[h]-next), sums[4]{};
+      for (int j=0; j<T; ++j) {
+        float x=std::exp(logits[h][j]-next);
+        ref[h][j]=bf(x);
+        sums[(j/4)%4]+=x;
+      }
+      float sum=(sums[0]+sums[1])+(sums[2]+sums[3]);
+      ref_den[h]=ref_den[h]*scale+sum;
+      ref_mx[h]=next;
+      assert(scale==keep[h] && next==mx[h] && ref_den[h]==den[h]);
+    }
+    for (int l=0; l<T; ++l) for (int i=0; i<4; ++i) {
+      int h=m0(l)+8*(i&1), col=n0(l)+16*(i>>1);
+      auto weights=prob[2*(i&1)+(l>>4)][(l&15)+16*(i>>1)];
+      assert(!std::memcmp(weights.data(),ref[h]+col,sizeof(Quad)));
+    }
+  }
+  std::puts("Prefill shared probabilities, rescaling and denominators bit-exact");
 }
 
 // Use identical CPU reduction order for both sets of fragments. Hardware
@@ -158,8 +241,16 @@ static Keys parallel_topk(const Keys& input, unsigned nt) {
   std::vector<std::array<unsigned,256>> partial(parts);
   unsigned counts[256]{};
   for (unsigned p=0; p<parts; ++p) {
-    for (unsigned i=n*p/parts; i<n*(p+1)/parts; ++i)
-      ++partial[p][255-(input[i]>>24)];
+    const unsigned hi=n*(p+1)/parts;
+    for (unsigned i=n*p/parts; i<hi; i+=32) {
+      unsigned common=input[i]>>24, votes=0;
+      for (unsigned j=i; j<std::min(i+32,hi); ++j) {
+        unsigned bin=input[j]>>24;
+        if (bin==common) ++votes;
+        else ++partial[p][255-bin];
+      }
+      partial[p][255-common]+=votes;
+    }
     std::partial_sum(partial[p].begin(),partial[p].end(),partial[p].begin());
     for (unsigned t=0; t<256; ++t) counts[t]+=partial[p][t];
   }
@@ -173,14 +264,29 @@ static Keys parallel_topk(const Keys& input, unsigned nt) {
     ids.resize(counts[bin]);
     unsigned base=0;
     for (unsigned p=0; p<parts; ++p) {
-      unsigned lo=n*p/parts, len=n*(p+1)/parts-lo, dst=base;
-      for (unsigned sg=0; sg<8; ++sg) {
-        unsigned hi=lo+len*(sg+1)/8;
-        for (unsigned i=lo+len*sg/8; i<hi; i+=32)
-          for (unsigned j=i; j<std::min(i+32,hi); ++j) if (input[j]>=cut) {
-            scores.at(dst)=input[j];
-            ids.at(dst++)=j;
+      unsigned hi=n*(p+1)/parts, dst=base;
+      constexpr unsigned run=32*NC_IDX_ITEMS;
+      for (unsigned tile=n*p/parts; tile<hi; tile+=8*run) {
+        unsigned totals[8]{}, values[8][run]{};
+        for (unsigned sg=0; sg<8; ++sg)
+          for (unsigned j=0; j<run; ++j) {
+            unsigned i=tile+sg*run+j;
+            if (i<hi) {
+              values[sg][j]=input[i];
+              totals[sg]+=values[sg][j]>=cut;
+            }
           }
+        for (unsigned sg=0; sg<8; ++sg) {
+          unsigned offset=dst+prefix(totals,sg);
+          for (unsigned j=0; j<run; ++j) {
+            unsigned i=tile+sg*run+j;
+            if (i<hi && values[sg][j]>=cut) {
+              scores.at(offset)=values[sg][j];
+              ids.at(offset++)=i;
+            }
+          }
+        }
+        dst+=prefix(totals,8);
       }
       base+=partial[p][bin];
       assert(base==dst);
@@ -274,7 +380,7 @@ static float tree_sum(float* v, int n) {
 // Compare sortable bits with a direct four-head scan under the same
 // reduction tree. Include a slab offset, partial tile and untouched padding.
 static void check_scores(std::mt19937& rng) {
-  static_assert(NC_IDX_BK == 32);
+  static_assert(NC_IDX_BK == 32 && NC_IDX_TILE_K == 128);
   constexpr unsigned first=5, rows=39, p0=2038, stride=2112;
   Cache q(rng), k(rng);
   float weights[(first+rows)*4];
@@ -316,46 +422,52 @@ static void check_scores(std::mt19937& rng) {
   }
   for (unsigned r0=0; r0<rows; r0+=NC_IDX_BQ) {
     unsigned last=p0+first+std::min(rows,r0+NC_IDX_BQ)-1;
-    for (unsigned s0=0; s0<=last; s0+=NC_IDX_BK) {
-      // Fill each fragment from the lane that owns it, then model the
-      // matrix product with the reference tree to isolate layout errors.
-      float keys[32][128]{}, queries[NC_IDX_BQ*4][128]{};
+    for (unsigned base=0; base<p0+first+rows; base+=NC_IDX_TILE_K) {
+      if (last<NC_TOPK || base>last) continue;
+      float queries[NC_IDX_BQ*4][128]{};
       for (int l=0; l<32; ++l) for (int c=0; c<4; ++c)
         for (int u=0; u<2; ++u) for (int e=0; e<4; ++e) {
           unsigned d=32*c+n0(l)+16*u+e;
-          for (unsigned b=0; b<4; ++b) {
-            unsigned j=m0(l)+8*b;
-            if (s0+j<=last) keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
-          }
           for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned b=0; b<2; ++b) {
             unsigned h=16*sg+m0(l)+8*b;
             if (r0+h/4<rows) queries[h][d]=lut[q.bytes[((first+r0)*4+h)*128+d]];
           }
         }
-      for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned l=0; l<32; ++l)
-        for (unsigned i=0; i<4; ++i) {
-          unsigned h=16*sg+m0(l)+8*(i&1), r=r0+h/4, pos=p0+first+r;
-          unsigned j=n0(l)+16*(i>>1)+(h&3), s=s0+j;
-          if (r>=rows || pos<NC_TOPK || s>pos) continue;
-          float score=0, alternate=0;
-          for (unsigned b=0; b<4; ++b) {
-            unsigned src=16*sg+m0((l&~6u)|(b<<1))+8*(i&1);
-            assert(src==(h&~3u)+b);
-            float w=weight((first+r0)*4+src);
-            score+=std::max(dot(queries[src],keys[j])*k.scales[s],0.f)*w;
-            // Probe rounding sensitivity with four FP32 partials. The
-            // actual hardware accumulation order requires a Metal run.
-            float sum=0;
-            for (unsigned c=0; c<4; ++c) {
-              float part=0;
-              for (unsigned d=c*32; d<c*32+32; ++d) part+=queries[src][d]*keys[j][d];
-              sum+=part;
+      for (unsigned s0=base; s0<base+NC_IDX_TILE_K && s0<=last; s0+=NC_IDX_BK) {
+        float keys[32][128]{};
+        for (int l=0; l<32; ++l) for (int c=0; c<4; ++c)
+          for (int u=0; u<2; ++u) for (int e=0; e<4; ++e) {
+            unsigned d=32*c+n0(l)+16*u+e;
+            for (unsigned b=0; b<4; ++b) {
+              unsigned j=m0(l)+8*b;
+              if (s0+j<=last) keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
             }
-            alternate+=std::max(sum*k.scales[s],0.f)*w;
           }
-          max_error=std::max(max_error,std::abs(score-alternate));
-          got[r*stride+s]=bits(score);
-        }
+        for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned l=0; l<32; ++l)
+          for (unsigned i=0; i<4; ++i) {
+            unsigned h=16*sg+m0(l)+8*(i&1), r=r0+h/4, pos=p0+first+r;
+            unsigned j=n0(l)+16*(i>>1)+(h&3), s=s0+j;
+            if (r>=rows || pos<NC_TOPK || s>pos) continue;
+            float score=0, alternate=0;
+            for (unsigned b=0; b<4; ++b) {
+              unsigned src=16*sg+m0((l&~6u)|(b<<1))+8*(i&1);
+              assert(src==(h&~3u)+b);
+              float w=weight((first+r0)*4+src);
+              score+=std::max(dot(queries[src],keys[j])*k.scales[s],0.f)*w;
+              // Probe rounding sensitivity with four FP32 partials. The
+              // actual hardware accumulation order requires a Metal run.
+              float sum=0;
+              for (unsigned c=0; c<4; ++c) {
+                float part=0;
+                for (unsigned d=c*32; d<c*32+32; ++d) part+=queries[src][d]*keys[j][d];
+                sum+=part;
+              }
+              alternate+=std::max(sum*k.scales[s],0.f)*w;
+            }
+            max_error=std::max(max_error,std::abs(score-alternate));
+            got[r*stride+s]=bits(score);
+          }
+      }
     }
   }
   assert(ref==got);
@@ -538,9 +650,39 @@ static void check_pair(const Cache& K, const Cache& V, std::mt19937& rng) {
   std::puts("FP8 and BF16 sparse paired-head scores and outputs bit-exact");
 }
 
+static void check_slab() {
+  using namespace nemochonk;
+  constexpr uint64_t mib=1ull<<20;
+  const char* name="DANKATTN_NC_SCORE_MB";
+  unsetenv(name);
+  assert(score_bytes(65535)==256*mib);
+  assert(score_bytes(65536)==1024*mib);
+  assert(score_bytes(MAX_CTX,900*mib)==256*mib);
+  setenv(name,"512",1);
+  assert(score_bytes(MAX_CTX)==512*mib);
+  assert(score_bytes(MAX_CTX,300*mib)==300*mib);
+  setenv(name,"1",1);
+  assert(score_bytes(MAX_CTX)==score_tile_bytes(MAX_CTX));
+  for (unsigned cap : {2049u,65536u,100003u,MAX_CTX}) {
+    for (unsigned parts : {4u,32u}) {
+      unsigned stride=score_stride(cap,parts);
+      auto bytes=score_bytes(cap);
+      unsigned rows=score_batch_rows(bytes,stride,PFM);
+      assert(rows && rows%NC_IDX_BQ==0 && uint64_t(rows)*stride*4<=bytes);
+    }
+  }
+  setenv(name,"64x",1);
+  assert(score_bytes(MAX_CTX)==1024*mib);
+  unsetenv(name);
+  assert(score_batch_rows(47*400,100,48)==32);
+  assert(score_batch_rows(47*400,100,47)==47);
+}
+
 int main() {
+  check_slab();
   std::mt19937 rng(42);
   std::mt19937 decode_rng(7);
+  check_prefill_exchange(rng);
   check_radix(decode_rng);
   check_decode(decode_rng);
   Cache K(rng), V(rng);
