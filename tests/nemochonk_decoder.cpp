@@ -238,6 +238,113 @@ static void test_argmax() {
 }
 
 namespace nemochonk {
+static void test_suffix_lookup() {
+  SuffixLookup index;
+  Tokens tail{1,2,3}, h{1,2,3};
+  index.sync(h);
+  assert(!index.find(h,tail,15).prop_len); // no continuation yet
+  h.insert(h.end(),{4,5,6,7,8});
+  index.sync(h);
+  auto hit=index.find(h,tail,15);
+  assert(hit.p==3 && hit.match_len==3 && hit.prop_len==3 && !hit.clipped);
+  assert(!index.find(h,tail,0).prop_len && !index.find(h,Rows(tail).last(2),15).prop_len);
+  // Two votes for 4 beat the more recent 9. Copy from the newest 4.
+  h.insert(h.end(),{1,2,3,4,55,66,77,1,2,3,9});
+  index.sync(h);
+  hit=index.find(h,tail,15);
+  assert(hit.p==11 && hit.match_len==3 && hit.prop_len==4 && h[hit.p+1]==55);
+  h.insert(h.end(),{1,2,3,9,55,66,77});
+  index.sync(h);
+  hit=index.find(h,tail,15);
+  assert(hit.p==h.size()-4 && hit.prop_len==2); // tied votes, lower confidence
+
+  // Shrink, replace at the same length, then explicitly restart on a branch.
+  h={1,2,3,8};
+  index.sync(h);
+  assert(index.find(h,tail,15).prop_len==1);
+  h={5,6,7,8};
+  index.sync(h);
+  assert(!index.find(h,tail,15).match_len && index.find(h,Tokens{5,6,7},15).p==3);
+  index.reset();
+  h={1,2,3,4,5,6,7,8};
+  index.sync(h);
+  assert(index.find(h,tail,1).clipped);
+
+  // The only four-token hit falls out exactly at the ring bound. Even
+  // after 64K tokens it must stay invisible, without a timing threshold.
+  h.assign(SuffixLookup::CAND+4,7);
+  h.front()=9;
+  tail={9,7,7,7};
+  index.sync(h);
+  assert(index.find(h,tail,15).match_len==4);
+  h.push_back(7);
+  index.sync(h);
+  assert(index.find(h,tail,15).match_len==3);
+  h.resize(65536,7);
+  index.sync(h);
+  for (int i=0;i<1000;++i) {
+    h.push_back(7);
+    index.sync(h);
+    hit=index.find(h,tail,15);
+    assert(hit.match_len==3 && hit.p==h.size()-1 && hit.prop_len==1);
+  }
+}
+
+static void test_suffix_resume() {
+  Model m;
+  m.prompt.data.resize(1);
+  Tokens prompt;
+  for (uint32_t t=10;t<=33;++t) prompt.push_back(t);
+  Decoder initial(m,true);
+  initial.feed(prompt);
+  m.save_prompt(prompt,initial.pending,true);
+  // A recent trigram collision loses to the cached 12-token suffix.
+  prompt.insert(prompt.end(),{19,20,21,99,98,97});
+  for (uint32_t t=10;t<=20;++t) prompt.push_back(t);
+  Decoder resumed(m,true,false,prompt);
+  assert(m.pos==24);
+  resumed.feed(Rows(prompt).subspan(m.pos));
+  auto v=resumed.propose(21,6);
+  assert(v==Tokens({21,22,23,24,25,26,27}) && resumed.match==12 && resumed.clipped);
+  Decoder fresh(m,true);
+  fresh.feed(Tokens{19,20});
+  fresh.propose(21,6);
+  assert(!fresh.match && !fresh.lookup_rounds);
+}
+
+static void test_suffix_greedy() {
+  for (bool mtp : {false,true}) for (bool reject : {false,true}) {
+    Tokens prompt;
+    for (uint32_t t=100;t<=146;++t) prompt.push_back(t);
+    if (reject) prompt[34]=999; // reject after two correct lookup drafts
+    for (uint32_t t=100;t<=130;++t) prompt.push_back(t);
+    auto generate=[&](bool spec) {
+      Model m;
+      m.has_mtp=mtp;
+      m.chain=true;
+      Decoder dec(m,spec,true);
+      dec.feed(Rows(prompt).first(prompt.size()-3));
+      auto last=dec.feed(Rows(prompt).last(3));
+      uint32_t anchor=dec.winners[last];
+      Tokens output{anchor};
+      auto sample=[&](uint32_t row,uint32_t) { return dec.winners[row]; };
+      auto emit=[&](uint32_t token) { output.push_back(token); return false; };
+      while (output.size()<40) {
+        assert(!dec.round(anchor,uint32_t(39-output.size()),sample,emit));
+        if (spec && dec.rounds==1) {
+          assert(dec.match==32 && dec.lookup_tokens==15 && !dec.clipped);
+          assert(dec.policy.lookup_accepted==(reject ? 2u : 15u));
+          assert(dec.replays==unsigned(reject));
+        }
+      }
+      assert(output.size()==40 && m.pos==prompt.size()+39);
+      assert(std::equal(output.begin(),output.end()-1,dec.history.begin()+prompt.size()));
+      return output;
+    };
+    assert(generate(true)==generate(false));
+  }
+}
+
 static void test_margin() {
   unsetenv("DANKATTN_MTP_DEPTH");
   for (auto value : {"","0","-1","nan","inf","2oops"}) {
@@ -341,6 +448,8 @@ static void test_policy() {
   p.observe(100,1,2,2,1.);
   for (int i=0;i<3;++i) p.observe_lookup(7,5,0,10.);
   assert(!p.use_lookup(7,5,1) && p.use_lookup(7,4,1) && p.use_lookup(16,5,1));
+  for (int i=0;i<3;++i) p.observe_lookup(32,15,0,10.);
+  assert(!p.use_lookup(32,15,1) && p.use_lookup(16,15,1));
   assert(p.reached[0]==2 && p.reached[1]==2 && !p.reached[2]);
   p.prepare(4096);
   assert(!p.overall[2].n && p.use_lookup(7,5,1));
@@ -513,6 +622,9 @@ int main() {
   unsetenv("DANKATTN_NC_ADAPTIVE");
   unsetenv("DANKATTN_NC_CONSTRAINED");
   unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+  nemochonk::test_suffix_lookup();
+  nemochonk::test_suffix_resume();
+  nemochonk::test_suffix_greedy();
   nemochonk::test_margin();
   nemochonk::test_prefix();
   nemochonk::test_policy();

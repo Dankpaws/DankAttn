@@ -1,5 +1,5 @@
 #pragma once
-#include "config.h"
+#include "suffix_lookup.h"
 #include "../lookup.h"
 #include <chrono>
 #include <cmath>

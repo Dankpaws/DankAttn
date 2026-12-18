@@ -14,7 +14,7 @@ struct Decoder {
   uint32_t match = 0;
   bool clipped = false;
   Tokens history;
-  dankattn::lookup::Lookup lookup;
+  SuffixLookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
 
   Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode) {
@@ -66,27 +66,24 @@ struct Decoder {
     const uint32_t room = std::min({limit, MAXM - 1, m.cap - m.pos - 1});
     if (policy.enabled) policy.prepare(m.pos);
     if (room && history.size() > lookup.N) {
-      lookup.sync(history, false);
-      Tokens tail(history.end() - std::min<size_t>(history.size(), lookup.MAXLEN - 1), history.end());
-      tail.push_back(anchor);
-      uint32_t len;
-      auto p = lookup.find(history, tail, &len);
+      lookup.sync(history);
+      std::array<uint32_t, SuffixLookup::MAXLEN> tail;
+      auto n = std::min(history.size(), tail.size()-1);
+      std::copy_n(history.end()-n, n, tail.begin());
+      tail[n] = anchor;
+      auto hit = lookup.find(history, Rows(tail).first(n+1), room);
       // With MTP, require a full draft before the current trigram.
-      // This avoids replacing it with a short, overlapping repetition.
-      const size_t available = p == lookup.NONE ? 0 : history.size() - p;
-      if (available && (!m.has_mtp || available >= mtp_depth + lookup.N - 1)) {
-        // Grow the verify span as the verbatim suffix grows.
-        auto count = std::min<size_t>({room, len, available});
-        if (policy.use_lookup(len, uint32_t(count), pending)) {
-          match = len;
-          clipped = count < std::min<size_t>({MAXM-1, len, available});
-          v.insert(v.end(), history.begin() + p, history.begin() + p + count);
-          ++lookup_rounds;
-          lookup_tokens += uint32_t(count);
-          // Advance only committed MTP keys/values before step overwrites hidden.
-          catch_up(anchor, 0);
-          return v;
-        }
+      if (hit.prop_len && (!m.has_mtp || history.size()-hit.p >= mtp_depth + lookup.N - 1) &&
+          policy.use_lookup(hit.match_len, hit.prop_len, pending)) {
+        match = hit.match_len;
+        clipped = hit.clipped;
+        auto start = history.begin() + hit.p;
+        v.insert(v.end(), start, start + hit.prop_len);
+        ++lookup_rounds;
+        lookup_tokens += hit.prop_len;
+        // Advance only committed MTP keys/values before step overwrites hidden.
+        catch_up(anchor, 0);
+        return v;
       }
     }
     auto depth = policy.enabled && room ? policy.choose(m.pos, pending) : mtp_depth;
