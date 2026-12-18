@@ -56,7 +56,8 @@ class Choice:
             yield self.delta(reasoning_content=reason)
         if not content:
             return
-        if self.in_tool and self.parser:
+        match_tool_stops = stops and getattr(self.parser, "match_stops", False)
+        if self.in_tool and self.parser and not match_tool_stops:
             if ds := self.parser.feed(content):
                 yield self.delta(tool_calls=ds)
             return
@@ -76,13 +77,21 @@ class Choice:
             self.in_tool = True
             if self.parser:
                 pos = self.held.index(marker)
-                before, tool = self.held[:pos], self.held[pos:]
-                self.held = ""
+                before, self.held = self.held[:pos], self.held[pos:]
                 if before:
                     yield self.delta(content=before)
-                if ds := self.parser.feed(tool):
-                    yield self.delta(tool_calls=ds)
         if self.in_tool:
+            if self.parser:
+                # Keep only a possible stop suffix so headers can stream immediately.
+                end = len(self.held)
+                if match_tool_stops and not self.stopped:
+                    for n in range(min(keep, end), 0, -1):
+                        if any(stop.startswith(self.held[-n:]) for stop in stops):
+                            end -= n
+                            break
+                tool, self.held = self.held[:end], self.held[end:]
+                if tool and (ds := self.parser.feed(tool)):
+                    yield self.delta(tool_calls=ds)
             return
         if schema:
             # Only fenced JSON needs whole-answer normalization. Keep normal
@@ -110,6 +119,8 @@ class Choice:
         content, calls = parse(self.sp, bool(truncated)) if truncate else parse(self.sp)
         if self.in_tool and self.parser:
             try:
+                if self.held and (ds := self.parser.feed(self.held)):
+                    yield self.delta(tool_calls=ds)
                 self.parser.finish()
                 if len(calls) != self.parser.closed_calls or not calls:
                     raise ef.ToolCallError("malformed_tool_call", "inconsistent Hy4 tool calls")

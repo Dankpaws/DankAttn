@@ -19,7 +19,7 @@ from engine_frontend import (
     queue_callback, register_common_routes, run_chat_completion_n, unavailable,
 )
 from nemochonk_pack import check_pack
-from nemochonk_chat import MIN_P, Reply, Tekken, encode_chat
+from nemochonk_chat import MIN_P, Reply, Tekken, TekkenStreamToolParser, encode_chat
 
 
 class NemoEngine(EngineProc):
@@ -170,6 +170,7 @@ def create_app(args):
             request, body, eng, lanes, rid="chatcmpl-" + uuid.uuid4().hex[:16], created=int(time.time()),
             model_id=args.model_id, max_new=p["max_new"], stop_strs=p["stop_strs"],
             parse_tools_for_sp=Reply.parse, tools_take_truncated=True, use_tools=tools,
+            tool_stream_parser_factory=TekkenStreamToolParser if body.get("stream") and tools else None,
             tool_start=Reply.START, tool_strip_re=re.compile(Reply.START + ".*", re.S),
             stream_usage_mode=p["stream_usage_mode"])
 
