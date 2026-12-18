@@ -16,6 +16,8 @@ RANGES = ("off", "bytes", "soff", "sbytes", "aux_off", "aux_bytes")
 
 
 PRIME = "gdp_w8a16"
+LMHEAD_W8 = "lmhead_w8a16"
+LMHEAD_SHAPE = [262144, 3072]
 SHARD_LIMIT = 4 << 30
 GDP = "pack-gdp-q8-00.bin"
 GDP_PREFIX = "gdp_q8."
@@ -95,9 +97,10 @@ def check_pack(path, *, verify_gdp=True):
             or manifest.get("n_blocks") != 40 or not 1 <= manifest["n_layers_packed"] <= 40):
         raise ValueError("expected a NemoChonk v1 text pack")
     required = manifest.get("requires", [])
-    if required not in ([], [PRIME]):
+    if required not in ([], [PRIME], [PRIME, LMHEAD_W8]):
         raise ValueError("unsupported NemoChonk pack requirements")
     prime = PRIME in required
+    lmhead_w8 = LMHEAD_W8 in required
     files = manifest["files"]
     if not isinstance(files, list) or not files or len(set(files)) != len(files):
         raise ValueError("invalid shard list")
@@ -105,6 +108,8 @@ def check_pack(path, *, verify_gdp=True):
         raise ValueError("standalone GDP cannot have a GDP overlay")
     projections = {f"b{b:02}.gdp.{suffix}": shape for b in GDP_BLOCKS
                    if b < manifest["n_layers_packed"] for suffix, shape in GDP_SHAPES.items()} if prime else {}
+    if lmhead_w8:
+        projections["output.weight"] = LMHEAD_SHAPE
     overlays = set()
     for kind in ("vision", "mtp", "mtp_lmhead", "gdp_q8"):
         name = manifest["overlays"].get(kind)
@@ -423,10 +428,30 @@ def verify_pack(root):
     return m
 
 
+def w8_descriptor(src, shape):
+    if (src["bits"] != 16 or src["experts"] != 1 or src["shape"] != shape
+            or src.get("dtype", "bf16") != "bf16"):
+        raise ValueError(f"expected trunk BF16 {src['name']}")
+    n, k = shape
+    if k % 64:
+        raise ValueError("invalid W8 group size")
+    size = n * k
+    return dict(name=src["name"], source=src.get("source", src["name"]), shape=shape, N=n, K=k,
+                file=0, sfile=0, bits=8, gs=64, experts=1, kind="w", dtype="w8",
+                scale_dtype="f16", aux_dtype=None, off=0, bytes=size, soff=size,
+                sbytes=size // 32, aux_off=0, aux_bytes=0)
+
+
 def prime_shards(m):
     # Reuse the overlay quantization layout but retain canonical names and
     # checkpoint sources (including the three concatenated Q/K/V matrices).
-    replacements = {src["name"]: t for src, t in gdp_layout(m, 0, "w8")[0]}
+    replacements = {}
+    if PRIME not in m.get("requires", []):
+        replacements = {src["name"]: t for src, t in gdp_layout(m, 0, "w8")[0]}
+    out_src = next((t for t in m["tensors"]
+                    if t["name"] == "output.weight" and m["files"][t["file"]] not in m["overlays"].values()), None)
+    if out_src and out_src["bits"] == 16:
+        replacements["output.weight"] = w8_descriptor(out_src, LMHEAD_SHAPE)
     group = []
     end = HEADER.size
     for src in m["tensors"]:
@@ -453,7 +478,7 @@ def write_prime_shard(root, files, path, group, table):
         out.write(HEADER.pack(b"NEMOPK01", 1, len(group), table, size))
         for src, t in group:
             source = root / files[src["file"]]
-            if t["bits"] == 8:
+            if t["bits"] == 8 and src["bits"] == 16:
                 write_gdp(source, out, src, t, "w8")
                 continue
             with source.open("rb") as f:
@@ -479,13 +504,16 @@ def repack_prime(root, dest):
     if os.path.lexists(dest):
         raise ValueError("Prime destination already exists")
     m = verify_pack(root)
-    if m.get("requires"):
-        raise ValueError("expected Day-0 BF16 pack")
+    if m.get("requires", []) not in ([], [PRIME]):
+        raise ValueError("expected Day-0 BF16 or Prime v1 pack")
+    has_output = any(t["name"] == "output.weight" and m["files"][t["file"]] not in m["overlays"].values()
+                     for t in m["tensors"])
+    reqs = [PRIME, LMHEAD_W8] if has_output else [PRIME]
     provenance = dict(m["provenance"], pack_sha256={})
     for key in ("mtp_lmhead", "gdp_q8"):
         provenance.pop(key, None)
     overlays = {k: m["overlays"].get(k) for k in ("mtp", "vision")}
-    result = dict(m, requires=[PRIME], files=[], tensors=[], provenance=provenance, overlays=overlays)
+    result = dict(m, requires=reqs, files=[], tensors=[], provenance=provenance, overlays=overlays)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         out = Path(tmp) / "pack"
         out.mkdir()

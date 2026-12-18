@@ -254,3 +254,39 @@ def test_prime_failed_conversion(day_zero):
     with pytest.raises(ValueError, match="non-finite"):
         pack.repack_prime(root, dest)
     assert not dest.exists()
+
+
+def test_prime_w8_lmhead(day_zero, monkeypatch):
+    root, m = day_zero
+    monkeypatch.setattr(pack, "LMHEAD_SHAPE", [32, 64])
+    x = np.linspace(-2.0, 2.0, 32 * 64, dtype="<f4").reshape(32, 64)
+    raw = (x.view("<u4") >> 16).astype("<u2").tobytes()
+    trunk_idx = len([f for f in m["files"] if f not in m["overlays"].values()])
+    name = f"pack-{trunk_idx:02}.bin"
+    table = 32 + len(raw)
+    t = dict(name="output.weight", file=trunk_idx, shape=[32, 64], bits=16, gs=0, experts=1,
+             off=32, bytes=len(raw), soff=0, sbytes=0, aux_off=0, aux_bytes=0)
+    data = pack.HEADER.pack(b"NEMOPK01", 1, 1, table, table + 144) + raw
+    data += pack.DESC.pack(b"output.weight", 16, 0, 2, 1, 32, 64, 0, 0, *(t[j] for j in pack.RANGES))
+    (root / name).write_bytes(data)
+    # Insert before overlays so trunk shard ordering remains pack-00..pack-NN.
+    m["files"].insert(trunk_idx, name)
+    for tensor in m["tensors"]:
+        if tensor["file"] >= trunk_idx:
+            tensor["file"] += 1
+            if "sfile" in tensor:
+                tensor["sfile"] += 1
+    m["tensors"].insert(trunk_idx, t)
+    m["provenance"]["pack_sha256"][name] = hashlib.sha256(data).hexdigest()
+    (root / "manifest.json").write_text(json.dumps(m))
+
+    dest = root / "prime_lmhead"
+    pack.repack_prime(root, dest)
+    out_m = pack.verify_pack(dest)
+    assert out_m["requires"] == [pack.PRIME, pack.LMHEAD_W8]
+    lm = next(x for x in out_m["tensors"] if x["name"] == "output.weight")
+    assert (lm["bits"], lm["gs"], lm["bytes"], lm["sbytes"], lm["aux_bytes"]) == (8, 64, 32 * 64, 32 * 2, 0)
+    # Reject invalid requirement order / missing lmhead_w8a16.
+    (dest / "manifest.json").write_text(json.dumps(dict(out_m, requires=[pack.PRIME])))
+    with pytest.raises(ValueError, match="unexpected W8"):
+        pack.check_pack(dest)

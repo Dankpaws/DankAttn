@@ -11,9 +11,9 @@ static inline float4 nc_w8_input(device const bfloat4* x, uint m, uint q, uint s
 }
 
 template<uint Rows, typename X>
-static inline void nc_w8_tile(device const X* x, device const char4* w,
-                              device const half* scales, device float* y,
-                              constant NcBf16Args& a, uint m, uint n, ushort lane) {
+static inline float nc_w8_tile(device const X* x, device const char4* w,
+                               device const half* scales, device float* y,
+                               constant NcBf16Args& a, uint m, uint n, ushort lane) {
   const uint stride = a.K / 4;
   float4 acc[Rows] = {};
   // Physical lane == logical quartet. Each step reads 128 contiguous
@@ -25,14 +25,17 @@ static inline void nc_w8_tile(device const X* x, device const char4* w,
     for (uint r = 0; r < Rows; ++r)
       acc[r] = fma(nc_w8_input(x, m + r, q, stride), weight, acc[r]);
   }
+  float first_row = 0;
 #pragma clang loop unroll(full)
   for (uint r = 0; r < Rows; ++r) {
     float s = (acc[r].x + acc[r].y) + (acc[r].z + acc[r].w);
     // Same logical reduction as nc_bf16_tile, without its lane permutation.
 #pragma clang loop unroll(full)
     for (ushort mask = 16; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
-    if (!lane) y[(m + r) * a.N + n] = a.fp32 ? s : float(bfloat(s));
+    if (!r) first_row = s;
+    if (y && !lane) y[(m + r) * a.N + n] = a.fp32 ? s : float(bfloat(s));
   }
+  return first_row;
 }
 
 template<typename X>
@@ -78,6 +81,83 @@ kernel void nc_w8_verify_five(device const float4* x [[buffer(0)]],
                               ushort sg [[simdgroup_index_in_threadgroup]],
                               ushort lane [[thread_index_in_simdgroup]]) {
   nc_w8_tile<5>(x, w, scales, y, a, 0, tg.x * 4 + sg, lane);
+}
+
+template<bool Indexed, typename Partial>
+static inline void nc_w8_head(device const float4* x, device const char4* w,
+                              device const half* scales, device Partial* partials,
+                              constant NcBf16Args& a, device const uint* ids,
+                              threadgroup Partial* tmp, Partial empty,
+                              uint group, ushort sg, ushort lane) {
+  if constexpr (Indexed) {
+    const uint count = (a.N + 15) / 16;
+    for (uint i = count + group * 128 + sg * 32 + lane; i < NC_LM_PARTS; i += count * 128)
+      partials[i] = empty;
+  }
+  Partial best = empty;
+  for (uint j = 0; j < 4; ++j) {
+    uint n = group * 16 + sg * 4 + j;
+    if constexpr (Indexed) {
+      if (n >= a.N) break;
+      n = ids[n];
+    }
+    const float s = nc_w8_tile<1>(x, w, scales, nullptr, a, 0, n, lane);
+    if (!lane) best = nc_head_merge(best, nc_candidate(as_type<uint>(s), n));
+  }
+  if (!lane) tmp[sg] = best;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane)
+    partials[group] = nc_head_merge(nc_head_merge(tmp[0], tmp[1]), nc_head_merge(tmp[2], tmp[3]));
+}
+
+kernel void nc_w8_lmhead_argmax(device const float4* x [[buffer(0)]],
+                                device const char4* w [[buffer(1)]],
+                                device const half* scales [[buffer(2)]],
+                                device NcWinner* partials [[buffer(3)]],
+                                constant NcBf16Args& a [[buffer(4)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcWinner tmp[4];
+  nc_w8_head<false>(x, w, scales, partials, a, nullptr, tmp, NcWinner{0, 0xffffffffu}, group, sg, lane);
+}
+
+kernel void nc_w8_lmhead_pair(device const float4* x [[buffer(0)]],
+                              device const char4* w [[buffer(1)]],
+                              device const half* scales [[buffer(2)]],
+                              device NcPair* partials [[buffer(3)]],
+                              constant NcBf16Args& a [[buffer(4)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcPair tmp[4];
+  nc_w8_head<false>(x, w, scales, partials, a, nullptr, tmp, NcPair{{0, 0xffffffffu}, 0}, group, sg, lane);
+}
+
+kernel void nc_w8_lmhead_argmax_indexed(device const float4* x [[buffer(0)]],
+                                        device const char4* w [[buffer(1)]],
+                                        device const half* scales [[buffer(2)]],
+                                        device NcWinner* partials [[buffer(3)]],
+                                        device const uint* ids [[buffer(4)]],
+                                        constant NcBf16Args& a [[buffer(5)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        ushort sg [[simdgroup_index_in_threadgroup]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcWinner tmp[4];
+  nc_w8_head<true>(x, w, scales, partials, a, ids, tmp, NcWinner{0, 0xffffffffu}, group, sg, lane);
+}
+
+kernel void nc_w8_lmhead_pair_indexed(device const float4* x [[buffer(0)]],
+                                      device const char4* w [[buffer(1)]],
+                                      device const half* scales [[buffer(2)]],
+                                      device NcPair* partials [[buffer(3)]],
+                                      device const uint* ids [[buffer(4)]],
+                                      constant NcBf16Args& a [[buffer(5)]],
+                                      uint group [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcPair tmp[4];
+  nc_w8_head<true>(x, w, scales, partials, a, ids, tmp, NcPair{{0, 0xffffffffu}, 0}, group, sg, lane);
 }
 
 #ifdef __METAL_VERSION__
