@@ -45,8 +45,9 @@ struct Model::Impl {
     uint32_t pending = 0, mtp_pos = 0;
     bool speculative = false;
   };
+  uint32_t last_logit_row = 0;
   std::vector<Prompt> prompts; // Increasing boundary positions, then empty slots.
-  void copy_prompt(Prompt& prompt, bool restore);
+  void copy_prompt(Prompt& prompt, bool restore, bool with_logits);
   uint32_t layers = 0, M = 0, saved_pos = 0, saved_mtp = 0;
   // Each GDP bank holds ng layers. Every dispatch overwrites its
   // entire destination, so only the initial bank needs clearing.
@@ -813,7 +814,10 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (want_logits) mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
+  if (want_logits) {
+    mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
+    last_logit_row = n-1;
+  }
   if (greedy) {
     static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
     static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
@@ -1114,7 +1118,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
       fprintf(stderr,"nemochonk GDP prefixes exceed wired budget, using replay\n");
     }
   }
-  const size_t snapshot = state_bytes + conv_bytes + MAXM*D*sizeof(float);
+  const size_t snapshot = state_bytes + conv_bytes + (MAXM*D + VOCAB)*sizeof(float);
   const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
   const size_t slots = prompt_slot_count(total,per_slot);
   total += slots*per_slot;
@@ -1176,7 +1180,7 @@ Model::~Model() { gpu.wait_copies(); }
 // Speculative verification rotates the GDP banks. Copy the active bank
 // out of that rotation, and restore into bank zero. KV/index writes only
 // append past the saved positions, including the shifted draft position.
-void Model::Impl::copy_prompt(Prompt& prompt, bool restore) {
+void Model::Impl::copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
   m.gpu.wait_copies();
   auto* cursor = prompt.data.data();
   auto transfer = [&](Buffer buf, size_t offset, size_t bytes) {
@@ -1191,6 +1195,12 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore) {
   }
   if (prompt.speculative && m.has_mtp)
     transfer(tmp("hidden"),0,prompt.pending*D*sizeof(float));
+  // Sampling can modify the live logits. Keep the raw final row in the slot.
+  if (with_logits) {
+    constexpr size_t bytes = VOCAB*sizeof(float);
+    if (restore) last_logit_row = 0;
+    transfer(m.logits,last_logit_row*bytes,bytes);
+  }
 }
 
 size_t Model::prompt_slots() const { return impl->prompts.size(); }
@@ -1240,24 +1250,24 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
   it->pending = pending;
   it->mtp_pos = mtp_pos;
   it->speculative = speculative;
-  impl->copy_prompt(*it,false);
+  impl->copy_prompt(*it,false,true);
   it->ids.assign(ids.begin(),ids.end());
 }
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   auto& slots = impl->prompts;
   // KV/index rows are shared. Drop every skipped descendant before any new
-  // writes, including an equal-length retry (its logits must be recomputed).
+  // writes. An exact retry also restores the final logits into row zero.
   for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
     auto& p = *it;
     if (p.ids.empty()) continue;
-    if (p.speculative!=speculative || p.ids.size()>=ids.size() ||
+    if (p.speculative!=speculative || p.ids.size()>ids.size() ||
         (speculative && has_mtp && p.mtp_pos+p.pending!=p.ids.size()) ||
         !std::equal(p.ids.begin(),p.ids.end(),ids.begin())) {
       p.ids.clear();
       continue;
     }
-    impl->copy_prompt(p,true);
+    impl->copy_prompt(p,true,p.ids.size()==ids.size());
     impl->read_base=impl->write_base=impl->prefixes=0;
     pos = uint32_t(p.ids.size());
     mtp_pos = p.mtp_pos;
@@ -1266,6 +1276,18 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     return p.pending;
   }
   return 0;
+}
+
+Rows Model::restored_greedy() {
+  // Match nc_argmax_logits even for ties, signed zeros and NaNs.
+  NcWinner best{0,UINT32_MAX};
+  const float* scores = row(0);
+  for (uint32_t i=0; i<VOCAB; ++i)
+    best = nc_best(best,nc_candidate(std::bit_cast<uint32_t>(scores[i]),i));
+  auto tokens = impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t));
+  auto* out = static_cast<uint32_t*>(tokens.contents);
+  out[0] = best.token;
+  return Rows(out,1);
 }
 
 void Model::reset() {
