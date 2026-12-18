@@ -1,5 +1,5 @@
 // GDP symmetric W8, group size 64. Buffers: X, row-major signed bytes
-// [N,K], row-major half scales [N,K/64], FP32 Y, NcBf16Args.
+// [N,K], row-major half scales [N,K/64], FP32 Y (BF16 for rounded prefill), NcBf16Args.
 // K % 128 == 0. Four SIMD groups per decode/verify TG cover eight
 // decode columns or four verify columns. Prefill uses the BF16 frag.
 
@@ -225,18 +225,18 @@ using namespace mpp::tensor_ops;
 
 // 128 rows x 64 columns. Each SIMD group computes two 16x32 fragments.
 kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
-                          device const uint2* w [[buffer(1)]],
-                          device const half* scales [[buffer(2)]],
+                          device const uint4* w [[buffer(1)]],
+                          device const half2* scales [[buffer(2)]],
                           device float* y [[buffer(3)]],
                           constant NcBf16Args& a [[buffer(4)]],
                           uint2 tg [[threadgroup_position_in_grid]],
                           ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
-  constexpr uint CH = 8, KC = 2;
+  constexpr uint CH = 8, KC = 4;
   threadgroup bfloat4 Wt[2][KC][8][32];
   const uint rb = tg.y * CH + sg, row0 = rb * 16, col0 = tg.x * 64;
   const uint Mloc = row0 < a.M ? min(16u, a.M - row0) : 0;
-  const uint G = a.K / 64;
+  const uint G = a.K / 128;
 
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -247,20 +247,25 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
   auto c1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   for (int i = 0; i < 16; ++i) { c0[i] = 0.0f; c1[i] = 0.0f; }
 
-  // Four lanes per weight row. Split each 8-byte load into adjacent
-  // right-operand lanes, with quartets 4..7 covering the upper 16 K.
+  // Four lanes cover one group of 64 signed bytes per uint4 load.
+  // Each lane scatters its 16 bytes into four adjacent operand lanes.
   const uint n = col0 + sg * 8 + (lane >> 2);
-  const uint uf = sg >> 2, q = (sg & 3) + 2 * (lane & 2);
-  const uint dst = ((lane >> 1) & 6) | ((lane & 1) << 3) | (lane & 16);
-  w += size_t(n) * (a.K / 8) + (lane & 3);
+  const uint uf = sg >> 2, q = (sg & 3) + 4 * (lane & 1);
+  const uint dst = ((lane >> 1) & 6) | (lane & 16);
+  w += size_t(n) * (a.K / 16) + (lane & 3);
   scales += size_t(n) * G;
-  uint2 pending[KC] = {w[0], w[4]};
-  half scale = scales[0];
+  uint4 pending[2] = {w[0], w[4]};
+  half2 scale = scales[0];
   for (uint g = 0; g < G; ++g) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint u = 0; u < KC; ++u) {
-      Wt[uf][u][q][dst] = bfloat4(float4(as_type<char4>(pending[u].x)) * float(scale));
-      Wt[uf][u][q][dst + 1] = bfloat4(float4(as_type<char4>(pending[u].y)) * float(scale));
+    #pragma unroll
+    for (uint b = 0; b < 2; ++b) {
+      const uint u = 2 * b + ((lane >> 1) & 1);
+      #pragma unroll
+      for (uint j = 0; j < 4; ++j) {
+        const float4 bytes = float4(as_type<char4>(pending[b][j]));
+        Wt[uf][u][q][dst + (j & 1) + 4 * (j & 2)] = bfloat4(bytes * float(scale[b]));
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Inactive row groups still stage weights and participate in both barriers.
@@ -297,8 +302,13 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
     if (m < Mloc) {
       const uint col = n0 + (i & 3) + 16 * (i >> 3);
       const size_t off = size_t(row0 + m) * a.N + col;
-      y[off] = a.fp32 ? c0[i] : float(bfloat(c0[i]));
-      y[off + 32] = a.fp32 ? c1[i] : float(bfloat(c1[i]));
+      if (a.fp32) {
+        y[off] = c0[i];
+        y[off + 32] = c1[i];
+      } else {
+        ((device bfloat*)y)[off] = bfloat(c0[i]);
+        ((device bfloat*)y)[off + 32] = bfloat(c1[i]);
+      }
     }
   }
 }

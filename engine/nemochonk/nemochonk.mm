@@ -359,6 +359,8 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (bits == pack::W8) {
     if (packed != (M > MAXM) || (packed ? n%64 : M != 1 && n%4) || k%128 || w.scales.bytes != elems/32)
       mtl::die("invalid W8 GDP layout");
+    // Only these two consumers accept compact BF16 rows.
+    if (packed && !fp32 && n != QKV && n != O_GATE) mtl::die("unexpected W8 prefill output");
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
                         M == 5 ? nc_w8_verify_five : nc_w8_verify;
     const auto groups = packed ? grid(n/64,(M+127)/128) : M == 1 ? grid((n+7)/8) :
@@ -575,7 +577,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
       if (w.n != n || w.k != D || w.experts != 1) mtl::die("wrong GDP projection shape");
       return w.data;
     };
-    run(nc_raw_gdp_pf,grid(2,(M+31)/32),128,
+    run(nc_raw_gdp_pf,grid(3,(M+63)/64),128,
         {packed,projection("w_decay",24),projection("w_beta",72),decay,beta_l},M,5,parallel_pf ? Independent : Joined);
   } else {
     mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
@@ -598,18 +600,20 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
     }
   } else {
     auto o=tmp("gdp_o");
+    const bool compact = use_mmp && gdp_bits == pack::W8;
+    const NcGdpConvArgs conv_args{a,compact};
     if (pf) {
       static_assert(QKV % 128 == 0 && NC_CONV_TILE >= 3);
       const auto conv_grid = grid(QKV/128+NC_CONV_TILE,(M+NC_CONV_TILE-1)/NC_CONV_TILE);
       // Reuse mixed as BF16 scratch and g as [scale, beta0, beta1, beta2].
       run(nc_gdp_conv_silu_gates_pf,conv_grid,32,
           {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
-           raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},a,9);
+           raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},conv_args,9);
       run(nc_gdp_prefill_chunk,grid(GDP_HEADS,8),128,{mixed,g,slot.state,o},a,4);
     } else {
-      if (use_mmp && read_base == write_base) {
+      if (use_mmp && (compact || read_base == write_base)) {
         const auto conv_grid = grid(QKV/128,(M+NC_CONV_TILE-1)/NC_CONV_TILE);
-        run(nc_gdp_conv_silu_pf,conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+        run(nc_gdp_conv_silu_pf,conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},conv_args,4);
       } else {
         run(nc_gdp_conv_silu,grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
       }
@@ -617,7 +621,8 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
           raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
       run(nc_gdp_decode_step,grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
     }
-    run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp && !quant),4);
+    run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},
+        NcGdpNormArgs{use_mmp && !quant,pf && use_mmp,compact},4);
   }
   // Joined pack retires routed W1's latent frag. W2 reads expert_h,
   // so it can still run independently alongside wo.
