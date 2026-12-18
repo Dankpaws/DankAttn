@@ -85,16 +85,98 @@ static void load(Tile& k, Tile& v, const Cache& K, const Cache& V, bool fp8,
       }
       for (int l=0; l<T; ++l) for (int b=0; b<4; ++b)
         words[l][b] = packed[(l&15)+16*(b/2)][2*(b%2)+(l>>4)];
+      uint32_t tokens[T][4]{};
+      for (int l=0; l<T; ++l) for (int part=0; part<4; ++part)
+        for (int b=0; b<4; ++b)
+          tokens[l][part] |= ((words[l][b]>>(8*part))&255u)<<(8*b);
+      for (int bit : {1,2}) {
+        int mask=bit<<1;
+        for (int l=0; l<T; ++l) if (!(l&mask))
+          for (int w=0; w<4; ++w) if (w&bit)
+            std::swap(tokens[l][w],tokens[l^mask][w^bit]);
+      }
       for (int l=0; l<T; ++l) for (int e=0; e<4; ++e) for (int b=0; b<4; ++b) {
         int col = n0(l)+16*u+e, token = Sparse ? index[col] : j0+col;
         int dim = d+m0(l)+8*b, off = token*D+dim;
-        uint8_t byte = words[(l&~6)|(e<<1)][b] >> (8*(m0(l)&3));
+        uint8_t byte = tokens[l][e] >> (8*b);
         float x = 0;
         if (Sparse || j0+col<n) x = fp8 ? V.expand(byte,off) : V.values[off];
         v[col*D+dim] = x;
       }
     }
   }
+}
+
+// Compare the former four-lane softmax per head with the shared
+// eight-lane version. Use the same order for the FP32 denominator.
+static void check_prefill_exchange(std::mt19937 rng) {
+  using Quad = std::array<float,4>;
+  Quad scores[4][4][T], prob[4][T];
+  float mx[16], den[16]{}, keep[16], ref_mx[16], ref_den[16]{};
+  std::fill_n(mx,16,-INFINITY);
+  std::fill_n(ref_mx,16,-INFINITY);
+  for (int count=32; count>0; --count) {
+    float logits[16][T], ref[16][T];
+    for (int l=0; l<T; ++l) for (int i=0; i<4; ++i) {
+      int h=m0(l)+8*(i&1), col=n0(l)+16*(i>>1);
+      for (int e=0; e<4; ++e) {
+        float sum=0;
+        for (int sg=0; sg<4; ++sg) {
+          float x=std::uniform_real_distribution<float>(-64,64)(rng);
+          scores[sg][2*(i&1)+(l>>4)][(l&15)+16*(i>>1)][e]=x;
+          sum+=x;
+        }
+        logits[h][col+e]=col+e<count ? sum/16 : -INFINITY;
+      }
+    }
+    for (int sg=0; sg<4; ++sg) {
+      Quad s[T];
+      float peak[T], sums[T]{};
+      for (int l=0; l<T; ++l) {
+        peak[l]=mx[4*sg+((l>>1)&3)];
+        for (int e=0; e<4; ++e) {
+          float x=0;
+          for (int k=0; k<4; ++k) x+=scores[k][sg][l][e];
+          s[l][e]=n0(l)+16*(l>>4)+e<count ? x/16 : -INFINITY;
+          peak[l]=std::max(peak[l],s[l][e]);
+        }
+      }
+      for (int bit : {16,1,8}) for (int l=0; l<T; ++l) if (!(l&bit))
+        peak[l]=peak[l^bit]=std::max(peak[l],peak[l^bit]);
+      for (int l=0; l<T; ++l) for (int e=0; e<4; ++e) {
+        float x=std::exp(s[l][e]-peak[l]);
+        prob[sg][l][e]=bf(x);
+        sums[l&15]+=x;
+      }
+      for (int bit : {1,8}) for (int l=0; l<16; ++l) if (!(l&bit))
+        sums[l]+=sums[l^bit];
+      for (int l=0; l<T; ++l) if (l<16 && n0(l)==0) {
+        int h=4*sg+(l>>1);
+        keep[h]=std::exp(mx[h]-peak[l]);
+        den[h]=den[h]*keep[h]+sums[l];
+        mx[h]=peak[l];
+      }
+    }
+    for (int h=0; h<16; ++h) {
+      float next=std::max(ref_mx[h],*std::max_element(logits[h],logits[h]+T));
+      float scale=std::exp(ref_mx[h]-next), sums[4]{};
+      for (int j=0; j<T; ++j) {
+        float x=std::exp(logits[h][j]-next);
+        ref[h][j]=bf(x);
+        sums[(j/4)%4]+=x;
+      }
+      float sum=(sums[0]+sums[1])+(sums[2]+sums[3]);
+      ref_den[h]=ref_den[h]*scale+sum;
+      ref_mx[h]=next;
+      assert(scale==keep[h] && next==mx[h] && ref_den[h]==den[h]);
+    }
+    for (int l=0; l<T; ++l) for (int i=0; i<4; ++i) {
+      int h=m0(l)+8*(i&1), col=n0(l)+16*(i>>1);
+      auto weights=prob[2*(i&1)+(l>>4)][(l&15)+16*(i>>1)];
+      assert(!std::memcmp(weights.data(),ref[h]+col,sizeof(Quad)));
+    }
+  }
+  std::puts("Prefill shared probabilities, rescaling and denominators bit-exact");
 }
 
 // Use identical CPU reduction order for both sets of fragments. Hardware
@@ -600,6 +682,7 @@ int main() {
   check_slab();
   std::mt19937 rng(42);
   std::mt19937 decode_rng(7);
+  check_prefill_exchange(rng);
   check_radix(decode_rng);
   check_decode(decode_rng);
   Cache K(rng), V(rng);
