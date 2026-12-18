@@ -177,6 +177,15 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   std::vector<ActiveLane> lanes(nlanes);
   for (uint32_t i = 0; i < nlanes; ++i) lanes[i].lane = i;
 
+  auto snapshot = [&](ActiveLane& L) {
+    if (L.dec->speculate && L.dec->pending && m.has_mtp)
+      m.capture_lane_hidden(L.lane, 0, L.dec->pending);
+  };
+  auto restore = [&](ActiveLane& L) {
+    if (L.dec->speculate && L.dec->pending && m.has_mtp)
+      m.restore_lane_hidden(L.dec->pending);
+  };
+
   auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
     if (!L.occupied) return;
     if (!err.empty()) {
@@ -329,6 +338,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           L.dec->speculate = false;
         }
       }
+      if (m.pos) snapshot(L);
       L.reused = m.pos;
       L.prompt_off = m.pos;
       if (!q->imgs.empty()) {
@@ -381,6 +391,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         m.set_active_lane(0);
         // Only run solo MTP if MTP cache stayed in sync (no prior multi-lane AR steps on lane 0).
         if (!m.has_mtp || m.mtp_pos + L.dec->pending == m.pos) {
+          restore(L);
           auto room = L.max_new - L.count - 1;
           if (L.thinking && L.thoughts < L.q->budget) room = std::min(room, L.q->budget - L.thoughts - 1);
           auto sample = [&](uint32_t r, uint32_t pos) {
@@ -394,7 +405,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           if (L.dec->round(L.anchor, room, sample, emit_round, &L.q->cancel,
                            Decoder::AlwaysSample{}, {}, flush)) {
             finish_lane(L);
-          }
+          } else snapshot(L);
           did_work = true;
           continue;
         }
@@ -407,6 +418,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const bool force = L.thinking && L.thoughts >= L.q->budget && !L.q->force.empty();
       if (force || L.jump) {
         m.set_active_lane(L.lane);
+        restore(L);
         if (L.have_anchor) {
           L.dec->feed(Rows(&L.anchor, 1), &L.q->cancel);
           L.have_anchor = false;
@@ -421,6 +433,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (stop) { finish_lane(L); did_work = true; continue; }
         if (!span.empty()) {
           L.row = L.dec->feed(span, &L.q->cancel);
+          if (L.q->cancel) { finish_lane(L); continue; }
+          snapshot(L);
           L.saved_logits.assign(m.row(L.row), m.row(L.row + 1));
           L.has_saved_logits = true;
           if (L.gpu_greedy && !L.dec->winners.empty()) {
@@ -451,7 +465,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     for (auto& L : lanes) {
       if (!L.occupied || L.prefilling || !L.have_anchor || L.waiting_ctrl || L.q->cancel) continue;
       const bool force = L.thinking && L.thoughts >= L.q->budget && !L.q->force.empty();
-      if (force || L.jump) continue;
+      // Sampling saved logits above consumed the control for that position.
+      // Wait for the next mask before stepping this anchor.
+      if (force || L.jump || (L.constrained && !L.ctrl_ready)) continue;
       ready_lanes.push_back(L.lane);
       ready_tokens.push_back(L.anchor);
       all_gpu_greedy = all_gpu_greedy && L.gpu_greedy;
@@ -524,6 +540,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (L0.lane < m.spec_lane_limit() && L0.dec && L0.dec->speculate &&
             L0.dec->pending > 0 && L0.dec->pending <= MAXM) {
           m.set_active_lane(L0.lane);
+          restore(L0);
           L0.dec->catch_up(ready_tokens[0], 0);
           keep_mtp = true;
         }
@@ -536,7 +553,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           m.capture_lane_hidden(L.lane, 0, 1);
           L.dec->pending = 1;
         } else {
-          L.dec->pending = 0; // AR step desyncs MTP until re-warm
+          L.dec->pending = 0;
+          L.dec->speculate = false; // AR disconnected this request from its draft KV
         }
         uint32_t next_tok = sample_live_row(L, uint32_t(i), m.lane_pos(L.lane),
             all_gpu_greedy && i < winners.size(), all_gpu_greedy && i < winners.size() ? winners[i] : 0u);
@@ -587,6 +605,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           slice = shared_boundary - L.prompt_off;
       }
       m.set_active_lane(L.lane);
+      restore(L);
       auto res = L.dec->feed_slice(Rows(L.q->ids).subspan(L.prompt_off), slice, &L.q->cancel);
       L.prompt_off += res.consumed;
       if (L.q->cancel) {
@@ -602,8 +621,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
             m.save_shared_prefix(L.lane, Rows(L.q->ids));
           L.prefilling = false;
           L.row = res.row;
-          if (L.lane < m.spec_lane_limit() && L.dec->speculate && L.dec->pending > 0 && L.dec->pending <= MAXM)
-            m.capture_lane_hidden(L.lane, 0, L.dec->pending);
+          snapshot(L);
           L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
           if (L.lane == 0 && L.q->imgs.empty()) m.save_prompt(L.q->ids, L.dec->pending, L.spec);
           poll_ctrl(L);

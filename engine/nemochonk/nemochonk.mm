@@ -963,7 +963,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
   flat(nc_embed_repeat,D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
   auto& positions=slot.image_positions;
   auto it=std::lower_bound(positions.begin(),positions.end(),m.pos);
-  if (it != positions.end() && *it < m.pos+M) {
+  if (active_lane == 0 && it != positions.end() && *it < m.pos+M) {
     end();
     while (it != positions.end() && *it < m.pos+n) {
       auto src=slot.embeddings.data() + size_t(it-positions.begin())*D;
@@ -1977,6 +1977,9 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
 }
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
+#ifdef __OBJC__
+  if (impl->active_lane != 0) return 0; // side lanes do not own the primary checkpoints
+#endif
   auto& slots = impl->prompts;
   auto restore=[&](auto& p) {
     impl->copy_prompt(p,true,p.ids.size()==ids.size());
@@ -2149,6 +2152,15 @@ uint32_t Model::spec_lane_limit() const {
   return has_mtp ? impl->spec_lanes : 0u;
 }
 
+// Scalar draft_multi reads row zero of shared scratch, which may now
+// contain a sibling's prefill or the uncommitted rows of a verify batch.
+void Model::restore_lane_hidden(uint32_t count) {
+  const auto& L = impl->lanes[impl->active_lane];
+  if (!count || count != L.pending_count) mtl::die("lane hidden count mismatch");
+  gpu.wait_copies();
+  memcpy(impl->tmp("hidden").contents, L.pending_hidden.data(), size_t(count) * D * sizeof(float));
+}
+
 void Model::capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count) {
   if (lane >= impl->lanes.size() || !count || count > MAXM) mtl::die("invalid capture_lane_hidden");
   gpu.wait_copies();
@@ -2275,7 +2287,10 @@ void Model::save_shared_prefix(uint32_t lane, Rows tokens) {
   impl->sync_active_to_lane();
   const auto& L = impl->lanes[lane];
   const uint32_t n = uint32_t(tokens.size());
-  if (n != L.pos || n > L.cap) return;
+  // A primary prompt can reach 1M tokens. Bound host copies to the
+  // useful side-lane window even when the primary has a much larger KV.
+  if (n != L.pos || n > L.cap || impl->lanes.size() < 2 ||
+      n > std::min(impl->lanes[1].cap, 16384u)) return;
   gpu.wait_copies();
   // Deduplicate exact match.
   for (auto& sp : impl->shared_prefixes) {

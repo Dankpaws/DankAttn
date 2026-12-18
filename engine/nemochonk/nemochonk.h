@@ -69,6 +69,7 @@ struct Model {
   Rows step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy = false);
   // Batched K=1 MTP speculative decode across 1..4 independent lanes (2 rows per lane).
   uint32_t spec_lane_limit() const;
+  void restore_lane_hidden(uint32_t count);
   void capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count);
   Tokens draft_lanes_k1(std::span<const uint32_t> lanes, const std::vector<Tokens>& shifted);
   Rows step_lanes_v2(std::span<const uint32_t> lanes, Rows pairs, bool greedy = false);
