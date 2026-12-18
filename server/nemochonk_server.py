@@ -84,9 +84,11 @@ class NemoEngine(EngineProc):
 
 
 def constrained_callback(driver, deliver):
-    # NemoChonk requests one control per committed token, including during
-    # speculative verification. Logprob records never advance the grammar.
+    # Forward speculative mask probes/accepts (OPSM overlap) alongside committed tokens.
     def track(item):
+        if isinstance(item, tuple) and item and item[0] in ("spec_probe", "spec_accept"):
+            (driver.on_spec_probe if item[0] == "spec_probe" else driver.on_spec_accept)(item[1])
+            return
         if isinstance(item, int):
             driver.on_token(item)
         elif isinstance(item, dict):

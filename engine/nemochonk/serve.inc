@@ -141,11 +141,546 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
                         count >= max_new, pms, start, FAMILY, "slot", 0);
 }
 
+#ifdef __OBJC__
+// Cooperative multi-lane scheduler (DANKATTN_NC_LANES > 1):
+// - Preserves solo MTP fast path on lane 0 when only 1 request is active.
+// - Batches 2..L ready AR decode lanes into a single m.step_lanes() GPU pass.
+// - Interleaves chunked prefill slices (DANKATTN_NC_PF_SLICE, default 256 under contention, PFM when solo).
+// - Uses nonblocking try_pop_ctrl() so constrained lanes never stall sibling lanes.
+static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSampler& sampler) {
+  using namespace dankattn;
+  using Clock = std::chrono::steady_clock;
+  const uint32_t nlanes = m.lane_count();
+  const size_t pf_slice = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_PF_SLICE", nullptr, 256), 64, int(PFM)));
+  const uint32_t lane_spec_max_b = uint32_t(std::clamp(
+      dankattn::env_i_alias("DANKATTN_NC_LANE_SPEC_MAX_B", nullptr, 2), 0, int(m.spec_lane_limit())));
+  const uint32_t primary_cap = m.lane_capacity(0);
+
+  struct ActiveLane {
+    uint32_t lane = 0;
+    bool occupied = false;
+    sched::ReqP q;
+    std::unique_ptr<Decoder> dec;
+    size_t prompt_off = 0;
+    uint32_t max_new = 0, count = 0, thoughts = 0, anchor = 0, row = 0, reused = 0;
+    bool constrained = false, thinking = false, spec = false, gpu_greedy = false;
+    bool prefilling = false, have_anchor = false;
+    bool ctrl_ready = false, waiting_ctrl = false, jump = false, invalid = false, closed = false;
+    bool has_saved_logits = false;
+    uint32_t saved_greedy = 0;
+    bool has_saved_greedy = false;
+    std::vector<float> saved_logits;
+    Tokens mask;
+    Clock::time_point start;
+    double pms = 0;
+  };
+  std::vector<ActiveLane> lanes(nlanes);
+  for (uint32_t i = 0; i < nlanes; ++i) lanes[i].lane = i;
+
+  auto snapshot = [&](ActiveLane& L) {
+    if (L.dec->speculate && L.dec->pending && m.has_mtp)
+      m.capture_lane_hidden(L.lane, 0, L.dec->pending);
+  };
+  auto restore = [&](ActiveLane& L) {
+    if (L.dec->speculate && L.dec->pending && m.has_mtp)
+      m.restore_lane_hidden(L.dec->pending);
+  };
+
+  auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
+    if (!L.occupied) return;
+    if (!err.empty()) {
+      if (L.lane == 0) { m.set_active_lane(0); m.discard_prompt(); }
+      proto::send_err(L.q->rid, err);
+      in.forget(L.q->rid);
+    } else {
+      if (L.lane == 0 && (L.q->cancel || L.closed || L.invalid)) {
+        m.set_active_lane(0);
+        m.discard_prompt();
+      }
+      sched::finish_request(in, *L.q, L.reused, L.count, L.dec && L.dec->speculate ? L.dec->rounds : 0,
+                            L.dec ? L.dec->accepted : 0, L.count >= L.max_new, L.pms, L.start,
+                            FAMILY, "lane", int(L.lane));
+    }
+    L.occupied = false;
+    L.q.reset();
+    L.dec.reset();
+    L.mask.clear();
+    L.saved_logits.clear();
+    L.has_saved_logits = false;
+    L.has_saved_greedy = false;
+    L.prefilling = L.have_anchor = L.ctrl_ready = L.waiting_ctrl = L.jump = L.invalid = L.closed = false;
+  };
+
+  auto emit_tok = [&](ActiveLane& L, uint32_t t, bool flush_now = true) -> bool {
+    auto& q = *L.q;
+    if (q.cancel || sched::is_stop_token(EOS, q, t)) return true;
+    if (q.flags & 256u) q.seen_counts[t]++;
+    if (L.thinking) {
+      if (t == (q.think_end ? q.think_end : THINK_END)) L.thinking = false;
+      else ++L.thoughts;
+    }
+    proto::put(q.rid, t, flush_now);
+    return ++L.count >= L.max_new;
+  };
+
+  auto sample_live_row = [&](ActiveLane& L, uint32_t r, uint32_t pos, bool use_winner, uint32_t winner) -> uint32_t {
+    auto& q = *L.q;
+    if (L.gpu_greedy && use_winner) {
+      if (winner != 0 || !std::isnan(m.row(r)[0])) return winner;
+    }
+    float lp;
+    std::vector<std::pair<uint32_t, float>> tops;
+    auto t = sched::sample_row_exact(q, sampler, m.C, m.logits, size_t(r) * VOCAB * 4, VOCAB,
+        L.constrained ? &L.mask : nullptr, .005f, pos, lp, tops, &m.gpu);
+    if (!q.cancel && (q.flags & 128u) && !sched::is_stop_token(EOS, q, t))
+      proto::send_logprob(q.rid, t, lp, tops);
+    return t;
+  };
+
+  auto sample_saved_logits = [&](ActiveLane& L, uint32_t pos) -> uint32_t {
+    auto& q = *L.q;
+    if (L.gpu_greedy && L.has_saved_greedy) {
+      if (L.saved_greedy != 0 || !std::isnan(L.saved_logits[0])) return L.saved_greedy;
+    }
+    memcpy(m.logits.contents, L.saved_logits.data(), size_t(VOCAB) * sizeof(float));
+    float lp;
+    std::vector<std::pair<uint32_t, float>> tops;
+    auto t = sched::sample_row_exact(q, sampler, m.C, m.logits, 0, VOCAB,
+        L.constrained ? &L.mask : nullptr, .005f, pos, lp, tops, &m.gpu);
+    if (!q.cancel && (q.flags & 128u) && !sched::is_stop_token(EOS, q, t))
+      proto::send_logprob(q.rid, t, lp, tops);
+    return t;
+  };
+
+  auto poll_ctrl = [&](ActiveLane& L) {
+    if (!L.constrained || L.ctrl_ready || L.closed || L.invalid) return;
+    for (;;) {
+      int st = in.try_pop_ctrl(L.q->rid, L.q->cancel, L.jump, L.mask);
+      if (st < 0) { L.closed = true; L.waiting_ctrl = false; return; }
+      if (st == 0) { L.waiting_ctrl = true; return; }
+      if (L.jump && L.mask.empty()) continue;
+      L.invalid = std::any_of(L.mask.begin(), L.mask.end(), [](uint32_t t){ return t >= VOCAB; });
+      L.ctrl_ready = true;
+      L.waiting_ctrl = false;
+      return;
+    }
+  };
+
+  auto admit = [&]() -> bool {
+    bool admitted_any = false;
+    for (;;) {
+      sched::ReqP q;
+      {
+        std::lock_guard lock(in.mu);
+        if (in.queue.empty()) break;
+        q = in.queue.front();
+      }
+      auto bad = proto::bad_token_ids(*q, VOCAB);
+      if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap ||
+          std::any_of(q->force.begin(), q->force.end(), [](uint32_t t){ return t >= VOCAB; })) {
+        {
+          std::lock_guard lock(in.mu);
+          if (!in.queue.empty() && in.queue.front() == q) in.queue.pop_front();
+        }
+        proto::send_err(q->rid, !bad.empty() ? bad :
+                        (q->ids.empty() || q->ids.size() >= primary_cap) ? "prompt outside context capacity"
+                                                                           : "invalid forced token");
+        in.forget(q->rid);
+        continue;
+      }
+      const uint32_t max_new_primary = std::min(q->max_new, primary_cap - uint32_t(q->ids.size()));
+      const size_t need = q->ids.size() + size_t(max_new_primary);
+      int chosen = -1;
+      bool any_occupied = false;
+      for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
+      if (!q->imgs.empty() || !any_occupied) {
+        if (!lanes[0].occupied) chosen = 0;
+      } else {
+        // Prefer smallest free side lane that fits, preserving primary lane 0 for long contexts.
+        for (uint32_t i = 1; i < nlanes; ++i) {
+          if (!lanes[i].occupied && m.lane_capacity(i) >= need) {
+            if (chosen < 0 || m.lane_capacity(i) < m.lane_capacity(uint32_t(chosen))) chosen = int(i);
+          }
+        }
+        if (chosen < 0 && !lanes[0].occupied) chosen = 0;
+      }
+      if (chosen < 0) break;
+      {
+        std::lock_guard lock(in.mu);
+        if (in.queue.empty() || in.queue.front() != q) continue;
+        in.queue.pop_front();
+      }
+      auto& L = lanes[uint32_t(chosen)];
+      L.occupied = true;
+      L.q = q;
+      L.start = Clock::now();
+      L.pms = 0;
+      L.count = L.thoughts = L.anchor = L.row = L.reused = 0;
+      L.constrained = (q->flags & 64u) != 0;
+      L.thinking = (q->flags & 4u) != 0;
+      L.gpu_greedy = q->temp <= 0.0f && !L.constrained && !(q->flags & 128u) &&
+          q->rep_pen == 1.0f && q->pres_pen == 0.0f && q->freq_pen == 0.0f && q->logit_bias.empty();
+      const uint32_t lcap = m.lane_capacity(L.lane);
+      L.max_new = std::min(q->max_new, lcap - uint32_t(q->ids.size()));
+      L.spec = (L.lane < m.spec_lane_limit()) && (q->flags & 1u) && (!L.constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
+      L.have_anchor = L.ctrl_ready = L.waiting_ctrl = L.jump = L.invalid = L.closed = false;
+      L.has_saved_logits = L.has_saved_greedy = false;
+      L.mask.clear();
+
+      m.set_active_lane(L.lane);
+      L.dec = std::make_unique<Decoder>(m, L.spec, L.gpu_greedy,
+          (L.lane == 0 && q->imgs.empty()) ? Rows(q->ids) : Rows{});
+      if (!m.pos && q->imgs.empty()) {
+        const uint32_t forked = m.fork_shared_prefix(L.lane, q->ids);
+        if (forked) {
+          L.dec->history.assign(q->ids.begin(), q->ids.begin() + forked);
+          L.dec->pending = 0;
+          L.dec->speculate = false;
+        }
+      }
+      if (m.pos) snapshot(L);
+      L.reused = m.pos;
+      L.prompt_off = m.pos;
+      if (!q->imgs.empty()) {
+        auto img_err = m.images(q->ids, q->imgs, &q->cancel);
+        if (!img_err.empty()) { finish_lane(L, img_err); continue; }
+      }
+      L.prefilling = L.prompt_off < q->ids.size();
+      if (!L.prefilling) {
+        L.row = L.dec->feed({}, &q->cancel);
+        L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
+        L.saved_logits.assign(m.row(L.row), m.row(L.row + 1));
+        L.has_saved_logits = true;
+        if (L.gpu_greedy && !L.dec->winners.empty()) {
+          L.saved_greedy = L.dec->winners[L.row];
+          L.has_saved_greedy = true;
+        }
+      }
+      admitted_any = true;
+    }
+    return admitted_any;
+  };
+
+  for (;;) @autoreleasepool {
+    admit();
+
+    // Retire cancelled / finished / closed / invalid lanes.
+    uint32_t active_count = 0, decoding_count = 0;
+    for (auto& L : lanes) {
+      if (!L.occupied) continue;
+      if (L.q->cancel || L.count >= L.max_new) { finish_lane(L); continue; }
+      if (!L.prefilling) poll_ctrl(L);
+      if (L.closed) { finish_lane(L); continue; }
+      if (L.invalid) { finish_lane(L, L.jump ? "invalid jump token" : "invalid mask"); continue; }
+      ++active_count;
+      if (!L.prefilling) ++decoding_count;
+    }
+
+    if (!active_count) {
+      if (!in.wait_for_work()) break;
+      continue;
+    }
+
+    bool did_work = false;
+
+    // 1. Solo MTP fast path on lane 0 when no other lane is active.
+    if (active_count == 1 && lanes[0].occupied) {
+      auto& L = lanes[0];
+      const bool force = L.thinking && L.thoughts >= L.q->budget && !L.q->force.empty();
+      if (!L.prefilling && L.have_anchor && L.dec->speculate && !L.constrained && !force && !L.jump) {
+        m.set_active_lane(0);
+        // Only run solo MTP if MTP cache stayed in sync (no prior multi-lane AR steps on lane 0).
+        if (!m.has_mtp || m.mtp_pos + L.dec->pending == m.pos) {
+          restore(L);
+          auto room = L.max_new - L.count - 1;
+          if (L.thinking && L.thoughts < L.q->budget) room = std::min(room, L.q->budget - L.thoughts - 1);
+          auto sample = [&](uint32_t r, uint32_t pos) {
+            return sample_live_row(L, r, pos, L.gpu_greedy && r < L.dec->winners.size(),
+                                   L.gpu_greedy && r < L.dec->winners.size() ? L.dec->winners[r] : 0u);
+          };
+          const bool batch = !(L.q->flags & 128u);
+          const auto prior = L.count;
+          auto emit_round = [&](uint32_t t) { return emit_tok(L, t, !batch); };
+          auto flush = [&] { if (batch && L.count != prior) fflush(stdout); };
+          if (L.dec->round(L.anchor, room, sample, emit_round, &L.q->cancel,
+                           Decoder::AlwaysSample{}, {}, flush)) {
+            finish_lane(L);
+          } else snapshot(L);
+          did_work = true;
+          continue;
+        }
+      }
+    }
+
+    // 2. Complete initial post-prefill sample or forced/jump spans on ready lanes.
+    for (auto& L : lanes) {
+      if (!L.occupied || L.prefilling || L.waiting_ctrl) continue;
+      const bool force = L.thinking && L.thoughts >= L.q->budget && !L.q->force.empty();
+      if (force || L.jump) {
+        m.set_active_lane(L.lane);
+        restore(L);
+        if (L.have_anchor) {
+          L.dec->feed(Rows(&L.anchor, 1), &L.q->cancel);
+          L.have_anchor = false;
+        }
+        if (L.q->cancel) { finish_lane(L); continue; }
+        if (force) L.thinking = false;
+        const auto& span = force ? L.q->force : L.mask;
+        bool stop = false;
+        for (auto t : span) {
+          if (emit_tok(L, t)) { stop = true; break; }
+        }
+        if (stop) { finish_lane(L); did_work = true; continue; }
+        if (!span.empty()) {
+          L.row = L.dec->feed(span, &L.q->cancel);
+          if (L.q->cancel) { finish_lane(L); continue; }
+          snapshot(L);
+          L.saved_logits.assign(m.row(L.row), m.row(L.row + 1));
+          L.has_saved_logits = true;
+          if (L.gpu_greedy && !L.dec->winners.empty()) {
+            L.saved_greedy = L.dec->winners[L.row];
+            L.has_saved_greedy = true;
+          }
+        }
+        L.ctrl_ready = L.jump = false;
+        did_work = true;
+        continue;
+      }
+      if (!L.have_anchor && L.has_saved_logits) {
+        L.anchor = sample_saved_logits(L, m.lane_pos(L.lane));
+        L.has_saved_logits = L.has_saved_greedy = false;
+        L.ctrl_ready = false;
+        if (emit_tok(L, L.anchor)) finish_lane(L);
+        else L.have_anchor = true;
+        did_work = true;
+      }
+    }
+
+    // 3. Joint decode batch across all ready decoding lanes (batched K=1 MTP for B<=lane_spec_max_b, else AR).
+    std::vector<uint32_t> ready_lanes;
+    Tokens ready_tokens;
+    bool all_gpu_greedy = true;
+    bool can_batch_spec = (lane_spec_max_b >= 2) && m.has_mtp;
+    uint32_t total_pending = 0;
+    for (auto& L : lanes) {
+      if (!L.occupied || L.prefilling || !L.have_anchor || L.waiting_ctrl || L.q->cancel) continue;
+      const bool force = L.thinking && L.thoughts >= L.q->budget && !L.q->force.empty();
+      // Sampling saved logits above consumed the control for that position.
+      // Wait for the next mask before stepping this anchor.
+      if (force || L.jump || (L.constrained && !L.ctrl_ready)) continue;
+      ready_lanes.push_back(L.lane);
+      ready_tokens.push_back(L.anchor);
+      all_gpu_greedy = all_gpu_greedy && L.gpu_greedy;
+      const bool lane_ok = L.lane < m.spec_lane_limit() && L.dec && L.dec->speculate &&
+                           !L.constrained && L.dec->pending > 0 && L.dec->pending <= MAXM &&
+                           L.count + 2 <= L.max_new &&
+                           m.lane_pos(L.lane) + 2 < m.lane_capacity(L.lane) &&
+                           (!L.thinking || L.thoughts + 2 <= L.q->budget);
+      can_batch_spec = can_batch_spec && lane_ok;
+      if (lane_ok) total_pending += L.dec->pending;
+    }
+    if (can_batch_spec && ready_lanes.size() >= 2 && ready_lanes.size() <= lane_spec_max_b && total_pending <= MAXM) {
+      std::vector<Tokens> shifted(ready_lanes.size());
+      for (size_t i = 0; i < ready_lanes.size(); ++i) {
+        auto& L = lanes[ready_lanes[i]];
+        const uint32_t pnd = L.dec->pending;
+        shifted[i].assign(L.dec->history.end() - pnd + 1, L.dec->history.end());
+        shifted[i].push_back(L.anchor);
+      }
+      auto drafts = m.draft_lanes_k1(ready_lanes, shifted);
+      Tokens pairs;
+      pairs.reserve(ready_lanes.size() * 2);
+      for (size_t i = 0; i < ready_lanes.size(); ++i) {
+        pairs.push_back(ready_tokens[i]);
+        pairs.push_back(drafts[i]);
+      }
+      auto winners = m.step_lanes_v2(ready_lanes, pairs, all_gpu_greedy);
+      std::vector<uint32_t> keeps(ready_lanes.size(), 1u);
+      for (size_t i = 0; i < ready_lanes.size(); ++i) {
+        auto& L = lanes[ready_lanes[i]];
+        const uint32_t pos0 = m.lane_pos(L.lane) + 1;
+        uint32_t t0 = sample_live_row(L, uint32_t(i * 2), pos0,
+            all_gpu_greedy && (i * 2) < winners.size(),
+            all_gpu_greedy && (i * 2) < winners.size() ? winners[i * 2] : 0u);
+        L.dec->history.push_back(ready_tokens[i]);
+        ++L.dec->rounds;
+        ++L.dec->proposed;
+        bool stop0 = emit_tok(L, t0, false);
+        if (!stop0 && t0 == drafts[i] && L.count < L.max_new) {
+          uint32_t t1 = sample_live_row(L, uint32_t(i * 2 + 1), pos0 + 1,
+              all_gpu_greedy && (i * 2 + 1) < winners.size(),
+              all_gpu_greedy && (i * 2 + 1) < winners.size() ? winners[i * 2 + 1] : 0u);
+          L.dec->history.push_back(drafts[i]);
+          ++L.dec->accepted;
+          keeps[i] = 2u;
+          L.dec->pending = 2u;
+          if (emit_tok(L, t1, false)) finish_lane(L);
+          else L.anchor = t1;
+        } else {
+          keeps[i] = 1u;
+          L.dec->pending = 1u;
+          if (stop0) finish_lane(L);
+          else L.anchor = t0;
+        }
+        L.ctrl_ready = false;
+      }
+      fflush(stdout);
+      m.commit_lanes_v2(ready_lanes, keeps);
+      for (size_t i = 0; i < ready_lanes.size(); ++i) {
+        auto& L = lanes[ready_lanes[i]];
+        if (L.occupied) m.shortlist_add(Rows(pairs).subspan(i * 2, keeps[i]));
+      }
+      did_work = true;
+    } else if (!ready_lanes.empty()) {
+      // If a single spec-capable lane steps while a sibling is prefilling, keep its MTP cache
+      // and pending hidden row synced so batched K=1 MTP activates as soon as the sibling joins.
+      bool keep_mtp = false;
+      if (ready_lanes.size() == 1 && m.has_mtp && lane_spec_max_b >= 2) {
+        auto& L0 = lanes[ready_lanes[0]];
+        if (L0.lane < m.spec_lane_limit() && L0.dec && L0.dec->speculate &&
+            L0.dec->pending > 0 && L0.dec->pending <= MAXM) {
+          m.set_active_lane(L0.lane);
+          restore(L0);
+          L0.dec->catch_up(ready_tokens[0], 0);
+          keep_mtp = true;
+        }
+      }
+      auto winners = m.step_lanes(ready_lanes, ready_tokens, all_gpu_greedy);
+      for (size_t i = 0; i < ready_lanes.size(); ++i) {
+        auto& L = lanes[ready_lanes[i]];
+        L.dec->history.push_back(ready_tokens[i]);
+        if (keep_mtp && i == 0) {
+          m.capture_lane_hidden(L.lane, 0, 1);
+          L.dec->pending = 1;
+        } else {
+          L.dec->pending = 0;
+          L.dec->speculate = false; // AR disconnected this request from its draft KV
+        }
+        uint32_t next_tok = sample_live_row(L, uint32_t(i), m.lane_pos(L.lane),
+            all_gpu_greedy && i < winners.size(), all_gpu_greedy && i < winners.size() ? winners[i] : 0u);
+        L.ctrl_ready = false;
+        if (emit_tok(L, next_tok)) finish_lane(L);
+        else L.anchor = next_tok;
+      }
+      did_work = true;
+    }
+
+    // 4. Run one interleaved prefill slice on the oldest prefilling lane.
+    ActiveLane* pf_lane = nullptr;
+    for (auto& L : lanes) {
+      if (!L.occupied || !L.prefilling || L.q->cancel) continue;
+      // Check if another lane just published a shared prefix we can fork right now.
+      if (L.q->imgs.empty() && L.prompt_off == 0) {
+        const uint32_t forked = m.fork_shared_prefix(L.lane, L.q->ids);
+        if (forked) {
+          L.reused = forked;
+          L.prompt_off = forked;
+          L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + forked);
+          L.dec->pending = 0;
+          L.dec->speculate = false;
+        }
+      }
+      if (!pf_lane || L.start < pf_lane->start) pf_lane = &L;
+    }
+    if (pf_lane) {
+      auto& L = *pf_lane;
+      size_t slice = decoding_count > 0 ? pf_slice : PFM;
+      // Single-flight swarm prefix detection: if another waiting/prefilling lane shares
+      // a common prefix > L.prompt_off, stop cleanly on that boundary and publish a checkpoint.
+      size_t shared_boundary = 0;
+      if (L.q->imgs.empty()) {
+        auto check_peer = [&](const Tokens& peer) {
+          const size_t lim = std::min(L.q->ids.size(), peer.size());
+          size_t k = 0;
+          while (k < lim && L.q->ids[k] == peer[k]) ++k;
+          if (k == L.q->ids.size()) k = k > 0 ? k - 1 : 0; // strict prefix so at least 1 token remains
+          if (k >= 128 && k > L.prompt_off && (!shared_boundary || k < shared_boundary))
+            shared_boundary = k;
+        };
+        for (const auto& O : lanes) {
+          if (&O != &L && O.occupied && O.prefilling && O.q->imgs.empty() && O.prompt_off < L.q->ids.size())
+            check_peer(O.q->ids);
+        }
+        if (shared_boundary && shared_boundary - L.prompt_off < slice)
+          slice = shared_boundary - L.prompt_off;
+      }
+      m.set_active_lane(L.lane);
+      restore(L);
+      auto res = L.dec->feed_slice(Rows(L.q->ids).subspan(L.prompt_off), slice, &L.q->cancel);
+      L.prompt_off += res.consumed;
+      if (L.q->cancel) {
+        finish_lane(L);
+      } else {
+        if (L.q->imgs.empty() && L.prompt_off >= 128 &&
+            (L.prompt_off == shared_boundary ||
+             (L.prompt_off < L.q->ids.size() && (L.prompt_off % 4096) == 0))) {
+          m.save_shared_prefix(L.lane, Rows(L.q->ids).first(L.prompt_off));
+        }
+        if (L.prompt_off >= L.q->ids.size()) {
+          if (L.q->imgs.empty() && L.q->ids.size() >= 128)
+            m.save_shared_prefix(L.lane, Rows(L.q->ids));
+          L.prefilling = false;
+          L.row = res.row;
+          snapshot(L);
+          L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
+          if (L.lane == 0 && L.q->imgs.empty()) m.save_prompt(L.q->ids, L.dec->pending, L.spec);
+          poll_ctrl(L);
+          if (L.closed) {
+            finish_lane(L);
+          } else if (L.invalid) {
+            finish_lane(L, L.jump ? "invalid jump token" : "invalid mask");
+          } else if (!L.waiting_ctrl && !L.jump) {
+            L.anchor = sample_live_row(L, L.row, m.pos,
+                L.gpu_greedy && L.row < L.dec->winners.size(),
+                L.gpu_greedy && L.row < L.dec->winners.size() ? L.dec->winners[L.row] : 0u);
+            L.ctrl_ready = false;
+            if (emit_tok(L, L.anchor)) finish_lane(L);
+            else L.have_anchor = true;
+          } else {
+            L.saved_logits.assign(m.row(L.row), m.row(L.row + 1));
+            L.has_saved_logits = true;
+            if (L.gpu_greedy && L.row < L.dec->winners.size()) {
+              L.saved_greedy = L.dec->winners[L.row];
+              L.has_saved_greedy = true;
+            }
+          }
+        }
+      }
+      did_work = true;
+    }
+
+    if (!did_work) {
+      std::unique_lock lock(in.mu);
+      in.cv.wait_for(lock, std::chrono::milliseconds(5), [&] {
+        if (in.closed || !in.queue.empty()) return true;
+        for (const auto& L : lanes) {
+          if (!L.occupied) continue;
+          if (L.q->cancel) return true;
+          if (L.waiting_ctrl) {
+            auto it = in.mask_q.find(L.q->rid);
+            if (it != in.mask_q.end() && !it->second.empty()) return true;
+          }
+        }
+        return false;
+      });
+    }
+  }
+  return 0;
+}
+#endif
+
 static int serve(Model& m) {
   dankattn::sched::Inbox in;
   dankattn::GpuSampler sampler;
   in.start_reader({.keep_images = true});
   dankattn::proto::put(0, dankattn::proto::READY, true);
+#ifdef __OBJC__
+  if (m.lane_count() > 1) {
+    int rc = serve_multilane(m, in, sampler);
+    in.join();
+    return rc;
+  }
+#endif
   while (in.wait_for_work()) @autoreleasepool {
     dankattn::sched::ReqP q;
     {

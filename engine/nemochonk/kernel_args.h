@@ -192,6 +192,20 @@ struct NcGdpNormArgs {
   NcUint packed, readout_bf16, gate_bf16;
 };
 
+// Per-lane descriptor for batched AR GDP decode (1 row per lane, B <= NC_GDP_MAXM).
+struct NcLaneGdp {
+  NcUint read_slot;   // base GDP bank offset (multiple of ng)
+  NcUint write_slot;  // dst GDP bank offset (multiple of ng)
+  NcUint pos;         // absolute token position for this lane
+  NcUint pad;
+};
+struct NcGdpLanesArgs {
+  NcUint B;           // active lanes (1..NC_GDP_MAXM)
+  NcUint cache;       // GDP layer index within bank (0..ng-1)
+  NcUint pad0, pad1;
+  NcLaneGdp lanes[NC_GDP_MAXM];
+};
+
 // The saved bank precedes dst. Nonfinal prefixes follow dst, wrapping
 // at most once and preserving the layer offset within the bank.
 static inline NcUint nc_gdp_prefix_slot(NcUint dst, NcUint stride, NcUint keep) {
@@ -209,5 +223,7 @@ static_assert(sizeof(NcPlanArgs) == 24);
 static_assert(sizeof(NcGdpArgs) == 20);
 static_assert(sizeof(NcGdpConvArgs) == 24);
 static_assert(sizeof(NcGdpNormArgs) == 12);
+static_assert(sizeof(NcLaneGdp) == 16);
+static_assert(sizeof(NcGdpLanesArgs) == 16 + NC_GDP_MAXM * 16);
 #endif
 #endif

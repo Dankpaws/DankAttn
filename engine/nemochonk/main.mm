@@ -407,6 +407,254 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   for (auto& [op,ms] : m.timings) fprintf(stderr,"%30s %.4f ms\n",op.c_str(),ms);
   return 0;
 }
+
+// Verify batched step_lanes() bit-for-bit against isolated M=1 serial runs
+// across both dense (pos < 2048) and sparse (pos >= 2048) contexts.
+static int lane_check(Model& m) {
+  const uint32_t L = m.lane_count();
+  if (L < 2) mtl::die("lanecheck requires DANKATTN_NC_LANES >= 2");
+  auto run_case = [&](const char* label, std::vector<uint32_t> lengths, uint32_t steps) -> int {
+    const uint32_t B = uint32_t(lengths.size());
+    std::vector<Tokens> prompts(B), next_toks(B);
+    for (uint32_t b = 0; b < B; ++b) {
+      prompts[b].resize(lengths[b]);
+      for (uint32_t i = 0; i < lengths[b]; ++i)
+        prompts[b][i] = uint32_t(1000 + ((b + 1) * 997 + i * 131) % 30000);
+      next_toks[b].resize(steps);
+      for (uint32_t s = 0; s < steps; ++s)
+        next_toks[b][s] = uint32_t(5000 + b * 313 + s * 71);
+    }
+    // Reference: isolated M=1 runs on lane 0.
+    std::vector<std::vector<float>> ref(B * steps);
+    for (uint32_t b = 0; b < B; ++b) {
+      m.reset_lane(0);
+      Decoder d(m, false, false);
+      d.feed(prompts[b]);
+      for (uint32_t s = 0; s < steps; ++s) {
+        m.step(Rows(&next_toks[b][s], 1), true, false);
+        ref[b * steps + s].assign(m.row(0), m.row(1));
+      }
+    }
+    // Batched: prefill each lane independently, then step_lanes() together.
+    std::vector<uint32_t> lane_ids(B);
+    for (uint32_t b = 0; b < B; ++b) {
+      lane_ids[b] = b;
+      m.reset_lane(b);
+      Decoder d(m, false, false);
+      d.feed(prompts[b]);
+    }
+    float worst = 0;
+    bool different = false;
+    for (uint32_t s = 0; s < steps; ++s) {
+      Tokens batch(B);
+      for (uint32_t b = 0; b < B; ++b) batch[b] = next_toks[b][s];
+      auto winners = m.step_lanes(lane_ids, batch, true);
+      for (uint32_t b = 0; b < B; ++b) {
+        auto diff = dankattn::cli::compare_logits(ref[b * steps + s].data(), m.row(b), VOCAB);
+        different |= diff.n_diff || memcmp(ref[b * steps + s].data(), m.row(b), VOCAB * sizeof(float));
+        worst = std::max(worst, diff.max_abs);
+        uint32_t ref_top = uint32_t(std::max_element(ref[b * steps + s].begin(), ref[b * steps + s].end()) -
+                                    ref[b * steps + s].begin());
+        if (winners[b] != ref_top) different = true;
+      }
+    }
+    printf("lanecheck %-14s B=%u steps=%u max_abs=%.3e %s\n",
+           label, B, steps, worst, different ? "FAIL" : "PASS");
+    return different ? 1 : 0;
+  };
+  int rc = 0;
+  rc |= run_case("short-2", {16, 24}, 4);
+  if (L >= 4) rc |= run_case("short-4", {8, 17, 33, 64}, 4);
+  if (L >= 8) rc |= run_case("short-8", {8, 12, 16, 20, 24, 28, 32, 40}, 3);
+  if (m.lane_capacity(0) >= 2100 && m.lane_capacity(1) >= 2100)
+    rc |= run_case("mixed-sparse", {2052, 64}, 3);
+  if (L >= 4 && m.lane_capacity(1) >= 2100)
+    rc |= run_case("sparse-4", {2048, 2049, 2060, 128}, 3);
+  if (L >= 8 && m.lane_capacity(1) >= 2100)
+    rc |= run_case("sparse-8", {2048, 2049, 2060, 128, 2100, 64, 2055, 32}, 2);
+  return rc;
+}
+
+// Benchmark batched AR decode across B independent lanes at context ctx.
+static int lane_bench(Model& m, uint32_t B, uint32_t ctx, uint32_t steps) {
+  if (B < 1 || B > m.lane_count()) mtl::die("lanebench B exceeds allocated DANKATTN_NC_LANES");
+  std::vector<uint32_t> lane_ids(B);
+  Tokens cur(B);
+  for (uint32_t b = 0; b < B; ++b) {
+    if (ctx + steps + 2 > m.lane_capacity(b)) mtl::die("lanebench ctx+steps exceeds lane capacity");
+    lane_ids[b] = b;
+    m.reset_lane(b);
+    Tokens prompt(ctx);
+    for (uint32_t i = 0; i < ctx; ++i) prompt[i] = uint32_t(1000 + ((b + 1) * 997 + i * 131) % 30000);
+    Decoder d(m, false, true);
+    uint32_t row = d.feed(prompt);
+    cur[b] = d.winners[row];
+  }
+  // 2 warmup steps before timing.
+  for (uint32_t w = 0; w < 2; ++w) {
+    auto win = m.step_lanes(lane_ids, cur, true);
+    for (uint32_t b = 0; b < B; ++b) cur[b] = win[b];
+  }
+  const double gpu0 = m.gpu_ms;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (uint32_t s = 0; s < steps; ++s) {
+    auto win = m.step_lanes(lane_ids, cur, true);
+    for (uint32_t b = 0; b < B; ++b) cur[b] = win[b];
+  }
+  const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  const double gpu_ms = m.gpu_ms - gpu0;
+  const double agg = (double(B) * steps * 1000.0) / wall_ms;
+  printf("lanebench B=%2u ctx=%6u steps=%3u agg=%7.2f tok/s per_lane=%6.2f tok/s wall/step=%6.2f ms gpu/step=%6.2f ms\n",
+         B, ctx, steps, agg, agg / B, wall_ms / steps, gpu_ms / steps);
+  return 0;
+}
+
+// Verify shared-prefix forking bit-for-bit against cold prefill and benchmark 8-agent swarm TTFT.
+static int swarm_check(Model& m, uint32_t B, uint32_t prefix_len, uint32_t suffix_len) {
+  if (B < 2 || B > m.lane_count()) mtl::die("swarmcheck requires DANKATTN_NC_LANES >= B");
+  Tokens prefix(prefix_len);
+  for (uint32_t i = 0; i < prefix_len; ++i) prefix[i] = uint32_t(1000 + (i * 131 + 7) % 30000);
+  std::vector<Tokens> prompts(B);
+  for (uint32_t b = 0; b < B; ++b) {
+    prompts[b] = prefix;
+    for (uint32_t j = 0; j < suffix_len; ++j)
+      prompts[b].push_back(uint32_t(20000 + b * 503 + j * 17));
+  }
+  // Reference: cold prefill of lane 1 on lane 0, then 1 decode step.
+  m.reset_lane(0);
+  Decoder ref_d(m, false, false);
+  uint32_t ref_row = ref_d.feed(prompts[1]);
+  std::vector<float> ref_logits(m.row(ref_row), m.row(ref_row + 1));
+
+  // Swarm: lane 0 prefills prefix -> save_shared_prefix -> lanes 1..B-1 fork + prefill suffix.
+  const auto t0 = std::chrono::steady_clock::now();
+  m.reset_lane(0);
+  Decoder d0(m, false, false);
+  d0.feed(prefix);
+  m.save_shared_prefix(0, prefix);
+  const auto t_prefix = std::chrono::steady_clock::now();
+  d0.feed(Rows(prompts[0]).subspan(prefix_len));
+  float worst = 0;
+  bool diff_any = false;
+  for (uint32_t b = 1; b < B; ++b) {
+    m.reset_lane(b);
+    uint32_t forked = m.fork_shared_prefix(b, prompts[b]);
+    if (forked != prefix_len) mtl::die("swarmcheck expected full prefix fork");
+    Decoder db(m, false, false);
+    // Reset decoder pos to forked state (Decoder ctor called reset; restore forked state).
+    uint32_t f2 = m.fork_shared_prefix(b, prompts[b]);
+    (void)f2;
+    uint32_t r = db.feed(Rows(prompts[b]).subspan(prefix_len));
+    if (b == 1) {
+      auto d = dankattn::cli::compare_logits(ref_logits.data(), m.row(r), VOCAB);
+      worst = d.max_abs;
+      diff_any = d.n_diff || memcmp(ref_logits.data(), m.row(r), VOCAB * sizeof(float));
+    }
+  }
+  const auto t_end = std::chrono::steady_clock::now();
+  const double pf_ms = std::chrono::duration<double, std::milli>(t_prefix - t0).count();
+  const double total_ms = std::chrono::duration<double, std::milli>(t_end - t0).count();
+  const double cold_est_ms = pf_ms * B;
+  printf("swarmcheck B=%u prefix=%u suffix=%u max_abs=%.3e %s | shared_pf=%.1f ms total_all=%0.1f ms (vs cold_est=%.1f ms, %.2fx)\n",
+         B, prefix_len, suffix_len, worst, diff_any ? "FAIL" : "PASS",
+         pf_ms, total_ms, cold_est_ms, cold_est_ms / total_ms);
+  return diff_any ? 1 : 0;
+}
+
+// Verify batched K=1 MTP speculation (draft_lanes_k1 + step_lanes_v2 + commit_lanes_v2)
+// produces bit-identical greedy tokens to isolated M=1 AR runs across B lanes.
+static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) {
+  if (!m.has_mtp) mtl::die("lanespeccheck requires MTP pack");
+  if (B < 2 || B > m.spec_lane_limit()) mtl::die("lanespeccheck B exceeds spec_lane_limit");
+  std::vector<Tokens> prompts(B), ref_out(B), spec_out(B);
+  for (uint32_t b = 0; b < B; ++b) {
+    prompts[b].resize(ctx);
+    for (uint32_t i = 0; i < ctx; ++i)
+      prompts[b][i] = uint32_t(1000 + ((b + 1) * 997 + i * 131) % 30000);
+  }
+  // Batched K=1 MTP run.
+  std::vector<uint32_t> lane_ids(B);
+  std::vector<Tokens> hist(B);
+  std::vector<uint32_t> anchors(B), pending(B);
+  for (uint32_t b = 0; b < B; ++b) {
+    lane_ids[b] = b;
+    m.reset_lane(b);
+    Decoder d(m, true, true);
+    uint32_t row = d.feed(prompts[b]);
+    m.capture_lane_hidden(b, 0, d.pending);
+    hist[b] = d.history;
+    pending[b] = d.pending;
+    anchors[b] = d.winners[row];
+    spec_out[b].push_back(anchors[b]);
+  }
+  uint32_t tot_proposed = 0, tot_accepted = 0;
+  double draft_ms = 0, verify_ms = 0;
+  const auto t_start = std::chrono::steady_clock::now();
+  for (uint32_t r = 0; r < rounds; ++r) {
+    std::vector<Tokens> shifted(B);
+    for (uint32_t b = 0; b < B; ++b) {
+      shifted[b].assign(hist[b].end() - pending[b] + 1, hist[b].end());
+      shifted[b].push_back(anchors[b]);
+    }
+    const auto td0 = std::chrono::steady_clock::now();
+    auto drafts = m.draft_lanes_k1(lane_ids, shifted);
+    const auto td1 = std::chrono::steady_clock::now();
+    draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+    Tokens pairs;
+    pairs.reserve(B * 2);
+    for (uint32_t b = 0; b < B; ++b) {
+      pairs.push_back(anchors[b]);
+      pairs.push_back(drafts[b]);
+    }
+    auto winners = m.step_lanes_v2(lane_ids, pairs, true);
+    const auto tv1 = std::chrono::steady_clock::now();
+    verify_ms += std::chrono::duration<double, std::milli>(tv1 - td1).count();
+    std::vector<uint32_t> keeps(B, 1u);
+    for (uint32_t b = 0; b < B; ++b) {
+      uint32_t t0 = winners[b * 2];
+      hist[b].push_back(anchors[b]);
+      spec_out[b].push_back(t0);
+      ++tot_proposed;
+      if (t0 == drafts[b]) {
+        uint32_t t1 = winners[b * 2 + 1];
+        hist[b].push_back(drafts[b]);
+        spec_out[b].push_back(t1);
+        anchors[b] = t1;
+        keeps[b] = 2u;
+        ++tot_accepted;
+      } else {
+        anchors[b] = t0;
+        keeps[b] = 1u;
+      }
+      pending[b] = keeps[b];
+    }
+    m.commit_lanes_v2(lane_ids, keeps);
+  }
+  const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  // Reference: isolated M=1 AR runs for each lane.
+  bool ok = true;
+  for (uint32_t b = 0; b < B; ++b) {
+    m.reset_lane(0);
+    Decoder d(m, false, true);
+    uint32_t row = d.feed(prompts[b]);
+    uint32_t tok = d.winners[row];
+    ref_out[b].push_back(tok);
+    for (size_t i = 1; i < spec_out[b].size(); ++i) {
+      auto w = m.step_greedy(Rows(&tok, 1), false);
+      tok = w[0];
+      ref_out[b].push_back(tok);
+    }
+    if (ref_out[b] != spec_out[b]) ok = false;
+  }
+  const uint32_t tot_committed = tot_proposed + tot_accepted;
+  const double agg_tps = (double(tot_committed) * 1000.0) / wall_ms;
+  printf("lanespeccheck B=%u ctx=%u rounds=%u committed=%u acc=%u/%u (%.1f%%) agg=%.2f tok/s per_lane=%.2f tok/s draft=%.2fms/r verify=%.2fms/r %s\n",
+         B, ctx, rounds, tot_committed, tot_accepted, tot_proposed,
+         100.0 * tot_accepted / std::max(1u, tot_proposed),
+         agg_tps, agg_tps / B, draft_ms / rounds, verify_ms / rounds,
+         ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
 } // namespace nemochonk
 
 int main(int argc, char** argv) {
@@ -429,6 +677,34 @@ int main(int argc, char** argv) {
       if (cap && cap < req) mtl::die("insufficient pfcheck-large CAP");
       Model m(argv[1], cap ? cap : req);
       return pfcheck_large(m);
+    }
+    if (mode == "lanecheck") {
+      Model m(argv[1], cap ? cap : 4096);
+      return lane_check(m);
+    }
+    if (mode == "lanebench") {
+      uint32_t B = argc > 3 ? uint32_t(atoi(argv[3])) : 4;
+      uint32_t ctx = argc > 4 ? uint32_t(atoi(argv[4])) : 1024;
+      uint32_t steps = argc > 5 ? uint32_t(atoi(argv[5])) : 32;
+      uint32_t req = std::max<uint32_t>(ctx + steps + 16, 1024);
+      Model m(argv[1], cap ? cap : req);
+      return lane_bench(m, B, ctx, steps);
+    }
+    if (mode == "swarmcheck") {
+      uint32_t B = argc > 3 ? uint32_t(atoi(argv[3])) : 8;
+      uint32_t plen = argc > 4 ? uint32_t(atoi(argv[4])) : 8192;
+      uint32_t slen = argc > 5 ? uint32_t(atoi(argv[5])) : 64;
+      uint32_t req = std::max<uint32_t>(plen + slen + 64, 2048);
+      Model m(argv[1], cap ? cap : req);
+      return swarm_check(m, B, plen, slen);
+    }
+    if (mode == "lanespeccheck") {
+      uint32_t B = argc > 3 ? uint32_t(atoi(argv[3])) : 2;
+      uint32_t ctx = argc > 4 ? uint32_t(atoi(argv[4])) : 1024;
+      uint32_t rounds = argc > 5 ? uint32_t(atoi(argv[5])) : 16;
+      uint32_t req = std::max<uint32_t>(ctx + rounds * 2 + 64, 2048);
+      Model m(argv[1], cap ? cap : req);
+      return lane_spec_check(m, B, ctx, rounds);
     }
     bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";

@@ -126,6 +126,21 @@ struct Inbox {
     return true;
   }
 
+  // Nonblocking check for an OPMK/OPFF control packet: returns 1 if popped, 0 if pending, -1 if closed/cancelled.
+  int try_pop_ctrl(uint32_t rid, const std::atomic<bool>& cancel, bool& out_is_ff, std::vector<uint32_t>& out) {
+    std::lock_guard<std::mutex> g(mu);
+    auto it = mask_q.find(rid);
+    if (it != mask_q.end() && !it->second.empty()) {
+      auto& msg = it->second.front();
+      out_is_ff = msg.is_ff;
+      out = std::move(msg.ids);
+      live.at(rid)->packed_mask = {&out, std::move(msg.words)};
+      it->second.pop_front();
+      return 1;
+    }
+    return (closed || cancel.load()) ? -1 : 0;
+  }
+
   // Block until an OPSM speculative mask batch arrives for `rid`, or until cancelled / EOF.
   bool pop_spec_masks(uint32_t rid, const std::atomic<bool>& cancel, std::vector<std::vector<uint32_t>>& out) {
     std::unique_lock<std::mutex> g(mu);
