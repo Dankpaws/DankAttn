@@ -1,6 +1,7 @@
 // Linux CPU models of decode splits, radix selection and prefill attention.
 // c++ -std=c++20 -O2 -ffp-contract=off tests/nemochonk_dsa.cpp -o /tmp/dsa && /tmp/dsa
 #include "../engine/nemochonk/dsa_args.h"
+#include "../engine/nemochonk/config.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -158,8 +159,16 @@ static Keys parallel_topk(const Keys& input, unsigned nt) {
   std::vector<std::array<unsigned,256>> partial(parts);
   unsigned counts[256]{};
   for (unsigned p=0; p<parts; ++p) {
-    for (unsigned i=n*p/parts; i<n*(p+1)/parts; ++i)
-      ++partial[p][255-(input[i]>>24)];
+    const unsigned hi=n*(p+1)/parts;
+    for (unsigned i=n*p/parts; i<hi; i+=32) {
+      unsigned common=input[i]>>24, votes=0;
+      for (unsigned j=i; j<std::min(i+32,hi); ++j) {
+        unsigned bin=input[j]>>24;
+        if (bin==common) ++votes;
+        else ++partial[p][255-bin];
+      }
+      partial[p][255-common]+=votes;
+    }
     std::partial_sum(partial[p].begin(),partial[p].end(),partial[p].begin());
     for (unsigned t=0; t<256; ++t) counts[t]+=partial[p][t];
   }
@@ -173,14 +182,29 @@ static Keys parallel_topk(const Keys& input, unsigned nt) {
     ids.resize(counts[bin]);
     unsigned base=0;
     for (unsigned p=0; p<parts; ++p) {
-      unsigned lo=n*p/parts, len=n*(p+1)/parts-lo, dst=base;
-      for (unsigned sg=0; sg<8; ++sg) {
-        unsigned hi=lo+len*(sg+1)/8;
-        for (unsigned i=lo+len*sg/8; i<hi; i+=32)
-          for (unsigned j=i; j<std::min(i+32,hi); ++j) if (input[j]>=cut) {
-            scores.at(dst)=input[j];
-            ids.at(dst++)=j;
+      unsigned hi=n*(p+1)/parts, dst=base;
+      constexpr unsigned run=32*NC_IDX_ITEMS;
+      for (unsigned tile=n*p/parts; tile<hi; tile+=8*run) {
+        unsigned totals[8]{}, values[8][run]{};
+        for (unsigned sg=0; sg<8; ++sg)
+          for (unsigned j=0; j<run; ++j) {
+            unsigned i=tile+sg*run+j;
+            if (i<hi) {
+              values[sg][j]=input[i];
+              totals[sg]+=values[sg][j]>=cut;
+            }
           }
+        for (unsigned sg=0; sg<8; ++sg) {
+          unsigned offset=dst+prefix(totals,sg);
+          for (unsigned j=0; j<run; ++j) {
+            unsigned i=tile+sg*run+j;
+            if (i<hi && values[sg][j]>=cut) {
+              scores.at(offset)=values[sg][j];
+              ids.at(offset++)=i;
+            }
+          }
+        }
+        dst+=prefix(totals,8);
       }
       base+=partial[p][bin];
       assert(base==dst);
@@ -274,7 +298,7 @@ static float tree_sum(float* v, int n) {
 // Compare sortable bits with a direct four-head scan under the same
 // reduction tree. Include a slab offset, partial tile and untouched padding.
 static void check_scores(std::mt19937& rng) {
-  static_assert(NC_IDX_BK == 32);
+  static_assert(NC_IDX_BK == 32 && NC_IDX_TILE_K == 128);
   constexpr unsigned first=5, rows=39, p0=2038, stride=2112;
   Cache q(rng), k(rng);
   float weights[(first+rows)*4];
@@ -316,46 +340,52 @@ static void check_scores(std::mt19937& rng) {
   }
   for (unsigned r0=0; r0<rows; r0+=NC_IDX_BQ) {
     unsigned last=p0+first+std::min(rows,r0+NC_IDX_BQ)-1;
-    for (unsigned s0=0; s0<=last; s0+=NC_IDX_BK) {
-      // Fill each fragment from the lane that owns it, then model the
-      // matrix product with the reference tree to isolate layout errors.
-      float keys[32][128]{}, queries[NC_IDX_BQ*4][128]{};
+    for (unsigned base=0; base<p0+first+rows; base+=NC_IDX_TILE_K) {
+      if (last<NC_TOPK || base>last) continue;
+      float queries[NC_IDX_BQ*4][128]{};
       for (int l=0; l<32; ++l) for (int c=0; c<4; ++c)
         for (int u=0; u<2; ++u) for (int e=0; e<4; ++e) {
           unsigned d=32*c+n0(l)+16*u+e;
-          for (unsigned b=0; b<4; ++b) {
-            unsigned j=m0(l)+8*b;
-            if (s0+j<=last) keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
-          }
           for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned b=0; b<2; ++b) {
             unsigned h=16*sg+m0(l)+8*b;
             if (r0+h/4<rows) queries[h][d]=lut[q.bytes[((first+r0)*4+h)*128+d]];
           }
         }
-      for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned l=0; l<32; ++l)
-        for (unsigned i=0; i<4; ++i) {
-          unsigned h=16*sg+m0(l)+8*(i&1), r=r0+h/4, pos=p0+first+r;
-          unsigned j=n0(l)+16*(i>>1)+(h&3), s=s0+j;
-          if (r>=rows || pos<NC_TOPK || s>pos) continue;
-          float score=0, alternate=0;
-          for (unsigned b=0; b<4; ++b) {
-            unsigned src=16*sg+m0((l&~6u)|(b<<1))+8*(i&1);
-            assert(src==(h&~3u)+b);
-            float w=weight((first+r0)*4+src);
-            score+=std::max(dot(queries[src],keys[j])*k.scales[s],0.f)*w;
-            // Probe rounding sensitivity with four FP32 partials. The
-            // actual hardware accumulation order requires a Metal run.
-            float sum=0;
-            for (unsigned c=0; c<4; ++c) {
-              float part=0;
-              for (unsigned d=c*32; d<c*32+32; ++d) part+=queries[src][d]*keys[j][d];
-              sum+=part;
+      for (unsigned s0=base; s0<base+NC_IDX_TILE_K && s0<=last; s0+=NC_IDX_BK) {
+        float keys[32][128]{};
+        for (int l=0; l<32; ++l) for (int c=0; c<4; ++c)
+          for (int u=0; u<2; ++u) for (int e=0; e<4; ++e) {
+            unsigned d=32*c+n0(l)+16*u+e;
+            for (unsigned b=0; b<4; ++b) {
+              unsigned j=m0(l)+8*b;
+              if (s0+j<=last) keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
             }
-            alternate+=std::max(sum*k.scales[s],0.f)*w;
           }
-          max_error=std::max(max_error,std::abs(score-alternate));
-          got[r*stride+s]=bits(score);
-        }
+        for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned l=0; l<32; ++l)
+          for (unsigned i=0; i<4; ++i) {
+            unsigned h=16*sg+m0(l)+8*(i&1), r=r0+h/4, pos=p0+first+r;
+            unsigned j=n0(l)+16*(i>>1)+(h&3), s=s0+j;
+            if (r>=rows || pos<NC_TOPK || s>pos) continue;
+            float score=0, alternate=0;
+            for (unsigned b=0; b<4; ++b) {
+              unsigned src=16*sg+m0((l&~6u)|(b<<1))+8*(i&1);
+              assert(src==(h&~3u)+b);
+              float w=weight((first+r0)*4+src);
+              score+=std::max(dot(queries[src],keys[j])*k.scales[s],0.f)*w;
+              // Probe rounding sensitivity with four FP32 partials. The
+              // actual hardware accumulation order requires a Metal run.
+              float sum=0;
+              for (unsigned c=0; c<4; ++c) {
+                float part=0;
+                for (unsigned d=c*32; d<c*32+32; ++d) part+=queries[src][d]*keys[j][d];
+                sum+=part;
+              }
+              alternate+=std::max(sum*k.scales[s],0.f)*w;
+            }
+            max_error=std::max(max_error,std::abs(score-alternate));
+            got[r*stride+s]=bits(score);
+          }
+      }
     }
   }
   assert(ref==got);
@@ -538,7 +568,36 @@ static void check_pair(const Cache& K, const Cache& V, std::mt19937& rng) {
   std::puts("FP8 and BF16 sparse paired-head scores and outputs bit-exact");
 }
 
+static void check_slab() {
+  using namespace nemochonk;
+  constexpr uint64_t mib=1ull<<20;
+  const char* name="DANKATTN_NC_SCORE_MB";
+  unsetenv(name);
+  assert(score_bytes(65535)==256*mib);
+  assert(score_bytes(65536)==1024*mib);
+  assert(score_bytes(MAX_CTX,900*mib)==256*mib);
+  setenv(name,"512",1);
+  assert(score_bytes(MAX_CTX)==512*mib);
+  assert(score_bytes(MAX_CTX,300*mib)==300*mib);
+  setenv(name,"1",1);
+  assert(score_bytes(MAX_CTX)==score_tile_bytes(MAX_CTX));
+  for (unsigned cap : {2049u,65536u,100003u,MAX_CTX}) {
+    for (unsigned parts : {4u,32u}) {
+      unsigned stride=score_stride(cap,parts);
+      auto bytes=score_bytes(cap);
+      unsigned rows=score_batch_rows(bytes,stride,PFM);
+      assert(rows && rows%NC_IDX_BQ==0 && uint64_t(rows)*stride*4<=bytes);
+    }
+  }
+  setenv(name,"64x",1);
+  assert(score_bytes(MAX_CTX)==1024*mib);
+  unsetenv(name);
+  assert(score_batch_rows(47*400,100,48)==32);
+  assert(score_batch_rows(47*400,100,47)==47);
+}
+
 int main() {
+  check_slab();
   std::mt19937 rng(42);
   std::mt19937 decode_rng(7);
   check_radix(decode_rng);

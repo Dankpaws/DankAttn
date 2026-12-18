@@ -61,6 +61,7 @@ struct Model::Impl {
   uint32_t shortlist_prefix = 0, shortlist_count = 0;
   std::vector<uint8_t> shortlist_seen;
   id<MTLHeap> heap;
+  size_t score_slab_bytes = 0;
   size_t used = 0;
   // All scratch keys are literals. Resolve them at compile time while keeping
   // allocations lazy and checking each request against the original size.
@@ -674,20 +675,20 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     const uint32_t width = pos+M;
     const uint32_t parts = M <= MAXM && width > 4096 ? 32 : 4;
     // Compact only up to half a row, so scores and IDs share one extra row.
-    const uint32_t stride = 2*width + 3 + 257*parts;
-    const size_t bytes = score_bytes(m.cap);
-    const uint32_t rows = score_rows(m.cap,stride);
-    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",bytes)};
+    const uint32_t stride = score_stride(width,parts);
+    const uint32_t rows = score_batch_rows(score_slab_bytes,stride,M);
+    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",score_slab_bytes)};
     for (uint32_t first=0; first<M; first+=rows) {
       const uint32_t count = std::min(rows,M-first);
       NcIndexArgs ia{pos,first,stride,width,count,parts};
       const uint32_t keys = pos+first+count;
       if (keys > INDEX_TOPK) {
-        if (count <= MAXM)
+        // A short final slab of a prefill must use the same MPP reduction.
+        if (M <= MAXM)
           run(nc_idx_scores_small,grid((keys+7)/8),256,args,ia,7);
         else {
           static_assert(NC_IDX_SG == 4 && NC_IDX_BQ == 16 && NC_IDX_BK == 32);
-          run(nc_idx_scores,grid((keys+NC_IDX_BK-1)/NC_IDX_BK,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
+          run(nc_idx_scores,grid((keys+NC_IDX_TILE_K-1)/NC_IDX_TILE_K,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
               32*NC_IDX_SG,args,ia,7);
         }
         run(nc_idx_hist,grid(parts,count),256,args,ia,7);
@@ -1118,11 +1119,18 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   uint32_t na=0;
   for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
   const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
-  const size_t arena=scratch_bytes(m.cap);
+  // Charge the score slab once, using the same capacity for all dispatches.
+  constexpr size_t fixed_arena=scratch_bytes(0);
   // FP32 scales per 128 values. Reserve room for runtime constants,
   // page rounding and one full-resolution vision encode.
-  size_t total=bytes+shortlist_bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
+  size_t total=bytes+shortlist_bytes+fixed_arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
                +(64u<<20)+(vision ? (1ull<<30) : 0);
+  const size_t available=total < WIRED_LIMIT ? WIRED_LIMIT-total : 0;
+  score_slab_bytes=score_bytes(m.cap,available);
+  if (m.cap > INDEX_TOPK && score_slab_bytes < score_tile_bytes(m.cap))
+    mtl::die("NemoChonk wired budget cannot fit a DSA score tile");
+  const size_t arena=fixed_arena+score_slab_bytes;
+  total+=score_slab_bytes;
   if (dankattn::env_b_alias("DANKATTN_NC_PREFIX",nullptr,true)) {
     const size_t extra=NC_GDP_PREFIXES*(state_bytes+conv_bytes);
     if (total+extra<=WIRED_LIMIT) {

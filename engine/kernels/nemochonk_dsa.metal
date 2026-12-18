@@ -137,31 +137,25 @@ static inline uint nc_idx_bits(float score) {
 // cooperative fragment layout as nc_dsa_prefill, accumulating four K slices.
 kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
                           ushort t [[thread_index_in_threadgroup]]) {
-  const uint r0 = g.y * NC_IDX_BQ, s0 = g.x * NC_IDX_BK;
+  const uint r0 = g.y * NC_IDX_BQ, base = g.x * NC_IDX_TILE_K;
   const uint last = a.p0 + a.first + min(r0 + NC_IDX_BQ, a.rows) - 1;
-  if (last < 2048 || s0 > last) return;
+  if (last < 2048 || base > last) return;
 
   threadgroup bfloat lut[256];
   threadgroup bfloat4 queries[NC_IDX_BQ * 4][32], keys[NC_IDX_BK][32];
   threadgroup float weights[NC_IDX_BQ * 4], scales[NC_IDX_BK];
   const ushort sg = t / 32, l = t % 32;
   for (uint i = t; i < 256; i += NC_IDX_SG * 32) lut[i] = bfloat(nc_unpack8(uchar(i)));
-  if (t < NC_IDX_BK) scales[t] = s0 + t <= last ? ks[s0 + t] : 0;
   if (t < NC_IDX_BQ * 4) {
     uint h = (a.first + r0) * 4 + t;
     weights[t] = r0 + t / 4 < a.rows ? nc_idx_weight(wi[h], qs[h]) : 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint j = sg; j < NC_IDX_BK; j += NC_IDX_SG) {
-    uchar4 x = s0 + j <= last ? k[(s0 + j) * 32 + l] : uchar4(0);
-    keys[j][l] = bfloat4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
-  }
   for (uint j = sg; j < NC_IDX_BQ * 4; j += NC_IDX_SG) {
     uint h = (a.first + r0) * 4 + j;
     uchar4 x = r0 + j / 4 < a.rows ? q[h * 32 + l] : uchar4(0);
     queries[j][l] = bfloat4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
   constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -169,39 +163,51 @@ kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid
   auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto acc = op.template get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
-  for (int i = 0; i < 16; ++i) acc[i] = 0;
-  #pragma unroll
-  for (int c = 0; c < 4; ++c) {
+  // Q and weights stay resident. All SIMD groups finish reading the
+  // previous K panel before any lane reuses its keys or scales.
+  #pragma clang loop unroll(disable)
+  for (uint s0 = base; s0 < base + NC_IDX_TILE_K && s0 <= last; s0 += NC_IDX_BK) {
+    if (s0 != base) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < NC_IDX_BK) scales[t] = s0 + t <= last ? ks[s0 + t] : 0;
+    for (uint j = sg; j < NC_IDX_BK; j += NC_IDX_SG) {
+      uchar4 x = s0 + j <= last ? k[(s0 + j) * 32 + l] : uchar4(0);
+      keys[j][l] = bfloat4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 16; ++i) acc[i] = 0;
     #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-      uint d = c * 8 + n0 / 4 + 4 * u;
+    for (int c = 0; c < 4; ++c) {
       #pragma unroll
-      for (int b = 0; b < 4; ++b) {
-        bfloat4 v = keys[m0 + 8 * b][d];
-        for (int e = 0; e < 4; ++e) right[16*u + 4*b + e] = v[e];
-        if (b < 2) {
-          bfloat4 x = queries[16 * sg + m0 + 8 * b][d];
-          for (int e = 0; e < 4; ++e) left[8*u + 4*b + e] = x[e];
+      for (int u = 0; u < 2; ++u) {
+        uint d = c * 8 + n0 / 4 + 4 * u;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          bfloat4 v = keys[m0 + 8 * b][d];
+          for (int e = 0; e < 4; ++e) right[16*u + 4*b + e] = v[e];
+          if (b < 2) {
+            bfloat4 x = queries[16 * sg + m0 + 8 * b][d];
+            for (int e = 0; e < 4; ++e) left[8*u + 4*b + e] = x[e];
+          }
         }
       }
+      op.run(left, right, acc);
     }
-    op.run(left, right, acc);
-  }
-  // Lane bits 1 and 2 select the head. Gather in head order, assigning
-  // one of each group's four adjacent output columns to each lane.
-  for (int i = 0; i < 4; ++i) {
-    uint h = 16 * sg + m0 + 8 * (i & 1), r = r0 + h / 4;
-    uint j = n0 + 16 * (i >> 1);
-    float4 v = float4(acc[4*i], acc[4*i+1], acc[4*i+2], acc[4*i+3]);
-    float4 scale = float4(scales[j], scales[j+1], scales[j+2], scales[j+3]);
-    float4 weighted = max(v * scale, float4(0)) * weights[h];
-    float4 score = float4(0);
-    #pragma unroll
-    for (ushort b = 0; b < 4; ++b)
-      score += simd_shuffle(weighted, ushort((l & ~6u) | (b << 1)));
-    uint s = s0 + j + (h & 3), pos = a.p0 + a.first + r;
-    if (r < a.rows && pos >= 2048 && s <= pos)
-      scratch[size_t(r) * a.stride + s] = nc_idx_bits(score[h & 3]);
+    // Lane bits 1 and 2 select the head. Gather in head order, assigning
+    // one of each group's four adjacent output columns to each lane.
+    for (int i = 0; i < 4; ++i) {
+      uint h = 16 * sg + m0 + 8 * (i & 1), r = r0 + h / 4;
+      uint j = n0 + 16 * (i >> 1);
+      float4 v = float4(acc[4*i], acc[4*i+1], acc[4*i+2], acc[4*i+3]);
+      float4 scale = float4(scales[j], scales[j+1], scales[j+2], scales[j+3]);
+      float4 weighted = max(v * scale, float4(0)) * weights[h];
+      float4 score = float4(0);
+      #pragma unroll
+      for (ushort b = 0; b < 4; ++b)
+        score += simd_shuffle(weighted, ushort((l & ~6u) | (b << 1)));
+      uint s = s0 + j + (h & 3), pos = a.p0 + a.first + r;
+      if (r < a.rows && pos >= 2048 && s <= pos)
+        scratch[size_t(r) * a.stride + s] = nc_idx_bits(score[h & 3]);
+    }
   }
 }
 
@@ -234,8 +240,16 @@ kernel void nc_idx_hist(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]]
   for (uint j = 0; j < 8; ++j) atomic_store_explicit(&hist[j][t], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint lo = n * g.x / a.parts, hi = n * (g.x + 1) / a.parts;
-  for (uint i = lo + t; i < hi; i += 256)
-    atomic_fetch_add_explicit(&hist[sg][scratch[i] >> 24], 1u, memory_order_relaxed);
+  // Exponent bins are often hot. Combine all votes for lane zero's
+  // bin into one atomic, keeping the final partial SIMD group converged.
+  for (uint i = lo + sg * 32; i < hi; i += 256) {
+    uint bin = i + lane < hi ? scratch[i + lane] >> 24 : 256u;
+    uint common = simd_shuffle(bin, ushort(0));
+    uint votes = simd_sum(uint(bin == common));
+    if (!lane) atomic_fetch_add_explicit(&hist[sg][common], votes, memory_order_relaxed);
+    if (bin != common && bin < 256)
+      atomic_fetch_add_explicit(&hist[sg][bin], 1u, memory_order_relaxed);
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint count = 0;
   for (uint j = 0; j < 8; ++j) count += atomic_load_explicit(&hist[j][255-t], memory_order_relaxed);
@@ -280,25 +294,42 @@ kernel void nc_idx_compact(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_gri
   scratch += size_t(g.y) * a.stride;
   device const uint* meta = scratch + 2 * a.width;
   if (meta[2] > n / 2) return;
-  uint cut = meta[0], base = n * g.x / a.parts, len = n * (g.x + 1) / a.parts - base;
-  uint lo = base + len * sg / 8, hi = base + len * (sg + 1) / 8;
-  uint count = 0;
-  for (uint i = lo + lane; i < hi; i += 32) count += scratch[i] >= cut;
-  threadgroup uint totals[8];
-  uint sum = simd_sum(count);
-  if (!lane) totals[sg] = sum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint cut = meta[0], lo = n * g.x / a.parts, hi = n * (g.x + 1) / a.parts;
   uint offset = meta[3+g.x];
-  for (uint j = 0; j < sg; ++j) offset += totals[j];
-  for (uint i = lo; i < hi; i += 32) {
-    uint s = i + lane, z = s < hi ? scratch[s] : 0;
-    uint keep = s < hi && z >= cut;
-    uint dst = offset + simd_prefix_exclusive_sum(keep);
-    if (keep) {
-      scratch[a.width + dst] = z;
-      scratch[a.width + a.width / 2 + dst] = s;
+  threadgroup uint totals[8];
+  // Each SIMD group owns a contiguous run of stripes. Keep each score
+  // live through the group scan, then scatter in stripe and lane order.
+  for (uint tile = lo; tile < hi; tile += 256 * NC_IDX_ITEMS) {
+    uint start = tile + sg * 32 * NC_IDX_ITEMS + lane;
+    uint values[NC_IDX_ITEMS], count = 0;
+    #pragma unroll
+    for (uint j = 0; j < NC_IDX_ITEMS; ++j) {
+      uint s = start + 32 * j;
+      values[j] = s < hi ? scratch[s] : 0;
+      count += s < hi && values[j] >= cut;
     }
-    offset += simd_sum(keep);
+    uint sum = simd_sum(count);
+    if (!lane) totals[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint dst = offset;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+      uint size = totals[j];
+      if (j < sg) dst += size;
+      offset += size;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint j = 0; j < NC_IDX_ITEMS; ++j) {
+      uint s = start + 32 * j, z = values[j];
+      uint keep = s < hi && z >= cut;
+      uint index = dst + simd_prefix_exclusive_sum(keep);
+      if (keep) {
+        scratch[a.width + index] = z;
+        scratch[a.width + a.width / 2 + index] = s;
+      }
+      dst += simd_sum(keep);
+    }
   }
 }
 
