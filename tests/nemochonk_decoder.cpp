@@ -12,6 +12,8 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <thread>
+#include <unistd.h>
 
 namespace mtl { [[noreturn]] void die(const char*) { std::abort(); } }
 
@@ -36,9 +38,12 @@ struct Inbox {
 };
 bool is_stop_token(uint32_t eos, Req&, uint32_t t) { return t == eos; }
 std::vector<uint32_t> samples, sampled;
+std::vector<off_t> visible_bytes;
 uint32_t sample_row_exact(Req& q, GpuSampler&, int, int, size_t offset, uint32_t vocab,
                           std::vector<uint32_t>* mask, float, uint32_t pos, float& lp, auto&, int*) {
   assert(!q.cancel && offset < size_t(nemochonk::MAXM)*vocab*4);
+  if (!visible_bytes.empty())
+    assert(lseek(STDOUT_FILENO,0,SEEK_CUR)==visible_bytes.at(pos-q.ids.size()));
   lp=0;
   auto t=samples.at(pos - q.ids.size());
   if (mask) {
@@ -128,6 +133,17 @@ struct Model {
     if (!logits && !prefill) ++replays; // replay after rollback
     pos+=ids.size();
     if (cancel && prefill==cancel_prefill) *cancel=true;
+  }
+  void step_prefill_with_mtp(Rows, uint32_t);
+  void forward(Rows ids, bool logits, bool prefill, std::nullptr_t, uint32_t lookahead) {
+    assert(prefill && !logits);
+    step(ids,logits,prefill);
+    std::copy(ids.begin()+1,ids.end(),input);
+    input[ids.size()-1]=lookahead;
+    begin(ids.size());
+    mtp({input},{&hidden},mtp_pos,true);
+    mtp_pos+=M;
+    M=0; // Shares the target completion, no standalone draft wait.
   }
   uint32_t winners[MAXM];
   Rows step_greedy(Rows ids, bool prefill=false) {
@@ -779,6 +795,65 @@ static void test_resume() {
   assert(boundaries().empty());
 }
 
+static void test_prefill_mtp() {
+  for (auto size : {MAXM, MAXM+1, PFM, PFM+1, 4*PFM, 50*PFM}) {
+    Tokens prompt(size);
+    for (uint32_t i=0;i<size;++i) prompt[i]=10+i;
+    Model m;
+    Decoder dec(m,true);
+    auto row=dec.feed(prompt);
+    assert(m.pos==size && m.mtp_pos+dec.pending==size && row+1==dec.pending);
+    assert(dec.pending<=MAXM && m.waits==0);
+    if (size>=PFM && size%PFM==0) assert(m.forwards==size/PFM+1);
+    assert(m.shifted==Tokens(prompt.begin()+1,prompt.begin()+1+m.mtp_pos));
+    dec.catch_up(42,0);
+    assert(m.waits==1 && m.mtp_pos==size && !dec.pending);
+    assert(m.shifted.back()==42 && std::equal(prompt.begin()+1,prompt.end(),m.shifted.begin()));
+  }
+  Model m;
+  std::atomic<bool> cancel=false;
+  m.cancel=&cancel;
+  m.cancel_prefill=true;
+  Decoder dec(m,true);
+  dec.feed(Tokens(3*PFM,55),&cancel);
+  assert(cancel && m.forwards==1 && m.pos==PFM && m.mtp_pos==PFM && !dec.pending);
+}
+
+static void test_round_flush() {
+  using namespace dankattn;
+  // Inspect the underlying file offset without flushing stdio between samples.
+  fflush(stdout);
+  int saved=dup(STDOUT_FILENO);
+  assert(saved>=0);
+  for (bool constrained : {false,true}) {
+    FILE* out=tmpfile();
+    assert(out && dup2(fileno(out),STDOUT_FILENO)>=0);
+    Model m;
+    sched::Inbox in;
+    GpuSampler sampler;
+    sched::Req q;
+    q.flags=1|(constrained ? 64 : 0);
+    q.temp=1;
+    q.ids={50};
+    q.max_new=8;
+    sched::samples={60,100,100,100,101,100,EOS};
+    sched::visible_bytes={0,8,8,8,8,40,40};
+    if (constrained) {
+      setenv("DANKATTN_NC_CONSTRAINED","1",1);
+      for (size_t i=0;i<sched::samples.size();++i) {
+        in.controls.push_back({false,{sched::samples[i]}});
+        sched::visible_bytes[i]=8*i;
+      }
+    }
+    request(m,in,q,sampler);
+    assert(in.generated==6 && lseek(STDOUT_FILENO,0,SEEK_CUR)==48);
+    sched::visible_bytes.clear();
+    fclose(out);
+  }
+  unsetenv("DANKATTN_NC_CONSTRAINED");
+  assert(dup2(saved,STDOUT_FILENO)>=0);
+  close(saved);
+}
 static void test_controls() {
   using namespace dankattn;
   for (bool spec : {false,true}) {
@@ -818,6 +893,8 @@ int main() {
   nemochonk::test_gate_drift();
   nemochonk::test_prefix();
   nemochonk::test_policy();
+  nemochonk::test_prefill_mtp();
+  nemochonk::test_round_flush();
   nemochonk::test_controls();
   nemochonk::test_pack_modes();
   nemochonk::test_shortlist();

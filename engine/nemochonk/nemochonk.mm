@@ -276,7 +276,7 @@ struct Model::Impl {
   std::pair<Buffer,Buffer> finish_moe(const string& p, Buffer x, Buffer mx, Order order);
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
                  bool cache_only=false, const string& route={});
-  void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil);
+  void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil, uint32_t next=VOCAB);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token, const Raw* margin);
 };
@@ -711,13 +711,16 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
-void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
+void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next) {
   uint32_t n=uint32_t(ids.size());
   // Only the first forward after save reads and writes different banks.
   static_assert(NC_GDP_PREFIXES == MAX_MTP_DEPTH && NC_GDP_PREFIXES + 1 <= MAXM);
   prefixes = !pf && banks > 2 && read_base != write_base && n <= MAXM ? n-1 : 0;
   auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
   memcpy(tokens.contents,ids.data(),n*4);
+  // Both dispatches read this allocation. Stage the lookahead before begin()
+  // so MTP can bind the shifted view without overwriting in-flight target IDs.
+  if (next != VOCAB) static_cast<uint32_t*>(tokens.contents)[n]=next;
   begin(n);
   flat(nc_embed_repeat,D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
   auto& positions=slot.image_positions;
@@ -820,6 +823,10 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
     auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
     run(nc_argmax_logits,grid(NC_LOGIT_PARTS,M),256,{m.logits,part});
     run(nc_argmax_logits_final,grid(M),256,{part,greedy});
+  }
+  if (next != VOCAB) {
+    mtp(Raw{tokens,sizeof(uint32_t),ids.size_bytes()},h,m.mtp_pos,true);
+    m.mtp_pos+=n;
   }
   end();
   read_base=write_base;
@@ -1391,6 +1398,12 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
     auto first=(const uint32_t*)tokens.contents;
     return Tokens(first,first+depth);
   }
+}
+
+void Model::step_prefill_with_mtp(Rows ids, uint32_t next) {
+  validate(ids,cap-pos,PFM);
+  if (!has_mtp || mtp_pos!=pos || next>=VOCAB) mtl::die("invalid MTP prefill");
+  @autoreleasepool { impl->forward(ids,false,true,nullptr,next); }
 }
 
 string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,

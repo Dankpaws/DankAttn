@@ -45,6 +45,8 @@ struct Model {
   std::string images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
                      const std::atomic<bool>* cancel = nullptr);
   void step(Rows ids, bool want_logits = true, bool prefill = false);
+  // Advance both caches, using next as the last shifted label.
+  void step_prefill_with_mtp(Rows ids, uint32_t next);
   // One token per target row, valid until the next greedy step.
   Rows step_greedy(Rows ids, bool prefill = false);
   // Depth zero advances the shifted prefix without projecting logits.
