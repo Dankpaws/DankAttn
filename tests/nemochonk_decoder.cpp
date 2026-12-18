@@ -29,7 +29,7 @@ struct Inbox {
     ids=ctrl.ids;
     return true;
   }
-  uint32_t generated = 0, accepted = 0;
+  uint32_t generated = 0, accepted = 0, reused = 0;
 };
 bool is_stop_token(uint32_t eos, Req&, uint32_t t) { return t == eos; }
 std::vector<uint32_t> samples, sampled;
@@ -44,7 +44,8 @@ uint32_t sample_row_exact(Req& q, GpuSampler&, int, int, size_t offset, uint32_t
   }
   return t;
 }
-void finish_request(Inbox& in, Req&, int, uint32_t count, uint32_t, uint32_t accepted, auto...) {
+void finish_request(Inbox& in, Req&, int reused, uint32_t count, uint32_t, uint32_t accepted, auto...) {
+  in.reused = reused;
   in.generated = count;
   in.accepted = accepted;
 }
@@ -75,7 +76,23 @@ struct Model {
   Model* impl=this;
   string images(Rows, const std::vector<dankattn::proto::VisImg>&, const std::atomic<bool>* = nullptr);
   Tokens hidden_ids, shifted;
+  struct {
+    Tokens ids, data;
+    uint32_t pending=0, mtp_pos=0;
+    bool speculative=false;
+  } prompt;
+  void discard_prompt();
+  void save_prompt(Rows, uint32_t, bool);
+  uint32_t resume_prompt(Rows, bool);
+  void copy_prompt(bool restore) {
+    // Stand in for GPU hidden rows and the visible part of the draft cache.
+    if (restore) {
+      hidden_ids=prompt.data;
+      shifted.resize(prompt.mtp_pos);
+    } else prompt.data=hidden_ids;
+  }
   void reset() {
+    discard_prompt();
     pos=mtp_pos=replays=read_base=write_base=prefixes=0;
     slot={};
     shifted.clear();
@@ -416,6 +433,54 @@ static void test_policy() {
   unsetenv("DANKATTN_NC_ADAPTIVE");
 }
 
+static void test_resume() {
+  using namespace dankattn;
+  Model m;
+  GpuSampler sampler;
+  sched::Inbox in;
+  sched::Req q;
+  q.flags=1;
+  q.max_new=5;
+  sched::samples={60,61,62,63,64};
+  auto run = [&](uint32_t reused) {
+    request(m,in,q,sampler);
+    assert(in.reused==reused);
+  };
+  q.ids={50,51};
+  run(0);
+  q.ids.push_back(52);
+  run(0); // disabled
+  m.prompt.data.resize(1);
+  q.ids.assign(PFM+MAXM,100);
+  run(0);
+  q.ids.push_back(101);
+  run(PFM+MAXM);
+  q.ids.push_back(102);
+  run(PFM+MAXM+1);
+  run(0); // identical retry
+  q.ids[0]=90;
+  q.ids.push_back(103);
+  run(0); // branch
+  q.flags=0;
+  q.ids.push_back(104);
+  run(0); // mode change
+  m.cancel=&q.cancel;
+  q.ids.push_back(105);
+  run(PFM+MAXM+4);
+  assert(q.cancel && m.prompt.ids.empty());
+  q.cancel=false;
+  m.cancel=nullptr;
+  q.ids.push_back(106);
+  run(0);
+  m.vision=std::make_shared<NcVision>();
+  proto::VisImg image{1,2,2,uint32_t(q.ids.size())};
+  image.pixels.resize(4*768);
+  q.imgs={image};
+  q.ids.insert(q.ids.end(),{IMG,IMG_END});
+  run(0);
+  assert(m.prompt.ids.empty());
+}
+
 static void test_controls() {
   using namespace dankattn;
   for (bool spec : {false,true}) {
@@ -452,6 +517,7 @@ int main() {
   nemochonk::test_prefix();
   nemochonk::test_policy();
   nemochonk::test_controls();
+  nemochonk::test_resume();
   test_argmax();
   using namespace nemochonk;
   using namespace dankattn;

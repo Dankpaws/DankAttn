@@ -11,9 +11,10 @@ def check_decoder(work):
     src = ROOT/"engine/nemochonk"
     request = (src/"serve.inc").read_text().split("static int serve(")[0]
     model = (src/"nemochonk.mm").read_text()
+    prompt = model[model.index("void Model::discard_prompt("):model.index("void Model::reset(")]
     state_and_validate = model[model.index("void Model::save("):model.index("void Model::step(")]
     methods = model[model.index("Tokens Model::draft_multi("):].split("} // namespace")[0]
-    (work/"decoder_methods.inc").write_text(request + state_and_validate + methods.replace("@autoreleasepool", ""))
+    (work/"decoder_methods.inc").write_text(request + prompt + state_and_validate + methods.replace("@autoreleasepool", ""))
     exe = work/"decoder"
     subprocess.run([os.environ.get("CXX") or "c++", "-std=c++20", "-I", ROOT, "-I", work,
                     ROOT/"tests/nemochonk_decoder.cpp", "-o", exe], check=True)
