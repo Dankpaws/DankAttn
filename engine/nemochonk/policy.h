@@ -14,7 +14,7 @@ inline bool nc_opt_in(const char* key) {
 
 inline float nc_fourth_margin() {
   const char* s = std::getenv("DANKATTN_NC_FOURTH_MARGIN");
-  if (!s) return 0;
+  if (!s) return 3.0f;
   char* end = nullptr;
   float gap = std::strtof(s, &end);
   return !*end && std::isfinite(gap) && gap > 0 ? gap : 0;

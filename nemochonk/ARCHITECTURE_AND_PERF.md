@@ -76,7 +76,8 @@ For comparisons across precision changes, use the FP32 fixture gate.
 The MTP block concatenates normalized next-token embedding first and normalized
 target hidden state second. One sparse MQA and MoE block proposes tokens
 sequentially with a separate BF16 KV cache. Set `DANKATTN_MTP_DEPTH` to
-1 through 4 to tune the draft length. Missing or invalid values default to 3.
+1 through 4 to fix the draft length. Otherwise the default is three drafts
+with a confidence check for a fourth.
 Only the final shifted row goes through the draft vocabulary projection.
 
 Lookup tries a matching trigram before MTP. With MTP enabled the earlier
@@ -105,7 +106,7 @@ Lookup uses a fixed depth-3 availability threshold and tracks its own yield
 and time by match-length bucket and proposed span. The CLI reports the
 actual depth histogram, lookup acceptance, prefix selections and replays.
 
-Set `DANKATTN_NC_FOURTH_MARGIN=3` to try a fourth MTP draft when all three
+By default the decoder tries a fourth MTP draft when all three
 initial drafts have a top-1 minus top-2 logit gap of at least 3. The gap is
 measured before sampling or masks. It is a heuristic, not a probability.
 The MTP projection reduces both candidates on the GPU. The host checks
@@ -113,7 +114,8 @@ all three gaps together before scheduling the extra pass. Verification
 still uses the target model. Five-row BF16 and MXFP8 projections use a
 dedicated tile even when the gate is off.
 
-Any finite positive threshold enables the gate. It defaults off. A valid
+Set `DANKATTN_NC_FOURTH_MARGIN=0` to disable the gate or choose a finite
+positive threshold to tune it. Invalid values disable the gate. A valid
 explicit `DANKATTN_MTP_DEPTH` overrides it. Lookup rounds, short tails
 and adaptive choices below depth 3 skip the gate. Adaptive scoring charges
 the extra time to depth 3 and credits each accepted fourth draft. The CLI

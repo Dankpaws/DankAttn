@@ -227,7 +227,13 @@ static void test_margin() {
     setenv("DANKATTN_NC_FOURTH_MARGIN",value,1);
     assert(nc_fourth_margin()==0);
   }
-  setenv("DANKATTN_NC_FOURTH_MARGIN","3",1);
+  Model probe;
+  setenv("DANKATTN_NC_FOURTH_MARGIN","0",1);
+  assert(Decoder(probe,true).fourth_margin==0);
+  setenv("DANKATTN_NC_FOURTH_MARGIN","2.5",1);
+  assert(Decoder(probe,true).fourth_margin==2.5f);
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+  assert(Decoder(probe,true).fourth_margin==3);
   for (int weak : {-1,0,1,2,3}) {
     Model m;
     m.chain=true;
