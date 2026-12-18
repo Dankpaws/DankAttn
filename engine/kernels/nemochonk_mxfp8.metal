@@ -87,3 +87,14 @@ kernel void nc_mxfp8_mm(device const bfloat4* x [[buffer(0)]],
     default: nc_mx_tile<4>(x, w, scales, y, a, m, group, lane); break;
   }
 }
+
+kernel void nc_mxfp8_mm_five(device const bfloat4* x [[buffer(0)]],
+                        device const uint4* w [[buffer(1)]],
+                        device const uchar* scales [[buffer(2)]],
+                        device float* y [[buffer(3)]],
+                        constant NcMxArgs& a [[buffer(4)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+  nc_mx_tile<5>(x, w, scales, y, a, 0, tg.x * 4 + sg, lane);
+}

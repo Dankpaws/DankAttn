@@ -101,12 +101,12 @@ struct Model {
     for (size_t i=0; i<ids.size(); ++i) winners[i]=ids[i]+1;
     return Rows(winners,ids.size());
   }
-  Tokens draft_multi(Rows ids, uint32_t depth);
+  Tokens draft_multi(Rows ids, uint32_t depth, float margin=0);
 
   // Stand in for the encoder while running the production draft_multi loop.
   struct Buffer { uint32_t* contents; };
   struct Raw { Buffer b; size_t off=0, bytes=0; };
-  uint32_t input[PFM], output[MAX_MTP_DEPTH], hidden, draft_hidden;
+  uint32_t input[PFM], output[MAX_MTP_DEPTH+MTP_DEPTH], hidden, draft_hidden;
   uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
   bool chain=false, cache_pass=false;
   Buffer tmp(std::string_view key, size_t bytes=0) {
@@ -116,7 +116,13 @@ struct Model {
     assert(key=="draft_tokens" && bytes==sizeof(output));
     return {output};
   }
+  float gaps[3]={3,3,3};
   void begin(uint32_t rows) {
+    if (mtp_pos==pos && predictions==3) {
+      assert(!M && rows==1);
+      M=1;
+      return;
+    }
     assert(!M && mtp_pos+rows==pos);
     M=rows;
     predictions=0;
@@ -141,7 +147,11 @@ struct Model {
     next=output[predictions-1]+1;
     last_rows=M;
   }
-  void nc_argmax_vocab(Raw token) {
+  void nc_argmax_vocab(Raw token, const Raw* margin) {
+    if (margin) {
+      assert(predictions<3 && margin->off==(MAX_MTP_DEPTH+predictions)*4);
+      memcpy((char*)margin->b.contents+margin->off,&gaps[predictions],4);
+    }
     assert(M && predictions<MAX_MTP_DEPTH && token.b.contents==output && token.off==predictions*4);
     output[predictions++]=chain ? next : draft_token;
   }
@@ -164,6 +174,20 @@ static void test_argmax() {
           part=nc_best(part,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i));
       winner=nc_best(winner,part);
     }
+    NcPair pair{{0,UINT32_MAX},0};
+    for (uint32_t base=0;base<VOCAB;base+=16) {
+      NcPair tile{{0,UINT32_MAX},0};
+      for (uint32_t i=base;i<base+16;++i)
+        tile=nc_merge_pair(tile,{nc_candidate(std::bit_cast<uint32_t>(logits[i]),i),0});
+      pair=nc_merge_pair(pair,tile);
+    }
+    assert(pair.first.token==winner.token && pair.first.key==winner.key);
+    uint32_t runner=0;
+    for (uint32_t i=0;i<VOCAB;++i) if (i!=winner.token)
+      runner=std::max(runner,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i).key);
+    assert(pair.second==runner);
+    if (std::isfinite(logits[winner.token]))
+      assert(std::bit_cast<float>(nc_score_bits(pair.first.key))==logits[winner.token]);
     NcWinner fused{0,UINT32_MAX};
     for (uint32_t lane=0; lane<256; ++lane) {
       NcWinner v{0,UINT32_MAX};
@@ -183,6 +207,9 @@ static void test_argmax() {
   check();
   logits[255]=logits[256]=logits[1024]=-1;
   check();
+  logits[1000]=-0.5f;
+  logits[1001]=-0.25f;
+  check();  // Both top scores in a single tile.
   logits[999]=-0.f;
   logits[1000]=0.f;
   check();
@@ -194,6 +221,41 @@ static void test_argmax() {
 }
 
 namespace nemochonk {
+static void test_margin() {
+  unsetenv("DANKATTN_MTP_DEPTH");
+  for (auto value : {"","0","-1","nan","inf","2oops"}) {
+    setenv("DANKATTN_NC_FOURTH_MARGIN",value,1);
+    assert(nc_fourth_margin()==0);
+  }
+  setenv("DANKATTN_NC_FOURTH_MARGIN","3",1);
+  for (int weak : {-1,0,1,2,3}) {
+    Model m;
+    m.chain=true;
+    if (weak>=0 && weak<3) m.gaps[weak]=2.99f;
+    if (weak==3) m.gaps[0]=std::numeric_limits<float>::quiet_NaN();
+    Decoder dec(m,true,true);
+    dec.feed(Tokens{10,20,30});
+    uint32_t anchor=40;
+    auto sample=[&](uint32_t r,uint32_t) { return dec.winners[r]; };
+    assert(!dec.round(anchor,4,sample,[](uint32_t){return false;}));
+    bool extend=weak<0;
+    assert(dec.gate_trials==1 && dec.gate_drafts==extend && dec.gate_accepted==extend);
+    assert(m.waits==1u+extend && m.predictions==3u+extend);
+    assert(m.mtp_pos==3 && m.pos==7u+extend && dec.pending==4u+extend);
+    assert(anchor==44u+extend);
+    dec.propose(anchor,3);
+    assert(m.mtp_pos==m.pos && m.predictions==3 && dec.gate_trials==1);
+  }
+  for (auto override : {"1","2","3","4"}) {
+    setenv("DANKATTN_MTP_DEPTH",override,1);
+    Model m;
+    Decoder dec(m,true);
+    assert(!dec.fourth_margin);
+  }
+  unsetenv("DANKATTN_MTP_DEPTH");
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+}
+
 static void test_prefix() {
   // Verify every layer offset, including the last layer on bank wrap.
   for (uint32_t stride : {1u,3u,N_GDP}) {
@@ -243,6 +305,11 @@ static void test_prefix() {
 }
 
 static void test_policy() {
+  DepthPolicy gated;
+  gated.observe(100,1,4,4,5.);
+  assert(gated.rate(3,1)==1. && gated.overall[3].n==1 && !gated.overall[4].n);
+  gated.observe(100,1,3,3,4.);
+  assert(gated.fourth_yield==0.5 && gated.rate(3,1)==1.);
   DepthPolicy p;
   p.enabled=true;
   p.depth=2;
@@ -374,6 +441,8 @@ static void test_controls() {
 int main() {
   unsetenv("DANKATTN_NC_ADAPTIVE");
   unsetenv("DANKATTN_NC_CONSTRAINED");
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+  nemochonk::test_margin();
   nemochonk::test_prefix();
   nemochonk::test_policy();
   nemochonk::test_controls();

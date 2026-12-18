@@ -114,3 +114,55 @@ kernel void nc_argmax_logits_final(device const NcWinner* partials [[buffer(0)]]
   NcWinner v = nc_group_best(partials[row * NC_LOGIT_PARTS + tid], tmp, tid);
   if (!tid) tokens[row] = v.token;
 }
+
+kernel void nc_bf16_verify_five(device const float4* x [[buffer(0)]],
+                           device const uint4* w [[buffer(1)]],
+                           device float* y [[buffer(2)]],
+                           constant NcBf16Args& a [[buffer(3)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+  nc_bf16_tile<5>(x, w, y, a, 0, tg.x * 4 + sg, lane);
+}
+
+// Keep the two best scores in each 16-token tile. A second candidate
+// from the winning SIMD group must still be eligible for runner-up.
+kernel void nc_bf16_lmhead_pair(device const float4* x [[buffer(0)]],
+                                device const uint4* w [[buffer(1)]],
+                                device NcPair* partials [[buffer(2)]],
+                                constant NcBf16Args& a [[buffer(3)]],
+                                uint group [[threadgroup_position_in_grid]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcPair tmp[4];
+  NcPair best{{0, 0xffffffffu}, 0};
+  for (uint j = 0; j < 4; ++j) {
+    const uint n = group * 16 + sg * 4 + j;
+    const float s = nc_bf16_tile<1>(x, w, nullptr, a, 0, n, lane);
+    if (!lane) best = nc_merge_pair(best, {nc_candidate(as_type<uint>(s), n), 0});
+  }
+  if (!lane) tmp[sg] = best;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane)
+    partials[group] = nc_merge_pair(nc_merge_pair(tmp[0], tmp[1]), nc_merge_pair(tmp[2], tmp[3]));
+}
+
+kernel void nc_pair_final(device const NcPair* partials [[buffer(0)]],
+                          device uint* token [[buffer(1)]],
+                          device float* margin [[buffer(2)]],
+                          ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcPair tmp[256];
+  NcPair v = partials[tid];
+  for (uint i = tid + 256; i < NC_LM_PARTS; i += 256) v = nc_merge_pair(v, partials[i]);
+  tmp[tid] = v;
+  for (uint step = 128; step; step >>= 1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < step) tmp[tid] = nc_merge_pair(tmp[tid], tmp[tid + step]);
+  }
+  if (!tid) {
+    const float a = as_type<float>(nc_score_bits(tmp[0].first.key));
+    const float b = as_type<float>(nc_score_bits(tmp[0].second));
+    *token = tmp[0].first.token;
+    *margin = isfinite(a) && isfinite(b) ? a - b : 0.0f;
+  }
+}

@@ -75,7 +75,7 @@ struct Model::Impl {
   // Fixed kernels share one index for the PSO and profiler name.
 #define NC_KERNELS(X) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
-  X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(dsa_decode) X(dsa_merge) \
+  X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_merge) \
   X(dsa_prefill) X(embed_repeat) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
@@ -85,7 +85,7 @@ struct Model::Impl {
   X(moe_router_top10_single) \
   X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
-  X(mxfp8_mm) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
+  X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
@@ -232,7 +232,7 @@ struct Model::Impl {
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only=false);
   void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
-  void nc_argmax_vocab(Arg token);
+  void nc_argmax_vocab(Arg token, const Raw* margin);
 };
 
 // The stock WBITS=16 unpack reads half fragments. Load two BF16 quartets
@@ -310,7 +310,9 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   const bool fp32 = bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
   if (bits == 16 && M <= MAXM) {
     if (packed || n%4 || k%256) mtl::die("invalid BF16 decode layout");
-    run(M == 1 ? nc_bf16_mm : nc_bf16_verify,grid(n/4,(M+3)/4),128,
+    // Four drafts plus the anchor can share one load of each weight.
+    const auto kernel = M == 1 ? nc_bf16_mm : M == 5 ? nc_bf16_verify_five : nc_bf16_verify;
+    run(kernel,grid(n/4,M == 5 ? 1 : (M+3)/4),128,
         {input,w.data,y},NcBf16Args{n,k,M,fp32},3,order);
     return;
   }
@@ -326,7 +328,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     if (M == 1)
       run(nc_mxfp8_mm_m1,grid(n/8),64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     else
-      run(nc_mxfp8_mm,grid(n/16,(M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
+      run(M == 5 ? nc_mxfp8_mm_five : nc_mxfp8_mm,grid(n/16,M == 5 ? 1 : (M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     return;
   }
   if (grouped && M == 1) {
@@ -701,7 +703,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   if (greedy) {
     static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
     static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
-    auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcWinner));
+    auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
     run(nc_argmax_logits,grid(NC_LOGIT_PARTS,M),256,{m.logits,part});
     run(nc_argmax_logits_final,grid(M),256,{part,greedy});
   }
@@ -729,14 +731,19 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
   run(nc_mtp_out_norm,grid(M),256,{r,raw("mtp.out_norm",D),routed,shared,out});
 }
 
-void Model::Impl::nc_argmax_vocab(Arg token) {
+void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin) {
   static_assert(D % 256 == 0);
   static_assert(VOCAB == NC_LM_PARTS*16 && sizeof(NcWinner) == 8);
   // Keep M intact for the next depth's hidden-row offset.
   Raw last{tmp("draft_hidden"),size_t(M-1)*D*4,D*4};
   auto& w=weight("output.weight",size_t(VOCAB)*D,16);
   if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
-  auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcWinner));
+  auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
+  if (margin) {
+    run(nc_bf16_lmhead_pair,grid(NC_LM_PARTS),128,{last,w.data,part},NcBf16Args{VOCAB,D,1,1},3);
+    run(nc_pair_final,grid(1),256,{part,token,*margin});
+    return;
+  }
   run(nc_bf16_lmhead_argmax,grid(NC_LM_PARTS),128,{last,w.data,part},NcBf16Args{VOCAB,D,1,1},3);
   run(nc_argmax_final,grid(1),256,{part,token});
 }
@@ -921,7 +928,7 @@ Rows Model::step_greedy(Rows ids, bool prefill) {
     return Rows((const uint32_t*)tokens.contents,ids.size());
   }
 }
-Tokens Model::draft_multi(Rows ids, uint32_t depth) {
+Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
   validate(ids,cap-mtp_pos,depth ? MAXM : PFM);
   if (!has_mtp || depth > MAX_MTP_DEPTH || (depth && depth-1 > cap-mtp_pos-ids.size()))
     mtl::die("invalid MTP step");
@@ -932,10 +939,29 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth) {
     p.begin(uint32_t(ids.size()));
     p.mtp(input,p.tmp("hidden"),mtp_pos,depth==0);
     mtp_pos+=p.M;  // Only the shifted target prefix survives verification.
-    auto tokens=p.tmp("draft_tokens",MAX_MTP_DEPTH*sizeof(uint32_t));
+    static_assert(MAX_MTP_DEPTH == 4 && MTP_DEPTH == 3);
+    const bool gated=depth==4 && fourth_margin>0;
+    constexpr size_t offset=MAX_MTP_DEPTH*sizeof(uint32_t);
+    auto tokens=p.tmp("draft_tokens",offset+MTP_DEPTH*sizeof(float));
     for (uint32_t i=0;i<depth;++i) {
       Raw token{tokens,i*sizeof(uint32_t),sizeof(uint32_t)};
-      p.nc_argmax_vocab(token);
+      const bool measure=gated && i<MTP_DEPTH;
+      Raw gap{tokens,offset+i*sizeof(float),sizeof(float)};
+      p.nc_argmax_vocab(token,measure ? &gap : nullptr);
+      if (measure && i+1==MTP_DEPTH) {
+        // The shifted cache ends at mtp_pos. Only the speculative rows
+        // and normalized third draft are needed to resume in a new batch.
+        p.end();
+        float margins[MTP_DEPTH];
+        memcpy(margins,(const char*)tokens.contents+offset,sizeof(margins));
+        for (float gap_value : margins) {
+          if (!(gap_value>=fourth_margin) || !std::isfinite(gap_value)) {
+            auto first=(const uint32_t*)tokens.contents;
+            return Tokens(first,first+MTP_DEPTH);
+          }
+        }
+        p.begin(1);
+      }
       if (i+1 == depth) break;
       // Read the last normalized row before the next depth reuses draft_hidden.
       Raw last{p.tmp("draft_hidden"),size_t(p.M-1)*D*4,D*4};

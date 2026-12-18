@@ -40,7 +40,7 @@ struct Model {
   // One token per target row, valid until the next greedy step.
   Rows step_greedy(Rows ids, bool prefill = false);
   // Depth zero advances the shifted prefix without projecting logits.
-  Tokens draft_multi(Rows shifted, uint32_t depth);
+  Tokens draft_multi(Rows shifted, uint32_t depth, float fourth_margin = 0);
   const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }
 };
 } // namespace nemochonk

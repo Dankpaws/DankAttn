@@ -96,6 +96,10 @@ for depth in 1 2 3 4; do
 done
 (
   unset DANKATTN_MTP_DEPTH
+  DANKATTN_NC_ADAPTIVE=0 DANKATTN_NC_FOURTH_MARGIN=3 "$BIN" "$PACK" spec "$work/chat_primes.json" 32 >"$work/gated" 2>"$work/gated.log"
+  cat "$work/gated.log"
+  grep -Eq "^fourth margin 3 eligible [1-9][0-9]* drafted [1-9]" "$work/gated.log"
+  cmp "$work/gen" "$work/gated"
   DANKATTN_NC_ADAPTIVE=1 DANKATTN_NC_PREFIX=1 "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/adaptive" 2>"$work/adaptive.log"
   cat "$work/adaptive.log"
   grep -Eq "^policy adaptive .*prefix selections [1-9]" "$work/adaptive.log"
@@ -104,7 +108,7 @@ done
   cmp "$work/code.gen" "$work/replay"
 )
 DANKATTN_NC_PREFIX=1 "$BIN" "$PACK" prefixcheck "$work/chat_primes.json"
-DANKATTN_NC_PREFIX=1 "$PY" nemochonk/check_spec.py "$BIN" "$PACK" "$work/chat_primes.json" "$work/gen"
+DANKATTN_NC_FOURTH_MARGIN=3 DANKATTN_NC_PREFIX=1 "$PY" nemochonk/check_spec.py "$BIN" "$PACK" "$work/chat_primes.json" "$work/gen"
 DANKATTN_NC_CONSTRAINED=1 sh "$SERVE" start
 sh "$SERVE" smoke
 "$PY" - "$NEMOCHONK_PORT" <<'PY'

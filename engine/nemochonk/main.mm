@@ -200,6 +200,9 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
             dec.by_depth[2], dec.by_depth[3], dec.by_depth[4], dec.policy.lookup_accepted,
             dec.prefix_selections, dec.replays, dec.draft_ms, dec.verify_ms, dec.replay_ms);
   }
+  if (dec.fourth_margin > 0)
+    fprintf(stderr,"fourth margin %.4g eligible %u drafted %u accepted %u\n",
+            dec.fourth_margin,dec.gate_trials,dec.gate_drafts,dec.gate_accepted);
   for (auto& [op,ms] : m.timings) fprintf(stderr,"%30s %.4f ms\n",op.c_str(),ms);
   return 0;
 }

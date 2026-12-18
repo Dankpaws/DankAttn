@@ -2,6 +2,7 @@
 #include "config.h"
 #include "../lookup.h"
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 
 namespace nemochonk {
@@ -9,6 +10,14 @@ namespace nemochonk {
 inline bool nc_opt_in(const char* key) {
   const char* s = std::getenv(key);
   return s && std::string_view(s) == "1";
+}
+
+inline float nc_fourth_margin() {
+  const char* s = std::getenv("DANKATTN_NC_FOURTH_MARGIN");
+  if (!s) return 0;
+  char* end = nullptr;
+  float gap = std::strtof(s, &end);
+  return !*end && std::isfinite(gap) && gap > 0 ? gap : 0;
 }
 
 // Request-local feedback. Depth zero includes the cache-only shifted MTP
@@ -19,6 +28,7 @@ struct DepthPolicy {
   uint32_t mtp_rounds = 0, ar_rounds = 0, lookup_accepted = 0;
   uint32_t reached[MAX_MTP_DEPTH]{};
   double conditional[MAX_MTP_DEPTH]{};
+  double fourth_yield = 0;
 
   struct Cost {
     uint32_t n = 0;
@@ -46,6 +56,7 @@ struct DepthPolicy {
     for (auto& c : overall) c = {};
     for (auto& bucket : matches) for (auto& s : bucket) s = {};
     turns = streak = 0;
+    fourth_yield = 0;
   }
 
   double rate(uint32_t d, uint32_t pending) const {
@@ -56,6 +67,7 @@ struct DepthPolicy {
       survival *= conditional[i];
       rows += survival;
     }
+    if (d == MTP_DEPTH) rows += fourth_yield;
     return ms > 0 ? rows / ms : 0;
   }
 
@@ -93,8 +105,13 @@ struct DepthPolicy {
   void observe(uint32_t pos, uint32_t pending, uint32_t d, uint32_t accepted, double ms) {
     prepare(pos);
     if (pending > MAXM) return; // first catch-up after a large prefill
+    // A gated extension belongs to the depth-3 action. Charge it the
+    // observed cost and credit a bonus only when the fourth token survived.
+    if (d == MAX_MTP_DEPTH) d = MTP_DEPTH;
     costs[pending > 1][d].add(ms);
     overall[d].add(ms);
+    if (d == MTP_DEPTH)
+      fourth_yield += (double(accepted > MTP_DEPTH) - fourth_yield) / std::min(overall[d].n, 8u);
     // Only the first mismatch supplies negative evidence.
     for (uint32_t i = 0; i < d && i <= accepted; ++i)
       conditional[i] += (double(i < accepted) - conditional[i]) / std::min(++reached[i], 16u);

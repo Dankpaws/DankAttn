@@ -12,6 +12,8 @@ using NcUint = std::uint32_t;
 #endif
 
 // Buffer order below. Launch exact grids. TG sizes are fixed across M.
+// nc_bf16_verify_five and nc_mxfp8_mm_five use the respective verify
+// layouts below with M=5 and exactly one threadgroup along the row axis.
 // nc_bf16_mm (M=1) or nc_bf16_verify (M>1), K divisible by 256.
 // (x, w:bf16, y, args) (N/4,ceil(M/4)) groups of 128.
 // x is already rounded to BF16. fp32 keeps the accumulator without a BF16 store rounding.
@@ -89,6 +91,17 @@ static inline NcWinner nc_candidate(NcUint bits, NcUint token) {
 }
 static inline NcWinner nc_best(NcWinner a, NcWinner b) {
   return b.key > a.key || (b.key == a.key && b.token < a.token) ? b : a;
+}
+
+// Disjoint partitions. Equal maxima give a zero margin, even across tiles.
+struct NcPair { NcWinner first; NcUint second; };
+static inline NcPair nc_merge_pair(NcPair a, NcPair b) {
+  NcUint loser = a.first.key < b.first.key ? a.first.key : b.first.key;
+  NcUint second = a.second > b.second ? a.second : b.second;
+  return {nc_best(a.first,b.first), loser > second ? loser : second};
+}
+static inline NcUint nc_score_bits(NcUint key) {
+  return key & 0x80000000u ? key ^ 0x80000000u : ~key;
 }
 
 // nc_mxfp4_moe_single(w, scales, frag, y, slots, args) M=1 direct (N/32,10) groups of 128.

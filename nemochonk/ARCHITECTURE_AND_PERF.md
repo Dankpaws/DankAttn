@@ -105,6 +105,21 @@ Lookup uses a fixed depth-3 availability threshold and tracks its own yield
 and time by match-length bucket and proposed span. The CLI reports the
 actual depth histogram, lookup acceptance, prefix selections and replays.
 
+Set `DANKATTN_NC_FOURTH_MARGIN=3` to try a fourth MTP draft when all three
+initial drafts have a top-1 minus top-2 logit gap of at least 3. The gap is
+measured before sampling or masks. It is a heuristic, not a probability.
+The MTP projection reduces both candidates on the GPU. The host checks
+all three gaps together before scheduling the extra pass. Verification
+still uses the target model. Five-row BF16 and MXFP8 projections use a
+dedicated tile even when the gate is off.
+
+Any finite positive threshold enables the gate. It defaults off. A valid
+explicit `DANKATTN_MTP_DEPTH` overrides it. Lookup rounds, short tails
+and adaptive choices below depth 3 skip the gate. Adaptive scoring charges
+the extra time to depth 3 and credits each accepted fourth draft. The CLI
+reports eligible rounds, fourth drafts attempted and fourth drafts accepted.
+Compare decode wall time as well as acceptance when tuning the threshold.
+
 `DANKATTN_NC_CONSTRAINED=1` opts masked requests into speculation when the
 request enables it. A disallowed first draft reduces verification to the
 anchor. Each target sample consumes its own mask, including after an accepted

@@ -7,6 +7,8 @@ struct Decoder {
   Rows winners;
   uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
   DepthPolicy policy;
+  float fourth_margin = 0;
+  uint32_t gate_trials = 0, gate_drafts = 0, gate_accepted = 0;
   uint32_t by_depth[MAX_MTP_DEPTH+1]{}, prefix_selections = 0, replays = 0;
   double draft_ms = 0, verify_ms = 0, replay_ms = 0;
   uint32_t match = 0;
@@ -20,18 +22,21 @@ struct Decoder {
       const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
       if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
         mtp_depth = uint32_t(depth[0] - '0');
-      else policy.enabled = nc_opt_in("DANKATTN_NC_ADAPTIVE");
+      else {
+        policy.enabled = nc_opt_in("DANKATTN_NC_ADAPTIVE");
+        fourth_margin = nc_fourth_margin();
+      }
       if (!policy.enabled) policy.depth = mtp_depth;
     }
     m.reset();
   }
 
-  Tokens catch_up(uint32_t anchor, uint32_t depth) {
+  Tokens catch_up(uint32_t anchor, uint32_t depth, float margin = 0) {
     if (!pending || !speculate || !m.has_mtp) return {};
     Tokens shifted(history.end() - pending + 1, history.end());
     shifted.push_back(anchor);
     pending = 0;
-    return m.draft_multi(shifted, depth);
+    return m.draft_multi(shifted, depth, margin);
   }
 
   // Also used for forced spans. Leave the final chunk's logits available.
@@ -84,7 +89,14 @@ struct Decoder {
     }
     auto depth = policy.enabled && room ? policy.choose(m.pos, pending) : mtp_depth;
     clipped = room < depth;
-    auto drafts = catch_up(anchor, std::min(room, depth));
+    // Never extend a clipped round, a lookup, an AR probe or an explicit depth.
+    const bool gate = fourth_margin > 0 && depth == MTP_DEPTH && room >= MAX_MTP_DEPTH;
+    auto drafts = gate ? catch_up(anchor, MAX_MTP_DEPTH, fourth_margin)
+                       : catch_up(anchor, std::min(room, depth));
+    if (gate) {
+      ++gate_trials;
+      gate_drafts += drafts.size() == MAX_MTP_DEPTH;
+    }
     v.insert(v.end(), drafts.begin(), drafts.end());
     return v;
   }
@@ -152,6 +164,7 @@ struct Decoder {
     verify_ms += verify;
     if (keep < v.size()) replay_ms += recovery;
     if (match) policy.lookup_accepted += keep-1;
+    else if (fourth_margin > 0 && keep == MAX_MTP_DEPTH+1) ++gate_accepted;
     if (policy.enabled && !stop && !interrupted && !clipped && limit && shifted <= MAXM) {
       const double ms = draft + verify + recovery;
       if (match) policy.observe_lookup(match, span, keep-1, ms);
