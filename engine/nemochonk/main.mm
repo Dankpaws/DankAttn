@@ -122,24 +122,44 @@ static int check(Model& m, Tokens ids, bool pf) {
 static int resume_check(Model& m) {
   Tokens ids(8192);
   for (size_t i=0; i<ids.size(); ++i) ids[i]=1000+i;
-  Tokens suffix{1111,2222,3333}, reference_drafts;
-  std::vector<float> reference;
+  const size_t slots = m.prompt_slots();
+  if (!slots) mtl::die("resumecheck requires DANKATTN_NC_RESUME=1 and wired headroom");
   for (bool spec : {false,true}) for (size_t n : {16,17,2048,2049,8192}) {
     auto prefix = Rows(ids).first(n);
-    auto check = [&](Decoder& d, bool resumed) {
-      d.feed(suffix);
-      if (m.pos!=n+suffix.size() || d.history.size()!=m.pos) mtl::die("bad resume position");
-      auto end = m.row(suffix.size());
-      if (!resumed) reference.assign(m.row(0),end);
-      else if (memcmp(reference.data(),m.row(0),reference.size()*sizeof(float)))
-        mtl::die("resume logit mismatch");
-      auto drafts = d.catch_up(1234,3);
-      if (!resumed) reference_drafts = drafts;
-      else if (drafts!=reference_drafts) mtl::die("resume draft mismatch");
+    struct Turn {
+      size_t parent;
+      Tokens suffix;
+      std::vector<float> logits;
+      Tokens drafts;
     };
-    Decoder ref(m,spec);
-    ref.feed(prefix);
-    check(ref,false);
+    // Parent zero is the root. Return to the abandoned branch after S2:
+    // even though its tokens match again, S1's KV rows have been overwritten.
+    std::vector<Turn> turns;
+    turns.push_back({0,{1111,2222,3333},{},{}});
+    if (slots>1) {
+      turns.push_back({0,{4444,5555,6666},{},{}});
+      turns.push_back({0,{1111,2222,3333,7777},{},{}});
+      if (n==17) {
+        for (size_t i=0; i<slots; ++i)
+          turns.push_back({turns.size(),{uint32_t(8000+i)},{},{}});
+        // Branch from the penultimate turn after eviction, then from the root.
+        if (slots>=3) turns.push_back({turns.size()-1,{9000},{},{}});
+        turns.push_back({0,{9999},{},{}});
+      }
+    }
+    // Build uninterrupted references before starting the shared KV lineage.
+    std::vector<Tokens> prompts{Tokens(prefix.begin(),prefix.end())};
+    for (auto& turn : turns) {
+      Decoder ref(m,spec);
+      ref.feed(prefix);
+      std::vector<size_t> path;
+      for (size_t i=turn.parent; i; i=turns[i-1].parent) path.push_back(i);
+      for (auto i=path.rbegin(); i!=path.rend(); ++i) ref.feed(turns[*i-1].suffix);
+      ref.feed(turn.suffix);
+      prompts.push_back(ref.history);
+      turn.logits.assign(m.row(0),m.row(turn.suffix.size()));
+      turn.drafts = ref.catch_up(1234,3);
+    }
     Decoder trial(m,spec);
     trial.feed(prefix);
     m.save_prompt(prefix,trial.pending,spec);
@@ -148,12 +168,22 @@ static int resume_check(Model& m) {
     for (int i=0; i<6; ++i)
       trial.round(anchor,4,[&](uint32_t,uint32_t){ return 55556u+i; },
                   [](uint32_t){ return false; });
-    Tokens next(prefix.begin(),prefix.end());
-    next.insert(next.end(),suffix.begin(),suffix.end());
-    Decoder restored(m,spec,false,next);
-    if (m.pos!=n || !std::equal(prefix.begin(),prefix.end(),restored.history.begin(),
-                                restored.history.end())) mtl::die("resume miss");
-    check(restored,true);
+    for (size_t i=0; i<turns.size(); ++i) {
+      auto& turn = turns[i];
+      auto& next = prompts[i+1];
+      Decoder restored(m,spec,false,next);
+      if (m.pos!=prompts[turn.parent].size() || restored.history!=prompts[turn.parent])
+        mtl::die("wrong resume boundary");
+      restored.feed(turn.suffix);
+      if (m.pos!=next.size() || restored.history!=next) mtl::die("bad resume position");
+      m.save_prompt(next,restored.pending,spec);
+      if (memcmp(turn.logits.data(),m.row(0),turn.logits.size()*sizeof(float)))
+        mtl::die("resume logit mismatch");
+      if (restored.catch_up(1234,3)!=turn.drafts) mtl::die("resume draft mismatch");
+    }
+    Tokens cold{42,43};
+    Decoder mismatch(m,spec,false,cold);
+    if (m.pos || m.resume_prompt(prompts.back(),spec)) mtl::die("stale resume after miss");
     printf("resumecheck n=%zu spec=%d PASS\n",n,spec);
   }
   return 0;

@@ -15,11 +15,13 @@
 namespace mtl { [[noreturn]] void die(const char*) { std::abort(); } }
 
 namespace dankattn {
+#include "decoder_env.inc"
 struct GpuSampler {};
 namespace sched {
 using Req = proto::Request;
 struct Inbox {
-  void forget(uint32_t) { assert(false); }
+  bool expect_error=false;
+  void forget(uint32_t) { assert(expect_error); expect_error=false; }
   struct Ctrl { bool jump; std::vector<uint32_t> ids; };
   std::vector<Ctrl> controls;
   size_t consumed=0;
@@ -76,15 +78,17 @@ struct Model {
   Model* impl=this;
   string images(Rows, const std::vector<dankattn::proto::VisImg>&, const std::atomic<bool>* = nullptr);
   Tokens hidden_ids, shifted;
-  struct {
+  struct Prompt {
     Tokens ids, data;
     uint32_t pending=0, mtp_pos=0;
     bool speculative=false;
-  } prompt;
+  };
+  std::vector<Prompt> prompts;
+  size_t prompt_slots() const;
   void discard_prompt();
   void save_prompt(Rows, uint32_t, bool);
   uint32_t resume_prompt(Rows, bool);
-  void copy_prompt(bool restore) {
+  void copy_prompt(Prompt& prompt, bool restore) {
     // Stand in for GPU hidden rows and the visible part of the draft cache.
     if (restore) {
       hidden_ids=prompt.data;
@@ -101,11 +105,22 @@ struct Model {
   void save();
   void restore();
   bool select_prefix(uint32_t keep);
+  // A rolling prefix hash stands in for shared target KV in resume_check.
+  Tokens hashes;
+  std::vector<float> scores;
+  const float* row(size_t r) const { return scores.data()+r; }
   void step(Rows ids, bool logits=true, bool prefill=false) {
     assert(!ids.empty() && ids.size() <= (logits ? MAXM : PFM));
     assert(pos+ids.size() <= cap);
     prefixes=!prefill && banks>2 && read_base!=write_base && ids.size()<=NC_GDP_PREFIXES+1
              ? uint32_t(ids.size()-1) : 0;
+    if (!hashes.empty()) {
+      scores.resize(ids.size());
+      for (size_t i=0; i<ids.size(); ++i) {
+        hashes[pos+i+1]=hashes[pos+i]*31+ids[i];
+        scores[i]=std::bit_cast<float>(hashes[pos+i+1]);
+      }
+    }
     hidden_ids.assign(ids.begin(),ids.end());
     read_base=write_base;
     if (!logits && !prefill) ++replays; // replay after rollback
@@ -155,6 +170,8 @@ struct Model {
       shifted.push_back(input[i]);
     }
     next=input[M-1]+1;
+    if (!hashes.empty() && !cache_only)
+      for (auto t : shifted) next=(next*31+t)%(VOCAB-MAX_MTP_DEPTH);
     last_rows=M;
   }
   void mtp(Raw ids, Raw h, uint32_t start) {
@@ -292,7 +309,7 @@ static void test_suffix_lookup() {
 
 static void test_suffix_resume() {
   Model m;
-  m.prompt.data.resize(1);
+  m.prompts.resize(1);
   Tokens prompt;
   for (uint32_t t=10;t<=33;++t) prompt.push_back(t);
   Decoder initial(m,true);
@@ -559,35 +576,106 @@ static void test_resume() {
   run(0);
   q.ids.push_back(52);
   run(0); // disabled
-  m.prompt.data.resize(1);
-  q.ids.assign(PFM+MAXM,100);
+  setenv("DANKATTN_NC_RESUME","0",1);
+  assert(prompt_slot_count(0,1)==0);
+  setenv("DANKATTN_NC_RESUME","1",1);
+  unsetenv("DANKATTN_NC_RESUME_SLOTS");
+  assert(prompt_slot_count(WIRED_LIMIT-300,100)==3);
+  assert(prompt_slot_count(WIRED_LIMIT-299,100)==0);
+  for (int count=-1; count<=5; ++count) {
+    setenv("DANKATTN_NC_RESUME_SLOTS",std::to_string(count).c_str(),1);
+    assert(prompt_slot_count(0,1)==size_t(std::clamp(count,1,4)));
+  }
+  unsetenv("DANKATTN_NC_RESUME_SLOTS");
+  unsetenv("DANKATTN_NC_RESUME");
+
+  auto boundaries = [&] {
+    Tokens sizes;
+    for (auto& p : m.prompts) if (!p.ids.empty()) sizes.push_back(p.ids.size());
+    return sizes;
+  };
+  for (size_t slots=1; slots<=4; ++slots) {
+    m.prompts.resize(slots);
+    m.cap=8256;
+    m.hashes.resize(m.cap+1);
+    m.chain=true;
+    assert(resume_check(m)==0);
+    m.chain=false;
+    m.hashes.clear();
+    for (bool spec : {false,true}) {
+      q.flags=spec;
+      q.ids.assign(PFM+MAXM,100);
+      const uint32_t root=q.ids.size();
+      run(0);
+      run(0); // identical root needs fresh logits
+      for (uint32_t i=0; i<5; ++i) {
+        q.ids.push_back(101+i);
+        run(root+i);
+        Tokens expected;
+        if (slots>1) expected.push_back(root);
+        const size_t recent=std::min<size_t>(i+1, slots==1 ? 1 : slots-1);
+        for (size_t k=0; k<recent; ++k) expected.push_back(root+i+2-recent+k);
+        assert(boundaries()==expected);
+      }
+      run(slots==1 ? 0 : slots==2 ? root : root+4); // retry from ancestor
+      q.ids.resize(root+1);
+      q.ids.back()=200;
+      run(slots==1 ? 0 : root);
+      q.ids.back()=101;
+      q.ids.push_back(102);
+      run(slots==1 ? 0 : root); // abandoned branch
+      q.ids[0]=90;
+      run(0);
+      assert(boundaries()==Tokens{root+2});
+      q.flags=!spec;
+      q.ids.push_back(103);
+      run(0);
+      assert(boundaries()==Tokens{root+3});
+      m.discard_prompt();
+    }
+  }
+  m.prompts.resize(3);
+  q.flags=1;
+  q.ids={50,51};
+  Decoder initial(m,true);
+  initial.feed(q.ids);
+  m.save_prompt(q.ids,initial.pending,true);
+  m.prompts[0].data.clear();
+  m.save_prompt(q.ids,initial.pending,true);
+  assert(boundaries()==Tokens{2} && m.prompts[0].data==q.ids);
+  q.ids.push_back(52);
+  run(2);
+  m.prompts[1].mtp_pos++; // inconsistent shifted state must fall back
+  q.ids.push_back(53);
+  run(2);
+  assert(boundaries()==Tokens({2,4}));
+  in.expect_error=true;
+  q.force={VOCAB};
+  request(m,in,q,sampler);
+  assert(!in.expect_error && boundaries().empty());
+  q.force.clear();
   run(0);
-  q.ids.push_back(101);
-  run(PFM+MAXM);
-  q.ids.push_back(102);
-  run(PFM+MAXM+1);
-  run(0); // identical retry
-  q.ids[0]=90;
-  q.ids.push_back(103);
-  run(0); // branch
-  q.flags=0;
-  q.ids.push_back(104);
-  run(0); // mode change
-  m.cancel=&q.cancel;
-  q.ids.push_back(105);
-  run(PFM+MAXM+4);
-  assert(q.cancel && m.prompt.ids.empty());
-  q.cancel=false;
-  m.cancel=nullptr;
-  q.ids.push_back(106);
-  run(0);
+  q.ids.push_back(54);
+  run(4);
+  for (bool prefill : {false,true}) {
+    m.cancel=&q.cancel;
+    m.cancel_prefill=prefill;
+    q.ids.push_back(14);
+    run(q.ids.size()-1);
+    assert(q.cancel && boundaries().empty());
+    q.cancel=false;
+    m.cancel=nullptr;
+    run(0);
+    q.ids.push_back(15);
+    run(q.ids.size()-1);
+  }
   m.vision=std::make_shared<NcVision>();
   proto::VisImg image{1,2,2,uint32_t(q.ids.size())};
   image.pixels.resize(4*768);
   q.imgs={image};
   q.ids.insert(q.ids.end(),{IMG,IMG_END});
   run(0);
-  assert(m.prompt.ids.empty());
+  assert(boundaries().empty());
 }
 
 static void test_controls() {

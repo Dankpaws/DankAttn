@@ -43,8 +43,9 @@ struct Model::Impl {
     std::vector<unsigned char> data;
     uint32_t pending = 0, mtp_pos = 0;
     bool speculative = false;
-  } prompt;
-  void copy_prompt(bool restore);
+  };
+  std::vector<Prompt> prompts; // Increasing boundary positions, then empty slots.
+  void copy_prompt(Prompt& prompt, bool restore);
   uint32_t layers = 0, M = 0, saved_pos = 0, saved_mtp = 0;
   // Each GDP bank holds ng layers. Every dispatch overwrites its
   // entire destination, so only the initial bank needs clearing.
@@ -886,6 +887,14 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   vision=nc_vision_load(m.C,dir);
 }
 
+static size_t prompt_slot_count(size_t total, size_t per_slot) {
+  if (!dankattn::env_b_alias("DANKATTN_NC_RESUME",nullptr,false)) return 0;
+  size_t slots = std::clamp(dankattn::env_i_alias("DANKATTN_NC_RESUME_SLOTS",nullptr,3),1,4);
+  if (total + slots*per_slot <= WIRED_LIMIT) return slots;
+  fprintf(stderr,"nemochonk prompt checkpoints exceed wired budget, disabled\n");
+  return 0;
+}
+
 Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   if (!m.cap || m.cap>MAX_CTX) mtl::die("context out of range");
   size_t bytes=0;
@@ -907,16 +916,13 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
       fprintf(stderr,"nemochonk GDP prefixes exceed wired budget, using replay\n");
     }
   }
-  size_t snapshot = 0;
-  if (dankattn::env_b_alias("DANKATTN_NC_RESUME",nullptr,false)) {
-    const size_t need = state_bytes + conv_bytes + MAXM*D*sizeof(float);
-    if (total + need + size_t(m.cap)*4 <= WIRED_LIMIT) {
-      snapshot = need;
-      total += need + size_t(m.cap)*4;
-    } else fprintf(stderr,"nemochonk prompt checkpoint exceeds wired budget, disabled\n");
-  }
+  const size_t snapshot = state_bytes + conv_bytes + MAXM*D*sizeof(float);
+  const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
+  const size_t slots = prompt_slot_count(total,per_slot);
+  total += slots*per_slot;
   mtl::check_wired_limit(total,m.C.dev);
-  if (snapshot) {
+  prompts.resize(slots);
+  for (auto& prompt : prompts) {
     prompt.data.resize(snapshot);
     prompt.ids.reserve(m.cap);
   }
@@ -963,7 +969,7 @@ Model::~Model() { gpu.wait_copies(); }
 // Speculative verification rotates the GDP banks. Copy the active bank
 // out of that rotation, and restore into bank zero. KV/index writes only
 // append past the saved positions, including the shifted draft position.
-void Model::Impl::copy_prompt(bool restore) {
+void Model::Impl::copy_prompt(Prompt& prompt, bool restore) {
   m.gpu.wait_copies();
   auto* cursor = prompt.data.data();
   auto transfer = [&](Buffer buf, size_t offset, size_t bytes) {
@@ -980,32 +986,55 @@ void Model::Impl::copy_prompt(bool restore) {
     transfer(tmp("hidden"),0,prompt.pending*D*sizeof(float));
 }
 
-void Model::discard_prompt() { impl->prompt.ids.clear(); }
+size_t Model::prompt_slots() const { return impl->prompts.size(); }
+
+void Model::discard_prompt() {
+  for (auto& p : impl->prompts) p.ids.clear();
+}
 
 void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
-  auto& p = impl->prompt;
-  discard_prompt();
-  if (p.data.empty() || ids.size()!=pos || !pending || pending>MAXM ||
+  auto& slots = impl->prompts;
+  if (slots.empty()) return;
+  if (ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
       !impl->slot.image_positions.empty() ||
-      (speculative && has_mtp && mtp_pos+pending!=pos)) return;
-  p.pending = pending;
-  p.mtp_pos = mtp_pos;
-  p.speculative = speculative;
-  impl->copy_prompt(false);
-  p.ids.assign(ids.begin(),ids.end());
+      (speculative && has_mtp && mtp_pos+pending!=pos)) return discard_prompt();
+
+  // Resume left only ancestors. Reuse an equal boundary or the first free slot.
+  auto it = std::find_if(slots.begin(),slots.end(),[&](const auto& p) {
+    return p.ids.empty() || p.ids.size()==pos;
+  });
+  if (it==slots.end()) {
+    // Keep the root and recycle the oldest middle buffer without copying its data.
+    if (slots.size()>2) std::rotate(slots.begin()+1,slots.begin()+2,slots.end());
+    it = slots.end()-1;
+  }
+  it->pending = pending;
+  it->mtp_pos = mtp_pos;
+  it->speculative = speculative;
+  impl->copy_prompt(*it,false);
+  it->ids.assign(ids.begin(),ids.end());
 }
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
-  auto& p = impl->prompt;
-  // An identical retry needs fresh logits. Only extend a complete boundary.
-  if (p.ids.empty() || p.speculative!=speculative || ids.size()<=p.ids.size() ||
-      !std::equal(p.ids.begin(),p.ids.end(),ids.begin())) return 0;
-  impl->copy_prompt(true);
-  impl->read_base=impl->write_base=impl->prefixes=0;
-  pos = uint32_t(p.ids.size());
-  mtp_pos = p.mtp_pos;
-  discard_prompt();
-  return p.pending;
+  auto& slots = impl->prompts;
+  // KV/index rows are shared. Drop every skipped descendant before any new
+  // writes, including an equal-length retry (its logits must be recomputed).
+  for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
+    auto& p = *it;
+    if (p.ids.empty()) continue;
+    if (p.speculative!=speculative || p.ids.size()>=ids.size() ||
+        (speculative && has_mtp && p.mtp_pos+p.pending!=p.ids.size()) ||
+        !std::equal(p.ids.begin(),p.ids.end(),ids.begin())) {
+      p.ids.clear();
+      continue;
+    }
+    impl->copy_prompt(p,true);
+    impl->read_base=impl->write_base=impl->prefixes=0;
+    pos = uint32_t(p.ids.size());
+    mtp_pos = p.mtp_pos;
+    return p.pending;
+  }
+  return 0;
 }
 
 void Model::reset() {

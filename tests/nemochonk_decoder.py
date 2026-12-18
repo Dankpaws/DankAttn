@@ -11,10 +11,16 @@ def check_decoder(work):
     src = ROOT/"engine/nemochonk"
     request = (src/"serve.inc").read_text().split("static int serve(")[0]
     model = (src/"nemochonk.mm").read_text()
-    prompt = model[model.index("void Model::discard_prompt("):model.index("void Model::reset(")]
+    config = (src.parent/"core/config.h").read_text()
+    env = config[config.index("inline const char* env_raw_alias"):config.index("inline bool env_set_alias")]
+    (work/"decoder_env.inc").write_text(env)
+    main = (src/"main.mm").read_text()
+    check = main[main.index("static int resume_check("):].split("\n}\n", 1)[0] + "\n}\n"
+    sizing = model[model.index("static size_t prompt_slot_count("):model.index("Model::Impl::Impl(")]
+    prompt = model[model.index("size_t Model::prompt_slots("):model.index("void Model::reset(")]
     state_and_validate = model[model.index("void Model::save("):model.index("void Model::step(")]
     methods = model[model.index("Tokens Model::draft_multi("):].split("} // namespace")[0]
-    (work/"decoder_methods.inc").write_text(request + prompt + state_and_validate + methods.replace("@autoreleasepool", ""))
+    (work/"decoder_methods.inc").write_text(request + sizing + prompt + state_and_validate + methods.replace("@autoreleasepool", "") + check)
     exe = work/"decoder"
     subprocess.run([os.environ.get("CXX") or "c++", "-std=c++20", "-I", ROOT, "-I", work,
                     ROOT/"tests/nemochonk_decoder.cpp", "-o", exe], check=True)
