@@ -95,6 +95,7 @@ check_cpp() {
   return "$rc"
 }
 run_step "NemoChonk decoder" env CXX="$CXX" "$PY" tests/nemochonk_decoder.py
+run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py tests/test_nemochonk_pack_lmhead.py
 run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
 run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
 

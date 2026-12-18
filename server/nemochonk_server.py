@@ -99,7 +99,7 @@ def create_app(args):
     pack = Path(args.pack)
     tok = Tekken(pack / "tekken.json")
     quant = os.getenv("DANKATTN_NC_GDP_QUANT", "0")
-    vision = bool(check_pack(pack, verify_gdp=quant in ("1", "auto", "mxfp8"))["overlays"].get("vision"))
+    vision = bool(check_pack(pack, verify_gdp=quant in ("1", "auto", "w8", "mxfp8"))["overlays"].get("vision"))
     end = tok.special("[/THINK]")
     eng = NemoEngine([args.engine, args.pack, "serve"],
                      env=dict(os.environ, NEMOCHONK_CAP=str(args.cap), DANKATTN_CAP=str(args.cap)),

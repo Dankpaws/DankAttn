@@ -1,10 +1,11 @@
-"""Validate v1 metadata or build a draft head or GDP overlay from packed BF16 rows."""
+"""Validate NemoChonk v1 packs, repack as standalone Prime, or add optional overlays."""
 import argparse
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -14,6 +15,8 @@ DESC = struct.Struct("<64sIIII4I6Q")
 RANGES = ("off", "bytes", "soff", "sbytes", "aux_off", "aux_bytes")
 
 
+PRIME = "gdp_w8a16"
+SHARD_LIMIT = 4 << 30
 GDP = "pack-gdp-q8-00.bin"
 GDP_PREFIX = "gdp_q8."
 # bits, group size, optional exact scale slab.
@@ -91,9 +94,17 @@ def check_pack(path, *, verify_gdp=True):
     if (manifest.get("engine") != "nemochonk" or manifest.get("format_version") != 1
             or manifest.get("n_blocks") != 40 or not 1 <= manifest["n_layers_packed"] <= 40):
         raise ValueError("expected a NemoChonk v1 text pack")
+    required = manifest.get("requires", [])
+    if required not in ([], [PRIME]):
+        raise ValueError("unsupported NemoChonk pack requirements")
+    prime = PRIME in required
     files = manifest["files"]
     if not isinstance(files, list) or not files or len(set(files)) != len(files):
         raise ValueError("invalid shard list")
+    if prime and GDP in files:
+        raise ValueError("standalone GDP cannot have a GDP overlay")
+    projections = {f"b{b:02}.gdp.{suffix}": shape for b in GDP_BLOCKS
+                   if b < manifest["n_layers_packed"] for suffix, shape in GDP_SHAPES.items()} if prime else {}
     overlays = set()
     for kind in ("vision", "mtp", "mtp_lmhead", "gdp_q8"):
         name = manifest["overlays"].get(kind)
@@ -149,7 +160,17 @@ def check_pack(path, *, verify_gdp=True):
                 n = math.prod(shape)
                 bits = t["bits"]
                 width = 4 if name == HEAD else {8: 8, 16: 16, 32: 32, 41: 4, 80: 8}.get(bits)
-                if (not width or (bits == 8 and name != GDP) or t["bytes"] * 8 != n * width or "\0" in key
+                if key in projections:
+                    expected = projections.pop(key)
+                    if (shape != expected or t["experts"] != 1 or bits != 8 or t["gs"] != 64
+                            or [t.get("N"), t.get("K")] != shape or t.get("kind") != "w"
+                            or t.get("dtype") != "w8" or t.get("scale_dtype") != "f16"
+                            or t["soff"] != t["off"] + n or t["sbytes"] != n // 32
+                            or t["aux_bytes"] or t["aux_off"] or t.get("aux_dtype") is not None):
+                        raise ValueError(f"invalid standalone GDP layout for {key}")
+                elif bits == 8 and name != GDP:
+                    raise ValueError(f"unexpected W8 tensor {key}")
+                if (not width or t["bytes"] * 8 != n * width or "\0" in key
                         or key.startswith("vit.") != (name == "pack-vision-00.bin")
                         or key.startswith(GDP_PREFIX) != (name == GDP)
                         or (key == KEY) != (name == HEAD)
@@ -167,6 +188,8 @@ def check_pack(path, *, verify_gdp=True):
             spans.sort()
             if any(end > start for (_, end), (start, _) in zip(spans, spans[1:])):
                 raise ValueError(f"overlapping payloads in {name}")
+    if projections:
+        raise ValueError("incomplete standalone GDP projections")
     if GDP in files:
         index = files.index(GDP)
         provenance = manifest["provenance"]
@@ -323,6 +346,28 @@ def quantize_gdp(raw, k, fmt):
     return pack_mxfp8_codes(codes.reshape(-1, k)).tobytes(), scales.tobytes(), aux.tobytes()
 
 
+def write_gdp(source, out, src, t, fmt):
+    digest = hashlib.sha256()
+    k = t["K"]
+    with source.open("rb") as f:
+        f.seek(src["off"])
+        for row in range(0, t["N"], 256):
+            rows = min(256, t["N"] - row)
+            length = rows * k * 2
+            raw = f.read(length)
+            if len(raw) != length:
+                raise ValueError("truncated GDP source")
+            digest.update(raw)
+            payloads = quantize_gdp(raw, k, fmt)
+            for offset, count, payload in zip(RANGES[::2], RANGES[1::2], payloads, strict=True):
+                stride = t[count] // t["N"]
+                if len(payload) != rows * stride:
+                    raise ValueError("invalid GDP chunk size")
+                out.seek(t[offset] + row * stride)
+                out.write(payload)
+    return digest.hexdigest()
+
+
 def add_gdp_q8(path, fmt="w8"):
     root = Path(path)
     manifest = root / "manifest.json"
@@ -341,25 +386,7 @@ def add_gdp_q8(path, fmt="w8"):
             out.write(HEADER.pack(b"NEMOPK01", 1, len(pairs), table, size))
             for src, t in pairs:
                 source = root / m["files"][src["file"]]
-                digest = hashlib.sha256()
-                k = t["K"]
-                with source.open("rb") as f:
-                    f.seek(src["off"])
-                    for row in range(0, t["N"], 256):
-                        rows = min(256, t["N"] - row)
-                        length = rows * k * 2
-                        raw = f.read(length)
-                        if len(raw) != length:
-                            raise ValueError("truncated GDP source")
-                        digest.update(raw)
-                        payloads = quantize_gdp(raw, k, fmt)
-                        for offset, count, payload in zip(RANGES[::2], RANGES[1::2], payloads, strict=True):
-                            stride = t[count] // t["N"]
-                            if len(payload) != rows * stride:
-                                raise ValueError("invalid GDP chunk size")
-                            out.seek(t[offset] + row * stride)
-                            out.write(payload)
-                hashes[src["name"]] = digest.hexdigest()
+                hashes[src["name"]] = write_gdp(source, out, src, t, fmt)
             out.seek(table)
             for _, t in pairs:
                 out.write(DESC.pack(t["name"].encode(), t["bits"], t["gs"], 2, 1, *t["shape"],
@@ -376,16 +403,132 @@ def add_gdp_q8(path, fmt="w8"):
         publish(manifest, original, m, shard, source)
 
 
+def file_hash(path):
+    with path.open("rb") as f:
+        return sha256_range(f, 0, os.fstat(f.fileno()).st_size)
+
+
+def verify_pack(root):
+    """Check the binary tables and stream every shard through SHA-256."""
+    m = check_pack(root)
+    if PRIME not in m.get("requires", []):
+        gdp_layout(m, 0, "w8")  # Check every expected BF16 projection.
+    provenance = m["provenance"]
+    for name in m["files"]:
+        if file_hash(root / name) != provenance["pack_sha256"][name]:
+            raise ValueError(f"SHA-256 mismatch for {name}")
+    for name in ("params.json", "tekken.json"):
+        if file_hash(root / name) != provenance["source_sha256"][name]:
+            raise ValueError(f"SHA-256 mismatch for {name}")
+    return m
+
+
+def prime_shards(m):
+    # Reuse the overlay quantization layout but retain canonical names and
+    # checkpoint sources (including the three concatenated Q/K/V matrices).
+    replacements = {src["name"]: t for src, t in gdp_layout(m, 0, "w8")[0]}
+    group = []
+    end = HEADER.size
+    for src in m["tensors"]:
+        if m["files"][src["file"]] in m["overlays"].values():
+            continue
+        t = dict(src)
+        if src["name"] in replacements:
+            t.update(replacements[src["name"]], name=src["name"], source=src.get("source", src["name"]))
+        size = sum((t[key] + 15) & ~15 for key in RANGES[1::2])
+        if group and end + size + (len(group) + 1) * DESC.size > SHARD_LIMIT:
+            yield group, end
+            group = []
+            end = HEADER.size
+        for off, length in zip(RANGES[::2], RANGES[1::2]):
+            t[off] = end if t[length] else 0
+            end += (t[length] + 15) & ~15
+        group.append((src, t))
+    yield group, end
+
+
+def write_prime_shard(root, files, path, group, table):
+    with path.open("wb") as out:
+        size = table + len(group) * DESC.size
+        out.write(HEADER.pack(b"NEMOPK01", 1, len(group), table, size))
+        for src, t in group:
+            source = root / files[src["file"]]
+            if t["bits"] == 8:
+                write_gdp(source, out, src, t, "w8")
+                continue
+            with source.open("rb") as f:
+                for off, length in zip(RANGES[::2], RANGES[1::2]):
+                    remaining = src[length]
+                    if not remaining:
+                        continue
+                    f.seek(src[off])
+                    out.seek(t[off])
+                    while remaining:
+                        chunk = f.read(min(remaining, 4 << 20))
+                        if not chunk:
+                            raise ValueError("truncated source tensor")
+                        remaining -= out.write(chunk)
+        out.seek(table)
+        for _, t in group:
+            shape = t["shape"]
+            out.write(DESC.pack(t["name"].encode(), t["bits"], t["gs"], len(shape), t["experts"],
+                                *shape, *([0] * (4 - len(shape))), *(t[k] for k in RANGES)))
+
+
+def repack_prime(root, dest):
+    if os.path.lexists(dest):
+        raise ValueError("Prime destination already exists")
+    m = verify_pack(root)
+    if m.get("requires"):
+        raise ValueError("expected Day-0 BF16 pack")
+    provenance = dict(m["provenance"], pack_sha256={})
+    for key in ("mtp_lmhead", "gdp_q8"):
+        provenance.pop(key, None)
+    overlays = {k: m["overlays"].get(k) for k in ("mtp", "vision")}
+    result = dict(m, requires=[PRIME], files=[], tensors=[], provenance=provenance, overlays=overlays)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        out = Path(tmp) / "pack"
+        out.mkdir()
+        for name in ("params.json", "tekken.json", "LICENSE.md"):
+            if name != "LICENSE.md" or (root / name).exists():
+                shutil.copyfile(root / name, out / name)
+        for i, (group, table) in enumerate(prime_shards(m)):
+            name = f"pack-{i:02}.bin"
+            print("Writing", name, flush=True)
+            write_prime_shard(root, m["files"], out / name, group, table)
+            result["files"].append(name)
+            result["tensors"].extend(dict(t, file=i, sfile=i) for _, t in group)
+            provenance["pack_sha256"][name] = file_hash(out / name)
+        for name in filter(None, overlays.values()):
+            idx = len(result["files"])
+            shutil.copyfile(root / name, out / name)
+            result["files"].append(name)
+            result["tensors"].extend(dict(t, file=idx, sfile=idx) for t in m["tensors"]
+                                     if m["files"][t["file"]] == name)
+            provenance["pack_sha256"][name] = m["provenance"]["pack_sha256"][name]
+        (out / "manifest.json").write_text(json.dumps(result, indent=2) + "\n")
+        check_pack(out)
+        out.rename(dest)
+    before = sum((root / name).stat().st_size for name in m["files"])
+    after = sum((dest / name).stat().st_size for name in result["files"])
+    print(f"Prime shards: {after} bytes ({(before - after) / 2**30:.2f} GiB saved)")
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("pack", type=Path)
     actions = cli.add_mutually_exclusive_group()
+    actions.add_argument("--prime", type=Path, metavar="DEST", help="write a new standalone W8A16 pack")
     actions.add_argument("--add-gdp-q8", action="store_true")
     actions.add_argument("--add-mtp-lmhead", action="store_true")
     cli.add_argument("--format", choices=(*FORMATS, *GDP_FORMATS))
     args = cli.parse_args(argv)
     try:
-        if args.add_gdp_q8:
+        if args.prime:
+            if args.format:
+                cli.error("--prime always uses W8A16")
+            repack_prime(args.pack, args.prime)
+        elif args.add_gdp_q8:
             add_gdp_q8(args.pack, args.format or "w8")
         elif args.add_mtp_lmhead:
             if args.format in GDP_FORMATS:

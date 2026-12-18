@@ -35,6 +35,44 @@ The extra residual storage is 36 MiB at 2,048 rows, independent of context
 capacity. These arithmetic changes can change generated tokens. The pack
 format, checkpoint weights and reference fixtures are unchanged.
 
+## Standalone Prime packs
+
+Run these commands from the repository root with the server environment installed.
+The destination must be new and have space for a complete pack.
+
+```sh
+.venv/bin/python server/nemochonk_pack.py /Volumes/StudioSSD/models/nemochonk-pack --prime /Volumes/StudioSSD/models/nemochonk-pack-prime
+.venv/bin/python nemochonk/convert/verify_pack.py --pack /Volumes/StudioSSD/models/nemochonk-pack-prime
+```
+
+The repacker checks the source hashes, writes new trunk shards of up to 4 GiB
+and publishes the directory after checking the binary tables. It preserves the
+tokenizer, parameters, license when present, and existing MTP and vision shards.
+It drops optional GDP and draft-head experiment overlays. Use `--pack DIR` on
+either version to check tensor layouts, shard SHA-256 digests and tokenizer and
+parameter hashes without PyTorch or a source checkpoint. The separate two-block
+checkpoint comparison still uses `--src`, `--out` and `--ref`.
+
+Prime declares `"requires": ["gdp_w8a16"]`. The 32 GDP blocks keep their
+`bNN.gdp.wqkv`, `bNN.gdp.wo_gate` and `bNN.gdp.wo` names. Each row uses
+symmetric signed int8 codes with one FP16 scale per 64 inputs. The 96
+projections shrink from 3.66 GiB of BF16 to 1.89 GiB including scales.
+Any auxiliary mm2 FP16 copies also disappear. Quantization can change logits
+and generated tokens.
+
+Leave `DANKATTN_NC_GDP_QUANT` unset for automatic selection. Day-0 uses BF16
+and Prime uses W8. On Day-0, `0` or `bf16` forces BF16, `1` or `auto` selects
+an installed GDP overlay, and `w8` or `mxfp8` requires that overlay format.
+Prime accepts `1`, `auto` and `w8`. It rejects `0`, `bf16` and `mxfp8` because
+those weights are absent.
+
+The server passes `DANKATTN_NC_MTP_LMHEAD` through to the engine. Both pack
+types default to the full BF16 draft head to preserve existing proposal
+behavior. Set `DANKATTN_NC_MTP_LMHEAD=64k` before launch to score the first
+65,536 vocabulary IDs plus prompt and committed IDs with BF16 weights.
+This can change draft acceptance and throughput. Target verification still
+uses the full vocabulary. No extra draft-head shard is needed.
+
 ## Experimental shortcut overlap
 
 Set `DANKATTN_NC_OVERLAP=1` before launch to overlap the routed MoE branch

@@ -2,6 +2,7 @@
 #include "engine/core/proto.h"
 #include "engine/lookup.h"
 #include "engine/nemochonk/config.h"
+#include "engine/nemochonk/pack_format.h"
 #include "engine/nemochonk/kernel_args.h"
 #include "engine/nemochonk/vision.h"
 #include "engine/nemochonk/policy.h"
@@ -611,9 +612,25 @@ static void test_policy() {
   unsetenv("DANKATTN_NC_ADAPTIVE");
 }
 
+static void test_pack_modes() {
+  using namespace pack;
+  static_assert(gdp_mode(false,"")==GdpMode::Bf16 && gdp_mode(true,"")==GdpMode::Standalone);
+  for (auto mode : {"auto","1","w8"}) {
+    assert(gdp_mode(true,mode)==GdpMode::Standalone);
+    assert(gdp_mode(false,mode)==GdpMode::Overlay);
+  }
+  for (auto mode : {"0","bf16"}) {
+    assert(gdp_mode(true,mode)==GdpMode::Invalid);
+    assert(gdp_mode(false,mode)==GdpMode::Bf16);
+  }
+  static_assert(gdp_mode(true,"mxfp8")==GdpMode::Invalid && gdp_mode(false,"mxfp8")==GdpMode::Overlay);
+  static_assert(gdp_mode(false,"bad")==GdpMode::Invalid);
+  static_assert(shortlist_size("0")==0 && shortlist_size("bf16")==0 && shortlist_size("64k")==65536);
+}
+
 static void test_shortlist() {
   Model m;
-  constexpr uint32_t base=32768;
+  constexpr uint32_t base=pack::shortlist_size("64k");
   Tokens ids(VOCAB);
   m.shortlist_prefix=base;
   m.shortlist_ids={ids.data()};
@@ -802,6 +819,7 @@ int main() {
   nemochonk::test_prefix();
   nemochonk::test_policy();
   nemochonk::test_controls();
+  nemochonk::test_pack_modes();
   nemochonk::test_shortlist();
   nemochonk::test_resume();
   test_argmax();

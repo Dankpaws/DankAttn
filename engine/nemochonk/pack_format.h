@@ -6,6 +6,7 @@
 // pack_sha256 map basenames to hex digests. Each shard is self-describing.
 #pragma once
 #include <cstdint>
+#include <string_view>
 
 namespace nemochonk {
 namespace pack {
@@ -40,6 +41,9 @@ static_assert(sizeof(Header) == 32 && sizeof(TensorDesc) == 144, "pack v1 ABI");
 // Never bind row-major BF16 to stock mm2, which uses as_type<half4>.
 // GDP wqkv and qkv_conv concatenate Q,K,V rows. patch_conv is [N,C,H,W].
 //
+// Standalone requires=["gdp_w8a16"] uses gdp_w8 at the canonical trunk
+// names bNN.gdp.{wqkv,wo_gate,wo}, without BF16 or mm2 auxiliary data.
+// It cannot be combined with a GDP overlay.
 // Optional pack-gdp-q8-00.bin follows the trunk. Each packed GDP block
 // contributes gdp_q8.bNN.gdp.{wqkv,wo_gate,wo} in that order, with
 // row-major int8 and half scales (W8) or tiled MXFP8 codes, half scales
@@ -57,6 +61,23 @@ struct GdpLayout {
 };
 constexpr GdpLayout gdp_w8{W8, 64, false};
 constexpr GdpLayout gdp_mxfp8{MXFP8, 32, true};
+
+enum class GdpMode { Invalid, Bf16, Standalone, Overlay };
+constexpr GdpMode gdp_mode(bool prime, std::string_view quant) {
+    if (quant.empty()) return prime ? GdpMode::Standalone : GdpMode::Bf16;
+    if (quant=="0" || quant=="bf16") return prime ? GdpMode::Invalid : GdpMode::Bf16;
+    if (quant=="1" || quant=="auto" || quant=="w8")
+        return prime ? GdpMode::Standalone : GdpMode::Overlay;
+    if (!prime && quant=="mxfp8") return GdpMode::Overlay;
+    return GdpMode::Invalid;
+}
+
+constexpr uint32_t shortlist_size(std::string_view mode) {
+    if (mode=="16k" || mode=="union16k" || mode=="shortlist16k") return 16384;
+    if (mode=="32k" || mode=="union32k" || mode=="shortlist32k") return 32768;
+    if (mode=="64k" || mode=="union64k" || mode=="shortlist64k") return 65536;
+    return 0;
+}
 //
 // Optional pack-mtp-lmhead-00.bin contains only mtp.output_q4 [VOCAB,D].
 // HEAD_* are row-major, never mm2. off: even K low nibble, odd high.

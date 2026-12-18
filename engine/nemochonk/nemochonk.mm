@@ -869,16 +869,32 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   if (![names isKindOfClass:NSArray.class] || !names.count || names.count>104)
     mtl::die("invalid shard list");
   const string mode=dankattn::env_s_alias("DANKATTN_NC_MTP_LMHEAD",nullptr,"0");
-  if (mode=="16k" || mode=="union16k" || mode=="shortlist16k") shortlist_prefix=16384;
-  if (mode=="32k" || mode=="union32k" || mode=="shortlist32k") shortlist_prefix=32768;
-  if (mode=="64k" || mode=="union64k" || mode=="shortlist64k") shortlist_prefix=65536;
+  shortlist_prefix=pack::shortlist_size(mode);
   const bool enabled=!shortlist_prefix && mode!="0" && mode!="bf16" && !mode.empty();
   if (enabled && mode!="auto" && mode!="1" && mode!="mxfp4" && mode!="nf4" && mode!="w4")
     mtl::die("invalid DANKATTN_NC_MTP_LMHEAD");
-  const string quant=dankattn::env_s_alias("DANKATTN_NC_GDP_QUANT",nullptr,"0");
-  const bool enable_gdp=!quant.empty() && quant!="0" && quant!="bf16";
-  if (enable_gdp && quant!="1" && quant!="auto" && quant!="w8" && quant!="mxfp8")
-    mtl::die("invalid DANKATTN_NC_GDP_QUANT");
+  NSArray* required=j[@"requires"];
+  if (required && (![required isKindOfClass:NSArray.class] ||
+                   (required.count && ![required isEqual:@[@"gdp_w8a16"]])))
+    mtl::die("unsupported NemoChonk pack requirements");
+  const string quant=dankattn::env_s_alias("DANKATTN_NC_GDP_QUANT",nullptr,"");
+  const auto selection=pack::gdp_mode(required.count!=0,quant);
+  if (selection==pack::GdpMode::Invalid)
+    mtl::die("invalid DANKATTN_NC_GDP_QUANT for this pack (Prime requires W8)");
+  const bool prime=selection==pack::GdpMode::Standalone;
+  const bool enable_gdp=selection==pack::GdpMode::Overlay;
+  if (prime) gdp_bits=pack::W8;
+  size_t standalone_count=0;
+  struct Projection { string key; uint32_t n, k; };
+  std::vector<Projection> expected;
+  if (prime || enable_gdp) {
+    for (uint32_t b=0;b<layers;++b) if (BLOCKS[b].gdp) {
+      string p=string(b<10?"b0":"b")+std::to_string(b)+".gdp.";
+      expected.push_back({p+"wqkv",QKV,D});
+      expected.push_back({p+"wo_gate",O_GATE,D});
+      expected.push_back({p+"wo",D,O_GATE});
+    }
+  }
   bool seen_head=false, seen_gdp=false;
   uint32_t shard=0;
   for (NSString* file in names) {
@@ -890,7 +906,7 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
     bool head=name=="pack-mtp-lmhead-00.bin";
     const bool overlay=name=="pack-gdp-q8-00.bin";
     if (overlay) {
-      if (seen_gdp || ![j[@"overlays"][@"gdp_q8"] isEqual:file]) mtl::die("invalid GDP overlay");
+      if (prime || seen_gdp || ![j[@"overlays"][@"gdp_q8"] isEqual:file]) mtl::die("invalid GDP overlay");
       seen_gdp=true;
       if (!enable_gdp) continue;
     } else if (head) {
@@ -933,16 +949,8 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
       mtl::die("invalid pack header");
     if (head && h->tensor_count!=1) mtl::die("invalid draft head tensor count");
     // Require a complete, ordered overlay. No other trunk key may be replaced.
-    struct Projection { string key; uint32_t n, k; };
-    std::vector<Projection> expected;
     size_t next=sizeof(*h);
     if (overlay) {
-      for (uint32_t b=0;b<layers;++b) if (BLOCKS[b].gdp) {
-        string p=string(b<10?"b0":"b")+std::to_string(b)+".gdp.";
-        expected.push_back({p+"wqkv",QKV,D});
-        expected.push_back({p+"wo_gate",O_GATE,D});
-        expected.push_back({p+"wo",D,O_GATE});
-      }
       if (expected.empty() || h->tensor_count!=expected.size()) mtl::die("incomplete GDP overlay");
     }
     auto table=(const pack::TensorDesc*)((const uint8_t*)b.contents+h->table_offset);
@@ -955,6 +963,14 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
       auto& d=table[i];
       if (!memchr(d.name,0,sizeof d.name)) mtl::die("invalid tensor name");
       string key=d.name;
+      if (!overlay && d.bits==pack::W8) {
+        auto it=std::find_if(expected.begin(),expected.end(),[&](const Projection& p){ return key==p.key; });
+        if (!prime || it==expected.end() || d.rank!=2 || d.experts!=1 || d.shape[0]!=it->n ||
+            d.shape[1]!=it->k || d.shape[2] || d.shape[3] ||
+            !pack::gdp_w8.matches(d,d.off,size_t(it->n)*it->k))
+          mtl::die("invalid standalone W8 GDP tensor");
+        ++standalone_count;
+      }
       if (key.starts_with("gdp_q8.")!=overlay) mtl::die("misplaced GDP overlay tensor");
       if (overlay) {
         const auto& [target,n,k]=expected[i];
@@ -1002,6 +1018,8 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
     if (overlay && next!=h->table_offset) mtl::die("invalid GDP overlay size");
     m.has_mtp |= mtp;
   }
+  // Duplicate keys were rejected at insertion, so the count covers every projection.
+  if (prime && standalone_count!=expected.size()) mtl::die("incomplete standalone W8 GDP");
   if (!shard) mtl::die("missing trunk");
   if (enable_gdp && !seen_gdp) mtl::die("missing GDP overlay");
   vision=nc_vision_load(m.C,dir);

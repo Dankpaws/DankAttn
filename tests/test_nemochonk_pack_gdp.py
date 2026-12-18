@@ -170,3 +170,87 @@ def test_gdp_lane_rows():
     row = ((lane >> 1) & 3) + 4*(lane >> 4) + 8*((i >> 2) & 3)
     col = 4*(lane & 1) + (lane & 8) + (i & 3) + (i & 16)
     assert np.array_equal(np.frombuffer(codes, "u1").reshape(32, 32), 126*(row == col))
+
+
+@pytest.fixture
+def day_zero(trunk):
+    root, m = trunk
+    for name in ("params.json", "tekken.json", "LICENSE.md"):
+        (root / name).write_bytes(b"{}")
+        m["provenance"]["source_sha256"][name] = hashlib.sha256(b"{}").hexdigest()
+    for kind, key in (("mtp", "mtp.norm_e"), ("vision", "vit.ln_pre")):
+        name = f"pack-{kind}-00.bin"
+        t = dict(m["tensors"][-1], name=key, file=len(m["files"]))
+        data = bytearray((root / m["files"][3]).read_bytes())
+        data[-144:-80] = key.encode().ljust(64, b"\0")
+        (root / name).write_bytes(data)
+        m["files"].append(name)
+        m["tensors"].append(t)
+        m["overlays"][kind] = name
+        m["provenance"]["pack_sha256"][name] = hashlib.sha256(data).hexdigest()
+    (root / "manifest.json").write_text(json.dumps(m))
+    return root, m
+
+
+def test_prime(day_zero, monkeypatch):
+    root, old = day_zero
+    dest = root / "prime"
+    assert pack.verify_pack(root) == old
+    # Force a boundary, and compare standalone bytes with the validated overlay.
+    monkeypatch.setattr(pack, "SHARD_LIMIT", 40 << 10)
+    pack.add_gdp_q8(root)
+    before = pack.check_pack(root)
+    pack.main([str(root), "--prime", str(dest)])
+    assert pack.check_pack(root) == before
+    m = pack.verify_pack(dest)
+    assert m["requires"] == ["gdp_w8a16"]
+    assert m["files"] == ["pack-00.bin", "pack-01.bin", *old["files"][-2:]]
+    assert set(m["provenance"]["pack_sha256"]) == set(m["files"])
+    assert "gdp_q8" not in m["provenance"] and not (dest / pack.GDP).exists()
+    for name in ("params.json", "tekken.json", "LICENSE.md", *old["files"][-2:]):
+        assert (root / name).read_bytes() == (dest / name).read_bytes()
+    assert [t["name"] for t in m["tensors"]] == [t["name"] for t in old["tensors"]]
+    overlay = (root / pack.GDP).read_bytes()
+    for t, ref in zip(m["tensors"][:3], before["tensors"][-3:], strict=True):
+        assert (t["bits"], t["gs"], t["aux_bytes"]) == (8, 64, 0)
+        data = (dest / m["files"][t["file"]]).read_bytes()
+        assert data[t["off"]:t["soff"]+t["sbytes"]] == overlay[ref["off"]:ref["soff"]+ref["sbytes"]]
+    t = m["tensors"][3]
+    data = (dest / m["files"][t["file"]]).read_bytes()
+    assert data[t["off"]:t["aux_off"]+t["aux_bytes"]] == (root / "pack-03.bin").read_bytes()[32:-144]
+    with pytest.raises(ValueError, match="already exists"):
+        pack.repack_prime(root, dest)
+    with (dest / "pack-00.bin").open("r+b") as f:
+        f.seek(32)
+        f.write(b"\x80")
+    with pytest.raises(ValueError, match="SHA-256"):
+        pack.verify_pack(dest)
+
+
+def test_prime_bad_metadata(day_zero):
+    root, _ = day_zero
+    dest = root / "prime"
+    pack.repack_prime(root, dest)
+    m = pack.check_pack(dest)
+    for required in ([], ["unknown"]):
+        (dest / "manifest.json").write_text(json.dumps(dict(m, requires=required)))
+        with pytest.raises(ValueError, match="W8|requirements"):
+            pack.check_pack(dest)
+    m["tensors"][0]["scale_dtype"] = "bf16"
+    (dest / "manifest.json").write_text(json.dumps(m))
+    with pytest.raises(ValueError, match="standalone GDP"):
+        pack.check_pack(dest)
+
+
+def test_prime_failed_conversion(day_zero):
+    root, old = day_zero
+    dest = root / "prime"
+    path = root / "pack-02.bin"
+    with path.open("r+b") as f:
+        f.seek(32)
+        f.write(b"\x80\x7f")
+    old["provenance"]["pack_sha256"][path.name] = pack.file_hash(path)
+    (root / "manifest.json").write_text(json.dumps(old))
+    with pytest.raises(ValueError, match="non-finite"):
+        pack.repack_prime(root, dest)
+    assert not dest.exists()

@@ -1,14 +1,33 @@
 #!/usr/bin/env python3
-"""CPU-only, exhaustive two-block + MTP + Pixtral round trip.
+"""Use --pack DIR for standalone Day-0 or Prime integrity verification.
+
+Without --pack, run the exhaustive two-block + MTP + Pixtral round trip.
 
 Use --ref DIR for a checkout containing nemochonk_ref.py. --strict-mm2
 also requires the unextended Metal half-only representation to be lossless.
 """
+import argparse
 import json
 import math
 import os
 from pathlib import Path
+import struct
 import sys
+
+# Keep standalone verification usable with only the server environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+if __name__ == "__main__" and any(arg.split("=", 1)[0] == "--pack" for arg in sys.argv[1:]):
+    from server.nemochonk_pack import verify_pack
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pack", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        manifest = verify_pack(args.pack)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error) as exc:
+        parser.error(str(exc))
+    print(f"Verified {len(manifest['files'])} shards, {len(manifest['tensors'])} tensors")
+    sys.exit(0)
 
 import numpy as np
 import torch
