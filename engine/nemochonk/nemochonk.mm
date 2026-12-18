@@ -89,6 +89,7 @@ struct Model::Impl {
   // Fixed kernels share one index for the PSO and profiler name.
 #define NC_KERNELS(X) \
   X(bf16_lmhead_argmax_indexed) X(bf16_lmhead_pair_indexed) \
+  X(w8_lmhead_argmax) X(w8_lmhead_pair) X(w8_lmhead_argmax_indexed) X(w8_lmhead_pair_indexed) \
   X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
   X(q4_lmhead_argmax) X(q4_lmhead_pair) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
@@ -121,7 +122,7 @@ struct Model::Impl {
   std::map<string,Pipeline> prefill_pipes;
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
-  uint32_t gdp_bits = pack::BF16;
+  uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
   const bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
   // Each Joined dispatch waits for every preceding dispatch. Independent
   // dispatches share the last barrier and may run in either order.
@@ -352,7 +353,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     mtl::die(("wrong matrix shape "+name).c_str());
   // Keep residual updates, routed latent activations, router scores and
   // logits in FP32. GDP internal projections and index keys retain BF16.
-  const bool fp32 = bits == pack::W8 ? n == D :
+  const bool fp32 = bits == pack::W8 ? (n == D || n == VOCAB) :
                     bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
   if (bits == pack::W8) {
     if (packed != (M > MAXM) || n%(packed ? 64 : 4) || k%128 || w.scales.bytes != elems/32)
@@ -812,7 +813,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (want_logits) mm("output.weight",16,VOCAB,D,h,m.logits);
+  if (want_logits) mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
   if (greedy) {
     static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
     static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
@@ -849,12 +850,20 @@ void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin) {
   static_assert(VOCAB == NC_LM_PARTS*16 && sizeof(NcWinner) == 8);
   // Keep M intact for the next depth's hidden-row offset.
   Raw last{tmp("draft_hidden"),size_t(M-1)*D*4,D*4};
-  auto& w=weight("output.weight",size_t(VOCAB)*D,16);
+  auto& w=weight("output.weight",size_t(VOCAB)*D,lmhead_bits);
   if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
   auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
   const NcBf16Args args{VOCAB,D,1,1};
   const auto kernel = margin ? draft_pair : draft_argmax;
-  if (shortlist_prefix) {
+  if (lmhead_bits == pack::W8 && !draft_head) {
+    if (shortlist_prefix) {
+      run(kernel,grid((shortlist_count+15)/16),128,
+          {last,w.data,w.scales,part,shortlist_ids},NcBf16Args{shortlist_count,D,1,1},5);
+    } else {
+      run(kernel,grid(NC_LM_PARTS),128,
+          {last,w.data,w.scales,part},args,4);
+    }
+  } else if (shortlist_prefix) {
     run(kernel,grid((shortlist_count+15)/16),128,
         {last,w.data,part,shortlist_ids},NcBf16Args{shortlist_count,D,1,1},4);
   } else if (draft_head) {
@@ -883,16 +892,26 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   if (enabled && mode!="auto" && mode!="1" && mode!="mxfp4" && mode!="nf4" && mode!="w4")
     mtl::die("invalid DANKATTN_NC_MTP_LMHEAD");
   NSArray* required=j[@"requires"];
-  if (required && (![required isKindOfClass:NSArray.class] ||
-                   (required.count && ![required isEqual:@[@"gdp_w8a16"]])))
-    mtl::die("unsupported NemoChonk pack requirements");
+  bool req_gdp=false, req_lmhead=false;
+  if (required) {
+    if (![required isKindOfClass:NSArray.class]) mtl::die("unsupported NemoChonk pack requirements");
+    for (id cap_req in required) {
+      if (![cap_req isKindOfClass:NSString.class]) mtl::die("unsupported NemoChonk pack requirements");
+      if ([cap_req isEqual:@"gdp_w8a16"] && !req_gdp) req_gdp=true;
+      else if ([cap_req isEqual:@"lmhead_w8a16"] && !req_lmhead) req_lmhead=true;
+      else mtl::die("unsupported NemoChonk pack requirements");
+    }
+    if (req_lmhead && !req_gdp) mtl::die("unsupported NemoChonk pack requirements");
+  }
   const string quant=dankattn::env_s_alias("DANKATTN_NC_GDP_QUANT",nullptr,"");
-  const auto selection=pack::gdp_mode(required.count!=0,quant);
+  const auto selection=pack::gdp_mode(req_gdp,quant);
   if (selection==pack::GdpMode::Invalid)
     mtl::die("invalid DANKATTN_NC_GDP_QUANT for this pack (Prime requires W8)");
   const bool prime=selection==pack::GdpMode::Standalone;
   const bool enable_gdp=selection==pack::GdpMode::Overlay;
   if (prime) gdp_bits=pack::W8;
+  if (req_lmhead) lmhead_bits=pack::W8;
+  if (req_lmhead && mode=="bf16") mtl::die("invalid DANKATTN_NC_MTP_LMHEAD=bf16 for W8 LM head pack");
   size_t standalone_count=0;
   struct Projection { string key; uint32_t n, k; };
   std::vector<Projection> expected;
@@ -904,6 +923,7 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
       expected.push_back({p+"wo",D,O_GATE});
     }
   }
+  if (req_lmhead) expected.push_back({"output.weight",VOCAB,D});
   bool seen_head=false, seen_gdp=false;
   uint32_t shard=0;
   for (NSString* file in names) {
@@ -1047,7 +1067,17 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   size_t bytes=0;
   load(dir,bytes);
   const size_t shortlist_bytes=shortlist_prefix ? VOCAB*sizeof(uint32_t) : 0;
-  if (shortlist_prefix) {
+  if (lmhead_bits == pack::W8 && !draft_head) {
+    if (shortlist_prefix) {
+      draft_argmax=nc_w8_lmhead_argmax_indexed;
+      draft_pair=nc_w8_lmhead_pair_indexed;
+      fprintf(stderr,"nemochonk W8A16 shared shortlist prefix %u\n",shortlist_prefix);
+    } else {
+      draft_argmax=nc_w8_lmhead_argmax;
+      draft_pair=nc_w8_lmhead_pair;
+      fprintf(stderr,"nemochonk W8A16 shared full draft head\n");
+    }
+  } else if (shortlist_prefix) {
     draft_argmax=nc_bf16_lmhead_argmax_indexed;
     draft_pair=nc_bf16_lmhead_pair_indexed;
     fprintf(stderr,"nemochonk BF16 shortlist prefix %u\n",shortlist_prefix);
