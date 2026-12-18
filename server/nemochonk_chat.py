@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import uuid
 from types import SimpleNamespace
 
@@ -230,15 +231,101 @@ class Reply(Splitter):
         for block in blocks:
             name, _, raw = block.partition(self.ARGS)
             try:
-                args = json.loads(raw)
-                if not name.strip() or not isinstance(args, dict) or self.ARGS in raw:
-                    raise ValueError
-                # Reject nonfinite numbers and unpaired Unicode surrogates.
-                json.dumps(args, allow_nan=False, ensure_ascii=False).encode("utf-8")
-            except (ValueError, RecursionError):
+                _validate_call(name, raw)
+            except ToolCallError:
                 if truncated:
                     return content, []
-                raise ToolCallError("malformed_tool_call", "expected name[ARGS] followed by a JSON object")
+                raise
             calls.append(dict(id=uuid.uuid4().hex[:9], type="function",
                               function=dict(name=name.strip(), arguments=raw.strip())))
         return content, calls
+
+
+def _validate_call(name, raw):
+    try:
+        args = json.loads(raw)
+        if not name.strip() or not isinstance(args, dict) or Reply.ARGS in raw:
+            raise ValueError
+        # Reject nonfinite numbers and unpaired Unicode surrogates.
+        json.dumps(args, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
+        raise ToolCallError("malformed_tool_call", "expected name[ARGS] followed by a JSON object")
+
+
+class TekkenStreamToolParser:
+    """Stream Reply's private controls. Only a new call or EOS ends the JSON."""
+
+    BLOCK_OPEN = Reply.START
+    match_stops = True
+    _controls = re.compile(f"({Reply.START}|{Reply.ARGS})")
+    _prefixes = {m[:i] for m in (Reply.START, Reply.ARGS) for i in range(1, len(m))}
+
+    def __init__(self):
+        self.closed_calls = 0
+        self.pending = ""
+        self.name = None
+        self.args = None
+        self.space = ""
+        self.started = False
+        self.error = None
+
+    def _close(self):
+        _validate_call(self.name, "".join(self.args or []))
+        self.closed_calls += 1
+
+    def _arguments(self, text, out):
+        # Match raw.strip() without changing whitespace inside strings.
+        self.args.append(text)
+        text = self.space + text
+        if not self.started:
+            text = text.lstrip()
+        chunk = text.rstrip()
+        self.space = text[len(chunk):]
+        if chunk:
+            self.started = True
+            out.append(dict(index=self.closed_calls, function=dict(arguments=chunk)))
+
+    def feed(self, text):
+        out = []
+        if self.error:
+            return out
+        parts = self._controls.split(self.pending + text)
+        text = parts[-1]
+        self.pending = ""
+        # Splitter normally sends whole controls. Hold only possible split suffixes.
+        for n in range(min(len(text), len(Reply.START) - 1), 0, -1):
+            if text[-n:] in self._prefixes:
+                parts[-1], self.pending = text[:-n], text[-n:]
+                break
+        try:
+            for part in parts:
+                if not part:
+                    continue
+                if part == Reply.START:
+                    if self.name is not None:
+                        self._close()
+                    self.name, self.args, self.space = "", None, ""
+                elif part == Reply.ARGS:
+                    if not self.name or not self.name.strip() or self.args is not None:
+                        raise ToolCallError("malformed_tool_call", "unexpected [ARGS]")
+                    self.started = False
+                    self.args = []
+                    out.append(dict(index=self.closed_calls, id=uuid.uuid4().hex[:9], type="function",
+                                    function=dict(name=self.name.strip(), arguments="")))
+                elif self.args is not None:
+                    self._arguments(part, out)
+                elif self.name is not None:
+                    self.name += part
+        except ToolCallError as exc:
+            # Only Choice.finish knows if the engine stopped at the length limit.
+            self.error = exc
+        return out
+
+    def finish(self):
+        if self.error:
+            raise self.error
+        if self.pending:
+            raise ToolCallError("malformed_tool_call", "incomplete tool control")
+        if self.name is not None:
+            self._close()
+        return []
