@@ -235,8 +235,10 @@ struct Model::Impl {
            const string& route);
   void route_scores(const string& p, Buffer shortcut);
   void route_plan(const string& p, Order order=Joined);
+  Buffer combine_moe(const string& p, Order order);
   std::pair<Buffer,Buffer> finish_moe(const string& p, Buffer x, Buffer mx, Order order);
-  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only=false);
+  void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
+                 bool cache_only=false, const string& route={});
   void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token, const Raw* margin);
@@ -454,14 +456,20 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
   return finish_moe(p,x,mx,Joined);
 }
 
+Buffer Model::Impl::combine_moe(const string& p, Order order) {
+  const bool use_mmp = M > MAXM;
+  auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
+  run(nc_moe_combine_rmsnorm,grid(M),256,{z,tmp("cidx"),tmp("prob"),raw(p+"expert_norm",LATENT),combined},
+      std::array<uint32_t,2>{uint32_t(use_mmp),uint32_t(M == 1)},5,order);
+  return combined;
+}
+
 std::pair<Buffer,Buffer> Model::Impl::finish_moe(const string& p, Buffer x, Buffer mx, Order order) {
   // When W2 ran alongside GDP output, the FFN read joins both. Combine
   // can share its barrier. Prefill can independently pair up and shared
   // W1 because their packed inputs live in separate buffers.
   const bool use_mmp = M > MAXM;
-  auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
-  run(nc_moe_combine_rmsnorm,grid(M),256,{z,tmp("cidx"),tmp("prob"),raw(p+"expert_norm",LATENT),combined},
-      std::array<uint32_t,2>{uint32_t(use_mmp),uint32_t(M == 1)},5,order);
+  auto combined=combine_moe(p,order);
   auto routed=tmp("routed"), shared=tmp("shared");
   mm(p+"up_proj",16,D,LATENT,combined,routed,use_mmp);
   const bool pair = use_mmp && mx && overlap_enabled && !rec.prof;
@@ -548,12 +556,22 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   }
 }
 
-void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx, bool cache_only) {
+void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
+                            bool cache_only, const string& route) {
+  const bool overlap = !route.empty();
+  Buffer latent=nil, input=nil, h=nil, combined=nil;
+  if (overlap) {
+    // Trunk decode supplies Q/K/V in wide_frag. Router and down only read shortcut.
+    latent=tmp("latent");
+    route_scores(route,tmp("shortcut"));
+    mm(route+"down_proj",16,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
+  }
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=mx ? mx : frag(x,D,true);
-  if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true);
+  if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true,false,overlap ? Independent : Joined);
   const Order kv_order = overlap_enabled && M > MAXM && !rec.prof ? Independent : Joined;
   mm(p+"mqa.wk",80,256,D,f,k,true,false,cache_only ? Joined : kv_order);
+  if (overlap) route_plan(route,Independent);
   mm(p+"mqa.wv",80,256,D,f,v,true,false,kv_order);
   NcDsaArgs a{pos,uint32_t(fp8)};
   if (fp8) run(nc_kv_store_fp8,grid(M,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv},a,6);
@@ -571,6 +589,9 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   }
   const bool use_mmp = M > MAXM;
   mm(i+"wk",16,128,D,use_mmp && packed ? packed : x,ki,use_mmp && packed != nil);
+  // Joined idx.wk retires idx.wq_b's implicit frag/codes/scales pack.
+  // All remaining attention projections use direct BF16 or prepacked inputs.
+  if (overlap) input=frag(latent,LATENT,true,1,Independent);
   run(nc_layernorm_f32,grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
   if (!select) {
     run(nc_idx_key_store,grid(M),32,{norm,kv.index,kv.scale},a,3);
@@ -599,6 +620,12 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
       run(nc_idx_score_topk2048,grid(count),count <= MAXM ? 1024 : 256,args,ia,7);
     }
   }
+  // Pair W1 with top-k (key store for short contexts), W2 with decode,
+  // combine with merge and up with output. Each attention step joins the last pair.
+  if (overlap) {
+    h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+    mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
+  }
   const bool merged = !(pf && M > MAXM);
   if (!merged) {
     static_assert(Q_HEADS == 16 && KV_HEADS == 1 && HEAD_DIM == 256 && FP8_GROUP == 128);
@@ -606,9 +633,13 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   } else {
     auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
     run(nc_dsa_decode,grid(M,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
+    if (overlap)
+      mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
     run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
+    if (overlap) combined=combine_moe(route,Independent);
   }
   mm(p+"mqa.wo",80,D,4096,o,y,merged);
+  if (overlap) mm(route+"up_proj",16,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
@@ -689,13 +720,19 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
       read(p+"attn_",x,wide,block.gdp ? nil : mx,!(block.gdp && wide));
       if (block.moe) read(p+"moe.short_",shortcut,short_f);
     }
-    const bool overlap = overlap_enabled && block.gdp && block.moe && !pf && M <= MAXM && !rec.prof;
-    if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf,overlap ? p+"moe." : string{});
-    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx);
+    const bool overlap = overlap_enabled && block.moe && !pf && M <= MAXM && !rec.prof;
+    const string route = overlap ? p+"moe." : string{};
+    if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf,route);
+    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx,false,route);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
     read(p+"ffn_",x,nil,scratch_f,false);
-    if (block.moe) {
+    if (overlap && !block.gdp) {
+      // The FFN read joins both outputs and replaces wide_frag for shared W1.
+      auto shared=tmp("shared");
+      dense(route+"shared_",x,shared,SHARED_H,scratch_f);
+      write(p+"ffn_",tmp("routed"),shared);
+    } else if (block.moe) {
       auto [routed,shared] = overlap ? finish_moe(p+"moe.",x,scratch_f,Independent)
                                      : moe(p+"moe.",shortcut,x,short_f,scratch_f);
       write(p+"ffn_",routed,shared);
