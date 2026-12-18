@@ -23,6 +23,14 @@ mp_flag() {
   [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DDANKATTN_MP=4096"
 }
 
+# Keep NemoChonk independent of DANKATTN_MP. Explicit compiler flags win.
+nc_pfm_flag() {
+  case " $* " in *" -DDANKATTN_NC_PFM="*) return ;; esac
+  if [ -n "${DANKATTN_NC_PFM:-}" ]; then echo "-DDANKATTN_NC_PFM=$DANKATTN_NC_PFM"; return; fi
+  mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+  [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DDANKATTN_NC_PFM=4096"
+}
+
 build_one() {
   out="$1"
   shift
@@ -56,7 +64,7 @@ case "$target" in
     build_one "build/dankattn-hy4"      "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
     build_one "build/dankattn-inkling2" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $FRAMEWORKS -framework IOKit
     build_one "build/dankattn-ernie55"  "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
-    build_one "build/dankattn-nemochonk" "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
+    build_one "build/dankattn-nemochonk" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
     build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
     ;;
   hy4)
@@ -69,7 +77,7 @@ case "$target" in
     build_one "${out:-build/dankattn-ernie55}" "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
     ;;
   nemochonk)
-    build_one "${out:-build/dankattn-nemochonk}" "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
+    build_one "${out:-build/dankattn-nemochonk}" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
     ;;
   qwen4|flash|opus)
     build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS

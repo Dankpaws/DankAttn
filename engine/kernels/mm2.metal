@@ -1631,16 +1631,18 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #endif
     const uint nb = nf * 32u, row0 = off + (rb + t) * 16u;
     const uint Mloc = min(16u, rows - 16u * t);
-#if EPI == 3
+#if defined(NC_RELU2_MXFP8_EPI)
+    nc_relu2_mxfp8_regs(acc[t], nb, Mloc, row0, n0, m0, (device bfloat4*)Y, a.N);
+#elif EPI == 3
     epi3_regs(acc[t], nb, Mloc, row0, n0, m0, E0, a);
-    continue;
-#endif
+#else
     device float* Yb = Y + size_t(row0) * a.N;
     for (int i = 0; i < 16; i++) {
       const uint m = m0 + 8 * ((i >> 2) & 1), n = nb + n0 + (i & 3) + 16 * (i >> 3);
       if (m < Mloc) Yb[m * a.N + n] = acc[t][i];
     }
     epilogue(Yb, a.N, nb, Mloc, row0, l, E0 - 0, E1, E2, a);
+#endif
   }
 #elif defined(MMP_I8) && MMP_I8 == 1 && MMP_NF == 2 && MMP_FAST == 1
   // INT8-activation grouped MoE prefill (2x NAX throughput on M5, half X gather bandwidth,

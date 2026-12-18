@@ -240,7 +240,8 @@ struct Model::Impl {
     auto e = bind(kernel,args);
     [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
   }
-  static constexpr size_t max_elems = PFM * TOP_K * EXPERT_H;
+  static constexpr size_t max_elems = size_t(PFM) * TOP_K * EXPERT_H;
+  const bool fuse_w1 = dankattn::env_b_alias("DANKATTN_NC_FUSE_W1",nullptr,true);
   Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
     Buffer f = tmp("frag",max_elems*2);
@@ -411,12 +412,15 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (fp32) pkey += "_fp32";
   const uint32_t ch = expert_chunks(M);
   if (grouped && M > MAXM) pkey += "_prefill" + std::to_string(ch);
+  const bool fused = grouped && !down && M > MAXM && fuse_w1;
+  if (fused) pkey += "_relu2_mxfp8";
   auto& p = prefill_pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
     if (grouped) {
       defs.insert({{"GROUPED","1"},{"MMP_CH",std::to_string(ch)},{"MMP_NF","4"},{"MMP_FAST","1"}});
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
+      if (fused) defs.emplace("NC_RELU2_MXFP8_EPI","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
     p = m.C.pipe(operands(mm_src,bits,use_mmp,fp32),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
@@ -504,13 +508,13 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
     route_scores(p,shortcut);
     route_plan(p);
   }
-  auto h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+  auto h=tmp("expert_h",max_elems*sizeof(float));
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4);
   const bool use_mmp = M > MAXM;
   if (!pair) mm(p+"down_proj",weights.at(p+"down_proj").bits,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
-  // Decode W1 writes W2-ready fragments into expert_h. Its own input uses tmp("frag").
-  if (use_mmp) h=relu_frag(h,EXPERT_H,true);
+  // Decode and fused prefill write W2 fragments into expert_h. W1 still reads tmp("frag").
+  if (use_mmp && !fuse_w1) h=relu_frag(h,EXPERT_H,true);
   mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,true,true);
   return finish_moe(p,x,mx,Joined);
 }
