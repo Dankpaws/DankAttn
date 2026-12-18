@@ -6,8 +6,8 @@
 #include <span>
 
 // Integration boundary: pack v1, raw BF16 rows and mm2 MX codes with exact UE8M0 aux scales.
-// All engine-facing activations are row-major floats except BF16 streams,
-// embedding rows and the packed left operands. Target and MTP logits/hidden
+// Residual streams and row-major activations use FP32. Embedding rows
+// and packed left operands use BF16. Target and MTP logits/hidden
 // have distinct lifetimes. Each step completes before host sampling or restore.
 // OPUS VisImg pads each whole frame to 768 BF16 values per patch.
 // Read the first h*w*588 values as contiguous row-major CHW patches.
@@ -29,12 +29,24 @@ struct Model {
   Model(const std::string& pack, uint32_t capacity);
   ~Model();
   void reset();
+  // Text boundaries copy GDP and pending hidden rows but share one KV lineage.
+  // Resume drops descendants before the decoder can overwrite their KV rows.
+  size_t prompt_slots() const;
+  uint32_t resume_prompt(Rows ids, bool speculative);
+  void save_prompt(Rows ids, uint32_t pending, bool speculative);
+  void discard_prompt();
   void save();
+  // After save and one verification step, commit a nonempty proper
+  // prefix. False leaves state unchanged for restore and replay.
+  bool select_prefix(uint32_t keep);
   void restore();
   std::string images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
                      const std::atomic<bool>* cancel = nullptr);
   void step(Rows ids, bool want_logits = true, bool prefill = false);
-  uint32_t draft(Rows shifted, bool deeper, bool predict);
+  // One token per target row, valid until the next greedy step.
+  Rows step_greedy(Rows ids, bool prefill = false);
+  // Depth zero advances the shifted prefix without projecting logits.
+  Tokens draft_multi(Rows shifted, uint32_t depth, float fourth_margin = 0);
   const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }
 };
 } // namespace nemochonk

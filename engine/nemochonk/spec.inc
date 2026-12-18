@@ -3,19 +3,42 @@
 // except for the last label (the next anchor).
 struct Decoder {
   Model& m;
-  bool speculate;
+  bool speculate, greedy;
+  Rows winners;
+  uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
+  DepthPolicy policy;
+  float fourth_margin = 0;
+  uint32_t gate_trials = 0, gate_drafts = 0, gate_accepted = 0;
+  uint32_t by_depth[MAX_MTP_DEPTH+1]{}, prefix_selections = 0, replays = 0;
+  double draft_ms = 0, verify_ms = 0, replay_ms = 0;
+  uint32_t match = 0;
+  bool clipped = false;
   Tokens history;
-  dankattn::lookup::Lookup lookup;
+  SuffixLookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
 
-  Decoder(Model& model, bool spec) : m(model), speculate(spec) { m.reset(); }
+  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode) {
+    if (speculate && m.has_mtp) {
+      const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
+      if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
+        mtp_depth = uint32_t(depth[0] - '0');
+      else {
+        policy.enabled = nc_opt_in("DANKATTN_NC_ADAPTIVE");
+        fourth_margin = nc_fourth_margin();
+      }
+      if (!policy.enabled) policy.depth = mtp_depth;
+    }
+    pending = m.resume_prompt(prompt, speculate);
+    if (pending) history.assign(prompt.begin(), prompt.begin()+m.pos);
+    else m.reset();
+  }
 
-  uint32_t catch_up(uint32_t anchor, bool predict) {
-    if (!pending || !speculate || !m.has_mtp) return 0;
+  Tokens catch_up(uint32_t anchor, uint32_t depth, float margin = 0) {
+    if (!pending || !speculate || !m.has_mtp) return {};
     Tokens shifted(history.end() - pending + 1, history.end());
     shifted.push_back(anchor);
     pending = 0;
-    return m.draft(shifted, false, predict);
+    return m.draft_multi(shifted, depth, margin);
   }
 
   // Also used for forced spans. Leave the final chunk's logits available.
@@ -24,10 +47,11 @@ struct Decoder {
       if (cancel && cancel->load()) break;
       size_t lim = ids.size() > MAXM ? std::min<size_t>(PFM, ids.size() - 1) : ids.size();
       auto chunk = ids.first(lim);
-      catch_up(chunk.front(), false);
+      catch_up(chunk.front(), 0);
       if (cancel && cancel->load()) break;
       ids = ids.subspan(chunk.size());
-      m.step(chunk, ids.empty(), true);
+      if (greedy && ids.empty()) winners = m.step_greedy(chunk, true);
+      else m.step(chunk, ids.empty(), true);
       pending = uint32_t(chunk.size());
       history.insert(history.end(), chunk.begin(), chunk.end());
     }
@@ -35,48 +59,88 @@ struct Decoder {
   }
 
   Tokens propose(uint32_t anchor, uint32_t limit) {
+    match = 0;
+    clipped = false;
     Tokens v{anchor};
     if (!speculate) return v;
-    uint32_t depth = std::min({limit, MTP_DEPTH, m.cap - m.pos - 1});
-    if (m.has_mtp) {
-      uint32_t t = catch_up(anchor, depth > 0);
-      // Keep only the shifted target prefix. Subsequent depths append
-      // temporary rows using the previous depth's normalized output.
-      uint32_t committed = m.mtp_pos;
-      for (uint32_t i = 0; i < depth; ++i) {
-        v.push_back(t);
-        if (i + 1 < depth) t = m.draft(Rows(&v.back(), 1), true, true);
+    const uint32_t room = std::min({limit, MAXM - 1, m.cap - m.pos - 1});
+    if (policy.enabled) policy.prepare(m.pos);
+    if (room && history.size() > lookup.N) {
+      lookup.sync(history);
+      std::array<uint32_t, SuffixLookup::MAXLEN> tail;
+      auto n = std::min(history.size(), tail.size()-1);
+      std::copy_n(history.end()-n, n, tail.begin());
+      tail[n] = anchor;
+      auto hit = lookup.find(history, Rows(tail).first(n+1), room);
+      // With MTP, require a full draft before the current trigram.
+      if (hit.prop_len && (!m.has_mtp || history.size()-hit.p >= mtp_depth + lookup.N - 1) &&
+          policy.use_lookup(hit.match_len, hit.prop_len, pending)) {
+        match = hit.match_len;
+        clipped = hit.clipped;
+        auto start = history.begin() + hit.p;
+        v.insert(v.end(), start, start + hit.prop_len);
+        ++lookup_rounds;
+        lookup_tokens += hit.prop_len;
+        // Advance only committed MTP keys/values before step overwrites hidden.
+        catch_up(anchor, 0);
+        return v;
       }
-      m.mtp_pos = committed;
-    } else if (depth) {
-      lookup.sync(history, false);
-      Tokens tail(history.end() - std::min<size_t>(history.size(), lookup.MAXLEN), history.end());
-      tail.push_back(anchor);
-      uint32_t len;
-      auto p = lookup.find(history, tail, &len);
-      while (p < history.size() && v.size() <= depth) v.push_back(history[p++]);
     }
+    auto depth = policy.enabled && room ? policy.choose(m.pos, pending) : mtp_depth;
+    clipped = room < depth;
+    // Never extend a clipped round, a lookup, an AR probe or an explicit depth.
+    const bool gate = fourth_margin > 0 && depth == MTP_DEPTH && room >= MAX_MTP_DEPTH;
+    auto drafts = gate ? catch_up(anchor, MAX_MTP_DEPTH, fourth_margin)
+                       : catch_up(anchor, std::min(room, depth));
+    if (gate) {
+      ++gate_trials;
+      gate_drafts += drafts.size() == MAX_MTP_DEPTH;
+    }
+    v.insert(v.end(), drafts.begin(), drafts.end());
     return v;
   }
 
   // Sample each target row exactly once, in absolute position order.
-  // A mismatch becomes the next anchor. Replay only the committed prefix
-  // from the pre-verify state so rejected rows cannot leak into the GDP.
-  template<class Sample, class Emit>
+  // A forced span interrupts verification after the last committed input.
+  struct AlwaysSample { bool operator()(uint32_t) const { return true; } };
+  template<class Sample, class Emit, class Before = AlwaysSample>
   bool round(uint32_t& anchor, uint32_t limit, Sample sample, Emit emit,
-             const std::atomic<bool>* cancel = nullptr) {
+             const std::atomic<bool>* cancel = nullptr, Before before = {}, Rows allowed = {}) {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto begin = Clock::now();
+    const uint32_t shifted = pending;
     auto v = propose(anchor, limit);
     // Cancellation discards the whole request. The next Decoder resets the slot.
     if (cancel && cancel->load()) return true;
-    const uint32_t start = m.pos;
+    const uint32_t start = m.pos, span = uint32_t(v.size()-1);
+    // A known impossible first draft cannot yield a second target sample.
+    bool blocked = span && !allowed.empty() &&
+                   std::find(allowed.begin(), allowed.end(), v[1]) == allowed.end();
+    if (blocked) v.resize(1);
+    const auto drafted = Clock::now();
     if (v.size() > 1) m.save();
-    m.step(v);
+    if (greedy) winners = m.step_greedy(v);
+    else m.step(v);
+    const auto verified = Clock::now();
     ++rounds;
-    proposed += uint32_t(v.size() - 1);
+    proposed += span;
+    if (!match) {
+      ++by_depth[span];
+      if (span) ++policy.mtp_rounds;
+      else ++policy.ar_rounds;
+    }
     uint32_t keep = 0;
-    bool stop = false;
+    bool stop = false, interrupted = false;
     do {
       if (cancel && cancel->load()) return true;
+      bool ready = before(keep);
+      if (cancel && cancel->load()) return true;
+      if (!ready) {
+        ++keep;
+        interrupted = true;
+        break;
+      }
       anchor = sample(keep, start + keep + 1);
       ++keep;
       stop = emit(anchor);
@@ -84,9 +148,26 @@ struct Decoder {
       ++accepted;
     } while (true);
     auto committed = Rows(v).first(keep);
+    const auto sampled = Clock::now();
     if (keep < v.size()) {
-      m.restore();
-      m.step(committed, false);
+      if (m.select_prefix(keep)) ++prefix_selections;
+      else {
+        m.restore();
+        m.step(committed, false);
+        ++replays;
+      }
+    }
+    const double draft = Ms(drafted-begin).count(), verify = Ms(verified-drafted).count();
+    const double recovery = Ms(Clock::now()-sampled).count();
+    draft_ms += draft;
+    verify_ms += verify;
+    if (keep < v.size()) replay_ms += recovery;
+    if (match) policy.lookup_accepted += keep-1;
+    else if (fourth_margin > 0 && keep == MAX_MTP_DEPTH+1) ++gate_accepted;
+    if (policy.enabled && !stop && !interrupted && !clipped && limit && shifted <= MAXM) {
+      const double ms = draft + verify + recovery;
+      if (match) policy.observe_lookup(match, span, keep-1, ms);
+      else policy.observe(start, shifted, span, keep-1, ms);
     }
     pending = keep;
     history.insert(history.end(), committed.begin(), committed.end());

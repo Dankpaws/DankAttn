@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## v2026.12.17.1
+
+### NemoChonk Wave 3 performance, precision, and speculative decoding (#92)
+
+- **Metal 4 kernel & precision improvements:** Upgraded NemoChonk prefill, decode, and 5-row verification kernels (2,048-row prefill chunks with bounded DSA score storage) and kept MXFP4/MXFP8 projection accumulators, selected BF16 projections, and residual streams in FP32 so all four FP32 reference fixtures pass below the BF16 KL ceiling without changing the v1 pack format.
+- **GPU-gated 4th MTP draft (default-on):** The GPU checks all three initial MTP logit margins against `DANKATTN_NC_FOURTH_MARGIN` (default `3.0`; set `0` to disable, or set `DANKATTN_MTP_DEPTH=1..4` to fix depth) and gates the 4th draft directly via indirect dispatch without a mid-draft host sync.
+- **Variable-length suffix lookup (3–32 tokens):** Request-local suffix lookup matches 3–32 tokens with frequency-ranked continuations and proposes up to 15 tokens before falling back to MTP.
+- **Zero-recompute GDP rollback (default-on):** Specialized `Tape=false` GDP ogate (`M <= 5`) uses 4 prefix banks for `keep=1..4`, and `Tape=true` (`M > 5`) records a compact 11-row GDP update tape (~23.75 MiB in borrowed scratch) for `keep=5..15`. Set `DANKATTN_NC_PREFIX=0` to use two-bank restore-and-replay.
+- **Opt-in performance & serving flags:** `DANKATTN_NC_OVERLAP=1` (GDP + DSA shortcut MoE overlap), `DANKATTN_NC_ADAPTIVE=1` (request-local adaptive MTP depth + AR cooldown), `DANKATTN_NC_CONSTRAINED=1` (speculative decoding for `json_object`/`json_schema` requests), and `DANKATTN_NC_RESUME=1` with `DANKATTN_NC_RESUME_SLOTS=1..4` (default `3`, multi-boundary in-memory text-prompt checkpoint cache along the active lineage). See [opt-in flags & architecture](nemochonk/ARCHITECTURE_AND_PERF.md#environment-variables-and-opt-in-flags) and the [optional OpenCode title plugin](integrations/opencode/README.md).
+- **Documented dead end:** Benchmarked macOS 27.3 Metal 4.1 native multi-plane FP4/FP8 `matmul2d` on M5 Ultra; existing swizzled `mmp`/`mmpg` kernels outperformed native `matmul2d` on dense MXFP8 FFNs and 40-row grouped MXFP4 MoE prefill, so the v1 pack layout is retained.
+- **Verified M5 Ultra (96 GB, CAP=1M, `eb2d924`) numbers (median of 3 runs vs. Day-0 `v2026.12.17`):**
+  - `long_3k` prefill (3,072 tokens): **4,592.2 tok/s** serial / **4,652.2 tok/s** `OVERLAP=1` (up from 2,555.9 tok/s — **1.82×**)
+  - `raw_code` 128-token AR decode: **87.06 tok/s** serial / **95.43 tok/s** `OVERLAP=1` (up from 53.0 tok/s — **1.80×**)
+  - `chat_primes` 128-token spec decode (default GPU-gated 4th draft): **155.92 tok/s** serial / **165.83 tok/s** `OVERLAP=1` (up from 90.5 tok/s — **1.83×**; fixed depth-3 `164.10 tok/s`, adaptive `157.02 tok/s`, 0 replays, exact token parity across all modes)
+  - `long_3k` 64-token decode: **81.79 tok/s** AR serial / **90.76 tok/s** AR `OVERLAP=1` / **104.81 tok/s** spec `OVERLAP=1`
+  - Prompt resume (`DANKATTN_NC_RESUME=1`, `check_resume.py`): 8,192-token follow-up prefill **111 ms** vs. 1,710 ms cold; 8,467-token follow-up **14 ms** vs. 1,808 ms cold
+  - Precision & correctness: `raw_paris` / `raw_code` / `chat_primes` / `long_3k` FP32 KL **2.29e-3 / 3.99e-3 / 8.46e-3 / 3.79e-2** (all below BF16 ceiling, 100% top-1 on scored rows, 99.54% across all 3,072 `long_3k` rows); `prefixcheck` (`keep=1..4` banks + `keep=5..15` compact GDP tape, serial & `OVERLAP=1`) **PASS**; `resumecheck` (10/10) **PASS**.
 
 ## v2026.12.17
 

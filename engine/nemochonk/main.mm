@@ -1,9 +1,11 @@
 #include "nemochonk.h"
+#include "policy.h"
 #include "../core/cli.h"
 #include "../core/config.h"
 #include "../core/scheduler.h"
 #include "../lookup.h"
 #include <charconv>
+#include <cstdlib>
 #include <numeric>
 #include <sstream>
 
@@ -115,16 +117,132 @@ static int check(Model& m, Tokens ids, bool pf) {
   return different ? 1 : 0;
 }
 
+// Compare the exact same prefill boundaries, with and without intervening
+// generation. A single cold prefill can change floating point reduction order.
+static int resume_check(Model& m) {
+  Tokens ids(8192);
+  for (size_t i=0; i<ids.size(); ++i) ids[i]=1000+i;
+  const size_t slots = m.prompt_slots();
+  if (!slots) mtl::die("resumecheck requires DANKATTN_NC_RESUME=1 and wired headroom");
+  for (bool spec : {false,true}) for (size_t n : {16,17,2048,2049,8192}) {
+    auto prefix = Rows(ids).first(n);
+    struct Turn {
+      size_t parent;
+      Tokens suffix;
+      std::vector<float> logits;
+      Tokens drafts;
+    };
+    // Parent zero is the root. Return to the abandoned branch after S2:
+    // even though its tokens match again, S1's KV rows have been overwritten.
+    std::vector<Turn> turns;
+    turns.push_back({0,{1111,2222,3333},{},{}});
+    if (slots>1) {
+      turns.push_back({0,{4444,5555,6666},{},{}});
+      turns.push_back({0,{1111,2222,3333,7777},{},{}});
+      if (n==17) {
+        for (size_t i=0; i<slots; ++i)
+          turns.push_back({turns.size(),{uint32_t(8000+i)},{},{}});
+        // Branch from the penultimate turn after eviction, then from the root.
+        if (slots>=3) turns.push_back({turns.size()-1,{9000},{},{}});
+        turns.push_back({0,{9999},{},{}});
+      }
+    }
+    // Build uninterrupted references before starting the shared KV lineage.
+    std::vector<Tokens> prompts{Tokens(prefix.begin(),prefix.end())};
+    for (auto& turn : turns) {
+      Decoder ref(m,spec);
+      ref.feed(prefix);
+      std::vector<size_t> path;
+      for (size_t i=turn.parent; i; i=turns[i-1].parent) path.push_back(i);
+      for (auto i=path.rbegin(); i!=path.rend(); ++i) ref.feed(turns[*i-1].suffix);
+      ref.feed(turn.suffix);
+      prompts.push_back(ref.history);
+      turn.logits.assign(m.row(0),m.row(turn.suffix.size()));
+      turn.drafts = ref.catch_up(1234,3);
+    }
+    Decoder trial(m,spec);
+    trial.feed(prefix);
+    m.save_prompt(prefix,trial.pending,spec);
+    // Force partial commits and overwrite scratch, GDP and both KV tails.
+    uint32_t anchor = 55555;
+    for (int i=0; i<6; ++i)
+      trial.round(anchor,4,[&](uint32_t,uint32_t){ return 55556u+i; },
+                  [](uint32_t){ return false; });
+    for (size_t i=0; i<turns.size(); ++i) {
+      auto& turn = turns[i];
+      auto& next = prompts[i+1];
+      Decoder restored(m,spec,false,next);
+      if (m.pos!=prompts[turn.parent].size() || restored.history!=prompts[turn.parent])
+        mtl::die("wrong resume boundary");
+      restored.feed(turn.suffix);
+      if (m.pos!=next.size() || restored.history!=next) mtl::die("bad resume position");
+      m.save_prompt(next,restored.pending,spec);
+      if (memcmp(turn.logits.data(),m.row(0),turn.logits.size()*sizeof(float)))
+        mtl::die("resume logit mismatch");
+      if (restored.catch_up(1234,3)!=turn.drafts) mtl::die("resume draft mismatch");
+    }
+    Tokens cold{42,43};
+    Decoder mismatch(m,spec,false,cold);
+    if (m.pos || m.resume_prompt(prompts.back(),spec)) mtl::die("stale resume after miss");
+    printf("resumecheck n=%zu spec=%d PASS\n",n,spec);
+  }
+  return 0;
+}
+
+// Compare a chain of partial commits with the same tokens fed directly.
+// Poison the rejected suffix so stale convolution, KV or hidden rows show up
+// on the next step. Each keep length starts at all three ring offsets.
+static int prefix_check(Model& m, Tokens ids) {
+  auto run_sweep = [&](uint32_t width, uint32_t min_keep, uint32_t max_keep, uint32_t rounds) {
+    std::vector<float> reference;
+    Tokens drafts;
+    for (bool verify : {false, true}) {
+      m.reset();
+      size_t offset = 0;
+      const uint32_t span = max_keep - min_keep + 1;
+      for (uint32_t round = 0; round < rounds; ++round) {
+        uint32_t keep = min_keep + round % span;
+        Tokens chunk;
+        for (uint32_t i = 0; i < keep; ++i) chunk.push_back(ids[(m.pos+i)%ids.size()]);
+        if (verify) {
+          m.save();
+          chunk.resize(width, 1000 + round);
+        }
+        m.step(chunk);
+        if (verify && !m.select_prefix(keep)) mtl::die("GDP prefix capture unavailable");
+        if (verify) {
+          if (memcmp(reference.data()+offset, m.row(0), size_t(keep)*VOCAB*sizeof(float)))
+            mtl::die("GDP prefix logit mismatch");
+        } else reference.insert(reference.end(), m.row(0), m.row(keep));
+        offset += size_t(keep)*VOCAB;
+        if (m.has_mtp) {
+          Tokens shifted(chunk.begin()+1, chunk.begin()+keep);
+          shifted.push_back(ids[m.pos%ids.size()]);
+          auto next = m.draft_multi(shifted, 1);
+          if (verify) {
+            if (next.front() != drafts[round]) mtl::die("GDP prefix MTP mismatch");
+          } else drafts.push_back(next.front());
+        }
+      }
+    }
+  };
+  // Direct prefix banks (width 5, keep 1..4) and compact GDP update tape (width 16, keep 5..15).
+  run_sweep(MAX_MTP_DEPTH + 1, 1, MAX_MTP_DEPTH, 3 * MAX_MTP_DEPTH + 1);
+  run_sweep(MAXM, MAX_MTP_DEPTH + 1, MAXM - 1, MAXM - 1 - MAX_MTP_DEPTH);
+  puts("prefixcheck PASS");
+  return 0;
+}
+
 static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
-  Decoder dec(m, mode == "spec");
+  Decoder dec(m, mode == "spec", true);
   m.profile = mode == "pprof";
   auto start = dankattn::host_now();
   auto r = dec.feed(ids);
   auto greedy = [&](uint32_t i, uint32_t) {
-    auto p = m.row(i);
-    return uint32_t(std::max_element(p,p+VOCAB) - p);
+    return dec.winners[i];
   };
   uint32_t anchor = greedy(r,m.pos), count = 0;
+  double prefill_gpu_ms = m.gpu_ms;
   auto mid = dankattn::host_now();
   m.profile = mode == "dprof";
   auto emit = [&](uint32_t t) {
@@ -132,15 +250,36 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
     if (mode == "gen" || dec.speculate) printf("%s%u", count ? " " : "", t);
     return ++count >= n;
   };
-  if (mode != "pprof" && n && !emit(anchor))
-    while (!dec.round(anchor, n-count-1, greedy, emit)) {}
+  if (mode != "pprof" && n && !emit(anchor)) {
+    if (dec.speculate) {
+      while (!dec.round(anchor, n-count-1, greedy, emit)) {}
+    } else {
+      // AR needs neither proposal allocation nor a growing lookup history.
+      do {
+        anchor = m.step_greedy(Rows(&anchor,1))[0];
+      } while (!emit(anchor));
+    }
+  }
   if (mode == "gen" || dec.speculate) puts("");
   double dt = dankattn::host_now() - mid;
   fprintf(stderr, "prefill %zu %.2f tok/s decode %u %.2f tok/s gpu %.2f ms\n",
           ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
-  if (dec.speculate)
-    fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%)\n", m.has_mtp?"mtp":"lookup",
-            dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed));
+  if (count > 1)
+    fprintf(stderr, "decode tokens %u wall %.2f ms gpu %.2f ms\n", count-1, dt*1000, m.gpu_ms-prefill_gpu_ms);
+  if (dec.speculate) {
+    fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%) depth %u lookup rounds %u proposed %u\n",
+            m.has_mtp?"mtp":"lookup",
+            dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed),
+            m.has_mtp ? dec.mtp_depth : 0, dec.lookup_rounds, dec.lookup_tokens);
+    fprintf(stderr, "policy %s AR %u MTP depths 1..4 %u %u %u %u lookup accepted %u "
+                    "prefix selections %u replays %u draft %.2f verify %.2f recovery %.2f ms\n",
+            dec.policy.enabled ? "adaptive" : "fixed", dec.by_depth[0], dec.by_depth[1],
+            dec.by_depth[2], dec.by_depth[3], dec.by_depth[4], dec.policy.lookup_accepted,
+            dec.prefix_selections, dec.replays, dec.draft_ms, dec.verify_ms, dec.replay_ms);
+  }
+  if (dec.fourth_margin > 0)
+    fprintf(stderr,"fourth margin %.4g eligible %u drafted %u accepted %u\n",
+            dec.fourth_margin,dec.gate_trials,dec.gate_drafts,dec.gate_accepted);
   for (auto& [op,ms] : m.timings) fprintf(stderr,"%30s %.4f ms\n",op.c_str(),ms);
   return 0;
 }
@@ -156,7 +295,12 @@ int main(int argc, char** argv) {
       Model m(argv[1], cap ? cap : MAX_CTX);
       return serve(m);
     }
-    bool test = mode == "vtest" || mode == "pfcheck";
+    if (mode == "resumecheck") {
+      if (cap && cap < 8256) mtl::die("insufficient resumecheck CAP");
+      Model m(argv[1],cap ? cap : 8256);
+      return resume_check(m);
+    }
+    bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";
     if (!fixture && !test && mode != "gen" && mode != "spec" && mode != "bench" &&
         mode != "dprof" && mode != "pprof") mtl::die("unknown mode");
@@ -174,6 +318,12 @@ int main(int argc, char** argv) {
       }
     }
     if (n > MAX_CTX || n + ids.size() > MAX_CTX) mtl::die("context overflow");
+    if (mode == "prefixcheck") {
+      constexpr uint32_t required = 3 * MAX_MTP_DEPTH * (MAX_MTP_DEPTH+1) / 2 + MAX_MTP_DEPTH+1;
+      if (cap && cap < required) mtl::die("insufficient prefixcheck CAP");
+      Model m(argv[1],cap ? cap : required);
+      return prefix_check(m,ids);
+    }
     if (!cap) cap = std::max<uint32_t>(MAXM, uint32_t(ids.size()+n));
     if (cap < ids.size()+n || (test && cap < MAXM)) mtl::die("insufficient CAP");
     Model m(argv[1],cap);

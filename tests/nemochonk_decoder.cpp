@@ -1,29 +1,53 @@
-// CPU harness. The Python test supplies the production request and image functions.
+// CPU harness. The Python test supplies the production request, draft and image functions.
 #include "engine/core/proto.h"
 #include "engine/lookup.h"
 #include "engine/nemochonk/config.h"
+#include "engine/nemochonk/kernel_args.h"
 #include "engine/nemochonk/vision.h"
+#include "engine/nemochonk/policy.h"
 #include <bit>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <span>
 
+namespace mtl { [[noreturn]] void die(const char*) { std::abort(); } }
+
 namespace dankattn {
+#include "decoder_env.inc"
 struct GpuSampler {};
 namespace sched {
 using Req = proto::Request;
 struct Inbox {
-  void forget(uint32_t) { assert(false); }
-  bool pop_ctrl(uint32_t, std::atomic<bool>&, bool&, std::vector<uint32_t>&) { return false; }
-  uint32_t generated = 0, accepted = 0;
+  bool expect_error=false;
+  void forget(uint32_t) { assert(expect_error); expect_error=false; }
+  struct Ctrl { bool jump; std::vector<uint32_t> ids; };
+  std::vector<Ctrl> controls;
+  size_t consumed=0;
+  bool pop_ctrl(uint32_t, std::atomic<bool>&, bool& jump, std::vector<uint32_t>& ids) {
+    const auto& ctrl=controls.at(consumed++);
+    jump=ctrl.jump;
+    ids=ctrl.ids;
+    return true;
+  }
+  uint32_t generated = 0, accepted = 0, reused = 0;
 };
 bool is_stop_token(uint32_t eos, Req&, uint32_t t) { return t == eos; }
-std::vector<uint32_t> samples;
+std::vector<uint32_t> samples, sampled;
 uint32_t sample_row_exact(Req& q, GpuSampler&, int, int, size_t offset, uint32_t vocab,
-                          std::vector<uint32_t>*, float, uint32_t pos, float&, auto&, int*) {
+                          std::vector<uint32_t>* mask, float, uint32_t pos, float& lp, auto&, int*) {
   assert(!q.cancel && offset < size_t(nemochonk::MAXM)*vocab*4);
-  return samples.at(pos - q.ids.size());
+  lp=0;
+  auto t=samples.at(pos - q.ids.size());
+  if (mask) {
+    assert(mask->size()==1 && mask->front()==t);
+    sampled.push_back(pos);
+  }
+  return t;
 }
-void finish_request(Inbox& in, Req&, int, uint32_t count, uint32_t, uint32_t accepted, auto...) {
+void finish_request(Inbox& in, Req&, int reused, uint32_t count, uint32_t, uint32_t accepted, auto...) {
+  in.reused = reused;
   in.generated = count;
   in.accepted = accepted;
 }
@@ -40,7 +64,9 @@ std::vector<float> nc_vision_encode_images(const NcVision&, const std::vector<Nc
 }
 struct Model {
   int C=0, logits=0, gpu=0;
-  uint32_t cap=MAX_CTX, pos=0, mtp_pos=0, saved=0, restores=0, draft_token=100;
+  uint32_t cap=MAX_CTX, pos=0, mtp_pos=0, saved_pos=0, saved_mtp=0, replays=0, draft_token=100;
+  uint32_t ng=N_GDP, read_base=0, write_base=0, saved_base=0;
+  uint32_t banks=2+NC_GDP_PREFIXES, prefixes=0;
   bool has_mtp=true;
   std::atomic<bool>* cancel=nullptr;
   bool cancel_prefill=false;
@@ -51,45 +77,759 @@ struct Model {
   std::shared_ptr<NcVision> vision;
   Model* impl=this;
   string images(Rows, const std::vector<dankattn::proto::VisImg>&, const std::atomic<bool>* = nullptr);
-  void reset() { pos=mtp_pos=restores=0; slot={}; }
-  void save() { saved=pos; }
-  void restore() { pos=saved; ++restores; }
+  Tokens hidden_ids, shifted;
+  struct Prompt {
+    Tokens ids, data;
+    uint32_t pending=0, mtp_pos=0;
+    bool speculative=false;
+  };
+  std::vector<Prompt> prompts;
+  size_t prompt_slots() const;
+  void discard_prompt();
+  void save_prompt(Rows, uint32_t, bool);
+  uint32_t resume_prompt(Rows, bool);
+  void copy_prompt(Prompt& prompt, bool restore) {
+    // Stand in for GPU hidden rows and the visible part of the draft cache.
+    if (restore) {
+      hidden_ids=prompt.data;
+      shifted.resize(prompt.mtp_pos);
+    } else prompt.data=hidden_ids;
+  }
+  void reset() {
+    discard_prompt();
+    pos=mtp_pos=replays=read_base=write_base=prefixes=0;
+    slot={};
+    shifted.clear();
+    hidden_ids.clear();
+  }
+  void save();
+  void restore();
+  bool select_prefix(uint32_t keep);
+  // A rolling prefix hash stands in for shared target KV in resume_check.
+  Tokens hashes;
+  std::vector<float> scores;
+  const float* row(size_t r) const { return scores.data()+r; }
   void step(Rows ids, bool logits=true, bool prefill=false) {
     assert(!ids.empty() && ids.size() <= (logits ? MAXM : PFM));
     assert(pos+ids.size() <= cap);
+    prefixes=!prefill && banks>2 && read_base!=write_base && ids.size()<=NC_GDP_PREFIXES+1
+             ? uint32_t(ids.size()-1) : 0;
+    if (!hashes.empty()) {
+      scores.resize(ids.size());
+      for (size_t i=0; i<ids.size(); ++i) {
+        hashes[pos+i+1]=hashes[pos+i]*31+ids[i];
+        scores[i]=std::bit_cast<float>(hashes[pos+i+1]);
+      }
+    }
+    hidden_ids.assign(ids.begin(),ids.end());
+    read_base=write_base;
+    if (!logits && !prefill) ++replays; // replay after rollback
     pos+=ids.size();
     if (cancel && prefill==cancel_prefill) *cancel=true;
   }
-  uint32_t draft(Rows ids, bool deeper, bool predict) {
-    assert(has_mtp && !ids.empty() && ids.size() <= (predict ? MAXM : PFM));
-    assert(deeper ? ids.size()==1 : mtp_pos+ids.size()==pos);
-    mtp_pos+=ids.size();
-    assert(mtp_pos<=cap);
-    return draft_token;
+  uint32_t winners[MAXM];
+  Rows step_greedy(Rows ids, bool prefill=false) {
+    step(ids,true,prefill);
+    for (size_t i=0; i<ids.size(); ++i) winners[i]=ids[i]+1;
+    return Rows(winners,ids.size());
   }
+  Tokens draft_multi(Rows ids, uint32_t depth, float margin=0);
+
+  // Stand in for the encoder while running the production draft_multi loop.
+  struct Buffer { uint32_t* contents; };
+  struct Raw { Buffer b; size_t off=0, bytes=0; };
+  uint32_t input[PFM], output[MAX_MTP_DEPTH+MTP_DEPTH], hidden, draft_hidden;
+  uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
+  bool chain=false, cache_pass=false;
+  Buffer tmp(std::string_view key, size_t bytes=0) {
+    if (key=="ids") return {input};
+    if (key=="hidden") return {&hidden};
+    if (key=="draft_hidden") return {&draft_hidden};
+    assert(key=="draft_tokens" && bytes==sizeof(output));
+    return {output};
+  }
+  float gaps[3]={3,3,3};
+  void begin(uint32_t rows) {
+    if (mtp_pos==pos && predictions==3) {
+      assert(!M && rows==1);
+      M=1;
+      return;
+    }
+    assert(!M && mtp_pos+rows==pos);
+    M=rows;
+    predictions=0;
+  }
+  void mtp(Buffer ids, Buffer h, uint32_t start, bool cache_only) {
+    cache_pass=cache_only;
+    assert(ids.contents==input && h.contents==&hidden && start==mtp_pos);
+    // Each catch-up must pair the last target hidden prefix with the
+    // following labels. No rejected positions or overwritten rows.
+    assert(M<=hidden_ids.size() && shifted.size()==start);
+    for (uint32_t i=0;i<M;++i) {
+      if (!shifted.empty()) assert(shifted.back()==hidden_ids[i]);
+      shifted.push_back(input[i]);
+    }
+    next=input[M-1]+1;
+    if (!hashes.empty() && !cache_only)
+      for (auto t : shifted) next=(next*31+t)%(VOCAB-MAX_MTP_DEPTH);
+    last_rows=M;
+  }
+  void mtp(Raw ids, Raw h, uint32_t start) {
+    assert(M==1 && predictions && start==pos+predictions-1 && start<cap);
+    assert(ids.b.contents==output && ids.off==(predictions-1)*4);
+    assert(h.b.contents==&draft_hidden && h.off==(last_rows-1)*D*4);
+    next=output[predictions-1]+1;
+    last_rows=M;
+  }
+  void nc_argmax_vocab(Raw token, const Raw* margin) {
+    if (margin) {
+      assert(predictions<3 && margin->off==(MAX_MTP_DEPTH+predictions)*4);
+      memcpy((char*)margin->b.contents+margin->off,&gaps[predictions],4);
+    }
+    assert(M && predictions<MAX_MTP_DEPTH && token.b.contents==output && token.off==predictions*4);
+    output[predictions++]=chain ? next : draft_token;
+  }
+  void end() { assert(M && mtp_pos==pos); M=0; ++waits; }
 };
 #include "engine/nemochonk/spec.inc"
-#include "request_and_images.inc"
+#include "decoder_methods.inc"
 }
 
+// Exercise the kernel's actual ordering helpers over the two reduction passes.
+static void test_argmax() {
+  using namespace nemochonk;
+  std::vector<float> logits(VOCAB, -std::numeric_limits<float>::infinity());
+  auto check = [&] {
+    NcWinner winner{0,UINT32_MAX};
+    for (uint32_t base=0;base<VOCAB;base+=1024) {
+      NcWinner part{0,UINT32_MAX};
+      for (uint32_t lane=0;lane<256;++lane)
+        for (uint32_t i=base+lane;i<base+1024;i+=256)
+          part=nc_best(part,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i));
+      winner=nc_best(winner,part);
+    }
+    NcPair pair{{0,UINT32_MAX},0};
+    for (uint32_t base=0;base<VOCAB;base+=16) {
+      NcPair tile{{0,UINT32_MAX},0};
+      for (uint32_t i=base;i<base+16;++i)
+        tile=nc_merge_pair(tile,{nc_candidate(std::bit_cast<uint32_t>(logits[i]),i),0});
+      pair=nc_merge_pair(pair,tile);
+    }
+    assert(pair.first.token==winner.token && pair.first.key==winner.key);
+    uint32_t runner=0;
+    for (uint32_t i=0;i<VOCAB;++i) if (i!=winner.token)
+      runner=std::max(runner,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i).key);
+    assert(pair.second==runner);
+    if (std::isfinite(logits[winner.token]))
+      assert(std::bit_cast<float>(nc_score_bits(pair.first.key))==logits[winner.token]);
+    NcWinner fused{0,UINT32_MAX};
+    for (uint32_t lane=0; lane<256; ++lane) {
+      NcWinner v{0,UINT32_MAX};
+      for (uint32_t g=lane; g<NC_LM_PARTS; g+=256) {
+        NcWinner part{0,UINT32_MAX};
+        for (uint32_t i=g*16; i<g*16+16; ++i)
+          part=nc_best(part,nc_candidate(std::bit_cast<uint32_t>(logits[i]),i));
+        v=nc_best(v,part);
+      }
+      fused=nc_best(fused,v);
+    }
+    assert(fused.token==winner.token && fused.key==winner.key);
+    assert(winner.token==std::max_element(logits.begin(),logits.end())-logits.begin());
+  };
+  check();
+  logits.back()=-1;
+  check();
+  logits[255]=logits[256]=logits[1024]=-1;
+  check();
+  logits[1000]=-0.5f;
+  logits[1001]=-0.25f;
+  check();  // Both top scores in a single tile.
+  logits[999]=-0.f;
+  logits[1000]=0.f;
+  check();
+  logits[3]=std::numeric_limits<float>::quiet_NaN();
+  logits[2047]=logits[2048]=logits.back()=42;
+  check();
+  logits[0]=logits[3];
+  check();
+}
+
+namespace nemochonk {
+static void test_suffix_lookup() {
+  SuffixLookup index;
+  Tokens tail{1,2,3}, h{1,2,3};
+  index.sync(h);
+  assert(!index.find(h,tail,15).prop_len); // no continuation yet
+  h.insert(h.end(),{4,5,6,7,8});
+  index.sync(h);
+  auto hit=index.find(h,tail,15);
+  assert(hit.p==3 && hit.match_len==3 && hit.prop_len==3 && !hit.clipped);
+  assert(!index.find(h,tail,0).prop_len && !index.find(h,Rows(tail).last(2),15).prop_len);
+  // Two votes for 4 beat the more recent 9. Copy from the newest 4.
+  h.insert(h.end(),{1,2,3,4,55,66,77,1,2,3,9});
+  index.sync(h);
+  hit=index.find(h,tail,15);
+  assert(hit.p==11 && hit.match_len==3 && hit.prop_len==4 && h[hit.p+1]==55);
+  h.insert(h.end(),{1,2,3,9,55,66,77});
+  index.sync(h);
+  hit=index.find(h,tail,15);
+  assert(hit.p==h.size()-4 && hit.prop_len==2); // tied votes, lower confidence
+
+  // Shrink, replace at the same length, then explicitly restart on a branch.
+  h={1,2,3,8};
+  index.sync(h);
+  assert(index.find(h,tail,15).prop_len==1);
+  h={5,6,7,8};
+  index.sync(h);
+  assert(!index.find(h,tail,15).match_len && index.find(h,Tokens{5,6,7},15).p==3);
+  index.reset();
+  h={1,2,3,4,5,6,7,8};
+  index.sync(h);
+  assert(index.find(h,tail,1).clipped);
+
+  // The only four-token hit falls out exactly at the ring bound. Even
+  // after 64K tokens it must stay invisible, without a timing threshold.
+  h.assign(SuffixLookup::CAND+4,7);
+  h.front()=9;
+  tail={9,7,7,7};
+  index.sync(h);
+  assert(index.find(h,tail,15).match_len==4);
+  h.push_back(7);
+  index.sync(h);
+  assert(index.find(h,tail,15).match_len==3);
+  h.resize(65536,7);
+  index.sync(h);
+  for (int i=0;i<1000;++i) {
+    h.push_back(7);
+    index.sync(h);
+    hit=index.find(h,tail,15);
+    assert(hit.match_len==3 && hit.p==h.size()-1 && hit.prop_len==1);
+  }
+}
+
+static void test_suffix_resume() {
+  Model m;
+  m.prompts.resize(1);
+  Tokens prompt;
+  for (uint32_t t=10;t<=33;++t) prompt.push_back(t);
+  Decoder initial(m,true);
+  initial.feed(prompt);
+  m.save_prompt(prompt,initial.pending,true);
+  // A recent trigram collision loses to the cached 12-token suffix.
+  prompt.insert(prompt.end(),{19,20,21,99,98,97});
+  for (uint32_t t=10;t<=20;++t) prompt.push_back(t);
+  Decoder resumed(m,true,false,prompt);
+  assert(m.pos==24);
+  resumed.feed(Rows(prompt).subspan(m.pos));
+  auto v=resumed.propose(21,6);
+  assert(v==Tokens({21,22,23,24,25,26,27}) && resumed.match==12 && resumed.clipped);
+  Decoder fresh(m,true);
+  fresh.feed(Tokens{19,20});
+  fresh.propose(21,6);
+  assert(!fresh.match && !fresh.lookup_rounds);
+}
+
+static void test_suffix_greedy() {
+  for (bool mtp : {false,true}) for (bool reject : {false,true}) {
+    Tokens prompt;
+    for (uint32_t t=100;t<=146;++t) prompt.push_back(t);
+    if (reject) prompt[34]=999; // reject after two correct lookup drafts
+    for (uint32_t t=100;t<=130;++t) prompt.push_back(t);
+    auto generate=[&](bool spec) {
+      Model m;
+      m.has_mtp=mtp;
+      m.chain=true;
+      Decoder dec(m,spec,true);
+      dec.feed(Rows(prompt).first(prompt.size()-3));
+      auto last=dec.feed(Rows(prompt).last(3));
+      uint32_t anchor=dec.winners[last];
+      Tokens output{anchor};
+      auto sample=[&](uint32_t row,uint32_t) { return dec.winners[row]; };
+      auto emit=[&](uint32_t token) { output.push_back(token); return false; };
+      while (output.size()<40) {
+        assert(!dec.round(anchor,uint32_t(39-output.size()),sample,emit));
+        if (spec && dec.rounds==1) {
+          assert(dec.match==32 && dec.lookup_tokens==15 && !dec.clipped);
+          assert(dec.policy.lookup_accepted==(reject ? 2u : 15u));
+          assert(dec.replays==unsigned(reject));
+        }
+      }
+      assert(output.size()==40 && m.pos==prompt.size()+39);
+      assert(std::equal(output.begin(),output.end()-1,dec.history.begin()+prompt.size()));
+      return output;
+    };
+    assert(generate(true)==generate(false));
+  }
+}
+
+static void test_margin() {
+  unsetenv("DANKATTN_MTP_DEPTH");
+  for (auto value : {"","0","-1","nan","inf","2oops"}) {
+    setenv("DANKATTN_NC_FOURTH_MARGIN",value,1);
+    assert(nc_fourth_margin()==0);
+  }
+  Model probe;
+  setenv("DANKATTN_NC_FOURTH_MARGIN","0",1);
+  assert(Decoder(probe,true).fourth_margin==0);
+  setenv("DANKATTN_NC_FOURTH_MARGIN","2.5",1);
+  assert(Decoder(probe,true).fourth_margin==2.5f);
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+  assert(Decoder(probe,true).fourth_margin==3);
+  for (int weak : {-1,0,1,2,3}) {
+    Model m;
+    m.chain=true;
+    if (weak>=0 && weak<3) m.gaps[weak]=2.99f;
+    if (weak==3) m.gaps[0]=std::numeric_limits<float>::quiet_NaN();
+    Decoder dec(m,true,true);
+    dec.feed(Tokens{10,20,30});
+    uint32_t anchor=40;
+    auto sample=[&](uint32_t r,uint32_t) { return dec.winners[r]; };
+    assert(!dec.round(anchor,4,sample,[](uint32_t){return false;}));
+    bool extend=weak<0;
+    assert(dec.gate_trials==1 && dec.gate_drafts==extend && dec.gate_accepted==extend);
+    assert(m.waits==1u+extend && m.predictions==3u+extend);
+    assert(m.mtp_pos==3 && m.pos==7u+extend && dec.pending==4u+extend);
+    assert(anchor==44u+extend);
+    dec.propose(anchor,3);
+    assert(m.mtp_pos==m.pos && m.predictions==3 && dec.gate_trials==1);
+  }
+  for (auto override : {"1","2","3","4"}) {
+    setenv("DANKATTN_MTP_DEPTH",override,1);
+    Model m;
+    Decoder dec(m,true);
+    assert(!dec.fourth_margin);
+  }
+  unsetenv("DANKATTN_MTP_DEPTH");
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+}
+
+static void test_prefix() {
+  // Verify every layer offset, including the last layer on bank wrap.
+  for (uint32_t stride : {1u,3u,N_GDP}) {
+    constexpr uint32_t banks=2+NC_GDP_PREFIXES;
+    for (uint32_t dst=0;dst<banks*stride;++dst)
+      for (uint32_t keep=1;keep<=NC_GDP_PREFIXES;++keep)
+        assert(nc_gdp_prefix_slot(dst,stride,keep)==(dst+keep*stride)%(banks*stride));
+  }
+  setenv("DANKATTN_MTP_DEPTH","4",1);
+  for (bool greedy : {false,true}) for (bool capture : {false,true}) {
+    Model m;
+    if (!capture) m.banks=2;
+    m.chain=true;
+    Decoder dec(m,true,greedy);
+    Tokens expected{50,51,52};
+    dec.feed(expected);
+    uint32_t anchor=53, selections=0;
+    // Vary the rejected row across consecutive rounds, including full
+    // acceptance between partial commits. Use new anchors to avoid lookup.
+    for (auto keep : {1u,2u,3u,4u,5u,4u,3u,2u,1u,1u}) {
+      auto first=anchor;
+      auto dst=(m.read_base+m.ng)%(m.banks*m.ng);
+      uint32_t calls=0;
+      auto sample=[&](uint32_t row, uint32_t pos) {
+        assert(row==calls++ && pos==expected.size()+row+1);
+        if (greedy) assert(dec.winners[row]==first+row+1);
+        return row+1==keep ? first+10 : first+row+1;
+      };
+      assert(!dec.round(anchor,4,sample,[](uint32_t){ return false; }));
+      assert(calls==keep && anchor==first+10);
+      assert(m.mtp_pos==expected.size() && dec.pending==keep);
+      for (uint32_t i=0;i<keep;++i) expected.push_back(first+i);
+      assert(m.pos==expected.size() && dec.history==expected);
+      selections+=keep<5;
+      assert(dec.prefix_selections==(capture ? selections : 0));
+      assert(dec.replays==m.replays && m.replays==(capture ? 0 : selections));
+      assert(m.read_base==m.write_base);
+      if (capture) assert(m.read_base==(dst+(keep<5 ? keep : 0)*m.ng)%(m.banks*m.ng));
+      assert(!m.select_prefix(0) && !m.select_prefix(5));
+      if (keep<5) assert(!m.select_prefix(keep));
+    }
+    dec.catch_up(anchor,0);
+    expected.push_back(anchor);
+    assert(m.shifted==Tokens(expected.begin()+1,expected.end()));
+  }
+  unsetenv("DANKATTN_MTP_DEPTH");
+}
+
+static void test_policy() {
+  DepthPolicy gated;
+  gated.observe(100,1,4,4,5.);
+  assert(gated.rate(3,1)==1. && gated.overall[3].n==1 && !gated.overall[4].n);
+  gated.observe(100,1,3,3,4.);
+  assert(gated.fourth_yield==0.5 && gated.rate(3,1)==1.);
+  DepthPolicy p;
+  p.enabled=true;
+  p.depth=2;
+  p.observe(100,1,3,1,5.);
+  assert(p.reached[0]==1 && p.reached[1]==1 && !p.reached[2]);
+  p.observe(100,1,2,2,1.);
+  for (int i=0;i<3;++i) p.observe_lookup(7,5,0,10.);
+  assert(!p.use_lookup(7,5,1) && p.use_lookup(7,4,1) && p.use_lookup(16,5,1));
+  for (int i=0;i<3;++i) p.observe_lookup(32,15,0,10.);
+  assert(!p.use_lookup(32,15,1) && p.use_lookup(16,15,1));
+  assert(p.reached[0]==2 && p.reached[1]==2 && !p.reached[2]);
+  p.prepare(4096);
+  assert(!p.overall[2].n && p.use_lookup(7,5,1));
+  bool cooled=false, resumed=false;
+  for (int i=0;i<80;++i) {
+    auto d=p.choose(100,1);
+    if (!d && p.cooldown) cooled=true;
+    if (cooled && d) resumed=true;
+    p.observe(100,1,d,0,d ? 5. : 1.);
+  }
+  assert(cooled && resumed);
+
+  // Constant per-round cost and perfect acceptance should promote depth 3.
+  DepthPolicy fast;
+  fast.enabled=true;
+  for (int i=0;i<32;++i) {
+    auto d=fast.choose(100,1);
+    fast.observe(100,1,d,d,1.);
+    if (i<8) assert(fast.depth==2);
+  }
+  assert(fast.depth==3);
+
+  setenv("DANKATTN_NC_ADAPTIVE","1",1);
+  Model m;
+  setenv("DANKATTN_MTP_DEPTH","4",1);
+  Decoder fixed(m,true);
+  assert(!fixed.policy.enabled && fixed.mtp_depth==4);
+  unsetenv("DANKATTN_MTP_DEPTH");
+  Decoder dec(m,true);
+  assert(dec.policy.enabled && dec.policy.depth==2);
+  dec.feed(Tokens{60,61});
+  dec.policy.cooldown=2;
+  uint32_t anchor=62;
+  for (unsigned i=0;i<3;++i) {
+    auto sample=[](uint32_t, uint32_t pos){ return pos+60; };
+    assert(!dec.round(anchor,4,sample,[](uint32_t){ return false; }));
+    assert(m.cache_pass==(i<2) && m.mtp_pos==i+2);
+    assert(m.shifted.back()==i+62);
+  }
+  assert(dec.policy.ar_rounds==2 && dec.policy.mtp_rounds==1);
+  // Eligibility is independent of the current adaptive depth. The first
+  // trigger has four available tokens and the second has five.
+  for (auto d : {1u,3u}) {
+    Decoder short_match(m,true);
+    short_match.policy.depth=d;
+    short_match.feed(Tokens{70,71,72,73,74,70,71});
+    short_match.propose(72,8);
+    assert(!short_match.lookup_rounds);
+    Decoder full(m,true);
+    full.policy.depth=d;
+    full.feed(Tokens{70,71,72,73,74,75,70,71});
+    uint32_t t=72;
+    auto sample=[](uint32_t row,uint32_t){ return row ? 90u : 73u; };
+    assert(!full.round(t,8,sample,[](uint32_t){ return false; }));
+    assert(full.lookup_rounds==1 && full.policy.lookup_accepted==1);
+    assert(!full.policy.mtp_rounds && !full.policy.reached[0] && m.cache_pass);
+  }
+  Decoder clipped(m,true);
+  clipped.feed(Tokens{60,61});
+  auto reject=[](uint32_t,uint32_t){ return 99u; };
+  auto more=[](uint32_t){ return false; };
+  assert(!clipped.round(anchor,1,reject,more));
+  assert(clipped.proposed==1 && !clipped.policy.reached[0] && !clipped.policy.overall[1].n);
+
+  // Cancellation while waiting for the next grammar control must not
+  // sample the row or replay a partial round, even with just two banks.
+  m.banks=2;
+  Decoder waiting(m,true);
+  waiting.feed(Tokens{60,61});
+  std::atomic<bool> cancelled=false;
+  auto control=[&](uint32_t) { cancelled=true; return false; };
+  assert(waiting.round(anchor,4,reject,more,&cancelled,control));
+  assert(!m.replays && !waiting.policy.reached[0]);
+  m.banks=2+NC_GDP_PREFIXES;
+
+  // Neither stop nor cancellation may train the policy. The next request
+  // must discard even a cancelled verify whose first draft was accepted.
+  for (bool stop : {false,true}) {
+    Decoder early(m,true);
+    early.feed(Tokens{60,61});
+    std::atomic<bool> cancel=false;
+    uint32_t calls=0;
+    auto sample=[&](uint32_t,uint32_t) { ++calls; return m.draft_token; };
+    auto emit=[&](uint32_t) { cancel=!stop; return stop; };
+    assert(early.round(anchor,4,sample,emit,&cancel));
+    assert(calls==1 && !early.policy.reached[0] && !m.replays);
+    Decoder next(m,true);
+    assert(!m.pos && !m.mtp_pos && !m.prefixes && !m.read_base);
+  }
+  unsetenv("DANKATTN_NC_ADAPTIVE");
+}
+
+static void test_resume() {
+  using namespace dankattn;
+  Model m;
+  GpuSampler sampler;
+  sched::Inbox in;
+  sched::Req q;
+  q.flags=1;
+  q.max_new=5;
+  sched::samples={60,61,62,63,64};
+  auto run = [&](uint32_t reused) {
+    request(m,in,q,sampler);
+    assert(in.reused==reused);
+  };
+  q.ids={50,51};
+  run(0);
+  q.ids.push_back(52);
+  run(0); // disabled
+  setenv("DANKATTN_NC_RESUME","0",1);
+  assert(prompt_slot_count(0,1)==0);
+  setenv("DANKATTN_NC_RESUME","1",1);
+  unsetenv("DANKATTN_NC_RESUME_SLOTS");
+  assert(prompt_slot_count(WIRED_LIMIT-300,100)==3);
+  assert(prompt_slot_count(WIRED_LIMIT-299,100)==0);
+  for (int count=-1; count<=5; ++count) {
+    setenv("DANKATTN_NC_RESUME_SLOTS",std::to_string(count).c_str(),1);
+    assert(prompt_slot_count(0,1)==size_t(std::clamp(count,1,4)));
+  }
+  unsetenv("DANKATTN_NC_RESUME_SLOTS");
+  unsetenv("DANKATTN_NC_RESUME");
+
+  auto boundaries = [&] {
+    Tokens sizes;
+    for (auto& p : m.prompts) if (!p.ids.empty()) sizes.push_back(p.ids.size());
+    return sizes;
+  };
+  for (size_t slots=1; slots<=4; ++slots) {
+    m.prompts.resize(slots);
+    m.cap=8256;
+    m.hashes.resize(m.cap+1);
+    m.chain=true;
+    assert(resume_check(m)==0);
+    m.chain=false;
+    m.hashes.clear();
+    for (bool spec : {false,true}) {
+      q.flags=spec;
+      q.ids.assign(PFM+MAXM,100);
+      const uint32_t root=q.ids.size();
+      run(0);
+      run(0); // identical root needs fresh logits
+      for (uint32_t i=0; i<5; ++i) {
+        q.ids.push_back(101+i);
+        run(root+i);
+        Tokens expected;
+        if (slots>1) expected.push_back(root);
+        const size_t recent=std::min<size_t>(i+1, slots==1 ? 1 : slots-1);
+        for (size_t k=0; k<recent; ++k) expected.push_back(root+i+2-recent+k);
+        assert(boundaries()==expected);
+      }
+      run(slots==1 ? 0 : slots==2 ? root : root+4); // retry from ancestor
+      q.ids.resize(root+1);
+      q.ids.back()=200;
+      run(slots==1 ? 0 : root);
+      q.ids.back()=101;
+      q.ids.push_back(102);
+      run(slots==1 ? 0 : root); // abandoned branch
+      q.ids[0]=90;
+      run(0);
+      assert(boundaries()==Tokens{root+2});
+      q.flags=!spec;
+      q.ids.push_back(103);
+      run(0);
+      assert(boundaries()==Tokens{root+3});
+      m.discard_prompt();
+    }
+  }
+  m.prompts.resize(3);
+  q.flags=1;
+  q.ids={50,51};
+  Decoder initial(m,true);
+  initial.feed(q.ids);
+  m.save_prompt(q.ids,initial.pending,true);
+  m.prompts[0].data.clear();
+  m.save_prompt(q.ids,initial.pending,true);
+  assert(boundaries()==Tokens{2} && m.prompts[0].data==q.ids);
+  q.ids.push_back(52);
+  run(2);
+  m.prompts[1].mtp_pos++; // inconsistent shifted state must fall back
+  q.ids.push_back(53);
+  run(2);
+  assert(boundaries()==Tokens({2,4}));
+  in.expect_error=true;
+  q.force={VOCAB};
+  request(m,in,q,sampler);
+  assert(!in.expect_error && boundaries().empty());
+  q.force.clear();
+  run(0);
+  q.ids.push_back(54);
+  run(4);
+  for (bool prefill : {false,true}) {
+    m.cancel=&q.cancel;
+    m.cancel_prefill=prefill;
+    q.ids.push_back(14);
+    run(q.ids.size()-1);
+    assert(q.cancel && boundaries().empty());
+    q.cancel=false;
+    m.cancel=nullptr;
+    run(0);
+    q.ids.push_back(15);
+    run(q.ids.size()-1);
+  }
+  m.vision=std::make_shared<NcVision>();
+  proto::VisImg image{1,2,2,uint32_t(q.ids.size())};
+  image.pixels.resize(4*768);
+  q.imgs={image};
+  q.ids.insert(q.ids.end(),{IMG,IMG_END});
+  run(0);
+  assert(boundaries().empty());
+}
+
+static void test_controls() {
+  using namespace dankattn;
+  for (bool spec : {false,true}) {
+    setenv("DANKATTN_NC_CONSTRAINED",spec ? "1" : "0",1);
+    Model m;
+    GpuSampler sampler;
+    sched::Req q;
+    q.flags=1|64|256;
+    q.ids={50,51};
+    q.max_new=7;
+    sched::Inbox in;
+    // Interrupt verification with a grammar jump after one accepted draft.
+    // Only target samples consume masks. A rejected draft consumes no penalty.
+    in.controls={{false,{60}},{false,{100}},{true,{61,62}},
+                 {false,{63}},{false,{64}},{false,{65}}};
+    sched::samples={60,100,0,0,63,64,65};
+    sched::sampled.clear();
+    request(m,in,q,sampler);
+    assert(in.generated==7 && in.accepted==unsigned(spec) && in.consumed==in.controls.size());
+    assert(sched::sampled==Tokens({2,3,6,7,8}));
+    assert(q.seen_counts.size()==7 && q.seen_counts.at(100)==1 && m.pos==8);
+    if (spec) assert(m.shifted==Tokens({51,60,100,61,62,63,64}));
+    else assert(m.shifted.empty());
+  }
+  unsetenv("DANKATTN_NC_CONSTRAINED");
+}
+} // namespace nemochonk
+
 int main() {
+  unsetenv("DANKATTN_NC_ADAPTIVE");
+  unsetenv("DANKATTN_NC_CONSTRAINED");
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+  nemochonk::test_suffix_lookup();
+  nemochonk::test_suffix_resume();
+  nemochonk::test_suffix_greedy();
+  nemochonk::test_margin();
+  nemochonk::test_prefix();
+  nemochonk::test_policy();
+  nemochonk::test_controls();
+  nemochonk::test_resume();
+  test_argmax();
   using namespace nemochonk;
   using namespace dankattn;
   static_assert(uint64_t(MAX_CTX)*HEAD_DIM <= UINT32_MAX);
-  static_assert(uint64_t(PFM)*MAX_CTX*4 == 1ull<<31);
+  static_assert(score_bytes(4096) == uint64_t(PFM)*4096*4);
+  static_assert(score_bytes(MAX_CTX) == (256ull<<20));
+  static_assert(score_rows(MAX_CTX,4096) >= PFM && score_rows(MAX_CTX,MAX_CTX) == 64);
+  for (uint32_t cap : {4096u,65536u,65537u,MAX_CTX-1,MAX_CTX}) {
+    const uint32_t rows = score_rows(cap,cap);
+    assert(rows > 0);
+    uint32_t covered = 0;
+    for (uint32_t first=0; first<PFM; first+=rows) {
+      const auto count = std::min(rows,PFM-first);
+      assert(uint64_t(count)*cap*sizeof(uint32_t) <= score_bytes(cap));
+      covered += count;
+    }
+    assert(covered == PFM);
+  }
   Model m;
+  unsetenv("DANKATTN_MTP_DEPTH");
+  assert(Decoder(m,true).mtp_depth==3);
+  for (auto bad : {"", "0", "5", "2x"}) {
+    setenv("DANKATTN_MTP_DEPTH",bad,1);
+    assert(Decoder(m,true).mtp_depth==3);
+  }
+  for (uint32_t depth=0;depth<=MAX_MTP_DEPTH;++depth) {
+    setenv("DANKATTN_MTP_DEPTH",std::to_string(std::max(1u,depth)).c_str(),1);
+    Model probe;
+    probe.chain=true;
+    Decoder dec(probe,true);
+    dec.feed(Tokens{10,20,30});
+    Tokens expected{40,41,42,43,44};
+    expected.resize(depth+1);
+    assert(dec.propose(40,depth ? MAXM : 0)==expected);
+    assert(probe.waits==1 && probe.predictions==depth && probe.cache_pass==(depth==0));
+    assert(Tokens(probe.input,probe.input+3)==Tokens({20,30,40}));
+    assert(probe.mtp_pos==3 && dec.pending==0);
+
+    Decoder greedy(probe,true,true);
+    auto last=greedy.feed(Tokens{10,20,39});
+    uint32_t anchor=greedy.winners[last];
+    assert(anchor==40);
+    Tokens emitted;
+    auto sample=[&](uint32_t row,uint32_t) { return greedy.winners[row]; };
+    auto emit=[&](uint32_t t) { emitted.push_back(t); return false; };
+    assert(!greedy.round(anchor,depth,sample,emit));
+    for (auto& t : expected) ++t;
+    assert(emitted==expected && greedy.accepted==depth && !probe.replays);
+  }
+  unsetenv("DANKATTN_MTP_DEPTH");
+  {
+    // Repeated suffix at token 37 of the raw_code greedy24 fixture.
+    Decoder dec(m,true);
+    dec.feed(Tokens{17973,83009,4444,1045,1049,1041,1677,17973,83009});
+    assert(dec.propose(4444,MAXM)==Tokens({4444,1045,1049,1041}));
+    assert(dec.lookup_rounds==1 && m.cache_pass);
+  }
+  for (bool overlay : {false,true}) {
+    Model probe;
+    probe.has_mtp=overlay;
+    Decoder dec(probe,true);
+    Tokens prompt;
+    for (uint32_t t=10;t<42;++t) prompt.push_back(t);
+    for (uint32_t t=10;t<25;++t) prompt.push_back(t);
+    dec.feed(prompt);
+    auto v=dec.propose(25,100);
+    assert(v==Tokens(prompt.begin()+15,prompt.begin()+15+MAXM));
+    assert(dec.lookup_rounds==1 && probe.predictions==0);
+    if (overlay) assert(probe.cache_pass && probe.mtp_pos==probe.pos && !dec.pending);
+    // Reject the second lookup token, then resume MTP from just the committed rows.
+    Decoder retry(probe,true);
+    retry.feed(prompt);
+    uint32_t anchor=25;
+    auto sample=[](uint32_t row, uint32_t) { return row ? 99u : 26u; };
+    auto emit=[](uint32_t) { return false; };
+    assert(!retry.round(anchor,5,sample,emit));
+    assert(retry.lookup_rounds==1 && retry.lookup_tokens==5 && retry.proposed==5 && retry.accepted==1);
+    assert(probe.replays==1 && probe.pos==prompt.size()+2 && anchor==99);
+    assert(probe.read_base==0 && probe.write_base==0);
+    if (overlay) {
+      assert(retry.propose(anchor,3)==Tokens({99,100,100,100}));
+      assert(probe.mtp_pos==probe.pos && !probe.cache_pass);
+      assert(probe.input[0]==26 && probe.input[1]==99);
+    }
+  }
+  // A saved bank must survive several single-row steps in vtest/pfcheck.
+  m.banks=2;
+  for (auto base : {0u,N_GDP}) {
+    assert(m.read_base==base);
+    m.save();
+    assert(m.write_base==N_GDP-base);
+    m.step(Tokens{42});
+    m.step(Tokens{43});
+    assert(m.read_base==N_GDP-base);
+    m.restore();
+    assert(m.read_base==base && m.write_base==base && m.pos==m.saved_pos);
+    m.save();
+    m.step(Tokens{42,43});
+  }
+  m.banks=2+NC_GDP_PREFIXES;
   sched::Inbox in;
   GpuSampler sampler;
   sched::Req q;
   q.flags=1;
   sched::samples.assign(16,100);
-  for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,2047u,2048u,2049u,MAX_CTX-8}) {
+  for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,PFM-1,PFM,PFM+1,PFM+MAXM,PFM+MAXM+1,3072u,MAX_CTX-8}) {
     q.ids.assign(n,100);
     for (auto limit : {0u,1u,2u,8u,UINT32_MAX}) {
       if (limit==UINT32_MAX && n!=MAX_CTX-8) continue;
       q.max_new=limit;
       request(m,in,q,sampler);
-      assert(in.generated==std::min(limit,MAX_CTX-n));
+      assert(in.generated==std::min(limit,MAX_CTX-n) && m.replays==0);
       assert(m.pos==n+(in.generated ? in.generated-1 : 0));
     }
   }
@@ -104,11 +844,11 @@ int main() {
   q.ids.assign(INDEX_TOPK-2,100);
   sched::samples[1]=101; // reject first draft after crossing 2048
   request(m,in,q,sampler);
-  assert(m.restores==1 && m.saved>=INDEX_TOPK-1 && in.generated==8);
+  assert(!m.replays && m.saved_pos>=INDEX_TOPK-1 && in.generated==8);
   sched::samples[1]=100;
   sched::samples[2]=EOS;
   request(m,in,q,sampler);
-  assert(m.restores==1 && m.pos==INDEX_TOPK && in.generated==2 && in.accepted==1);
+  assert(!m.replays && m.pos==INDEX_TOPK && in.generated==2 && in.accepted==1);
   m.draft_token=EOS;
   sched::samples[1]=EOS;
   request(m,in,q,sampler);
@@ -117,14 +857,14 @@ int main() {
   q.flags=5; q.budget=5; q.force={THINK_END};
   sched::samples={THINK,100,THINK_END,100,100,100,100,100};
   request(m,in,q,sampler);
-  assert(in.generated==8 && m.restores==1);
-  q.flags=129; q.ids.assign(1025,100);
+  assert(in.generated==8 && !m.replays);
+  q.flags=129; q.ids.assign(PFM+1,100);
   m.cancel=&q.cancel;
   for (bool pf : {true,false}) {
     m.cancel_prefill=pf;
     q.cancel=false;
     request(m,in,q,sampler);
-    assert(q.cancel && in.generated==(pf ? 0u : 1u) && m.restores==0);
+    assert(q.cancel && in.generated==(pf ? 0u : 1u) && m.replays==0);
     if (pf) assert(m.pos==PFM);
   }
   m.reset();

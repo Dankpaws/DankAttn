@@ -4,6 +4,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   using namespace dankattn;
   auto start = std::chrono::steady_clock::now();
   auto error = [&](const std::string& reason) {
+    m.discard_prompt();
     proto::send_err(q.rid, reason);
     in.forget(q.rid);
   };
@@ -13,10 +14,13 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   for (auto t : q.force) if (t >= VOCAB) return error("invalid forced token");
 
   bool constrained = q.flags & 64u, thinking = q.flags & 4u;
-  Decoder dec(m, (q.flags & 1u) && !constrained);
+  bool spec = (q.flags & 1u) && (!constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
+  Decoder dec(m, spec, false, q.imgs.empty() ? Rows(q.ids) : Rows{});
+  const uint32_t reused = m.pos;
   bad = m.images(q.ids, q.imgs, &q.cancel);
   if (!bad.empty()) return error(bad);
-  uint32_t row = dec.feed(q.ids, &q.cancel);
+  uint32_t row = dec.feed(Rows(q.ids).subspan(reused), &q.cancel);
+  if (!q.cancel && q.imgs.empty()) m.save_prompt(q.ids, dec.pending, spec);
   double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   uint32_t count = 0, thoughts = 0, anchor = 0;
   uint32_t max_new = std::min(q.max_new, m.cap - uint32_t(q.ids.size()));
@@ -41,40 +45,57 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     return ++count >= max_new;
   };
 
+  // Read exactly one control for each committed position. OPFF replaces
+  // sampling there, including in the middle of an accepted draft run.
+  bool jump = false, closed = false, invalid = false;
+  auto control = [&] {
+    if (!constrained) return true;
+    do {
+      if (!in.pop_ctrl(q.rid, q.cancel, jump, mask) || q.cancel) {
+        closed = true;
+        return false;
+      }
+    } while (jump && mask.empty());
+    invalid = std::any_of(mask.begin(), mask.end(), [](uint32_t t){ return t >= VOCAB; });
+    return !jump && !invalid;
+  };
   bool have_anchor = false;
   while (!q.cancel && count < max_new) {
     bool force = thinking && thoughts >= q.budget && !q.force.empty();
-    if (have_anchor && !force && !constrained) {
+    control();
+    if (closed) break;
+    if (invalid) return error(jump ? "invalid jump token" : "invalid mask");
+    if (have_anchor && !force && !jump && (!constrained || dec.speculate)) {
       auto room = max_new - count - 1;
       if (thinking && thoughts < q.budget) room = std::min(room, q.budget - thoughts - 1);
-      if (dec.round(anchor, room, sample, emit, &q.cancel)) break;
-      continue;
+      auto before = [&](uint32_t r) { return !r || control(); };
+      if (dec.round(anchor, room, sample, emit, &q.cancel, before, mask) || closed) break;
+      if (invalid) return error(jump ? "invalid jump token" : "invalid mask");
+      if (!jump) continue;
+      have_anchor = false; // interrupted round already committed its input
     }
     if (have_anchor) {
       row = dec.feed(Rows(&anchor, 1), &q.cancel);
       if (q.cancel) break;
       have_anchor = false;
     }
-    bool jump = false;
-    if (constrained && !in.pop_ctrl(q.rid, q.cancel, jump, mask)) break;
     if (force || jump) {
       if (force) thinking = false;
       const auto& span = force ? q.force : mask;
       bool stop = false;
       for (auto t : span) {
-        if (t >= VOCAB) return error("invalid jump token");
         if (emit(t)) { stop = true; break; }
       }
       if (stop) break;
       if (!span.empty()) row = dec.feed(span, &q.cancel);
       continue;
     }
-    for (auto t : mask) if (t >= VOCAB) return error("invalid mask");
     anchor = sample(row, m.pos);
     if (emit(anchor)) break;
     have_anchor = true;
   }
-  sched::finish_request(in, q, 0, count, dec.speculate ? dec.rounds : 0, dec.accepted,
+  if (q.cancel || closed) m.discard_prompt();
+  sched::finish_request(in, q, reused, count, dec.speculate ? dec.rounds : 0, dec.accepted,
                         count >= max_new, pms, start, FAMILY, "slot", 0);
 }
 

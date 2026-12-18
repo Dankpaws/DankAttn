@@ -77,20 +77,62 @@ done
 "$BIN" "$PACK" gen "$work/chat_primes.json" 32 >"$work/gen"
 cat "$work/gen"
 "$BIN" "$PACK" bench "$work/long_3k.json" 128
-"$BIN" "$PACK" spec "$work/chat_primes.json" 32 >"$work/spec" 2>"$work/spec.log"
+DANKATTN_MTP_DEPTH=3 "$BIN" "$PACK" spec "$work/chat_primes.json" 32 >"$work/spec" 2>"$work/spec.log"
 cat "$work/spec.log"
 cmp "$work/gen" "$work/spec"
 "$PY" - "$work/spec.log" <<'PY'
 import re, sys
-m = re.search(r"spec mtp rounds (\d+) accepted (\d+)/(\d+)", open(sys.argv[1]).read())
+m = re.search(r"spec mtp rounds (\d+) accepted (\d+)/(\d+).*depth 3 lookup rounds (\d+) proposed (\d+)", open(sys.argv[1]).read())
 if not m:
     sys.exit("no MTP acceptance report")
-rounds, accepted, proposed = map(int, m.groups())
-if not (0 < accepted <= proposed and 2 * rounds < proposed <= 3 * rounds):
+rounds, accepted, proposed, hits, copied = map(int, m.groups())
+if not (0 < accepted <= proposed and 2 * (rounds - hits) < proposed - copied <= 3 * (rounds - hits)):
     sys.exit("expected depth-3 MTP drafts with nonzero acceptance")
 PY
-sh "$SERVE" start
+"$BIN" "$PACK" gen "$work/raw_code.json" 128 >"$work/code.gen"
+for depth in 1 2 3 4; do
+  DANKATTN_MTP_DEPTH=$depth "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/code.spec.$depth"
+  cmp "$work/code.gen" "$work/code.spec.$depth"
+done
+(
+  unset DANKATTN_MTP_DEPTH DANKATTN_NC_FOURTH_MARGIN
+  DANKATTN_NC_ADAPTIVE=0 "$BIN" "$PACK" spec "$work/chat_primes.json" 32 >"$work/gated" 2>"$work/gated.log"
+  cat "$work/gated.log"
+  grep -Eq "^fourth margin 3 eligible [1-9][0-9]* drafted [1-9]" "$work/gated.log"
+  cmp "$work/gen" "$work/gated"
+  DANKATTN_NC_ADAPTIVE=1 DANKATTN_NC_PREFIX=1 "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/adaptive" 2>"$work/adaptive.log"
+  cat "$work/adaptive.log"
+  grep -Eq "^policy adaptive .*prefix selections [1-9]" "$work/adaptive.log"
+  cmp "$work/code.gen" "$work/adaptive"
+  DANKATTN_NC_PREFIX=0 "$BIN" "$PACK" spec "$work/raw_code.json" 128 >"$work/replay"
+  cmp "$work/code.gen" "$work/replay"
+)
+DANKATTN_NC_PREFIX=1 "$BIN" "$PACK" prefixcheck "$work/chat_primes.json"
+DANKATTN_NC_PREFIX=1 "$PY" nemochonk/check_spec.py "$BIN" "$PACK" "$work/chat_primes.json" "$work/gen"
+DANKATTN_NC_CONSTRAINED=1 sh "$SERVE" start
 sh "$SERVE" smoke
+"$PY" - "$NEMOCHONK_PORT" <<'PY'
+import json, os, sys
+from urllib.request import Request, urlopen
+
+schema = dict(type="object", required=["answer"], additionalProperties=False,
+              properties={"answer": dict(type="string", enum=["north", "south"])})
+for logprobs in (False, True):
+    body = dict(messages=[dict(role="user", content="Choose north or south.")],
+                response_format=dict(type="json_schema", json_schema=dict(name="direction", schema=schema)),
+                temperature=0, max_tokens=48, logprobs=logprobs)
+    req = Request(f"http://127.0.0.1:{sys.argv[1]}/v1/chat/completions", json.dumps(body).encode(),
+                  {"Content-Type": "application/json"})
+    if os.getenv("DANKATTN_API_KEY"):
+        req.add_header("Authorization", "Bearer " + os.environ["DANKATTN_API_KEY"])
+    with urlopen(req, timeout=120) as response:
+        choice = json.load(response)["choices"][0]
+    if json.loads(choice["message"]["content"]) not in ({"answer": "north"}, {"answer": "south"}):
+        sys.exit("schema smoke failed")
+    if logprobs and not choice.get("logprobs", {}).get("content"):
+        sys.exit("missing constrained logprobs")
+print("schema smoke PASS")
+PY
 if "$PY" -c 'import json, sys; sys.exit(not json.load(open(sys.argv[1]))["overlays"].get("vision"))' "$PACK/manifest.json"; then
   "$PY" - "$REF/test_image.png" "$NEMOCHONK_PORT" <<'PY'
 import base64, json, os, re, sys

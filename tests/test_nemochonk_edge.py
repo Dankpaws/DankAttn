@@ -91,7 +91,7 @@ class Edges(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.tok = tokenizer(self.root)
         self.engine = FakeEngine()
         pack(self.root)
@@ -99,13 +99,13 @@ class Edges(unittest.IsolatedAsyncioTestCase):
     def ids(self, text):
         return self.tok.encode(text).ids
 
-    def client(self):
+    def client(self, cap=256):
         with patch.dict(os.environ, {"DANKATTN_API_KEY": "secret"}):
             ap = argparse.ArgumentParser()
             server.add_security_args(ap)
             args = ap.parse_args([])
         vars(args).update(pack=str(self.root), engine="unused", model_id="nemochonk",
-                          cap=256, idle_unload=0, no_spec=False, allow_local_media="")
+                          cap=cap, idle_unload=0, no_spec=False, allow_local_media="")
         with patch.object(server, "Tekken", return_value=self.tok), patch.object(
                 server, "NemoEngine", return_value=self.engine):
             app = server.create_app(args)
@@ -204,6 +204,68 @@ class Edges(unittest.IsolatedAsyncioTestCase):
         r = await c.post(CHAT, json=dict(messages=[USER], max_tokens=1))
         self.assertEqual(r.json()["choices"][0]["message"]["content"], "O")
 
+    async def test_constrained_json(self):
+        # Reply to the real driver's masks and forced spans from its worker
+        # thread. Each choice must consume just its own committed tokens.
+        class JsonEngine(FakeEngine):
+            default_stops = [2]
+
+            def __init__(self):
+                super().__init__()
+                self.lanes, self.controls = {}, []
+
+            async def submit_async(self, ids, limit, spec, temp, top_p, top_k, seed, cb, **kw):
+                rid = len(self.lanes) + 1
+                self.lanes[rid] = (cb, iter(self.tokens + self.default_stops), kw)
+                return rid
+
+            def send_ff(self, rid, span):
+                cb, expected, _ = self.lanes[rid]
+                for token in span:
+                    self.controls.append((rid, "ff", next(expected), [token]))
+                    cb(token)
+
+            def send_mask(self, rid, allowed):
+                cb, expected, kw = self.lanes[rid]
+                token = next(expected)
+                self.controls.append((rid, "mask", token, allowed))
+                if token == 2:
+                    cb(dict(prompt=10, generated=len(self.tokens), reused=0, wall_ms=1,
+                            prefill_ms=1, rounds=0, accepted=0))
+                else:
+                    if kw["top_logprobs"] is not None:
+                        cb(("logprob", token, -0.5, []))
+                    cb(token)
+
+            def fail_constraint(self, rid):
+                self.lanes[rid][0]({"error": "constraint failed"})
+
+        self.engine = eng = JsonEngine()
+        c = self.client(cap=1024)
+        c.headers["Authorization"] = "Bearer secret"
+        self.assertEqual(set(self.tok.get_vocab().values()), set(range(64, 320)))
+        schema = dict(type="object", required=["x"], additionalProperties=False,
+                      properties={"x": {"type": "string"}})
+        for rf, logprobs in [(dict(type="json_schema", json_schema=dict(schema=schema)), False),
+                             (dict(type="json_object"), True)]:
+            eng.controls.clear()
+            text = '{"x":"[THINK]😃"}'
+            eng.tokens = self.ids(text)
+            body = dict(messages=[USER], response_format=rf, thinking_budget=1, n=2, logprobs=logprobs)
+            r = await asyncio.wait_for(c.post(CHAT, json=body), 5)
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual([ch["message"]["content"] for ch in r.json()["choices"]], [text, text])
+            self.assertEqual(any(kind == "ff" for _, kind, _, _ in eng.controls), not logprobs)
+            for rid, _, token, allowed in eng.controls:
+                kw = eng.lanes[rid][2]
+                self.assertTrue(kw["constrained"])
+                self.assertEqual(kw["think_budget"], 0)
+                self.assertIn(token, allowed)
+                if token == 2:
+                    self.assertEqual(allowed, [2])
+                else:
+                    self.assertGreaterEqual(min(allowed), 64)
+
     async def test_sse(self):
         c = self.client()
         c.headers["Authorization"] = "Bearer secret"
@@ -299,14 +361,7 @@ class Edges(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(shutil.which("c++"), "requires C++20")
     def test_decoder(self):
-        src = ROOT/"engine/nemochonk"
-        request = (src/"serve.inc").read_text().split("static int serve(")[0]
-        images = (src/"nemochonk.mm").read_text().split("string Model::images(")[1].split("} // namespace")[0]
-        (self.root/"request_and_images.inc").write_text(request + "string Model::images(" + images)
-        exe = self.root/"decoder"
-        subprocess.run(["c++", "-std=c++20", "-I", ROOT, "-I", self.root,
-                        ROOT/"tests/nemochonk_decoder.cpp", "-o", exe], check=True)
-        subprocess.run([exe], check=True, stdout=subprocess.DEVNULL, cwd=self.root)
+        subprocess.run([sys.executable, ROOT/"tests/nemochonk_decoder.py"], check=True)
 
 
 if __name__ == "__main__":
