@@ -31,7 +31,15 @@ struct Model {
   void reset();
   void shortlist_reset();
   void shortlist_add(Rows ids);
-  // Text boundaries copy GDP, pending hidden rows and final logits but share one KV lineage.
+  // Only the selected lineage is live. cap follows its physical KV buffers.
+  struct Lineage;
+  std::vector<std::unique_ptr<Lineage>> lineages;
+  size_t active = 0;
+  uint64_t clock_tick = 0;
+  uint32_t full_capacity() const;
+  void select_lineage(Rows ids, bool speculative, uint32_t max_new, bool text = true);
+  void save_assistant(Rows ids, uint32_t pending, bool speculative);
+  // Text boundaries within a lineage share KV and snapshot GDP, hidden rows and logits.
   // Resume drops descendants before the decoder can overwrite their KV rows.
   size_t prompt_slots() const;
   uint32_t resume_prompt(Rows ids, bool speculative);

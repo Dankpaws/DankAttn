@@ -1080,12 +1080,30 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   vision=nc_vision_load(m.C,dir);
 }
 
+// Inactive lineages park their Metal buffers and prompt slots here. The
+// active lineage uses Impl::slot and Impl::prompts directly. GDP banks and
+// scratch are shared, since each boundary carries its own recurrent state.
+struct Model::Lineage {
+  uint32_t capacity;
+  uint64_t used = 0;
+  std::vector<KV> trunk;
+  KV draft{};
+  std::vector<Impl::Prompt> prompts;
+  Impl::Prompt assistant;
+};
+
 static size_t prompt_slot_count(size_t total, size_t per_slot) {
   if (!dankattn::env_b_alias("DANKATTN_NC_RESUME",nullptr,false)) return 0;
   size_t slots = std::clamp(dankattn::env_i_alias("DANKATTN_NC_RESUME_SLOTS",nullptr,3),1,4);
   if (total + slots*per_slot <= WIRED_LIMIT) return slots;
   fprintf(stderr,"nemochonk prompt checkpoints exceed wired budget, disabled\n");
   return 0;
+}
+
+static bool matches(const auto& p, Rows ids, bool spec, bool mtp) {
+  return !p.ids.empty() && p.speculative==spec && p.ids.size()<=ids.size() &&
+         (!spec || !mtp || p.mtp_pos+p.pending==p.ids.size()) &&
+         std::equal(p.ids.begin(),p.ids.end(),ids.begin());
 }
 
 Model::Impl::Impl(Model& model, const string& dir) : m(model) {
@@ -1136,11 +1154,39 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
   const size_t slots = prompt_slot_count(total,per_slot);
   total += slots*per_slot;
+  // Keep the assistant separate so even a single prompt slot supports
+  // exact retries. Under memory pressure retain the original prompt cache.
+  const size_t requested=std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
+  const uint32_t side=std::clamp(dankattn::env_i_alias("DANKATTN_NC_SIDE_CAP",nullptr,16384),1,int(m.cap));
+  const size_t side_bytes=size_t(side)*(na*660+(m.has_mtp?1156:0)) +
+                          (slots+1)*(snapshot+size_t(side)*sizeof(uint32_t)) + (2u<<20);
+  size_t count=0;
+  if (slots && total+per_slot<=WIRED_LIMIT) {
+    total+=per_slot;
+    count=1;
+    while (count<requested && total+side_bytes<=WIRED_LIMIT) {
+      total+=side_bytes;
+      ++count;
+    }
+  }
+  if (slots)
+    fprintf(stderr,"nemochonk prompt slots %zu lineages %zu/%zu side cap %u assistant %s\n",
+            slots,std::max<size_t>(1,count),requested,count>1 ? side : 0,count ? "on" : "off");
   mtl::check_wired_limit(total,m.C.dev);
+  auto init_prompt=[&](Prompt& p, uint32_t capacity) {
+    p.data.resize(snapshot);
+    p.ids.reserve(capacity);
+  };
   prompts.resize(slots);
-  for (auto& prompt : prompts) {
-    prompt.data.resize(snapshot);
-    prompt.ids.reserve(m.cap);
+  for (auto& p : prompts) init_prompt(p,m.cap);
+  for (size_t i=0;i<count;++i) {
+    auto& l=*m.lineages.emplace_back(std::make_unique<Lineage>());
+    l.capacity=i ? side : m.cap;
+    init_prompt(l.assistant,l.capacity);
+    if (i) {
+      l.prompts.resize(slots);
+      for (auto& p : l.prompts) init_prompt(p,side);
+    }
   }
   if (total>WIRED_LIMIT) mtl::die("NemoChonk wired budget exceeded");
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
@@ -1171,13 +1217,18 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   }
   slot.state=m.C.buf(banks*state_bytes);
   slot.conv=m.C.buf(banks*conv_bytes);
-  auto cache=[&](bool fp8) {
-    auto buf=[&](size_t stride){ return m.C.buf(stride*m.cap); };
+  auto cache=[&](bool fp8, uint32_t capacity) {
+    auto buf=[&](size_t stride){ return m.C.buf(stride*capacity); };
     return KV{buf(fp8?256:512),buf(fp8?256:512),fp8?buf(8):tmp("dummy"),
               fp8?buf(8):tmp("dummy"),buf(128),buf(4)};
   };
-  for (uint32_t a=0;a<na;++a) slot.trunk.push_back(cache(true));
-  if (m.has_mtp) slot.draft=cache(false);
+  for (uint32_t a=0;a<na;++a) slot.trunk.push_back(cache(true,m.cap));
+  if (m.has_mtp) slot.draft=cache(false,m.cap);
+  for (size_t i=1;i<count;++i) {
+    auto& l=*m.lineages[i];
+    for (uint32_t a=0;a<na;++a) l.trunk.push_back(cache(true,side));
+    if (m.has_mtp) l.draft=cache(false,side);
+  }
   m.C.track=false;
   m.gpu.init(m.C.dev);
   m.gpu.add_heap(heap);
@@ -1217,6 +1268,100 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
   }
 }
 
+uint32_t Model::full_capacity() const {
+  return lineages.empty() ? cap : lineages.front()->capacity;
+}
+
+void Model::select_lineage(Rows ids, bool spec, uint32_t max_new, bool text) {
+  if (lineages.empty()) return;
+  const size_t need=ids.size()+size_t(max_new);
+  if (need>full_capacity()) mtl::die("request exceeds lineage capacity");
+  size_t chosen=0, longest=0;
+  for (size_t i=0;i<lineages.size();++i) {
+    auto& l=*lineages[i];
+    auto consider=[&](const Impl::Prompt& p) {
+      if (text && p.ids.size()>longest && matches(p,ids,spec,has_mtp)) {
+        chosen=i;
+        longest=p.ids.size();
+      }
+    };
+    consider(l.assistant);
+    for (auto& p : i==active ? impl->prompts : l.prompts) consider(p);
+  }
+  // Fill an empty primary first. Once occupied, recycle the least recently
+  // used side that can hold the entire request, including verification.
+  if (!longest && lineages[0]->used) {
+    for (size_t i=1;i<lineages.size();++i)
+      if (need<=lineages[i]->capacity && (!chosen || lineages[i]->used<lineages[chosen]->used))
+        chosen=i;
+  }
+  auto activate=[&](size_t index) {
+    if (index==active) return;
+    gpu.wait_copies();
+    auto exchange=[&](Lineage& l) {
+      impl->slot.trunk.swap(l.trunk);
+      if (has_mtp) std::swap(impl->slot.draft,l.draft);
+      impl->prompts.swap(l.prompts);
+    };
+    exchange(*lineages[active]);
+    exchange(*lineages[index]);
+    active=index;
+    cap=lineages[index]->capacity;
+    impl->slot.image_positions.clear();
+    impl->slot.embeddings.clear();
+  };
+  if (need>lineages[chosen]->capacity) {
+    // A growing side conversation needs the primary. Copy only its valid
+    // prefix once, including shifted draft KV, before retiring the side.
+    activate(0);
+    auto& src=*lineages[chosen];
+    gpu.wait_copies();
+    auto copy_kv=[](KV& dst, const KV& from, size_t n, bool fp8) {
+      auto copy=[&](Buffer d, Buffer s, size_t stride) {
+        memcpy(d.contents,s.contents,n*stride);
+      };
+      copy(dst.k,from.k,fp8?256:512);
+      copy(dst.v,from.v,fp8?256:512);
+      if (fp8) {
+        copy(dst.sk,from.sk,8);
+        copy(dst.sv,from.sv,8);
+      }
+      copy(dst.index,from.index,128);
+      copy(dst.scale,from.scale,4);
+    };
+    for (size_t a=0;a<src.trunk.size();++a)
+      copy_kv(impl->slot.trunk[a],src.trunk[a],longest,true);
+    auto promote=[&](Impl::Prompt& dst, Impl::Prompt& p) {
+      dst.ids.clear();
+      if (matches(p,ids,spec,has_mtp)) {
+        dst=p;
+        if (has_mtp && spec && p.ids.size()==longest)
+          copy_kv(impl->slot.draft,src.draft,p.mtp_pos,false);
+      }
+      p.ids.clear();
+    };
+    for (size_t i=0;i<src.prompts.size();++i) promote(impl->prompts[i],src.prompts[i]);
+    promote(lineages[0]->assistant,src.assistant);
+    src.used=0;
+  } else {
+    activate(chosen);
+  }
+}
+
+void Model::save_assistant(Rows ids, uint32_t pending, bool spec) {
+  if (lineages.empty() || ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
+      !impl->slot.image_positions.empty() || (spec && has_mtp && mtp_pos+pending!=pos)) return;
+  auto& p=lineages[active]->assistant;
+  p.pending=pending;
+  p.mtp_pos=mtp_pos;
+  p.speculative=spec;
+  // Verification may have projected rejected rows after the committed
+  // prefix. A replay without projection leaves those verification logits.
+  impl->last_logit_row=pending-1;
+  impl->copy_prompt(p,false,true);
+  p.ids.assign(ids.begin(),ids.end());
+}
+
 size_t Model::prompt_slots() const { return impl->prompts.size(); }
 
 void Model::shortlist_reset() {
@@ -1242,6 +1387,12 @@ void Model::shortlist_add(Rows ids) {
 }
 
 void Model::discard_prompt() {
+#ifdef __OBJC__
+  if (!lineages.empty()) {
+    lineages[active]->assistant.ids.clear();
+    lineages[active]->used=0;
+  }
+#endif
   for (auto& p : impl->prompts) p.ids.clear();
 }
 
@@ -1252,6 +1403,9 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
       !impl->slot.image_positions.empty() ||
       (speculative && has_mtp && mtp_pos+pending!=pos)) return discard_prompt();
 
+#ifdef __OBJC__
+  if (!lineages.empty()) lineages[active]->used=++clock_tick;
+#endif
   // Resume left only ancestors. Reuse an equal boundary or the first free slot.
   auto it = std::find_if(slots.begin(),slots.end(),[&](const auto& p) {
     return p.ids.empty() || p.ids.size()==pos;
@@ -1270,17 +1424,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   auto& slots = impl->prompts;
-  // KV/index rows are shared. Drop every skipped descendant before any new
-  // writes. An exact retry also restores the final logits into row zero.
-  for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
-    auto& p = *it;
-    if (p.ids.empty()) continue;
-    if (p.speculative!=speculative || p.ids.size()>ids.size() ||
-        (speculative && has_mtp && p.mtp_pos+p.pending!=p.ids.size()) ||
-        !std::equal(p.ids.begin(),p.ids.end(),ids.begin())) {
-      p.ids.clear();
-      continue;
-    }
+  auto restore=[&](auto& p) {
     impl->copy_prompt(p,true,p.ids.size()==ids.size());
     impl->read_base=impl->write_base=impl->prefixes=0;
     pos = uint32_t(p.ids.size());
@@ -1288,6 +1432,23 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     shortlist_reset();
     shortlist_add(ids.first(pos));
     return p.pending;
+  };
+  // The assistant checkpoint is always the youngest descendant. Consume
+  // it before saving a new prompt, even on an exact assistant retry.
+#ifdef __OBJC__
+  if (!lineages.empty()) {
+    auto& p=lineages[active]->assistant;
+    const auto pending=matches(p,ids,speculative,has_mtp) ? restore(p) : 0;
+    p.ids.clear();
+    if (pending) return pending;
+  }
+#endif
+  // Drop skipped descendants before the first write to shared KV rows.
+  for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
+    auto& p=*it;
+    if (p.ids.empty()) continue;
+    if (matches(p,ids,speculative,has_mtp)) return restore(p);
+    p.ids.clear();
   }
   return 0;
 }
