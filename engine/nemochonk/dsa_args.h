@@ -18,11 +18,21 @@ enum { NC_IDX_SG = 4, NC_IDX_BQ = 4 * NC_IDX_SG, NC_IDX_BK = 32, NC_IDX_KPANELS 
 struct NcIndexArgs {
   nc_u32 p0, first, stride, width, rows, parts; // first = local query offset of this slab
 };
+// Per-lane descriptor for batched AR DSA decode (1 row per lane, B <= 16).
+struct NcLaneDsa {
+  nc_u32 pos;      // logical position before storing this lane's token
+  nc_u32 kv_base;  // physical token base offset in unified KV buffers (multiple of 128)
+};
+struct NcDsaLanesArgs {
+  nc_u32 B, fp8, stride, width, parts, pad;
+  NcLaneDsa lanes[16];
+};
 struct NcVitArgs { nc_u32 rows, cols; }; // patch grid
 struct NcLinearArgs { nc_u32 M, N, K; };
 
 #ifndef __METAL_VERSION__
 static_assert(sizeof(NcDsaArgs)==8 && sizeof(NcIndexArgs)==24 && sizeof(NcNormArgs)==4);
+static_assert(sizeof(NcLaneDsa)==8 && sizeof(NcDsaLanesArgs)==24 + 16*8);
 static_assert(sizeof(NcVitArgs)==8 && sizeof(NcLinearArgs)==12);
 constexpr unsigned NC_ASPLIT = 16, NC_TOPK = 2048;
 constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query

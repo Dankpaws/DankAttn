@@ -46,12 +46,19 @@ struct Decoder {
     return m.draft_multi(shifted, depth, margin);
   }
 
-  // Also used for forced spans. Leave the final chunk's logits available.
-  uint32_t feed(Rows ids, const std::atomic<bool>* cancel = nullptr) {
+  struct SliceResult {
+    size_t consumed = 0;
+    uint32_t row = 0;
+  };
+
+  // Advance at most one chunk of up to max_rows tokens from ids (the full remaining suffix).
+  // Preserves exact finality, tail folding, and shifted MTP state across scheduler yields.
+  SliceResult feed_slice(Rows ids, size_t max_rows, const std::atomic<bool>* cancel = nullptr) {
     if (ids.empty()) {
       if (greedy && pending) winners = m.restored_greedy();
-      return 0;
+      return {0, 0};
     }
+    if (cancel && cancel->load()) return {0, pending ? pending - 1 : 0};
 #ifdef __OBJC__
     const char* fold = std::getenv("DANKATTN_NC_TAIL_FOLD");
     const bool fold_tail = !fold || std::string_view(fold) != "0";
@@ -59,29 +66,44 @@ struct Decoder {
     // The synchronous decoder harness only implements full-row logits.
     constexpr bool fold_tail = false;
 #endif
+    const size_t cap_rows = std::max<size_t>(1, std::min<size_t>(PFM, max_rows));
+    const size_t reserve = !fold_tail && ids.size() > MAXM ? 1 : 0;
+    const size_t lim = std::min<size_t>(cap_rows, ids.size() - reserve);
+    auto chunk = ids.first(lim);
+    // A resumed prompt or a previous feed can still own pending hidden rows.
+    if (pending) catch_up(chunk.front(), 0);
+    if (cancel && cancel->load()) return {0, pending ? pending - 1 : 0};
+    auto rest = ids.subspan(chunk.size());
+    const bool advance_mtp = !rest.empty() && speculate && m.has_mtp;
+    const bool folded = rest.empty() && chunk.size() > MAXM;
+    if (advance_mtp) m.step_prefill_with_mtp(chunk, rest.front());
+#ifdef __OBJC__
+    else if (folded && speculate && m.has_mtp) winners = step_tail_with_mtp(m, chunk, greedy);
+#endif
+    else if (greedy && rest.empty()) winners = m.step_greedy(chunk, true);
+    else m.step(chunk, rest.empty(), true);
+    m.shortlist_add(chunk);
+    // Folded logits and the sole pending hidden row both start at row zero.
+    pending = advance_mtp ? 0 : folded ? 1 : uint32_t(chunk.size());
+    history.insert(history.end(), chunk.begin(), chunk.end());
+    return {chunk.size(), pending ? pending - 1 : 0};
+  }
+
+  // Also used for forced spans. Leave the final chunk's logits available.
+  uint32_t feed(Rows ids, const std::atomic<bool>* cancel = nullptr) {
+    if (ids.empty()) {
+      if (greedy && pending) winners = m.restored_greedy();
+      return 0;
+    }
+    uint32_t row = 0;
     while (!ids.empty()) {
       if (cancel && cancel->load()) break;
-      const size_t reserve = !fold_tail && ids.size() > MAXM ? 1 : 0;
-      const size_t lim = std::min<size_t>(PFM, ids.size() - reserve);
-      auto chunk = ids.first(lim);
-      // A resumed prompt or a previous feed can still own pending hidden rows.
-      if (pending) catch_up(chunk.front(), 0);
-      if (cancel && cancel->load()) break;
-      ids = ids.subspan(chunk.size());
-      const bool advance_mtp = !ids.empty() && speculate && m.has_mtp;
-      const bool folded = ids.empty() && chunk.size() > MAXM;
-      if (advance_mtp) m.step_prefill_with_mtp(chunk, ids.front());
-#ifdef __OBJC__
-      else if (folded && speculate && m.has_mtp) winners = step_tail_with_mtp(m, chunk, greedy);
-#endif
-      else if (greedy && ids.empty()) winners = m.step_greedy(chunk, true);
-      else m.step(chunk, ids.empty(), true);
-      m.shortlist_add(chunk);
-      // Folded logits and the sole pending hidden row both start at row zero.
-      pending = advance_mtp ? 0 : folded ? 1 : uint32_t(chunk.size());
-      history.insert(history.end(), chunk.begin(), chunk.end());
+      auto r = feed_slice(ids, PFM, cancel);
+      row = r.row;
+      if (!r.consumed) break;
+      ids = ids.subspan(r.consumed);
     }
-    return pending ? pending - 1 : 0;
+    return row;
   }
 
   Tokens propose(uint32_t anchor, uint32_t limit, Rows allowed = {}) {

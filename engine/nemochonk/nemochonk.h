@@ -58,6 +58,15 @@ struct Model {
   void step_prefill_with_mtp(Rows ids, uint32_t next);
   // One token per target row, valid until the next greedy step.
   Rows step_greedy(Rows ids, bool prefill = false);
+  // Multi-lane concurrent execution (DANKATTN_NC_LANES > 1).
+  uint32_t lane_count() const;
+  uint32_t lane_capacity(uint32_t lane) const;
+  uint32_t lane_pos(uint32_t lane) const;
+  void set_active_lane(uint32_t lane);
+  void reset_lane(uint32_t lane);
+  // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
+  // Leaves logits in row(0..B-1); returns greedy winners when greedy=true.
+  Rows step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy = false);
   // Depth zero advances the shifted prefix without projecting logits.
   Tokens draft_multi(Rows shifted, uint32_t depth, float fourth_margin = 0);
   const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }

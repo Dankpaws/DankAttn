@@ -53,6 +53,37 @@ struct Model::Impl {
   // entire destination, so only the initial bank needs clearing.
   uint32_t banks = 2, prefixes = 0;
   uint32_t ng = 0, read_base = 0, write_base = 0, saved_base = 0;
+  struct Lane {
+    uint32_t cap = 0;
+    uint32_t kv_base = 0;
+    uint32_t gdp_base = 0;
+    uint32_t gdp_banks = 2;
+    uint32_t pos = 0;
+    uint32_t mtp_pos = 0;
+    uint32_t read_base = 0;
+    uint32_t write_base = 0;
+  };
+  std::vector<Lane> lanes;
+  uint32_t active_lane = 0;
+  uint32_t total_gdp_banks = 2;
+  uint32_t total_kv_cap = 0;
+  void sync_active_to_lane() {
+    if (lanes.empty()) return;
+    auto& L = lanes[active_lane];
+    L.pos = m.pos;
+    L.mtp_pos = m.mtp_pos;
+    L.read_base = read_base;
+    L.write_base = write_base;
+  }
+  void load_active_from_lane(uint32_t lane) {
+    active_lane = lane;
+    const auto& L = lanes[lane];
+    m.pos = L.pos;
+    m.mtp_pos = L.mtp_pos;
+    m.cap = L.cap;
+    read_base = L.read_base;
+    write_base = L.write_base;
+  }
   std::shared_ptr<NcVision> vision;
   std::unordered_map<string,Weight> weights;
   std::vector<Buffer> files;
@@ -95,12 +126,14 @@ struct Model::Impl {
   X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
   X(q4_lmhead_argmax) X(q4_lmhead_pair) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
-  X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_merge) \
+  X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_decode_lanes) X(dsa_merge) \
   X(dsa_prefill) X(embed_repeat) X(fourth_gate) X(frag) X(frag_pf) \
-  X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
-  X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
-  X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
-  X(idx_hist) X(idx_cut) X(idx_compact) X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
+  X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_lanes) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
+  X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_lanes) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
+  X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_fp8_quant_store_lanes) X(idx_key_store) X(idx_key_store_lanes) \
+  X(idx_score_topk2048) X(idx_score_topk2048_lanes) X(idx_scores) \
+  X(idx_hist) X(idx_hist_lanes) X(idx_cut) X(idx_cut_lanes) X(idx_compact) X(idx_compact_lanes) X(idx_scores_small) X(idx_scores_small_lanes) \
+  X(kv_store_bf16) X(kv_store_fp8) X(kv_store_fp8_lanes) X(layernorm_f32) X(moe_combine_rmsnorm) \
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_scores_multi) X(moe_router_scores_five) \
   X(moe_router_top10) X(moe_router_top10_plan) \
   X(moe_router_top10_single) \
@@ -279,13 +312,17 @@ struct Model::Impl {
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
   void gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffer y, uint32_t cache, bool pf,
            const string& route);
+  void gdp_lanes(const string& p, Buffer x, Buffer mx, Buffer y, const string& route, NcGdpLanesArgs& ga);
   void route_scores(const string& p, Buffer shortcut);
   void route_plan(const string& p, Order order=Joined);
   Buffer combine_moe(const string& p, Order order);
   std::pair<Buffer,Buffer> finish_moe(const string& p, Buffer x, Buffer mx, Order order);
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
-                 bool cache_only=false, const string& route={});
+                 bool cache_only=false, const string& route={}, uint32_t kv_base=0);
+  void attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, Buffer mx, const string& route,
+                       const NcDsaLanesArgs& da, bool any_select, uint32_t max_keys);
   void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil, uint32_t next=VOCAB);
+  void forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token, const Raw* margin);
 };
@@ -699,8 +736,18 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
 }
 
 void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
-                            bool cache_only, const string& route) {
+                            bool cache_only, const string& route, uint32_t kv_base) {
   const bool overlap = !route.empty() && M <= MAXM;
+  const size_t kv_off = size_t(kv_base) * (fp8 ? 256 : 512);
+  const size_t sc_off = fp8 ? size_t(kv_base) * 8 : 0;
+  const size_t idx_off = size_t(kv_base) * 128;
+  const size_t isc_off = size_t(kv_base) * 4;
+  Arg kv_k = kv_off ? Arg(Raw{kv.k, kv_off, 0}) : Arg(kv.k);
+  Arg kv_v = kv_off ? Arg(Raw{kv.v, kv_off, 0}) : Arg(kv.v);
+  Arg kv_sk = sc_off ? Arg(Raw{kv.sk, sc_off, 0}) : Arg(kv.sk);
+  Arg kv_sv = sc_off ? Arg(Raw{kv.sv, sc_off, 0}) : Arg(kv.sv);
+  Arg kv_idx = idx_off ? Arg(Raw{kv.index, idx_off, 0}) : Arg(kv.index);
+  Arg kv_isc = isc_off ? Arg(Raw{kv.scale, isc_off, 0}) : Arg(kv.scale);
   Buffer latent=nil, input=nil, h=nil, combined=nil;
   if (overlap) {
     // Trunk decode supplies Q/K/V in wide_frag. Router and down only read shortcut.
@@ -716,8 +763,8 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   if (overlap) route_plan(route,Independent);
   mm(p+"mqa.wv",80,256,D,f,v,true,false,kv_order);
   NcDsaArgs a{pos,uint32_t(fp8)};
-  if (fp8) run(nc_kv_store_fp8,grid(M,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv},a,6);
-  else run(nc_kv_store_bf16,grid(M),256,{k,v,kv.k,kv.v},a,4);
+  if (fp8) run(nc_kv_store_fp8,grid(M,4),32,{k,v,kv_k,kv_v,kv_sk,kv_sv},a,6);
+  else run(nc_kv_store_bf16,grid(M),256,{k,v,kv_k,kv_v},a,4);
 
   string i=p+"idx.";
   auto qi=tmp("qi"), ki=tmp("ki"), wi=tmp("wi"), norm=tmp("norm");
@@ -736,17 +783,17 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   if (overlap) input=frag(latent,LATENT,true,1,Independent);
   run(nc_layernorm_f32,grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
   if (!select) {
-    run(nc_idx_key_store,grid(M),32,{norm,kv.index,kv.scale},a,3);
+    run(nc_idx_key_store,grid(M),32,{norm,kv_idx,kv_isc},a,3);
     if (cache_only) return;
   } else {
-    run(nc_idx_fp8_quant_store,grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
+    run(nc_idx_fp8_quant_store,grid(M),32,{qi,norm,q8,kv_idx,qs,kv_isc},a,6);
     mm(i+"weights_proj",16,4,D,x,wi);
     const uint32_t width = pos+M;
     const uint32_t parts = M <= MAXM && width > 4096 ? 32 : 4;
     // Compact only up to half a row, so scores and IDs share one extra row.
     const uint32_t stride = score_stride(width,parts);
     const uint32_t rows = score_batch_rows(score_slab_bytes,stride,M);
-    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",score_slab_bytes)};
+    Args args{q8,kv_idx,qs,kv_isc,wi,sel,tmp("scores",score_slab_bytes)};
     for (uint32_t first=0; first<M; first+=rows) {
       const uint32_t count = std::min(rows,M-first);
       NcIndexArgs ia{pos,first,stride,width,count,parts};
@@ -776,10 +823,10 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   const bool merged = M <= MAXM;
   if (!merged) {
     static_assert(Q_HEADS == 16 && KV_HEADS == 1 && HEAD_DIM == 256 && FP8_GROUP == 128);
-    run(nc_dsa_prefill,grid(M),128,{q,kv.k,kv.v,kv.sk,kv.sv,sel,o},a,7);
+    run(nc_dsa_prefill,grid(M),128,{q,kv_k,kv_v,kv_sk,kv_sv,sel,o},a,7);
   } else {
     auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
-    run(nc_dsa_decode,grid(M,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},a,7);
+    run(nc_dsa_decode,grid(M,Q_HEADS/2,ASPLIT),256,{q,kv_k,kv_v,kv_sk,kv_sv,sel,part},a,7);
     if (overlap)
       mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
     run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
@@ -790,6 +837,97 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     return prefill_expert_output(*this,route,h,p+"mqa.wo",80,4096,o,y);
   }
   mm(p+"mqa.wo",80,D,4096,o,y,merged);
+  if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
+}
+
+void Model::Impl::gdp_lanes(const string& p, Buffer x, Buffer mx, Buffer y, const string& route, NcGdpLanesArgs& ga) {
+  const bool overlap = !route.empty();
+  const Order order = route.empty() ? Joined : Independent;
+  const bool quant = gdp_bits == pack::MXFP8;
+  Buffer mix_in = quant ? (mx ? mx : frag(x,D,true)) : x;
+  Buffer latent=nil, input=nil, h=nil;
+  if (overlap) {
+    latent=tmp("latent");
+    h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+    route_scores(route,tmp("shortcut"));
+    mm(route+"down_proj",weights.at(route+"down_proj").bits,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
+  }
+  auto qkv=tmp("qkv",PFM*QKV*4), mixed=tmp("mixed",PFM*QKV*4);
+  auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
+  auto g=tmp("g"), beta=tmp("beta"), f=tmp("ogate");
+  mm(p+"wqkv",gdp_bits,QKV,D,mix_in,qkv,quant,false,order);
+  mm(p+"wo_gate",gdp_bits,O_GATE,D,mix_in,gate,quant,false,order);
+  mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
+  mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l,false,false,order);
+  run(nc_gdp_conv_silu_gates_lanes,grid(QKV/128+1,ga.B),32,
+      {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
+       raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g,beta},ga,10);
+  if (overlap) {
+    route_plan(route,Independent);
+    input=frag(latent,LATENT,true,1,Independent);
+  }
+  run(nc_gdp_decode_step_ogate_lanes,grid(GDP_HEADS,ga.B),1024,
+      {mixed,g,beta,slot.state,gate,raw(p+"o_norm",O_GATE),f},ga,7);
+  if (overlap) {
+    mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
+  }
+  if (quant) f=frag(f,O_GATE,true);
+  mm(p+"wo",gdp_bits,D,O_GATE,f,y,quant);
+  if (overlap) {
+    mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
+  }
+}
+
+void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, Buffer mx, const string& route,
+                                  const NcDsaLanesArgs& da, bool any_select, uint32_t max_keys) {
+  const bool overlap = !route.empty();
+  Buffer latent=nil, input=nil, h=nil, combined=nil;
+  if (overlap) {
+    latent=tmp("latent");
+    route_scores(route,tmp("shortcut"));
+    mm(route+"down_proj",weights.at(route+"down_proj").bits,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
+  }
+  auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
+  auto f=mx ? mx : frag(x,D,true);
+  mm(p+"mqa.wq",80,4096,D,f,q,true,false,route.empty() ? Joined : Independent);
+  mm(p+"mqa.wk",80,256,D,f,k,true,false,Joined);
+  if (overlap) route_plan(route,Independent);
+  mm(p+"mqa.wv",80,256,D,f,v,true,false,Joined);
+  run(nc_kv_store_fp8_lanes,grid(da.B,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv},da,6);
+
+  string i=p+"idx.";
+  auto qi=tmp("qi"), ki=tmp("ki"), wi=tmp("wi"), norm=tmp("norm");
+  auto q8=tmp("q8"), qs=tmp("qs"), sel=tmp("selected");
+  if (any_select) {
+    run(nc_layernorm_f32,grid(M),128,{x,raw(i+"q_in_norm_w",D),raw(i+"q_in_norm_b",D),norm},NcNormArgs{D},4);
+    mm(i+"wq_b",80,512,D,norm,qi);
+  }
+  mm(i+"wk",16,128,D,x,ki,false);
+  if (overlap) input=frag(latent,LATENT,true,1,Independent);
+  run(nc_layernorm_f32,grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
+  if (!any_select) {
+    run(nc_idx_key_store_lanes,grid(da.B),32,{norm,kv.index,kv.scale},da,3);
+  } else {
+    run(nc_idx_fp8_quant_store_lanes,grid(da.B),32,{qi,norm,q8,kv.index,qs,kv.scale},da,6);
+    mm(i+"weights_proj",16,4,D,x,wi);
+    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",score_slab_bytes)};
+    run(nc_idx_scores_small_lanes,grid((max_keys+7)/8,da.B),256,args,da,7);
+    run(nc_idx_hist_lanes,grid(da.parts,da.B),256,args,da,7);
+    run(nc_idx_cut_lanes,grid(da.B),256,args,da,7);
+    run(nc_idx_compact_lanes,grid(da.parts,da.B),256,args,da,7);
+    run(nc_idx_score_topk2048_lanes,grid(da.B),1024,args,da,7);
+  }
+  if (overlap) {
+    h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+    mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
+  }
+  auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
+  run(nc_dsa_decode_lanes,grid(da.B,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},da,7);
+  if (overlap)
+    mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
+  run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
+  if (overlap) combined=combine_moe(route,Independent);
+  mm(p+"mqa.wo",80,D,4096,o,y,true);
   if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
@@ -891,7 +1029,8 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
       mm(route+"down_proj",weights.at(route+"down_proj").bits,LATENT,D,short_f,tmp("latent"),true,false,Independent);
     }
     if (block.gdp) gdp(p+"gdp.",x,wide,mixer_mx,update,block.cache,pf,route);
-    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mixer_mx,false,route);
+    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mixer_mx,false,route,
+                   lanes.empty() ? 0u : lanes[active_lane].kv_base);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
     read(p+"ffn_",x,nil,scratch_f,false);
@@ -952,6 +1091,127 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
     memcpy(h.contents,static_cast<const char*>(h.contents)+(n-1)*row_bytes,row_bytes);
   read_base=write_base;
   m.pos+=n;
+  sync_active_to_lane();
+}
+
+void Model::Impl::forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Buffer greedy) {
+  sync_active_to_lane();
+  const uint32_t B = uint32_t(lane_ids.size());
+  if (!B || B > MAXM || ids.size() != B) mtl::die("invalid step_lanes batch");
+  NcGdpLanesArgs ga{};
+  ga.B = B;
+  NcDsaLanesArgs da{};
+  da.B = B;
+  da.fp8 = TRUNK_FP8_KV;
+  uint32_t max_keys = 0;
+  bool any_select = false;
+  for (uint32_t i = 0; i < B; ++i) {
+    const uint32_t l = lane_ids[i];
+    if (l >= lanes.size()) mtl::die("lane index out of range");
+    const auto& L = lanes[l];
+    if (L.pos >= L.cap || ids[i] >= VOCAB) mtl::die("lane step out of range");
+    ga.lanes[i] = {L.read_base, L.write_base, L.pos, 0};
+    da.lanes[i] = {L.pos, L.kv_base};
+    const uint32_t keys = L.pos + 1;
+    if (keys > max_keys) max_keys = keys;
+    if (keys > INDEX_TOPK) any_select = true;
+  }
+  if (any_select) {
+    da.width = max_keys;
+    da.parts = max_keys > 4096 ? 32 : 4;
+    da.stride = score_stride(da.width, da.parts);
+    if (size_t(B) * da.stride * sizeof(uint32_t) > score_slab_bytes)
+      mtl::die("batched DSA score slab overflow");
+  }
+  prefixes = 0;
+  auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
+  memcpy(tokens.contents,ids.data(),B*4);
+  begin(B);
+  flat(nc_embed_repeat,D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
+  struct WideWrite {
+    Buffer update, shared;
+    Raw gain, retention;
+  } pending{};
+  auto write = [&](const string& p, Buffer y, Buffer shared=nil) {
+    auto gain=raw(p+"write_logit",3,32), retention=raw(p+"ret_logit",3,32);
+    pending={y,shared,gain,retention};
+  };
+  auto read = [&](const string& p, Buffer x, Buffer mx=nil, bool keep_x=true) {
+    auto logits=raw(p+"read_logit",3,32), norm=raw(p+"norm",D);
+    if (pending.update) {
+      std::array<uint32_t,2> flags{uint32_t(pending.shared != nil),uint32_t(keep_x)};
+      PsoId kernel = mx ? nc_wide_write_read_rmsnorm_mxfp8 : nc_wide_write_read_rmsnorm;
+      run(kernel,grid(M),256,
+          {streams,logits,norm,x,pending.update,pending.shared ? pending.shared : pending.update,
+           pending.gain,pending.retention,mx},flags,mx ? 9 : 8);
+      pending={};
+    } else if (mx) {
+      run(nc_wide_read_rmsnorm_mxfp8,grid(M),256,{streams,logits,norm,x,mx},uint32_t(keep_x),5);
+    } else {
+      run(nc_wide_read_rmsnorm,grid(M),256,{streams,logits,norm,x});
+    }
+  };
+  auto x=tmp("x"), shortcut=tmp("shortcut"), update=tmp("update");
+  Buffer mx=tmp("wide_frag",PFM*D*2);
+  for (uint32_t b=0; b<layers; ++b) {
+    if (b == 2 && !rec.prof) {
+      rec.mtl4_e = m.gpu.flush();
+      last = pso_count;
+    }
+    const auto& block=BLOCKS[b];
+    string p=string(b<10?"b0":"b")+std::to_string(b)+".";
+    const bool need_mx = !block.gdp || gdp_bits == pack::MXFP8;
+    if (block.moe && pending.update) {
+      run(nc_wide_write_read_moe,grid(M),256,
+          {streams,raw(p+"attn_read_logit",3,32),raw(p+"attn_norm",D),x,
+           pending.update,pending.shared ? pending.shared : pending.update,pending.gain,pending.retention,
+           mx,raw(p+"moe.short_read_logit",3,32),raw(p+"moe.short_norm",D),shortcut},
+          std::array<uint32_t,2>{uint32_t(pending.shared != nil),uint32_t(need_mx)},12);
+      pending={};
+    } else {
+      read(p+"attn_",x,need_mx ? mx : nil,true);
+      if (block.moe) read(p+"moe.short_",shortcut);
+    }
+    const bool overlap = overlap_enabled && block.moe && !rec.prof;
+    const string route = overlap ? p+"moe." : string{};
+    if (block.gdp) {
+      ga.cache = block.cache;
+      gdp_lanes(p+"gdp.",x,mx,update,route,ga);
+    } else {
+      attention_lanes(p,x,update,slot.trunk[block.cache],mx,route,da,any_select,max_keys);
+    }
+    write(p+"attn_",update);
+    if (!block.moe && !block.dense) continue;
+    read(p+"ffn_",x,mx,false);
+    if (overlap && !block.gdp) {
+      auto shared=tmp("shared");
+      dense(route+"shared_",x,shared,SHARED_H,mx);
+      write(p+"ffn_",tmp("routed"),shared);
+    } else if (block.moe) {
+      auto [routed,shared] = overlap ? finish_moe(route,x,mx,Independent)
+                                     : moe(p+"moe.",shortcut,x,nil,mx);
+      write(p+"ffn_",routed,shared);
+    } else {
+      dense(p+"dense.",x,update,DENSE_H,mx);
+      write(p+"ffn_",update);
+    }
+  }
+  auto h=tmp("hidden");
+  read("final.",h);
+  mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
+  last_logit_row = B - 1;
+  if (greedy) {
+    auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
+    run(nc_argmax_logits,grid(NC_LOGIT_PARTS,B),256,{m.logits,part});
+    run(nc_argmax_logits_final,grid(B),256,{part,greedy});
+  }
+  end();
+  for (uint32_t i = 0; i < B; ++i) {
+    auto& L = lanes[lane_ids[i]];
+    L.read_base = L.write_base;
+    L.pos += 1;
+  }
+  load_active_from_lane(active_lane);
 }
 
 void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
@@ -1267,18 +1527,47 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
       fprintf(stderr,"nemochonk GDP prefixes exceed wired budget, using replay\n");
     }
   }
+  const uint32_t req_lanes = uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_LANES",nullptr,1),1,int(MAXM)));
+  const uint32_t raw_side_cap = uint32_t(std::clamp(
+      dankattn::env_i_alias("DANKATTN_NC_LANE_CAP","DANKATTN_NC_SIDE_CAP",16384),128,int(m.cap)));
+  const uint32_t side_lane_cap = std::min(m.cap, ((raw_side_cap + 127u) / 128u) * 128u);
+  const uint32_t cap0_aligned = req_lanes > 1 ? ((m.cap + 127u) / 128u) * 128u : m.cap;
+  total_gdp_banks = banks;
+  total_kv_cap = cap0_aligned;
+  uint32_t num_lanes = 1;
+  if (req_lanes > 1) {
+    // Account for lane 0 KV alignment padding (if any).
+    total += size_t(cap0_aligned - m.cap) * na * 660;
+    const size_t per_lane_bytes = 2 * (state_bytes + conv_bytes) + size_t(side_lane_cap) * na * 660;
+    while (num_lanes < req_lanes && total + per_lane_bytes <= WIRED_LIMIT) {
+      total += per_lane_bytes;
+      total_gdp_banks += 2;
+      total_kv_cap += side_lane_cap;
+      ++num_lanes;
+    }
+    fprintf(stderr,"nemochonk lanes %u/%u primary cap %u side cap %u (kv %u, gdp banks %u)\n",
+            num_lanes, req_lanes, m.cap, side_lane_cap, total_kv_cap, total_gdp_banks);
+  }
+  lanes.resize(num_lanes);
+  lanes[0] = {m.cap, 0, 0, banks, 0, 0, 0, 0};
+  for (uint32_t l = 1; l < num_lanes; ++l) {
+    const uint32_t kv_off = cap0_aligned + (l - 1) * side_lane_cap;
+    const uint32_t gdp_off = (banks + 2 * (l - 1)) * ng;
+    lanes[l] = {side_lane_cap, kv_off, gdp_off, 2, 0, 0, gdp_off, gdp_off};
+  }
   const size_t snapshot = state_bytes + conv_bytes + (MAXM*D + VOCAB)*sizeof(float);
   const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
   const size_t slots = prompt_slot_count(total,per_slot);
   total += slots*per_slot;
   // Keep the assistant separate so even a single prompt slot supports
   // exact retries. Under memory pressure retain the original prompt cache.
-  const size_t requested=std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
+  // In multi-lane mode slot.trunk is unified across lanes, so disable lineage swapping.
+  const size_t requested = num_lanes > 1 ? 1 : std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
   const uint32_t side=std::clamp(dankattn::env_i_alias("DANKATTN_NC_SIDE_CAP",nullptr,16384),1,int(m.cap));
   const size_t side_bytes=size_t(side)*(na*660+(m.has_mtp?1156:0)) +
                           (slots+1)*(snapshot+size_t(side)*sizeof(uint32_t)) + (2u<<20);
   size_t count=0;
-  if (slots && total+per_slot<=WIRED_LIMIT) {
+  if (slots && num_lanes == 1 && total+per_slot<=WIRED_LIMIT) {
     total+=per_slot;
     count=1;
     while (count<requested && total+side_bytes<=WIRED_LIMIT) {
@@ -1332,14 +1621,14 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
     for (uint32_t i=0;i<shortlist_prefix;++i) ids[i]=i;
     shortlist_seen.resize((VOCAB-shortlist_prefix+7)/8);
   }
-  slot.state=m.C.buf(banks*state_bytes);
-  slot.conv=m.C.buf(banks*conv_bytes);
+  slot.state=m.C.buf(total_gdp_banks*state_bytes);
+  slot.conv=m.C.buf(total_gdp_banks*conv_bytes);
   auto cache=[&](bool fp8, uint32_t capacity) {
     auto buf=[&](size_t stride){ return m.C.buf(stride*capacity); };
     return KV{buf(fp8?256:512),buf(fp8?256:512),fp8?buf(8):tmp("dummy"),
               fp8?buf(8):tmp("dummy"),buf(128),buf(4)};
   };
-  for (uint32_t a=0;a<na;++a) slot.trunk.push_back(cache(true,m.cap));
+  for (uint32_t a=0;a<na;++a) slot.trunk.push_back(cache(true,total_kv_cap));
   if (m.has_mtp) slot.draft=cache(false,m.cap);
   for (size_t i=1;i<count;++i) {
     auto& l=*m.lineages[i];
@@ -1372,7 +1661,7 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
     cursor += bytes;
   };
   for (Buffer buf : {slot.state, slot.conv}) {
-    size_t bytes = buf.length / banks;
+    size_t bytes = buf.length / total_gdp_banks;
     transfer(buf, restore ? 0 : (read_base/ng)*bytes, bytes);
   }
   if (prompt.speculative && m.has_mtp)
@@ -1583,17 +1872,26 @@ Rows Model::restored_greedy() {
 }
 
 void Model::reset() {
-  shortlist_reset();
-  discard_prompt();
+  if (impl->active_lane == 0) {
+    shortlist_reset();
+    discard_prompt();
+  }
   gpu.wait_copies();
   pos=mtp_pos=0;
   auto& s=impl->slot;
-  impl->read_base=impl->write_base=0;
+  const uint32_t base = impl->lanes.empty() ? 0u : impl->lanes[impl->active_lane].gdp_base;
+  impl->read_base=impl->write_base=base;
   impl->prefixes=0;
-  memset(s.state.contents,0,s.state.length/impl->banks);
-  memset(s.conv.contents,0,s.conv.length/impl->banks);
-  s.image_positions.clear();
-  s.embeddings.clear();
+  const size_t bank_idx = base / impl->ng;
+  const size_t state_bank = s.state.length / impl->total_gdp_banks;
+  const size_t conv_bank = s.conv.length / impl->total_gdp_banks;
+  memset(static_cast<char*>(s.state.contents) + bank_idx * state_bank, 0, state_bank);
+  memset(static_cast<char*>(s.conv.contents) + bank_idx * conv_bank, 0, conv_bank);
+  if (impl->active_lane == 0) {
+    s.image_positions.clear();
+    s.embeddings.clear();
+  }
+  impl->sync_active_to_lane();
 }
 void Model::save() {
   // Preserve the current bank. The first step writes the next bank,
@@ -1629,6 +1927,9 @@ bool Model::select_prefix(uint32_t keep) {
   // Target KV and hidden rows already contain the prefix. Shifted MTP
   // still ends at the pre-verify position and catches up on the next draft.
   pos=impl->saved_pos+keep;
+#ifdef __OBJC__
+  impl->sync_active_to_lane();
+#endif
   return true;
 }
 void Model::restore() {
@@ -1637,6 +1938,9 @@ void Model::restore() {
   pos=impl->saved_pos;
   mtp_pos=impl->saved_mtp;
   impl->read_base=impl->write_base=impl->saved_base;
+#ifdef __OBJC__
+  impl->sync_active_to_lane();
+#endif
 }
 static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
   if (ids.empty() || ids.size()>max_rows || ids.size()>remaining ||
@@ -1652,6 +1956,44 @@ Rows Model::step_greedy(Rows ids, bool prefill) {
     auto tokens=impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t));
     impl->forward(ids,true,prefill,tokens);
     return Rows((const uint32_t*)tokens.contents,ids.size()>MAXM ? 1 : ids.size());
+  }
+}
+
+uint32_t Model::lane_count() const {
+  return uint32_t(impl->lanes.size());
+}
+uint32_t Model::lane_capacity(uint32_t lane) const {
+  if (lane >= impl->lanes.size()) mtl::die("lane_capacity out of range");
+  return impl->lanes[lane].cap;
+}
+uint32_t Model::lane_pos(uint32_t lane) const {
+  if (lane >= impl->lanes.size()) mtl::die("lane_pos out of range");
+  return lane == impl->active_lane ? pos : impl->lanes[lane].pos;
+}
+void Model::set_active_lane(uint32_t lane) {
+  if (lane >= impl->lanes.size()) mtl::die("set_active_lane out of range");
+  if (lane == impl->active_lane) return;
+  impl->sync_active_to_lane();
+  impl->load_active_from_lane(lane);
+}
+void Model::reset_lane(uint32_t lane) {
+  set_active_lane(lane);
+  reset();
+}
+Rows Model::step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy) {
+  if (lanes.empty() || lanes.size() > MAXM || ids.size() != lanes.size())
+    mtl::die("invalid step_lanes arguments");
+  if (lanes.size() == 1) {
+    set_active_lane(lanes[0]);
+    if (greedy) return step_greedy(ids, false);
+    step(ids, true, false);
+    return {};
+  }
+  @autoreleasepool {
+    Buffer tokens = greedy ? impl->tmp("greedy_tokens", MAXM * sizeof(uint32_t)) : nil;
+    impl->forward_lanes(lanes, ids, tokens);
+    if (!greedy) return {};
+    return Rows((const uint32_t*)tokens.contents, lanes.size());
   }
 }
 
