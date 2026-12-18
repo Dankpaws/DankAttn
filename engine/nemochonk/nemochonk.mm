@@ -567,13 +567,45 @@ std::pair<Buffer,Buffer> Model::Impl::finish_moe(const string& p, Buffer x, Buff
   return {routed,shared};
 }
 
+// The preceding GDP recurrence or DSA attention joined all projections.
+// Top10 only touches router/top/prob. The joined latent pack retires both
+// siblings and can share its barrier with the disjoint list/indirect writes.
+static Buffer prefill_expert_w1(Model::Impl& net, const string& route) {
+  const uint32_t rows=net.M;
+  auto ids=net.tmp("top"), h=net.tmp("expert_h",net.max_elems*sizeof(float));
+  net.run(net.nc_moe_router_top10,grid(rows),512,
+          {net.tmp("router",PFM*EXPERTS*4),net.raw(route+"router_biases",EXPERTS,32),ids,net.tmp("prob")},
+          0u,-1,net.Independent);
+  auto input=net.frag(net.tmp("latent"),LATENT,true);
+  net.run(net.nc_moe_plan_lists,grid(1),512,
+          {ids,net.tmp("slots"),net.tmp("nslots"),net.tmp("roff"),net.tmp("rcnt"),
+           net.tmp("rlist"),net.tmp("cidx"),Buffer(nil),net.tmp("wtile"),net.tmp("ind")},
+          NcPlanArgs{rows,TOP_K,EXPERTS,16*expert_chunks(rows),EXPERT_H/128,LATENT/128},7,net.Independent);
+  net.mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true);
+  return h;
+}
+
+// GDP BF16/W8 already has packed output in ogate. For MX, the joined
+// output pack can reuse W1's frag before fused W2 reads expert_h. Unfused
+// W2 itself consumes frag, so serialize the MX pack and wo in that case.
+static void prefill_expert_output(Model::Impl& net, const string& route, Buffer h,
+                                  const string& wo, uint32_t bits, uint32_t k, Buffer f, Buffer y) {
+  const bool mx = bits == pack::MXFP8;
+  if (!net.fuse_w1) h=net.relu_frag(h,EXPERT_H,true);
+  else if (mx) f=net.frag(f,k,true);
+  net.mm(route+"experts_w2",41,LATENT,EXPERT_H,h,net.tmp("expert_z",PFM*TOP_K*LATENT*4),true,true);
+  const bool packed = !mx || net.fuse_w1;
+  net.mm(wo,bits,D,k,f,y,packed,false,packed ? net.Independent : net.Joined);
+}
+
 void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffer y, uint32_t cache, bool pf,
                       const string& route) {
-  // The shortcut reads the pre-mixer residual. Pair router/down with
+  // Decode reads the pre-mixer residual. Pair router/down with
   // GDP projections, plan/quant with conv, W1 with recurrence and W2
   // with output. W1 consumes frag before the shared expert reuses it.
-  const bool overlap = !route.empty();
-  const Order order = overlap ? Independent : Joined;
+  const bool overlap = !route.empty() && M <= MAXM;
+  const bool routed_pf = !route.empty() && M > MAXM;
+  const Order order = route.empty() ? Joined : Independent;
   // W8 shares BF16 inputs. Only MXFP8 needs wide_frag in decode or
   // a separate activation pack in prefill.
   const bool quant = gdp_bits == pack::MXFP8;
@@ -650,8 +682,12 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
           raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
       run(nc_gdp_decode_step,grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
     }
+    // Grouped dispatches stay Joined. Ogate reads o/gate and writes
+    // ogate alongside W1. W2 joins both before wo consumes ogate.
+    if (routed_pf) h=prefill_expert_w1(*this,route);
     run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},
-        NcGdpNormArgs{use_mmp && !quant,pf && use_mmp,compact},4);
+        NcGdpNormArgs{use_mmp && !quant,pf && use_mmp,compact},4,routed_pf ? Independent : Joined);
+    if (routed_pf) return prefill_expert_output(*this,route,h,p+"wo",gdp_bits,O_GATE,f,y);
   }
   // Joined pack retires routed W1's latent frag. W2 reads expert_h,
   // so it can still run independently alongside wo.
@@ -664,7 +700,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
 
 void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
                             bool cache_only, const string& route) {
-  const bool overlap = !route.empty();
+  const bool overlap = !route.empty() && M <= MAXM;
   Buffer latent=nil, input=nil, h=nil, combined=nil;
   if (overlap) {
     // Trunk decode supplies Q/K/V in wide_frag. Router and down only read shortcut.
@@ -674,7 +710,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   }
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=mx ? mx : frag(x,D,true);
-  if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true,false,overlap ? Independent : Joined);
+  if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true,false,route.empty() ? Joined : Independent);
   const Order kv_order = overlap_enabled && M > MAXM && !rec.prof ? Independent : Joined;
   mm(p+"mqa.wk",80,256,D,f,k,true,false,cache_only ? Joined : kv_order);
   if (overlap) route_plan(route,Independent);
@@ -749,6 +785,10 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
     if (overlap) combined=combine_moe(route,Independent);
   }
+  if (!merged && !route.empty()) {
+    h=prefill_expert_w1(*this,route);
+    return prefill_expert_output(*this,route,h,p+"mqa.wo",80,4096,o,y);
+  }
   mm(p+"mqa.wo",80,D,4096,o,y,merged);
   if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
@@ -813,6 +853,8 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
   Buffer wide=M > MAXM ? scratch_f : nil;
   Buffer short_f=M > MAXM ? tmp("short_frag",PFM*D*2) : nil;
   Buffer mx=M <= MAXM ? scratch_f : nil;
+  const bool overlap_pf = wide && overlap_enabled && !rec.prof &&
+      dankattn::env_b_alias("DANKATTN_NC_PF_OVERLAP",nullptr,true);
   for (uint32_t b=0;b<layers;++b) {
     // Start the GPU while encoding the remaining decode/verify blocks.
     // flush orders the two command buffers with an event on the GPU.
@@ -836,9 +878,20 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
       if (block.moe) read(p+"moe.short_",shortcut,short_f);
     }
     const bool overlap = overlap_enabled && block.moe && !pf && M <= MAXM && !rec.prof;
-    const string route = overlap ? p+"moe." : string{};
-    if (block.gdp) gdp(p+"gdp.",x,wide,mx,update,block.cache,pf,route);
-    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx,false,route);
+    const bool start_pf = overlap_pf && block.moe;
+    const string route = (overlap || start_pf) ? p+"moe." : string{};
+    Buffer mixer_mx=mx;
+    if (start_pf) {
+      // Pack before the joined gate so no implicit pack interrupts this
+      // group. Gate/down read short_frag and write router/latent. GDP
+      // reads wide_frag and/or frag, DSA reads frag. Their outputs are
+      // disjoint. The next conv or KV store joins all projections.
+      if (need_mx) mixer_mx=frag(x,D,true);
+      mm(route+"gate",16,EXPERTS,D,short_f,tmp("router",PFM*EXPERTS*4),true);
+      mm(route+"down_proj",weights.at(route+"down_proj").bits,LATENT,D,short_f,tmp("latent"),true,false,Independent);
+    }
+    if (block.gdp) gdp(p+"gdp.",x,wide,mixer_mx,update,block.cache,pf,route);
+    else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mixer_mx,false,route);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
     read(p+"ffn_",x,nil,scratch_f,false);
@@ -848,8 +901,10 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
       dense(route+"shared_",x,shared,SHARED_H,scratch_f);
       write(p+"ffn_",tmp("routed"),shared);
     } else if (block.moe) {
-      auto [routed,shared] = overlap ? finish_moe(p+"moe.",x,scratch_f,Independent)
-                                     : moe(p+"moe.",shortcut,x,short_f,scratch_f);
+      // The FFN read joins W2 and wo. Combine reads expert_z/cidx/prob
+      // into combined while the FFN read replaces wide_frag.
+      auto [routed,shared] = (overlap || start_pf) ? finish_moe(route,x,scratch_f,Independent)
+                                                   : moe(p+"moe.",shortcut,x,short_f,scratch_f);
       write(p+"ffn_",routed,shared);
     } else {
       dense(p+"dense.",x,update,DENSE_H,scratch_f);
