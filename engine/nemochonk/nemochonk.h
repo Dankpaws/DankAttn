@@ -62,6 +62,8 @@ struct Model {
   uint32_t lane_count() const;
   uint32_t lane_capacity(uint32_t lane) const;
   uint32_t lane_pos(uint32_t lane) const;
+  size_t lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const;
+  uint64_t lane_last_used(uint32_t lane) const;
   void set_active_lane(uint32_t lane);
   void reset_lane(uint32_t lane);
   // Batched AR decode across 1..MAXM independent lanes (1 token per lane).

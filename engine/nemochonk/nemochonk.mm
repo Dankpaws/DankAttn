@@ -64,8 +64,16 @@ struct Model::Impl {
     uint32_t write_base = 0;
     uint32_t pending_count = 0;
     std::vector<float> pending_hidden; // up to 2*D floats for batched K=1 MTP
+    std::vector<Prompt> prompts;
+    uint64_t last_used = 0;
   };
   std::vector<Lane> lanes;
+  std::vector<Prompt>& lane_prompts(uint32_t lane) {
+    return lane == 0 || lane >= lanes.size() ? prompts : lanes[lane].prompts;
+  }
+  const std::vector<Prompt>& lane_prompts(uint32_t lane) const {
+    return lane == 0 || lane >= lanes.size() ? prompts : lanes[lane].prompts;
+  }
   uint32_t active_lane = 0;
   uint32_t spec_lanes = 1;
   uint32_t total_gdp_banks = 2;
@@ -1707,9 +1715,19 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
   const size_t slots = prompt_slot_count(total,per_slot);
   total += slots*per_slot;
+  size_t side_slots = 0;
+  if (slots && num_lanes > 1) {
+    const size_t side_per_slot = snapshot + size_t(side_lane_cap)*sizeof(uint32_t);
+    for (size_t s = 1; s <= slots; ++s) {
+      if (total + size_t(num_lanes - 1) * side_per_slot <= WIRED_LIMIT) {
+        total += size_t(num_lanes - 1) * side_per_slot;
+        side_slots = s;
+      } else break;
+    }
+  }
   // Keep the assistant separate so even a single prompt slot supports
   // exact retries. Under memory pressure retain the original prompt cache.
-  // In multi-lane mode slot.trunk is unified across lanes, so disable lineage swapping.
+  // In multi-lane mode each lane owns its own prompt checkpoint slots.
   const size_t requested = num_lanes > 1 ? 1 : std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
   const uint32_t side=std::clamp(dankattn::env_i_alias("DANKATTN_NC_SIDE_CAP",nullptr,16384),1,int(m.cap));
   const size_t side_bytes=size_t(side)*(na*660+(m.has_mtp?1156:0)) +
@@ -1724,8 +1742,9 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
     }
   }
   if (slots)
-    fprintf(stderr,"nemochonk prompt slots %zu lineages %zu/%zu side cap %u assistant %s\n",
-            slots,std::max<size_t>(1,count),requested,count>1 ? side : 0,count ? "on" : "off");
+    fprintf(stderr,"nemochonk prompt slots %zu (side %zu) lineages %zu/%zu side cap %u assistant %s\n",
+            slots,side_slots,std::max<size_t>(1,count),requested,
+            num_lanes > 1 ? side_lane_cap : (count>1 ? side : 0),count ? "on" : "off");
   mtl::check_wired_limit(total,m.C.dev);
   auto init_prompt=[&](Prompt& p, uint32_t capacity) {
     p.data.resize(snapshot);
@@ -1733,6 +1752,10 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   };
   prompts.resize(slots);
   for (auto& p : prompts) init_prompt(p,m.cap);
+  for (uint32_t l = 1; l < num_lanes; ++l) {
+    lanes[l].prompts.resize(side_slots);
+    for (auto& p : lanes[l].prompts) init_prompt(p, side_lane_cap);
+  }
   for (size_t i=0;i<count;++i) {
     auto& l=*m.lineages.emplace_back(std::make_unique<Lineage>());
     l.capacity=i ? side : m.cap;
@@ -1808,9 +1831,10 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
     else memcpy(cursor,live,bytes);
     cursor += bytes;
   };
+  const size_t lane_bank = lanes.empty() ? 0 : (lanes[active_lane].gdp_base / ng);
   for (Buffer buf : {slot.state, slot.conv}) {
     size_t bytes = buf.length / total_gdp_banks;
-    transfer(buf, restore ? 0 : (read_base/ng)*bytes, bytes);
+    transfer(buf, restore ? lane_bank * bytes : (read_base/ng)*bytes, bytes);
   }
   if (prompt.speculative && m.has_mtp)
     transfer(tmp("hidden"),0,prompt.pending*D*sizeof(float));
@@ -1947,19 +1971,21 @@ void Model::discard_prompt() {
     lineages[active]->used=0;
   }
 #endif
-  for (auto& p : impl->prompts) p.ids.clear();
+  for (auto& p : impl->lane_prompts(impl->active_lane)) p.ids.clear();
+  if (impl->active_lane < impl->lanes.size()) impl->lanes[impl->active_lane].last_used = 0;
 }
 
 void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
-  auto& slots = impl->prompts;
+  auto& slots = impl->lane_prompts(impl->active_lane);
   if (slots.empty()) return;
   if (ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
-      !impl->slot.image_positions.empty() ||
+      (impl->active_lane == 0 && !impl->slot.image_positions.empty()) ||
       (speculative && has_mtp && mtp_pos+pending!=pos)) return discard_prompt();
 
 #ifdef __OBJC__
   if (!lineages.empty()) lineages[active]->used=++clock_tick;
 #endif
+  if (impl->active_lane < impl->lanes.size()) impl->lanes[impl->active_lane].last_used = ++clock_tick;
   // Resume left only ancestors. Reuse an equal boundary or the first free slot.
   auto it = std::find_if(slots.begin(),slots.end(),[&](const auto& p) {
     return p.ids.empty() || p.ids.size()==pos;
@@ -1977,17 +2003,21 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
 }
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
-#ifdef __OBJC__
-  if (impl->active_lane != 0) return 0; // side lanes do not own the primary checkpoints
-#endif
-  auto& slots = impl->prompts;
+  if (ids.empty()) return 0;
+  auto& slots = impl->lane_prompts(impl->active_lane);
+  const uint32_t lane_base = impl->lanes.empty() ? 0u : impl->lanes[impl->active_lane].gdp_base;
   auto restore=[&](auto& p) {
     impl->copy_prompt(p,true,p.ids.size()==ids.size());
-    impl->read_base=impl->write_base=impl->prefixes=0;
+    impl->read_base=impl->write_base=lane_base;
+    impl->prefixes=0;
     pos = uint32_t(p.ids.size());
     mtp_pos = p.mtp_pos;
-    shortlist_reset();
+    if (impl->lanes.size() <= 1) shortlist_reset();
     shortlist_add(ids.first(pos));
+    if (impl->active_lane < impl->lanes.size()) {
+      impl->lanes[impl->active_lane].last_used = ++clock_tick;
+      impl->sync_active_to_lane();
+    }
     return p.pending;
   };
   // The assistant checkpoint is always the youngest descendant. Consume
@@ -2023,10 +2053,8 @@ Rows Model::restored_greedy() {
 }
 
 void Model::reset() {
-  if (impl->active_lane == 0) {
-    shortlist_reset();
-    discard_prompt();
-  }
+  if (impl->lanes.size() <= 1) shortlist_reset();
+  discard_prompt();
   gpu.wait_copies();
   pos=mtp_pos=0;
   auto& s=impl->slot;
@@ -2120,6 +2148,18 @@ uint32_t Model::lane_capacity(uint32_t lane) const {
 uint32_t Model::lane_pos(uint32_t lane) const {
   if (lane >= impl->lanes.size()) mtl::die("lane_pos out of range");
   return lane == impl->active_lane ? pos : impl->lanes[lane].pos;
+}
+size_t Model::lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const {
+  if (lane >= impl->lanes.size() || ids.empty()) return 0;
+  size_t best = 0;
+  for (const auto& p : impl->lane_prompts(lane)) {
+    if (p.ids.size() > best && matches(p, ids, speculative, has_mtp)) best = p.ids.size();
+  }
+  return best;
+}
+uint64_t Model::lane_last_used(uint32_t lane) const {
+  if (lane >= impl->lanes.size()) return 0;
+  return impl->lanes[lane].last_used;
 }
 void Model::set_active_lane(uint32_t lane) {
   if (lane >= impl->lanes.size()) mtl::die("set_active_lane out of range");

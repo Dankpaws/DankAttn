@@ -189,12 +189,13 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
     if (!L.occupied) return;
     if (!err.empty()) {
-      if (L.lane == 0) { m.set_active_lane(0); m.discard_prompt(); }
+      m.set_active_lane(L.lane);
+      m.discard_prompt();
       proto::send_err(L.q->rid, err);
       in.forget(L.q->rid);
     } else {
-      if (L.lane == 0 && (L.q->cancel || L.closed || L.invalid)) {
-        m.set_active_lane(0);
+      if (L.q->cancel || L.closed || L.invalid) {
+        m.set_active_lane(L.lane);
         m.discard_prompt();
       }
       sched::finish_request(in, *L.q, L.reused, L.count, L.dec && L.dec->speculate ? L.dec->rounds : 0,
@@ -268,19 +269,32 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
 
   auto admit = [&]() -> bool {
     bool admitted_any = false;
+    auto lane_fits = [&](uint32_t i, const sched::Req& req) -> bool {
+      const uint32_t lcap = m.lane_capacity(i);
+      if (req.ids.size() >= lcap) return false;
+      if (i == 0) return true;
+      if (!req.imgs.empty()) return false;
+      const size_t cap_reserve = lcap >= 65536u
+          ? std::min<size_t>(req.max_new, lcap)
+          : std::min<size_t>(req.max_new, lcap / 2);
+      return req.ids.size() + cap_reserve <= lcap;
+    };
+    size_t scan_idx = 0;
+    bool primary_waiting = false;
     for (;;) {
       sched::ReqP q;
       {
         std::lock_guard lock(in.mu);
-        if (in.queue.empty()) break;
-        q = in.queue.front();
+        if (scan_idx >= in.queue.size()) break;
+        q = in.queue[scan_idx];
       }
       auto bad = proto::bad_token_ids(*q, VOCAB);
       if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap ||
           std::any_of(q->force.begin(), q->force.end(), [](uint32_t t){ return t >= VOCAB; })) {
         {
           std::lock_guard lock(in.mu);
-          if (!in.queue.empty() && in.queue.front() == q) in.queue.pop_front();
+          if (scan_idx < in.queue.size() && in.queue[scan_idx] == q)
+            in.queue.erase(in.queue.begin() + ptrdiff_t(scan_idx));
         }
         proto::send_err(q->rid, !bad.empty() ? bad :
                         (q->ids.empty() || q->ids.size() >= primary_cap) ? "prompt outside context capacity"
@@ -288,27 +302,65 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         in.forget(q->rid);
         continue;
       }
-      const uint32_t max_new_primary = std::min(q->max_new, primary_cap - uint32_t(q->ids.size()));
-      const size_t need = q->ids.size() + size_t(max_new_primary);
-      int chosen = -1;
+      const bool req_constrained = (q->flags & 64u) != 0;
+      auto lane_spec = [&](uint32_t i) -> bool {
+        return (i < m.spec_lane_limit()) && (q->flags & 1u) &&
+               (!req_constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
+      };
       bool any_occupied = false;
       for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
-      if (!q->imgs.empty() || !any_occupied) {
-        if (!lanes[0].occupied) chosen = 0;
-      } else {
-        // Prefer smallest free side lane that fits, preserving primary lane 0 for long contexts.
-        for (uint32_t i = 1; i < nlanes; ++i) {
-          if (!lanes[i].occupied && m.lane_capacity(i) >= need) {
-            if (chosen < 0 || m.lane_capacity(i) < m.lane_capacity(uint32_t(chosen))) chosen = int(i);
+      const bool allow_primary = !primary_waiting;
+      int chosen = -1;
+      // 1. Prefer a free fitting lane with the longest cached prompt prefix match.
+      if (q->imgs.empty()) {
+        size_t best_match = 0;
+        for (uint32_t i = 0; i < nlanes; ++i) {
+          if (i == 0 && !allow_primary) continue;
+          if (lanes[i].occupied || !lane_fits(i, *q)) continue;
+          const size_t hit = m.lane_prefix_match(i, q->ids, lane_spec(i));
+          if (hit > best_match) {
+            best_match = hit;
+            chosen = int(i);
           }
         }
-        if (chosen < 0 && !lanes[0].occupied) chosen = 0;
       }
-      if (chosen < 0) break;
+      // 2. Otherwise pick a cold/LRU free fitting lane.
+      if (chosen < 0) {
+        if (!q->imgs.empty()) {
+          if (allow_primary && !lanes[0].occupied) chosen = 0;
+        } else if (!any_occupied && allow_primary && !lanes[0].occupied && m.lane_last_used(0) == 0) {
+          chosen = 0;
+        } else {
+          // Prefer unused side lanes first, then least-recently-used fitting lane (preserving lane 0 on ties).
+          uint64_t best_used = UINT64_MAX;
+          for (uint32_t i = 1; i < nlanes; ++i) {
+            if (lanes[i].occupied || !lane_fits(i, *q)) continue;
+            const uint64_t lu = m.lane_last_used(i);
+            if (chosen < 0 || lu < best_used ||
+                (lu == best_used && m.lane_capacity(i) < m.lane_capacity(uint32_t(chosen)))) {
+              best_used = lu;
+              chosen = int(i);
+            }
+          }
+          if (allow_primary && !lanes[0].occupied && lane_fits(0, *q)) {
+            const uint64_t lu0 = m.lane_last_used(0);
+            if (chosen < 0 || lu0 < best_used) chosen = 0;
+          }
+        }
+      }
+      if (chosen < 0) {
+        bool fits_any_side = false;
+        for (uint32_t i = 1; i < nlanes; ++i) {
+          if (lane_fits(i, *q)) { fits_any_side = true; break; }
+        }
+        if (!fits_any_side) primary_waiting = true;
+        ++scan_idx;
+        continue;
+      }
       {
         std::lock_guard lock(in.mu);
-        if (in.queue.empty() || in.queue.front() != q) continue;
-        in.queue.pop_front();
+        if (scan_idx >= in.queue.size() || in.queue[scan_idx] != q) { scan_idx = 0; continue; }
+        in.queue.erase(in.queue.begin() + ptrdiff_t(scan_idx));
       }
       auto& L = lanes[uint32_t(chosen)];
       L.occupied = true;
@@ -316,20 +368,20 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       L.start = Clock::now();
       L.pms = 0;
       L.count = L.thoughts = L.anchor = L.row = L.reused = 0;
-      L.constrained = (q->flags & 64u) != 0;
+      L.constrained = req_constrained;
       L.thinking = (q->flags & 4u) != 0;
       L.gpu_greedy = q->temp <= 0.0f && !L.constrained && !(q->flags & 128u) &&
           q->rep_pen == 1.0f && q->pres_pen == 0.0f && q->freq_pen == 0.0f && q->logit_bias.empty();
       const uint32_t lcap = m.lane_capacity(L.lane);
       L.max_new = std::min(q->max_new, lcap - uint32_t(q->ids.size()));
-      L.spec = (L.lane < m.spec_lane_limit()) && (q->flags & 1u) && (!L.constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
+      L.spec = lane_spec(L.lane);
       L.have_anchor = L.ctrl_ready = L.waiting_ctrl = L.jump = L.invalid = L.closed = false;
       L.has_saved_logits = L.has_saved_greedy = false;
       L.mask.clear();
 
       m.set_active_lane(L.lane);
       L.dec = std::make_unique<Decoder>(m, L.spec, L.gpu_greedy,
-          (L.lane == 0 && q->imgs.empty()) ? Rows(q->ids) : Rows{});
+          q->imgs.empty() ? Rows(q->ids) : Rows{});
       if (!m.pos && q->imgs.empty()) {
         const uint32_t forked = m.fork_shared_prefix(L.lane, q->ids);
         if (forked) {
@@ -479,7 +531,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       can_batch_spec = can_batch_spec && lane_ok;
       if (lane_ok) total_pending += L.dec->pending;
     }
-    if (can_batch_spec && ready_lanes.size() >= 2 && ready_lanes.size() <= lane_spec_max_b && total_pending <= MAXM) {
+    const bool solo_side_spec = (active_count == 1 && ready_lanes.size() == 1 && ready_lanes[0] > 0);
+    if (can_batch_spec && (ready_lanes.size() >= 2 || solo_side_spec) &&
+        ready_lanes.size() <= lane_spec_max_b && total_pending <= MAXM) {
       std::vector<Tokens> shifted(ready_lanes.size());
       for (size_t i = 0; i < ready_lanes.size(); ++i) {
         auto& L = lanes[ready_lanes[i]];
@@ -623,7 +677,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           L.row = res.row;
           snapshot(L);
           L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
-          if (L.lane == 0 && L.q->imgs.empty()) m.save_prompt(L.q->ids, L.dec->pending, L.spec);
+          if (L.q->imgs.empty()) m.save_prompt(L.q->ids, L.dec->pending, L.spec);
           poll_ctrl(L);
           if (L.closed) {
             finish_lane(L);

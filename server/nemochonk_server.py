@@ -116,7 +116,11 @@ def create_app(args):
     app = FastAPI()
     install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key,
                                 max_body_mb=args.max_body_mb)
-    register_common_routes(app, eng, args.model_id, args.cap, lambda: 1, None, tok,
+    try:
+        lanes_cap = max(1, min(16, int(os.environ.get("DANKATTN_NC_LANES", "1"))))
+    except ValueError:
+        lanes_cap = 1
+    register_common_routes(app, eng, args.model_id, args.cap, lambda: lanes_cap, None, tok,
                            encode_fn=lambda body: encode(body)[0],
                            extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}})
 
