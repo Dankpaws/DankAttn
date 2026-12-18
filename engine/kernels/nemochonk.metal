@@ -8,6 +8,18 @@ using namespace metal;
 #include "nemochonk_mxfp8.metal"
 #include "nemochonk_mxfp4.metal"
 
+kernel void nc_fourth_gate(device const uint* margins [[buffer(0)]],
+                           device NcFourthGate* gate [[buffer(1)]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+  if (tid >= gate->count) return;
+  const bool take = nc_margin_passes(margins[0], gate->threshold) &&
+                    nc_margin_passes(margins[1], gate->threshold) &&
+                    nc_margin_passes(margins[2], gate->threshold);
+  if (!tid) gate->drafted = uint(take);
+  const NcGrid groups = gate->requested[tid];
+  gate->indirect[tid] = take ? groups : NcGrid{0, 0, 0};
+}
+
 kernel void nc_embed_repeat(device const uint* ids [[buffer(0)]],
                             device const bfloat* table [[buffer(1)]],
                             device float* streams [[buffer(2)]],

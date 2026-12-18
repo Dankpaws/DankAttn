@@ -93,6 +93,21 @@ static inline NcWinner nc_best(NcWinner a, NcWinner b) {
   return b.key > a.key || (b.key == a.key && b.token < a.token) ? b : a;
 }
 
+// nc_fourth_gate(margins, gate) one thread per possible indirect dispatch.
+// Metal reads three packed uints per grid (uint3 would have a 16-byte stride).
+enum : NcUint { NC_FOURTH_GRIDS = 64 };
+struct NcGrid { NcUint x, y, z; };
+struct NcFourthGate {
+  NcGrid indirect[NC_FOURTH_GRIDS], requested[NC_FOURTH_GRIDS];
+  NcUint count, threshold, drafted;
+};
+
+// The threshold is positive. Compare FP32 bits to preserve subnormals and
+// reject negative values, infinities and NaNs even under flush-to-zero.
+static inline bool nc_margin_passes(NcUint gap, NcUint threshold) {
+  return gap >= threshold && gap < 0x7f800000u;
+}
+
 // Disjoint partitions. Equal maxima give a zero margin, even across tiles.
 struct NcPair { NcWinner first; NcUint second; };
 static inline NcPair nc_merge_pair(NcPair a, NcPair b) {

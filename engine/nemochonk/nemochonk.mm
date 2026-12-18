@@ -9,6 +9,7 @@
 #include "../mm_args.h"
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <unordered_map>
 
 namespace nemochonk {
@@ -58,7 +59,7 @@ struct Model::Impl {
   // allocations lazy and checking each request against the original size.
   static constexpr std::string_view scratch_names[] = {
     "argmax_part", "attn_part", "beta", "beta_l", "cidx", "codes", "combined", "decay", "dense",
-    "draft_hidden", "draft_tokens", "dummy", "expert_h", "expert_z", "frag", "g", "gate", "gdp_o", "greedy_tokens",
+    "draft_hidden", "draft_tokens", "dummy", "expert_h", "expert_z", "fourth_gate", "frag", "g", "gate", "gdp_o", "greedy_tokens",
     "hidden", "ids", "ind", "k", "ki", "latent", "logits", "mixed", "mtp_r", "mtp_x", "norm",
     "nslots", "o", "ogate", "partials", "prob", "q", "q8", "qi", "qkv", "qs", "rcnt", "rlist",
     "roff", "routed", "router", "scales", "scores", "selected", "shared", "short_frag", "shortcut",
@@ -83,7 +84,7 @@ struct Model::Impl {
 #define NC_KERNELS(X) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
   X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_merge) \
-  X(dsa_prefill) X(embed_repeat) X(frag) X(frag_pf) \
+  X(dsa_prefill) X(embed_repeat) X(fourth_gate) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
   X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
@@ -150,6 +151,7 @@ struct Model::Impl {
   void end() {
     double ms = 0;
     m.gpu.commit_and_wait(&ms);
+    fourth = nullptr;
     rec.mtl4_e = nil;
     if (rec.prof) m.gpu.resolve_prof(m.timings);
     m.gpu_ms += ms;
@@ -193,9 +195,30 @@ struct Model::Impl {
     }
     return e;
   }
+  Buffer fourth_buffer = nil;
+  NcFourthGate* fourth = nullptr;
+  const uint32_t* gate_fourth(Raw margins, float threshold) {
+    static_assert(sizeof(NcGrid) == 12 && offsetof(NcFourthGate,indirect) == 0);
+    fourth_buffer = tmp("fourth_gate",sizeof(NcFourthGate));
+    // The CPU fills requested grids while encoding, before commit. The
+    // predicate runs directly, then every remaining M=1 kernel uses run().
+    run(nc_fourth_gate,grid(1),NC_FOURTH_GRIDS,{margins,fourth_buffer});
+    fourth = static_cast<NcFourthGate*>(fourth_buffer.contents);
+    fourth->count = 0;
+    fourth->threshold = std::bit_cast<uint32_t>(threshold);
+    return &fourth->drafted;
+  }
   template<class A = uint32_t>
   void run(PsoId kernel, MTLSize groups, uint32_t threads, Args args, A a = {}, int index = -1, Order order=Joined) {
     auto e = bind(kernel,args,&a,sizeof(a),index,order);
+    if (fourth) [[unlikely]] {
+      if (fourth->count >= NC_FOURTH_GRIDS) mtl::die("fourth draft grid overflow");
+      const uint32_t i = fourth->count++;
+      fourth->requested[i] = {uint32_t(groups.width),uint32_t(groups.height),uint32_t(groups.depth)};
+      [e dispatchThreadgroupsWithIndirectBuffer:fourth_buffer indirectBufferOffset:i*sizeof(NcGrid)
+                         threadsPerThreadgroup:grid(threads)];
+      return;
+    }
     [e dispatchThreadgroups:groups threadsPerThreadgroup:grid(threads)];
   }
   void flat(PsoId kernel, uint32_t n, Args args, uint32_t rows=1) {
@@ -1047,25 +1070,31 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
     static_assert(MAX_MTP_DEPTH == 4 && MTP_DEPTH == 3);
     const bool gated=depth==4 && fourth_margin>0;
     constexpr size_t offset=MAX_MTP_DEPTH*sizeof(uint32_t);
-    auto tokens=p.tmp("draft_tokens",offset+MTP_DEPTH*sizeof(float));
+    constexpr size_t margin_bytes=MTP_DEPTH*sizeof(float);
+    auto tokens=p.tmp("draft_tokens",offset+margin_bytes);
+    const uint32_t* drafted=nullptr;
     for (uint32_t i=0;i<depth;++i) {
       Raw token{tokens,i*sizeof(uint32_t),sizeof(uint32_t)};
       const bool measure=gated && i<MTP_DEPTH;
       Raw gap{tokens,offset+i*sizeof(float),sizeof(float)};
       p.nc_argmax_vocab(token,measure ? &gap : nullptr);
       if (measure && i+1==MTP_DEPTH) {
-        // The shifted cache ends at mtp_pos. Only the speculative rows
-        // and normalized third draft are needed to resume in a new batch.
+#ifdef __OBJC__
+        // Gate both the speculative cache writes and the fourth LM head.
+        drafted=p.gate_fourth(Raw{tokens,offset,margin_bytes},fourth_margin);
+#else
+        // The synchronous C++ decoder harness has no indirect encoder.
         p.end();
-        float margins[MTP_DEPTH];
+        uint32_t margins[MTP_DEPTH];
         memcpy(margins,(const char*)tokens.contents+offset,sizeof(margins));
-        for (float gap_value : margins) {
-          if (!(gap_value>=fourth_margin) || !std::isfinite(gap_value)) {
+        for (uint32_t bits : margins) {
+          if (!nc_margin_passes(bits,std::bit_cast<uint32_t>(fourth_margin))) {
             auto first=(const uint32_t*)tokens.contents;
             return Tokens(first,first+MTP_DEPTH);
           }
         }
         p.begin(1);
+#endif
       }
       if (i+1 == depth) break;
       // Read the last normalized row before the next depth reuses draft_hidden.
@@ -1074,6 +1103,7 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
       p.mtp(token,last,mtp_pos+i);
     }
     p.end();
+    if (drafted && !*drafted) depth=MTP_DEPTH;
     auto first=(const uint32_t*)tokens.contents;
     return Tokens(first,first+depth);
   }
