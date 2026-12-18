@@ -1321,7 +1321,8 @@ def add_security_args(ap):
     """Register shared HTTP security CLI flags on an ArgumentParser."""
     ap.add_argument(
         "--allow-host", action="append", default=[],
-        help="additional allowed Host/Origin hostname for reverse proxies (repeatable, or '*' to disable; env DANKATTN_ALLOW_HOSTS)",
+        help="additional allowed Host/Origin hostname for reverse proxies, or host:port for a browser app on "
+             "another loopback port (repeatable, or '*' to disable; env DANKATTN_ALLOW_HOSTS)",
     )
     ap.add_argument(
         "--api-key", default=os.environ.get("DANKATTN_API_KEY", ""),
@@ -1355,6 +1356,60 @@ def _parse_allow_hosts(cli_hosts) -> set[str]:
     return out
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _split_host_port(raw: str):
+    """'[::1]:8344' -> ('::1', 8344), 'Example.com' -> ('example.com', None). Bare IPv6 has no port."""
+    h = (raw or "").strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return h, None
+        host, rest = h[1:end], h[end + 1:]
+        port = rest[1:] if rest.startswith(":") else ""
+    elif h.count(":") == 1:
+        host, port = h.split(":")
+    else:
+        host, port = h, ""
+    return host, (int(port) if port.isdigit() else None)
+
+
+def _parse_allow_origins(cli_hosts) -> set[tuple[str, int]]:
+    """--allow-host entries that carry a port, e.g. localhost:3000, allow that exact browser origin."""
+    out = set()
+    for item in list(cli_hosts or ()) + os.environ.get("DANKATTN_ALLOW_HOSTS", "").split(","):
+        host, port = _split_host_port(item)
+        if host and port is not None:
+            out.add((host, port))
+    return out
+
+
+def _origin_allowed(origin: str, host_header: str, scheme: str, allowed: set, explicit: set) -> bool:
+    """A loopback Origin must be this server (same port as Host) or listed with its port in --allow-host.
+
+    Matching the hostname alone would let a page served from any other loopback port, such as a local dev
+    server, act as this server's own origin. A non-loopback hostname listed in --allow-host (reverse proxy)
+    keeps hostname-only matching, since the proxy's public port differs from the server's.
+    """
+    try:
+        u = urllib.parse.urlsplit(origin)
+        ohost = (u.hostname or "").lower()
+        oport = u.port or _DEFAULT_PORTS.get(u.scheme)
+    except ValueError:
+        return False
+    if not ohost or oport is None:
+        return False
+    if (ohost, oport) in explicit:
+        return True
+    if ohost not in allowed:
+        return False
+    if ohost not in _LOCAL_HOSTS:
+        return True
+    hhost, hport = _split_host_port(host_header)
+    return hhost in _LOCAL_HOSTS and oport == (hport or _DEFAULT_PORTS.get(scheme))
+
+
 def install_security_middleware(app, allow_hosts=(), api_key="", max_body_mb=DEFAULT_MAX_BODY_MB):
     """Enforce Host/Origin checks (DNS rebinding & CSRF), Content-Type on POST, optional Bearer auth, and body size cap."""
     @app.exception_handler(BadRequest)
@@ -1362,6 +1417,7 @@ def install_security_middleware(app, allow_hosts=(), api_key="", max_body_mb=DEF
         return bad_request(str(exc))
 
     allowed = _parse_allow_hosts(allow_hosts)
+    allowed_origins = _parse_allow_origins(allow_hosts)
     allow_any_host = "*" in allowed
     max_mb = max(1, int(max_body_mb))
     max_bytes = max_mb * 1024 * 1024
@@ -1379,10 +1435,11 @@ def install_security_middleware(app, allow_hosts=(), api_key="", max_body_mb=DEF
                 )
             origin = request.headers.get("origin")
             if origin:
-                ohost = (urllib.parse.urlparse(origin).hostname or "").lower()
-                if ohost not in allowed:
+                if not _origin_allowed(origin, request.headers.get("host", ""), request.url.scheme,
+                                       allowed, allowed_origins):
                     return JSONResponse(
-                        {"error": {"message": "forbidden Origin header",
+                        {"error": {"message": "forbidden Origin header (for a browser app on another port, "
+                                              "pass --allow-host <host>:<port> or DANKATTN_ALLOW_HOSTS)",
                                    "type": "invalid_request_error", "param": None, "code": "invalid_origin"}},
                         status_code=403,
                     )
