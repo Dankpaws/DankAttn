@@ -180,10 +180,19 @@ token onward when image fixture input is available.
 
 ## Benchmarks and provenance
 
-TBD — populate via recipe_provenance.py --render-card after Mac Studio pack & bench
+Verified on **Apple M5 Ultra (96 GiB, 64-core GPU, macOS 27.3, `iogpu.wired_limit_mb=90112`)**, `CAP=1048576`, `v2026.12.17.1` (`eb2d924`), native v1 pack (`nemochonk-pack`, 40 blocks + MTP + vision), median of 3 CLI runs:
 
-Record the pack hashes, source revision, hardware, OS, build flags, CAP, per-prompt
-KL and agreement, prefill and decode rates, and accepted versus proposed drafts.
+| Workload | Serial (`OVERLAP=0`) | Overlap (`OVERLAP=1`) | Day-0 (`v2026.12.17`) |
+| --- | ---: | ---: | ---: |
+| `long_3k` prefill (3,072 tok) | 4,592.2 tok/s | **4,652.2 tok/s** | 2,555.9 tok/s (1.82×) |
+| `raw_code` 128-tok AR decode | 87.06 tok/s | **95.43 tok/s** | 53.0 tok/s (1.80×) |
+| `long_3k` 64-tok AR decode | 81.79 tok/s | **90.76 tok/s** | — |
+| `long_3k` 64-tok spec (gated) | — | **104.81 tok/s** | — |
+| `chat_primes` 128-tok spec (gated d4) | 155.92 tok/s | **165.83 tok/s** | 90.5 tok/s (1.83×) |
+| `chat_primes` 128-tok spec (fixed d3) | — | **164.10 tok/s** | — |
+| `chat_primes` 128-tok spec (adaptive) | — | **157.02 tok/s** | — |
+
+Fixture precision gate (`CAP=1048576`, `OVERLAP=1`, vs. FP32 golden): `raw_paris` KL `2.286e-3` (20/20 top-1), `raw_code` KL `3.992e-3` (26/26), `chat_primes` KL `8.459e-3` (24/24), `long_3k` KL `3.790e-2` (99.54% across all 3,072 positions, 8/8 on final scored rows). `prefixcheck` (`keep=1..4` banks + `keep=5..15` compact GDP tape, serial & `OVERLAP=1`) and `resumecheck` (10/10) passed bit-exact. Prompt resume (`check_resume.py`, `DANKATTN_NC_RESUME=1`): 8,192-token follow-up prefill **111 ms** vs. 1,710 ms cold; 8,467-token follow-up **14 ms** vs. 1,808 ms cold.
 
 ### Environment variables and opt-in flags
 
