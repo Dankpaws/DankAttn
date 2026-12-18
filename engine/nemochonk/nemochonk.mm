@@ -353,7 +353,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     mtl::die(("wrong matrix shape "+name).c_str());
   // Keep residual updates, routed latent activations, router scores and
   // logits in FP32. GDP internal projections and index keys retain BF16.
-  const bool fp32 = bits == pack::W8 ? (n == D || n == VOCAB) :
+  const bool fp32 = bits == pack::W8 ? (n == D || n == LATENT || n == VOCAB) :
                     bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
   if (bits == pack::W8) {
     if (packed != (M > MAXM) || n%(packed ? 64 : 4) || k%128 || w.scales.bytes != elems/32)
@@ -492,7 +492,7 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
     auto bias=raw(p+"router_biases",EXPERTS,32);
     auto ids=tmp("top");
     mm(p+"gate",16,EXPERTS,D,packed ? packed : shortcut,logits,packed != nil);
-    if (pair) mm(p+"down_proj",16,LATENT,D,packed,lat,true,false,Independent);
+    if (pair) mm(p+"down_proj",weights.at(p+"down_proj").bits,LATENT,D,packed,lat,true,false,Independent);
     run(nc_moe_router_top10,grid(M),512,{logits,bias,ids,prob});
     run(nc_moe_plan_lists,grid(1),512,{ids,tmp("slots"),tmp("nslots"),tmp("roff"),tmp("rcnt"),
         tmp("rlist"),cidx,Buffer(nil),tmp("wtile"),tmp("ind")},
@@ -504,7 +504,7 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
   auto h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4);
   const bool use_mmp = M > MAXM;
-  if (!pair) mm(p+"down_proj",16,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
+  if (!pair) mm(p+"down_proj",weights.at(p+"down_proj").bits,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
   // Decode W1 writes W2-ready fragments into expert_h. Its own input uses tmp("frag").
   if (use_mmp) h=relu_frag(h,EXPERT_H,true);
@@ -527,7 +527,7 @@ std::pair<Buffer,Buffer> Model::Impl::finish_moe(const string& p, Buffer x, Buff
   const bool use_mmp = M > MAXM;
   auto combined=combine_moe(p,order);
   auto routed=tmp("routed"), shared=tmp("shared");
-  mm(p+"up_proj",16,D,LATENT,combined,routed,use_mmp);
+  mm(p+"up_proj",weights.at(p+"up_proj").bits,D,LATENT,combined,routed,use_mmp);
   const bool pair = use_mmp && mx && overlap_enabled && !rec.prof;
   dense(p+"shared_",x,shared,SHARED_H,mx,pair ? Independent : order);
   return {routed,shared};
@@ -550,7 +550,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
     latent=tmp("latent");
     h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
     route_scores(route,tmp("shortcut"));
-    mm(route+"down_proj",16,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
+    mm(route+"down_proj",weights.at(route+"down_proj").bits,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
   }
   // During prefix capture only MAXM rows are live. The tape fits in the
   // same tracked prefill allocation already charged to scratch_bytes and
@@ -633,7 +633,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     // Trunk decode supplies Q/K/V in wide_frag. Router and down only read shortcut.
     latent=tmp("latent");
     route_scores(route,tmp("shortcut"));
-    mm(route+"down_proj",16,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
+    mm(route+"down_proj",weights.at(route+"down_proj").bits,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
   }
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=mx ? mx : frag(x,D,true);
@@ -708,7 +708,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     if (overlap) combined=combine_moe(route,Independent);
   }
   mm(p+"mqa.wo",80,D,4096,o,y,merged);
-  if (overlap) mm(route+"up_proj",16,D,LATENT,combined,tmp("routed"),false,false,Independent);
+  if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
@@ -892,16 +892,17 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   if (enabled && mode!="auto" && mode!="1" && mode!="mxfp4" && mode!="nf4" && mode!="w4")
     mtl::die("invalid DANKATTN_NC_MTP_LMHEAD");
   NSArray* required=j[@"requires"];
-  bool req_gdp=false, req_lmhead=false;
+  bool req_gdp=false, req_lmhead=false, req_latent=false;
   if (required) {
     if (![required isKindOfClass:NSArray.class]) mtl::die("unsupported NemoChonk pack requirements");
     for (id cap_req in required) {
       if (![cap_req isKindOfClass:NSString.class]) mtl::die("unsupported NemoChonk pack requirements");
       if ([cap_req isEqual:@"gdp_w8a16"] && !req_gdp) req_gdp=true;
       else if ([cap_req isEqual:@"lmhead_w8a16"] && !req_lmhead) req_lmhead=true;
+      else if ([cap_req isEqual:@"latent_w8a16"] && !req_latent) req_latent=true;
       else mtl::die("unsupported NemoChonk pack requirements");
     }
-    if (req_lmhead && !req_gdp) mtl::die("unsupported NemoChonk pack requirements");
+    if ((req_lmhead || req_latent) && !req_gdp) mtl::die("unsupported NemoChonk pack requirements");
   }
   const string quant=dankattn::env_s_alias("DANKATTN_NC_GDP_QUANT",nullptr,"");
   const auto selection=pack::gdp_mode(req_gdp,quant);
@@ -924,6 +925,13 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
     }
   }
   if (req_lmhead) expected.push_back({"output.weight",VOCAB,D});
+  if (req_latent) {
+    for (uint32_t b=0;b<layers;++b) if (BLOCKS[b].moe) {
+      string p=string(b<10?"b0":"b")+std::to_string(b)+".moe.";
+      expected.push_back({p+"down_proj",LATENT,D});
+      expected.push_back({p+"up_proj",D,LATENT});
+    }
+  }
   bool seen_head=false, seen_gdp=false;
   uint32_t shard=0;
   for (NSString* file in names) {

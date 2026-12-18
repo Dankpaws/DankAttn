@@ -290,3 +290,46 @@ def test_prime_w8_lmhead(day_zero, monkeypatch):
     (dest / "manifest.json").write_text(json.dumps(dict(out_m, requires=[pack.PRIME])))
     with pytest.raises(ValueError, match="unexpected W8"):
         pack.check_pack(dest)
+
+
+def test_prime_v2_latent(day_zero, monkeypatch):
+    root, m = day_zero
+    monkeypatch.setattr(pack, "LMHEAD_SHAPE", [32, 64])
+    monkeypatch.setattr(pack, "LATENT_SHAPES", {"down_proj": [32, 64], "up_proj": [64, 64]})
+    monkeypatch.setattr(pack, "MOE_BLOCKS", (0,))
+    extra = [
+        ("output.weight", [32, 64]),
+        ("b00.moe.down_proj", [32, 64]),
+        ("b00.moe.up_proj", [64, 64]),
+    ]
+    for key, (n, k) in extra:
+        x = np.linspace(-1.5, 1.5, n * k, dtype="<f4").reshape(n, k)
+        raw = (x.view("<u4") >> 16).astype("<u2").tobytes()
+        trunk_idx = len([f for f in m["files"] if f not in m["overlays"].values()])
+        name = f"pack-{trunk_idx:02}.bin"
+        table = 32 + len(raw)
+        t = dict(name=key, file=trunk_idx, shape=[n, k], bits=16, gs=0, experts=1,
+                 off=32, bytes=len(raw), soff=0, sbytes=0, aux_off=0, aux_bytes=0)
+        data = pack.HEADER.pack(b"NEMOPK01", 1, 1, table, table + 144) + raw
+        data += pack.DESC.pack(key.encode(), 16, 0, 2, 1, n, k, 0, 0, *(t[j] for j in pack.RANGES))
+        (root / name).write_bytes(data)
+        m["files"].insert(trunk_idx, name)
+        for tensor in m["tensors"]:
+            if tensor["file"] >= trunk_idx:
+                tensor["file"] += 1
+                if "sfile" in tensor:
+                    tensor["sfile"] += 1
+        m["tensors"].insert(trunk_idx, t)
+        m["provenance"]["pack_sha256"][name] = hashlib.sha256(data).hexdigest()
+    (root / "manifest.json").write_text(json.dumps(m))
+
+    dest = root / "prime_v2"
+    pack.repack_prime(root, dest)
+    out_m = pack.verify_pack(dest)
+    assert out_m["requires"] == [pack.PRIME, pack.LMHEAD_W8, pack.LATENT_W8]
+    for key, (n, k) in extra:
+        t = next(x for x in out_m["tensors"] if x["name"] == key)
+        assert (t["bits"], t["gs"], t["bytes"], t["sbytes"], t["aux_bytes"]) == (8, 64, n * k, n * k // 32, 0)
+    (dest / "manifest.json").write_text(json.dumps(dict(out_m, requires=[pack.PRIME, pack.LMHEAD_W8])))
+    with pytest.raises(ValueError, match="unexpected W8"):
+        pack.check_pack(dest)

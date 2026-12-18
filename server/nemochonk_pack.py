@@ -17,7 +17,10 @@ RANGES = ("off", "bytes", "soff", "sbytes", "aux_off", "aux_bytes")
 
 PRIME = "gdp_w8a16"
 LMHEAD_W8 = "lmhead_w8a16"
+LATENT_W8 = "latent_w8a16"
 LMHEAD_SHAPE = [262144, 3072]
+LATENT_SHAPES = {"down_proj": [768, 3072], "up_proj": [3072, 768]}
+MOE_BLOCKS = tuple(i for i in range(40) if i not in (0, 1, 2, 6, 11, 16, 21, 26, 31, 35, 38, 39))
 SHARD_LIMIT = 4 << 30
 GDP = "pack-gdp-q8-00.bin"
 GDP_PREFIX = "gdp_q8."
@@ -97,10 +100,11 @@ def check_pack(path, *, verify_gdp=True):
             or manifest.get("n_blocks") != 40 or not 1 <= manifest["n_layers_packed"] <= 40):
         raise ValueError("expected a NemoChonk v1 text pack")
     required = manifest.get("requires", [])
-    if required not in ([], [PRIME], [PRIME, LMHEAD_W8]):
+    if required not in ([], [PRIME], [PRIME, LMHEAD_W8], [PRIME, LMHEAD_W8, LATENT_W8]):
         raise ValueError("unsupported NemoChonk pack requirements")
     prime = PRIME in required
     lmhead_w8 = LMHEAD_W8 in required
+    latent_w8 = LATENT_W8 in required
     files = manifest["files"]
     if not isinstance(files, list) or not files or len(set(files)) != len(files):
         raise ValueError("invalid shard list")
@@ -110,6 +114,12 @@ def check_pack(path, *, verify_gdp=True):
                    if b < manifest["n_layers_packed"] for suffix, shape in GDP_SHAPES.items()} if prime else {}
     if lmhead_w8:
         projections["output.weight"] = LMHEAD_SHAPE
+    if latent_w8:
+        for b in MOE_BLOCKS:
+            if b >= manifest["n_layers_packed"]:
+                break
+            for suffix, shape in LATENT_SHAPES.items():
+                projections[f"b{b:02}.moe.{suffix}"] = shape
     overlays = set()
     for kind in ("vision", "mtp", "mtp_lmhead", "gdp_q8"):
         name = manifest["overlays"].get(kind)
@@ -452,6 +462,15 @@ def prime_shards(m):
                     if t["name"] == "output.weight" and m["files"][t["file"]] not in m["overlays"].values()), None)
     if out_src and out_src["bits"] == 16:
         replacements["output.weight"] = w8_descriptor(out_src, LMHEAD_SHAPE)
+    by_name = {t["name"]: t for t in m["tensors"] if m["files"][t["file"]] not in m["overlays"].values()}
+    for b in MOE_BLOCKS:
+        if b >= m["n_layers_packed"]:
+            break
+        for suffix, shape in LATENT_SHAPES.items():
+            key = f"b{b:02}.moe.{suffix}"
+            lat_src = by_name.get(key)
+            if lat_src and lat_src["bits"] == 16:
+                replacements[key] = w8_descriptor(lat_src, shape)
     group = []
     end = HEADER.size
     for src in m["tensors"]:
@@ -504,11 +523,18 @@ def repack_prime(root, dest):
     if os.path.lexists(dest):
         raise ValueError("Prime destination already exists")
     m = verify_pack(root)
-    if m.get("requires", []) not in ([], [PRIME]):
+    if m.get("requires", []) not in ([], [PRIME], [PRIME, LMHEAD_W8]):
         raise ValueError("expected Day-0 BF16 or Prime v1 pack")
-    has_output = any(t["name"] == "output.weight" and m["files"][t["file"]] not in m["overlays"].values()
-                     for t in m["tensors"])
-    reqs = [PRIME, LMHEAD_W8] if has_output else [PRIME]
+    trunk_names = {t["name"] for t in m["tensors"] if m["files"][t["file"]] not in m["overlays"].values()}
+    has_output = "output.weight" in trunk_names
+    has_latent = any(f"b{b:02}.moe.down_proj" in trunk_names for b in MOE_BLOCKS if b < m["n_layers_packed"])
+    reqs = [PRIME]
+    if has_output:
+        reqs.append(LMHEAD_W8)
+    if has_latent:
+        if not has_output:
+            raise ValueError("latent W8A16 requires output.weight")
+        reqs.append(LATENT_W8)
     provenance = dict(m["provenance"], pack_sha256={})
     for key in ("mtp_lmhead", "gdp_q8"):
         provenance.pop(key, None)
