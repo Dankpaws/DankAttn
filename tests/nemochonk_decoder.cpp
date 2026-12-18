@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <thread>
 
 namespace mtl { [[noreturn]] void die(const char*) { std::abort(); } }
 
@@ -381,7 +382,8 @@ static void test_margin() {
   setenv("DANKATTN_NC_FOURTH_MARGIN","2.5",1);
   assert(Decoder(probe,true).fourth_margin==2.5f);
   unsetenv("DANKATTN_NC_FOURTH_MARGIN");
-  assert(Decoder(probe,true).fourth_margin==3);
+  assert(Decoder(probe,true).fourth_margin==0);
+  setenv("DANKATTN_NC_FOURTH_MARGIN","3",1);
   for (int weak : {-1,0,1,2,3}) {
     Model m;
     m.chain=true;
@@ -411,6 +413,7 @@ static void test_margin() {
 }
 
 static void test_gate_drift() {
+  setenv("DANKATTN_NC_FOURTH_MARGIN","3",1);
   // The same target stream must survive a near-threshold decision either
   // way, including when the fourth draft is wrong and needs rollback.
   for (bool extend : {false,true}) for (bool miss : {false,true}) {
@@ -419,7 +422,7 @@ static void test_gate_drift() {
     m.gaps[1]=extend ? 3.f : std::nextafter(3.f,0.f);
     Decoder dec(m,true);
     dec.policy.enabled=true;
-    dec.policy.depth=3;
+    dec.policy.depth=4;
     dec.feed(Tokens{10,20,30});
     uint32_t anchor=40;
     Tokens target{41,42,43,miss ? 99u : 44u,45,46}, output;
@@ -432,7 +435,7 @@ static void test_gate_drift() {
     bool hit=extend && !miss;
     assert(dec.gate_trials==1 && dec.gate_drafts==extend && dec.gate_accepted==hit);
     assert(dec.accepted==3u+hit && dec.proposed==3u+extend);
-    assert(dec.policy.overall[3].n==1 && dec.policy.fourth_yield==double(hit));
+    assert(!dec.policy.overall[3].n && dec.policy.overall[4].n==1 && dec.policy.fourth_yield==double(hit));
     assert(dec.policy.conditional[2]==1 && !dec.policy.reached[3]);
     assert(m.pos==3+output.size() && dec.pending==output.size());
     for (size_t i=output.size();i<target.size();++i)
@@ -440,19 +443,19 @@ static void test_gate_drift() {
     assert(output==target && dec.gate_trials==1 && m.mtp_pos+1==m.pos);
   }
 
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+
   // One miss after 16 successes drops conditional acceptance by 1/16.
-  // At these costs that crosses the 5% threshold for switching to two.
+  // At these costs that crosses the 2% threshold for switching to two.
   DepthPolicy p;
   p.depth=3;
   p.observe(100,1,2,2,3.);
-  for (int i=0;i<16;++i) p.observe(100,1,3,3,4.15);
+  for (int i=0;i<16;++i) p.observe(100,1,3,3,4.04);
   p.turns=9;
-  assert(p.rate(2,1)<1.05*p.rate(3,1));
-  p.observe(100,1,3,2,4.15);
+  assert(p.rate(2,1)<1.02*p.rate(3,1));
+  p.observe(100,1,3,2,4.04);
   assert(p.conditional[2]==15./16 && p.streak==1 && p.depth==3);
-  p.observe(100,1,3,3,4.15);
-  assert(p.depth==3 && p.streak==2);
-  p.observe(100,1,3,3,4.15);
+  p.observe(100,1,3,3,4.04);
   assert(p.depth==2 && !p.streak && !p.cooldown);
 }
 
@@ -507,9 +510,21 @@ static void test_prefix() {
 static void test_policy() {
   DepthPolicy gated;
   gated.observe(100,1,4,4,5.);
-  assert(gated.rate(3,1)==1. && gated.overall[3].n==1 && !gated.overall[4].n);
+  assert(gated.rate(4,1)==1. && !gated.overall[3].n && gated.overall[4].n==1);
   gated.observe(100,1,3,3,4.);
+  gated.observe(100,1,4,3,7.);
   assert(gated.fourth_yield==0.5 && gated.rate(3,1)==1.);
+  assert(gated.rate(4,1)==4.5/6. && gated.overall[3].n==1);
+  // Adaptive gating competes on its own measured yield and cost.
+  for (bool hit : {false,true}) {
+    DepthPolicy adaptive;
+    adaptive.gate_enabled=true;
+    for (int i=0;i<16;++i) {
+      auto d=adaptive.choose(100,1);
+      adaptive.observe(100,1,d,hit ? d : std::min(d,3u),d==4 ? 4.5 : 4.);
+    }
+    assert(adaptive.overall[4].n && adaptive.depth==(hit ? 4u : 3u));
+  }
   DepthPolicy p;
   p.enabled=true;
   p.depth=2;
@@ -532,15 +547,20 @@ static void test_policy() {
   }
   assert(cooled && resumed);
 
-  // Constant per-round cost and perfect acceptance should promote depth 3.
-  DepthPolicy fast;
-  fast.enabled=true;
-  for (int i=0;i<32;++i) {
-    auto d=fast.choose(100,1);
-    fast.observe(100,1,d,d,1.);
-    if (i<8) assert(fast.depth==2);
+  // On a short high-acceptance run only probe depth two twice.
+  // When the third draft consistently fails, downshift promptly.
+  for (bool high : {false,true}) {
+    DepthPolicy fast;
+    unsigned probes=0;
+    for (int i=0;i<32;++i) {
+      auto d=fast.choose(100,1);
+      assert(d==2 || d==3);
+      probes+=d==2;
+      fast.observe(100,1,d,high ? d : 2,d==2 ? 3. : 3.85);
+      if (i>=4) assert(fast.depth==(high ? 3u : 2u));
+    }
+    assert(high ? probes==2 : probes>=24);
   }
-  assert(fast.depth==3);
 
   setenv("DANKATTN_NC_ADAPTIVE","1",1);
   Model m;
@@ -549,7 +569,7 @@ static void test_policy() {
   assert(!fixed.policy.enabled && fixed.mtp_depth==4);
   unsetenv("DANKATTN_MTP_DEPTH");
   Decoder dec(m,true);
-  assert(dec.policy.enabled && dec.policy.depth==2);
+  assert(dec.policy.enabled && dec.policy.depth==3);
   dec.feed(Tokens{60,61});
   dec.policy.cooldown=2;
   uint32_t anchor=62;
@@ -583,6 +603,30 @@ static void test_policy() {
   auto more=[](uint32_t){ return false; };
   assert(!clipped.round(anchor,1,reject,more));
   assert(clipped.proposed==1 && !clipped.policy.reached[0] && !clipped.policy.overall[1].n);
+
+  // Control latency belongs to the policy, outside GPU diagnostics.
+  Decoder timed(m,true);
+  timed.feed(Tokens{60,61});
+  auto wait=[](uint32_t) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return true;
+  };
+  assert(!timed.round(anchor,4,reject,more,nullptr,wait));
+  assert(timed.policy.overall[3].ms >= timed.draft_ms+timed.verify_ms+timed.replay_ms+4.);
+
+  // A singleton can be proposed directly without training MTP or AR.
+  Decoder masked(m,true);
+  masked.feed(Tokens{60,61});
+  assert(!masked.round(anchor,4,reject,more,nullptr,Decoder::AlwaysSample{},Tokens{99}));
+  assert(m.cache_pass && masked.accepted==1 && masked.pending==2);
+  assert(!masked.policy.turns && !masked.policy.mtp_rounds && !masked.policy.ar_rounds);
+
+  // A wider mask still rejects an illegal first draft before verification.
+  Decoder blocked(m,true);
+  blocked.feed(Tokens{60,61});
+  assert(!blocked.round(anchor,4,reject,more,nullptr,Decoder::AlwaysSample{},Tokens{98,99}));
+  assert(!blocked.accepted && blocked.pending==1 && m.hidden_ids.size()==1);
+  assert(blocked.policy.reached[0]==1 && !blocked.policy.reached[1]);
 
   // Cancellation while waiting for the next grammar control must not
   // sample the row or replay a partial round, even with just two banks.
@@ -797,10 +841,13 @@ static void test_controls() {
     sched::samples={60,100,0,0,63,64,65};
     sched::sampled.clear();
     request(m,in,q,sampler);
-    assert(in.generated==7 && in.accepted==unsigned(spec) && in.consumed==in.controls.size());
+    assert(in.generated==7 && in.accepted==(spec ? 2u : 0u) && in.consumed==in.controls.size());
     assert(sched::sampled==Tokens({2,3,6,7,8}));
     assert(q.seen_counts.size()==7 && q.seen_counts.at(100)==1 && m.pos==8);
-    if (spec) assert(m.shifted==Tokens({51,60,100,61,62,63,64}));
+    if (spec) {
+      assert(m.shifted==Tokens({51,60,100,61,62,63}));
+      assert(m.hidden_ids==Tokens({63,64}));
+    }
     else assert(m.shifted.empty());
   }
   unsetenv("DANKATTN_NC_CONSTRAINED");

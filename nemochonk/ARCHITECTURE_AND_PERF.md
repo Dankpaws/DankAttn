@@ -75,12 +75,28 @@ an installed GDP overlay, and `w8` or `mxfp8` requires that overlay format.
 Prime accepts `1`, `auto` and `w8`. It rejects `0`, `bf16` and `mxfp8` because
 those weights are absent.
 
-The server passes `DANKATTN_NC_MTP_LMHEAD` through to the engine. Both pack
-types default to the full BF16 draft head to preserve existing proposal
-behavior. Set `DANKATTN_NC_MTP_LMHEAD=64k` before launch to score the first
-65,536 vocabulary IDs plus prompt and committed IDs with BF16 weights.
-This can change draft acceptance and throughput. Target verification still
-uses the full vocabulary. No extra draft-head shard is needed.
+The server launcher defaults to `DANKATTN_NC_MTP_LMHEAD=32k`. This scores
+the first 32,768 vocabulary IDs plus prompt and committed IDs. Prime v2
+shares the W8A16 target head. Day-0 uses BF16. Target verification always
+uses the full vocabulary. Set the variable to `0` for full-vocabulary
+drafting, the standalone engine default.
+
+### Prime v2 speculation sweep
+
+On Mac Studio at `020df54` (128 generated tokens, `CAP=8192`), switching
+from 64k to 32k cut draft time from about 100 ms to 85 ms. The 16k shortlist
+lost 3–5% on all three prompts. Decode rates below are in tokens/s.
+
+| Prompt | 64k, margin 3 | 32k, margin 3 | 32k, margin 0 |
+| --- | ---: | ---: | ---: |
+| `nc_coding` | 162.38 | 163.18 | 166.05 |
+| `nc_reasoning` | 175.98 | 177.62 | 178.39 |
+| `nc_roleplay` | 157.68 | 156.99 | 157.45 |
+
+At margin 3, joint survival through draft four was 0–11%, below the
+estimated 25% break-even point. Disabling the gate improved all three
+32k runs. The earlier adaptive controller gained about 2.6% on coding
+and roleplay but lost 3.7% on reasoning. Adaptive mode remains opt-in.
 
 ## Experimental shortcut overlap
 
@@ -124,8 +140,7 @@ For comparisons across precision changes, use the FP32 fixture gate.
 The MTP block concatenates normalized next-token embedding first and normalized
 target hidden state second. One sparse MQA and MoE block proposes tokens
 sequentially with a separate BF16 KV cache. Set `DANKATTN_MTP_DEPTH` to
-1 through 4 to fix the draft length. Otherwise the default is three drafts
-with a confidence check for a fourth.
+1 through 4 to fix the draft length. Otherwise the default is three drafts.
 Only the final shifted row goes through the draft vocabulary projection.
 
 A request-local variable-length suffix lookup runs before MTP, matching the
@@ -151,33 +166,33 @@ both direct prefix banks (`keep = 1..4`) and compact tape rollback
 
 Set `DANKATTN_NC_ADAPTIVE=1` without an explicit valid `DANKATTN_MTP_DEPTH`
 to let each request probe depths 1–3 and single-token decode. The controller
-starts at depth 2 and scores expected committed rows per millisecond using
-conditional acceptance at each reached draft position. It measures proposal,
-verification and recovery time separately from sampling. An alternative
-needs a 5% lead for three observations to switch. If single-token decode
-wins, the next eight non-lookup rounds advance MTP caches without drafting.
+starts at depth 3 and probes depth 2 on the second eligible round.
+It skips early depth-1 and single-token probes when the first two drafts
+usually survive. It scores expected committed rows per millisecond using
+conditional acceptance and elapsed time through recovery, including sampling
+and grammar waits inside the round. CLI phase timings remain separate.
+A challenger must lead by more than 2% for two observations. If single-token
+decode wins, the next eight non-lookup MTP decisions advance caches without drafting.
 Lookup uses a fixed depth-3 availability threshold and tracks its own yield
 and time by match-length bucket and proposed span. The CLI reports the
 actual depth histogram, lookup acceptance, prefix selections and replays.
 
-By default the decoder tries a fourth MTP draft when all three
-initial drafts have a top-1 minus top-2 logit gap of at least 3. The gap is
-measured on the GPU before sampling or masks (eliminating mid-draft host
-synchronization). It is a heuristic, not a probability. The GPU gates the
-fourth-draft indirect dispatch directly; verification still uses the target
-model. Five-row BF16 and MXFP8 projections use a dedicated tile even when the
-gate is off.
-
-Set `DANKATTN_NC_FOURTH_MARGIN=0` to disable the gate or choose a finite
-positive threshold to tune it. Invalid values disable the gate. A valid
-explicit `DANKATTN_MTP_DEPTH` overrides it. Lookup rounds, short tails
-and adaptive choices below depth 3 skip the gate. Adaptive scoring charges
-the extra time to depth 3 and credits each accepted fourth draft. The CLI
+The fourth-draft gate defaults to off (`DANKATTN_NC_FOURTH_MARGIN=0`).
+A finite positive threshold enables a fourth draft when all three initial
+top-1 minus top-2 logit gaps meet the threshold. The GPU measures gaps
+before masks and sampling and gates dispatch without a mid-draft host wait.
+Invalid values disable the gate. A valid explicit `DANKATTN_MTP_DEPTH`
+overrides it. Lookup rounds and short tails skip the gate. Adaptive mode
+compares gated trials against plain depth 3 separately. Each trial contributes
+its elapsed time and a fourth-token yield of zero or one, including zero
+when the gate stays closed. The CLI
 reports eligible rounds, fourth drafts attempted and fourth drafts accepted.
 Compare decode wall time as well as acceptance when tuning the threshold.
 
 `DANKATTN_NC_CONSTRAINED=1` opts masked requests into speculation when the
-request enables it. A disallowed first draft reduces verification to the
+request enables it. With room to speculate, a singleton mask supplies the
+proposal directly, skipping draft projections while preserving target sampling.
+For larger masks, a disallowed first draft reduces verification to the
 anchor. Each target sample consumes its own mask, including after an accepted
 draft. A forced span interrupts verification and is fed once. Masks and
 forced spans work with speculation disabled as well. Chat requests with
@@ -247,7 +262,8 @@ Fixture precision gate (`CAP=1048576`, `OVERLAP=1`, vs. FP32 golden): `raw_paris
 | --- | --- | --- | --- |
 | `DANKATTN_NC_OVERLAP` | `0` | Opt-in (`1`) | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
 | `DANKATTN_NC_PREFIX` | `1` | Default-on (`0` disables) | GDP prefix banks (`keep=1..4`) + compact update tape (`keep=5..15`) for partial-commit rollback. |
-| `DANKATTN_NC_FOURTH_MARGIN` | `3.0` | Default-on (`0` disables) | GPU confidence margin threshold for attempting a 4th MTP draft. |
+| `DANKATTN_NC_MTP_LMHEAD` | `32k` launcher, `0` engine | Configurable | Draft shortlist or full vocabulary (`0`). |
+| `DANKATTN_NC_FOURTH_MARGIN` | `0` | Opt-in (positive) | GPU confidence margin threshold for attempting a 4th MTP draft. |
 | `DANKATTN_NC_ADAPTIVE` | `0` | Opt-in (`1`) | Request-local adaptive MTP depth (1–3 + AR cooldown) and lookup profitability tracking. |
 | `DANKATTN_NC_CONSTRAINED` | `0` | Opt-in (`1`) | Enable speculative decoding on grammar-constrained (`json_object` / `json_schema`) requests. |
 | `DANKATTN_NC_RESUME` | `0` | Opt-in (`1`) | Multi-boundary in-memory text-prompt checkpoint cache on the worker. |

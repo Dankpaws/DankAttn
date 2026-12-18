@@ -12,7 +12,7 @@ struct Decoder {
   uint32_t by_depth[MAX_MTP_DEPTH+1]{}, prefix_selections = 0, replays = 0;
   double draft_ms = 0, verify_ms = 0, replay_ms = 0;
   uint32_t match = 0;
-  bool clipped = false;
+  bool clipped = false, gated = false;
   Tokens history;
   SuffixLookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
@@ -25,6 +25,7 @@ struct Decoder {
       else {
         policy.enabled = nc_opt_in("DANKATTN_NC_ADAPTIVE");
         fourth_margin = nc_fourth_margin();
+        policy.gate_enabled = fourth_margin > 0;
       }
       if (!policy.enabled) policy.depth = mtp_depth;
     }
@@ -59,12 +60,19 @@ struct Decoder {
     return pending ? pending - 1 : 0;
   }
 
-  Tokens propose(uint32_t anchor, uint32_t limit) {
+  Tokens propose(uint32_t anchor, uint32_t limit, Rows allowed = {}) {
     match = 0;
-    clipped = false;
+    clipped = gated = false;
     Tokens v{anchor};
     if (!speculate) return v;
     const uint32_t room = std::min({limit, MAXM - 1, m.cap - m.pos - 1});
+    // A singleton mask supplies a legal proposal without running any
+    // draft heads. Still sample both target rows under their own controls.
+    if (room && allowed.size() == 1) {
+      catch_up(anchor, 0);
+      v.push_back(allowed.front());
+      return v;
+    }
     if (policy.enabled) policy.prepare(m.pos);
     if (room && history.size() > lookup.N) {
       lookup.sync(history);
@@ -90,10 +98,11 @@ struct Decoder {
     auto depth = policy.enabled && room ? policy.choose(m.pos, pending) : mtp_depth;
     clipped = room < depth;
     // Never extend a clipped round, a lookup, an AR probe or an explicit depth.
-    const bool gate = fourth_margin > 0 && depth == MTP_DEPTH && room >= MAX_MTP_DEPTH;
-    auto drafts = gate ? catch_up(anchor, MAX_MTP_DEPTH, fourth_margin)
+    gated = fourth_margin > 0 && room >= MAX_MTP_DEPTH &&
+            depth == (policy.enabled ? MAX_MTP_DEPTH : MTP_DEPTH);
+    auto drafts = gated ? catch_up(anchor, MAX_MTP_DEPTH, fourth_margin)
                        : catch_up(anchor, std::min(room, depth));
-    if (gate) {
+    if (gated) {
       ++gate_trials;
       gate_drafts += drafts.size() == MAX_MTP_DEPTH;
     }
@@ -111,7 +120,8 @@ struct Decoder {
     using Ms = std::chrono::duration<double, std::milli>;
     const auto begin = Clock::now();
     const uint32_t shifted = pending;
-    auto v = propose(anchor, limit);
+    auto v = propose(anchor, limit, allowed);
+    const bool singleton = allowed.size() == 1 && v.size() > 1;
     // Cancellation discards the whole request. The next Decoder resets the slot.
     if (cancel && cancel->load()) return true;
     const uint32_t start = m.pos, span = uint32_t(v.size()-1);
@@ -126,7 +136,7 @@ struct Decoder {
     const auto verified = Clock::now();
     ++rounds;
     proposed += span;
-    if (!match) {
+    if (!match && !singleton) {
       ++by_depth[span];
       if (span) ++policy.mtp_rounds;
       else ++policy.ar_rounds;
@@ -159,16 +169,17 @@ struct Decoder {
       }
     }
     const double draft = Ms(drafted-begin).count(), verify = Ms(verified-drafted).count();
-    const double recovery = Ms(Clock::now()-sampled).count();
+    const auto recovered = Clock::now();
+    const double recovery = Ms(recovered-sampled).count();
     draft_ms += draft;
     verify_ms += verify;
     if (keep < v.size()) replay_ms += recovery;
     if (match) policy.lookup_accepted += keep-1;
-    else if (fourth_margin > 0 && keep == MAX_MTP_DEPTH+1) ++gate_accepted;
-    if (policy.enabled && !stop && !interrupted && !clipped && limit && shifted <= MAXM) {
-      const double ms = draft + verify + recovery;
+    else if (gated && keep == MAX_MTP_DEPTH+1) ++gate_accepted;
+    if (policy.enabled && !singleton && !stop && !interrupted && !clipped && limit && shifted <= MAXM) {
+      const double ms = Ms(recovered-begin).count();
       if (match) policy.observe_lookup(match, span, keep-1, ms);
-      else policy.observe(start, shifted, span, keep-1, ms);
+      else policy.observe(start, shifted, gated ? MAX_MTP_DEPTH : span, keep-1, ms);
     }
     m.shortlist_add(committed);
     pending = keep;
