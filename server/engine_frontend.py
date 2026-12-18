@@ -11,7 +11,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import JsonSchemaDFA, VocabMasker, parse_response_format, schema_system_hint, validate_json_schema
+from json_schema_dfa import JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format, schema_system_hint, validate_json_schema
 from responses_compat import register_responses_routes
 
 # Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
@@ -471,6 +471,29 @@ def _unpack_tree(word, payload):
     return "tree_stats", stats
 
 
+def _mask_wire(ids, vocab_size=0):
+    """OPMK counts IDs, OPMB counts little-endian uint32 words, bit 0 = token 0."""
+    if isinstance(ids, MaskIds):
+        if ids.wire is not None:
+            return ids.wire
+        vocab_size = ids.vocab_size
+    n = len(ids)
+    words = (vocab_size + 31) // 32
+    wide = 0 < words < n and words <= MAX_MASK_IDS // 32
+    if wide:
+        indices = np.asarray(ids, dtype=np.intp)
+        wide = indices.min() >= 0 and indices.max() < vocab_size
+    if wide:
+        bits = np.zeros(words * 32, dtype=np.uint8)
+        bits[indices] = 1
+        wire = (b"OPMB", words, np.packbits(bits, bitorder="little").tobytes())
+    else:
+        wire = (b"OPMK", n, struct.pack(f"<{n}I", *ids))
+    if isinstance(ids, MaskIds):
+        ids.wire = wire
+    return wire
+
+
 class EngineProc:
     """Supervises a DankAttn engine subprocess and multiplexes its OPUS/OPCX binary stream.
 
@@ -483,6 +506,7 @@ class EngineProc:
     decode kernels differ in the last bits). Each request resumes at most DANKATTN_RESUME times (default 1,
     0 = off), so a request that crashes the engine on its own fails on the second crash instead of looping."""
 
+    mask_vocab_size = 0
     CRASH_WINDOW_S = 300
     CRASH_MAX = max(1, int(os.environ.get("DANKATTN_CRASH_MAX", "3")))
     RESUME_MAX = max(0, int(os.environ.get("DANKATTN_RESUME", "1")))
@@ -1064,9 +1088,8 @@ class EngineProc:
         return req
 
     def send_mask(self, rid, allowed_ids):
-        """Send an OPMK allowed-token-ID list for a constrained-decoding request."""
-        n = len(allowed_ids)
-        pkt = struct.pack("<III", 0x4B4D504F, rid, n) + (struct.pack(f"<{n}I", *allowed_ids) if n else b"")
+        magic, count, payload = _mask_wire(allowed_ids, getattr(self, "mask_vocab_size", 0))
+        pkt = struct.pack("<4sII", magic, rid, count) + payload
         try:
             with self.write_lock:
                 self.engine.stdin.write(pkt)
@@ -1505,6 +1528,10 @@ class Watch:
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
                            extra_model_fields=None, encode_fn=None):
+    # Start indexing Tekken while the native engine loads. A racing request
+    # joins the same build via get_vocab_masker's lock.
+    if type(tok).__name__ == "Tekken":
+        _MASK_POOL.submit(get_vocab_masker, tok)
     # encode_fn(body) -> prompt ids, for front ends that build prompts in token space (Qwen4);
     # default: tokenize render_fn's string
     if encode_fn is None:
@@ -1514,6 +1541,9 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         vocab_n = int(tok.get_vocab_size(with_added_tokens=True))
     except (AttributeError, TypeError, ValueError):
         vocab_n = 1 << 32  # tokenizer without a size: only the uint32 range here, the engine checks the rest
+
+    if hasattr(eng, "mask_vocab_size"):
+        eng.mask_vocab_size = vocab_n  # specialized maskers such as Q4 return plain lists
 
     @app.get("/health")
     def health():
@@ -1805,6 +1835,10 @@ def get_vocab_masker(tok) -> VocabMasker:
         m = _MASKER_CACHE.get(key)
         if m is None:
             m = VocabMasker(tok)
+            # Normally one tokenizer per server. Also bound retained indexes
+            # when applications are repeatedly created in the same process.
+            if len(_MASKER_CACHE) >= 4:
+                _MASKER_CACHE.pop(next(iter(_MASKER_CACHE)))
             _MASKER_CACHE[key] = m
         return m
 

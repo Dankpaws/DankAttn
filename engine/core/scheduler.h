@@ -30,7 +30,7 @@ using ReqP = std::shared_ptr<Req>;
 struct Inbox {
   struct CtrlMsg {
     bool is_ff = false;  // true: OPFF jump-forward token span; false: OPMK allowed-token list
-    std::vector<uint32_t> ids;
+    std::vector<uint32_t> ids, words;
   };
 
   std::mutex mu;
@@ -47,9 +47,9 @@ struct Inbox {
       for (;;) {
         auto q = std::make_shared<Req>();
         uint32_t ctrl_rid = 0;
-        std::vector<uint32_t> mask_ids;
+        std::vector<uint32_t> mask_ids, mask_words;
         std::vector<std::vector<uint32_t>> spec_masks;
-        const auto kind = proto::read_packet(*q, ctrl_rid, opts, in, &mask_ids, &spec_masks);
+        const auto kind = proto::read_packet(*q, ctrl_rid, opts, in, &mask_ids, &spec_masks, nullptr, &mask_words);
         if (kind == proto::PacketKind::Eof) break;
         if (kind == proto::PacketKind::Cancel) {
           std::lock_guard<std::mutex> g(mu);
@@ -60,7 +60,8 @@ struct Inbox {
         if (kind == proto::PacketKind::Mask || kind == proto::PacketKind::FastForward) {
           std::lock_guard<std::mutex> g(mu);
           if (live.count(ctrl_rid)) {
-            mask_q[ctrl_rid].push_back(CtrlMsg{kind == proto::PacketKind::FastForward, std::move(mask_ids)});
+            mask_q[ctrl_rid].push_back(CtrlMsg{kind == proto::PacketKind::FastForward, std::move(mask_ids),
+                                                std::move(mask_words)});
             cv.notify_all();
           }
           continue;
@@ -115,8 +116,12 @@ struct Inbox {
     });
     auto it = mask_q.find(rid);
     if (it == mask_q.end() || it->second.empty()) return false;
-    out_is_ff = it->second.front().is_ff;
-    out = std::move(it->second.front().ids);
+    auto& msg = it->second.front();
+    out_is_ff = msg.is_ff;
+    out = std::move(msg.ids);
+    // Each new control replaces the previous association, including OPFF
+    // and unrestricted OPMK. Only the consuming lane accesses packed_mask.
+    live.at(rid)->packed_mask = {&out, std::move(msg.words)};
     it->second.pop_front();
     return true;
   }
@@ -225,7 +230,7 @@ inline uint32_t sample_row_exact(
     return gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
-        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, mtl4, selected);
+        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, mtl4, selected, &req.packed_mask);
   }
   const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
   static thread_local std::vector<float> adj;

@@ -5,6 +5,7 @@
 #pragma once
 #include "../mtl.h"
 #include "mtl4.h"
+#include "proto.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -70,7 +71,8 @@ struct GpuSampler {
       uint64_t seed, uint32_t pos,
       bool want_lp, uint32_t n_top,
       float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops,
-      Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
+      Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX,
+      const proto::PackedMask* packed = nullptr) {
     out_lp = 0.0f;
     out_tops.clear();
     if (vocab == 0 || !logits_buf) return 0;
@@ -80,9 +82,11 @@ struct GpuSampler {
     if (use_mask) {
       const uint32_t words = (vocab + 31u) / 32u;
       uint32_t* mp = (uint32_t*)mask_buf.contents;
-      memset(mp, 0, size_t(words) * 4u);
-      for (uint32_t id : *allowed) {
-        if (id < vocab) mp[id >> 5] |= (1u << (id & 31u));
+      if (!packed || !packed->upload(allowed, mp, words)) {
+        memset(mp, 0, size_t(words) * 4u);
+        for (uint32_t id : *allowed) {
+          if (id < vocab) mp[id >> 5] |= (1u << (id & 31u));
+        }
       }
     }
 

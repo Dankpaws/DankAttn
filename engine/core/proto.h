@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -16,6 +17,7 @@ namespace dankattn::proto {
 constexpr uint32_t MAGIC_REQ = 0x5355504Fu;       // 'OPUS'
 constexpr uint32_t MAGIC_CANCEL = 0x5843504Fu;    // 'OPCX'
 constexpr uint32_t MAGIC_MASK = 0x4B4D504Fu;      // 'OPMK' (constrained-decoding allowed token IDs)
+constexpr uint32_t MAGIC_MASK_BITS = 0x424D504Fu; // 'OPMB' (rid, word count, little-endian bitset)
 constexpr uint32_t MAGIC_FF = 0x4646504Fu;        // 'OPFF' (jump-forward forced token span)
 constexpr uint32_t MAGIC_SPECMASK = 0x4D53504Fu;  // 'OPSM' (speculative verify allowed-token mask batch)
 constexpr uint32_t MAGIC_OPBM = 0x4D42504Fu;      // 'OPBM' (batched tree grammar decisions)
@@ -153,6 +155,21 @@ struct VisImg {
   std::vector<uint16_t> pixels;  // bf16 [T * h * w * 768]
 };
 
+// Keep the packed representation alongside the control vector. Existing draft
+// checks and the CPU sampler consume IDs. OPSM rows have distinct vectors.
+struct PackedMask {
+  const std::vector<uint32_t>* owner = nullptr;
+  std::vector<uint32_t> words;
+
+  bool upload(const std::vector<uint32_t>* ids, uint32_t* dst, size_t count) const {
+    if (!ids || ids != owner || words.empty()) return false;
+    const size_t n = std::min(count, words.size());
+    std::memcpy(dst, words.data(), n * sizeof(uint32_t));
+    std::fill(dst + n, dst + count, 0u);  // model vocabulary may be padded
+    return true;
+  }
+};
+
 struct Request {
   uint32_t rid = 0, max_new = 0, flags = 0;
   uint32_t grp0 = 0, grp1 = 0, grp2 = 0;  // flags & 2: (gid, gsize, gindex) or (fpr_lanes, fpr_quorum, fpr_opts)
@@ -171,6 +188,7 @@ struct Request {
   std::atomic<bool> cancel{false};
   std::chrono::steady_clock::time_point arrived = std::chrono::steady_clock::now();
   MindsExt minds;
+  PackedMask packed_mask;
 };
 
 enum class PacketKind { Eof, Cancel, Request, Mask, FastForward, SpecMasks, Opbm };
@@ -245,12 +263,14 @@ inline bool read_opbm(OpbmControl& ctrl, FILE* in = stdin) {
   return words == 0;
 }
 
-// Read the next OPUS, OPCX, OPMK, OPFF, OPSM, or OPBM packet from `in`.
+// Read the next OPUS, OPCX, OPMK, OPMB, OPFF, OPSM, or OPBM packet from `in`.
 inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
                               const ReadOpts& opts = {}, FILE* in = stdin,
                               std::vector<uint32_t>* out_mask_ids = nullptr,
                               std::vector<std::vector<uint32_t>>* out_spec_masks = nullptr,
-                              OpbmControl* out_opbm = nullptr) {
+                              OpbmControl* out_opbm = nullptr,
+                              std::vector<uint32_t>* out_mask_words = nullptr) {
+  if (out_mask_words) out_mask_words->clear();
   uint32_t magic = 0;
   for (;;) {
     if (!rd(&magic, 4, in)) return PacketKind::Eof;
@@ -269,11 +289,28 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     if (!rd(&out_ctrl_rid, 4, in)) return PacketKind::Eof;
     return PacketKind::Cancel;
   }
-  if (magic == MAGIC_MASK || magic == MAGIC_FF) {
+  if (magic == MAGIC_MASK || magic == MAGIC_MASK_BITS || magic == MAGIC_FF) {
     uint32_t mh[2];
     if (!rd(mh, 8, in)) return PacketKind::Eof;
     out_ctrl_rid = mh[0];
     const uint32_t n = mh[1];
+    if (magic == MAGIC_MASK_BITS) {
+      if (!n || n > MAX_MASK_IDS / 32u) return PacketKind::Eof;
+      std::vector<uint32_t> words(n);
+      if (!rd(words.data(), size_t(n) * 4u, in)) return PacketKind::Eof;
+      size_t count = 0;
+      for (auto w : words) count += __builtin_popcount(w);
+      if (!count) return PacketKind::Eof;  // empty OPMK alone means unrestricted
+      if (out_mask_ids) {
+        out_mask_ids->clear();
+        out_mask_ids->reserve(count);
+        for (uint32_t i = 0; i < n; ++i)
+          for (uint32_t w = words[i]; w; w &= w - 1)
+            out_mask_ids->push_back(32u * i + __builtin_ctz(w));
+      }
+      if (out_mask_words) *out_mask_words = std::move(words);
+      return PacketKind::Mask;
+    }
     if (n > MAX_MASK_IDS) return PacketKind::Eof;
     if (out_mask_ids) {
       out_mask_ids->resize(n);
