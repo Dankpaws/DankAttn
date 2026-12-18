@@ -87,7 +87,7 @@ struct Model::Impl {
   X(dsa_prefill) X(embed_repeat) X(fourth_gate) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
-  X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
+  X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
   X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_top10) X(moe_router_top10_plan) \
   X(moe_router_top10_single) \
@@ -514,6 +514,11 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
     route_scores(route,tmp("shortcut"));
     mm(route+"down_proj",16,LATENT,D,tmp("shortcut"),latent,false,false,Independent);
   }
+  // During prefix capture only MAXM rows are live. The tape fits in the
+  // same tracked prefill allocation already charged to scratch_bytes and
+  // the wired limit. Another forward invalidates prefixes before reuse.
+  static_assert(NC_GDP_TAPE_OFFSET == MAXM*QKV && CONV_K == 4);
+  static_assert(N_GDP*NC_GDP_TAPE_ROWS*sizeof(NcGdpTapeRow) <= (PFM-MAXM)*QKV*4);
   auto qkv=tmp("qkv",PFM*QKV*4), mixed=tmp("mixed",PFM*QKV*4);
   auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
   auto g=tmp("g"), beta=tmp("beta"), f=tmp("ogate");
@@ -669,7 +674,7 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   uint32_t n=uint32_t(ids.size());
   // Only the first forward after save reads and writes different banks.
   static_assert(NC_GDP_PREFIXES == MAX_MTP_DEPTH && NC_GDP_PREFIXES + 1 <= MAXM);
-  prefixes = !pf && banks > 2 && read_base != write_base && n <= NC_GDP_PREFIXES + 1 ? n-1 : 0;
+  prefixes = !pf && banks > 2 && read_base != write_base && n <= MAXM ? n-1 : 0;
   auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
   memcpy(tokens.contents,ids.data(),n*4);
   begin(n);
@@ -1026,7 +1031,25 @@ void Model::save() {
 }
 bool Model::select_prefix(uint32_t keep) {
   if (!keep || keep>impl->prefixes) return false;
-  impl->read_base=impl->write_base=nc_gdp_prefix_slot(impl->write_base,impl->ng,keep);
+  if (keep <= NC_GDP_PREFIXES) {
+    impl->read_base=impl->write_base=nc_gdp_prefix_slot(impl->write_base,impl->ng,keep);
+  } else {
+#ifdef __OBJC__
+    // Replace the rejected full-span bank in place. Both the checkpoint
+    // and the fourth prefix remain intact, even across bank wraparound.
+    @autoreleasepool {
+      auto& p=*impl;
+      const auto src=nc_gdp_prefix_slot(p.write_base,p.ng,NC_GDP_PREFIXES);
+      NcGdpArgs a{keep,src,p.saved_pos,p.write_base,0};
+      p.begin(keep);
+      p.run(Impl::nc_gdp_replay_tape,grid(GDP_HEADS*4+3*QKV/(4*128),p.ng),128,
+            {p.tmp("mixed",PFM*QKV*4),p.slot.state,p.slot.conv},a,3);
+      p.end();
+    }
+#else
+    return false;  // The synchronous decoder harness has no GPU tape.
+#endif
+  }
   impl->prefixes=0;
   // Target KV and hidden rows already contain the prefix. Shifted MTP
   // still ends at the pre-verify position and catches up on the next draft.

@@ -13,6 +13,14 @@
 #include <vector>
 
 using Vec = std::vector<float>;
+static void exact(const Vec& ref, const Vec& got, const char* name) {
+  if (std::memcmp(ref.data(), got.data(), ref.size()*sizeof(float))) {
+    std::fprintf(stderr, "%s mismatch\n", name);
+    std::exit(1);
+  }
+}
+
+#ifndef __OBJC__
 using Four = std::array<float,4>;
 constexpr int C = nemochonk::QKV, H = nemochonk::GDP_HEADS;
 constexpr int D = nemochonk::DK, V = nemochonk::DV, O = H*V;
@@ -32,13 +40,6 @@ static Vec random_data(int n, float scale, bool rounded = false) {
     if (rounded) x = bf(x);
   }
   return data;
-}
-
-static void exact(const Vec& ref, const Vec& got, const char* name) {
-  if (std::memcmp(ref.data(), got.data(), ref.size()*sizeof(float))) {
-    std::fprintf(stderr, "%s mismatch\n", name);
-    std::exit(1);
-  }
 }
 
 static float activate(float y) { return bf(y / (1.f + std::exp(-y))); }
@@ -222,7 +223,141 @@ static void recurrence(int m) {
   check.template operator()<1>();
 }
 
+// One full layer with a deterministic small LM head. Exercise the last
+// layer's tape offset, all ring phases and a different input after rejection.
+static void tape_test(int pos) {
+  constexpr int M = NC_GDP_MAXM, P = NC_GDP_PREFIXES, L = nemochonk::N_GDP-1;
+  std::vector<NcGdpTapeRow> tape((L+1)*NC_GDP_TAPE_ROWS);
+  auto pack = [](float x) { return NcTapeBf(std::bit_cast<uint32_t>(x)>>16); };
+  auto unpack = [](NcTapeBf x) { return std::bit_cast<float>(uint32_t(x)<<16); };
+  auto raw = random_data((M+1)*C, 1), w = random_data(C*4, 1, true);
+  auto scale = random_data((M+1)*H, .1f), beta = random_data((M+1)*H*3, .5f);
+  auto head = random_data(O*16, .1f, true);
+  auto step = [&](Vec& state, Vec& ring, int t, int input, NcGdpTapeRow* record) {
+    Vec x(C), y(O), logits(16);
+    int r = (pos+t)%3;
+    for (int c=0; c<C; ++c) {
+      float a = bf(raw[input*C+c]);
+      float z = ring[r*C+c]*w[4*c];
+      for (int j=1; j<3; ++j) z = std::fma(ring[(r+j)%3*C+c],w[4*c+j],z);
+      x[c] = activate(std::fma(a,w[4*c+3],z));
+      ring[r*C+c] = a;
+      if (record) record->raw[c] = pack(a);
+    }
+    for (int b=0; b<4*H; ++b) {
+      normalize(&x[b*D]);
+      if (record && b>=H)
+        for (int d=0; d<D; ++d) record->key[b-H][d] = pack(x[b*D+d]);
+    }
+    for (int h=0; h<H; ++h) {
+      float decay = std::exp(-std::abs(scale[input*H+h]));
+      if (record) record->scale[h] = decay;
+      for (int v=0; v<V; ++v) {
+        float* s = &state[(h*V+v)*D];
+        for (int d=0; d<D; ++d) s[d] *= decay;
+        for (int j=0; j<3; ++j) {
+          int k = h*3+j;
+          float* key = &x[(H+k)*D];
+          float e = (.5f+beta[input*3*H+k])*(x[4*H*D+k*V+v]-dot(s,key));
+          if (record) record->error[k][v] = e;
+          for (int d=0; d<D; ++d) s[d] = std::fma(e,key[d],s[d]);
+        }
+        y[h*V+v] = dot(s,&x[h*D])*.08838834764831845f;
+      }
+    }
+    for (int i=0; i<16; ++i) for (int d=0; d<O; ++d)
+      logits[i] = std::fma(y[d],head[i*O+d],logits[i]);
+    return logits;
+  };
+
+  Vec ref = random_data(O*D,.1f), history = random_data(3*C,1,true);
+  Vec verify = ref, ring = history, fourth, fourth_ring;
+  for (int t=0; t<M; ++t) {
+    step(verify,ring,t,t,t>=P && t+1<M ? &tape[nc_gdp_tape_index(L,t)] : nullptr);
+    if (t+1==P) { fourth=verify; fourth_ring=ring; }
+  }
+  const auto* rows = tape.data()+L*NC_GDP_TAPE_ROWS;
+  for (int keep=1; keep<M; ++keep) {
+    step(ref,history,keep-1,keep-1,nullptr);
+    if (keep<=P) continue;
+    Vec got = fourth, restored(3*C);
+    for (int group=0; group<H*4; ++group) for (int sg=0; sg<4; ++sg) {
+      int h = group/4, v = (group%4)*16+sg*4;
+      for (int t=0; t<keep-P; ++t) for (int i=0; i<4; ++i) {
+        float* s = &got[(h*V+v+i)*D];
+        for (int d=0; d<D; ++d) s[d] *= rows[t].scale[h];
+        for (int j=0; j<3; ++j) {
+          int k = 3*h+j;
+          for (int d=0; d<D; ++d)
+            s[d] = std::fma(rows[t].error[k][v+i],unpack(rows[t].key[k][d]),s[d]);
+        }
+      }
+    }
+    for (int i=0; i<3*C; ++i) {
+      int t = keep-3+i/C, c = i%C, r = (pos+t)%3*C+c;
+      restored[r] = t<P ? fourth_ring[r] : unpack(rows[t-P].raw[c]);
+    }
+    exact(ref,got,"tape state");
+    exact(history,restored,"tape ring");
+    Vec next = ref, next_ring = history;
+    exact(step(next,next_ring,keep,M,nullptr),step(got,restored,keep,M,nullptr),"tape logits");
+  }
+  std::printf("CPU tape pos=%d keep=5..15 state, ring and test logits bit-exact\n",pos);
+}
+
 int main() {
+  for (int pos : {3,4,5}) tape_test(pos);
   conv_test();
   for (int m : {1,2,7,8,9,16,17,31,512,1024,int(nemochonk::PFM)}) recurrence(m);
 }
+
+#else
+// Standalone Metal test. Include the implementation to inspect the live bank
+// without exposing device storage through Model's public interface.
+// clang++ -std=c++20 -O2 -fobjc-arc -x objective-c++ tests/nemochonk_gdp.cpp engine/nemochonk/vision.mm -framework Metal -framework Foundation -o build/nc-tape
+// DANKATTN_NC_PREFIX=1 build/nc-tape PACK
+#include "../engine/nemochonk/nemochonk.mm"
+#include <chrono>
+
+int main(int argc, char** argv) {
+  if (argc!=2) return 1;
+  @autoreleasepool {
+    using namespace nemochonk;
+    Model m(argv[1],64);
+    auto live = [&](Buffer buf) {
+      auto& p = *m.impl;
+      size_t count = buf.length/p.banks/sizeof(float);
+      auto first = static_cast<const float*>(buf.contents)+(p.read_base/p.ng)*count;
+      return Vec(first,first+count);
+    };
+    Tokens ids(MAXM);
+    for (uint32_t i=0; i<MAXM; ++i) ids[i]=1000+i;
+    for (uint32_t keep : {5u,8u,12u,15u}) {
+      auto start = [&] {
+        m.reset();
+        m.step(Tokens{1,42,777,81,99});
+      };
+      start();
+      for (uint32_t t=0; t<keep; ++t) m.step(Rows(ids).subspan(t,1));
+      auto state = live(m.impl->slot.state), ring = live(m.impl->slot.conv);
+      m.step(Tokens{9999});
+      Vec logits(m.row(0),m.row(1));
+
+      start();
+      m.save();
+      m.step(ids);
+      double gpu = m.gpu_ms;
+      auto begin = std::chrono::steady_clock::now();
+      if (!m.select_prefix(keep)) mtl::die("tape unavailable");
+      double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+      if (m.pos!=5+keep || m.mtp_pos!=0) mtl::die("wrong prefix positions");
+      exact(state,live(m.impl->slot.state),"Metal tape state");
+      exact(ring,live(m.impl->slot.conv),"Metal tape ring");
+      std::printf("Metal tape keep=%u recovery %.3f ms GPU %.3f ms\n",keep,ms,m.gpu_ms-gpu);
+      m.step(Tokens{9999});
+      exact(logits,Vec(m.row(0),m.row(1)),"Metal next-token logits");
+    }
+    std::puts("Metal tape state, ring and logits bit-exact");
+  }
+}
+#endif

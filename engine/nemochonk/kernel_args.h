@@ -151,6 +151,31 @@ struct NcPlanArgs {
 //   state[slots,24,64,128], o[M,1536].
 // nc_gdp_ogate_norm(o, gate, norm, out, packed:u32) (24,M) groups of 32.
 enum : NcUint { NC_CONV_TILE = 16, NC_GDP_MAXM = 16, NC_GDP_PREFIXES = 4 };
+// Long verification borrows the unused prefill tail of mixed after MAXM
+// FP32 rows. Only proper prefixes beyond the last snapshot need records.
+// BF16 raw and normalized keys are already rounded. The FP32 residual
+// multipliers are the exact operands of the three sequential FMAs.
+enum : NcUint {
+  NC_GDP_TAPE_ROWS = NC_GDP_MAXM - 1 - NC_GDP_PREFIXES,
+  NC_GDP_TAPE_OFFSET = NC_GDP_MAXM * 16896  // floats
+};
+#ifdef __METAL_VERSION__
+typedef bfloat NcTapeBf;
+#else
+using NcTapeBf = std::uint16_t;
+#endif
+struct NcGdpTapeRow {
+  NcTapeBf raw[16896];
+  NcTapeBf key[72][128];
+  float error[72][64];
+  float scale[24];
+};
+static inline NcUint nc_gdp_tape_index(NcUint layer, NcUint t) {
+  return layer * NC_GDP_TAPE_ROWS + (t - NC_GDP_PREFIXES);
+}
+
+// nc_gdp_replay_tape(mixed, state, ring, args) (96+99,layers) groups
+// of 128. M is keep, slot is the fourth prefix base, pos is verify start.
 struct NcGdpArgs {
   NcUint M, slot, pos, dst;  // read slot, absolute start position, write slot
   NcUint prefix_stride;      // layers per bank, zero disables prefix stores

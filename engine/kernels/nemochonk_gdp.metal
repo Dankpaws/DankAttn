@@ -140,6 +140,11 @@ kernel void nc_gdp_conv_silu_gates_pf(
   nc_gdp_conv_tile<true>(raw, conv, ring, mixed, a, p, lane);
 }
 
+static inline device NcGdpTapeRow* nc_tape(device float* mixed, constant NcGdpArgs& a, uint t) {
+  return (device NcGdpTapeRow*)(mixed + NC_GDP_TAPE_OFFSET)
+         + nc_gdp_tape_index(a.dst % a.prefix_stride, t);
+}
+
 // Each SIMD group covers one complete 128-channel Q, K or V block.
 // The last M groups compute independent gates, one lane per head.
 kernel void nc_gdp_conv_silu_gates(device const float4* raw [[buffer(0)]],
@@ -181,13 +186,18 @@ kernel void nc_gdp_conv_silu_gates(device const float4* raw [[buffer(0)]],
       x = float4(bfloat4(x * inv));
     }
     mixed[i] = x;
-    if (a.prefix_stride && t + 1 < a.M) {
+    if (a.prefix_stride && t < NC_GDP_PREFIXES && t + 1 < a.M) {
       const uint slot = nc_gdp_prefix_slot(a.dst, a.prefix_stride, t + 1);
       device float4* prefix = ring + size_t(slot) * 3 * NC_C4 + c;
       const uint next = a.pos + t + 1;
       prefix[(next % 3) * NC_C4] = x1;
       prefix[((next + 1) % 3) * NC_C4] = x2;
       prefix[((next + 2) % 3) * NC_C4] = x3;
+    } else if (a.prefix_stride && t + 1 < a.M) {
+      device NcGdpTapeRow* row = nc_tape((device float*)mixed, a, t);
+      ((device bfloat4*)row->raw)[c] = bfloat4(x3);
+      if (block >= 24 && block < 96)
+        ((device bfloat4*)row->key[block - 24])[lane] = bfloat4(x);
     }
     x0 = x1;
     x1 = x2;
@@ -227,9 +237,10 @@ kernel void nc_gdp_prep_gates(device float* mixed [[buffer(0)]],
 
 // One SG owns a complete value row, four consecutive key dimensions per
 // lane. All three rank-one updates must see the preceding updated state.
-static inline void nc_delta(thread float4& s, float4 key, float value, float beta) {
+static inline float nc_delta(thread float4& s, float4 key, float value, float beta) {
   const float error = beta * (value - simd_sum(dot(s, key)));
   s = fma(float4(error), key, s);
+  return error;
 }
 
 static inline void nc_readout(float4 s, float4 q, device float* out, ushort lane) {
@@ -267,7 +278,7 @@ kernel void nc_gdp_decode_step(device const float* mixed [[buffer(0)]],
 // One group per head. Each SIMD group owns two value rows separated
 // by 32, preserving the lane pairs of ogate_norm. Publish all tokens
 // together so verification needs only one barrier for the entire chunk.
-kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
+kernel void nc_gdp_decode_step_ogate(device float* mixed [[buffer(0)]],
                                      device const float* g [[buffer(1)]],
                                      device const float* beta [[buffer(2)]],
                                      device float* state [[buffer(3)]],
@@ -286,6 +297,8 @@ kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
     const uint i = t * 24 + h;
     device const float* x = mixed + t * NC_CHANNELS;
     const float scale = exp(g[i]);
+    const bool record = a.prefix_stride && t >= NC_GDP_PREFIXES && t + 1 < a.M;
+    if (record && !sg && !lane) nc_tape(mixed, a, t)->scale[h] = scale;
     s0 *= scale;
     s1 *= scale;
     for (uint j = 0; j < 3; ++j) {
@@ -293,10 +306,15 @@ kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
       const float4 key = ((device const float4*)(x + 3072 + k * 128))[lane];
       const float gain = beta[i * 3 + j];
       device const float* v = x + NC_VBASE + k * 64 + sg;
-      nc_delta(s0, key, v[0], gain);
-      nc_delta(s1, key, v[32], gain);
+      const float e0 = nc_delta(s0, key, v[0], gain);
+      const float e1 = nc_delta(s1, key, v[32], gain);
+      if (record && !lane) {
+        device float* errors = nc_tape(mixed, a, t)->error[k];
+        errors[sg] = e0;
+        errors[sg + 32] = e1;
+      }
     }
-    if (a.prefix_stride && t + 1 < a.M) {
+    if (a.prefix_stride && t < NC_GDP_PREFIXES && t + 1 < a.M) {
       const uint slot = nc_gdp_prefix_slot(a.dst, a.prefix_stride, t + 1);
       rows[slot * 24 * 64 * 32] = s0;
       rows[slot * 24 * 64 * 32 + 32 * 32] = s1;
@@ -320,6 +338,52 @@ kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
     out[i] = float(bfloat(x * r * float(norm[d])));
     out[i + 32] = float(bfloat(y * r * float(norm[d + 32])));
   }
+}
+
+// Four consecutive value rows per SIMD group. The recorded errors already
+// include the ordered dot reductions, so recovery needs only scale and FMA.
+kernel void nc_gdp_replay_tape(device const float* mixed [[buffer(0)]],
+                               device float4* state [[buffer(1)]],
+                               device float4* ring [[buffer(2)]],
+                               constant NcGdpArgs& a [[buffer(3)]],
+                               uint2 p [[threadgroup_position_in_grid]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+  device const NcGdpTapeRow* tape = (device const NcGdpTapeRow*)(mixed + NC_GDP_TAPE_OFFSET)
+                                    + p.y * NC_GDP_TAPE_ROWS;
+  const uint src = a.slot + p.y, dst = a.dst + p.y;
+  if (p.x >= 96) {
+    // One writer per physical ring element. For keep 5 or 6, some
+    // of the last three rows still live in the fourth prefix ring.
+    const uint i = (p.x - 96) * 128 + sg * 32 + lane;
+    const uint t = a.M - 3 + i / NC_C4, c = i % NC_C4;
+    const uint r = ((a.pos + t) % 3) * NC_C4 + c;
+    ring[dst * 3 * NC_C4 + r] = t < NC_GDP_PREFIXES
+        ? ring[src * 3 * NC_C4 + r]
+        : float4(((device const bfloat4*)tape[t - NC_GDP_PREFIXES].raw)[c]);
+    return;
+  }
+  const uint h = p.x / 4, v = (p.x % 4) * 16 + sg * 4;
+  const uint base = (h * 64 + v) * 32 + lane;
+  float4 s[4];
+  #pragma unroll
+  for (uint d = 0; d < 4; ++d) s[d] = state[src * 24 * 64 * 32 + base + d * 32];
+  for (uint t = 0; t < a.M - NC_GDP_PREFIXES; ++t) {
+    device const NcGdpTapeRow& row = tape[t];
+    const float scale = row.scale[h];
+    #pragma unroll
+    for (uint d = 0; d < 4; ++d) s[d] *= scale;
+    #pragma unroll
+    for (uint j = 0; j < 3; ++j) {
+      const uint k = h * 3 + j;
+      const float4 key = float4(((device const bfloat4*)row.key[k])[lane]);
+      const float4 error = ((device const float4*)row.error[k])[v / 4];
+      #pragma unroll
+      for (uint d = 0; d < 4; ++d) s[d] = fma(float4(error[d]), key, s[d]);
+    }
+  }
+  #pragma unroll
+  for (uint d = 0; d < 4; ++d) state[dst * 24 * 64 * 32 + base + d * 32] = s[d];
 }
 
 // Each SG updates two adjacent value rows in registers. A single 8 KiB
