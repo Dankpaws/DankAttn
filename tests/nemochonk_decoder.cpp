@@ -96,6 +96,7 @@ struct Model {
     } else prompt.data=hidden_ids;
   }
   void reset() {
+    shortlist_reset();
     discard_prompt();
     pos=mtp_pos=replays=read_base=write_base=prefixes=0;
     slot={};
@@ -137,6 +138,11 @@ struct Model {
 
   // Stand in for the encoder while running the production draft_multi loop.
   struct Buffer { uint32_t* contents; };
+  Buffer shortlist_ids{};
+  uint32_t shortlist_prefix=0, shortlist_count=0;
+  std::vector<uint8_t> shortlist_seen;
+  void shortlist_reset();
+  void shortlist_add(Rows);
   struct Raw { Buffer b; size_t off=0, bytes=0; };
   uint32_t input[PFM], output[MAX_MTP_DEPTH+MTP_DEPTH], hidden, draft_hidden;
   uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
@@ -403,6 +409,52 @@ static void test_margin() {
   unsetenv("DANKATTN_NC_FOURTH_MARGIN");
 }
 
+static void test_gate_drift() {
+  // The same target stream must survive a near-threshold decision either
+  // way, including when the fourth draft is wrong and needs rollback.
+  for (bool extend : {false,true}) for (bool miss : {false,true}) {
+    Model m;
+    m.chain=true;
+    m.gaps[1]=extend ? 3.f : std::nextafter(3.f,0.f);
+    Decoder dec(m,true);
+    dec.policy.enabled=true;
+    dec.policy.depth=3;
+    dec.feed(Tokens{10,20,30});
+    uint32_t anchor=40;
+    Tokens target{41,42,43,miss ? 99u : 44u,45,46}, output;
+    auto sample=[&](uint32_t,uint32_t pos) {
+      assert(pos==4+output.size());
+      return target.at(pos-4);
+    };
+    auto emit=[&](uint32_t t) { output.push_back(t); return false; };
+    assert(!dec.round(anchor,4,sample,emit));
+    bool hit=extend && !miss;
+    assert(dec.gate_trials==1 && dec.gate_drafts==extend && dec.gate_accepted==hit);
+    assert(dec.accepted==3u+hit && dec.proposed==3u+extend);
+    assert(dec.policy.overall[3].n==1 && dec.policy.fourth_yield==double(hit));
+    assert(dec.policy.conditional[2]==1 && !dec.policy.reached[3]);
+    assert(m.pos==3+output.size() && dec.pending==output.size());
+    for (size_t i=output.size();i<target.size();++i)
+      assert(!dec.round(anchor,0,sample,emit));
+    assert(output==target && dec.gate_trials==1 && m.mtp_pos+1==m.pos);
+  }
+
+  // One miss after 16 successes drops conditional acceptance by 1/16.
+  // At these costs that crosses the 5% threshold for switching to two.
+  DepthPolicy p;
+  p.depth=3;
+  p.observe(100,1,2,2,3.);
+  for (int i=0;i<16;++i) p.observe(100,1,3,3,4.15);
+  p.turns=9;
+  assert(p.rate(2,1)<1.05*p.rate(3,1));
+  p.observe(100,1,3,2,4.15);
+  assert(p.conditional[2]==15./16 && p.streak==1 && p.depth==3);
+  p.observe(100,1,3,3,4.15);
+  assert(p.depth==3 && p.streak==2);
+  p.observe(100,1,3,3,4.15);
+  assert(p.depth==2 && !p.streak && !p.cooldown);
+}
+
 static void test_prefix() {
   // Verify every layer offset, including the last layer on bank wrap.
   for (uint32_t stride : {1u,3u,N_GDP}) {
@@ -557,6 +609,38 @@ static void test_policy() {
     assert(!m.pos && !m.mtp_pos && !m.prefixes && !m.read_base);
   }
   unsetenv("DANKATTN_NC_ADAPTIVE");
+}
+
+static void test_shortlist() {
+  Model m;
+  constexpr uint32_t base=32768;
+  Tokens ids(VOCAB);
+  m.shortlist_prefix=base;
+  m.shortlist_ids={ids.data()};
+  m.shortlist_seen.resize((VOCAB-base+7)/8);
+  m.reset();
+  m.shortlist_add(Tokens{base-1,base,base,VOCAB-1,VOCAB,UINT32_MAX});
+  assert(m.shortlist_count==base+2 && ids[base]==base && ids[base+1]==VOCAB-1);
+  m.shortlist_reset();
+  for (uint32_t t=base;t<VOCAB;++t) m.shortlist_add(Rows(&t,1));
+  m.shortlist_add(Tokens{base,VOCAB-1,VOCAB});
+  assert(m.shortlist_count==VOCAB && ids.back()==VOCAB-1);
+
+  m.prompts.resize(1);
+  m.chain=true;
+  Tokens prompt{base+9,1,base+9,base+7};
+  Decoder d(m,true);
+  d.feed(prompt);
+  m.save_prompt(prompt,d.pending,true);
+  uint32_t anchor=base+20;
+  auto sample=[](uint32_t i,uint32_t){ return i ? base+30 : base+21; };
+  assert(!d.round(anchor,3,sample,[](uint32_t){ return false; }));
+  assert(m.shortlist_count==base+4 && ids[base+2]==base+20 && ids[base+3]==base+21);
+  prompt.push_back(base+8);
+  Decoder resumed(m,true,false,prompt);
+  assert(m.pos==4 && m.shortlist_count==base+2 && ids[base]==base+9 && ids[base+1]==base+7);
+  resumed.feed(Rows(prompt).subspan(m.pos));
+  assert(m.shortlist_count==base+3 && ids[base+2]==base+8);
 }
 
 static void test_resume() {
@@ -714,9 +798,11 @@ int main() {
   nemochonk::test_suffix_resume();
   nemochonk::test_suffix_greedy();
   nemochonk::test_margin();
+  nemochonk::test_gate_drift();
   nemochonk::test_prefix();
   nemochonk::test_policy();
   nemochonk::test_controls();
+  nemochonk::test_shortlist();
   nemochonk::test_resume();
   test_argmax();
   using namespace nemochonk;

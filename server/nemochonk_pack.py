@@ -1,16 +1,91 @@
-"""Check native v1 metadata without reading the weight payloads or importing torch."""
+"""Validate v1 metadata or build a draft head or GDP overlay from packed BF16 rows."""
+import argparse
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import sys
+import tempfile
 
 HEADER = struct.Struct("<8sIIQQ")
 DESC = struct.Struct("<64sIIII4I6Q")
 RANGES = ("off", "bytes", "soff", "sbytes", "aux_off", "aux_bytes")
 
 
-def check_pack(path):
+GDP = "pack-gdp-q8-00.bin"
+GDP_PREFIX = "gdp_q8."
+# bits, group size, optional exact scale slab.
+GDP_FORMATS = {"w8": (8, 64, None), "mxfp8": (80, 32, "ue8m0")}
+GDP_SHAPES = {"wqkv": [16896, 3072], "wo_gate": [1536, 3072], "wo": [3072, 1536]}
+GDP_BLOCKS = tuple(i for i in range(40) if i not in (3, 7, 12, 17, 22, 27, 32, 36))
+HEAD = "pack-mtp-lmhead-00.bin"
+KEY = "mtp.output_q4"
+FORMATS = {"mxfp4": 42, "nf4": 43, "w4": 44}
+NF4 = (-1, -.6961928, -.52507305, -.3949175, -.28444138, -.18477343, -.09105004, 0,
+       .0795803, .1609302, .2461123, .33791524, .44070983, .562617, .72295684, 1)
+
+
+def head_descriptor(source, index, fmt):
+    if (source["bits"] != 16 or source["experts"] != 1 or len(source["shape"]) != 2
+            or source["shape"][1] % 32):
+        raise ValueError("expected BF16 output.weight with groups of 32")
+    n, k = source["shape"]
+    codes = n * k // 2
+    return dict(name=KEY, source="output.weight", shape=[n, k], N=n, K=k,
+                file=index, sfile=index, bits=FORMATS[fmt], gs=32, experts=1,
+                kind="w", dtype=fmt, scale_dtype="ue8m0" if fmt == "mxfp4" else "f16",
+                off=HEADER.size, bytes=codes, soff=HEADER.size + codes,
+                sbytes=n * k // (32 if fmt == "mxfp4" else 16),
+                aux_off=0, aux_bytes=0, aux_dtype=None)
+
+
+def gdp_layout(m, index, fmt):
+    if fmt not in GDP_FORMATS:
+        raise ValueError("unsupported GDP format")
+    bits, gs, aux_dtype = GDP_FORMATS[fmt]
+    by_name = {t["name"]: t for t in m["tensors"]}
+    pos = HEADER.size
+    pairs = []
+    for block in GDP_BLOCKS:
+        if block >= m["n_layers_packed"]:
+            break
+        for suffix, shape in GDP_SHAPES.items():
+            key = f"b{block:02}.gdp.{suffix}"
+            src = by_name.get(key)
+            if (not src or src["bits"] != 16 or src["experts"] != 1 or src["shape"] != shape
+                    or src.get("dtype", "bf16") != "bf16" or m["files"][src["file"]] in m["overlays"].values()):
+                raise ValueError(f"expected trunk BF16 {key}")
+            n, k = shape
+            if k % gs:
+                raise ValueError("invalid GDP group size")
+            size = n * k
+            groups = size // gs
+            scales_end = pos + size + 2 * groups
+            t = dict(name=GDP_PREFIX + key, source=key, shape=shape, N=n, K=k,
+                     file=index, sfile=index, bits=bits, gs=gs, experts=1,
+                     kind="w", dtype=fmt, scale_dtype="f16", aux_dtype=aux_dtype,
+                     off=pos, bytes=size, soff=pos + size, sbytes=2 * groups,
+                     aux_off=scales_end if aux_dtype else 0, aux_bytes=groups if aux_dtype else 0)
+            pairs.append((src, t))
+            pos = scales_end + t["aux_bytes"]
+    return pairs, pos
+
+
+def sha256_range(f, offset, size):
+    f.seek(offset)
+    digest = hashlib.sha256()
+    while size:
+        chunk = f.read(min(size, 4 << 20))
+        if not chunk:
+            raise ValueError("truncated payload")
+        digest.update(chunk)
+        size -= len(chunk)
+    return digest.hexdigest()
+
+
+def check_pack(path, *, verify_gdp=True):
     root = Path(path)
     manifest = json.loads((root / "manifest.json").read_text())
     if (manifest.get("engine") != "nemochonk" or manifest.get("format_version") != 1
@@ -20,9 +95,9 @@ def check_pack(path):
     if not isinstance(files, list) or not files or len(set(files)) != len(files):
         raise ValueError("invalid shard list")
     overlays = set()
-    for kind in ("vision", "mtp"):
+    for kind in ("vision", "mtp", "mtp_lmhead", "gdp_q8"):
         name = manifest["overlays"].get(kind)
-        expected = f"pack-{kind}-00.bin"
+        expected = f"pack-{kind.replace('_', '-')}-00.bin"
         if name != (expected if expected in files else None):
             raise ValueError(f"inconsistent {kind} overlay")
         if name:
@@ -36,6 +111,17 @@ def check_pack(path):
         if type(i) is not int or not 0 <= i < len(files) or tensor.get("sfile", i) != i:
             raise ValueError("invalid shard index")
         groups[i].append(tensor)
+    if HEAD in files:
+        i = files.index(HEAD)
+        source = next((t for t in manifest["tensors"] if t["name"] == "output.weight"), None)
+        if not source or len(groups[i]) != 1:
+            raise ValueError("invalid shadow head shard")
+        head = groups[i][0]
+        if head["dtype"] not in FORMATS:
+            raise ValueError("invalid shadow head format")
+        expected = head_descriptor(source, i, head["dtype"])
+        if any(head.get(k) != v for k, v in expected.items()):
+            raise ValueError("invalid shadow head metadata")
     seen = set()
     for name, tensors in zip(files, groups):
         shard = root / name
@@ -62,10 +148,12 @@ def check_pack(path):
                     raise ValueError(f"invalid tensor descriptor {key}")
                 n = math.prod(shape)
                 bits = t["bits"]
-                width = {16: 16, 32: 32, 41: 4, 80: 8}.get(bits)
-                if (not width or t["bytes"] * 8 != n * width or "\0" in key
+                width = 4 if name == HEAD else {8: 8, 16: 16, 32: 32, 41: 4, 80: 8}.get(bits)
+                if (not width or (bits == 8 and name != GDP) or t["bytes"] * 8 != n * width or "\0" in key
                         or key.startswith("vit.") != (name == "pack-vision-00.bin")
-                        or key.startswith("mtp.") != (name == "pack-mtp-00.bin")):
+                        or key.startswith(GDP_PREFIX) != (name == GDP)
+                        or (key == KEY) != (name == HEAD)
+                        or key.startswith("mtp.") != (name in ("pack-mtp-00.bin", HEAD))):
                     raise ValueError(f"invalid tensor layout for {key}")
                 if bits in (41, 80) and (t["sbytes"] * 16 != n or t["aux_bytes"] * 32 != n):
                     raise ValueError(f"invalid MX scale lengths for {key}")
@@ -79,11 +167,236 @@ def check_pack(path):
             spans.sort()
             if any(end > start for (_, end), (start, _) in zip(spans, spans[1:])):
                 raise ValueError(f"overlapping payloads in {name}")
+    if GDP in files:
+        index = files.index(GDP)
+        provenance = manifest["provenance"]
+        info = provenance["gdp_q8"]
+        pairs, table = gdp_layout(manifest, index, info["format"])
+        if (groups[index] != [t for _, t in pairs] or info["gs"] != GDP_FORMATS[info["format"]][1]
+                or (root / GDP).stat().st_size != table + len(pairs) * DESC.size):
+            raise ValueError("invalid GDP overlay metadata")
+        if verify_gdp:
+            with (root / GDP).open("rb") as f:
+                if sha256_range(f, 0, os.fstat(f.fileno()).st_size) != provenance["pack_sha256"][GDP]:
+                    raise ValueError("GDP overlay SHA-256 mismatch")
+            for src, _ in pairs:
+                with (root / files[src["file"]]).open("rb") as f:
+                    if sha256_range(f, src["off"], src["bytes"]) != info["source_sha256"][src["name"]]:
+                        raise ValueError("GDP source SHA-256 mismatch")
     return manifest
 
 
-if __name__ == "__main__":
+def quantize(raw, fmt):
+    import numpy as np
+
+    x = (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4").reshape(-1, 32)
+    peak = np.max(np.abs(x), axis=1)
+    if not np.isfinite(peak).all():
+        raise ValueError("non-finite output.weight")
+    if fmt == "mxfp4":
+        # E2M1 sign-magnitude, smallest normal power of two covering peak / 6.
+        exp = np.ceil(np.log2(np.maximum(peak / 6, np.finfo("f4").tiny)))
+        scales = (exp + 127).astype("u1")
+        y = np.ldexp(x, -exp.astype("i4")[:, None])
+        codes = np.searchsorted(np.array([.25, .75, 1.25, 1.75, 2.5, 3.5, 5], "f4"),
+                                np.abs(y)).astype("u1")
+        codes |= (y < 0).astype("u1") << 3
+    else:
+        scale = peak / (7 if fmt == "w4" else 1)
+        if np.any(scale > 65504):
+            raise ValueError("scale exceeds fp16 range")
+        scales = np.where(peak == 0, 1, np.maximum(scale, 2**-24)).astype("<f2")
+        y = x / scales[:, None]
+        if fmt == "nf4":
+            levels = np.array(NF4, "f4")
+            codes = np.searchsorted((levels[:-1] + levels[1:]) / 2, y).astype("u1")
+        else:
+            codes = (np.rint(y).clip(-7, 7) + 8).astype("u1")
+    return (codes[:, ::2] | (codes[:, 1::2] << 4)).tobytes(), scales.tobytes()
+
+
+def add_mtp_lmhead(path, fmt):
+    root = Path(path)
+    manifest = root / "manifest.json"
+    if manifest.is_symlink():
+        raise ValueError("invalid manifest")
+    original = manifest.read_bytes()
+    m = check_pack(root)
+    if HEAD in m["files"] or (root / HEAD).exists():
+        raise ValueError("shadow head already exists")
+    src = next((t for t in m["tensors"] if t["name"] == "output.weight"), None)
+    if not src:
+        raise ValueError("missing output.weight")
+    t = head_descriptor(src, len(m["files"]), fmt)
+    table = (t["soff"] + t["sbytes"] + 15) & ~15
+    digest = hashlib.sha256()
+    # Stage on the same filesystem. Link without clobbering, then publish JSON last.
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        shard = Path(tmp) / HEAD
+        source = root / m["files"][src["file"]]
+        with source.open("rb") as f, shard.open("w+b") as out:
+            f.seek(src["off"])
+            out.write(HEADER.pack(b"NEMOPK01", 1, 1, table, table + DESC.size))
+            pos, spos = t["off"], t["soff"]
+            remaining = src["bytes"]
+            while remaining:
+                raw = f.read(min(remaining, 4 << 20))
+                if not raw:
+                    raise ValueError("truncated output.weight")
+                digest.update(raw)
+                codes, scales = quantize(raw, fmt)
+                out.seek(pos)
+                pos += out.write(codes)
+                out.seek(spos)
+                spos += out.write(scales)
+                remaining -= len(raw)
+            out.seek(table)
+            out.write(DESC.pack(KEY.encode(), t["bits"], 32, 2, 1, *t["shape"], 0, 0,
+                                *(t[k] for k in RANGES)))
+            out.flush()
+            os.fsync(out.fileno())
+            packed = sha256_range(out, 0, table + DESC.size)
+        m["files"].append(HEAD)
+        m["tensors"].append(t)
+        m["overlays"]["mtp_lmhead"] = HEAD
+        provenance = m.setdefault("provenance", {})
+        provenance.setdefault("pack_sha256", {})[HEAD] = packed
+        provenance["mtp_lmhead"] = dict(source="output.weight", source_sha256=digest.hexdigest(),
+                                         format=fmt, gs=32)
+        publish(manifest, original, m, shard, source)
+
+
+def publish(manifest, original, m, shard, source):
+    staged = shard.parent / "manifest.json"
+    with staged.open("w") as f:
+        json.dump(m, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    staged.chmod(manifest.stat().st_mode & 0o777)
+    shard.chmod(source.stat().st_mode & 0o666)
+    if manifest.read_bytes() != original:
+        raise ValueError("manifest changed during conversion")
+    os.link(shard, manifest.parent / shard.name)
     try:
-        check_pack(sys.argv[1])
+        os.replace(staged, manifest)
+    except OSError:
+        (manifest.parent / shard.name).unlink()
+        raise
+
+
+def quantize_gdp(raw, k, fmt):
+    import numpy as np
+
+    if fmt not in GDP_FORMATS:
+        raise ValueError("unsupported GDP format")
+    x = (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4").reshape(-1, GDP_FORMATS[fmt][1])
+    peak = np.max(np.abs(x), axis=1)
+    if not np.isfinite(peak).all():
+        raise ValueError("non-finite GDP weight")
+    if fmt == "w8":
+        scale = np.maximum(peak / 127.0, 2.0**-24)
+        scale[peak == 0] = 1
+        with np.errstate(over="ignore"):
+            scales = scale.astype("<f2")
+        if not np.isfinite(scales).all():
+            raise ValueError("GDP scale exceeds fp16 range")
+        codes = np.rint(x / scales.astype("<f4")[:, None]).clip(-127, 127)
+        return codes.astype("i1").tobytes(), scales.tobytes(), b""
+
+    from convert.layout import pack_mxfp8_codes, pack_scales
+    # Smallest normal power of two covering peak / 448. Preserve tiny
+    # scales in UE8M0 even where the compatibility half slab underflows.
+    mant, exp = np.frexp(peak)
+    exp = np.where(peak == 0, 0, np.maximum(-126, exp - 9 + (mant > .875)))
+    if np.any(exp > 15):
+        raise ValueError("GDP scale exceeds fp16 range")
+    # E4M3FN round-to-nearest-even, including the subnormal bin (step 2^-9).
+    y = np.ldexp(np.abs(x), -exp[:, None])
+    bins = np.maximum((y.view("<u4") >> 23).astype("i4") - 121, 0)
+    units = np.rint(np.ldexp(y, 9 - bins)).astype("u1")
+    codes = (bins.astype("u1") << 3) + units
+    codes |= np.signbit(x).astype("u1") << 7
+    e = exp.reshape(-1, k // 32)
+    scales = pack_scales(np.ldexp(np.ones_like(e, dtype="f4"), e))
+    aux = (e + 127).astype("u1").reshape(-1, 32, k // 32).transpose(0, 2, 1)
+    return pack_mxfp8_codes(codes.reshape(-1, k)).tobytes(), scales.tobytes(), aux.tobytes()
+
+
+def add_gdp_q8(path, fmt="w8"):
+    root = Path(path)
+    manifest = root / "manifest.json"
+    if manifest.is_symlink():
+        raise ValueError("invalid manifest")
+    original = manifest.read_bytes()
+    m = check_pack(root, verify_gdp=False)
+    if GDP in m["files"] or os.path.lexists(root / GDP):
+        raise ValueError("GDP overlay already exists")
+    pairs, table = gdp_layout(m, len(m["files"]), fmt)
+    size = table + len(pairs) * DESC.size
+    hashes = {}
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        shard = Path(tmp) / GDP
+        with shard.open("w+b") as out:
+            out.write(HEADER.pack(b"NEMOPK01", 1, len(pairs), table, size))
+            for src, t in pairs:
+                source = root / m["files"][src["file"]]
+                digest = hashlib.sha256()
+                k = t["K"]
+                with source.open("rb") as f:
+                    f.seek(src["off"])
+                    for row in range(0, t["N"], 256):
+                        rows = min(256, t["N"] - row)
+                        length = rows * k * 2
+                        raw = f.read(length)
+                        if len(raw) != length:
+                            raise ValueError("truncated GDP source")
+                        digest.update(raw)
+                        payloads = quantize_gdp(raw, k, fmt)
+                        for offset, count, payload in zip(RANGES[::2], RANGES[1::2], payloads, strict=True):
+                            stride = t[count] // t["N"]
+                            if len(payload) != rows * stride:
+                                raise ValueError("invalid GDP chunk size")
+                            out.seek(t[offset] + row * stride)
+                            out.write(payload)
+                hashes[src["name"]] = digest.hexdigest()
+            out.seek(table)
+            for _, t in pairs:
+                out.write(DESC.pack(t["name"].encode(), t["bits"], t["gs"], 2, 1, *t["shape"],
+                                    0, 0, *(t[k] for k in RANGES)))
+            out.flush()
+            os.fsync(out.fileno())
+            packed = sha256_range(out, 0, size)
+        m["files"].append(GDP)
+        m["tensors"].extend(t for _, t in pairs)
+        m["overlays"]["gdp_q8"] = GDP
+        provenance = m.setdefault("provenance", {})
+        provenance.setdefault("pack_sha256", {})[GDP] = packed
+        provenance["gdp_q8"] = dict(format=fmt, gs=GDP_FORMATS[fmt][1], source_sha256=hashes)
+        publish(manifest, original, m, shard, source)
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("pack", type=Path)
+    actions = cli.add_mutually_exclusive_group()
+    actions.add_argument("--add-gdp-q8", action="store_true")
+    actions.add_argument("--add-mtp-lmhead", action="store_true")
+    cli.add_argument("--format", choices=(*FORMATS, *GDP_FORMATS))
+    args = cli.parse_args(argv)
+    try:
+        if args.add_gdp_q8:
+            add_gdp_q8(args.pack, args.format or "w8")
+        elif args.add_mtp_lmhead:
+            if args.format in GDP_FORMATS:
+                cli.error("unsupported draft head format")
+            add_mtp_lmhead(args.pack, args.format or "mxfp4")
+        else:
+            check_pack(args.pack)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error) as exc:
         sys.exit(f"invalid NemoChonk pack: {exc}")
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    main()

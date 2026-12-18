@@ -2,7 +2,7 @@
 // manifest.json: engine="nemochonk", format_version=1, n_blocks=40,
 // n_layers_packed counts complete blocks. block_table[] uses mixer, mix_sub,
 // ffn, ffn_sub (null for missing FFN). files[file] names the shard.
-// overlays.{mtp,vision} are filenames or null. provenance.source_sha256 and
+// overlays.{mtp,vision,mtp_lmhead,gdp_q8} are filenames or null. provenance.source_sha256 and
 // pack_sha256 map basenames to hex digests. Each shard is self-describing.
 #pragma once
 #include <cstdint>
@@ -11,7 +11,8 @@ namespace nemochonk {
 namespace pack {
 constexpr char magic[] = "NEMOPK01";
 constexpr uint32_t version = 1;
-enum Bits : uint32_t { BF16 = 16, F32 = 32, MXFP4 = 41, MXFP8 = 80 };
+enum Bits : uint32_t { W8 = 8, BF16 = 16, F32 = 32, MXFP4 = 41, MXFP8 = 80,
+                       HEAD_MXFP4 = 42, HEAD_NF4 = 43, HEAD_W4 = 44 };
 
 struct Header {
     char magic[8];
@@ -38,6 +39,32 @@ static_assert(sizeof(Header) == 32 && sizeof(TensorDesc) == 144, "pack v1 ABI");
 // aux_bytes != 0, aux_off = mm2 WBITS=16 register-direct FP16 (lossy).
 // Never bind row-major BF16 to stock mm2, which uses as_type<half4>.
 // GDP wqkv and qkv_conv concatenate Q,K,V rows. patch_conv is [N,C,H,W].
+//
+// Optional pack-gdp-q8-00.bin follows the trunk. Each packed GDP block
+// contributes gdp_q8.bNN.gdp.{wqkv,wo_gate,wo} in that order, with
+// row-major int8 and half scales (W8) or tiled MXFP8 codes, half scales
+// and UE8M0. Drop gdp_q8. on binding.
+struct GdpLayout {
+    uint32_t bits, gs;
+    bool exact_scales;
+    constexpr bool matches(const TensorDesc& d, uint64_t off, uint64_t elements) const {
+        const uint64_t groups = elements / gs;
+        const uint64_t end = off + elements + 2 * groups;
+        return d.bits == bits && d.gs == gs && d.off == off && d.bytes == elements &&
+               d.soff == off + elements && d.sbytes == 2 * groups &&
+               d.aux_off == (exact_scales ? end : 0) && d.aux_bytes == (exact_scales ? groups : 0);
+    }
+};
+constexpr GdpLayout gdp_w8{W8, 64, false};
+constexpr GdpLayout gdp_mxfp8{MXFP8, 32, true};
+//
+// Optional pack-mtp-lmhead-00.bin contains only mtp.output_q4 [VOCAB,D].
+// HEAD_* are row-major, never mm2. off: even K low nibble, odd high.
+// soff: one scale per 32 consecutive values (UE8M0 for E2M1, else half).
+// NF4 indexes server/nemochonk_pack.py:NF4. W4 decodes as (code-8)*scale.
+// HEAD_MXFP4, HEAD_NF4 and HEAD_W4 select the q4, nf4 and w4 kernels respectively.
+// Buffers 0..4: float4 x, uint4 codes, uchar/half scales, NcWinner/NcPair
+// partials, NcBf16Args{VOCAB,D,1,1}. VOCAB/16 groups of 128 threads.
 //
 // Canonical names. Prefix block suffixes with b%02u. (00..39).
 constexpr const char* globals[] = {"embed.weight", "final.read_logit", "final.norm", "output.weight"};

@@ -166,3 +166,7 @@ kernel void nc_pair_final(device const NcPair* partials [[buffer(0)]],
     *margin = isfinite(a) && isfinite(b) ? a - b : 0.0f;
   }
 }
+
+#ifdef __METAL_VERSION__
+#include "nemochonk_lmhead_q4.metal"
+#endif

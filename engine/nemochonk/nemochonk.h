@@ -29,6 +29,8 @@ struct Model {
   Model(const std::string& pack, uint32_t capacity);
   ~Model();
   void reset();
+  void shortlist_reset();
+  void shortlist_add(Rows ids);
   // Text boundaries copy GDP and pending hidden rows but share one KV lineage.
   // Resume drops descendants before the decoder can overwrite their KV rows.
   size_t prompt_slots() const;
