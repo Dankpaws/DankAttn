@@ -98,7 +98,8 @@ struct Model::Impl {
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
   X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
   X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
-  X(moe_plan_lists) X(moe_router_scores) X(moe_router_top10) X(moe_router_top10_plan) \
+  X(moe_plan_lists) X(moe_router_scores) X(moe_router_scores_multi) X(moe_router_scores_five) \
+  X(moe_router_top10) X(moe_router_top10_plan) \
   X(moe_router_top10_single) \
   X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
@@ -458,8 +459,15 @@ void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer 
 
 void Model::Impl::route_scores(const string& p, Buffer shortcut) {
   static_assert(MAXM == 16 && EXPERTS == 512 && TOP_K == 10);
-  run(nc_moe_router_scores,grid(EXPERTS,M),32,
-      {shortcut,raw(p+"gate",EXPERTS*D),tmp("router",PFM*EXPERTS*4)});
+  auto g = raw(p+"gate",EXPERTS*D);
+  auto r = tmp("router",PFM*EXPERTS*4);
+  if (M == 1) {
+    run(nc_moe_router_scores,grid(EXPERTS,1),32,{shortcut,g,r});
+  } else if (M == 5) {
+    run(nc_moe_router_scores_five,grid(EXPERTS,1),32,{shortcut,g,r});
+  } else {
+    run(nc_moe_router_scores_multi,grid(EXPERTS,(M+3)/4),32,{shortcut,g,r},M,3);
+  }
 }
 
 void Model::Impl::route_plan(const string& p, Order order) {
@@ -468,9 +476,10 @@ void Model::Impl::route_plan(const string& p, Order order) {
   if (M == 1) {
     run(nc_moe_router_top10_single,grid(1),32,{logits,bias,prob,tmp("slots")},0u,-1,order);
   } else {
+    const uint32_t tr = M == 5 ? 5u : 4u;
     run(nc_moe_router_top10_plan,grid(1),512,
         {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
-        NcPlanArgs{M,TOP_K,EXPERTS,4,EXPERT_H/32,LATENT/32},10,order);
+        NcPlanArgs{M,TOP_K,EXPERTS,tr,EXPERT_H/32,LATENT/32},10,order);
   }
 }
 
