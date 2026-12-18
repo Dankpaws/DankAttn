@@ -66,7 +66,8 @@ inline NSDictionary* parse_json(const std::string& s) {
 
 // Memory-map a pack file into a zero-copy MTLBuffer (page-aligned, munmap on dealloc).
 inline id<MTLBuffer> mmap_file(id<MTLDevice> dev, const std::string& path, size_t& out_bytes,
-                               int map_flags = MAP_PRIVATE, PackIdentity* identity = nullptr) {
+                               int map_flags = MAP_PRIVATE, PackIdentity* identity = nullptr,
+                               MTLResourceOptions options = MTLResourceStorageModeShared) {
   int fd = open(path.c_str(), O_RDONLY);
   if (fd < 0) mtl::die(("open " + path).c_str());
   struct stat st;
@@ -87,7 +88,7 @@ inline id<MTLBuffer> mmap_file(id<MTLDevice> dev, const std::string& path, size_
   if (ptr == MAP_FAILED) mtl::die(("mmap " + path).c_str());
   id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:ptr
                                              length:msz
-                                            options:MTLResourceStorageModeShared
+                                            options:options
                                         deallocator:^(void* p, NSUInteger l) { munmap(p, l); }];
   if (!buf) {
     munmap(ptr, msz);

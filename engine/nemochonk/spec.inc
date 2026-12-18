@@ -52,6 +52,7 @@ struct Decoder {
       ids = ids.subspan(chunk.size());
       if (greedy && ids.empty()) winners = m.step_greedy(chunk, true);
       else m.step(chunk, ids.empty(), true);
+      m.shortlist_add(chunk);
       pending = uint32_t(chunk.size());
       history.insert(history.end(), chunk.begin(), chunk.end());
     }
@@ -169,6 +170,7 @@ struct Decoder {
       if (match) policy.observe_lookup(match, span, keep-1, ms);
       else policy.observe(start, shifted, span, keep-1, ms);
     }
+    m.shortlist_add(committed);
     pending = keep;
     history.insert(history.end(), committed.begin(), committed.end());
     return stop;

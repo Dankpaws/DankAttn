@@ -22,5 +22,6 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --quiet -r requirements.lock
+          .venv/bin/python -m pip install --quiet pytest==8.4.2
       - name: Run CPU CI suite
         run: sh tests/ci_cpu.sh

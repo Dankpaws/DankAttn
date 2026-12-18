@@ -8,6 +8,7 @@
 #include "../core/runtime.h"
 #include "../mm_args.h"
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <unordered_map>
@@ -54,6 +55,10 @@ struct Model::Impl {
   std::shared_ptr<NcVision> vision;
   std::unordered_map<string,Weight> weights;
   std::vector<Buffer> files;
+  const Weight* draft_head = nullptr;
+  Buffer shortlist_ids = nil;
+  uint32_t shortlist_prefix = 0, shortlist_count = 0;
+  std::vector<uint8_t> shortlist_seen;
   id<MTLHeap> heap;
   size_t used = 0;
   // All scratch keys are literals. Resolve them at compile time while keeping
@@ -83,6 +88,9 @@ struct Model::Impl {
   Scratch scratch[std::size(scratch_names)];
   // Fixed kernels share one index for the PSO and profiler name.
 #define NC_KERNELS(X) \
+  X(bf16_lmhead_argmax_indexed) X(bf16_lmhead_pair_indexed) \
+  X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
+  X(q4_lmhead_argmax) X(q4_lmhead_pair) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
   X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_merge) \
   X(dsa_prefill) X(embed_repeat) X(fourth_gate) X(frag) X(frag_pf) \
@@ -95,6 +103,7 @@ struct Model::Impl {
   X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
+  X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_prefill) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
@@ -105,11 +114,13 @@ struct Model::Impl {
   static constexpr const char* names[] = { NC_KERNELS(NC_NAME) };
 #undef NC_NAME
 #undef NC_KERNELS
+  PsoId draft_argmax = nc_bf16_lmhead_argmax, draft_pair = nc_bf16_lmhead_pair;
   Pipeline psos[pso_count] = {};
   PsoId last = pso_count;
   std::map<string,Pipeline> prefill_pipes;
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
+  uint32_t gdp_bits = pack::BF16;
   const bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
   // Each Joined dispatch waits for every preceding dispatch. Independent
   // dispatches share the last barrier and may run in either order.
@@ -255,7 +266,7 @@ struct Model::Impl {
           Buffer input, Buffer y, bool packed=false, bool down=false, Order order=Joined);
   void dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order=Joined);
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
-  void gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf,
+  void gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffer y, uint32_t cache, bool pf,
            const string& route);
   void route_scores(const string& p, Buffer shortcut);
   void route_plan(const string& p, Order order=Joined);
@@ -331,8 +342,8 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                      Buffer input, Buffer y, bool packed, bool down, Order order) {
   const bool grouped = bits == 41;
   // A sibling cannot implicitly pack into shared frag scratch. Only
-  // direct BF16 decode and prepacked single dispatches are eligible.
-  if (order == Independent && (M > MAXM ? grouped || !packed : bits != 16 && !packed))
+  // direct BF16/W8 decode and prepacked single dispatches are eligible.
+  if (order == Independent && (M > MAXM ? grouped || !packed : bits != 16 && bits != pack::W8 && !packed))
     mtl::die("overlap requires independent operands");
   size_t elems = size_t(n)*k*(grouped ? EXPERTS : 1);
   auto& w = weight(name,elems,bits);
@@ -340,7 +351,18 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     mtl::die(("wrong matrix shape "+name).c_str());
   // Keep residual updates, routed latent activations, router scores and
   // logits in FP32. GDP internal projections and index keys retain BF16.
-  const bool fp32 = bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
+  const bool fp32 = bits == pack::W8 ? n == D :
+                    bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
+  if (bits == pack::W8) {
+    if (packed != (M > MAXM) || n%(packed ? 64 : 4) || k%128 || w.scales.bytes != elems/32)
+      mtl::die("invalid W8 GDP layout");
+    const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
+                        M == 5 ? nc_w8_verify_five : nc_w8_verify;
+    const auto groups = packed ? grid(n/64,(M+127)/128) : grid(n/4,M == 5 ? 1 : (M+3)/4);
+    run(kernel,groups,packed ? 256 : 128,
+        {input,w.data,w.scales,y},NcBf16Args{n,k,M,uint32_t(fp32)},4,order);
+    return;
+  }
   if (bits == 16 && M <= MAXM) {
     if (packed || n%4 || k%256) mtl::die("invalid BF16 decode layout");
     // Four drafts plus the anchor can share one load of each weight.
@@ -501,13 +523,18 @@ std::pair<Buffer,Buffer> Model::Impl::finish_moe(const string& p, Buffer x, Buff
   return {routed,shared};
 }
 
-void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32_t cache, bool pf,
+void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffer y, uint32_t cache, bool pf,
                       const string& route) {
   // The shortcut reads the pre-mixer residual. Pair router/down with
   // GDP projections, plan/quant with conv, W1 with recurrence and W2
   // with output. W1 consumes frag before the shared expert reuses it.
   const bool overlap = !route.empty();
   const Order order = overlap ? Independent : Joined;
+  // W8 shares BF16 inputs. Only MXFP8 needs wide_frag in decode or
+  // a separate activation pack in prefill.
+  const bool quant = gdp_bits == pack::MXFP8;
+  Buffer mix_in = quant ? (mx ? mx : frag(x,D,true)) : (packed ? packed : x);
+  const bool prepacked = quant || packed != nil;
   Buffer latent=nil, input=nil, h=nil;
   if (overlap) {
     latent=tmp("latent");
@@ -524,9 +551,9 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
   auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
   auto g=tmp("g"), beta=tmp("beta"), f=tmp("ogate");
   const bool use_mmp = M > MAXM;
-  mm(p+"wqkv",16,QKV,D,use_mmp && packed ? packed : x,qkv,use_mmp && packed != nil,false,order);
+  mm(p+"wqkv",gdp_bits,QKV,D,mix_in,qkv,prepacked,false,order);
   const bool parallel_pf = overlap_enabled && use_mmp && packed && !rec.prof;
-  mm(p+"wo_gate",16,O_GATE,D,use_mmp && packed ? packed : x,gate,use_mmp && packed != nil,false,
+  mm(p+"wo_gate",gdp_bits,O_GATE,D,mix_in,gate,prepacked,false,
      parallel_pf ? Independent : order);
   if (use_mmp && packed) {
     static_assert(GDP_HEADS == 24 && K_HH == 3 && D == 3072);
@@ -577,9 +604,12 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
           raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
       run(nc_gdp_decode_step,grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
     }
-    run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp),4);
+    run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp && !quant),4);
   }
-  mm(p+"wo",16,D,O_GATE,f,y,use_mmp);
+  // Joined pack retires routed W1's latent frag. W2 reads expert_h,
+  // so it can still run independently alongside wo.
+  if (quant) f=frag(f,O_GATE,true);
+  mm(p+"wo",gdp_bits,D,O_GATE,f,y,use_mmp || quant);
   if (overlap) {
     mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
   }
@@ -737,21 +767,22 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
     }
     const auto& block=BLOCKS[b];
     string p=string(b<10?"b0":"b")+std::to_string(b)+".";
-    // All GDP prefill projections now consume the packed BF16 input.
+    const bool need_mx = !block.gdp || gdp_bits == pack::MXFP8;
+    // The fused flag emits MX in decode and retains row-major x in prefill.
     if (block.moe && pending.update) {
       run(wide ? nc_wide_write_read_moe_pf : nc_wide_write_read_moe,grid(M),256,
           {streams,raw(p+"attn_read_logit",3,32),raw(p+"attn_norm",D),x,
            pending.update,pending.shared ? pending.shared : pending.update,pending.gain,pending.retention,
            scratch_f,raw(p+"moe.short_read_logit",3,32),raw(p+"moe.short_norm",D),short_f ? short_f : shortcut},
-          std::array<uint32_t,2>{uint32_t(pending.shared != nil),uint32_t(!block.gdp)},12);
+          std::array<uint32_t,2>{uint32_t(pending.shared != nil),uint32_t(need_mx)},12);
       pending={};
     } else {
-      read(p+"attn_",x,wide,block.gdp ? nil : mx,!(block.gdp && wide));
+      read(p+"attn_",x,wide,need_mx ? mx : nil,need_mx || !wide);
       if (block.moe) read(p+"moe.short_",shortcut,short_f);
     }
     const bool overlap = overlap_enabled && block.moe && !pf && M <= MAXM && !rec.prof;
     const string route = overlap ? p+"moe." : string{};
-    if (block.gdp) gdp(p+"gdp.",x,wide,update,block.cache,pf,route);
+    if (block.gdp) gdp(p+"gdp.",x,wide,mx,update,block.cache,pf,route);
     else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mx,false,route);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
@@ -812,13 +843,20 @@ void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin) {
   auto& w=weight("output.weight",size_t(VOCAB)*D,16);
   if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
   auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
-  if (margin) {
-    run(nc_bf16_lmhead_pair,grid(NC_LM_PARTS),128,{last,w.data,part},NcBf16Args{VOCAB,D,1,1},3);
-    run(nc_pair_final,grid(1),256,{part,token,*margin});
-    return;
+  const NcBf16Args args{VOCAB,D,1,1};
+  const auto kernel = margin ? draft_pair : draft_argmax;
+  if (shortlist_prefix) {
+    run(kernel,grid((shortlist_count+15)/16),128,
+        {last,w.data,part,shortlist_ids},NcBf16Args{shortlist_count,D,1,1},4);
+  } else if (draft_head) {
+    run(kernel,grid(NC_LM_PARTS),128,
+        {last,draft_head->data,draft_head->scales,part},args,4);
+  } else {
+    run(kernel,grid(NC_LM_PARTS),128,
+        {last,w.data,part},args,3);
   }
-  run(nc_bf16_lmhead_argmax,grid(NC_LM_PARTS),128,{last,w.data,part},NcBf16Args{VOCAB,D,1,1},3);
-  run(nc_argmax_final,grid(1),256,{part,token});
+  if (margin) run(nc_pair_final,grid(1),256,{part,token,*margin});
+  else run(nc_argmax_final,grid(1),256,{part,token});
 }
 
 void Model::Impl::load(const string& dir, size_t& bytes) {
@@ -828,8 +866,36 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
       [j[@"n_blocks"] intValue]!=N_BLOCKS || !layers || layers>N_BLOCKS)
     mtl::die("incompatible NemoChonk manifest");
   NSArray* names=j[@"files"];
-  if (![names isKindOfClass:NSArray.class] || !names.count || names.count>102)
+  if (![names isKindOfClass:NSArray.class] || !names.count || names.count>104)
     mtl::die("invalid shard list");
+  const string mode=dankattn::env_s_alias("DANKATTN_NC_MTP_LMHEAD",nullptr,"0");
+  shortlist_prefix=pack::shortlist_size(mode);
+  const bool enabled=!shortlist_prefix && mode!="0" && mode!="bf16" && !mode.empty();
+  if (enabled && mode!="auto" && mode!="1" && mode!="mxfp4" && mode!="nf4" && mode!="w4")
+    mtl::die("invalid DANKATTN_NC_MTP_LMHEAD");
+  NSArray* required=j[@"requires"];
+  if (required && (![required isKindOfClass:NSArray.class] ||
+                   (required.count && ![required isEqual:@[@"gdp_w8a16"]])))
+    mtl::die("unsupported NemoChonk pack requirements");
+  const string quant=dankattn::env_s_alias("DANKATTN_NC_GDP_QUANT",nullptr,"");
+  const auto selection=pack::gdp_mode(required.count!=0,quant);
+  if (selection==pack::GdpMode::Invalid)
+    mtl::die("invalid DANKATTN_NC_GDP_QUANT for this pack (Prime requires W8)");
+  const bool prime=selection==pack::GdpMode::Standalone;
+  const bool enable_gdp=selection==pack::GdpMode::Overlay;
+  if (prime) gdp_bits=pack::W8;
+  size_t standalone_count=0;
+  struct Projection { string key; uint32_t n, k; };
+  std::vector<Projection> expected;
+  if (prime || enable_gdp) {
+    for (uint32_t b=0;b<layers;++b) if (BLOCKS[b].gdp) {
+      string p=string(b<10?"b0":"b")+std::to_string(b)+".gdp.";
+      expected.push_back({p+"wqkv",QKV,D});
+      expected.push_back({p+"wo_gate",O_GATE,D});
+      expected.push_back({p+"wo",D,O_GATE});
+    }
+  }
+  bool seen_head=false, seen_gdp=false;
   uint32_t shard=0;
   for (NSString* file in names) {
     if (![file isKindOfClass:NSString.class]) mtl::die("invalid filename");
@@ -837,7 +903,17 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
     mtl::check_pack_filename(name);
     if (name.size()!=[file lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) mtl::die("invalid filename");
     bool vit=name=="pack-vision-00.bin", mtp=name=="pack-mtp-00.bin";
-    if (vit || mtp) {
+    bool head=name=="pack-mtp-lmhead-00.bin";
+    const bool overlay=name=="pack-gdp-q8-00.bin";
+    if (overlay) {
+      if (prime || seen_gdp || ![j[@"overlays"][@"gdp_q8"] isEqual:file]) mtl::die("invalid GDP overlay");
+      seen_gdp=true;
+      if (!enable_gdp) continue;
+    } else if (head) {
+      if (seen_head || ![j[@"overlays"][@"mtp_lmhead"] isEqual:file]) mtl::die("invalid draft head overlay");
+      seen_head=true;
+      if (!enabled) continue;
+    } else if (vit || mtp) {
       if (![j[@"overlays"][vit ? @"vision" : @"mtp"] isEqual:file]) mtl::die("invalid overlay");
     } else {
       char expected[32];
@@ -846,7 +922,11 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
     }
     string path=dir+"/"+name;
     struct stat st{};
-    if (lstat(path.c_str(),&st) || !S_ISREG(st.st_mode) || st.st_size<int64_t(sizeof(pack::Header)) ||
+    if (lstat(path.c_str(),&st)) {
+      if (head && errno==ENOENT) continue; // Optional overlay absent, retain full BF16.
+      mtl::die("missing or inaccessible shard");
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size<int64_t(sizeof(pack::Header)) ||
         uint64_t(st.st_size)>WIRED_LIMIT-bytes) mtl::die("invalid or oversized shard");
     if (vit) {
       bytes+=st.st_size;
@@ -854,8 +934,12 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
       continue;
     }
     size_t length=0;
-    Buffer b=dankattn::mmap_file(m.C.dev,path,length,MAP_SHARED);
-    bytes+=length;
+    const auto options = (head || overlay) ? (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked)
+                              : MTLResourceStorageModeShared;
+    Buffer b=dankattn::mmap_file(m.C.dev,path,length,MAP_SHARED,nullptr,options);
+    const size_t charge=(head || overlay) ? b.length : length;
+    if (charge>WIRED_LIMIT-bytes) mtl::die("oversized mapped shard");
+    bytes+=charge;
     uint32_t index=uint32_t(files.size());
     files.push_back(b);
     auto h=(const pack::Header*)b.contents;
@@ -863,12 +947,53 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
         h->file_bytes!=length || h->table_offset<sizeof(*h) || h->table_offset%16 ||
         h->table_offset>length || length-h->table_offset!=size_t(h->tensor_count)*sizeof(pack::TensorDesc))
       mtl::die("invalid pack header");
+    if (head && h->tensor_count!=1) mtl::die("invalid draft head tensor count");
+    // Require a complete, ordered overlay. No other trunk key may be replaced.
+    size_t next=sizeof(*h);
+    if (overlay) {
+      if (expected.empty() || h->tensor_count!=expected.size()) mtl::die("incomplete GDP overlay");
+    }
     auto table=(const pack::TensorDesc*)((const uint8_t*)b.contents+h->table_offset);
+    if (overlay) {
+      gdp_bits=table[0].bits;
+      if ((quant=="w8" && gdp_bits!=pack::W8) || (quant=="mxfp8" && gdp_bits!=pack::MXFP8))
+        mtl::die("wrong GDP overlay format");
+    }
     for (uint32_t i=0;i<h->tensor_count;++i) {
       auto& d=table[i];
       if (!memchr(d.name,0,sizeof d.name)) mtl::die("invalid tensor name");
       string key=d.name;
-      if (key.starts_with("mtp.")!=mtp) mtl::die("misplaced tensor");
+      if (!overlay && d.bits==pack::W8) {
+        auto it=std::find_if(expected.begin(),expected.end(),[&](const Projection& p){ return key==p.key; });
+        if (!prime || it==expected.end() || d.rank!=2 || d.experts!=1 || d.shape[0]!=it->n ||
+            d.shape[1]!=it->k || d.shape[2] || d.shape[3] ||
+            !pack::gdp_w8.matches(d,d.off,size_t(it->n)*it->k))
+          mtl::die("invalid standalone W8 GDP tensor");
+        ++standalone_count;
+      }
+      if (key.starts_with("gdp_q8.")!=overlay) mtl::die("misplaced GDP overlay tensor");
+      if (overlay) {
+        const auto& [target,n,k]=expected[i];
+        const size_t elems=size_t(n)*k;
+        const auto& layout=gdp_bits==pack::W8 ? pack::gdp_w8 : pack::gdp_mxfp8;
+        if (key!="gdp_q8."+target || d.rank!=2 || d.experts!=1 || d.shape[0]!=n || d.shape[1]!=k ||
+            d.shape[2] || d.shape[3] || !layout.matches(d,next,elems))
+          mtl::die("invalid GDP overlay layout");
+        next=d.soff+d.sbytes+d.aux_bytes;
+      }
+      if ((key=="mtp.output_q4")!=head || key.starts_with("mtp.")!=(mtp || head))
+        mtl::die("misplaced tensor");
+      if (head) {
+        constexpr size_t elements=size_t(VOCAB)*D;
+        const char* fmt=d.bits==pack::HEAD_MXFP4 ? "mxfp4" : d.bits==pack::HEAD_NF4 ? "nf4" :
+                        d.bits==pack::HEAD_W4 ? "w4" : nullptr;
+        if (!fmt || (mode!="auto" && mode!="1" && mode!=fmt)) mtl::die("wrong draft head format");
+        if (d.gs!=32 || d.rank!=2 || d.experts!=1 || d.shape[0]!=VOCAB || d.shape[1]!=D ||
+            d.shape[2] || d.shape[3] || d.off!=sizeof(*h) || d.bytes!=elements/2 ||
+            d.soff!=d.off+d.bytes || d.sbytes!=elements/(d.bits==pack::HEAD_MXFP4 ? 32 : 16) ||
+            d.aux_off || d.aux_bytes || h->table_offset!=d.soff+d.sbytes)
+          mtl::die("invalid draft head layout");
+      }
       auto slice=[&](size_t off,size_t n) -> Raw {
         if (!off && !n) return {};
         if (off<sizeof(*h) || off%16 || off>h->table_offset || n>h->table_offset-off)
@@ -879,11 +1004,24 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
         mtl::die("invalid tensor dimensions");
       Weight w{slice(d.off,d.bytes),slice(d.soff,d.sbytes),slice(d.aux_off,d.aux_bytes),d.bits,
                d.rank>=2 ? d.shape[d.rank-2] : 1u,d.shape[d.rank-1],d.experts};
-      if (!weights.emplace(key,w).second) mtl::die("duplicate pack tensor");
+      if (overlay) {
+        const auto& [target,n,k]=expected[i];
+        auto& base=weight(target,size_t(n)*k,pack::BF16);
+        if (base.n!=n || base.k!=k || base.experts!=1) mtl::die("invalid GDP source shape");
+        base=w;
+        continue;
+      }
+      auto [it,inserted]=weights.emplace(key,w);
+      if (!inserted) mtl::die("duplicate pack tensor");
+      if (head) draft_head=&it->second;
     }
+    if (overlay && next!=h->table_offset) mtl::die("invalid GDP overlay size");
     m.has_mtp |= mtp;
   }
+  // Duplicate keys were rejected at insertion, so the count covers every projection.
+  if (prime && standalone_count!=expected.size()) mtl::die("incomplete standalone W8 GDP");
   if (!shard) mtl::die("missing trunk");
+  if (enable_gdp && !seen_gdp) mtl::die("missing GDP overlay");
   vision=nc_vision_load(m.C,dir);
 }
 
@@ -899,13 +1037,26 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   if (!m.cap || m.cap>MAX_CTX) mtl::die("context out of range");
   size_t bytes=0;
   load(dir,bytes);
+  const size_t shortlist_bytes=shortlist_prefix ? VOCAB*sizeof(uint32_t) : 0;
+  if (shortlist_prefix) {
+    draft_argmax=nc_bf16_lmhead_argmax_indexed;
+    draft_pair=nc_bf16_lmhead_pair_indexed;
+    fprintf(stderr,"nemochonk BF16 shortlist prefix %u\n",shortlist_prefix);
+  } else if (draft_head) {
+    switch (draft_head->bits) {
+      case pack::HEAD_MXFP4: draft_argmax=nc_q4_lmhead_argmax; draft_pair=nc_q4_lmhead_pair; break;
+      case pack::HEAD_NF4: draft_argmax=nc_nf4_lmhead_argmax; draft_pair=nc_nf4_lmhead_pair; break;
+      case pack::HEAD_W4: draft_argmax=nc_w4_lmhead_argmax; draft_pair=nc_w4_lmhead_pair; break;
+      default: mtl::die("unknown draft head format");
+    }
+  }
   uint32_t na=0;
   for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
   const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
   const size_t arena=scratch_bytes(m.cap);
   // FP32 scales per 128 values. Reserve room for runtime constants,
   // page rounding and one full-resolution vision encode.
-  size_t total=bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
+  size_t total=bytes+shortlist_bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
                +(64u<<20)+(vision ? (1ull<<30) : 0);
   if (dankattn::env_b_alias("DANKATTN_NC_PREFIX",nullptr,true)) {
     const size_t extra=NC_GDP_PREFIXES*(state_bytes+conv_bytes);
@@ -930,11 +1081,14 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
   string root=mtl::tree_root()+"/engine/kernels/";
   core=mtl::slurp(root+"nemochonk.metal");
+  if (gdp_bits==pack::W8) core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
   gdp_src=mtl::slurp(root+"nemochonk_gdp.metal");
   dsa_src=mtl::slurp(root+"nemochonk_dsa.metal");
   mm_src=mtl::slurp(root+"mm2.metal");
   for (size_t i=0;i<pso_count;++i) {
     std::string_view fn = names[i];
+    if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
+    if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair) continue;
     bool dsa = fn.starts_with("nc_dsa") || fn.starts_with("nc_kv") ||
                fn.starts_with("nc_idx") || fn == "nc_layernorm_f32";
     psos[i] = m.C.pipe(dsa ? dsa_src : fn.starts_with("nc_gdp") ? gdp_src : core,names[i]);
@@ -944,6 +1098,12 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   heap=m.C.heap(arena);
   m.logits=tmp("logits",MAXM*VOCAB*4);
   m.C.track=true;
+  if (shortlist_prefix) {
+    shortlist_ids=m.C.buf(shortlist_bytes);
+    auto* ids=static_cast<uint32_t*>(shortlist_ids.contents);
+    for (uint32_t i=0;i<shortlist_prefix;++i) ids[i]=i;
+    shortlist_seen.resize((VOCAB-shortlist_prefix+7)/8);
+  }
   slot.state=m.C.buf(banks*state_bytes);
   slot.conv=m.C.buf(banks*conv_bytes);
   auto cache=[&](bool fp8) {
@@ -987,6 +1147,28 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore) {
 }
 
 size_t Model::prompt_slots() const { return impl->prompts.size(); }
+
+void Model::shortlist_reset() {
+  auto& p=*impl;
+  if (!p.shortlist_prefix) return;
+  std::fill(p.shortlist_seen.begin(),p.shortlist_seen.end(),0);
+  p.shortlist_count=p.shortlist_prefix;
+}
+
+void Model::shortlist_add(Rows ids) {
+  auto& p=*impl;
+  if (!p.shortlist_prefix) return;
+  auto* out=static_cast<uint32_t*>(p.shortlist_ids.contents);
+  for (auto t : ids) {
+    if (t<p.shortlist_prefix || t>=VOCAB) continue;
+    const auto i=t-p.shortlist_prefix;
+    auto& byte=p.shortlist_seen[i/8];
+    const uint8_t bit=1u<<(i%8);
+    if (byte & bit) continue;
+    byte |= bit;
+    out[p.shortlist_count++]=t;
+  }
+}
 
 void Model::discard_prompt() {
   for (auto& p : impl->prompts) p.ids.clear();
@@ -1032,12 +1214,15 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     impl->read_base=impl->write_base=impl->prefixes=0;
     pos = uint32_t(p.ids.size());
     mtp_pos = p.mtp_pos;
+    shortlist_reset();
+    shortlist_add(ids.first(pos));
     return p.pending;
   }
   return 0;
 }
 
 void Model::reset() {
+  shortlist_reset();
   discard_prompt();
   gpu.wait_copies();
   pos=mtp_pos=0;
