@@ -52,13 +52,16 @@ struct Decoder {
       if (cancel && cancel->load()) break;
       size_t lim = ids.size() > MAXM ? std::min<size_t>(PFM, ids.size() - 1) : ids.size();
       auto chunk = ids.first(lim);
-      catch_up(chunk.front(), 0);
+      // A resumed prompt or a previous feed can still own pending hidden rows.
+      if (pending) catch_up(chunk.front(), 0);
       if (cancel && cancel->load()) break;
       ids = ids.subspan(chunk.size());
-      if (greedy && ids.empty()) winners = m.step_greedy(chunk, true);
+      const bool advance_mtp = !ids.empty() && speculate && m.has_mtp;
+      if (advance_mtp) m.step_prefill_with_mtp(chunk, ids.front());
+      else if (greedy && ids.empty()) winners = m.step_greedy(chunk, true);
       else m.step(chunk, ids.empty(), true);
       m.shortlist_add(chunk);
-      pending = uint32_t(chunk.size());
+      pending = advance_mtp ? 0 : uint32_t(chunk.size());
       history.insert(history.end(), chunk.begin(), chunk.end());
     }
     return pending ? pending - 1 : 0;
@@ -117,9 +120,10 @@ struct Decoder {
   // Sample each target row exactly once, in absolute position order.
   // A forced span interrupts verification after the last committed input.
   struct AlwaysSample { bool operator()(uint32_t) const { return true; } };
-  template<class Sample, class Emit, class Before = AlwaysSample>
+  struct NoFlush { void operator()() const {} };
+  template<class Sample, class Emit, class Before = AlwaysSample, class Flush = NoFlush>
   bool round(uint32_t& anchor, uint32_t limit, Sample sample, Emit emit,
-             const std::atomic<bool>* cancel = nullptr, Before before = {}, Rows allowed = {}) {
+             const std::atomic<bool>* cancel = nullptr, Before before = {}, Rows allowed = {}, Flush flush = {}) {
     using Clock = std::chrono::steady_clock;
     using Ms = std::chrono::duration<double, std::milli>;
     const auto begin = Clock::now();
@@ -162,6 +166,7 @@ struct Decoder {
       if (stop || keep == v.size() || anchor != v[keep]) break;
       ++accepted;
     } while (true);
+    flush(); // Deliver accepted tokens before any rollback replay.
     auto committed = Rows(v).first(keep);
     const auto sampled = Clock::now();
     if (keep < v.size()) {

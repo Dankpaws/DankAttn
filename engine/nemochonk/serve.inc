@@ -42,14 +42,14 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
       proto::send_logprob(q.rid, t, lp, tops);
     return t;
   };
-  auto emit = [&](uint32_t t) {
+  auto emit = [&](uint32_t t, bool flush_now = true) {
     if (q.cancel || sched::is_stop_token(EOS, q, t)) return true;
     if (q.flags & 256u) q.seen_counts[t]++;
     if (thinking) {
       if (t == (q.think_end ? q.think_end : THINK_END)) thinking = false;
       else ++thoughts;
     }
-    proto::put(q.rid, t, true);
+    proto::put(q.rid, t, flush_now);
     return ++count >= max_new;
   };
 
@@ -77,7 +77,12 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
       auto room = max_new - count - 1;
       if (thinking && thoughts < q.budget) room = std::min(room, q.budget - thoughts - 1);
       auto before = [&](uint32_t r) { return !r || control(); };
-      if (dec.round(anchor, room, sample, emit, &q.cancel, before, mask) || closed) break;
+      // Grammar controls depend on immediate delivery of each token.
+      const bool batch = dec.speculate && !constrained && !(q.flags & 128u);
+      const auto prior = count;
+      auto emit_round = [&](uint32_t t) { return emit(t, !batch); };
+      auto flush = [&] { if (batch && count != prior) fflush(stdout); };
+      if (dec.round(anchor, room, sample, emit_round, &q.cancel, before, mask, flush) || closed) break;
       if (invalid) return error(jump ? "invalid jump token" : "invalid mask");
       if (!jump) continue;
       have_anchor = false; // interrupted round already committed its input
