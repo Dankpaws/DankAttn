@@ -87,7 +87,7 @@ struct Model::Impl {
   X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_merge) \
   X(dsa_prefill) X(embed_repeat) X(fourth_gate) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
-  X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
+  X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
   X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
   X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_top10) X(moe_router_top10_plan) \
@@ -551,8 +551,8 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer y, uint32
       route_plan(route,Independent);
       input=frag(latent,LATENT,true,1,Independent);
     }
-    run(nc_gdp_decode_step_ogate,grid(GDP_HEADS),1024,
-        {mixed,g,beta,slot.state,gate,raw(p+"o_norm",O_GATE),f},a,7);
+    run(prefixes && M > NC_GDP_PREFIXES + 1 ? nc_gdp_decode_step_ogate_tape : nc_gdp_decode_step_ogate,
+        grid(GDP_HEADS),1024,{mixed,g,beta,slot.state,gate,raw(p+"o_norm",O_GATE),f},a,7);
     if (overlap) {
       mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
     }

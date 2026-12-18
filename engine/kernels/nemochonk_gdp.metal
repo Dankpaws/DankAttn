@@ -278,18 +278,17 @@ kernel void nc_gdp_decode_step(device const float* mixed [[buffer(0)]],
 // One group per head. Each SIMD group owns two value rows separated
 // by 32, preserving the lane pairs of ogate_norm. Publish all tokens
 // together so verification needs only one barrier for the entire chunk.
-kernel void nc_gdp_decode_step_ogate(device float* mixed [[buffer(0)]],
-                                     device const float* g [[buffer(1)]],
-                                     device const float* beta [[buffer(2)]],
-                                     device float* state [[buffer(3)]],
-                                     device const float* gate [[buffer(4)]],
-                                     device const bfloat* norm [[buffer(5)]],
-                                     device float* out [[buffer(6)]],
-                                     constant NcGdpArgs& a [[buffer(7)]],
-                                     uint h [[threadgroup_position_in_grid]],
-                                     ushort sg [[simdgroup_index_in_threadgroup]],
-                                     ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float readout[NC_GDP_MAXM][64];
+template<bool Tape, typename MixedPtr>
+static inline void nc_gdp_decode_step_ogate_impl(MixedPtr mixed,
+                                                 device const float* g,
+                                                 device const float* beta,
+                                                 device float* state,
+                                                 device const float* gate,
+                                                 device const bfloat* norm,
+                                                 device float* out,
+                                                 constant NcGdpArgs& a,
+                                                 threadgroup float (*readout)[64],
+                                                 uint h, ushort sg, ushort lane) {
   device float4* rows = (device float4*)state + (h * 64 + sg) * 32 + lane;
   float4 s0 = rows[a.slot * 24 * 64 * 32];
   float4 s1 = rows[a.slot * 24 * 64 * 32 + 32 * 32];
@@ -297,8 +296,10 @@ kernel void nc_gdp_decode_step_ogate(device float* mixed [[buffer(0)]],
     const uint i = t * 24 + h;
     device const float* x = mixed + t * NC_CHANNELS;
     const float scale = exp(g[i]);
-    const bool record = a.prefix_stride && t >= NC_GDP_PREFIXES && t + 1 < a.M;
-    if (record && !sg && !lane) nc_tape(mixed, a, t)->scale[h] = scale;
+    const bool record = Tape && a.prefix_stride && t >= NC_GDP_PREFIXES && t + 1 < a.M;
+    if constexpr (Tape) {
+      if (record && !sg && !lane) nc_tape(mixed, a, t)->scale[h] = scale;
+    }
     s0 *= scale;
     s1 *= scale;
     for (uint j = 0; j < 3; ++j) {
@@ -308,10 +309,12 @@ kernel void nc_gdp_decode_step_ogate(device float* mixed [[buffer(0)]],
       device const float* v = x + NC_VBASE + k * 64 + sg;
       const float e0 = nc_delta(s0, key, v[0], gain);
       const float e1 = nc_delta(s1, key, v[32], gain);
-      if (record && !lane) {
-        device float* errors = nc_tape(mixed, a, t)->error[k];
-        errors[sg] = e0;
-        errors[sg + 32] = e1;
+      if constexpr (Tape) {
+        if (record && !lane) {
+          device float* errors = nc_tape(mixed, a, t)->error[k];
+          errors[sg] = e0;
+          errors[sg + 32] = e1;
+        }
       }
     }
     if (a.prefix_stride && t < NC_GDP_PREFIXES && t + 1 < a.M) {
@@ -338,6 +341,36 @@ kernel void nc_gdp_decode_step_ogate(device float* mixed [[buffer(0)]],
     out[i] = float(bfloat(x * r * float(norm[d])));
     out[i + 32] = float(bfloat(y * r * float(norm[d + 32])));
   }
+}
+
+kernel void nc_gdp_decode_step_ogate(device const float* mixed [[buffer(0)]],
+                                     device const float* g [[buffer(1)]],
+                                     device const float* beta [[buffer(2)]],
+                                     device float* state [[buffer(3)]],
+                                     device const float* gate [[buffer(4)]],
+                                     device const bfloat* norm [[buffer(5)]],
+                                     device float* out [[buffer(6)]],
+                                     constant NcGdpArgs& a [[buffer(7)]],
+                                     uint h [[threadgroup_position_in_grid]],
+                                     ushort sg [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float readout[NC_GDP_MAXM][64];
+  nc_gdp_decode_step_ogate_impl<false>(mixed, g, beta, state, gate, norm, out, a, readout, h, sg, lane);
+}
+
+kernel void nc_gdp_decode_step_ogate_tape(device float* mixed [[buffer(0)]],
+                                          device const float* g [[buffer(1)]],
+                                          device const float* beta [[buffer(2)]],
+                                          device float* state [[buffer(3)]],
+                                          device const float* gate [[buffer(4)]],
+                                          device const bfloat* norm [[buffer(5)]],
+                                          device float* out [[buffer(6)]],
+                                          constant NcGdpArgs& a [[buffer(7)]],
+                                          uint h [[threadgroup_position_in_grid]],
+                                          ushort sg [[simdgroup_index_in_threadgroup]],
+                                          ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float readout[NC_GDP_MAXM][64];
+  nc_gdp_decode_step_ogate_impl<true>(mixed, g, beta, state, gate, norm, out, a, readout, h, sg, lane);
 }
 
 // Four consecutive value rows per SIMD group. The recorded errors already
