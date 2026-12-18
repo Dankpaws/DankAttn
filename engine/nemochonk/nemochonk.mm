@@ -391,6 +391,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     return;
   }
   if (grouped && M == 1) {
+    static_assert(LATENT % 256 == 0 && EXPERT_H % 256 == 0); // Two 128-wide K steps per loop.
     run(down ? nc_mxfp4_moe_single : nc_mxfp4_moe_single_relu_frag,grid(n/32,TOP_K),128,
         {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down,M},5,order);
     return;
