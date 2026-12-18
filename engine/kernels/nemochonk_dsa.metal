@@ -112,7 +112,7 @@ static inline float4 nc_expand(uchar4 x) {
   return float4(nc_unpack8(x.x), nc_unpack8(x.y), nc_unpack8(x.z), nc_unpack8(x.w));
 }
 
-// Both scoring paths must produce identical sortable bits for radix selection.
+// Both paths share scaling and sortable encoding. Matrix accumulation can round differently.
 static inline float nc_idx_weight(float w, float scale) {
   return w * scale * 0.04419417382415922f;
 }
@@ -128,95 +128,178 @@ static inline uint nc_idx_bits(float score) {
   return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
 }
 
-static inline void nc_score(device const uchar4* q, device const uchar4* k, device const float* qs,
-                            device const float* ks, device const float* wi, device uint* scratch,
-                            uint row, uint s, uint lane) {
-  float4 key = nc_expand(k[s * 32 + lane]);
-  float score = 0;
-  for (uint h = row * 4; h < row * 4 + 4; ++h) {
-    float weight = nc_idx_weight(wi[h], qs[h]);
-    score = nc_idx_accumulate(score, nc_expand(q[h * 32 + lane]), key, ks[s], weight);
-  }
-  if (!lane) scratch[s] = nc_idx_bits(score);
-}
-
 #define NC_IDX_BUFFERS device const uchar4* q [[buffer(0)]], device const uchar4* k [[buffer(1)]], \
     device const float* qs [[buffer(2)]], device const float* ks [[buffer(3)]], \
     device const float* wi [[buffer(4)]], device uint* selected [[buffer(5)]], \
     device uint* scratch [[buffer(6)]], constant NcIndexArgs& a [[buffer(7)]]
 
-// Two rows per SIMD group share each widened key. Retain nc_score's
-// four-float lane dots and SIMD reduction tree for exact radix keys.
+// One SIMD group computes [4 queries x 4 heads, 32 keys]. Use the same
+// cooperative fragment layout as nc_dsa_prefill, accumulating four K slices.
 kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
                           ushort t [[thread_index_in_threadgroup]]) {
   const uint r0 = g.y * NC_IDX_BQ, s0 = g.x * NC_IDX_BK;
   const uint last = a.p0 + a.first + min(r0 + NC_IDX_BQ, a.rows) - 1;
   if (last < 2048 || s0 > last) return;
 
-  // E4M3 values (including 2^-9) are exact in half. Stage 32 keys
-  // in 8 KiB, widening before the original FP32 dot.
-  threadgroup half lut[256];
-  threadgroup half4 keys[NC_IDX_BK][32];
-  threadgroup float scales[NC_IDX_BK], weights[NC_IDX_BQ * 4];
-  const uint sg = t / 32, lane = t % 32;
-  lut[t] = half(nc_unpack8(uchar(t)));
-  if (t < NC_IDX_BK && s0 + t <= last) scales[t] = ks[s0 + t];
-  if (t < NC_IDX_BQ * 4 && r0 + t / 4 < a.rows) {
-    const uint h = (a.first + r0) * 4 + t;
-    weights[t] = nc_idx_weight(wi[h], qs[h]);
+  threadgroup bfloat lut[256];
+  threadgroup bfloat4 queries[NC_IDX_BQ * 4][32], keys[NC_IDX_BK][32];
+  threadgroup float weights[NC_IDX_BQ * 4], scales[NC_IDX_BK];
+  const ushort sg = t / 32, l = t % 32;
+  for (uint i = t; i < 256; i += NC_IDX_SG * 32) lut[i] = bfloat(nc_unpack8(uchar(i)));
+  if (t < NC_IDX_BK) scales[t] = s0 + t <= last ? ks[s0 + t] : 0;
+  if (t < NC_IDX_BQ * 4) {
+    uint h = (a.first + r0) * 4 + t;
+    weights[t] = r0 + t / 4 < a.rows ? nc_idx_weight(wi[h], qs[h]) : 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-
   for (uint j = sg; j < NC_IDX_BK; j += NC_IDX_SG) {
-    if (s0 + j <= last) {
-      const uchar4 x = k[(s0 + j) * 32 + lane];
-      keys[j][lane] = half4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
-    }
+    uchar4 x = s0 + j <= last ? k[(s0 + j) * 32 + l] : uchar4(0);
+    keys[j][l] = bfloat4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
+  }
+  for (uint j = sg; j < NC_IDX_BQ * 4; j += NC_IDX_SG) {
+    uint h = (a.first + r0) * 4 + j;
+    uchar4 x = r0 + j / 4 < a.rows ? q[h * 32 + l] : uchar4(0);
+    queries[j][l] = bfloat4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint r = r0 + 2 * sg, row = a.first + r, pos = a.p0 + row;
-  const bool second = r + 1 < a.rows;
-  const uint end = pos + uint(second);
-  if (r >= a.rows || end < 2048 || s0 > end) return;
-  // Duplicate the first query for an odd slab tail, never reading padding.
-  float4 query[2][4];
-  float weight[2][4];
+  const ushort m0 = ((l >> 1) & 3) + 4 * (l >> 4), n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  for (int i = 0; i < 16; ++i) acc[i] = 0;
   #pragma unroll
-  for (uint i = 0; i < 2; ++i) {
-    const uint offset = second ? i : 0;
+  for (int c = 0; c < 4; ++c) {
     #pragma unroll
-    for (uint h = 0; h < 4; ++h) {
-      const uchar4 x = q[((row + offset) * 4 + h) * 32 + lane];
-      query[i][h] = float4(lut[x.x], lut[x.y], lut[x.z], lut[x.w]);
-      weight[i][h] = weights[(2 * sg + offset) * 4 + h];
+    for (int u = 0; u < 2; ++u) {
+      uint d = c * 8 + n0 / 4 + 4 * u;
+      #pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        bfloat4 v = keys[m0 + 8 * b][d];
+        for (int e = 0; e < 4; ++e) right[16*u + 4*b + e] = v[e];
+        if (b < 2) {
+          bfloat4 x = queries[16 * sg + m0 + 8 * b][d];
+          for (int e = 0; e < 4; ++e) left[8*u + 4*b + e] = x[e];
+        }
+      }
     }
+    op.run(left, right, acc);
   }
-  scratch += size_t(r) * a.stride + s0;
-  const uint n = min(uint(NC_IDX_BK), end - s0 + 1);
-  float result[2] = {};
-  for (uint j = 0; j < n; ++j) {
-    const float4 key = float4(keys[j][lane]);
-    const float scale = scales[j];
-    float score[2] = {};
+  // Lane bits 1 and 2 select the head. Gather in head order, assigning
+  // one of each group's four adjacent output columns to each lane.
+  for (int i = 0; i < 4; ++i) {
+    uint h = 16 * sg + m0 + 8 * (i & 1), r = r0 + h / 4;
+    uint j = n0 + 16 * (i >> 1);
+    float4 v = float4(acc[4*i], acc[4*i+1], acc[4*i+2], acc[4*i+3]);
+    float4 scale = float4(scales[j], scales[j+1], scales[j+2], scales[j+3]);
+    float4 weighted = max(v * scale, float4(0)) * weights[h];
+    float4 score = float4(0);
     #pragma unroll
-    for (uint h = 0; h < 4; ++h) {
-      score[0] = nc_idx_accumulate(score[0], query[0][h], key, scale, weight[0][h]);
-      score[1] = nc_idx_accumulate(score[1], query[1][h], key, scale, weight[1][h]);
-    }
-    // Keep lane zero's bits for both rows, even on the causal diagonal.
-    const float2 first = simd_shuffle(float2(score[0], score[1]), ushort(0));
-    if (lane == j) { result[0] = first.x; result[1] = first.y; }
+    for (ushort b = 0; b < 4; ++b)
+      score += simd_shuffle(weighted, ushort((l & ~6u) | (b << 1)));
+    uint s = s0 + j + (h & 3), pos = a.p0 + a.first + r;
+    if (r < a.rows && pos >= 2048 && s <= pos)
+      scratch[size_t(r) * a.stride + s] = nc_idx_bits(score[h & 3]);
   }
-  if (pos >= 2048 && s0 + lane <= pos) scratch[lane] = nc_idx_bits(result[0]);
-  if (second && lane < n) scratch[a.stride + lane] = nc_idx_bits(result[1]);
 }
 
-kernel void nc_idx_scores_small(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
+kernel void nc_idx_scores_small(NC_IDX_BUFFERS, uint g [[threadgroup_position_in_grid]],
                                 ushort t [[thread_index_in_threadgroup]]) {
-  uint row = a.first + g.y, pos = a.p0 + row, s = g.x * 8 + t / 32;
-  if (pos >= 2048 && s <= pos)
-    nc_score(q, k, qs, ks, wi, scratch + size_t(g.y) * a.stride, row, s, t % 32);
+  uint s = g * 8 + t / 32, lane = t % 32;
+  if (s >= a.p0 + a.first + a.rows) return;
+  float4 key = nc_expand(k[s * 32 + lane]);
+  float scale = ks[s];
+  for (uint r = 0; r < a.rows; ++r) {
+    uint row = a.first + r;
+    if (a.p0 + row < max(2048u, s)) continue;
+    float score = 0;
+    for (uint h = row * 4; h < row * 4 + 4; ++h)
+      score = nc_idx_accumulate(score, nc_expand(q[h * 32 + lane]), key, scale, nc_idx_weight(wi[h], qs[h]));
+    if (!lane) scratch[size_t(r) * a.stride + s] = nc_idx_bits(score);
+  }
+}
+
+// Per row: original scores, compact scores, original token IDs, then
+// [cut, remaining rank, candidate count, partition offsets..., histograms...].
+// Store inclusive suffix counts so the winning bin also gives scatter sizes.
+kernel void nc_idx_hist(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
+                        ushort t [[thread_index_in_threadgroup]]) {
+  uint n = a.p0 + a.first + g.y + 1, sg = t / 32, lane = t % 32;
+  if (n <= 2048) return;
+  scratch += size_t(g.y) * a.stride;
+  threadgroup atomic_uint hist[8][256];
+  threadgroup uint totals[8];
+  for (uint j = 0; j < 8; ++j) atomic_store_explicit(&hist[j][t], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint lo = n * g.x / a.parts, hi = n * (g.x + 1) / a.parts;
+  for (uint i = lo + t; i < hi; i += 256)
+    atomic_fetch_add_explicit(&hist[sg][scratch[i] >> 24], 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint count = 0;
+  for (uint j = 0; j < 8; ++j) count += atomic_load_explicit(&hist[j][255-t], memory_order_relaxed);
+  uint sum = simd_sum(count);
+  if (!lane) totals[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  count = count + simd_prefix_exclusive_sum(count);
+  for (uint j = 0; j < sg; ++j) count += totals[j];
+  scratch[2 * a.width + 3 + a.parts + 256 * g.x + t] = count;
+}
+
+kernel void nc_idx_cut(NC_IDX_BUFFERS, uint r [[threadgroup_position_in_grid]],
+                       ushort t [[thread_index_in_threadgroup]]) {
+  if (a.p0 + a.first + r < 2048) return;
+  device uint* meta = scratch + size_t(r) * a.stride + 2 * a.width;
+  device uint* partial = meta + 3 + a.parts;
+  uint count = 0;
+  for (uint p = 0; p < a.parts; ++p) count += partial[p * 256 + t];
+  threadgroup uint counts[256];
+  counts[t] = count;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint before = t ? counts[t-1] : 0;
+  if (before < 2048 && count >= 2048) {
+    meta[0] = (255u - t) << 24;
+    meta[1] = 2048 - before;
+    meta[2] = count;
+    uint offset = 0;
+    for (uint p = 0; p < a.parts; ++p) {
+      meta[3+p] = offset;
+      offset += partial[p * 256 + t];
+    }
+  }
+}
+
+// Keep the higher bins (at most 2047 tokens) alongside the threshold
+// bucket to preserve ascending token order across all strictly greater hits.
+// Skip copying when a broad bucket would make compaction unprofitable.
+kernel void nc_idx_compact(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
+                           ushort t [[thread_index_in_threadgroup]]) {
+  uint n = a.p0 + a.first + g.y + 1, sg = t / 32, lane = t % 32;
+  if (n <= 2048) return;
+  scratch += size_t(g.y) * a.stride;
+  device const uint* meta = scratch + 2 * a.width;
+  if (meta[2] > n / 2) return;
+  uint cut = meta[0], base = n * g.x / a.parts, len = n * (g.x + 1) / a.parts - base;
+  uint lo = base + len * sg / 8, hi = base + len * (sg + 1) / 8;
+  uint count = 0;
+  for (uint i = lo + lane; i < hi; i += 32) count += scratch[i] >= cut;
+  threadgroup uint totals[8];
+  uint sum = simd_sum(count);
+  if (!lane) totals[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint offset = meta[3+g.x];
+  for (uint j = 0; j < sg; ++j) offset += totals[j];
+  for (uint i = lo; i < hi; i += 32) {
+    uint s = i + lane, z = s < hi ? scratch[s] : 0;
+    uint keep = s < hi && z >= cut;
+    uint dst = offset + simd_prefix_exclusive_sum(keep);
+    if (keep) {
+      scratch[a.width + dst] = z;
+      scratch[a.width + a.width / 2 + dst] = s;
+    }
+    offset += simd_sum(keep);
+  }
 }
 
 kernel void nc_idx_score_topk2048(NC_IDX_BUFFERS, uint r [[threadgroup_position_in_grid]],
@@ -229,17 +312,20 @@ kernel void nc_idx_score_topk2048(NC_IDX_BUFFERS, uint r [[threadgroup_position_
   }
   scratch += size_t(r) * a.stride;
   uint sg = t / 32, lane = t % 32;
-  if (!a.prescored) {
-    for (uint i = sg; i < n; i += nt / 32) nc_score(q, k, qs, ks, wi, scratch, row, i, lane);
-    threadgroup_barrier(mem_flags::mem_device);
+  device const uint* meta = scratch + 2 * a.width;
+  device const uint* tokens = scratch + a.width + a.width / 2;
+  bool compacted = meta[2] <= n / 2;
+  if (compacted) {
+    n = meta[2];
+    scratch += a.width;
   }
 
   // Stripe the hot exponent bins across eight histograms. Decode uses
   // 32 SIMD groups per row, prefill uses eight. Scan bins high to low.
   threadgroup atomic_uint hist[8][256];
   threadgroup uint totals[8], cut, rank_left;
-  if (!t) { cut = 0; rank_left = 2048; }
-  for (int shift = 24; shift >= 0; shift -= 8) {
+  if (!t) { cut = meta[0]; rank_left = meta[1]; }
+  for (int shift = 16; shift >= 0; shift -= 8) {
     for (uint j = t / 256; j < 8; j += nt / 256)
       atomic_store_explicit(&hist[j][t % 256], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -285,8 +371,8 @@ kernel void nc_idx_score_topk2048(NC_IDX_BUFFERS, uint r [[threadgroup_position_
   go += simd_shuffle(simd_prefix_exclusive_sum(ga), ushort(sg));
   eo += simd_shuffle(simd_prefix_exclusive_sum(ea), ushort(sg));
   for (uint i = lo; i < hi; ++i) {
-    if (scratch[i] > cut) selected[go++] = i;
-    else if (scratch[i] == cut && eo < 2048) selected[eo++] = i;
+    if (scratch[i] > cut) selected[go++] = compacted ? tokens[i] : i;
+    else if (scratch[i] == cut && eo < 2048) selected[eo++] = compacted ? tokens[i] : i;
   }
 }
 #undef NC_IDX_BUFFERS

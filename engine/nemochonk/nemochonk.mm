@@ -98,7 +98,7 @@ struct Model::Impl {
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
   X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
-  X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
+  X(idx_hist) X(idx_cut) X(idx_compact) X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_scores_multi) X(moe_router_scores_five) \
   X(moe_router_top10) X(moe_router_top10_plan) \
   X(moe_router_top10_single) \
@@ -668,23 +668,28 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   } else {
     run(nc_idx_fp8_quant_store,grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
     mm(i+"weights_proj",16,4,D,x,wi);
-    const uint32_t stride = pos+M;
+    const uint32_t width = pos+M;
+    const uint32_t parts = M <= MAXM && width > 4096 ? 32 : 4;
+    // Compact only up to half a row, so scores and IDs share one extra row.
+    const uint32_t stride = 2*width + 3 + 257*parts;
     const size_t bytes = score_bytes(m.cap);
     const uint32_t rows = score_rows(m.cap,stride);
     Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",bytes)};
     for (uint32_t first=0; first<M; first+=rows) {
       const uint32_t count = std::min(rows,M-first);
-      NcIndexArgs ia{pos,first,stride,1,count};
+      NcIndexArgs ia{pos,first,stride,width,count,parts};
       const uint32_t keys = pos+first+count;
       if (keys > INDEX_TOPK) {
         if (count <= MAXM)
-          run(nc_idx_scores_small,grid((keys+7)/8,count),256,args,ia,7);
+          run(nc_idx_scores_small,grid((keys+7)/8),256,args,ia,7);
         else {
-          // One FP8 table entry per thread and one output key per SIMD lane.
-          static_assert(32*NC_IDX_SG == 256 && NC_IDX_BK == 32);
+          static_assert(NC_IDX_SG == 4 && NC_IDX_BQ == 16 && NC_IDX_BK == 32);
           run(nc_idx_scores,grid((keys+NC_IDX_BK-1)/NC_IDX_BK,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
               32*NC_IDX_SG,args,ia,7);
         }
+        run(nc_idx_hist,grid(parts,count),256,args,ia,7);
+        run(nc_idx_cut,grid(count),256,args,ia,7);
+        run(nc_idx_compact,grid(parts,count),256,args,ia,7);
       }
       run(nc_idx_score_topk2048,grid(count),count <= MAXM ? 1024 : 256,args,ia,7);
     }

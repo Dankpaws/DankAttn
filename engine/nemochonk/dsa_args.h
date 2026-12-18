@@ -13,15 +13,15 @@ using nc_u32 = uint32_t;
 // Bind buffers in listed order, followed by the indicated constant struct.
 struct NcNormArgs { nc_u32 width; };  // 3072 Q or 128 K (round result to BF16)
 struct NcDsaArgs { nc_u32 p0, fp8; }; // fp8=1 trunk, 0 MTP
-enum { NC_IDX_SG = 8, NC_IDX_BQ = 2 * NC_IDX_SG, NC_IDX_BK = 32 };
+enum { NC_IDX_SG = 4, NC_IDX_BQ = 4 * NC_IDX_SG, NC_IDX_BK = 32 };
 struct NcIndexArgs {
-  nc_u32 p0, first, stride, prescored, rows; // first = local query offset of this slab
+  nc_u32 p0, first, stride, width, rows, parts; // first = local query offset of this slab
 };
 struct NcVitArgs { nc_u32 rows, cols; }; // patch grid
 struct NcLinearArgs { nc_u32 M, N, K; };
 
 #ifndef __METAL_VERSION__
-static_assert(sizeof(NcDsaArgs)==8 && sizeof(NcIndexArgs)==20 && sizeof(NcNormArgs)==4);
+static_assert(sizeof(NcDsaArgs)==8 && sizeof(NcIndexArgs)==24 && sizeof(NcNormArgs)==4);
 static_assert(sizeof(NcVitArgs)==8 && sizeof(NcLinearArgs)==12);
 constexpr unsigned NC_ASPLIT = 16, NC_TOPK = 2048;
 constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
@@ -31,12 +31,12 @@ constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 //   Q [M,4,128], K input [M,128], K cache [cap,128], scales per 128.
 // nc_kv_store_fp8 (M,4)/32: k,v,K,V,Kscale,Vscale,NcDsaArgs
 // nc_kv_store_bf16 M/256: k,v,K,V,NcDsaArgs. K,V [cap,256].
-// nc_idx_score_topk2048 R/(1024 or 256): qi8,ki8,qs,ks,wi,selected,scratch,NcIndexArgs
-//   selected uint32[M,2048] (only first min(pos+1,2048) live), scratch
-//   uint32[R,stride], stride >= p0+first+R. Tile M in slabs of R rows.
-//   With prescored=1 and rows=R, first run nc_idx_scores
-//   (ceil((p0+first+R)/NC_IDX_BK),ceil(R/NC_IDX_BQ))/(32*NC_IDX_SG)
-//   or nc_idx_scores_small (ceil((p0+first+R)/8),R)/256 with identical bindings.
+// Index bindings: qi8,ki8,qs,ks,wi,selected,scratch,NcIndexArgs
+//   selected uint32[M,2048], scratch uint32[R,stride], width >= p0+first+R.
+//   stride = 2*width + 3 + 257*parts (scores, half-width scores and IDs, metadata).
+//   nc_idx_scores (ceil(width/32),ceil(R/16))/128 or nc_idx_scores_small ceil(width/8)/256
+//   nc_idx_hist (parts,R)/256, nc_idx_cut R/256, nc_idx_compact (parts,R)/256
+//   nc_idx_score_topk2048 R/(1024 or 256)
 // nc_dsa_decode (M,8,16)/256 or nc_dsa_prefill M/128:
 //   q,K,V,Kscale,Vscale,selected,dst,NcDsaArgs (dummy scales for BF16).
 //   q and final out [M,16,256]. Decode dst is partials [M,16,16,258].
