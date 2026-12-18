@@ -45,8 +45,9 @@ struct Model::Impl {
     uint32_t pending = 0, mtp_pos = 0;
     bool speculative = false;
   };
+  uint32_t last_logit_row = 0;
   std::vector<Prompt> prompts; // Increasing boundary positions, then empty slots.
-  void copy_prompt(Prompt& prompt, bool restore);
+  void copy_prompt(Prompt& prompt, bool restore, bool with_logits);
   uint32_t layers = 0, M = 0, saved_pos = 0, saved_mtp = 0;
   // Each GDP bank holds ng layers. Every dispatch overwrites its
   // entire destination, so only the initial bank needs clearing.
@@ -98,7 +99,7 @@ struct Model::Impl {
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
   X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_key_store) X(idx_score_topk2048) X(idx_scores) \
-  X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
+  X(idx_hist) X(idx_cut) X(idx_compact) X(idx_scores_small) X(kv_store_bf16) X(kv_store_fp8) X(layernorm_f32) X(moe_combine_rmsnorm) \
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_scores_multi) X(moe_router_scores_five) \
   X(moe_router_top10) X(moe_router_top10_plan) \
   X(moe_router_top10_single) \
@@ -276,7 +277,7 @@ struct Model::Impl {
   std::pair<Buffer,Buffer> finish_moe(const string& p, Buffer x, Buffer mx, Order order);
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
                  bool cache_only=false, const string& route={});
-  void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil);
+  void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil, uint32_t next=VOCAB);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token, const Raw* margin);
 };
@@ -356,11 +357,12 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   const bool fp32 = bits == pack::W8 ? (n == D || n == LATENT || n == VOCAB) :
                     bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
   if (bits == pack::W8) {
-    if (packed != (M > MAXM) || n%(packed ? 64 : 4) || k%128 || w.scales.bytes != elems/32)
+    if (packed != (M > MAXM) || (packed ? n%64 : M != 1 && n%4) || k%128 || w.scales.bytes != elems/32)
       mtl::die("invalid W8 GDP layout");
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
                         M == 5 ? nc_w8_verify_five : nc_w8_verify;
-    const auto groups = packed ? grid(n/64,(M+127)/128) : grid(n/4,M == 5 ? 1 : (M+3)/4);
+    const auto groups = packed ? grid(n/64,(M+127)/128) : M == 1 ? grid((n+7)/8) :
+                        grid(n/4,M == 5 ? 1 : (M+3)/4);
     run(kernel,groups,packed ? 256 : 128,
         {input,w.data,w.scales,y},NcBf16Args{n,k,M,uint32_t(fp32)},4,order);
     return;
@@ -389,6 +391,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     return;
   }
   if (grouped && M == 1) {
+    static_assert(LATENT % 256 == 0 && EXPERT_H % 256 == 0); // Two 128-wide K steps per loop.
     run(down ? nc_mxfp4_moe_single : nc_mxfp4_moe_single_relu_frag,grid(n/32,TOP_K),128,
         {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down,M},5,order);
     return;
@@ -668,23 +671,28 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   } else {
     run(nc_idx_fp8_quant_store,grid(M),32,{qi,norm,q8,kv.index,qs,kv.scale},a,6);
     mm(i+"weights_proj",16,4,D,x,wi);
-    const uint32_t stride = pos+M;
+    const uint32_t width = pos+M;
+    const uint32_t parts = M <= MAXM && width > 4096 ? 32 : 4;
+    // Compact only up to half a row, so scores and IDs share one extra row.
+    const uint32_t stride = 2*width + 3 + 257*parts;
     const size_t bytes = score_bytes(m.cap);
     const uint32_t rows = score_rows(m.cap,stride);
     Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",bytes)};
     for (uint32_t first=0; first<M; first+=rows) {
       const uint32_t count = std::min(rows,M-first);
-      NcIndexArgs ia{pos,first,stride,1,count};
+      NcIndexArgs ia{pos,first,stride,width,count,parts};
       const uint32_t keys = pos+first+count;
       if (keys > INDEX_TOPK) {
         if (count <= MAXM)
-          run(nc_idx_scores_small,grid((keys+7)/8,count),256,args,ia,7);
+          run(nc_idx_scores_small,grid((keys+7)/8),256,args,ia,7);
         else {
-          // One FP8 table entry per thread and one output key per SIMD lane.
-          static_assert(32*NC_IDX_SG == 256 && NC_IDX_BK == 32);
+          static_assert(NC_IDX_SG == 4 && NC_IDX_BQ == 16 && NC_IDX_BK == 32);
           run(nc_idx_scores,grid((keys+NC_IDX_BK-1)/NC_IDX_BK,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
               32*NC_IDX_SG,args,ia,7);
         }
+        run(nc_idx_hist,grid(parts,count),256,args,ia,7);
+        run(nc_idx_cut,grid(count),256,args,ia,7);
+        run(nc_idx_compact,grid(parts,count),256,args,ia,7);
       }
       run(nc_idx_score_topk2048,grid(count),count <= MAXM ? 1024 : 256,args,ia,7);
     }
@@ -711,13 +719,16 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
-void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
+void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next) {
   uint32_t n=uint32_t(ids.size());
   // Only the first forward after save reads and writes different banks.
   static_assert(NC_GDP_PREFIXES == MAX_MTP_DEPTH && NC_GDP_PREFIXES + 1 <= MAXM);
   prefixes = !pf && banks > 2 && read_base != write_base && n <= MAXM ? n-1 : 0;
   auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
   memcpy(tokens.contents,ids.data(),n*4);
+  // Both dispatches read this allocation. Stage the lookahead before begin()
+  // so MTP can bind the shifted view without overwriting in-flight target IDs.
+  if (next != VOCAB) static_cast<uint32_t*>(tokens.contents)[n]=next;
   begin(n);
   flat(nc_embed_repeat,D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
   auto& positions=slot.image_positions;
@@ -813,13 +824,20 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy) {
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (want_logits) mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
+  if (want_logits) {
+    mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
+    last_logit_row = n-1;
+  }
   if (greedy) {
     static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
     static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
     auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
     run(nc_argmax_logits,grid(NC_LOGIT_PARTS,M),256,{m.logits,part});
     run(nc_argmax_logits_final,grid(M),256,{part,greedy});
+  }
+  if (next != VOCAB) {
+    mtp(Raw{tokens,sizeof(uint32_t),ids.size_bytes()},h,m.mtp_pos,true);
+    m.mtp_pos+=n;
   }
   end();
   read_base=write_base;
@@ -1114,7 +1132,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
       fprintf(stderr,"nemochonk GDP prefixes exceed wired budget, using replay\n");
     }
   }
-  const size_t snapshot = state_bytes + conv_bytes + MAXM*D*sizeof(float);
+  const size_t snapshot = state_bytes + conv_bytes + (MAXM*D + VOCAB)*sizeof(float);
   const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
   const size_t slots = prompt_slot_count(total,per_slot);
   total += slots*per_slot;
@@ -1176,7 +1194,7 @@ Model::~Model() { gpu.wait_copies(); }
 // Speculative verification rotates the GDP banks. Copy the active bank
 // out of that rotation, and restore into bank zero. KV/index writes only
 // append past the saved positions, including the shifted draft position.
-void Model::Impl::copy_prompt(Prompt& prompt, bool restore) {
+void Model::Impl::copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
   m.gpu.wait_copies();
   auto* cursor = prompt.data.data();
   auto transfer = [&](Buffer buf, size_t offset, size_t bytes) {
@@ -1191,6 +1209,12 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore) {
   }
   if (prompt.speculative && m.has_mtp)
     transfer(tmp("hidden"),0,prompt.pending*D*sizeof(float));
+  // Sampling can modify the live logits. Keep the raw final row in the slot.
+  if (with_logits) {
+    constexpr size_t bytes = VOCAB*sizeof(float);
+    if (restore) last_logit_row = 0;
+    transfer(m.logits,last_logit_row*bytes,bytes);
+  }
 }
 
 size_t Model::prompt_slots() const { return impl->prompts.size(); }
@@ -1240,24 +1264,24 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
   it->pending = pending;
   it->mtp_pos = mtp_pos;
   it->speculative = speculative;
-  impl->copy_prompt(*it,false);
+  impl->copy_prompt(*it,false,true);
   it->ids.assign(ids.begin(),ids.end());
 }
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   auto& slots = impl->prompts;
   // KV/index rows are shared. Drop every skipped descendant before any new
-  // writes, including an equal-length retry (its logits must be recomputed).
+  // writes. An exact retry also restores the final logits into row zero.
   for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
     auto& p = *it;
     if (p.ids.empty()) continue;
-    if (p.speculative!=speculative || p.ids.size()>=ids.size() ||
+    if (p.speculative!=speculative || p.ids.size()>ids.size() ||
         (speculative && has_mtp && p.mtp_pos+p.pending!=p.ids.size()) ||
         !std::equal(p.ids.begin(),p.ids.end(),ids.begin())) {
       p.ids.clear();
       continue;
     }
-    impl->copy_prompt(p,true);
+    impl->copy_prompt(p,true,p.ids.size()==ids.size());
     impl->read_base=impl->write_base=impl->prefixes=0;
     pos = uint32_t(p.ids.size());
     mtp_pos = p.mtp_pos;
@@ -1266,6 +1290,18 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     return p.pending;
   }
   return 0;
+}
+
+Rows Model::restored_greedy() {
+  // Match nc_argmax_logits even for ties, signed zeros and NaNs.
+  NcWinner best{0,UINT32_MAX};
+  const float* scores = row(0);
+  for (uint32_t i=0; i<VOCAB; ++i)
+    best = nc_best(best,nc_candidate(std::bit_cast<uint32_t>(scores[i]),i));
+  auto tokens = impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t));
+  auto* out = static_cast<uint32_t*>(tokens.contents);
+  out[0] = best.token;
+  return Rows(out,1);
 }
 
 void Model::reset() {
@@ -1391,6 +1427,12 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
     auto first=(const uint32_t*)tokens.contents;
     return Tokens(first,first+depth);
   }
+}
+
+void Model::step_prefill_with_mtp(Rows ids, uint32_t next) {
+  validate(ids,cap-pos,PFM);
+  if (!has_mtp || mtp_pos!=pos || next>=VOCAB) mtl::die("invalid MTP prefill");
+  @autoreleasepool { impl->forward(ids,false,true,nullptr,next); }
 }
 
 string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,

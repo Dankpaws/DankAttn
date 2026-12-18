@@ -15,7 +15,10 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
 
   bool constrained = q.flags & 64u, thinking = q.flags & 4u;
   bool spec = (q.flags & 1u) && (!constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
-  Decoder dec(m, spec, false, q.imgs.empty() ? Rows(q.ids) : Rows{});
+  // Flag 128 requests token logprobs even when top_logprobs is zero.
+  const bool gpu_greedy = q.temp <= 0.0f && !constrained && !(q.flags & 128u) &&
+      q.rep_pen == 1.0f && q.pres_pen == 0.0f && q.freq_pen == 0.0f && q.logit_bias.empty();
+  Decoder dec(m, spec, gpu_greedy, q.imgs.empty() ? Rows(q.ids) : Rows{});
   const uint32_t reused = m.pos;
   bad = m.images(q.ids, q.imgs, &q.cancel);
   if (!bad.empty()) return error(bad);
@@ -26,6 +29,11 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   uint32_t max_new = std::min(q.max_new, m.cap - uint32_t(q.ids.size()));
   Tokens mask;
   auto sample = [&](uint32_t r, uint32_t pos) {
+    if (gpu_greedy) {
+      const auto winner = dec.winners[r];
+      // nc_candidate ranks a leading NaN first, while sample_row_exact skips it.
+      if (winner != 0 || !std::isnan(m.row(r)[0])) return winner;
+    }
     float lp;
     std::vector<std::pair<uint32_t, float>> tops;
     auto t = sched::sample_row_exact(q, sampler, m.C, m.logits, size_t(r)*VOCAB*4, VOCAB,
@@ -34,14 +42,14 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
       proto::send_logprob(q.rid, t, lp, tops);
     return t;
   };
-  auto emit = [&](uint32_t t) {
+  auto emit = [&](uint32_t t, bool flush_now = true) {
     if (q.cancel || sched::is_stop_token(EOS, q, t)) return true;
     if (q.flags & 256u) q.seen_counts[t]++;
     if (thinking) {
       if (t == (q.think_end ? q.think_end : THINK_END)) thinking = false;
       else ++thoughts;
     }
-    proto::put(q.rid, t, true);
+    proto::put(q.rid, t, flush_now);
     return ++count >= max_new;
   };
 
@@ -69,7 +77,12 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
       auto room = max_new - count - 1;
       if (thinking && thoughts < q.budget) room = std::min(room, q.budget - thoughts - 1);
       auto before = [&](uint32_t r) { return !r || control(); };
-      if (dec.round(anchor, room, sample, emit, &q.cancel, before, mask) || closed) break;
+      // Grammar controls depend on immediate delivery of each token.
+      const bool batch = dec.speculate && !constrained && !(q.flags & 128u);
+      const auto prior = count;
+      auto emit_round = [&](uint32_t t) { return emit(t, !batch); };
+      auto flush = [&] { if (batch && count != prior) fflush(stdout); };
+      if (dec.round(anchor, room, sample, emit_round, &q.cancel, before, mask, flush) || closed) break;
       if (invalid) return error(jump ? "invalid jump token" : "invalid mask");
       if (!jump) continue;
       have_anchor = false; // interrupted round already committed its input

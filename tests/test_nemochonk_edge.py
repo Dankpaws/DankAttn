@@ -281,13 +281,103 @@ class Edges(unittest.IsolatedAsyncioTestCase):
         ds = [ch["delta"] for ch in choices]
         self.assertEqual("".join(d.get("reasoning_content", "") for d in ds), "why😃")
         self.assertEqual("".join(d.get("content", "") for d in ds), "x")
-        self.assertEqual(next(d["tool_calls"][0]["function"] for d in ds if "tool_calls" in d),
-                         dict(name="weather", arguments="{}"))
+        parts = [call["function"] for d in ds for call in d.get("tool_calls", [])]
+        self.assertEqual(parts, [dict(name="weather", arguments=""), dict(arguments="{"), dict(arguments="}")])
         self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
         self.engine.tokens = self.ids("abcSTOPtail")
         r = await c.post(CHAT, json=dict(messages=[USER], stop="STOP"))
         self.assertEqual(r.json()["choices"][0]["message"]["content"], "abc")
         self.assertEqual(self.engine.cancelled, [7])
+
+    def test_tool_stream_boundaries(self):
+        start, args = chat.Reply.START, chat.Reply.ARGS
+        raw = json.dumps({"nested": [{"text": '  } " \\ 😃 [ARGS][TOOL_CALLS]  '}]}, ensure_ascii=False)
+        text = start + "  weather \n" + args + " \t" + raw + " \n" + start + "next" + args + "{}"
+        reply = chat.Reply(self.tok, True)
+        reply.content = text
+        expected = [c["function"] for c in reply.parse()[1]]
+        for chunks in [list(text)] + [[text[:i], text[i:]] for i in range(len(text) + 1)]:
+            parser = chat.TekkenStreamToolParser()
+            calls, ids = [], set()
+            for chunk in chunks:
+                for delta in parser.feed(chunk):
+                    fn = delta["function"]
+                    if "name" in fn:
+                        self.assertEqual(delta["index"], len(calls))
+                        self.assertEqual(delta["type"], "function")
+                        self.assertRegex(delta["id"], r"^[a-f0-9]{9}$")
+                        self.assertNotIn(delta["id"], ids)
+                        ids.add(delta["id"])
+                        self.assertEqual(fn["arguments"], "")
+                        calls.append(fn.copy())
+                    else:
+                        self.assertEqual(set(delta), {"index", "function"})
+                        self.assertEqual(delta["index"], len(calls) - 1)
+                        self.assertEqual(set(fn), {"arguments"})
+                        calls[-1]["arguments"] += fn["arguments"]
+            self.assertEqual(parser.finish(), [])
+            self.assertEqual(parser.closed_calls, 2)
+            self.assertEqual(calls, expected)
+
+    def test_tool_stream_timing(self):
+        parser = chat.TekkenStreamToolParser()
+        self.assertEqual(parser.feed(chat.Reply.START + "wea"), [])
+        self.assertEqual(parser.feed("ther" + chat.Reply.ARGS[:-1]), [])
+        header, = parser.feed(chat.Reply.ARGS[-1])
+        self.assertEqual(header["function"], dict(name="weather", arguments=""))
+        for part in ('{', '"x":', '42', '}'):
+            self.assertEqual(parser.feed(part), [dict(index=0, function=dict(arguments=part))])
+        self.assertEqual(parser.feed(chat.Reply.START), [])
+        self.assertEqual(parser.closed_calls, 1)
+
+    def test_tool_stream_invalid(self):
+        start, args = chat.Reply.START, chat.Reply.ARGS
+        for block in ("", "name", " " + args + "{}", "x" + args, "x" + args + "[]",
+                      "x" + args + "{", "x" + args + "{}" + args, "x" + args + '{"v":NaN}',
+                      "x" + args + "{}" + start + "bad", "x" + args + "{" + start):
+            parser = chat.TekkenStreamToolParser()
+            parser.feed(start + block)
+            with self.assertRaises(ToolCallError):
+                parser.finish()
+
+    async def test_tool_sse_parity(self):
+        c = self.client(cap=1024)
+        c.headers["Authorization"] = "Bearer secret"
+        raw = json.dumps({"city": '東京😃 " [TOOL_CALLS] [ARGS]'}, ensure_ascii=False)
+        self.engine.tokens = [*self.ids("[TOOL_CALLS]"), 9, *self.ids(" weather "), 32,
+                              *self.ids(raw), 9, *self.ids("weather"), 32, *self.ids("{}")]
+        # A partial stop candidate must be released both at the next control and at EOS.
+        body = dict(messages=[USER], tools=TOOLS, stop="}!")
+        msg = (await c.post(CHAT, json=body)).json()["choices"][0]["message"]
+        r = await c.post(CHAT, json=dict(body, stream=True))
+        choices = [json.loads(e[6:])["choices"][0] for e in r.text.strip().split("\n\n")[:-1]]
+        self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+        self.assertEqual("".join(ch["delta"].get("content", "") for ch in choices), msg["content"])
+        calls = [d for ch in choices for d in ch["delta"].get("tool_calls", [])]
+        for i, call in enumerate(msg["tool_calls"]):
+            parts = [d["function"] for d in calls if d["index"] == i]
+            self.assertEqual(parts[0]["name"], call["function"]["name"])
+            self.assertEqual("".join(p["arguments"] for p in parts), call["function"]["arguments"])
+        self.assertEqual(len(msg["tool_calls"]), 2)
+
+    async def test_tool_sse_truncation(self):
+        c = self.client()
+        c.headers["Authorization"] = "Bearer secret"
+        self.engine.tokens = [9, *self.ids("weather"), 32, *self.ids("{}"), 9, *self.ids("weather"),
+                              32, *self.ids('{"x":"STOPtail"}')]
+        for options, reason in [(dict(stop="STOP"), "stop"),
+                                (dict(max_tokens=len(self.engine.tokens) - 2), "length")]:
+            body = dict(messages=[USER], tools=TOOLS, **options)
+            choice = (await c.post(CHAT, json=body)).json()["choices"][0]
+            self.assertNotIn("tool_calls", choice["message"])
+            r = await c.post(CHAT, json=dict(body, stream=True))
+            self.assertTrue(r.text.endswith("data: [DONE]\n\n"))
+            events = [json.loads(e[6:]) for e in r.text.strip().split("\n\n")[:-1]]
+            self.assertEqual(events[-1]["choices"][0]["finish_reason"], reason)
+            if reason == "stop":
+                parts = [d["function"]["arguments"] for e in events
+                         for d in e["choices"][0]["delta"].get("tool_calls", []) if d["index"] == 1]
+                self.assertEqual("".join(parts), '{"x":"')
 
     async def test_malformed_tool_http(self):
         c = self.client()

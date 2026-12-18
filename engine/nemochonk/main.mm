@@ -160,14 +160,31 @@ static int resume_check(Model& m) {
       turn.logits.assign(m.row(0),m.row(turn.suffix.size()));
       turn.drafts = ref.catch_up(1234,3);
     }
-    Decoder trial(m,spec);
-    trial.feed(prefix);
+    Decoder trial(m,spec,true);
+    const auto last = trial.feed(prefix);
+    const auto winner = trial.winners[last];
+    const auto pending = trial.pending;
+    const auto shifted = m.mtp_pos;
+    std::vector<float> final_logits(m.row(last),m.row(last+1));
     m.save_prompt(prefix,trial.pending,spec);
     // Force partial commits and overwrite scratch, GDP and both KV tails.
     uint32_t anchor = 55555;
     for (int i=0; i<6; ++i)
       trial.round(anchor,4,[&](uint32_t,uint32_t){ return 55556u+i; },
                   [](uint32_t){ return false; });
+    // Retry after decode, then retry the re-saved boundary in greedy mode.
+    // The extension below must still consume every pending hidden row.
+    for (bool greedy : {false,true}) {
+      Decoder retry(m,spec,greedy,prefix);
+      if (m.pos!=n || retry.history!=prompts.front() || retry.pending!=pending ||
+          m.mtp_pos!=shifted) mtl::die("wrong exact resume state");
+      auto row = retry.feed(prefix.subspan(m.pos));
+      if (row || memcmp(final_logits.data(),m.row(0),VOCAB*sizeof(float)))
+        mtl::die("exact resume logit mismatch");
+      if (greedy && (retry.winners.size()!=1 || retry.winners[0]!=winner))
+        mtl::die("exact resume greedy mismatch");
+      m.save_prompt(prefix,retry.pending,spec);
+    }
     for (size_t i=0; i<turns.size(); ++i) {
       auto& turn = turns[i];
       auto& next = prompts[i+1];

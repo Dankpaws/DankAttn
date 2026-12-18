@@ -171,6 +171,39 @@ static void test_legacy_controls() {
   std::fclose(f);
 }
 
+static void test_dense_masks() {
+  const Words expected{0, 7, 8, 31, 32, 63, 64};
+  FILE* f = input({0x424D504Fu, 7, 3, 0x80000181u, 0x80000001u, 1,
+                   MAGIC_MASK, 8, 7, 0, 7, 8, 31, 32, 63, 64,
+                   MAGIC_MASK, 9, 0, MAGIC_FF, 10, 1, 32});
+  Request q;
+  uint32_t rid = 0;
+  Words ids, words;
+  auto next = [&] { return read_packet(q, rid, {}, f, &ids, nullptr, nullptr, &words); };
+  assert(next() == PacketKind::Mask && rid == 7 && ids == expected);
+  PackedMask packed{&ids, words};
+  Words dst(4, UINT32_MAX), sparse(4);
+  // The first draft checks operate on the expanded ID vector.
+  for (uint32_t t = 0; t < 96; ++t)
+    assert((std::find(ids.begin(), ids.end(), t) != ids.end()) == bool(words[t / 32] & (1u << (t % 32))));
+  assert(!packed.upload(&expected, dst.data(), dst.size()));  // unrelated speculative row
+  assert(packed.upload(&ids, dst.data(), dst.size()));
+  assert(next() == PacketKind::Mask && rid == 8 && words.empty() && ids == expected);
+  for (auto t : ids) sparse[t / 32] |= 1u << (t % 32);
+  assert(dst == sparse);
+  assert(next() == PacketKind::Mask && rid == 9 && ids.empty() && words.empty());
+  assert(next() == PacketKind::FastForward && rid == 10 && ids == Words{32});
+  assert(next() == PacketKind::Eof);
+  std::fclose(f);
+
+  Words full(8192, UINT32_MAX);
+  full.insert(full.begin(), {MAGIC_MASK_BITS, 11, 8192});
+  f = input(full);
+  assert(next() == PacketKind::Mask && rid == 11 && words.size() == 8192);
+  assert(ids.size() == 262144 && ids.front() == 0 && ids.back() == 262143);
+  std::fclose(f);
+}
+
 static void test_invalid_packets() {
   auto reject = [](const Words& packet, size_t truncate_bytes = 0) {
     FILE* f = input(packet, truncate_bytes);
@@ -180,6 +213,10 @@ static void test_invalid_packets() {
     assert(read_packet(q, rid, {}, f, nullptr, nullptr, &c) == PacketKind::Eof);
     std::fclose(f);
   };
+  reject({MAGIC_MASK_BITS, 1, 0});
+  reject({MAGIC_MASK_BITS, 1, 1, 0});
+  reject({MAGIC_MASK_BITS, 1, MAX_MASK_IDS / 32u + 1});
+  reject({MAGIC_MASK_BITS, 1, 2, 1, 2}, 1);
   auto reject_ext = [&](const Words& ext) {
     Words packet = opus(0x4000u);
     packet.insert(packet.end(), ext.begin(), ext.end());
@@ -257,6 +294,7 @@ int main() {
   test_opus();
   test_opbm();
   test_legacy_controls();
+  test_dense_masks();
   test_invalid_packets();
   test_responses();
   std::puts("Thousand Minds protocol tests passed");

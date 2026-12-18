@@ -12,6 +12,8 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <thread>
+#include <unistd.h>
 
 namespace mtl { [[noreturn]] void die(const char*) { std::abort(); } }
 
@@ -34,11 +36,16 @@ struct Inbox {
   }
   uint32_t generated = 0, accepted = 0, reused = 0;
 };
-bool is_stop_token(uint32_t eos, Req&, uint32_t t) { return t == eos; }
+bool is_stop_token(uint32_t eos, Req& q, uint32_t t) {
+  return t == eos || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end();
+}
 std::vector<uint32_t> samples, sampled;
+std::vector<off_t> visible_bytes;
 uint32_t sample_row_exact(Req& q, GpuSampler&, int, int, size_t offset, uint32_t vocab,
                           std::vector<uint32_t>* mask, float, uint32_t pos, float& lp, auto&, int*) {
   assert(!q.cancel && offset < size_t(nemochonk::MAXM)*vocab*4);
+  if (!visible_bytes.empty())
+    assert(lseek(STDOUT_FILENO,0,SEEK_CUR)==visible_bytes.at(pos-q.ids.size()));
   lp=0;
   auto t=samples.at(pos - q.ids.size());
   if (mask) {
@@ -81,6 +88,7 @@ struct Model {
   Tokens hidden_ids, shifted;
   struct Prompt {
     Tokens ids, data;
+    std::vector<float> logits;
     uint32_t pending=0, mtp_pos=0;
     bool speculative=false;
   };
@@ -89,7 +97,14 @@ struct Model {
   void discard_prompt();
   void save_prompt(Rows, uint32_t, bool);
   uint32_t resume_prompt(Rows, bool);
-  void copy_prompt(Prompt& prompt, bool restore) {
+  Rows restored_greedy();
+  void copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
+    if (with_logits) {
+      if (restore) {
+        last_logit_row=0;
+        std::copy(prompt.logits.begin(),prompt.logits.end(),scores.begin());
+      } else prompt.logits.assign(row(last_logit_row),row(last_logit_row+1));
+    }
     // Stand in for GPU hidden rows and the visible part of the draft cache.
     if (restore) {
       hidden_ids=prompt.data;
@@ -110,17 +125,27 @@ struct Model {
   // A rolling prefix hash stands in for shared target KV in resume_check.
   Tokens hashes;
   std::vector<float> scores;
-  const float* row(size_t r) const { return scores.data()+r; }
+  size_t last_logit_row=0, forwards=0;
+  const float* row(size_t r) const { return scores.data()+r*VOCAB; }
   void step(Rows ids, bool logits=true, bool prefill=false) {
+    ++forwards;
     assert(!ids.empty() && ids.size() <= (logits ? MAXM : PFM));
     assert(pos+ids.size() <= cap);
     prefixes=!prefill && banks>2 && read_base!=write_base && ids.size()<=NC_GDP_PREFIXES+1
              ? uint32_t(ids.size()-1) : 0;
+    if (logits && !prompts.empty()) {
+      scores.resize(MAXM*VOCAB);
+      last_logit_row=ids.size()-1;
+    }
     if (!hashes.empty()) {
-      scores.resize(ids.size());
       for (size_t i=0; i<ids.size(); ++i) {
         hashes[pos+i+1]=hashes[pos+i]*31+ids[i];
-        scores[i]=std::bit_cast<float>(hashes[pos+i+1]);
+        if (logits) {
+          auto* out=scores.data()+i*VOCAB;
+          std::fill_n(out,VOCAB,0.f);
+          out[ids[i]+1]=1.f;
+          out[VOCAB-1]=std::bit_cast<float>(0x3e000000u | (hashes[pos+i+1]&0x7fffffu));
+        }
       }
     }
     hidden_ids.assign(ids.begin(),ids.end());
@@ -129,10 +154,21 @@ struct Model {
     pos+=ids.size();
     if (cancel && prefill==cancel_prefill) *cancel=true;
   }
+  void step_prefill_with_mtp(Rows, uint32_t);
+  void forward(Rows ids, bool logits, bool prefill, std::nullptr_t, uint32_t lookahead) {
+    assert(prefill && !logits);
+    step(ids,logits,prefill);
+    std::copy(ids.begin()+1,ids.end(),input);
+    input[ids.size()-1]=lookahead;
+    begin(ids.size());
+    mtp({input},{&hidden},mtp_pos,true);
+    mtp_pos+=M;
+    M=0; // Shares the target completion, no standalone draft wait.
+  }
   uint32_t winners[MAXM];
   Rows step_greedy(Rows ids, bool prefill=false) {
     step(ids,true,prefill);
-    for (size_t i=0; i<ids.size(); ++i) winners[i]=ids[i]+1;
+    for (size_t i=0; i<ids.size(); ++i) winners[i]=(ids[i]+1)%VOCAB;
     return Rows(winners,ids.size());
   }
   Tokens draft_multi(Rows ids, uint32_t depth, float margin=0);
@@ -149,6 +185,7 @@ struct Model {
   uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
   bool chain=false, cache_pass=false;
   Buffer tmp(std::string_view key, size_t bytes=0) {
+    if (key=="greedy_tokens") return {winners};
     if (key=="ids") return {input};
     if (key=="hidden") return {&hidden};
     if (key=="draft_hidden") return {&draft_hidden};
@@ -381,7 +418,8 @@ static void test_margin() {
   setenv("DANKATTN_NC_FOURTH_MARGIN","2.5",1);
   assert(Decoder(probe,true).fourth_margin==2.5f);
   unsetenv("DANKATTN_NC_FOURTH_MARGIN");
-  assert(Decoder(probe,true).fourth_margin==3);
+  assert(Decoder(probe,true).fourth_margin==0);
+  setenv("DANKATTN_NC_FOURTH_MARGIN","3",1);
   for (int weak : {-1,0,1,2,3}) {
     Model m;
     m.chain=true;
@@ -411,6 +449,7 @@ static void test_margin() {
 }
 
 static void test_gate_drift() {
+  setenv("DANKATTN_NC_FOURTH_MARGIN","3",1);
   // The same target stream must survive a near-threshold decision either
   // way, including when the fourth draft is wrong and needs rollback.
   for (bool extend : {false,true}) for (bool miss : {false,true}) {
@@ -419,7 +458,7 @@ static void test_gate_drift() {
     m.gaps[1]=extend ? 3.f : std::nextafter(3.f,0.f);
     Decoder dec(m,true);
     dec.policy.enabled=true;
-    dec.policy.depth=3;
+    dec.policy.depth=4;
     dec.feed(Tokens{10,20,30});
     uint32_t anchor=40;
     Tokens target{41,42,43,miss ? 99u : 44u,45,46}, output;
@@ -432,7 +471,7 @@ static void test_gate_drift() {
     bool hit=extend && !miss;
     assert(dec.gate_trials==1 && dec.gate_drafts==extend && dec.gate_accepted==hit);
     assert(dec.accepted==3u+hit && dec.proposed==3u+extend);
-    assert(dec.policy.overall[3].n==1 && dec.policy.fourth_yield==double(hit));
+    assert(!dec.policy.overall[3].n && dec.policy.overall[4].n==1 && dec.policy.fourth_yield==double(hit));
     assert(dec.policy.conditional[2]==1 && !dec.policy.reached[3]);
     assert(m.pos==3+output.size() && dec.pending==output.size());
     for (size_t i=output.size();i<target.size();++i)
@@ -440,19 +479,19 @@ static void test_gate_drift() {
     assert(output==target && dec.gate_trials==1 && m.mtp_pos+1==m.pos);
   }
 
+  unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+
   // One miss after 16 successes drops conditional acceptance by 1/16.
-  // At these costs that crosses the 5% threshold for switching to two.
+  // At these costs that crosses the 2% threshold for switching to two.
   DepthPolicy p;
   p.depth=3;
   p.observe(100,1,2,2,3.);
-  for (int i=0;i<16;++i) p.observe(100,1,3,3,4.15);
+  for (int i=0;i<16;++i) p.observe(100,1,3,3,4.04);
   p.turns=9;
-  assert(p.rate(2,1)<1.05*p.rate(3,1));
-  p.observe(100,1,3,2,4.15);
+  assert(p.rate(2,1)<1.02*p.rate(3,1));
+  p.observe(100,1,3,2,4.04);
   assert(p.conditional[2]==15./16 && p.streak==1 && p.depth==3);
-  p.observe(100,1,3,3,4.15);
-  assert(p.depth==3 && p.streak==2);
-  p.observe(100,1,3,3,4.15);
+  p.observe(100,1,3,3,4.04);
   assert(p.depth==2 && !p.streak && !p.cooldown);
 }
 
@@ -507,9 +546,21 @@ static void test_prefix() {
 static void test_policy() {
   DepthPolicy gated;
   gated.observe(100,1,4,4,5.);
-  assert(gated.rate(3,1)==1. && gated.overall[3].n==1 && !gated.overall[4].n);
+  assert(gated.rate(4,1)==1. && !gated.overall[3].n && gated.overall[4].n==1);
   gated.observe(100,1,3,3,4.);
+  gated.observe(100,1,4,3,7.);
   assert(gated.fourth_yield==0.5 && gated.rate(3,1)==1.);
+  assert(gated.rate(4,1)==4.5/6. && gated.overall[3].n==1);
+  // Adaptive gating competes on its own measured yield and cost.
+  for (bool hit : {false,true}) {
+    DepthPolicy adaptive;
+    adaptive.gate_enabled=true;
+    for (int i=0;i<16;++i) {
+      auto d=adaptive.choose(100,1);
+      adaptive.observe(100,1,d,hit ? d : std::min(d,3u),d==4 ? 4.5 : 4.);
+    }
+    assert(adaptive.overall[4].n && adaptive.depth==(hit ? 4u : 3u));
+  }
   DepthPolicy p;
   p.enabled=true;
   p.depth=2;
@@ -532,15 +583,20 @@ static void test_policy() {
   }
   assert(cooled && resumed);
 
-  // Constant per-round cost and perfect acceptance should promote depth 3.
-  DepthPolicy fast;
-  fast.enabled=true;
-  for (int i=0;i<32;++i) {
-    auto d=fast.choose(100,1);
-    fast.observe(100,1,d,d,1.);
-    if (i<8) assert(fast.depth==2);
+  // On a short high-acceptance run only probe depth two twice.
+  // When the third draft consistently fails, downshift promptly.
+  for (bool high : {false,true}) {
+    DepthPolicy fast;
+    unsigned probes=0;
+    for (int i=0;i<32;++i) {
+      auto d=fast.choose(100,1);
+      assert(d==2 || d==3);
+      probes+=d==2;
+      fast.observe(100,1,d,high ? d : 2,d==2 ? 3. : 3.85);
+      if (i>=4) assert(fast.depth==(high ? 3u : 2u));
+    }
+    assert(high ? probes==2 : probes>=24);
   }
-  assert(fast.depth==3);
 
   setenv("DANKATTN_NC_ADAPTIVE","1",1);
   Model m;
@@ -549,7 +605,7 @@ static void test_policy() {
   assert(!fixed.policy.enabled && fixed.mtp_depth==4);
   unsetenv("DANKATTN_MTP_DEPTH");
   Decoder dec(m,true);
-  assert(dec.policy.enabled && dec.policy.depth==2);
+  assert(dec.policy.enabled && dec.policy.depth==3);
   dec.feed(Tokens{60,61});
   dec.policy.cooldown=2;
   uint32_t anchor=62;
@@ -583,6 +639,30 @@ static void test_policy() {
   auto more=[](uint32_t){ return false; };
   assert(!clipped.round(anchor,1,reject,more));
   assert(clipped.proposed==1 && !clipped.policy.reached[0] && !clipped.policy.overall[1].n);
+
+  // Control latency belongs to the policy, outside GPU diagnostics.
+  Decoder timed(m,true);
+  timed.feed(Tokens{60,61});
+  auto wait=[](uint32_t) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return true;
+  };
+  assert(!timed.round(anchor,4,reject,more,nullptr,wait));
+  assert(timed.policy.overall[3].ms >= timed.draft_ms+timed.verify_ms+timed.replay_ms+4.);
+
+  // A singleton can be proposed directly without training MTP or AR.
+  Decoder masked(m,true);
+  masked.feed(Tokens{60,61});
+  assert(!masked.round(anchor,4,reject,more,nullptr,Decoder::AlwaysSample{},Tokens{99}));
+  assert(m.cache_pass && masked.accepted==1 && masked.pending==2);
+  assert(!masked.policy.turns && !masked.policy.mtp_rounds && !masked.policy.ar_rounds);
+
+  // A wider mask still rejects an illegal first draft before verification.
+  Decoder blocked(m,true);
+  blocked.feed(Tokens{60,61});
+  assert(!blocked.round(anchor,4,reject,more,nullptr,Decoder::AlwaysSample{},Tokens{98,99}));
+  assert(!blocked.accepted && blocked.pending==1 && m.hidden_ids.size()==1);
+  assert(blocked.policy.reached[0]==1 && !blocked.policy.reached[1]);
 
   // Cancellation while waiting for the next grammar control must not
   // sample the row or replay a partial round, even with just two banks.
@@ -708,7 +788,7 @@ static void test_resume() {
       q.ids.assign(PFM+MAXM,100);
       const uint32_t root=q.ids.size();
       run(0);
-      run(0); // identical root needs fresh logits
+      run(root); // exact retry after generation
       for (uint32_t i=0; i<5; ++i) {
         q.ids.push_back(101+i);
         run(root+i);
@@ -718,7 +798,7 @@ static void test_resume() {
         for (size_t k=0; k<recent; ++k) expected.push_back(root+i+2-recent+k);
         assert(boundaries()==expected);
       }
-      run(slots==1 ? 0 : slots==2 ? root : root+4); // retry from ancestor
+      run(root+5); // exact retry after eviction
       q.ids.resize(root+1);
       q.ids.back()=200;
       run(slots==1 ? 0 : root);
@@ -729,13 +809,33 @@ static void test_resume() {
       run(0);
       assert(boundaries()==Tokens{root+2});
       q.flags=!spec;
+      run(0); // identical tokens with incompatible speculative state
       q.ids.push_back(103);
-      run(0);
-      assert(boundaries()==Tokens{root+3});
+      run(root+2);
+      assert(boundaries()==(slots==1 ? Tokens{root+3} : Tokens{root+2,root+3}));
       m.discard_prompt();
     }
   }
   m.prompts.resize(3);
+  // A one-token response needs no forwards on retry, even with new sampling
+  // parameters and a live row overwritten by the previous request.
+  q.ids.assign(8128,100);
+  q.flags=1;
+  q.max_new=1;
+  run(0);
+  auto forwards=m.forwards;
+  auto raw=m.prompts.front().logits;
+  std::fill_n(m.scores.begin(),VOCAB,-1.f);
+  q.flags|=256;
+  q.temp=.8f;
+  q.top_p=.9f;
+  q.seed=42;
+  q.freq_pen=.2f;
+  run(8128);
+  assert(m.forwards==forwards && q.seen_counts.at(60)==1);
+  assert(!memcmp(raw.data(),m.row(0),VOCAB*sizeof(float)));
+  m.discard_prompt();
+  q.max_new=5;
   q.flags=1;
   q.ids={50,51};
   Decoder initial(m,true);
@@ -779,6 +879,127 @@ static void test_resume() {
   assert(boundaries().empty());
 }
 
+static void test_prefill_mtp() {
+  for (auto size : {MAXM, MAXM+1, PFM, PFM+1, 4*PFM, 50*PFM}) {
+    Tokens prompt(size);
+    for (uint32_t i=0;i<size;++i) prompt[i]=10+i;
+    Model m;
+    Decoder dec(m,true);
+    auto row=dec.feed(prompt);
+    assert(m.pos==size && m.mtp_pos+dec.pending==size && row+1==dec.pending);
+    assert(dec.pending<=MAXM && m.waits==0);
+    if (size>=PFM && size%PFM==0) assert(m.forwards==size/PFM+1);
+    assert(m.shifted==Tokens(prompt.begin()+1,prompt.begin()+1+m.mtp_pos));
+    dec.catch_up(42,0);
+    assert(m.waits==1 && m.mtp_pos==size && !dec.pending);
+    assert(m.shifted.back()==42 && std::equal(prompt.begin()+1,prompt.end(),m.shifted.begin()));
+  }
+  Model m;
+  std::atomic<bool> cancel=false;
+  m.cancel=&cancel;
+  m.cancel_prefill=true;
+  Decoder dec(m,true);
+  dec.feed(Tokens(3*PFM,55),&cancel);
+  assert(cancel && m.forwards==1 && m.pos==PFM && m.mtp_pos==PFM && !dec.pending);
+}
+
+static void test_round_flush() {
+  using namespace dankattn;
+  // Inspect the underlying file offset without flushing stdio between samples.
+  fflush(stdout);
+  int saved=dup(STDOUT_FILENO);
+  assert(saved>=0);
+  for (bool constrained : {false,true}) {
+    FILE* out=tmpfile();
+    assert(out && dup2(fileno(out),STDOUT_FILENO)>=0);
+    Model m;
+    sched::Inbox in;
+    GpuSampler sampler;
+    sched::Req q;
+    q.flags=1|(constrained ? 64 : 0);
+    q.temp=1;
+    q.ids={50};
+    q.max_new=8;
+    sched::samples={60,100,100,100,101,100,EOS};
+    sched::visible_bytes={0,8,8,8,8,40,40};
+    if (constrained) {
+      setenv("DANKATTN_NC_CONSTRAINED","1",1);
+      for (size_t i=0;i<sched::samples.size();++i) {
+        in.controls.push_back({false,{sched::samples[i]}});
+        sched::visible_bytes[i]=8*i;
+      }
+    }
+    request(m,in,q,sampler);
+    assert(in.generated==6 && lseek(STDOUT_FILENO,0,SEEK_CUR)==48);
+    sched::visible_bytes.clear();
+    fclose(out);
+  }
+  unsetenv("DANKATTN_NC_CONSTRAINED");
+  assert(dup2(saved,STDOUT_FILENO)>=0);
+  close(saved);
+}
+
+static void test_serve_greedy() {
+  using namespace dankattn;
+  for (bool spec : {false,true}) {
+    Model m;
+    sched::Inbox in;
+    GpuSampler sampler;
+    sched::Req q;
+    q.flags=spec;
+    q.max_new=8;
+    sched::samples.clear(); // Any call to sample_row_exact would throw.
+    for (auto n : {1u,MAXM,MAXM+1,PFM+MAXM}) {
+      q.ids.assign(n,50);
+      q.ids.back()=98;
+      q.stops={102};
+      request(m,in,q,sampler);
+      assert(in.generated==3 && m.pos==n+3);
+      assert(in.accepted==unsigned(spec)); // Draft 100 accepted, then 101 rejected.
+    }
+    q.ids={0};
+    request(m,in,q,sampler);
+    assert(in.generated==1 && m.pos==2); // 1 followed by EOS
+
+    q.ids={98};
+    q.flags|=4;
+    q.budget=2;
+    q.force={THINK_END,60};
+    q.stops={62};
+    request(m,in,q,sampler);
+    assert(in.generated==5 && m.pos==6); // 99, 100, THINK_END, 60, 61
+    q.flags=spec;
+    m.cancel=&q.cancel;
+    for (bool prefill : {true,false}) {
+      m.cancel_prefill=prefill;
+      q.cancel=false;
+      request(m,in,q,sampler);
+      assert(q.cancel && in.generated==unsigned(!prefill));
+    }
+  }
+
+  Model m;
+  sched::Inbox in;
+  GpuSampler sampler;
+  sched::samples={EOS};
+  auto fallback=[&](auto configure) {
+    sched::Req q;
+    q.ids={50};
+    q.max_new=1;
+    configure(q);
+    request(m,in,q,sampler);
+    assert(in.generated==0);
+  };
+  fallback([](auto& q){ q.temp=.5f; });
+  fallback([](auto& q){ q.flags=128; });
+  fallback([](auto& q){ q.flags=256; q.rep_pen=1.1f; });
+  fallback([](auto& q){ q.flags=256; q.pres_pen=.1f; });
+  fallback([](auto& q){ q.flags=256; q.freq_pen=.1f; });
+  fallback([](auto& q){ q.flags=256; q.logit_bias={{51,-1.f}}; });
+  m.scores={std::numeric_limits<float>::quiet_NaN()};
+  fallback([](auto& q){ q.ids={VOCAB-1}; }); // GPU winner zero with a leading NaN
+}
+
 static void test_controls() {
   using namespace dankattn;
   for (bool spec : {false,true}) {
@@ -797,10 +1018,13 @@ static void test_controls() {
     sched::samples={60,100,0,0,63,64,65};
     sched::sampled.clear();
     request(m,in,q,sampler);
-    assert(in.generated==7 && in.accepted==unsigned(spec) && in.consumed==in.controls.size());
+    assert(in.generated==7 && in.accepted==(spec ? 2u : 0u) && in.consumed==in.controls.size());
     assert(sched::sampled==Tokens({2,3,6,7,8}));
     assert(q.seen_counts.size()==7 && q.seen_counts.at(100)==1 && m.pos==8);
-    if (spec) assert(m.shifted==Tokens({51,60,100,61,62,63,64}));
+    if (spec) {
+      assert(m.shifted==Tokens({51,60,100,61,62,63}));
+      assert(m.hidden_ids==Tokens({63,64}));
+    }
     else assert(m.shifted.empty());
   }
   unsetenv("DANKATTN_NC_CONSTRAINED");
@@ -818,6 +1042,9 @@ int main() {
   nemochonk::test_gate_drift();
   nemochonk::test_prefix();
   nemochonk::test_policy();
+  nemochonk::test_prefill_mtp();
+  nemochonk::test_round_flush();
+  nemochonk::test_serve_greedy();
   nemochonk::test_controls();
   nemochonk::test_pack_modes();
   nemochonk::test_shortlist();
@@ -926,6 +1153,7 @@ int main() {
   GpuSampler sampler;
   sched::Req q;
   q.flags=1;
+  q.temp=1; // Exercise the scripted sampler for rejection and stop cases.
   sched::samples.assign(16,100);
   for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,PFM-1,PFM,PFM+1,PFM+MAXM,PFM+MAXM+1,3072u,MAX_CTX-8}) {
     q.ids.assign(n,100);

@@ -14,7 +14,11 @@ Provides:
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -202,6 +206,11 @@ class _Frame:
         return _Frame(self.kind, self.schema, self.expect, self.cur_key, set(self.seen_keys))
 
 
+def _fingerprint(schema: dict) -> bytes:
+    canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).digest()
+
+
 class JsonSchemaDFA:
     """Character-by-character incremental JSON + JSON-Schema state machine.
 
@@ -212,6 +221,7 @@ class JsonSchemaDFA:
     def __init__(self, schema: dict | None = None, root: dict | None = None):
         self.root = root or schema or {}
         self.schema = _resolve_ref(schema or {}, self.root)
+        self._root_key = _fingerprint(self.root)
         self.stack: list[_Frame] = []
         self.mode: str = "value"  # "value"|"string"|"str_esc"|"str_u1".."str_u4"|"num_sign"|"num_zero"|"num_int"|"num_dot"|"num_frac"|"num_e"|"num_esign"|"num_exp"|"lit"|"done"
         self.cur_schema: dict = self.schema
@@ -223,7 +233,10 @@ class JsonSchemaDFA:
         self.dead: bool = False
 
     def cache_key(self) -> tuple:
-        """Exact, lossless state key for VocabMasker caching (scoped to one live schema tree)."""
+        """Include the reference namespace as well as resolved/merged frame schemas."""
+        def schema_key(schema):
+            return self._root_key if schema is self.root else _fingerprint(schema)
+
         need_str_buf = False
         if self.str_is_key and self.stack:
             top_sch = _resolve_ref(self.stack[-1].schema, self.root)
@@ -243,17 +256,18 @@ class JsonSchemaDFA:
                 )
                 stack_key.append((
                     f.kind,
-                    id(f.schema),
+                    schema_key(f.schema),
                     f.expect,
                     frozenset(f.seen_keys) if has_key_rules else (),
                     f.cur_key if has_key_rules else "",
                 ))
             else:
-                stack_key.append((f.kind, id(f.schema), f.expect, (), ""))
+                stack_key.append((f.kind, schema_key(f.schema), f.expect, (), ""))
         return (
+            self._root_key,
             self.dead,
             self.mode,
-            id(self.cur_schema),
+            schema_key(self.cur_schema),
             self.str_is_key,
             self.str_buf if need_str_buf else "",
             self.lit_target,
@@ -265,6 +279,7 @@ class JsonSchemaDFA:
     def clone(self) -> "JsonSchemaDFA":
         c = JsonSchemaDFA.__new__(JsonSchemaDFA)
         c.root = self.root
+        c._root_key = self._root_key
         c.schema = self.schema
         c.stack = [f.clone() for f in self.stack]
         c.mode = self.mode
@@ -652,10 +667,31 @@ class JsonSchemaDFA:
         return "".join(out)
 
 
+class MaskIds(list):
+    """Read-only after publication. The frontend attaches a rid-independent wire encoding."""
+    __slots__ = ("vocab_size", "wire")
+
+    def __init__(self, vocab_size):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.wire = None
+
+
+_STRING_SPECIAL = re.compile(r'["\\\x00-\x1f\ud800-\udfff]')
+
+
 class VocabMasker:
     """Computes allowed token IDs for any JsonSchemaDFA state over a HuggingFace Tokenizer."""
 
+    # Bound both small states and wide lists (about 32 MiB of ID references).
+    MAX_STATES = 256
+    MAX_CACHED_IDS = 4 << 20
+
     def __init__(self, tok):
+        self.tokenizer = tok  # keep the frontend's identity key alive
+        self._states = OrderedDict()
+        self._cached_ids = 0
+        self._lock = threading.Lock()
         vocab = tok.get_vocab()
         self.size = max(vocab.values()) + 1 if vocab else 0
         self.id_to_str: list[str] = [""] * self.size
@@ -672,20 +708,43 @@ class VocabMasker:
         eos_ids: tuple[int, ...] = (),
         cache: dict[tuple, list[int]] | None = None,
     ) -> list[int]:
+        # Other grammars may have request-local state keys.
+        shared = type(dfa) is JsonSchemaDFA
+        if shared or cache is not None:
+            key = (dfa.cache_key(), tuple(eos_ids))
+            if shared:
+                with self._lock:
+                    cached = self._states.get(key)
+                    if cached is not None:
+                        self._states.move_to_end(key)
+                        return cached
+            elif key in cache:
+                return cache[key]
+
+        out = MaskIds(self.size)
         if dfa.is_complete():
-            return list(eos_ids)
-        if cache is not None:
-            key = (dfa.cache_key(), eos_ids)
-            cached = cache.get(key)
-            if cached is not None:
-                return cached
-        out: list[int] = []
-        for ch, items in self.by_first.items():
-            if not dfa.accepts_token(ch):
-                continue
-            for tid, s in items:
-                if len(s) == 1 or dfa.accepts_token(s):
-                    out.append(tid)
+            out.extend(eos_ids)
+        else:
+            # Ordinary string contents cannot change state. Quotes, escapes and
+            # invalid code points still need the full token transition.
+            plain = shared and dfa.mode == "string" and not dfa.str_is_key
+            for ch, items in self.by_first.items():
+                if not dfa.accepts_token(ch):
+                    continue
+                for tid, s in items:
+                    if len(s) == 1 or (plain and not _STRING_SPECIAL.search(s)) or dfa.accepts_token(s):
+                        out.append(tid)
+        if shared:
+            # Scan outside the lock so unrelated lanes can hit the cache.
+            with self._lock:
+                if key in self._states:
+                    self._states.move_to_end(key)
+                    return self._states[key]
+                self._states[key] = out
+                self._cached_ids += len(out)
+                while len(self._states) > self.MAX_STATES or self._cached_ids > self.MAX_CACHED_IDS:
+                    self._cached_ids -= len(self._states.popitem(last=False)[1])
+            return out
         if cache is not None:
             if len(cache) >= 256:
                 cache.clear()

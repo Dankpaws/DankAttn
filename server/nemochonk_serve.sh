@@ -51,6 +51,9 @@ start() {
   [ -f "$PACK/manifest.json" ] || { echo "missing pack at $PACK" >&2; return 1; }
   PACK=$(cd "$PACK" && pwd)
   cd "$T"
+  # Prime v2 defaults. Preserve explicit draft-head and gate overrides.
+  export DANKATTN_NC_MTP_LMHEAD="${DANKATTN_NC_MTP_LMHEAD-32k}"
+  export DANKATTN_NC_FOURTH_MARGIN="${DANKATTN_NC_FOURTH_MARGIN-0}"
   nohup "$PY" server/nemochonk_server.py --pack "$PACK" --port "$PORT" --cap "$CAP" >>"$LOG" 2>&1 </dev/null &
   pid=$!
   for i in $(seq 1 300); do
