@@ -153,9 +153,42 @@ static unsigned prefix(const unsigned* a, unsigned i) {
   return std::accumulate(a,a+i,0u);
 }
 
-static Keys parallel_topk(const Keys& keys, unsigned nt) {
-  unsigned n=keys.size(), cut=0, rank=2048;
-  for (int shift=24; shift>=0; shift-=8) {
+static Keys parallel_topk(const Keys& input, unsigned nt) {
+  unsigned n=input.size(), parts=nt==1024 && n>4096 ? 32 : 4;
+  std::vector<std::array<unsigned,256>> partial(parts);
+  unsigned counts[256]{};
+  for (unsigned p=0; p<parts; ++p) {
+    for (unsigned i=n*p/parts; i<n*(p+1)/parts; ++i)
+      ++partial[p][255-(input[i]>>24)];
+    std::partial_sum(partial[p].begin(),partial[p].end(),partial[p].begin());
+    for (unsigned t=0; t<256; ++t) counts[t]+=partial[p][t];
+  }
+  unsigned bin=0;
+  while (counts[bin]<2048) ++bin;
+  unsigned cut=(255-bin)<<24, rank=2048-(bin ? counts[bin-1] : 0);
+  Keys scores, ids;
+  bool compact=counts[bin]<=n/2;
+  if (compact) {
+    scores.resize(counts[bin]);
+    ids.resize(counts[bin]);
+    unsigned base=0;
+    for (unsigned p=0; p<parts; ++p) {
+      unsigned lo=n*p/parts, len=n*(p+1)/parts-lo, dst=base;
+      for (unsigned sg=0; sg<8; ++sg) {
+        unsigned hi=lo+len*(sg+1)/8;
+        for (unsigned i=lo+len*sg/8; i<hi; i+=32)
+          for (unsigned j=i; j<std::min(i+32,hi); ++j) if (input[j]>=cut) {
+            scores.at(dst)=input[j];
+            ids.at(dst++)=j;
+          }
+      }
+      base+=partial[p][bin];
+      assert(base==dst);
+    }
+    n=scores.size();
+  }
+  const Keys& keys=compact ? scores : input;
+  for (int shift=16; shift>=0; shift-=8) {
     unsigned hist[8][256]{}, counts[256]{}, totals[8]{};
     for (unsigned t=0; t<nt; ++t) for (unsigned i=t; i<n; i+=nt)
       if ((keys[i] & (0xffffff00u<<shift))==cut)
@@ -188,8 +221,8 @@ static Keys parallel_topk(const Keys& keys, unsigned nt) {
     unsigned go=prefix(greater,sg)+prefix(ng.data()+32*sg,lane);
     unsigned eo=2048-rank+prefix(equal,sg)+prefix(ne.data()+32*sg,lane);
     for (unsigned i=n*t/nt; i<n*(t+1)/nt; ++i) {
-      if (keys[i]>cut) out.at(go++)=i;
-      else if (keys[i]==cut && eo<2048) out.at(eo++)=i;
+      if (keys[i]>cut) out.at(go++)=compact ? ids[i] : i;
+      else if (keys[i]==cut && eo<2048) out.at(eo++)=compact ? ids[i] : i;
     }
   }
   return out;
@@ -197,18 +230,19 @@ static Keys parallel_topk(const Keys& keys, unsigned nt) {
 
 static void check_radix(std::mt19937& rng) {
   unsigned cases=0;
-  for (unsigned n : {2049u,3072u,8192u,8207u,65536u,1u<<20}) {
-    for (unsigned trial=0; trial<(n<=8192 ? 64u : 8u); ++trial) {
+  for (unsigned n : {2049u,4096u,4097u,8192u,8207u,65536u,100003u,1u<<20}) {
+    for (unsigned trial=0; trial<(n<=8192 ? 64u : 9u); ++trial) {
       Keys keys(n);
       for (unsigned i=0; i<n; ++i) {
         float x=std::uniform_real_distribution<float>(-100,100)(rng);
-        switch (trial%8) {
+        switch (trial%9) {
           case 0: x=-3; break;
           case 1: x=-std::abs(x); break;
           case 2: x=int(rng()%5)-2; break;
           case 3: x=i==0 ? 100 : 0; break;
           case 4: x=i<2048 ? 1 : -1; break;
           case 5: x=i<2047 ? 1 : 0; break;
+          case 7: x=i<1000 ? 100 : i<2900 ? 1 : -1; break;
           case 6: x=std::bit_cast<float>(0x3f800000u|unsigned(rng()&255)); break;
         }
         unsigned bits=std::bit_cast<unsigned>(x);
@@ -255,14 +289,15 @@ static void check_scores(std::mt19937& rng) {
     for (int d=0; d<128; ++d) lanes[d/4]+=a[d]*b[d];
     return tree_sum(lanes,32);
   };
-  _Float16 lut[256];
+  float lut[256];
   for (unsigned x=0; x<256; ++x) {
     float v=Cache::unpack(x);
-    lut[x]=_Float16(v);
+    lut[x]=bf(v);
     float staged=lut[x];
     assert(!std::memcmp(&v,&staged,sizeof(v)));
   }
   Keys ref(rows*stride,~0u), got=ref;
+  float max_error=0;
   for (unsigned r=0; r<rows; ++r) {
     unsigned row=first+r, pos=p0+row;
     if (pos<NC_TOPK) continue;
@@ -282,40 +317,51 @@ static void check_scores(std::mt19937& rng) {
   for (unsigned r0=0; r0<rows; r0+=NC_IDX_BQ) {
     unsigned last=p0+first+std::min(rows,r0+NC_IDX_BQ)-1;
     for (unsigned s0=0; s0<=last; s0+=NC_IDX_BK) {
-      _Float16 keys[NC_IDX_BK][128];
-      for (unsigned sg=0; sg<NC_IDX_SG; ++sg)
-        for (unsigned j=sg; j<NC_IDX_BK && s0+j<=last; j+=NC_IDX_SG)
-          for (unsigned d=0; d<128; ++d)
-            keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
-      for (unsigned sg=0; sg<NC_IDX_SG; ++sg) {
-        unsigned r=r0+2*sg, row=first+r, pos=p0+row;
-        bool second=r+1<rows;
-        unsigned end=pos+second;
-        if (r>=rows || end<NC_TOPK || s0>end) continue;
-        float query[2][4][128], w[2][4], result[2][32];
-        for (unsigned i=0; i<2; ++i) for (unsigned h=0; h<4; ++h) {
-          unsigned head=(row+(second ? i : 0))*4+h;
-          w[i][h]=weight(head);
-          for (unsigned d=0; d<128; ++d)
-            query[i][h][d]=lut[q.bytes[head*128+d]];
+      // Fill each fragment from the lane that owns it, then model the
+      // matrix product with the reference tree to isolate layout errors.
+      float keys[32][128]{}, queries[NC_IDX_BQ*4][128]{};
+      for (int l=0; l<32; ++l) for (int c=0; c<4; ++c)
+        for (int u=0; u<2; ++u) for (int e=0; e<4; ++e) {
+          unsigned d=32*c+n0(l)+16*u+e;
+          for (unsigned b=0; b<4; ++b) {
+            unsigned j=m0(l)+8*b;
+            if (s0+j<=last) keys[j][d]=lut[k.bytes[(s0+j)*128+d]];
+          }
+          for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned b=0; b<2; ++b) {
+            unsigned h=16*sg+m0(l)+8*b;
+            if (r0+h/4<rows) queries[h][d]=lut[q.bytes[((first+r0)*4+h)*128+d]];
+          }
         }
-        unsigned n=std::min(unsigned(NC_IDX_BK),end-s0+1);
-        for (unsigned j=0; j<n; ++j) {
-          float key[128], score[2]{};
-          std::copy_n(keys[j],128,key);
-          for (unsigned h=0; h<4; ++h) for (unsigned i=0; i<2; ++i)
-            score[i]+=std::max(dot(query[i][h],key)*k.scales[s0+j],0.f)*w[i][h];
-          for (unsigned i=0; i<2; ++i) result[i][j]=score[i];
+      for (unsigned sg=0; sg<NC_IDX_SG; ++sg) for (unsigned l=0; l<32; ++l)
+        for (unsigned i=0; i<4; ++i) {
+          unsigned h=16*sg+m0(l)+8*(i&1), r=r0+h/4, pos=p0+first+r;
+          unsigned j=n0(l)+16*(i>>1)+(h&3), s=s0+j;
+          if (r>=rows || pos<NC_TOPK || s>pos) continue;
+          float score=0, alternate=0;
+          for (unsigned b=0; b<4; ++b) {
+            unsigned src=16*sg+m0((l&~6u)|(b<<1))+8*(i&1);
+            assert(src==(h&~3u)+b);
+            float w=weight((first+r0)*4+src);
+            score+=std::max(dot(queries[src],keys[j])*k.scales[s],0.f)*w;
+            // Probe rounding sensitivity with four FP32 partials. The
+            // actual hardware accumulation order requires a Metal run.
+            float sum=0;
+            for (unsigned c=0; c<4; ++c) {
+              float part=0;
+              for (unsigned d=c*32; d<c*32+32; ++d) part+=queries[src][d]*keys[j][d];
+              sum+=part;
+            }
+            alternate+=std::max(sum*k.scales[s],0.f)*w;
+          }
+          max_error=std::max(max_error,std::abs(score-alternate));
+          got[r*stride+s]=bits(score);
         }
-        for (unsigned l=0; l<32; ++l) {
-          if (pos>=NC_TOPK && s0+l<=pos) got[r*stride+s0+l]=bits(result[0][l]);
-          if (second && l<n) got[(r+1)*stride+s0+l]=bits(result[1][l]);
-        }
-      }
     }
   }
   assert(ref==got);
-  std::puts("Tiled index scores bit-exact including causal tails and slab offset");
+  std::printf("Alternate FP32 reduction max absolute index score error %g\n",max_error);
+  assert(max_error<1e-5f);
+  std::puts("Index fragment layout bit-exact under matched reduction including causal tails and slab offset");
 }
 
 enum class Schedule { Original, Round6, Paired };
