@@ -34,7 +34,9 @@ struct Inbox {
   }
   uint32_t generated = 0, accepted = 0, reused = 0;
 };
-bool is_stop_token(uint32_t eos, Req&, uint32_t t) { return t == eos; }
+bool is_stop_token(uint32_t eos, Req& q, uint32_t t) {
+  return t == eos || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end();
+}
 std::vector<uint32_t> samples, sampled;
 uint32_t sample_row_exact(Req& q, GpuSampler&, int, int, size_t offset, uint32_t vocab,
                           std::vector<uint32_t>* mask, float, uint32_t pos, float& lp, auto&, int*) {
@@ -132,7 +134,7 @@ struct Model {
   uint32_t winners[MAXM];
   Rows step_greedy(Rows ids, bool prefill=false) {
     step(ids,true,prefill);
-    for (size_t i=0; i<ids.size(); ++i) winners[i]=ids[i]+1;
+    for (size_t i=0; i<ids.size(); ++i) winners[i]=(ids[i]+1)%VOCAB;
     return Rows(winners,ids.size());
   }
   Tokens draft_multi(Rows ids, uint32_t depth, float margin=0);
@@ -779,6 +781,67 @@ static void test_resume() {
   assert(boundaries().empty());
 }
 
+static void test_serve_greedy() {
+  using namespace dankattn;
+  for (bool spec : {false,true}) {
+    Model m;
+    sched::Inbox in;
+    GpuSampler sampler;
+    sched::Req q;
+    q.flags=spec;
+    q.max_new=8;
+    sched::samples.clear(); // Any call to sample_row_exact would throw.
+    for (auto n : {1u,MAXM,MAXM+1,PFM+MAXM}) {
+      q.ids.assign(n,50);
+      q.ids.back()=98;
+      q.stops={102};
+      request(m,in,q,sampler);
+      assert(in.generated==3 && m.pos==n+3);
+      assert(in.accepted==unsigned(spec)); // Draft 100 accepted, then 101 rejected.
+    }
+    q.ids={0};
+    request(m,in,q,sampler);
+    assert(in.generated==1 && m.pos==2); // 1 followed by EOS
+
+    q.ids={98};
+    q.flags|=4;
+    q.budget=2;
+    q.force={THINK_END,60};
+    q.stops={62};
+    request(m,in,q,sampler);
+    assert(in.generated==5 && m.pos==6); // 99, 100, THINK_END, 60, 61
+    q.flags=spec;
+    m.cancel=&q.cancel;
+    for (bool prefill : {true,false}) {
+      m.cancel_prefill=prefill;
+      q.cancel=false;
+      request(m,in,q,sampler);
+      assert(q.cancel && in.generated==unsigned(!prefill));
+    }
+  }
+
+  Model m;
+  sched::Inbox in;
+  GpuSampler sampler;
+  sched::samples={EOS};
+  auto fallback=[&](auto configure) {
+    sched::Req q;
+    q.ids={50};
+    q.max_new=1;
+    configure(q);
+    request(m,in,q,sampler);
+    assert(in.generated==0);
+  };
+  fallback([](auto& q){ q.temp=.5f; });
+  fallback([](auto& q){ q.flags=128; });
+  fallback([](auto& q){ q.flags=256; q.rep_pen=1.1f; });
+  fallback([](auto& q){ q.flags=256; q.pres_pen=.1f; });
+  fallback([](auto& q){ q.flags=256; q.freq_pen=.1f; });
+  fallback([](auto& q){ q.flags=256; q.logit_bias={{51,-1.f}}; });
+  m.scores={std::numeric_limits<float>::quiet_NaN()};
+  fallback([](auto& q){ q.ids={VOCAB-1}; }); // GPU winner zero with a leading NaN
+}
+
 static void test_controls() {
   using namespace dankattn;
   for (bool spec : {false,true}) {
@@ -818,6 +881,7 @@ int main() {
   nemochonk::test_gate_drift();
   nemochonk::test_prefix();
   nemochonk::test_policy();
+  nemochonk::test_serve_greedy();
   nemochonk::test_controls();
   nemochonk::test_pack_modes();
   nemochonk::test_shortlist();
@@ -926,6 +990,7 @@ int main() {
   GpuSampler sampler;
   sched::Req q;
   q.flags=1;
+  q.temp=1; // Exercise the scripted sampler for rejection and stop cases.
   sched::samples.assign(16,100);
   for (auto n : {1u,16u,17u,511u,512u,513u,528u,529u,PFM-1,PFM,PFM+1,PFM+MAXM,PFM+MAXM+1,3072u,MAX_CTX-8}) {
     q.ids.assign(n,100);
