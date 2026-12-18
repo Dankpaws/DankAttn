@@ -43,6 +43,10 @@ struct Decoder {
 
   // Also used for forced spans. Leave the final chunk's logits available.
   uint32_t feed(Rows ids, const std::atomic<bool>* cancel = nullptr) {
+    if (ids.empty()) {
+      if (greedy && pending) winners = m.restored_greedy();
+      return 0;
+    }
     while (!ids.empty()) {
       if (cancel && cancel->load()) break;
       size_t lim = ids.size() > MAXM ? std::min<size_t>(PFM, ids.size() - 1) : ids.size();

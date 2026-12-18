@@ -81,6 +81,7 @@ struct Model {
   Tokens hidden_ids, shifted;
   struct Prompt {
     Tokens ids, data;
+    std::vector<float> logits;
     uint32_t pending=0, mtp_pos=0;
     bool speculative=false;
   };
@@ -89,7 +90,14 @@ struct Model {
   void discard_prompt();
   void save_prompt(Rows, uint32_t, bool);
   uint32_t resume_prompt(Rows, bool);
-  void copy_prompt(Prompt& prompt, bool restore) {
+  Rows restored_greedy();
+  void copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
+    if (with_logits) {
+      if (restore) {
+        last_logit_row=0;
+        std::copy(prompt.logits.begin(),prompt.logits.end(),scores.begin());
+      } else prompt.logits.assign(row(last_logit_row),row(last_logit_row+1));
+    }
     // Stand in for GPU hidden rows and the visible part of the draft cache.
     if (restore) {
       hidden_ids=prompt.data;
@@ -110,17 +118,27 @@ struct Model {
   // A rolling prefix hash stands in for shared target KV in resume_check.
   Tokens hashes;
   std::vector<float> scores;
-  const float* row(size_t r) const { return scores.data()+r; }
+  size_t last_logit_row=0, forwards=0;
+  const float* row(size_t r) const { return scores.data()+r*VOCAB; }
   void step(Rows ids, bool logits=true, bool prefill=false) {
+    ++forwards;
     assert(!ids.empty() && ids.size() <= (logits ? MAXM : PFM));
     assert(pos+ids.size() <= cap);
     prefixes=!prefill && banks>2 && read_base!=write_base && ids.size()<=NC_GDP_PREFIXES+1
              ? uint32_t(ids.size()-1) : 0;
+    if (logits && !prompts.empty()) {
+      scores.resize(MAXM*VOCAB);
+      last_logit_row=ids.size()-1;
+    }
     if (!hashes.empty()) {
-      scores.resize(ids.size());
       for (size_t i=0; i<ids.size(); ++i) {
         hashes[pos+i+1]=hashes[pos+i]*31+ids[i];
-        scores[i]=std::bit_cast<float>(hashes[pos+i+1]);
+        if (logits) {
+          auto* out=scores.data()+i*VOCAB;
+          std::fill_n(out,VOCAB,0.f);
+          out[ids[i]+1]=1.f;
+          out[VOCAB-1]=std::bit_cast<float>(0x3e000000u | (hashes[pos+i+1]&0x7fffffu));
+        }
       }
     }
     hidden_ids.assign(ids.begin(),ids.end());
@@ -149,6 +167,7 @@ struct Model {
   uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
   bool chain=false, cache_pass=false;
   Buffer tmp(std::string_view key, size_t bytes=0) {
+    if (key=="greedy_tokens") return {winners};
     if (key=="ids") return {input};
     if (key=="hidden") return {&hidden};
     if (key=="draft_hidden") return {&draft_hidden};
@@ -708,7 +727,7 @@ static void test_resume() {
       q.ids.assign(PFM+MAXM,100);
       const uint32_t root=q.ids.size();
       run(0);
-      run(0); // identical root needs fresh logits
+      run(root); // exact retry after generation
       for (uint32_t i=0; i<5; ++i) {
         q.ids.push_back(101+i);
         run(root+i);
@@ -718,7 +737,7 @@ static void test_resume() {
         for (size_t k=0; k<recent; ++k) expected.push_back(root+i+2-recent+k);
         assert(boundaries()==expected);
       }
-      run(slots==1 ? 0 : slots==2 ? root : root+4); // retry from ancestor
+      run(root+5); // exact retry after eviction
       q.ids.resize(root+1);
       q.ids.back()=200;
       run(slots==1 ? 0 : root);
@@ -729,13 +748,33 @@ static void test_resume() {
       run(0);
       assert(boundaries()==Tokens{root+2});
       q.flags=!spec;
+      run(0); // identical tokens with incompatible speculative state
       q.ids.push_back(103);
-      run(0);
-      assert(boundaries()==Tokens{root+3});
+      run(root+2);
+      assert(boundaries()==(slots==1 ? Tokens{root+3} : Tokens{root+2,root+3}));
       m.discard_prompt();
     }
   }
   m.prompts.resize(3);
+  // A one-token response needs no forwards on retry, even with new sampling
+  // parameters and a live row overwritten by the previous request.
+  q.ids.assign(8128,100);
+  q.flags=1;
+  q.max_new=1;
+  run(0);
+  auto forwards=m.forwards;
+  auto raw=m.prompts.front().logits;
+  std::fill_n(m.scores.begin(),VOCAB,-1.f);
+  q.flags|=256;
+  q.temp=.8f;
+  q.top_p=.9f;
+  q.seed=42;
+  q.freq_pen=.2f;
+  run(8128);
+  assert(m.forwards==forwards && q.seen_counts.at(60)==1);
+  assert(!memcmp(raw.data(),m.row(0),VOCAB*sizeof(float)));
+  m.discard_prompt();
+  q.max_new=5;
   q.flags=1;
   q.ids={50,51};
   Decoder initial(m,true);
