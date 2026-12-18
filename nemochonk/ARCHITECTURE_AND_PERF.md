@@ -53,14 +53,16 @@ either version to check tensor layouts, shard SHA-256 digests and tokenizer and
 parameter hashes without PyTorch or a source checkpoint. The separate two-block
 checkpoint comparison still uses `--src`, `--out` and `--ref`.
 
-Prime declares `"requires": ["gdp_w8a16", "lmhead_w8a16"]` (older Prime v1 packs
-with `"requires": ["gdp_w8a16"]` remain supported and can be upgraded in place
-with `--prime`). The 32 GDP blocks keep their `bNN.gdp.wqkv`, `bNN.gdp.wo_gate`
-and `bNN.gdp.wo` names, and `output.weight` also uses symmetric signed int8 codes
-with one FP16 scale per 64 inputs (shrinking the target head from 1.50 GiB BF16
-to 792 MiB W8A16). The 96 GDP projections shrink from 3.66 GiB of BF16 to 1.89 GiB
-including scales. Any auxiliary mm2 FP16 copies also disappear. Quantization can
-change logits and generated tokens.
+Prime v2 declares `"requires": ["gdp_w8a16", "lmhead_w8a16", "latent_w8a16"]`
+(Prime v1 packs with `["gdp_w8a16"]` or `["gdp_w8a16", "lmhead_w8a16"]` remain
+supported and can be upgraded with `--prime`). The 32 GDP blocks (`bNN.gdp.wqkv`,
+`bNN.gdp.wo_gate`, `bNN.gdp.wo`), `output.weight` and the 28 trunk MoE latent
+pairs (`bNN.moe.down_proj`, `bNN.moe.up_proj`) all use symmetric signed int8
+codes with one FP16 scale per 64 inputs. Compared with Prime v1, quantizing
+`output.weight` and the MoE latent projections saves another 908 MB (780 MB +
+128 MB) on disk and in GPU wired memory (~68.58 GB total, 6.74 GB smaller than
+Day-0). Any auxiliary mm2 FP16 copies also disappear. Quantization can change
+logits and generated tokens.
 
 When `output.weight` is W8A16 and no separate Q4 draft-head overlay is selected,
 MTP automatically shares the W8A16 target head for both full-vocabulary and
