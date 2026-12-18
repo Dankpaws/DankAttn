@@ -824,22 +824,43 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (want_logits) {
+  const bool folded = want_logits && n > MAXM;
+  const uint32_t logit_rows = folded ? 1 : n;
+  constexpr size_t row_bytes = D*sizeof(float);
+  if (folded) {
+    // Match the M=1 decode kernels without packing or projecting earlier rows.
+    Raw last{h,(n-1)*row_bytes,row_bytes};
+    auto& w=weight("output.weight",size_t(VOCAB)*D,lmhead_bits);
+    if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
+    const NcBf16Args args{VOCAB,D,1,1};
+    if (lmhead_bits == pack::W8) {
+      if (w.scales.bytes != size_t(VOCAB)*D/32) mtl::die("invalid W8 output scales");
+      run(nc_w8_mm,grid((VOCAB+7)/8),128,{last,w.data,w.scales,m.logits},args,4);
+    } else {
+      run(nc_bf16_mm,grid(VOCAB/4),128,{last,w.data,m.logits},args,3);
+    }
+  } else if (want_logits) {
     mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
-    last_logit_row = n-1;
   }
+  if (want_logits) last_logit_row = logit_rows-1;
   if (greedy) {
     static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
     static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
     auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
-    run(nc_argmax_logits,grid(NC_LOGIT_PARTS,M),256,{m.logits,part});
-    run(nc_argmax_logits_final,grid(M),256,{part,greedy});
+    run(nc_argmax_logits,grid(NC_LOGIT_PARTS,logit_rows),256,{m.logits,part});
+    run(nc_argmax_logits_final,grid(logit_rows),256,{part,greedy});
   }
   if (next != VOCAB) {
-    mtp(Raw{tokens,sizeof(uint32_t),ids.size_bytes()},h,m.mtp_pos,true);
-    m.mtp_pos+=n;
+    // A folded final chunk only has labels ids[1..n). The anchor is unknown.
+    M = folded ? n-1 : n;
+    mtp(Raw{tokens,sizeof(uint32_t),M*sizeof(uint32_t)},h,m.mtp_pos,true);
+    m.mtp_pos+=M;
+    M = n;
   }
   end();
+  // draft_multi and prompt snapshots consume pending hidden rows from row zero.
+  if (folded && next != VOCAB)
+    memcpy(h.contents,static_cast<const char*>(h.contents)+(n-1)*row_bytes,row_bytes);
   read_base=write_base;
   m.pos+=n;
 }
@@ -1365,15 +1386,28 @@ static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
       *std::max_element(ids.begin(),ids.end())>=VOCAB) mtl::die("invalid step");
 }
 void Model::step(Rows ids, bool want_logits, bool prefill) {
-  validate(ids,cap-pos,(prefill && !want_logits) ? PFM : MAXM);
+  validate(ids,cap-pos,prefill ? PFM : MAXM);
   @autoreleasepool { impl->forward(ids,want_logits,prefill); }
 }
 Rows Model::step_greedy(Rows ids, bool prefill) {
-  validate(ids,cap-pos,MAXM);
+  validate(ids,cap-pos,prefill ? PFM : MAXM);
   @autoreleasepool {
     auto tokens=impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t));
     impl->forward(ids,true,prefill,tokens);
-    return Rows((const uint32_t*)tokens.contents,ids.size());
+    return Rows((const uint32_t*)tokens.contents,ids.size()>MAXM ? 1 : ids.size());
+  }
+}
+
+// Like step_prefill_with_mtp, but the last label is already inside ids.
+// Requesting logits tells forward to exclude the staged lookahead from MTP.
+Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy) {
+  validate(ids,m.cap-m.pos,PFM);
+  if (ids.size()<=MAXM || !m.has_mtp || m.mtp_pos!=m.pos) mtl::die("invalid MTP tail");
+  @autoreleasepool {
+    Buffer tokens=greedy ? m.impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t)) : nil;
+    m.impl->forward(ids,true,true,tokens,ids.back());
+    if (!greedy) return {};
+    return Rows((const uint32_t*)tokens.contents,1);
   }
 }
 Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
