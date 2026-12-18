@@ -179,9 +179,13 @@ struct Model::Impl {
     Arg(Buffer x) : b(x), off(0) {}
     Arg(const Raw& r) : b(r.b), off(r.off) {}
   };
+  bool pprof_detail = getenv("DANKATTN_NC_PPROF_DETAIL") && atoi(getenv("DANKATTN_NC_PPROF_DETAIL")) != 0;
+  const char* op_label_override = nullptr;
   using Args = std::initializer_list<Arg>;
   Encoder bind(PsoId kernel, Args args, const void* bytes=nullptr, size_t length=0, int index=-1, Order order=Joined) {
-    auto e = rec.op(names[kernel], order==Joined);
+    const char* lbl = (pprof_detail && rec.prof && op_label_override) ? op_label_override : names[kernel];
+    op_label_override = nullptr;
+    auto e = rec.op(lbl, order==Joined);
     if (last != kernel) {
       [e setComputePipelineState:psos[kernel]];
       last = kernel;
@@ -245,10 +249,12 @@ struct Model::Impl {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
     Buffer f = tmp("frag",max_elems*2);
     const uint32_t rows = expert ? M*TOP_K : M;
-    if (expert || M > MAXM)
+    if (expert || M > MAXM) {
+      if (pprof_detail && rec.prof)
+        op_label_override = expert ? "nc_relu2_routed" : (k == DENSE_H ? "nc_relu2_dense" : "nc_relu2_shared");
       run(nc_relu2_mxfp8_frag_pf,
           grid(k/32,(rows+15)/16),64,{x,f},NcFragArgs{k,rows},2);
-    else
+    } else
       run(nc_relu2_mxfp8_frag,
           grid(k/128,rows),128,{x,f},k,2);
     return f;
@@ -363,6 +369,13 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                         M == 5 ? nc_w8_verify_five : nc_w8_verify;
     const auto groups = packed ? grid(n/64,(M+127)/128) : M == 1 ? grid((n+7)/8) :
                         grid(n/4,M == 5 ? 1 : (M+3)/4);
+    if (packed && pprof_detail && rec.prof) {
+      op_label_override = (n == QKV) ? "nc_w8_pf_wqkv" :
+                          (n == O_GATE) ? "nc_w8_pf_wogate" :
+                          (k == O_GATE && n == D) ? "nc_w8_pf_wo" :
+                          (n == LATENT) ? "nc_w8_pf_down" :
+                          (k == LATENT) ? "nc_w8_pf_up" : "nc_w8_pf_other";
+    }
     run(kernel,groups,packed ? 256 : 128,
         {input,w.data,w.scales,y},NcBf16Args{n,k,M,uint32_t(fp32)},4,order);
     return;
@@ -434,7 +447,18 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   Buffer part = tmp("partials",4*MAXM*QKV*4);
   Buffer dummy = tmp("dummy");
   auto dispatch = [&] {
-    auto e = rec.op(grouped ? "mmpg" : use_mmp ? "mmp" : a.red==2 ? "mm2_join" : "mm2",order==Joined || a.red==2);
+    const char* mm_lbl = grouped ? "mmpg" : use_mmp ? "mmp" : a.red==2 ? "mm2_join" : "mm2";
+    if (pprof_detail && rec.prof) {
+      if (grouped) mm_lbl = down ? "mmpg_w2" : "mmpg_w1";
+      else if (use_mmp) {
+        if (name.find("shared_") != string::npos) mm_lbl = (n == D) ? "mmp_shared_w2" : "mmp_shared_w1";
+        else if (name.find("gate") != string::npos) mm_lbl = "mmp_router";
+        else if (name.find("index") != string::npos || name.find("idx") != string::npos) mm_lbl = "mmp_idx";
+        else if (name.find("wq") != string::npos || name.find("wk") != string::npos || name.find("wv") != string::npos || name.find("wo") != string::npos) mm_lbl = "mmp_dsa";
+        else mm_lbl = (n == D) ? "mmp_dense_w2" : "mmp_dense_w1";
+      }
+    }
+    auto e = rec.op(mm_lbl,order==Joined || a.red==2);
     last = pso_count;
     [e setComputePipelineState:p];
     id<MTLBuffer> b[16] = {w.data.b, bits==16 ? dummy : w.aux.b, x, part, y, nil,
