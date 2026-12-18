@@ -19,7 +19,9 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("directory")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="address to bind (default: loopback only). Serving a pack to another machine needs an "
+                         "explicit LAN address such as 0.0.0.0; anyone on that network can then read the directory")
     ap.add_argument("--port", type=int, default=9876)
     args = ap.parse_args()
     handler = functools.partial(QuietHandler, directory=args.directory)
