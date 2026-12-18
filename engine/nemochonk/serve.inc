@@ -198,7 +198,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         m.set_active_lane(L.lane);
         m.discard_prompt();
       } else if (L.q->imgs.empty() && L.dec && L.dec->history.size() == m.lane_pos(L.lane) &&
-                 L.dec->history.size() > L.q->ids.size()) {
+                 L.dec->history.size() > L.q->ids.size() &&
+                 (!L.dec->speculate || !m.has_mtp || m.has_lane_hidden(L.lane, L.dec->pending))) {
         // Save assistant-end Radix checkpoint so follow-up turns skip re-prefilling generated output.
         m.set_active_lane(L.lane);
         restore(L);
@@ -444,10 +445,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           const auto prior = L.count;
           auto emit_round = [&](uint32_t t) { return emit_tok(L, t, !batch); };
           auto flush = [&] { if (batch && L.count != prior) fflush(stdout); };
-          if (L.dec->round(L.anchor, room, sample, emit_round, &L.q->cancel,
-                           Decoder::AlwaysSample{}, {}, flush)) {
-            finish_lane(L);
-          } else snapshot(L);
+          const bool round_done = L.dec->round(L.anchor, room, sample, emit_round, &L.q->cancel,
+                                               Decoder::AlwaysSample{}, {}, flush);
+          snapshot(L);
+          if (round_done) finish_lane(L);
           did_work = true;
           continue;
         }

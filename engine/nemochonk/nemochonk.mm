@@ -2442,6 +2442,9 @@ void Model::restore_lane_hidden(uint32_t count) {
   gpu.wait_copies();
   memcpy(impl->tmp("hidden").contents, L.pending_hidden.data(), size_t(count) * D * sizeof(float));
 }
+bool Model::has_lane_hidden(uint32_t lane, uint32_t count) const {
+  return lane < impl->lanes.size() && count > 0 && count == impl->lanes[lane].pending_count;
+}
 
 void Model::capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count) {
   if (lane >= impl->lanes.size() || !count || count > MAXM) mtl::die("invalid capture_lane_hidden");
