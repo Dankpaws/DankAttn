@@ -541,34 +541,77 @@ kernel void nc_mxfp8_quant_act_pf(device const float4* x [[buffer(0)]],
 // One SIMD group per expert. Each half loads a different 768-column
 // partition, two adjacent quartets per lane. Restore the original lane
 // order before simd_sum, then join the four partitions in increasing K.
+template<uint Rows>
+static inline void nc_moe_router_tile(device const float4* shortcut,
+                                      device const uint4* gate,
+                                      device float* logits,
+                                      uint expert, uint m0, ushort lane) {
+  float logit[Rows] = {};
+#pragma clang loop unroll(full)
+  for (uint pair = 0; pair < 2; ++pair) {
+    const uint base = (pair * 2 + lane / 16) * 96 + (lane & 15);
+    float4 lo[Rows] = {}, hi[Rows] = {};
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 6; ++i) {
+      const uint k = base + i * 16;
+      const uint4 w = gate[expert * 384 + k];
+      const float4 wlo = float4(as_type<bfloat4>(w.xy));
+      const float4 whi = float4(as_type<bfloat4>(w.zw));
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < Rows; ++r) {
+        const uint x = (m0 + r) * 768 + k * 2;
+        lo[r] = fma(shortcut[x], wlo, lo[r]);
+        hi[r] = fma(shortcut[x + 1], whi, hi[r]);
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r) {
+      const float a = (lo[r].x + lo[r].y) + (lo[r].z + lo[r].w);
+      const float b = (hi[r].x + hi[r].y) + (hi[r].z + hi[r].w);
+      for (ushort part = 0; part < 2; ++part) {
+        const ushort src = lane / 2 + part * 16;
+        const float even = simd_shuffle(a, src);
+        const float odd = simd_shuffle(b, src);
+        logit[r] += simd_sum((lane & 1) ? odd : even);
+      }
+    }
+  }
+  if (!lane) {
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r)
+      logits[(m0 + r) * 512 + expert] = logit[r];
+  }
+}
+
 kernel void nc_moe_router_scores(device const float4* shortcut [[buffer(0)]],
                                  device const uint4* gate [[buffer(1)]],
                                  device float* logits [[buffer(2)]],
                                  uint2 p [[threadgroup_position_in_grid]],
                                  ushort lane [[thread_index_in_simdgroup]]) {
-  float logit = 0;
-#pragma clang loop unroll(full)
-  for (uint pair = 0; pair < 2; ++pair) {
-    const uint base = (pair * 2 + lane / 16) * 96 + (lane & 15);
-    float4 lo = 0.0f, hi = 0.0f;
-#pragma clang loop unroll(full)
-    for (uint i = 0; i < 6; ++i) {
-      const uint k = base + i * 16;
-      const uint4 w = gate[p.x * 384 + k];
-      const uint x = p.y * 768 + k * 2;
-      lo = fma(shortcut[x], float4(as_type<bfloat4>(w.xy)), lo);
-      hi = fma(shortcut[x + 1], float4(as_type<bfloat4>(w.zw)), hi);
-    }
-    const float a = (lo.x + lo.y) + (lo.z + lo.w);
-    const float b = (hi.x + hi.y) + (hi.z + hi.w);
-    for (ushort part = 0; part < 2; ++part) {
-      const ushort src = lane / 2 + part * 16;
-      const float even = simd_shuffle(a, src);
-      const float odd = simd_shuffle(b, src);
-      logit += simd_sum((lane & 1) ? odd : even);
-    }
+  nc_moe_router_tile<1>(shortcut, gate, logits, p.x, p.y, lane);
+}
+
+kernel void nc_moe_router_scores_multi(device const float4* shortcut [[buffer(0)]],
+                                       device const uint4* gate [[buffer(1)]],
+                                       device float* logits [[buffer(2)]],
+                                       constant uint& M [[buffer(3)]],
+                                       uint2 p [[threadgroup_position_in_grid]],
+                                       ushort lane [[thread_index_in_simdgroup]]) {
+  const uint m0 = p.y * 4;
+  switch (M - m0) {
+    case 1: nc_moe_router_tile<1>(shortcut, gate, logits, p.x, m0, lane); break;
+    case 2: nc_moe_router_tile<2>(shortcut, gate, logits, p.x, m0, lane); break;
+    case 3: nc_moe_router_tile<3>(shortcut, gate, logits, p.x, m0, lane); break;
+    default: nc_moe_router_tile<4>(shortcut, gate, logits, p.x, m0, lane); break;
   }
-  if (!lane) logits[p.y * 512 + p.x] = logit;
+}
+
+kernel void nc_moe_router_scores_five(device const float4* shortcut [[buffer(0)]],
+                                      device const uint4* gate [[buffer(1)]],
+                                      device float* logits [[buffer(2)]],
+                                      uint2 p [[threadgroup_position_in_grid]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+  nc_moe_router_tile<5>(shortcut, gate, logits, p.x, 0, lane);
 }
 
 // One SIMD group per row selects all ten experts without TG barriers.
@@ -649,7 +692,8 @@ kernel void nc_moe_router_top10_plan(device const float* logits [[buffer(0)]],
     atomic_fetch_or_explicit(&rows[expert], 1u << m, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint mask = atomic_load_explicit(&rows[tid], memory_order_relaxed);
-  const uint count = popcount(mask), tiles = (count + 3) / 4;
+  const uint tr = a.tile_rows;
+  const uint count = popcount(mask), tiles = (count + tr - 1) / tr;
   // Each field totals at most 16 * 10, so no carries between bytes.
   const uint packed = (tiles << 16) | (count << 8) | uint(count != 0);
   const uint inc = simd_prefix_inclusive_sum(packed);
@@ -663,7 +707,7 @@ kernel void nc_moe_router_top10_plan(device const float* logits [[buffer(0)]],
     slots[z] = tid;
     roff[z] = offset;
     rcnt[z] = count;
-    if (a.M > 4) {
+    if (a.M > tr) {
       for (uint i = 0; i < tiles; ++i) wtile[tile + i] = (z << 16) | i;
     }
   }

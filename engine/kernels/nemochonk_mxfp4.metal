@@ -76,10 +76,11 @@ static inline void nc_mx4_tile(device const uint4* w, device const uchar* scales
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < Rows) {
-    threadgroup const float* p = part + sg * 128 + lane;
+#pragma clang loop unroll(full)
+  for (uint r = sg; r < Rows; r += 4) {
+    threadgroup const float* p = part + r * 128 + lane;
     const float v = (p[0] + p[32]) + (p[64] + p[96]);
-    nc_mx4_store(y, row + sg, col + lane, a.N, v);
+    nc_mx4_store(y, row + r, col + lane, a.N, v);
   }
 }
 
@@ -123,21 +124,27 @@ static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
                              device const uint* rlist, device const uint* wtile,
                              constant NcMx4Args& a, threadgroup float* part,
                              uint2 tg, ushort sg, ushort lane) {
-  // Each token visits an expert at most once. For M <= 4 every active
+  // Each token visits an expert at most once. For M <= 5 every active
   // expert has exactly one tile, so tile and slot prefixes coincide.
-  const uint tile = a.M <= 4 ? tg.y << 16 : wtile[tg.y];
-  const uint z = tile >> 16, start = (tile & 65535) * 4;
+  const uint tr = a.M == 5 ? 5u : 4u;
+  const uint tile = a.M <= 5 ? tg.y << 16 : wtile[tg.y];
+  const uint z = tile >> 16, start = (tile & 65535) * tr;
   const uint row = roff[z] + start;
   // Each N fragment occupies K uint4s and K UE8M0 bytes.
   const uint offset = (slots[z] * (a.N / 32) + tg.x) * a.K;
   w += offset;
   scales += offset;
   const uint col = tg.x * 32;
-  switch (rcnt[z] - start) {
-    case 1: nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-    case 2: nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-    case 3: nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-    default: nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+  const uint rem = rcnt[z] - start;
+  if (a.M == 5 && rem >= 5) {
+    nc_mx4_tile<5, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+  } else {
+    switch (rem) {
+      case 1: nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+      case 2: nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+      case 3: nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+      default: nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    }
   }
 }
 
@@ -154,7 +161,7 @@ kernel void nc_mxfp4_moe_mm(device const uint4* w [[buffer(0)]],
                             uint2 tg [[threadgroup_position_in_grid]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float part[4 * 4 * 32];
+  threadgroup float part[5 * 4 * 32];
   nc_mx4_mm<true>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane);
 }
 
@@ -172,6 +179,6 @@ kernel void nc_mxfp4_moe_mm_relu_frag(
     uint2 tg [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float part[4 * 4 * 32];
+  threadgroup float part[5 * 4 * 32];
   nc_mx4_mm<false>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane);
 }
