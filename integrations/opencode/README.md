@@ -1,14 +1,17 @@
 # Keep NemoChonk's first tool turn warm in OpenCode
 
-OpenCode can generate a title while sending the first chat request. If the
-title reaches the worker between the first prompt and the tool result, it
-replaces the only saved prompt. This optional plugin gives the title a head
-start. It leaves title generation, prompts and tool results unchanged.
+OpenCode can generate a title while sending the first chat request. Because a
+worker's prompt cache tracks one shared conversation lineage, an unrelated
+title request arriving between the first prompt and the tool result invalidates
+the saved prefix. This optional plugin gives the title a head start. It leaves
+title generation, prompts and tool results unchanged.
 
 ## Setup
 
-1. Start the NemoChonk server with `DANKATTN_NC_RESUME=1`. Use a private
-   worker within one trust domain. The [checkpoint](../../nemochonk/ARCHITECTURE_AND_PERF.md#prompt-reuse-experimental)
+1. Start the NemoChonk server with `DANKATTN_NC_RESUME=1` (retains three
+   checkpoints by default; tune with `DANKATTN_NC_RESUME_SLOTS=1..4`). Use a
+   private worker within one trust domain. The
+   [checkpoint cache](../../nemochonk/ARCHITECTURE_AND_PERF.md#prompt-reuse-experimental)
    is shared by requests to that worker.
 2. In a project using OpenCode 2.4.5, create `.opencode/plugins/` and copy
    [nemochonk-title.mjs](nemochonk-title.mjs) there as `nemochonk-title.js`.

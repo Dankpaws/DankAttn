@@ -140,8 +140,11 @@ def create_app(args):
                 q = asyncio.Queue()
                 cb = queue_callback(loop, q)
                 if rf:
-                    driver = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops),
-                                               allow_ff=p["top_logprobs"] is None, masker=masker)
+                    try:
+                        driver = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops),
+                                                   allow_ff=p["top_logprobs"] is None, masker=masker)
+                    except (TypeError, ValueError, KeyError) as exc:
+                        raise BadRequest(f"invalid response_format schema: {exc}") from exc
                     drivers.append(driver)
                     cb = constrained_callback(driver, cb)
                 eid = await eng.submit_async(

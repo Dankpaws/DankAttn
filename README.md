@@ -30,6 +30,8 @@ DankAttn actively maintains three production packs. A correctness regression in 
 
 Memory recommendations reflect the [automatic profiles](docs/install.md). Check [hardware support](#hardware) before downloading (**Qwen4 is disabled by default on M4 Max** due to [Issue #11](https://github.com/Dankpaws/DankAttn/issues/11)).
 
+**Experimental packs:** `nemochonk` (Mistral 5 Nano Preview / NemoChonk 95B-A7B, 96 GB+, port `:8345`) is available via `dankattn pull nemochonk` / `dankattn run nemochonk`. See [NemoChonk architecture, opt-in flags, and benchmarks](nemochonk/ARCHITECTURE_AND_PERF.md) and the [optional OpenCode plugin](integrations/opencode/README.md).
+
 **Legacy packs:** `qwen4-35b-w8`, `inkling2` (Inkling-2-Mini), and `ernie55` (ERNIE-5.5-Flash-Preview) remain available in the CLI and source tree for existing installs, but are no longer routinely tested or updated. See [docs/support.md](docs/support.md#legacy-packs).
 
 ## Benchmarks
@@ -105,6 +107,7 @@ The CLI sizes Prime to 128K context on 64 GB Macs (not yet hardware-verified on 
 - [Qwen4-35B-A3B Prime vs. oMLX & mlx-serve](docs/benchmarks/qwen4-8bit-comparison.md) — 8-bit quality and throughput comparison
 - [Qwen4 engine measurements](docs/benchmarks/qwen4-engine.md) & [prefill / lane controls](docs/qwen4-prefill-lanes.md) — decode, multi-stream, and 1M pool behavior
 - [Hy4-flash](hy4/HF_MODEL_CARD.md) & [architecture notes](hy4/ARCHITECTURE_AND_PERF.md) — 220B MoE pack, per-op profiles, and rejected experiments
+- [NemoChonk 95B-A7B](nemochonk/ARCHITECTURE_AND_PERF.md) & [HF model card](nemochonk/HF_MODEL_CARD.md) — hybrid GDP + DSA engine, Wave 3 optimizations, opt-in `DANKATTN_NC_*` flags, and [OpenCode title plugin](integrations/opencode/README.md)
 - [API reference](docs/api.md) — OpenAI & Anthropic endpoints, `prediction` / `speculate_buffers`, `/v1/infill`, `/v1/parallel`
 - [Install and tuning](docs/install.md) — memory profiles, wired-memory limits, SSD prefix cache storage
 - [Support policy](docs/support.md) — active vs. legacy packs and how new packs are evaluated

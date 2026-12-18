@@ -10,6 +10,8 @@
 #include <random>
 #include <vector>
 
+using std::isfinite;
+
 using namespace nemochonk;
 using uint = uint32_t;
 using ushort = uint16_t;

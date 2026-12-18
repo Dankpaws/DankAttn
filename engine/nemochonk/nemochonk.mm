@@ -655,7 +655,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
     mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
   }
-  const bool merged = !(pf && M > MAXM);
+  const bool merged = M <= MAXM;
   if (!merged) {
     static_assert(Q_HEADS == 16 && KV_HEADS == 1 && HEAD_DIM == 256 && FP8_GROUP == 128);
     run(nc_dsa_prefill,grid(M),128,{q,kv.k,kv.v,kv.sk,kv.sv,sel,o},a,7);
@@ -1097,7 +1097,7 @@ static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
       *std::max_element(ids.begin(),ids.end())>=VOCAB) mtl::die("invalid step");
 }
 void Model::step(Rows ids, bool want_logits, bool prefill) {
-  validate(ids,cap-pos,want_logits ? MAXM : PFM);
+  validate(ids,cap-pos,(prefill && !want_logits) ? PFM : MAXM);
   @autoreleasepool { impl->forward(ids,want_logits,prefill); }
 }
 Rows Model::step_greedy(Rows ids, bool prefill) {

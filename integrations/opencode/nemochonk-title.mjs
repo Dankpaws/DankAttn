@@ -3,7 +3,7 @@ const providerID = "dankattn";
 const modelID = "nemochonk";
 
 function matches(event) {
-  return event.model.providerID === providerID && event.model.id === modelID;
+  return event?.model?.providerID === providerID && event?.model?.id === modelID;
 }
 
 export default {
@@ -13,11 +13,11 @@ export default {
     // the single worker first so it cannot evict the first prompt checkpoint.
     const waiting = new Map();
     await ctx.session.hook("http.response", event => {
-      if (event.kind === "title" && matches(event)) waiting.get(event.sessionID)?.();
+      if (event?.kind === "title" && matches(event)) waiting.get(event.sessionID)?.();
     }, { providerID });
 
     await ctx.session.hook("context", async event => {
-      if (!matches(event) || event.messages.length !== 1 || !event.sessionID) return;
+      if (!matches(event) || !Array.isArray(event?.messages) || event.messages.length !== 1 || !event.sessionID) return;
       const id = event.sessionID;
       if (waiting.has(id)) return;
       // Explicit titles, other title providers and failed requests may never

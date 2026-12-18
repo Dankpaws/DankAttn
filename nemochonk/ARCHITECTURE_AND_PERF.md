@@ -37,11 +37,12 @@ format, checkpoint weights and reference fixtures are unchanged.
 
 ## Experimental shortcut overlap
 
-Set `DANKATTN_NC_OVERLAP=1` before launch to overlap the routed branch
-with GDP on Metal 4. The default is serial. During decode and target verification (1–16 rows)
-the 20 GDP blocks with MoE use the schedule below. During prefill, the
-same flag groups independent GDP projections, sparse Q/K/V projections,
-router and latent projections, and the routed output and shared W1.
+Set `DANKATTN_NC_OVERLAP=1` before launch to overlap the routed MoE branch
+with both GDP and DSA mixers on Metal 4. The default is serial. During decode
+and target verification (1–16 rows), all 28 MoE blocks (20 GDP + 8 DSA) overlap
+their routed branch with mixer work; GDP blocks follow the schedule below.
+During prefill, the same flag groups independent GDP projections, sparse Q/K/V
+projections, router and latent projections, and the routed output and shared W1.
 Per-op profiling retains serial barriers. Use ordinary unprofiled runs
 to measure throughput.
 
@@ -80,20 +81,26 @@ sequentially with a separate BF16 KV cache. Set `DANKATTN_MTP_DEPTH` to
 with a confidence check for a fourth.
 Only the final shifted row goes through the draft vocabulary projection.
 
-Lookup tries a matching trigram before MTP. With MTP enabled the earlier
-continuation needs room for the configured depth before the current trigram.
-The match length caps the proposal at up to 15 tokens. MTP still advances
-its shifted KV and index caches on lookup hits and single-token rounds.
+A request-local variable-length suffix lookup runs before MTP, matching the
+longest suffix of 3–32 tokens (seeded by the final trigram) with
+frequency-ranked continuations and proposing up to 15 tokens. With MTP enabled,
+the earlier continuation needs room for the configured depth before the current
+suffix. MTP still advances its shifted KV and index caches on lookup hits and
+single-token rounds.
 
-By default, verification of up to five input rows writes intermediate GDP
-matrices and convolution rings into four additional banks (120.75 MiB on
-the full pack). On a mismatch the decoder selects the bank after the last
-committed input. The target KV and hidden rows are already in order. The
-mismatching target sample becomes the next anchor. Longer lookup spans,
-packs that would exceed the engine's wired budget, and
-`DANKATTN_NC_PREFIX=0` use two-bank restore and replay for partial commits.
-Run `prefixcheck` with a prompt and at least 35 rows of capacity to compare
-consecutive partial commits with direct execution.
+By default, verification of up to five input rows (`M <= 5`) runs a specialized
+`Tape=false` GDP ogate kernel that writes intermediate GDP matrices and
+convolution rings into four additional prefix banks (120.75 MiB on the full
+pack) with zero tape overhead. Wider verification batches (`M = 6..16`, such as
+lookup proposals) run the `Tape=true` GDP ogate kernel, which records an
+11-row compact GDP update tape (~23.75 MiB in borrowed scratch) covering
+`keep = 5..15` for zero-recompute rollback. On a mismatch, the decoder selects
+the matching prefix bank (`keep = 1..4`) or replays the compact tape
+(`keep = 5..15`). Packs that would exceed the engine's 86.5 GiB wired-memory
+ceiling and `DANKATTN_NC_PREFIX=0` fall back to two-bank restore and replay.
+Run `prefixcheck` with a prompt and at least 35 rows of capacity to verify
+both direct prefix banks (`keep = 1..4`) and compact tape rollback
+(`keep = 5..15`) against direct execution.
 
 Set `DANKATTN_NC_ADAPTIVE=1` without an explicit valid `DANKATTN_MTP_DEPTH`
 to let each request probe depths 1–3 and single-token decode. The controller
@@ -108,11 +115,11 @@ actual depth histogram, lookup acceptance, prefix selections and replays.
 
 By default the decoder tries a fourth MTP draft when all three
 initial drafts have a top-1 minus top-2 logit gap of at least 3. The gap is
-measured before sampling or masks. It is a heuristic, not a probability.
-The MTP projection reduces both candidates on the GPU. The host checks
-all three gaps together before scheduling the extra pass. Verification
-still uses the target model. Five-row BF16 and MXFP8 projections use a
-dedicated tile even when the gate is off.
+measured on the GPU before sampling or masks (eliminating mid-draft host
+synchronization). It is a heuristic, not a probability. The GPU gates the
+fourth-draft indirect dispatch directly; verification still uses the target
+model. Five-row BF16 and MXFP8 projections use a dedicated tile even when the
+gate is off.
 
 Set `DANKATTN_NC_FOURTH_MARGIN=0` to disable the gate or choose a finite
 positive threshold to tune it. Invalid values disable the gate. A valid
@@ -178,24 +185,62 @@ TBD — populate via recipe_provenance.py --render-card after Mac Studio pack & 
 Record the pack hashes, source revision, hardware, OS, build flags, CAP, per-prompt
 KL and agreement, prefill and decode rates, and accepted versus proposed drafts.
 
+### Environment variables and opt-in flags
+
+| Variable | Default | Mode | Behavior |
+| --- | --- | --- | --- |
+| `DANKATTN_NC_OVERLAP` | `0` | Opt-in (`1`) | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
+| `DANKATTN_NC_PREFIX` | `1` | Default-on (`0` disables) | GDP prefix banks (`keep=1..4`) + compact update tape (`keep=5..15`) for partial-commit rollback. |
+| `DANKATTN_NC_FOURTH_MARGIN` | `3.0` | Default-on (`0` disables) | GPU confidence margin threshold for attempting a 4th MTP draft. |
+| `DANKATTN_NC_ADAPTIVE` | `0` | Opt-in (`1`) | Request-local adaptive MTP depth (1–3 + AR cooldown) and lookup profitability tracking. |
+| `DANKATTN_NC_CONSTRAINED` | `0` | Opt-in (`1`) | Enable speculative decoding on grammar-constrained (`json_object` / `json_schema`) requests. |
+| `DANKATTN_NC_RESUME` | `0` | Opt-in (`1`) | Multi-boundary in-memory text-prompt checkpoint cache on the worker. |
+| `DANKATTN_NC_RESUME_SLOTS` | `3` | With `RESUME=1` (`1..4`) | Number of retained prompt checkpoint boundaries along the active lineage. |
+| `DANKATTN_MTP_DEPTH` | unset | Optional (`1..4`) | Fix MTP draft depth; overrides both `DANKATTN_NC_ADAPTIVE` and `DANKATTN_NC_FOURTH_MARGIN`. |
+| `NEMOCHONK_CAP` / `DANKATTN_CAP` | `1048576` | Server/CLI | Context capacity (affects KV and checkpoint memory budget). |
+
 ### Prompt reuse (experimental)
 
-Set `DANKATTN_NC_RESUME=1` on the worker to retain the last text prompt in
-memory. A strict token extension with matching speculation mode reuses that
-boundary. Retries, branches, images and mode changes start cold. Cancellation
-or errors discard the boundary. Use only within one trust domain since the
-slot is shared across requests. The default is off. Allow about 30.4 MiB for
-a full pack plus four bytes per context token. The worker reports reused tokens
-through OPUS. Prefill chunk boundaries can affect floating point reductions.
+Set `DANKATTN_NC_RESUME=1` on the worker to retain multiple text-prompt
+checkpoints in memory along the active conversation lineage (`3` boundaries by
+default, configurable from `1` to `4` with `DANKATTN_NC_RESUME_SLOTS`). A
+follow-up request with matching speculation mode restores the longest strict
+token prefix and invalidates any skipped descendants because KV/index storage
+is shared. When full, the cache preserves the root boundary (when 2+ slots are
+configured) and recycles the oldest intermediate boundary. Equal-length retries
+cannot reuse their own boundary (logits must be recomputed), but can still
+reuse a shorter matching ancestor. Images, mode changes, cancellation, or
+errors discard checkpoints.
+
+Use only within one trust domain since the cache is shared across requests on
+that worker. The default is off. Each checkpoint uses about 30.375 MiB plus
+4 bytes per context token (~34.4 MiB at 1M cap per slot, or ~103.1 MiB for the
+default 3 slots). If all requested slots do not fit within the engine's
+86.5 GiB wired-memory budget (after GDP prefix banks), resume is disabled with
+a warning. The worker reports reused tokens through OPUS. Prefill chunk
+boundaries can affect floating-point reductions.
 
 Run `DANKATTN_NC_RESUME=1 build/dankattn-nemochonk PACK resumecheck` for
 uninterrupted versus restored logits and drafts. Run
 `python3 nemochonk/check_resume.py build/dankattn-nemochonk PACK` to check
-the worker protocol with reuse off and on. Set DANKATTN_CAP to at least 8517
+the worker protocol with reuse off and on. Set `DANKATTN_CAP` to at least 8517
 for the protocol test.
 
 Check `usage.prompt_tokens_details.cached_tokens` on chat responses. A tool
 result can reuse the prompt before the last assistant reply even when the
 client reformats that reply. Keep tool schemas, settings and prior history
-stable. An unrelated request can replace the slot, including an automatic
-chat title. See the [optional OpenCode plugin](../integrations/opencode/README.md).
+stable. An unrelated request can still invalidate the shared lineage, including
+an automatic chat title. See the [optional OpenCode plugin](../integrations/opencode/README.md).
+
+### Documented dead ends
+
+- **macOS 27.3 Metal 4.1 native FP4/FP8 `matmul2d` (M5 Ultra, 2026-12-17):**
+  Benchmarked Apple's new multi-plane `tensor_blockwise<UE8M0, 32, 1>`
+  `matmul2d` (`MXFP8 × MXFP8 → FP32` and `FP16 × MXFP4 → FP32`) directly
+  against DankAttn's swizzled `mm2.metal` `mmp`/`mmpg` kernels on M5 Ultra.
+  Native `matmul2d` verified exact FP32 accumulation and `UE8M0` scaling, but
+  offered no compute multiplier over BF16 (~80–99 TFLOP/s ceiling) and no
+  `FP8 × FP4` (`w4a8`) operand pair. DankAttn's existing `mmp`/`mmpg` already
+  outperformed native `matmul2d` on dense MXFP8 FFNs (87.1 vs. 80.3 TFLOP/s)
+  and realistic 40-row grouped MXFP4 MoE prefill (86.9 vs. 50.1 TFLOP/s). Kept
+  the v1 swizzled pack and `mmp`/`mmpg` kernels.

@@ -582,6 +582,7 @@ static inline uint nc_select_top10(device const float* logits, device const floa
     score[i] = sigm(logits[e]) + bias[e];
   }
   uint expert = 0;
+  uint used = 0;
   for (uint j = 0; j < 10; ++j) {
     // Reduce scores independently of the ID tie break. Only the winning
     // rank needs its unbiased sigmoid, so keep it out of the search loop.
@@ -595,14 +596,16 @@ static inline uint nc_select_top10(device const float* logits, device const floa
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 16; ++i)
       hits |= score[i] == best ? (1u << i) : 0u;
+    const uint avail = (~used) & 0xFFFFu;
+    const uint fallback_id = avail ? ctz(avail) * 32 + lane : 512u;
     const uint id = best > -INFINITY ? ctz(hits) * 32 + lane : lane;
-    const uint pick = simd_min(best == high ? id : 512u);
-    if (lane == j) expert = high > -INFINITY ? pick : 512u;
+    const uint pick = high > -INFINITY ? simd_min(best == high ? id : 512u) : simd_min(fallback_id);
+    if (lane == j) expert = pick < 512u ? pick : 512u;
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 16; ++i)
-      if (pick == i * 32 + lane) score[i] = -INFINITY;
+      if (pick == i * 32 + lane) { score[i] = -INFINITY; used |= (1u << i); }
   }
-  const float selected = expert < 512 ? sigm(logits[expert]) : 0.0f;
+  const float selected = (expert < 512 && isfinite(logits[expert])) ? sigm(logits[expert]) : 0.0f;
   float sum = 0;
 #pragma clang loop unroll(full)
   for (ushort j = 0; j < 10; ++j) sum += simd_shuffle(selected, j);

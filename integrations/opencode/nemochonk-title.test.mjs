@@ -42,3 +42,11 @@ test("cleanup and missing title both release waiters", { timeout: 3000 }, async 
   close();
   await pending;
 });
+
+test("malformed or incomplete events are ignored without throwing", async t => {
+  const { start, response } = await setup(t);
+  for (const event of [null, {}, { model: null }, { ...first, messages: null }]) {
+    await response(event);
+    assert.equal(await Promise.race([start(event), Promise.resolve("blocked")]), undefined);
+  }
+});

@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## v2026.12.17.1
 
-- NemoChonk can now [resume a text prompt](nemochonk/ARCHITECTURE_AND_PERF.md#prompt-reuse-experimental) across requests with `DANKATTN_NC_RESUME=1`. This opt-in cache holds one prompt per worker. An [optional OpenCode plugin](integrations/opencode/README.md) helps keep automatic titles from evicting the first prompt before a tool result arrives.
+### NemoChonk Wave 3 performance, precision, and speculative decoding (#92)
+
+- **Metal 4 kernel & precision improvements:** Upgraded NemoChonk prefill, decode, and 5-row verification kernels (2,048-row prefill chunks with bounded DSA score storage) and kept MXFP4/MXFP8 projection accumulators, selected BF16 projections, and residual streams in FP32 so all four FP32 reference fixtures pass below the BF16 KL ceiling without changing the v1 pack format.
+- **GPU-gated 4th MTP draft (default-on):** The GPU checks all three initial MTP logit margins against `DANKATTN_NC_FOURTH_MARGIN` (default `3.0`; set `0` to disable, or set `DANKATTN_MTP_DEPTH=1..4` to fix depth) and gates the 4th draft directly via indirect dispatch without a mid-draft host sync.
+- **Variable-length suffix lookup (3–32 tokens):** Request-local suffix lookup matches 3–32 tokens with frequency-ranked continuations and proposes up to 15 tokens before falling back to MTP.
+- **Zero-recompute GDP rollback (default-on):** Specialized `Tape=false` GDP ogate (`M <= 5`) uses 4 prefix banks for `keep=1..4`, and `Tape=true` (`M > 5`) records a compact 11-row GDP update tape (~23.75 MiB in borrowed scratch) for `keep=5..15`. Set `DANKATTN_NC_PREFIX=0` to use two-bank restore-and-replay.
+- **Opt-in performance & serving flags:** `DANKATTN_NC_OVERLAP=1` (GDP + DSA shortcut MoE overlap), `DANKATTN_NC_ADAPTIVE=1` (request-local adaptive MTP depth + AR cooldown), `DANKATTN_NC_CONSTRAINED=1` (speculative decoding for `json_object`/`json_schema` requests), and `DANKATTN_NC_RESUME=1` with `DANKATTN_NC_RESUME_SLOTS=1..4` (default `3`, multi-boundary in-memory text-prompt checkpoint cache along the active lineage). See [opt-in flags & architecture](nemochonk/ARCHITECTURE_AND_PERF.md#environment-variables-and-opt-in-flags) and the [optional OpenCode title plugin](integrations/opencode/README.md).
+- **Documented dead end:** Benchmarked macOS 27.3 Metal 4.1 native multi-plane FP4/FP8 `matmul2d` on M5 Ultra; existing swizzled `mmp`/`mmpg` kernels outperformed native `matmul2d` on dense MXFP8 FFNs and 40-row grouped MXFP4 MoE prefill, so the v1 pack layout is retained.
 
 ## v2026.12.17
 

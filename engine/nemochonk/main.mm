@@ -193,37 +193,42 @@ static int resume_check(Model& m) {
 // Poison the rejected suffix so stale convolution, KV or hidden rows show up
 // on the next step. Each keep length starts at all three ring offsets.
 static int prefix_check(Model& m, Tokens ids) {
-  constexpr uint32_t width = MAX_MTP_DEPTH + 1;
-  std::vector<float> reference;
-  Tokens drafts;
-  for (bool verify : {false, true}) {
-    m.reset();
-    size_t offset = 0;
-    for (uint32_t round = 0; round <= 3 * MAX_MTP_DEPTH; ++round) {
-      uint32_t keep = 1 + round % MAX_MTP_DEPTH;
-      Tokens chunk;
-      for (uint32_t i = 0; i < keep; ++i) chunk.push_back(ids[(m.pos+i)%ids.size()]);
-      if (verify) {
-        m.save();
-        chunk.resize(width, 1000 + round);
-      }
-      m.step(chunk);
-      if (verify && !m.select_prefix(keep)) mtl::die("GDP prefix capture unavailable");
-      if (verify) {
-        if (memcmp(reference.data()+offset, m.row(0), size_t(keep)*VOCAB*sizeof(float)))
-          mtl::die("GDP prefix logit mismatch");
-      } else reference.insert(reference.end(), m.row(0), m.row(keep));
-      offset += size_t(keep)*VOCAB;
-      if (m.has_mtp) {
-        Tokens shifted(chunk.begin()+1, chunk.begin()+keep);
-        shifted.push_back(ids[m.pos%ids.size()]);
-        auto next = m.draft_multi(shifted, 1);
+  auto run_sweep = [&](uint32_t width, uint32_t min_keep, uint32_t max_keep, uint32_t rounds) {
+    std::vector<float> reference;
+    Tokens drafts;
+    for (bool verify : {false, true}) {
+      m.reset();
+      size_t offset = 0;
+      const uint32_t span = max_keep - min_keep + 1;
+      for (uint32_t round = 0; round < rounds; ++round) {
+        uint32_t keep = min_keep + round % span;
+        Tokens chunk;
+        for (uint32_t i = 0; i < keep; ++i) chunk.push_back(ids[(m.pos+i)%ids.size()]);
         if (verify) {
-          if (next.front() != drafts[round]) mtl::die("GDP prefix MTP mismatch");
-        } else drafts.push_back(next.front());
+          m.save();
+          chunk.resize(width, 1000 + round);
+        }
+        m.step(chunk);
+        if (verify && !m.select_prefix(keep)) mtl::die("GDP prefix capture unavailable");
+        if (verify) {
+          if (memcmp(reference.data()+offset, m.row(0), size_t(keep)*VOCAB*sizeof(float)))
+            mtl::die("GDP prefix logit mismatch");
+        } else reference.insert(reference.end(), m.row(0), m.row(keep));
+        offset += size_t(keep)*VOCAB;
+        if (m.has_mtp) {
+          Tokens shifted(chunk.begin()+1, chunk.begin()+keep);
+          shifted.push_back(ids[m.pos%ids.size()]);
+          auto next = m.draft_multi(shifted, 1);
+          if (verify) {
+            if (next.front() != drafts[round]) mtl::die("GDP prefix MTP mismatch");
+          } else drafts.push_back(next.front());
+        }
       }
     }
-  }
+  };
+  // Direct prefix banks (width 5, keep 1..4) and compact GDP update tape (width 16, keep 5..15).
+  run_sweep(MAX_MTP_DEPTH + 1, 1, MAX_MTP_DEPTH, 3 * MAX_MTP_DEPTH + 1);
+  run_sweep(MAXM, MAX_MTP_DEPTH + 1, MAXM - 1, MAXM - 1 - MAX_MTP_DEPTH);
   puts("prefixcheck PASS");
   return 0;
 }
