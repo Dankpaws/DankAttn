@@ -34,6 +34,10 @@ static inline float4 nc_mx4_quartet(NcMx4Quartets q, uint high) {
               : float4(q.a.x, q.b.x, q.c.x, q.d.x);
 }
 
+static inline float4 nc_mx4_quartet(uint w) {
+  return nc_mx4_quartet(nc_mx4_unpack(w), 0);
+}
+
 // Defined later in nemochonk.metal.
 static inline bfloat nc_quant_value(float v, thread float& scale, thread uchar& code);
 
