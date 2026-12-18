@@ -66,6 +66,10 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
     floor_ = max(floor_, fkey_inv(pref_need[0]));
   }
   if (top_p > 0.0f && top_p < 1.0f) {
+    // Scale fixed-point weights so even if all N tokens land in one bin with weight 1.0,
+    // the 32-bit atomic counter cannot wrap (< 2^31 + N/2 < 2^32).
+    const float coarse_scale = min(65536.0f, 2147483648.0f / float(max(N, 1u)));
+    const float fine_scale = min(16777216.0f, 2147483648.0f / float(max(N, 1u)));
     for (uint i = tid; i < 256; i += ntg) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float z = 0.0f;
@@ -75,13 +79,13 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
         const float w = exp(l - M_);
         z += w;
         const uint b = uint(clamp(int((M_ - l) * 8.0f), 0, 255));
-        atomic_fetch_add_explicit(&hist[b], uint(w * 65536.0f + 0.5f), memory_order_relaxed);
+        atomic_fetch_add_explicit(&hist[b], uint(w * coarse_scale + 0.5f), memory_order_relaxed);
       }
     }
     const float Z = tg_sum(z, bm, tid, ntg);
     const float target = top_p * Z;
     if (tid == 0) {
-      const ulong tgt_q = ulong(target * 65536.0f);
+      const ulong tgt_q = ulong(target * coarse_scale);
       ulong acc = 0;
       uint bstar = 255;
       for (uint b = 0; b < 256; b++) {
@@ -108,13 +112,13 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
         } else if (l >= lo) {
           const float w = exp(l - M_);
           const uint b = uint(clamp(int((hi - l) * inv_w), 0, 255));
-          atomic_fetch_add_explicit(&hist[b], uint(w * 16777216.0f + 0.5f), memory_order_relaxed);
+          atomic_fetch_add_explicit(&hist[b], uint(w * fine_scale + 0.5f), memory_order_relaxed);
         }
       }
       const float A = tg_sum(above, bm, tid, ntg);
       if (tid == 0) {
         const float rem = max(0.0f, target - A);
-        const ulong rem_q = ulong(rem * 16777216.0f);
+        const ulong rem_q = ulong(rem * fine_scale);
         ulong acc = 0;
         uint fstar = 255;
         for (uint b = 0; b < 256; b++) {
@@ -136,17 +140,19 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
 #ifdef DANK_SAMPLING_STANDALONE
 
 struct DankSampleArgs {
-  uint V;          // valid vocab size
-  uint use_mask;   // 1: apply bitmask[i >> 5] & (1u << (i & 31))
-  uint want_lp;    // 1: compute chosen_lp + top n_top logprobs
-  uint n_top;      // 0..20
-  float temp;      // <= 0: greedy
-  float top_p;     // (0, 1)
-  uint top_k;      // > 0
-  float min_p;     // > 0
-  uint s0, s1;     // seed lo/hi
-  uint pos;        // token position
-  uint selected;   // < V: logprobs for the token already sampled by the model
+  uint V;              // valid vocab size
+  uint use_mask;       // 1: apply bitmask[i >> 5] & (1u << (i & 31))
+  uint want_lp;        // 1: compute chosen_lp + top n_top logprobs
+  uint n_top;          // 0..20
+  float temp;          // <= 0: greedy
+  float top_p;         // (0, 1)
+  uint top_k;          // > 0
+  float min_p;         // > 0
+  uint s0, s1;         // seed lo/hi
+  uint pos;            // token position
+  uint selected;       // < V: logprobs for the token already sampled by the model
+  uint logits_stride;  // float stride between rows (0 for single row)
+  uint mask_words;     // uint32 stride between row masks (0 for single row)
 };
 
 struct DankSampleOut {
@@ -196,16 +202,23 @@ static inline float radix_kth_masked(device const float* r, device const uint* m
   return fkey_inv(pref_need[0]);
 }
 
-// Single-threadgroup (1024 threads) GPU masked sampler + exact logprobs / top-K logprobs.
-// Eliminates the 800 KB logits memcpy and 200k-element CPU scan on OPMK and logprobs requests.
-kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
-                                  device const uint* mask [[buffer(1)]],
-                                  device DankSampleOut* out [[buffer(2)]],
-                                  constant DankSampleArgs& a [[buffer(3)]],
+// One threadgroup (1024 threads) per row: GPU masked sampler + exact logprobs / top-K logprobs.
+// Eliminates the 800 KB logits memcpy and 200k-element CPU scan on OPMK and logprobs requests,
+// and batches speculative verify rows into a single GPU dispatch.
+kernel void dank_sample_masked_lp(device const float* logits [[buffer(0)]],
+                                  device const uint* masks [[buffer(1)]],
+                                  device DankSampleOut* outs [[buffer(2)]],
+                                  constant DankSampleArgs* args [[buffer(3)]],
+                                  uint row [[threadgroup_position_in_grid]],
                                   ushort tid [[thread_index_in_threadgroup]]) {
+  const DankSampleArgs a = args[row];
+  device const float* r = logits + size_t(row) * a.logits_stride;
+  device const uint* mask = masks + size_t(row) * a.mask_words;
+  device DankSampleOut* out = outs + row;
   constexpr ushort NTG = 1024;
   threadgroup float sh_v[32];
   threadgroup uint sh_i[32];
+  threadgroup uint sh_c[32];
   threadgroup atomic_uint hist[256];
   threadgroup uint pref_need[2];
   threadgroup atomic_uint top_cnt;
@@ -215,63 +228,124 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
   const ushort sg = tid >> 5;
   const ushort lane = tid & 31u;
 
-  // Helper: reduce (val, id) max across 1024 threads with smallest-id tie-break into (sh_v[0], sh_i[0]).
-  // Pass 1: find max_l and best_id over allowed tokens.
+  // Helper: reduce (val, id) max across 1024 threads with smallest-id tie-break into (sh_v[0], sh_i[0]),
+  // and count eligible masked tokens into sh_c[0].
+  // Pass 1: find max_l, best_id, and eligible count over allowed tokens.
   float lv = -INFINITY;
-  uint li = 0u;
+  uint li = 0xFFFFFFFFu;
+  uint lcnt = 0u;
   for (uint i = tid; i < a.V; i += NTG) {
     if (!mask_ok(mask, a.use_mask, i)) continue;
+    lcnt++;
     const float v = r[i];
-    if (v > lv || (v == lv && i < li)) { lv = v; li = i; }
+    if (v > lv || (v == lv && i < li) || (lv == -INFINITY && li == 0xFFFFFFFFu)) {
+      lv = isfinite(v) ? v : -INFINITY;
+      li = i;
+    }
   }
+  const uint sgc = simd_sum(lcnt);
   for (ushort off = 16; off > 0; off >>= 1) {
     const float ov = simd_shuffle_down(lv, off);
     const uint oi = simd_shuffle_down(li, off);
     if (ov > lv || (ov == lv && oi < li)) { lv = ov; li = oi; }
   }
-  if (lane == 0) { sh_v[sg] = lv; sh_i[sg] = li; }
+  if (lane == 0) { sh_v[sg] = lv; sh_i[sg] = li; sh_c[sg] = sgc; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
     float bv = sh_v[0];
     uint bi = sh_i[0];
+    uint bc = sh_c[0];
     for (ushort s = 1; s < 32; s++) {
+      bc += sh_c[s];
       if (sh_v[s] > bv || (sh_v[s] == bv && sh_i[s] < bi)) { bv = sh_v[s]; bi = sh_i[s]; }
     }
     sh_v[0] = bv;
     sh_i[0] = bi;
+    sh_c[0] = bc;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float max_l = sh_v[0];
-  uint chosen = sh_i[0];
+  uint chosen = (sh_i[0] < a.V) ? sh_i[0] : 0u;
+  const uint eligible = sh_c[0];
+  // Ensure every thread has consumed sh_v[0]/sh_i[0] before Pass 2 or Pass 3 reuses sh_v/sh_i.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Pass 2: temperature + min_p / top_k / top_p + deterministic Gumbel-max sampling.
+  // Note: top_k == 1 deterministically picks the highest-logit token with lowest-ID tie-break (`chosen`).
   if (a.selected < a.V) chosen = a.selected;
-  else if (a.temp > 0.0f && isfinite(max_l)) {
+  else if (a.temp > 0.0f && a.top_k != 1u && isfinite(max_l)) {
     const float it = 1.0f / a.temp;
     const float M_ = max_l * it;
     const float lmin = (a.min_p > 0.0f) ? log(a.min_p) : -1e30f;
     float floor_ = M_ + lmin;
-    if (a.top_k > 0u && a.top_k < a.V) {
-      floor_ = max(floor_, radix_kth_masked(r, mask, a.use_mask, a.V, it, a.top_k, hist, pref_need, tid, NTG));
+    float kth_tie_val = -INFINITY;
+    uint kth_max_id = 0xFFFFFFFFu;
+    if (a.top_k > 0u && a.top_k < eligible) {
+      const float kth = radix_kth_masked(r, mask, a.use_mask, a.V, it, a.top_k, hist, pref_need, tid, NTG);
+      const uint ties_needed = pref_need[1];
+      if (kth >= floor_) {
+        floor_ = kth;
+        // Check if ties at kth exceed ties_needed; if so, find the exact ties_needed-th lowest ID
+        // so GPU top_k matches CPU descending-logit / ascending-ID truncation.
+        uint local_ties = 0u;
+        for (uint i = tid; i < a.V; i += NTG) {
+          if (mask_ok(mask, a.use_mask, i) && (r[i] * it) == kth) local_ties++;
+        }
+        const uint sgt = simd_sum(local_ties);
+        if (lane == 0) sh_c[sg] = sgt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+          uint tot = 0u;
+          for (ushort s = 0; s < 32; s++) tot += sh_c[s];
+          sh_c[0] = tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint total_ties = sh_c[0];
+        if (total_ties > ties_needed) {
+          kth_tie_val = kth;
+          uint lo_id = 0u, hi_id = a.V - 1u;
+          while (lo_id < hi_id) {
+            const uint mid = lo_id + ((hi_id - lo_id) >> 1);
+            uint cnt = 0u;
+            for (uint i = tid; i <= mid; i += NTG) {
+              if (mask_ok(mask, a.use_mask, i) && (r[i] * it) == kth) cnt++;
+            }
+            const uint sg_cnt = simd_sum(cnt);
+            if (lane == 0) sh_c[sg] = sg_cnt;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+              uint tot = 0u;
+              for (ushort s = 0; s < 32; s++) tot += sh_c[s];
+              sh_c[0] = tot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sh_c[0] >= ties_needed) hi_id = mid;
+            else lo_id = mid + 1u;
+          }
+          kth_max_id = lo_id;
+        }
+      }
     }
     if (a.top_p > 0.0f && a.top_p < 1.0f) {
+      const float coarse_scale = min(65536.0f, 2147483648.0f / float(max(eligible, 1u)));
+      const float fine_scale = min(16777216.0f, 2147483648.0f / float(max(eligible, 1u)));
       for (uint i = tid; i < 256u; i += NTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       float z = 0.0f;
       for (uint i = tid; i < a.V; i += NTG) {
         if (!mask_ok(mask, a.use_mask, i)) continue;
         const float l = r[i] * it;
-        if (l >= floor_) {
+        if (l >= floor_ && !(l == kth_tie_val && i > kth_max_id)) {
           const float w = exp(l - M_);
           z += w;
           const uint b = uint(clamp(int((M_ - l) * 8.0f), 0, 255));
-          atomic_fetch_add_explicit(&hist[b], uint(w * 65536.0f + 0.5f), memory_order_relaxed);
+          atomic_fetch_add_explicit(&hist[b], uint(w * coarse_scale + 0.5f), memory_order_relaxed);
         }
       }
       const float Z = tg_sum(z, sh_v, tid, NTG);
       const float target = a.top_p * Z;
       if (tid == 0) {
-        const ulong tgt_q = ulong(target * 65536.0f);
+        const ulong tgt_q = ulong(target * coarse_scale);
         ulong acc = 0;
         uint bstar = 255u;
         for (uint b = 0; b < 256u; b++) {
@@ -293,18 +367,19 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
         for (uint i = tid; i < a.V; i += NTG) {
           if (!mask_ok(mask, a.use_mask, i)) continue;
           const float l = r[i] * it;
+          if (l == kth_tie_val && i > kth_max_id) continue;
           if (l >= hi) {
             above += exp(l - M_);
           } else if (l >= lo) {
             const float w = exp(l - M_);
             const uint b = uint(clamp(int((hi - l) * inv_w), 0, 255));
-            atomic_fetch_add_explicit(&hist[b], uint(w * 16777216.0f + 0.5f), memory_order_relaxed);
+            atomic_fetch_add_explicit(&hist[b], uint(w * fine_scale + 0.5f), memory_order_relaxed);
           }
         }
         const float A = tg_sum(above, sh_v, tid, NTG);
         if (tid == 0) {
           const float rem = max(0.0f, target - A);
-          const ulong rem_q = ulong(rem * 16777216.0f);
+          const ulong rem_q = ulong(rem * fine_scale);
           ulong acc = 0;
           uint fstar = 255u;
           for (uint b = 0; b < 256u; b++) {
@@ -325,7 +400,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
     for (uint i = tid; i < a.V; i += NTG) {
       if (!mask_ok(mask, a.use_mask, i)) continue;
       const float ls = r[i] * it;
-      if (ls >= floor_) {
+      if (ls >= floor_ && !(ls == kth_tie_val && i > kth_max_id)) {
         const float g = ls + gumbel(a.s0, a.s1, a.pos, i);
         if (g > bg || (g == bg && i < bi)) { bg = g; bi = i; }
       }
@@ -356,33 +431,43 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
     float z = 0.0f;
     for (uint i = tid; i < a.V; i += NTG) {
       if (!mask_ok(mask, a.use_mask, i)) continue;
-      z += exp(r[i] - max_l);
+      const float v = r[i];
+      if (isfinite(v)) z += exp(v - max_l);
     }
     const float Z = tg_sum(z, sh_v, tid, NTG);
     const float lse = max_l + log(max(Z, 1e-30f));
     chosen_lp = r[chosen] - lse;
 
-    const uint k_want = min(a.n_top, 20u);
+    const uint k_want = min(min(a.n_top, 20u), eligible);
     if (k_want > 0u) {
-      const float kth = radix_kth_masked(r, mask, a.use_mask, a.V, 1.0f, k_want, hist, pref_need, tid, NTG);
       if (tid == 0) atomic_store_explicit(&top_cnt, 0u, memory_order_relaxed);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      // Collect strictly greater first so ties at kth can never crowd out higher logits
-      for (uint i = tid; i < a.V; i += NTG) {
-        if (!mask_ok(mask, a.use_mask, i)) continue;
-        const float v = r[i];
-        if (v > kth) {
+      if (k_want == eligible) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < a.V; i += NTG) {
+          if (!mask_ok(mask, a.use_mask, i)) continue;
           const uint slot = atomic_fetch_add_explicit(&top_cnt, 1u, memory_order_relaxed);
-          if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = v; }
+          if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = r[i]; }
         }
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint i = tid; i < a.V; i += NTG) {
-        if (!mask_ok(mask, a.use_mask, i)) continue;
-        const float v = r[i];
-        if (v == kth) {
-          const uint slot = atomic_fetch_add_explicit(&top_cnt, 1u, memory_order_relaxed);
-          if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = v; }
+      } else {
+        const float kth = radix_kth_masked(r, mask, a.use_mask, a.V, 1.0f, k_want, hist, pref_need, tid, NTG);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Collect strictly greater first so ties at kth can never crowd out higher logits
+        for (uint i = tid; i < a.V; i += NTG) {
+          if (!mask_ok(mask, a.use_mask, i)) continue;
+          const float v = r[i];
+          if (v > kth) {
+            const uint slot = atomic_fetch_add_explicit(&top_cnt, 1u, memory_order_relaxed);
+            if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = v; }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < a.V; i += NTG) {
+          if (!mask_ok(mask, a.use_mask, i)) continue;
+          const float v = r[i];
+          if (v == kth) {
+            const uint slot = atomic_fetch_add_explicit(&top_cnt, 1u, memory_order_relaxed);
+            if (slot < 64u) { top_ids[slot] = i; top_vals[slot] = v; }
+          }
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -99,11 +99,14 @@ inline bool make_room(std::vector<Entry>& ents, const std::string& dir,
   return total_bytes(ents) <= budget - need && free_disk_bytes(dir) >= reserve + need;
 }
 
-// Unlink and erase any existing entry whose token sequence is a strict prefix of `newest.toks`.
+// Unlink and erase any existing entry whose token sequence is a prefix of `newest.toks`
+// AND whose usable restore interval is covered by `newest` (newest.floor <= entry.floor).
+// Without the floor check, a 32K Qwen snapshot (floor=32K) would evict a reusable 8K snapshot.
 template <typename Entry>
 inline void prune_subprefixes(std::vector<Entry>& ents, const Entry& newest) {
   for (size_t i = 0; i < ents.size();) {
-    if (!ents[i].toks.empty() && ents[i].path != newest.path && ents[i].toks.size() <= newest.toks.size() &&
+    if (!ents[i].toks.empty() && ents[i].path != newest.path &&
+        ents[i].toks.size() <= newest.toks.size() && newest.floor <= ents[i].floor &&
         proto::common_prefix(ents[i].toks, newest.toks, ents[i].toks.size()) == ents[i].toks.size() &&
         (!unlink(ents[i].path.c_str()) || errno == ENOENT)) {
       ents.erase(ents.begin() + long(i));

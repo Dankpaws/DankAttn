@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 import signal
@@ -114,7 +115,7 @@ DEFAULT_SPECS = [
 
 
 class ModelRouter:
-    def __init__(self, models: list[dict], python_bin: str, idle_unload_s: float = 0.0):
+    def __init__(self, models: list[dict], python_bin: str, idle_unload_s: float = 0.0, api_key: str = ""):
         self.models: dict[str, dict] = {}
         self.alias_map: dict[str, str] = {}
         for m in models:
@@ -124,7 +125,9 @@ class ModelRouter:
                 self.alias_map[a] = m["id"]
         self.python_bin = python_bin
         self.idle_unload_s = idle_unload_s
+        self.api_key = api_key
         self.active_id: str | None = None
+        self.active_backend_key: str = ""
         self.proc: subprocess.Popen | None = None
         self.inflight = 0
         self.switch_lock = asyncio.Lock()
@@ -140,20 +143,21 @@ class ModelRouter:
         return self.models.get(mid) if mid else None
 
     def _stop_active_sync(self):
-        if self.proc is None:
-            self.active_id = None
-            return
-        try:
-            self.proc.send_signal(signal.SIGTERM)
-            self.proc.wait(timeout=10)
-        except Exception:
-            try:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
+        proc = self.proc
         self.proc = None
         self.active_id = None
+        self.active_backend_key = ""
+        if proc is None:
+            return
+        try:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
 
     def _wait_ready_sync(self, port: int, timeout_s: float = 90.0) -> bool:
         deadline = time.monotonic() + timeout_s
@@ -188,8 +192,12 @@ class ModelRouter:
             ]
             if self.idle_unload_s > 0:
                 cmd += ["--idle-unload", str(self.idle_unload_s)]
-            self.proc = subprocess.Popen(cmd, env={**spec.get("env", {}), **os.environ})  # the caller's env wins
+            env = {**spec.get("env", {}), **os.environ}  # the caller's env wins
+            if self.api_key and not env.get("DANKATTN_API_KEY"):
+                env["DANKATTN_API_KEY"] = self.api_key
+            self.proc = subprocess.Popen(cmd, env=env)
             self.active_id = spec["id"]
+            self.active_backend_key = env.get("DANKATTN_API_KEY", "")
             ok = await asyncio.to_thread(self._wait_ready_sync, spec["port"])
             if not ok:
                 await asyncio.to_thread(self._stop_active_sync)
@@ -217,7 +225,14 @@ def discover_models(models_dir: str, config_path: str | None) -> list[dict]:
 
 
 def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) -> FastAPI:
-    app = FastAPI()
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(router._stop_active_sync)
+
+    app = FastAPI(lifespan=lifespan)
     install_security_middleware(app, allow_hosts=allow_hosts, api_key=api_key, max_body_mb=max_body_mb)
 
     @app.get("/health")
@@ -254,20 +269,35 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
             return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=503)
 
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        backend_key = router.active_backend_key or os.environ.get("DANKATTN_API_KEY", "") or api_key
+        if backend_key:
+            headers["Authorization"] = f"Bearer {backend_key}"
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}{path}", data=raw,
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers=headers, method="POST",
         )
         router.inflight += 1
         if body.get("stream"):
+            open_task = asyncio.create_task(asyncio.to_thread(urllib.request.urlopen, req, timeout=600.0))
             try:
-                resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=600.0)
+                resp = await asyncio.shield(open_task)
             except urllib.error.HTTPError as e:
                 router.inflight -= 1
                 return Response(content=e.read(), status_code=e.code, media_type="application/json")
             except Exception as e:
                 router.inflight -= 1
                 return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=502)
+            except BaseException:
+                router.inflight -= 1
+                def _close_abandoned(t):
+                    if not t.cancelled() and t.exception() is None:
+                        try:
+                            t.result().close()
+                        except Exception:
+                            pass
+                open_task.add_done_callback(_close_abandoned)
+                raise
 
             async def _stream():
                 try:
@@ -336,7 +366,7 @@ def main():
     args = ap.parse_args()
 
     models = discover_models(os.path.expanduser(args.models_dir), args.config)
-    router = ModelRouter(models, sys.executable, idle_unload_s=args.idle_unload)
+    router = ModelRouter(models, sys.executable, idle_unload_s=args.idle_unload, api_key=args.api_key)
     app = build_app(router, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 

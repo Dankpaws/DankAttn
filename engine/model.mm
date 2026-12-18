@@ -9,6 +9,7 @@
 #include "core/qwen_plan.h"
 #include "core/qwen_prefill.h"
 #include "core/prefill_rope.h"
+#include "core/spec_coord.h"
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -49,6 +50,8 @@ constexpr size_t PROF_OPS = dankattn::Rec::PROF_OPS;
 
 struct Rec : dankattn::Rec {
   bool branch_logits = false;  // forward_branches only, scoped to this joint decode
+  bool logits_only = false;    // exact verify (!observe): skip native argmax/sample since hook resamples from logits
+  bool skip_df2_taps = false;  // prefill/plain steps that will never consume DFlash2 taps
 
   Rec() {
     conc = false;
@@ -755,8 +758,10 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   for (int gi = 0; gi < 2; gi++)
     for (int ep = 0; ep < 3; ep++)
       k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}}), {{0u, ep}});
+  const bool pf_fast_cfg = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
   const bool hc_q8_on = !act_fp16 && !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
-  const bool hn_bf16 = !act_fp16 && hc_q8_on && !(getenv("DANKATTN_HN_BF16") && atoi(getenv("DANKATTN_HN_BF16")) == 0) &&
+  const bool hn_bf16 = !act_fp16 && pf_fast_cfg && hc_q8_on &&
+                       !(getenv("DANKATTN_HN_BF16") && atoi(getenv("DANKATTN_HN_BF16")) == 0) &&
                        attn_mma && (H % 128u) == 0u && fused_layout && !L.empty() && L[0].ahc_dn.gs == 128 &&
                        mix_dn.gs == 128;
   const bool yd_bf16 = !act_fp16 && !(getenv("DANKATTN_YD_BF16") && atoi(getenv("DANKATTN_YD_BF16")) == 0);
@@ -764,11 +769,11 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
     for (int gi = 0; gi < 2; gi++)
       for (int ep = 0; ep < 3; ep++) {
         k_mmp[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
-        k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+        k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", "8"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
         k_mmp_nf1f[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
         if (attn_mma) {
           static const int mmp_kc = getenv("DANKATTN_MMP_KC") ? atoi(getenv("DANKATTN_MMP_KC")) : 16;
-          auto d_i8 = with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMP_KC", std::to_string(mmp_kc)}});
+          auto d_i8 = with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", "8"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}, {"MMP_KC", std::to_string(mmp_kc)}});
           if (ep == 2 && hn_bf16) d_i8["HN_BF16"] = "1";
           k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", d_i8);
         }
@@ -780,7 +785,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
     k_epi2_w16 = mm2pipe(with(d16, {{"EPI", "2"}}));
     for (int ep = 0; ep < 3; ep++) {
       k_mmp_w16[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
-      k_mmp_w16_nf2[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      k_mmp_w16_nf2[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", "8"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
       k_mmp_w16_nf1f[ep] = C.pipe(mm, "mmp", with(d16, {{"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
     }
   }
@@ -950,6 +955,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   // Keep the partial layout paired for both ordinary and lane-batched attention.
   if (big_gpu && attn_mma && dankattn::env_b("DANKATTN_ATTN_PLANAR", true))
     at = "#define ATTN_PLANAR 1\n" + at;
+  if (dankattn::env_b("DANKATTN_ATTN_TILE_SPLITS", false))
+    at = "#define ATTN_TILE_SPLITS 1\n" + at;
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");
   if (attn_mma) {
@@ -1005,9 +1012,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
     g_gc = share ? share->g_gc : C.buf(size_t(nv) * nch * 4);
   }
   if (attn_mma) {
-    const size_t maxK = std::max<size_t>(size_t(H) * HC, std::max<size_t>(size_t(nv) * dv, size_t(nh) * hd));
+    const size_t maxK = std::max<size_t>({size_t(H) * HC, size_t(nv) * dv, size_t(nh) * hd, size_t(If)});
     const size_t max_i8 = std::max<size_t>(size_t(MP) * maxK, size_t(MP) * topk * I);
-    const size_t max_sc = std::max<size_t>(size_t(MP) * (maxK / 64), size_t(MP) * topk * (I / 64));
+    const size_t max_sc = std::max<size_t>(size_t(MP) * ((maxK + 63) / 64), size_t(MP) * topk * ((I + 63) / 64));
     x_i8 = share ? share->x_i8 : C.buf(max_i8);
     x_sc = share ? share->x_sc : C.buf(max_sc * 4);
   }
@@ -1103,7 +1110,6 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   ntiles = C.buf(16);
   tile_rows = C.buf(size_t(maxtiles) * 16 * 4);
   assign_pos = C.buf(size_t(MP) * topk * 4);
-  xg = share ? share->xg : C.buf(size_t(maxtiles) * 16 * H * 2);
   ysh = share ? share->ysh : C.buf(M * yo_n * 4);
   moe_o = share ? share->moe_o : C.buf(size_t(M) * H * 4);
   logits = share ? share->logits : C.buf(size_t(std::max(MAXM, SROWS)) * lm_head.N * 4);
@@ -1128,13 +1134,28 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   h_last_row = C.buf(size_t(W) * 4);
   for (int i = 0; i < NSLOT; i++) mtp_ids[i] = C.buf(MP * 4);
   q = share ? share->q : C.buf(size_t(M) * nh * hd * 4);
-  attn_part = share ? share->attn_part : C.buf(size_t(M) * nh * ASPLIT * (hd + 2) * 4);
+  // Dedicated prefill attention (attn_pf / attn_rows_pf*) never binds attn_part;
+  // only decode/verify (M <= MAXM) uses split-attention partials when attn_mma && attn_pf are active.
+  const bool attn_pf_on = !(getenv("DANKATTN_ATTN_PF") && atoi(getenv("DANKATTN_ATTN_PF")) == 0);
+  const size_t attn_part_rows = (attn_mma && attn_pf_on) ? size_t(std::max<uint32_t>(MAXM, 64u)) : size_t(M);
+  attn_part = share ? share->attn_part : C.buf(attn_part_rows * nh * ASPLIT * (hd + 2) * 4);
   gate = share ? share->gate : C.buf(size_t(M) * nh * hd * 4);
   iq = share ? share->iq : C.buf(size_t(M) * inh * ihd * 4);
   // Preserve a full-width row for each possible decode/verify row. Prefill
   // reuses the same storage with a stride based on the last live block.
-  const uint32_t requested = uint32_t(std::max(0, dankattn::env_i("DANKATTN_QSA_SLAB_ROWS", 0)));
-  const uint32_t sr = requested ? std::min(M, std::max({MAXM, 16u, requested})) : M;
+  // Default to a 512 MiB ceiling (512 rows at 1M context, full tile <= 128K);
+  // DANKATTN_QSA_SLAB_ROWS=0 restores uncapped full-tile storage.
+  const char* slab_env = getenv("DANKATTN_QSA_SLAB_ROWS");
+  uint32_t sr = M;
+  if (slab_env) {
+    const uint32_t requested = uint32_t(std::max(0, atoi(slab_env)));
+    if (requested) sr = std::min(M, std::max({MAXM, 16u, requested}));
+  } else {
+    const size_t blocks = std::max<size_t>(1, cap / ratio);
+    const size_t cap_words = (512ULL << 20) / sizeof(float);
+    const uint32_t auto_sr = uint32_t((std::min<size_t>(M, (cap_words + blocks - 1) / blocks) + 15u) / 16u * 16u);
+    sr = std::min(M, std::max({MAXM, 16u, auto_sr}));
+  }
   const size_t words = size_t(sr) * (cap / ratio + 1);
   scores = share ? share->scores : C.buf(words * sizeof(float));
   if (scores.length / sizeof(float) < size_t(std::min(M, std::max(MAXM, 16u))) * (cap / ratio))
@@ -1187,7 +1208,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   // Only mtp_lanes gathers into hsrc. Its aggregate row count is bounded
   // by VMAX, independent of the much larger prefill tile used by h_tgt.
   hsrc = C.buf(size_t(VMAX) * W * 4);
-  mtp_h = C.buf(size_t(M) * W * 4);
+  // encode_mtp() chunks prefill at MP / HC rows and decode/lanes at <= VMAX rows.
+  const size_t mtp_h_rows = std::max<size_t>(size_t(VMAX), (size_t(M) + HC - 1u) / HC);
+  mtp_h = C.buf(mtp_h_rows * W * 4);
   seed_h = C.buf(size_t(W) * 4);
   for (int i = 0; i < NSLOT; i++) seed_h_lane[i] = C.buf(size_t(W) * 4);
   erows = share ? share->erows : C.buf(size_t(M) * H * 4);
@@ -1632,7 +1655,8 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
     [e setBuffer:(e1 ? e1 : part) offset:0 atIndex:10];
     [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
-    [e dispatchThreadgroups:MTLSizeMake((use_i8 || nf2) ? ((w.N / 32 + 1) / 2) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
+    const uint32_t ch = (use_i8 || nf2) ? 8u : mmp_ch;
+    [e dispatchThreadgroups:MTLSizeMake((use_i8 || nf2) ? ((w.N / 32 + 1) / 2) : (w.N / 32), (M + 16 * ch - 1) / (16 * ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * ch, 1, 1)];
     return;
   }
   static const int sm_mode = getenv("DANKATTN_MM_SM") ? atoi(getenv("DANKATTN_MM_SM")) : 1;
@@ -1845,7 +1869,7 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
   static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
   static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
   const bool pf_hct = !dec(M);
-  const bool fuse_q8 = pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && mmp_eligible(M) && pf_fast && pf_i8 &&
+  const bool fuse_q8 = !act_fp16 && pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && mmp_eligible(M) && pf_fast && pf_i8 &&
                        fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
                        mix_dn.gs == 128;
   const uint32_t nt = pf_hct ? 256u : hct;

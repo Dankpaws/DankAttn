@@ -618,7 +618,21 @@ kernel void attn_rows(device const float* q [[buffer(0)]], device const float* g
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
   const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
+#ifdef ATTN_TILE_SPLITS
+  // Partition in complete 32-key tensor tiles (TT) across S splits so boundary lengths like
+  // 2049 keys schedule 65 tiles instead of 95 (+46% wasted tiles), while staying identical for
+  // multiples of 32*S (e.g. 2048). Since nsplits guarantees S <= ceil(ntok / 32), every split
+  // gets at least one full tile and only the final split can have a masked tail.
+  const uint ntiles = (ntok + TT - 1u) / TT;
+  const uint base_t = ntiles / S;
+  const uint rem_t = ntiles - base_t * S;
+  const uint t0 = sp * base_t + min(sp, rem_t);
+  const uint t1 = t0 + base_t + (sp < rem_t ? 1u : 0u);
+  const uint j_begin = min(ntok, t0 * TT);
+  const uint j_end = min(ntok, t1 * TT);
+#else
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
+#endif
   const float scale = rsqrt(float(a.hd));
   float qv[8];
   for (int i = 0; i < 8; i++) qv[i] = q[(row * a.nh + h) * a.hd + lane * 8 + i];
@@ -687,7 +701,21 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
   const uint ntok = all ? pos + 1 : nb_sel * a.ratio + (pos + 1 - tail0);
   const uint S = nsplits(ntok, a.skeys);
   if (sp >= S) return;
+#ifdef ATTN_TILE_SPLITS
+  // Partition in complete 32-key tensor tiles (TT) across S splits so boundary lengths like
+  // 2049 keys schedule 65 tiles instead of 95 (+46% wasted tiles), while staying identical for
+  // multiples of 32*S (e.g. 2048). Since nsplits guarantees S <= ceil(ntok / 32), every split
+  // gets at least one full tile and only the final split can have a masked tail.
+  const uint ntiles = (ntok + TT - 1u) / TT;
+  const uint base_t = ntiles / S;
+  const uint rem_t = ntiles - base_t * S;
+  const uint t0 = sp * base_t + min(sp, rem_t);
+  const uint t1 = t0 + base_t + (sp < rem_t ? 1u : 0u);
+  const uint j_begin = min(ntok, t0 * TT);
+  const uint j_end = min(ntok, t1 * TT);
+#else
   const uint per = (ntok + S - 1) / S, j_begin = sp * per, j_end = min(ntok, j_begin + per);
+#endif
   const float scale = rsqrt(float(HD));
   auto tokof = [&](uint j) -> uint {
     if (all) return j;
@@ -1558,7 +1586,12 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
 // Quad 0 handles (row0, row1) and Quad 1 handles (row2, row3) with identical per-thread register count
 // to attn_rows_pf2_mma (zero register spilling), while all 256 threads cooperatively load K8/V8 tiles
 // via coalesced 128-bit uint4 reads into shared KV_tg[32][256] (8 KB), halving KV DRAM bandwidth.
-// TG memory: KV_tg (8 KB) + KVsc_tg (0.5 KB) + Sp[2] (16 KB) + ublk_id/msk (5 KB) = ~29.8 KB (< 32 KB).
+// TG memory: KV_tg (8704 B) + KVsc_tg (512 B) + Sp[2] (16384 B) + ublk_id/hi/msk (6144 B) + tail/meta (120 B) = 31864 B (< 32 KiB).
+// 20-bit block IDs (16-bit ublk_id + 4-bit nibble-packed ublk_hi) support up to 1,048,575 blocks (~4M tokens).
+static inline uint ublk_load(threadgroup const ushort* lo, threadgroup const uchar* hi, uint idx) {
+  return uint(lo[idx]) | (((uint(hi[idx >> 1]) >> ((idx & 1u) << 2)) & 0xFu) << 16);
+}
+
 kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device const float* gate [[buffer(1)]],
                                  device const bfloat* Kc [[buffer(2)]], device const bfloat* Vc [[buffer(3)]],
                                  device const uint* sel [[buffer(4)]], device const uint* nsel [[buffer(5)]],
@@ -1571,6 +1604,7 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
   threadgroup half KVsc_tg[32][8];
   threadgroup float Sp[2][4][16][32];
   threadgroup ushort ublk_id[2048];
+  threadgroup uchar ublk_hi[1024];
   threadgroup uchar ublk_msk[1024];
   threadgroup uint utail_tok[8];
   threadgroup ushort utail_msk[8];
@@ -1608,8 +1642,10 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
       threadgroup const uint* blocks = scratch + 2048;
       for (uint i = l; i < u; i += 32u) ublk_id[i] = ushort(blocks[i] >> 4);
       for (uint i = 2u * l; i < u; i += 64u) {
-        const uint high = i + 1u < u ? blocks[i + 1u] << 4 : 0u;
-        ublk_msk[i >> 1] = uchar((blocks[i] & 15u) | high);
+        const uint high_msk = i + 1u < u ? (blocks[i + 1u] & 15u) << 4 : 0u;
+        ublk_msk[i >> 1] = uchar((blocks[i] & 15u) | high_msk);
+        const uint high_hi = i + 1u < u ? ((blocks[i + 1u] >> 20) & 0xFu) << 4 : 0u;
+        ublk_hi[i >> 1] = uchar(((blocks[i] >> 20) & 0xFu) | high_hi);
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1634,15 +1670,20 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
             if (bv[r] == mn) { msk |= (1u << r); idx[r]++; }
           }
           ublk_id[u] = ushort(mn);
-          if ((u & 1u) == 0u) ublk_msk[u >> 1] = uchar(msk);
-          else ublk_msk[u >> 1] |= uchar(msk << 4);
+          if ((u & 1u) == 0u) {
+            ublk_msk[u >> 1] = uchar(msk);
+            ublk_hi[u >> 1] = uchar((mn >> 16) & 0xFu);
+          } else {
+            ublk_msk[u >> 1] |= uchar(msk << 4);
+            ublk_hi[u >> 1] |= uchar(((mn >> 16) & 0xFu) << 4);
+          }
           u++;
         }
       }
       const uint tail0_0 = (pos[0] + 1u) & ~3u;
       const uint b_start = tail0_0 >> 2;
       uint b_msk = 0u;
-      if (u > 0u && uint(ublk_id[u - 1u]) == b_start) {
+      if (u > 0u && ublk_load(ublk_id, ublk_hi, u - 1u) == b_start) {
         u--;
         b_msk = (uint(ublk_msk[u >> 1]) >> ((u & 1u) << 2)) & 0xFu;
       }
@@ -1720,7 +1761,7 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
              (has[2] && j <= pos[2] ? 4u : 0u) | (has[3] && j <= pos[3] ? 8u : 0u);
       } else if (j < nb_tok) {
         const uint bi = j >> 2;
-        tt = (uint(ublk_id[bi]) << 2) | (j & 3u);
+        tt = (ublk_load(ublk_id, ublk_hi, bi) << 2) | (j & 3u);
         mk = ushort((uint(ublk_msk[bi >> 1]) >> ((bi & 1u) << 2)) & 0xFu);
       } else {
         const uint ti = j - nb_tok;

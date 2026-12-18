@@ -56,6 +56,8 @@ static uint32_t feed(hy4::Model& m, const std::vector<uint32_t>& toks, uint32_t&
 // token); a request whose prompt continues a file's history restores it and prefills only the rest.
 // HY4_PCACHE=<dir> (default <tree>/pcache, 0 = off), HY4_PCACHE_GB (LRU budget, default 40), HY4_PCACHE_FREE_GB
 // (the disk keeps at least this much free, default 15: the Mac had 21 GiB free on 2026-11-19).
+static std::vector<std::vector<std::pair<uint32_t, uint64_t>>>& slot_imgs();
+
 struct PrefixCache : dankattn::pcache::AsyncCache {
   static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
   hy4::Model::PrefixLoad load_res;
@@ -81,6 +83,7 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
         [this, &m](const std::string& p) { m.load_prefix_into(0, p, load_res); },
         [this, &m](double* ms) -> uint32_t {
           if (ms) *ms = load_res.ms;
+          if (!slot_imgs().empty()) slot_imgs()[0].clear();
           return m.apply_prefix_load(0, std::move(load_res));
         });
   }
@@ -88,12 +91,17 @@ struct PrefixCache : dankattn::pcache::AsyncCache {
   uint32_t finish_load(hy4::Model& m) {
     return AsyncCache::finish_load([this, &m](double* ms) -> uint32_t {
       if (ms) *ms = load_res.ms;
+      if (!slot_imgs().empty()) slot_imgs()[0].clear();
       return m.apply_prefix_load(0, std::move(load_res));
     });
   }
 
   bool save(hy4::Model& m, const std::string& protect = "", bool async = false) {
     if (!on) return false;
+    // Exclude multimodal prefixes until the SSD cache format carries image fingerprints & MRoPE state.
+    if (!slot_imgs().empty() && !slot_imgs()[0].empty()) return false;
+    // Fence any cancelled async prefill writes before exposing slot 0 buffers to the SSD snapshot writer.
+    if (m.mtl4.enabled) m.mtl4.wait_pending();
     auto snap = std::make_shared<hy4::Model::PrefixSnap>(m.snapshot_prefix(0));
     if (snap->pos < PC_MIN) return false;
     const size_t need = size_t(snap->pos) * 8600 + (size_t(140) << 20);
@@ -115,7 +123,7 @@ struct Active {
   int slot = -1;
   std::chrono::steady_clock::time_point t0;
   std::vector<uint32_t> rest;
-  std::vector<float> vis_embeds;
+  id<MTLBuffer> vis_buf = nil;
   std::vector<int32_t> vis_idx;       // length == q->ids.size(), -1 for text
   std::vector<hy4::Pos3D> req_pos3d;  // length == q->ids.size() when multimodal
   bool vis_ready = false;
@@ -141,7 +149,7 @@ static std::vector<std::vector<std::pair<uint32_t, uint64_t>>>& slot_imgs() {
   return s;
 }
 
-static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
+static bool emit_tok(hy4::Model& m, Active& a, uint32_t t, uint32_t pending_feed = 0u) {
   put(a.q->rid, t);
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
@@ -149,11 +157,12 @@ static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
   if (a.guard.push(t, hy4::cfg().loop_guard)) { a.looped = true; a.length = true; return true; }
   const uint32_t spos = (a.slot == m.cur_slot) ? m.pos : m.slots_[a.slot].pos;
   const uint32_t scap = (a.slot == m.cur_slot) ? m.cap : m.slots_[a.slot].cap;
-  if (a.n >= a.q->max_new || spos + 1 >= scap) { a.length = true; return true; }
+  if (a.n >= a.q->max_new || spos + pending_feed + 1u >= scap) { a.length = true; return true; }
   return a.q->cancel.load();
 }
 
-static void finish_active(Active& a, std::vector<bool>& slot_busy) {
+static void finish_active(hy4::Model& m, Active& a, std::vector<bool>& slot_busy) {
+  m.free_vis_buf(a.vis_buf);
   if (a.burst.burst_chunks > 0)
     dankattn::proto::send_burst_stats(a.q->rid, a.burst.burst_tokens, a.burst.burst_chunks, a.burst.burst_rollbacks);
   const auto& st = a.st;
@@ -204,6 +213,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
   auto& in = inbox_state();
   for (;;) {
     ReqP q;
+    std::vector<uint32_t> cancelled_rids;
     {
       std::lock_guard<std::mutex> g(in.mu);
       if (in.queue.empty()) return;
@@ -212,8 +222,10 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
       for (auto it = in.queue.begin(); it != in.queue.end();) {
         ReqP cand = *it;
         if (cand->cancel.load()) {
+          cancelled_rids.push_back(cand->rid);
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -222,13 +234,15 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
                            std::to_string(m.slots_.size()) + " lanes");
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
-        if ((cand->flags & 32) && !cand->imgs.empty() && !m.has_vision) {
+        if ((cand->flags & 32) && (cand->has_images || !cand->imgs.empty()) && !m.has_vision) {
           error(cand->rid, "hy4: pack has no vision tower");
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -236,6 +250,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
           error(cand->rid, "empty prompt");
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -243,6 +258,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
           error(cand->rid, why);
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -251,6 +267,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
                                std::to_string(m.slots_[0].cap));
           in.live.erase(cand->rid);
           in.mask_q.erase(cand->rid);
+          in.spec_mask_q.erase(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -262,15 +279,19 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
         }
         ++it;
       }
-      if (!found) return;
+      if (!found && cancelled_rids.empty()) return;
     }
+    for (uint32_t crid : cancelled_rids) {
+      dankattn::proto::send_end(crid, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f, 0.0f);
+    }
+    if (!q) return;
     const int sl = pick_free_slot(m, *q, slot_busy);
     if (sl < 0) {
       in.push_front(q);
       return;
     }
     PrefixCache& pc = pcache();
-    if (sl == 0 && pc.on) {
+    if (sl == 0 && pc.on && q->imgs.empty() && !q->has_images) {
       m.use_slot(0);
       const uint32_t c0 = m.resumable(q->ids);
       uint32_t keep = 0;
@@ -350,8 +371,10 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
   const uint32_t tok_in = a.b;
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
   const uint32_t cmax = std::min(sp.emax, room);
-  auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
+  uint32_t ff_pending = 0u;
+  auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t, ++ff_pending); };
   auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
+    ff_pending = 0u;
     uint32_t sx = 0, ss = 0;
     a.b = feed(m, ftoks, sx, ss, nullptr, &a.q->cancel);
     const size_t r = (ftoks.size() > hy4::MAXM) ? 0u : (ftoks.size() - 1u);
@@ -415,7 +438,14 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
         sp.st.draft_ms += pr.draft_ms;
         sp.st.verify_ms += g2;
         a.st = sp.st;
-      });
+      },
+      [&](uint32_t n_rows, uint32_t pos0, const std::vector<const std::vector<uint32_t>*>& allows,
+          std::vector<dankattn::GpuSampler::BatchRowOut>& out_rows) {
+        return dankattn::sched::sample_rows_exact_gpu(
+            *a.q, gpu_sampler(), m.C, m.logits, 0u, m.lm_head.N, m.vocab, n_rows, allows,
+            m.default_min_p, pos0, out_rows, &m.mtl4);
+      },
+      m.vocab);
   return res.stopped;
 }
 
@@ -458,7 +488,7 @@ int main(hy4::Model& m) {
       // 1) Drop any cancelled active requests before spending GPU work
       for (size_t i = 0; i < active.size();) {
         if (active[i].q->cancel.load()) {
-          finish_active(active[i], slot_busy);
+          finish_active(m, active[i], slot_busy);
           active.erase(active.begin() + long(i));
         } else i++;
       }
@@ -479,6 +509,7 @@ int main(hy4::Model& m) {
           const size_t L = a.q->ids.size();
           a.req_pos3d.resize(L);
           a.vis_idx.assign(L, -1);
+          std::vector<float> vis_embeds;
           uint32_t cur_pos = 0;
           size_t tok_i = 0;
           for (const auto& im : a.q->imgs) {
@@ -495,8 +526,8 @@ int main(hy4::Model& m) {
               double vms = 0;
               auto emb = m.encode_vision(im.pixels.data(), im.T, im.h, im.w, &vms);
               a.pms += vms;
-              base_vi = int32_t(a.vis_embeds.size() / m.H);
-              a.vis_embeds.insert(a.vis_embeds.end(), emb.begin(), emb.end());
+              base_vi = int32_t(vis_embeds.size() / m.H);
+              vis_embeds.insert(vis_embeds.end(), emb.begin(), emb.end());
             }
             for (uint32_t t = 0; t < im.T; t++) {
               for (uint32_t r = 0; r < hm; r++) {
@@ -515,6 +546,9 @@ int main(hy4::Model& m) {
             a.req_pos3d[tok_i++] = hy4::Pos3D{cur_pos, cur_pos, cur_pos};
             cur_pos++;
           }
+          if (!vis_embeds.empty()) {
+            a.vis_buf = m.alloc_vis_buf(vis_embeds.data(), uint32_t(vis_embeds.size() / m.H));
+          }
           a.vis_ready = true;
         }
         const bool need_logits = (a.q->flags & (64u | 128u | 256u)) != 0u;
@@ -525,20 +559,24 @@ int main(hy4::Model& m) {
           m.next_hint.assign(a.rest.begin() + long(end), a.rest.begin() + long(std::min(a.rest.size(), end + pf_chunk)));
         double g = 0;
         const size_t g_off = a.reused + a.pref_off;
-        if (!a.req_pos3d.empty()) {
-          const uint32_t n_vis = uint32_t(a.vis_embeds.size() / m.H);
-          auto res = m.step(c, &g, nullptr, nullptr, n_vis ? a.vis_embeds.data() : nullptr, n_vis,
-                            n_vis ? a.vis_idx.data() + g_off : nullptr, a.req_pos3d.data() + g_off,
-                            /*need_head=*/last_chunk, /*async_ok=*/false);
-          if (last_chunk) a.b = res.back();
-        } else if (!last_chunk && n_decoding == 0 && m.mtl4.enabled && !m.kv_pager) {
+        const hy4::Pos3D* p3 = a.req_pos3d.empty() ? nullptr : (a.req_pos3d.data() + g_off);
+        const int32_t* vi = a.vis_buf ? (a.vis_idx.data() + g_off) : nullptr;
+        bool chunk_has_vis = false;
+        if (vi) {
+          for (size_t r = 0; r < c.size(); r++) {
+            if (vi[r] >= 0) { chunk_has_vis = true; break; }
+          }
+        }
+        if (!chunk_has_vis && !last_chunk && n_decoding == 0 && m.mtl4.enabled && !m.kv_pager) {
           const auto t_pf0 = std::chrono::steady_clock::now();
-          m.step(c, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
+          m.step(c, nullptr, nullptr, nullptr, nullptr, 0, nullptr, p3,
                  /*need_head=*/false, /*async_ok=*/true);
           g = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count() * 1e3;
         } else {
-          auto res = m.step(c, &g, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
-                            /*need_head=*/last_chunk, /*async_ok=*/false);
+          auto res = m.step(c, &g, nullptr, nullptr, nullptr, 0,
+                            chunk_has_vis ? vi : nullptr, p3,
+                            /*need_head=*/last_chunk, /*async_ok=*/false,
+                            chunk_has_vis ? a.vis_buf : nil);
           if (last_chunk) a.b = res.back();
         }
         if (need_logits && end >= a.rest.size()) {
@@ -562,7 +600,7 @@ int main(hy4::Model& m) {
         if (a.pref_off >= a.rest.size()) {
           a.prefilling = false;
           a.rest.clear();
-          a.vis_embeds.clear();
+          m.free_vis_buf(a.vis_buf);
           a.vis_idx.clear();
           a.req_pos3d.clear();
           m.save_dfly_src(a.slot, c.size() > hy4::MAXM ? 0 : uint32_t(c.size()) - 1);
@@ -638,7 +676,7 @@ int main(hy4::Model& m) {
         }
         fflush(stdout);
         if (stop) {
-          finish_active(a, slot_busy);
+          finish_active(m, a, slot_busy);
           active.erase(active.begin() + long(dec_idx[0]));
         }
         continue;
@@ -705,7 +743,7 @@ int main(hy4::Model& m) {
       }
       for (size_t i = active.size(); i-- > 0;) {
         if (done[i]) {
-          finish_active(active[i], slot_busy);
+          finish_active(m, active[i], slot_busy);
           active.erase(active.begin() + long(i));
         }
       }

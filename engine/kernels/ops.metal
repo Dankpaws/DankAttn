@@ -866,20 +866,23 @@ static inline void route_choices(device const float* y, uint E, uint topk, ushor
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 8; j++) {
     const uint e = lane + 32 * j;
-    p[j] = e < E ? y[e] : -INFINITY;
+    const float raw = e < E ? y[e] : -INFINITY;
+    p[j] = isfinite(raw) ? raw : -INFINITY;
     mx = max(mx, p[j]);
   }
   mx = simd_max(mx);
+  const bool mx_ok = isfinite(mx);
   float den = 0.0f;
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 8; j++) {
     const uint e = lane + 32 * j;
-    p[j] = e < E ? exp(p[j] - mx) : 0.0f;
+    p[j] = e < E ? (mx_ok ? exp(p[j] - mx) : 1.0f) : 0.0f;
     den += p[j];
   }
   den = simd_sum(den);
+  const bool den_ok = (den > 0.0f && isfinite(den));
 #pragma clang loop unroll(full)
-  for (uint j = 0; j < 8; j++) p[j] = (lane + 32 * j) < E ? p[j] / den : -1.0f;
+  for (uint j = 0; j < 8; j++) p[j] = (lane + 32 * j) < E ? (den_ok ? (p[j] / den) : 0.0f) : -1.0f;
   for (uint k = 0; k < topk; k++) {
     float bv = -2.0f;
     uint bi = 0xFFFFFFFFu;
@@ -889,6 +892,7 @@ static inline void route_choices(device const float* y, uint E, uint topk, ushor
     const float m = simd_max(bv);
     bi = simd_min(bv == m ? bi : 0xFFFFFFFFu);
     bv = m;
+    if (bi >= E) { bi = min(k, E > 0u ? (E - 1u) : 0u); bv = 0.0f; }
     if (lane == k) { my_w = bv; my_i = bi; }
     tot += bv;
 #pragma clang loop unroll(full)
@@ -1411,14 +1415,18 @@ static inline ulong mix64(ulong v) {
 
 static inline uint choose_candidate(constant SampleArgs& a, constant RowSamp* rs, uint row,
                                     device const uint* idmap, threadgroup uint* cand_i, threadgroup float* cand_v,
-                                    uint K, float temp, float top_p, uint seed_lo, uint seed_hi, uint pos) {
+                                    uint K, float temp, float top_p, uint seed_lo, uint seed_hi, uint pos,
+                                    bool presorted = false) {
   uint n = K;
-  // sort by logit desc, ties by index asc (insertion; n <= 64)
-  for (uint i = 1; i < n; i++)
-    for (uint j = i; j > 0 && (cand_v[j] > cand_v[j - 1] || (cand_v[j] == cand_v[j - 1] && cand_i[j] < cand_i[j - 1])); j--) {
-      float tv = cand_v[j]; cand_v[j] = cand_v[j - 1]; cand_v[j - 1] = tv;
-      uint ti = cand_i[j]; cand_i[j] = cand_i[j - 1]; cand_i[j - 1] = ti;
-    }
+  // sort by logit desc, ties by index asc (insertion; n <= 64).
+  // When presorted by (fkey desc, index asc), float order is identical unless both +0.0f and -0.0f can appear.
+  if (!presorted || (n > 1 && cand_v[0] >= 0.0f && cand_v[n - 1] <= 0.0f)) {
+    for (uint i = 1; i < n; i++)
+      for (uint j = i; j > 0 && (cand_v[j] > cand_v[j - 1] || (cand_v[j] == cand_v[j - 1] && cand_i[j] < cand_i[j - 1])); j--) {
+        float tv = cand_v[j]; cand_v[j] = cand_v[j - 1]; cand_v[j - 1] = tv;
+        uint ti = cand_i[j]; cand_i[j] = cand_i[j - 1]; cand_i[j - 1] = ti;
+      }
+  }
   const float mx = cand_v[0] / temp;
   const float min_p = a.per_row ? rs[row].min_p : a.min_p;
   if (min_p > 0.0f) {
@@ -1461,11 +1469,13 @@ kernel void sample_rows(device const float* lg [[buffer(0)]], device uint* out [
   }
   threadgroup atomic_uint hist[256];
   threadgroup uint bcast[2];
-  threadgroup uint cnt_above[1024], cnt_tie[1024];
+  threadgroup atomic_uint above_cnt, tie_cnt;
+  threadgroup uint sgc[32];
   threadgroup uint cand_i[64];
   threadgroup float cand_v[64];
   device const float* r = lg + size_t(row) * a.N;
-  const uint K = min(top_k, 64u);
+  const uint K = min(min(top_k, 64u), a.N);
+  if (K == 0) return;
   // exact K-th largest key: 4-pass 8-bit radix select
   uint prefix = 0, mask = 0, need = K;
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -1485,48 +1495,56 @@ kernel void sample_rows(device const float* lg [[buffer(0)]], device uint* out [
       }
       bcast[0] = d;
       bcast[1] = need - cum;
+      if (shift == 0) {
+        atomic_store_explicit(&above_cnt, 0u, memory_order_relaxed);
+        atomic_store_explicit(&tie_cnt, 0u, memory_order_relaxed);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     prefix |= bcast[0] << shift;
     mask |= 255u << shift;
     need = bcast[1];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   const uint thr = prefix;
-  // parallel ascending compaction: keys above thr, then ties at thr lowest index first, K total
-  const uint R = (a.N + ntid - 1) / ntid, n0 = tid * R, n1 = min(a.N, n0 + R);
-  uint na = 0, nt = 0;
-  for (uint n = n0; n < n1; n++) {
-    const uint kk = fkey(r[n]);
-    na += kk > thr ? 1u : 0u;
-    nt += kk == thr ? 1u : 0u;
-  }
-  cnt_above[tid] = na;
-  cnt_tie[tid] = nt;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    uint sa = 0, st = 0;
-    for (uint i = 0; i < ntid; i++) {
-      const uint a2 = cnt_above[i], t2 = cnt_tie[i];
-      cnt_above[i] = sa; cnt_tie[i] = st;
-      sa += a2; st += t2;
-    }
-    bcast[0] = sa;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint ties_needed = K - bcast[0];
-  {
-    uint tb = cnt_tie[tid], above = cnt_above[tid];
-    // candidates go in ascending index order: above-threshold slots first, then ties
-    for (uint n = n0; n < n1; n++) {
-      const uint kk = fkey(r[n]);
-      if (kk > thr) { cand_i[above] = n; cand_v[above] = r[n]; above++; }
-      else if (kk == thr && tb < ties_needed) { cand_i[bcast[0] + tb] = n; cand_v[bcast[0] + tb] = r[n]; tb++; }
+  const uint ties_needed = need;
+  const uint n_above = K - ties_needed;
+  // Single coalesced pass collects all keys > thr and (when ties do not overflow) all keys == thr.
+  for (uint n = tid; n < a.N; n += ntid) {
+    const float v = r[n];
+    const uint kk = fkey(v);
+    if (kk > thr) {
+      const uint s = atomic_fetch_add_explicit(&above_cnt, 1u, memory_order_relaxed);
+      if (s < K) { cand_i[s] = n; cand_v[s] = v; }
+    } else if (kk == thr) {
+      const uint s = atomic_fetch_add_explicit(&tie_cnt, 1u, memory_order_relaxed);
+      if (s < ties_needed) { cand_i[n_above + s] = n; cand_v[n_above + s] = v; }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Rare excess-tie fallback: SIMD-parallel prefix scan picks the ties_needed lowest-index ties.
+  if (atomic_load_explicit(&tie_cnt, memory_order_relaxed) > ties_needed) {
+    const uint R = (a.N + ntid - 1) / ntid, n0 = uint(tid) * R, n1 = min(a.N, n0 + R);
+    uint nt = 0;
+    for (uint n = n0; n < n1; n++) nt += (fkey(r[n]) == thr) ? 1u : 0u;
+    const uint sgt = simd_sum(nt);
+    if (lane == 0) sgc[sg] = sgt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint vt = (lane < (ntid >> 5)) ? sgc[lane] : 0u;
+    uint tb = simd_shuffle(simd_prefix_exclusive_sum(vt), sg) + simd_prefix_exclusive_sum(nt);
+    if (tb < ties_needed) {
+      for (uint n = n0; n < n1 && tb < ties_needed; n++) {
+        const float v = r[n];
+        if (fkey(v) == thr) {
+          cand_i[n_above + tb] = n;
+          cand_v[n_above + tb] = v;
+          tb++;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   if (tid == 0) {
-    out[row] = choose_candidate(a, rs, row, idmap, cand_i, cand_v, K, temp, top_p, seed_lo, seed_hi, pos);
+    out[row] = choose_candidate(a, rs, row, idmap, cand_i, cand_v, K, temp, top_p, seed_lo, seed_hi, pos, false);
   }
 }
 
@@ -1586,7 +1604,6 @@ kernel void sample_chunk(device const float* lg [[buffer(0)]], device uint* cand
     prefix |= bcast[0] << shift;
     mask |= 255u << shift;
     need = bcast[1];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   const uint thr = prefix, ties_needed = need;
   const uint R = (c1 - c0 + 1023) / 1024, n0 = c0 + uint(tid) * R, n1 = min(c1, n0 + R);
@@ -1612,45 +1629,119 @@ kernel void sample_chunk(device const float* lg [[buffer(0)]], device uint* cand
   }
 }
 
+static inline void bitonic_reg_step(uint i, thread uint& mk, thread uint& mi, uint k2, uint j) {
+  const uint pk = simd_shuffle_xor(mk, ushort(j));
+  const uint pi = simd_shuffle_xor(mi, ushort(j));
+  const bool want_better = ((i & k2) == 0u) == ((i & j) == 0u);
+  const bool partner_better = (pk > mk) || (pk == mk && pi < mi);
+  if (partner_better == want_better) { mk = pk; mi = pi; }
+}
+
+static inline void load_merge_cand(device const float* r, device const uint* ci, uint i, uint n_actual, uint K,
+                                   thread uint& mk, thread uint& mi) {
+  if (i < n_actual) {
+    const uint chunk = i / K, off = i - chunk * K;
+    const uint id = ci[chunk * 64u + off];
+    mi = id;
+    mk = (id == 0xFFFFFFFFu) ? 0u : fkey(r[id]);
+  } else {
+    mi = 0xFFFFFFFFu;
+    mk = 0u;
+  }
+}
+
 kernel void sample_merge(device const float* lg [[buffer(0)]], device uint* out [[buffer(1)]],
                          constant SampleArgs& a [[buffer(2)]], device const uint* idmap [[buffer(3)]],
                          constant RowSamp* rs [[buffer(4)]], device const uint* cand [[buffer(5)]], TGARGS) {
   float temp, top_p; uint top_k, seed_lo, seed_hi, pos;
   if (!samp_row(a, rs, row, temp, top_p, top_k, seed_lo, seed_hi, pos)) return;
+  const uint K = min(min(top_k, 64u), a.N);
+  if (K == 0) return;
   threadgroup uint sk[SCAND], si[SCAND];
   threadgroup uint cand_i[64];
   threadgroup float cand_v[64];
   device const float* r = lg + size_t(row) * a.N;
-  const uint nch = (a.N + SCH - 1) / SCH, nc = nch * 64;
-  device const uint* ci = cand + size_t(row) * nc;
-  for (uint i = tid; i < SCAND; i += ntid) {
-    const uint id = i < nc ? ci[i] : 0xFFFFFFFFu;
-    si[i] = id;
-    sk[i] = id == 0xFFFFFFFFu ? 0u : fkey(r[id]);
-  }
-  // bitonic sort, (key desc, index asc) first; pads (key 0, index max) last
-  for (uint k2 = 2; k2 <= SCAND; k2 <<= 1) {
-    for (uint j = k2 >> 1; j > 0; j >>= 1) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint i = tid; i < SCAND; i += ntid) {
-        const uint p = i ^ j;
-        if (p > i) {
-          const bool first_i = sk[i] > sk[p] || (sk[i] == sk[p] && si[i] < si[p]);
-          const bool up = (i & k2) == 0;
-          if (up != first_i) {
-            const uint tk = sk[i]; sk[i] = sk[p]; sk[p] = tk;
-            const uint ti = si[i]; si[i] = si[p]; si[p] = ti;
+  const uint nch = (a.N + SCH - 1) / SCH;
+  const uint n_actual = nch * K;
+  uint P = 32u;
+  while (P < n_actual) P <<= 1;
+  device const uint* ci = cand + size_t(row) * (nch * 64u);
+
+  // Compact bitonic sort over P = next_pow2(max(32, nch * K)) <= SCAND.
+  // Intra-simdgroup stages (k2 <= 32 and j < 32) run in registers via simd_shuffle_xor with zero barriers.
+  if (P <= uint(ntid)) {
+    uint mk = 0u, mi = 0xFFFFFFFFu;
+    if (tid < P) {
+      load_merge_cand(r, ci, tid, n_actual, K, mk, mi);
+      for (uint k2 = 2u; k2 <= 32u; k2 <<= 1) {
+        for (uint j = k2 >> 1; j > 0u; j >>= 1) bitonic_reg_step(tid, mk, mi, k2, j);
+      }
+    }
+    for (uint k2 = 64u; k2 <= P; k2 <<= 1) {
+      if (tid < P) { sk[tid] = mk; si[tid] = mi; }
+      for (uint j = k2 >> 1; j >= 32u; j >>= 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < P) {
+          const uint p = uint(tid) ^ j;
+          if (p > uint(tid)) {
+            const bool first_i = sk[tid] > sk[p] || (sk[tid] == sk[p] && si[tid] < si[p]);
+            const bool up = (uint(tid) & k2) == 0u;
+            if (up != first_i) {
+              const uint tk = sk[tid]; sk[tid] = sk[p]; sk[p] = tk;
+              const uint ti = si[tid]; si[tid] = si[p]; si[p] = ti;
+            }
           }
         }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid < P) {
+        mk = sk[tid]; mi = si[tid];
+        for (uint j = 16u; j > 0u; j >>= 1) bitonic_reg_step(tid, mk, mi, k2, j);
+      }
     }
+    if (tid < K) { cand_i[tid] = mi; cand_v[tid] = (mi < a.N) ? r[mi] : -INFINITY; }
+  } else {
+    // P == 2048 with ntid == 1024 (2 elements per thread, both halves aligned to 32-lane simdgroups)
+    const uint i0 = tid, i1 = uint(tid) + uint(ntid);
+    uint mk0 = 0u, mi0 = 0xFFFFFFFFu, mk1 = 0u, mi1 = 0xFFFFFFFFu;
+    load_merge_cand(r, ci, i0, n_actual, K, mk0, mi0);
+    load_merge_cand(r, ci, i1, n_actual, K, mk1, mi1);
+    for (uint k2 = 2u; k2 <= 32u; k2 <<= 1) {
+      for (uint j = k2 >> 1; j > 0u; j >>= 1) {
+        bitonic_reg_step(i0, mk0, mi0, k2, j);
+        bitonic_reg_step(i1, mk1, mi1, k2, j);
+      }
+    }
+    for (uint k2 = 64u; k2 <= P; k2 <<= 1) {
+      sk[i0] = mk0; si[i0] = mi0;
+      sk[i1] = mk1; si[i1] = mi1;
+      for (uint j = k2 >> 1; j >= 32u; j >>= 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < P; i += ntid) {
+          const uint p = i ^ j;
+          if (p > i) {
+            const bool first_i = sk[i] > sk[p] || (sk[i] == sk[p] && si[i] < si[p]);
+            const bool up = (i & k2) == 0u;
+            if (up != first_i) {
+              const uint tk = sk[i]; sk[i] = sk[p]; sk[p] = tk;
+              const uint ti = si[i]; si[i] = si[p]; si[p] = ti;
+            }
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      mk0 = sk[i0]; mi0 = si[i0];
+      mk1 = sk[i1]; mi1 = si[i1];
+      for (uint j = 16u; j > 0u; j >>= 1) {
+        bitonic_reg_step(i0, mk0, mi0, k2, j);
+        bitonic_reg_step(i1, mk1, mi1, k2, j);
+      }
+    }
+    if (tid < K) { cand_i[tid] = mi0; cand_v[tid] = (mi0 < a.N) ? r[mi0] : -INFINITY; }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint K = min(top_k, 64u);
-  if (tid < K) { cand_i[tid] = si[tid]; cand_v[tid] = r[si[tid]]; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {  // from here on sample_rows' code
-    out[row] = choose_candidate(a, rs, row, idmap, cand_i, cand_v, K, temp, top_p, seed_lo, seed_hi, pos);
+    out[row] = choose_candidate(a, rs, row, idmap, cand_i, cand_v, K, temp, top_p, seed_lo, seed_hi, pos, true);
   }
 }
 

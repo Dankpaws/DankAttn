@@ -667,7 +667,14 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   }
 
   // scratch (M <= MR rows; non-overlapping Engram / Attention / FFN phases alias in scratch_heap)
-  if (hy4::cfg().dense_attn) selmax = cap;
+  if (hy4::cfg().dense_attn) {
+    selmax = cap;
+    if (has_dfly && selmax > DSELMAX) {
+      fprintf(stderr, "hy4: HY4_DENSE (selmax=%u) exceeds DFly2 DSELMAX (%u); disabling DFly2 speculation\n",
+              selmax, DSELMAX);
+      has_dfly = false;
+    }
+  }
   MR = std::max<uint32_t>(MAXM, hy4::cfg().mp / 16 * 16);
   const uint32_t MRp = MR;
   auto B = [&](size_t n) { return C.buf(n); };
@@ -1373,8 +1380,8 @@ void Model::engram_fetch(const std::vector<uint32_t>& ctx, size_t p0, uint32_t M
 void Model::prefetch_anchor(uint32_t tok) {
   if (!n_eng) return;
   if (pf_job.valid()) return;
-  if (anchor_job.valid()) anchor_job.wait();
-  if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_meta.clear(); }
+  if (anchor_job.valid()) { anchor_job.wait(); anchor_job = {}; }
+  if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_job = {}; anchor_lanes_meta.clear(); }
   std::vector<uint32_t> ctx3(3, pad_id);
   if (history.size() >= 2) ctx3[0] = history[history.size() - 2];
   if (history.size() >= 1) ctx3[1] = history[history.size() - 1];
@@ -1391,8 +1398,8 @@ void Model::prefetch_anchor(uint32_t tok) {
 void Model::prefetch_anchors_lanes(const std::vector<AnchorLaneReq>& reqs) {
   if (!n_eng || reqs.empty()) return;
   if (pf_job.valid()) return;
-  if (anchor_job.valid()) { anchor_job.wait(); anchor_p0 = ~size_t(0); }
-  if (anchor_lanes_job.valid()) anchor_lanes_job.wait();
+  if (anchor_job.valid()) { anchor_job.wait(); anchor_job = {}; anchor_p0 = ~size_t(0); }
+  if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_job = {}; }
   anchor_lanes_meta.clear();
   auto ctxs = std::make_shared<std::vector<std::vector<uint32_t>>>();
   ctxs->reserve(reqs.size());
@@ -1422,6 +1429,7 @@ void Model::engram_rows(uint32_t M, const uint32_t* toks) {
   const size_t p0 = history.size() - M;
   if (pf_job.valid()) {
     pf_job.wait();
+    pf_job = {};
     if (pf_p0 == p0 && pf_toks.size() == M && std::equal(pf_toks.begin(), pf_toks.end(), toks)) {
       eng_ring_idx = (eng_ring_idx + 1u) % 3u;
       eng_rows_b = eng_rows_ring[eng_ring_idx];
@@ -1443,6 +1451,7 @@ void Model::engram_rows(uint32_t M, const uint32_t* toks) {
   bool have_anchor = false;
   if (anchor_job.valid()) {
     anchor_job.wait();
+    anchor_job = {};
     if (anchor_p0 == p0 && anchor_tok == toks[0]) {
       uint8_t* dst = (uint8_t*)eng_rows_b.contents;
       const uint8_t* src = (const uint8_t*)eng_rows_pf.contents;
@@ -1473,6 +1482,10 @@ void Model::truncate(uint32_t n) {
   if (mtl4.enabled) mtl4.wait_pending();
   if (n >= pos) return;
   if (!can_truncate(n)) mtl::die("truncate: past the sliding rings (needs a checkpoint or a re-prefill)");
+  // Advance ring_floor monotonically based on the highest position written so repeated
+  // truncations can never rewind past already-overwritten sliding-window ring rows.
+  if (pos > RING - window - MR)
+    ring_floor = std::max(ring_floor, pos - (RING - window - MR));
   pos = n;
   history.resize(n);
   if (pos3d.size() > n) pos3d.resize(n);
@@ -1567,6 +1580,12 @@ uint32_t Model::resume(const std::vector<uint32_t>& prompt) {
   pos = c.pos;
   ring_floor = c.pos;
   history.resize(c.pos);
+  if (pos3d.size() > c.pos) pos3d.resize(c.pos);
+  if (pos3d.empty()) mrope_delta = 0;
+  else {
+    const Pos3D& b = pos3d.back();
+    mrope_delta = int32_t(std::max({b.t, b.h, b.w}) + 1u) - int32_t(c.pos);
+  }
   return c.pos;
 }
 
@@ -1825,9 +1844,9 @@ bool Model::load_prefix_into(int slot, const std::string& path, PrefixLoad& out)
 
 uint32_t Model::apply_prefix_load(int slot, PrefixLoad&& pl) {
   use_slot(slot);
-  if (pf_job.valid()) pf_job.wait();
-  if (anchor_job.valid()) anchor_job.wait();
-  if (anchor_lanes_job.valid()) anchor_lanes_job.wait();
+  if (pf_job.valid()) { pf_job.wait(); pf_job = {}; }
+  if (anchor_job.valid()) { anchor_job.wait(); anchor_job = {}; }
+  if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_job = {}; }
   anchor_p0 = ~size_t(0);
   anchor_lanes_meta.clear();
   pf_toks.clear();
@@ -1835,6 +1854,8 @@ uint32_t Model::apply_prefix_load(int slot, PrefixLoad&& pl) {
   history = std::move(pl.history);
   pos = pl.pos;
   ring_floor = pl.ring_floor;
+  pos3d.clear();
+  mrope_delta = 0;
   drop_all_ckpts();
   slots_[cur_slot].has_df_src = false;
   if (paged_kv) commit_kv_blocks(cur_slot);
@@ -1873,6 +1894,11 @@ id<MTLBuffer> Model::lat_tab_for(int slot, uint32_t li) const {
 }
 
 Model::~Model() {
+  if (pf_job.valid()) { pf_job.wait(); pf_job = {}; }
+  if (anchor_job.valid()) { anchor_job.wait(); anchor_job = {}; }
+  if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_job = {}; }
+  if (eng_rest.valid()) { eng_rest.wait(); eng_rest = {}; }
+  free_vis_buf(vis_tmp_buf);
   if (!kv_pager || !kv_pager_pool.active()) return;
   const auto st = kv_pager_pool.stats();
   fprintf(stderr,
@@ -2181,8 +2207,11 @@ void Model::save_dfly_src(int slot, uint32_t row) {
 void Model::use_slot(int i) {
   if (i == cur_slot) return;
   if (mtl4.enabled) mtl4.wait_pending();
-  if (pf_job.valid()) pf_job.wait();
-  if (anchor_job.valid()) anchor_job.wait();
+  if (pf_job.valid()) { pf_job.wait(); pf_job = {}; }
+  if (anchor_job.valid()) { anchor_job.wait(); anchor_job = {}; }
+  // Preserve batch-wide anchor_lanes_job / anchor_lanes_meta across slot switches:
+  // joint speculation prefetches all lanes' anchors before switching slots to assemble verify batches,
+  // and step_lanes() validates (slot, pos, tok) against anchor_lanes_meta before consuming.
   anchor_p0 = ~size_t(0);
   pf_toks.clear();
   Slot& o = slots_[cur_slot];
@@ -2740,10 +2769,28 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
   (void)li;
 }
 
+id<MTLBuffer> Model::alloc_vis_buf(const float* embeds, uint32_t n_vis) {
+  if (!embeds || n_vis == 0) return nil;
+  id<MTLBuffer> b = [C.dev newBufferWithBytes:embeds length:size_t(n_vis) * H * 4 options:MTLResourceStorageModeShared];
+  if (!b) mtl::die("alloc_vis_buf: failed to allocate Metal buffer");
+  if (mtl4.enabled) mtl4.add_unwired_buffers({b});
+  return b;
+}
+
+void Model::free_vis_buf(__strong id<MTLBuffer>& buf) {
+  if (!buf) return;
+  if (mtl4.enabled) {
+    mtl4.wait_pending();
+    mtl4.remove_unwired_buffers({buf});
+  }
+  buf = nil;
+}
+
 std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu_ms, std::vector<float>* logits_out,
                                   std::map<std::string, double>* profile,
                                   const float* vis_embeds, uint32_t n_vis, const int32_t* vis_idx,
-                                  const Pos3D* pos3d_in, bool need_head, bool async_ok) {
+                                  const Pos3D* pos3d_in, bool need_head, bool async_ok,
+                                  id<MTLBuffer> vis_buf_in) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MR) mtl::die("step: too many rows (HY4_MP)");
   if (logits_out && M > MAXM) mtl::die("step: all-row logits only for <= 16 rows");
@@ -2753,8 +2800,13 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   const double h_entry = host_now();
   double h_commit0 = 0;
   mtl::last_use() = mtl::now_s();
-  const bool has_vis_in = (vis_embeds && n_vis > 0 && vis_idx);
-  const bool use_m4 = mtl4.enabled && !has_vis_in;
+  bool has_vis_in = false;
+  if (vis_idx && (vis_buf_in != nil || (vis_embeds && n_vis > 0))) {
+    for (uint32_t r = 0; r < M; r++) {
+      if (vis_idx[r] >= 0) { has_vis_in = true; break; }
+    }
+  }
+  const bool use_m4 = mtl4.enabled;
   if (use_m4) {
     mtl4.ensure_cur_slot_idle();
     const uint32_t bs = mtl4.cur_slot;
@@ -2775,7 +2827,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   // immediately so they overlap with RoPE setup and embed+L0 encoding; at i == 1 we only flush the
   // Metal 4 command buffer if the fetch is still waiting on cold SSD I/O.
   std::future<void> eng_early;
-  if (n_eng && M <= MAXM && !pf_job.valid() && !cfg().eng_sync) {
+  if (n_eng && M <= MAXM && !pf_job.valid() && !mtl4.pending_async && !cfg().eng_sync) {
     const uint32_t* tptr = toks.data();
     eng_early = std::async(std::launch::async, [this, M, tptr] { engram_rows(M, tptr); });
   }
@@ -2815,8 +2867,22 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
 
   id<MTLBuffer> vis_buf = nil;
   if (has_vis_in) {
-    vis_buf = [C.dev newBufferWithBytes:vis_embeds length:size_t(n_vis) * H * 4 options:MTLResourceStorageModeShared];
-    if (!vis_idx_b) vis_idx_b = C.buf(MR * 4);
+    if (vis_buf_in != nil) {
+      vis_buf = vis_buf_in;
+    } else {
+      const size_t bytes = size_t(n_vis) * H * 4;
+      if (!vis_tmp_buf || vis_tmp_buf.length < bytes) {
+        free_vis_buf(vis_tmp_buf);
+        vis_tmp_buf = alloc_vis_buf(vis_embeds, n_vis);
+      } else {
+        memcpy(vis_tmp_buf.contents, vis_embeds, bytes);
+      }
+      vis_buf = vis_tmp_buf;
+    }
+    if (!vis_idx_b) {
+      vis_idx_b = C.buf(MR * 4);
+      if (mtl4.enabled) mtl4.add_buffers({vis_idx_b});
+    }
     memcpy(vis_idx_b.contents, vis_idx, M * 4);
   }
 
@@ -2883,16 +2949,19 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
         engram_rows(M, toks.data());
       }
       if (!next_hint.empty() && next_hint.size() <= MR) {
-        // the next chunk's rows, fetched while the GPU runs this one (its context: history + next_hint)
-        pf_toks = next_hint;
-        pf_p0 = history.size();
-        auto ctx = std::make_shared<std::vector<uint32_t>>(history);
-        ctx->insert(ctx->end(), next_hint.begin(), next_hint.end());
+        if (anchor_lanes_job.valid()) { anchor_lanes_job.wait(); anchor_lanes_job = {}; anchor_lanes_meta.clear(); }
+        // the next chunk's rows, fetched while the GPU runs this one (Engram hashing only reads [p-2, p-1, p])
         const uint32_t nm = uint32_t(next_hint.size());
+        auto ctx = std::make_shared<std::vector<uint32_t>>();
+        ctx->reserve(2u + nm);
+        ctx->push_back(history.size() >= 2 ? history[history.size() - 2] : pad_id);
+        ctx->push_back(history.size() >= 1 ? history[history.size() - 1] : pad_id);
+        ctx->insert(ctx->end(), next_hint.begin(), next_hint.end());
+        pf_toks = std::move(next_hint);
+        pf_p0 = history.size();
         uint8_t* d = (uint8_t*)eng_rows_pf.contents;
         uint32_t* lv = (uint32_t*)eng_live_pf.contents;
-        const size_t q0 = pf_p0;
-        pf_job = std::async(std::launch::async, [this, ctx, q0, nm, d, lv] { engram_fetch(*ctx, q0, nm, d, lv); });
+        pf_job = std::async(std::launch::async, [this, ctx, nm, d, lv] { engram_fetch(*ctx, 2, nm, d, lv); });
       }
       next_hint.clear();
       eng_wait_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count() * 1e3;
@@ -3120,6 +3189,7 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
       std::vector<uint32_t> miss_dst;
       if (anchor_lanes_job.valid()) {
         anchor_lanes_job.wait();
+        anchor_lanes_job = {};
         uint8_t* dst = (uint8_t*)eng_rows_b.contents;
         const uint8_t* src = (const uint8_t*)eng_rows_pf.contents;
         uint32_t* dlv = (uint32_t*)eng_live.contents;

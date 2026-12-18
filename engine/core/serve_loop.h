@@ -43,14 +43,23 @@ struct ExactSpecResult {
 //              float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) -> uint32_t
 //   commit_round(uint32_t p0, uint32_t mrows, uint32_t emitted,
 //                const std::vector<uint32_t>& v, double verify_ms) -> void
+struct NoopSampleBatch {
+  bool operator()(uint32_t, uint32_t, const std::vector<const std::vector<uint32_t>*>&,
+                  std::vector<GpuSampler::BatchRowOut>&) const {
+    return false;
+  }
+};
+
 template <typename EmitFn, typename IsStopFn, typename FeedFFBatchFn, typename VerifyStepFn,
-          typename RollbackCancelFn, typename SampleRowFn, typename CommitRoundFn>
+          typename RollbackCancelFn, typename SampleRowFn, typename CommitRoundFn,
+          typename SampleBatchFn = NoopSampleBatch>
 inline ExactSpecResult run_exact_spec_round(
     sched::Inbox& in, sched::Req& q, uint32_t& anchor, uint32_t p0, uint32_t cap,
     uint32_t gen_n, bool thinking, uint32_t nthink, std::vector<uint32_t>& drafts,
     EmitFn&& emit_tok, IsStopFn&& is_stop_tok, FeedFFBatchFn&& feed_ff_batch,
     VerifyStepFn&& verify_step, RollbackCancelFn&& rollback_cancel,
-    SampleRowFn&& sample_row, CommitRoundFn&& commit_round) {
+    SampleRowFn&& sample_row, CommitRoundFn&& commit_round,
+    SampleBatchFn&& sample_batch = NoopSampleBatch{}, uint32_t vocab = UINT32_MAX) {
   ExactSpecResult res;
   const bool constrained = (q.flags & 64u) != 0u;
   const bool want_lp = (q.flags & 128u) != 0u;
@@ -66,6 +75,12 @@ inline ExactSpecResult run_exact_spec_round(
       return res;
     }
     if (is_ff) {
+      for (uint32_t t : mask0) {
+        if (t >= vocab) {
+          res.stopped = true;
+          return res;
+        }
+      }
       res.did_ff = true;
       std::vector<uint32_t> batch;
       batch.reserve(1u + mask0.size());
@@ -113,14 +128,38 @@ inline ExactSpecResult run_exact_spec_round(
     }
   }
 
-  // 4) Bit-exact row-by-row verify over logits[0..mrows-1]
+  // 4) Bit-exact verify over logits[0..mrows-1] (batched in one GPU dispatch when independent)
   std::vector<VerifiedTok> verified;
   verified.reserve(mrows);
+  uint32_t batch_n = 1u;
+  while (batch_n < mrows &&
+         (!constrained || batch_n <= spec_masks.size()) &&
+         (gen_n + batch_n < q.max_new) &&
+         !(thinking && q.budget && nthink + batch_n >= q.budget) &&
+         (p0 + batch_n + 1u < cap)) {
+    batch_n++;
+  }
+  std::vector<GpuSampler::BatchRowOut> batch_out;
+  bool used_batch = false;
+  if (batch_n > 1u && !has_pen) {
+    std::vector<const std::vector<uint32_t>*> allows(batch_n, nullptr);
+    if (constrained) {
+      allows[0] = &mask0;
+      for (uint32_t r = 1u; r < batch_n; r++) allows[r] = &spec_masks[r - 1u];
+    }
+    used_batch = sample_batch(batch_n, p0 + 1u, allows, batch_out);
+  }
   for (uint32_t r = 0; r < mrows; r++) {
-    const std::vector<uint32_t>* allow = nullptr;
-    if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
     VerifiedTok vt;
-    vt.tok = sample_row(r, p0 + 1u + r, allow, vt.lp, vt.tops);
+    if (used_batch && r < batch_out.size()) {
+      vt.tok = batch_out[r].chosen;
+      vt.lp = batch_out[r].chosen_lp;
+      vt.tops = std::move(batch_out[r].tops);
+    } else {
+      const std::vector<uint32_t>* allow = nullptr;
+      if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
+      vt.tok = sample_row(r, p0 + 1u + r, allow, vt.lp, vt.tops);
+    }
     if (has_pen) q.seen_counts[vt.tok]++;
     const bool can_cont =
         (r + 1u < mrows) &&

@@ -1048,7 +1048,14 @@ int main(ink2::Model& m) {
               h.insert(h.end(), v.begin(), v.begin() + keep);
               a.rounds++;
               a.accepted += keep;
-            });
+            },
+            [&](uint32_t n_rows, uint32_t pos0, const std::vector<const std::vector<uint32_t>*>& allows,
+                std::vector<dankattn::GpuSampler::BatchRowOut>& out_rows) {
+              return dankattn::sched::sample_rows_exact_gpu(
+                  *a.q, gpu_sampler(), m.C, m.b_logits, 0u, m.vocab_pad, m.vocab_valid, n_rows, allows,
+                  0.0f, pos0, out_rows, &m.mtl4);
+            },
+            m.vocab_valid);
         if (res.stopped) done[idx] = true;
       }
 

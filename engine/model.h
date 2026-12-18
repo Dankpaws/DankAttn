@@ -100,7 +100,14 @@ struct ExactHook {
   // sample row `row` of logits (token position pos) under `allow`; keeps its logprob for lp(row)
   virtual uint32_t sample(id<MTLBuffer> logits, size_t byte_off, const std::vector<uint32_t>* allow, uint32_t pos,
                           uint32_t row) = 0;
+  // optional batched GPU sampling for verify rows [0..n_rows-1]; returns false to fall back to row-by-row sample()
+  virtual bool sample_batch(id<MTLBuffer> /*logits*/, uint32_t /*row_stride_floats*/,
+                            const std::vector<const std::vector<uint32_t>*>& /*allows*/, uint32_t /*pos0*/,
+                            uint32_t /*n_rows*/, std::vector<uint32_t>& /*out*/) {
+    return false;
+  }
   virtual void lp(uint32_t row, uint32_t tok) = 0;  // send row's logprob (before the token is emitted)
+  virtual void note_forced(uint32_t /*tok*/) {}     // account for an emitted OPFF forced token (e.g. penalties)
 };
 
 struct SpecStats {
@@ -377,7 +384,7 @@ struct Model {
   id<MTLBuffer> attn_part, rope_slot[NSLOT], rope_blk_slot[NSLOT], draft_out, mtp_ids[NSLOT], h_last_row, amax_m, draft_m;
   id<MTLBuffer> seed_h_lane[NSLOT];  // joint speculation: each lane's draft seed
   id<MTLComputePipelineState> k_attn_merge, k_attn_prefill, k_attn_rows_pf, k_attn_rows_pf2, k_attn_rows_pf4_tg;
-  id<MTLBuffer> tile_exp, ntiles, tile_rows, assign_pos, xg;
+  id<MTLBuffer> tile_exp, ntiles, tile_rows, assign_pos;
   uint32_t maxtiles = 0;
   // MTP head
   bool has_mtp = false;
@@ -571,7 +578,8 @@ struct Model {
   enum class Output { Tokens, PrefillLast, PrefillState };
   std::vector<uint32_t> forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms = nullptr,
                                 std::vector<float>* logits_out = nullptr,
-                                std::map<std::string, double>* profile = nullptr, Output output = Output::Tokens);
+                                std::map<std::string, double>* profile = nullptr, Output output = Output::Tokens,
+                                bool save_h_tgt = true, bool commit_df2 = false);
   void commit(uint32_t j);
   // Lanes: several conversations (Models on the same pack, built with `share`) advance in ONE step.
   // The rows of all lanes are concatenated (at most VMAX in total); every stateless op runs once over
@@ -653,7 +661,7 @@ struct Model {
     uint32_t tl = tl0;
     for (uint32_t k = 0; k < a; k++) {
       const uint32_t t = c[k];
-      if (n + k + 1 >= max_new || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end()) return k;
+      if (n + k + 1 >= max_new || t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end()) return k;
       if (on) {
         if (t == think_end_id) on = false;
         else if (--tl == 0) return k;
@@ -693,7 +701,7 @@ struct Model {
   void finish_plain_rows();
   void encode_embed(Rec& rc, uint32_t M);
   uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output = Output::Tokens,
-                        uint32_t first_layer = 0);
+                        uint32_t first_layer = 0, bool save_h_tgt = true);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
                   int out_slot, uint32_t sample_base = 0);
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,

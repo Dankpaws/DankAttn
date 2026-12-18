@@ -252,6 +252,17 @@ struct BurstEdit {
   }
 
   void sync_history(const std::vector<uint32_t>& hist) { hist_idx.sync(hist, true); }
+  // Fast O(delta) append-only sync for hot decode loops where history only grows at the tail.
+  // Falls back to full prefix verification if history shrank or a boundary spot-check differs.
+  void sync_history_append(const std::vector<uint32_t>& hist) {
+    const size_t old_sz = hist_idx.tok.size();
+    const bool append_ok = old_sz == 0 ||
+                           (hist.size() >= old_sz &&
+                            hist[0] == hist_idx.tok[0] &&
+                            hist[old_sz - 1] == hist_idx.tok[old_sz - 1] &&
+                            hist[old_sz >> 1] == hist_idx.tok[old_sz >> 1]);
+    hist_idx.sync(hist, !append_ok);
+  }
   void truncate_history(size_t newsize) {
     hist_idx.truncate(newsize);
     if (cursor_src == SRC_HIST && cursor_pos != NONE && cursor_pos >= newsize) {

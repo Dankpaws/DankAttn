@@ -202,6 +202,19 @@ inline void apply_penalties(const Req& req, const float* src, uint32_t vocab, st
   }
 }
 
+inline bool gpu_sample_enabled() {
+  // Default on across all Metal 4 engines (bit-identical to CPU sampler, 1.5x faster on wide masks).
+  // Set DANKATTN_GPU_SAMPLE=0 to fall back to the CPU sampler.
+  static const bool use_gpu = !(getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) == 0);
+  return use_gpu;
+}
+
+inline bool can_gpu_sample_exact(const Req& req, bool has_mask) {
+  const bool want_lp = (req.flags & 128u) != 0u;
+  const bool has_pen = (req.flags & 256u) != 0u;
+  return gpu_sample_enabled() && !has_pen && (has_mask || want_lp);
+}
+
 // Exact single-row sampler shared by both 1-row OPMK/logprobs/penalties and speculative verify rows.
 inline uint32_t sample_row_exact(
     const Req& req, GpuSampler& gs, mtl::Ctx& C,
@@ -211,9 +224,6 @@ inline uint32_t sample_row_exact(
     Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
-  // Default on across all Metal 4 engines (bit-identical to CPU sampler, 1.5x faster on wide masks).
-  // Set DANKATTN_GPU_SAMPLE=0 to fall back to the CPU sampler.
-  static const bool use_gpu = !(getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) == 0);
   out_lp = 0.0f;
   out_tops.clear();
   const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
@@ -221,7 +231,7 @@ inline uint32_t sample_row_exact(
   const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
   // Only dispatch GPU sampler when an OPMK mask or logprobs are requested: plain unconstrained
   // decode (e.g. ERNIE-5.5) already has CPU-synced logits and avoids an extra GPU roundtrip/sync.
-  if (use_gpu && !has_pen && (allowed != nullptr || want_lp)) {
+  if (can_gpu_sample_exact(req, allowed != nullptr)) {
     return gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
@@ -237,6 +247,32 @@ inline uint32_t sample_row_exact(
       lg, vocab, allowed,
       eff_temp, eff_top_p, req.top_k, eff_min_p,
       req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, selected);
+}
+
+// Batched exact GPU sampler for speculative verify rows (when !has_pen and GPU sampling applies).
+// Returns false if CPU row-by-row fallback should be used instead.
+inline bool sample_rows_exact_gpu(
+    const Req& req, GpuSampler& gs, mtl::Ctx& C,
+    id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t logits_row_stride, uint32_t vocab,
+    uint32_t n_rows, const std::vector<const std::vector<uint32_t>*>& allowed_rows,
+    float default_min_p, uint32_t pos0,
+    std::vector<GpuSampler::BatchRowOut>& out_rows,
+    Mtl4Runtime* mtl4 = nullptr, const uint32_t* selected_rows = nullptr) {
+  if (n_rows <= 1u) return false;
+  bool has_mask = false;
+  for (uint32_t r = 0; r < n_rows && r < allowed_rows.size(); r++) {
+    if (allowed_rows[r] != nullptr) { has_mask = true; break; }
+  }
+  if (!can_gpu_sample_exact(req, has_mask)) return false;
+  const bool want_lp = (req.flags & 128u) != 0u;
+  const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
+  const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
+  const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
+  gs.sample_batch(
+      C, logits_buf, logits_byte_off, logits_row_stride, vocab, n_rows, allowed_rows,
+      eff_temp, eff_top_p, req.top_k, eff_min_p, req.seed, pos0,
+      want_lp, req.top_logprobs, out_rows, mtl4, selected_rows);
+  return true;
 }
 
 // Jump-forward + masked/logprobs/penalty sampler: handles any queued OPFF forced-token spans in a single
@@ -260,6 +296,9 @@ inline bool sample_or_jump_forward_gpu(
       if (!inbox.pop_ctrl(req.rid, req.cancel, is_ff, ctrl_ids)) return false;
       if (is_ff) {
         if (ctrl_ids.empty()) continue;
+        for (uint32_t t : ctrl_ids) {
+          if (t >= vocab) return false;
+        }
         std::vector<uint32_t> fed;
         fed.reserve(ctrl_ids.size());
         bool stopped = false;

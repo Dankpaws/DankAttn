@@ -62,4 +62,61 @@ inline void update_lookup_ema(double* rates, const std::vector<uint8_t>& src,
   }
 }
 
+// Deferred-commit state machine for Model::generate()'s speculation loop.
+// Every non-fused verify leaves `pending == true` with `a_prev + 1` rows waiting
+// to be committed. Every commit path (bundled into the next draft pass, fused on
+// GPU, or flushed via settle()) clears `pending` immediately when consumed so a
+// verification is committed at most once even if the loop breaks before the next
+// verify (e.g. cancelled exact speculation, EOF on xh->ctrl(), or forced-token stop).
+struct CommitState {
+  bool first = true;
+  bool pending = false;
+  bool have_draft = false;
+  uint32_t a_prev = 0;
+
+  bool needs_draft_commit() const { return !first && pending; }
+
+  // Consume any pending verify to be bundled with the upcoming draft pass.
+  bool take_draft_commit() {
+    if (first) return false;
+    const bool do_commit = pending;
+    pending = false;
+    return do_commit;
+  }
+
+  void after_draft() { first = false; }
+
+  bool take_prefetched_draft() {
+    if (!have_draft) return false;
+    have_draft = false;
+    return true;
+  }
+
+  void mark_pending(uint32_t accepted) {
+    a_prev = accepted;
+    pending = true;
+  }
+
+  void on_fused_verify(uint32_t accepted) {
+    pending = false;
+    first = false;
+    a_prev = accepted;
+  }
+
+  void mark_prefetched_draft() { have_draft = true; }
+
+  void on_burst_done() {
+    first = true;
+    have_draft = false;
+  }
+
+  // Consume any pending verify for settle(); returns true iff a commit is needed.
+  bool take_settle() {
+    if (!pending) return false;
+    pending = false;
+    first = true;
+    return true;
+  }
+};
+
 }  // namespace dankattn::spec
