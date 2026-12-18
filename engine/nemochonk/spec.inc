@@ -17,7 +17,7 @@ struct Decoder {
   dankattn::lookup::Lookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
 
-  Decoder(Model& model, bool spec, bool greedy_mode = false) : m(model), speculate(spec), greedy(greedy_mode) {
+  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode) {
     if (speculate && m.has_mtp) {
       const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
       if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
@@ -28,7 +28,9 @@ struct Decoder {
       }
       if (!policy.enabled) policy.depth = mtp_depth;
     }
-    m.reset();
+    pending = m.resume_prompt(prompt, speculate);
+    if (pending) history.assign(prompt.begin(), prompt.begin()+m.pos);
+    else m.reset();
   }
 
   Tokens catch_up(uint32_t anchor, uint32_t depth, float margin = 0) {

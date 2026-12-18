@@ -29,6 +29,11 @@ struct Model {
   Model(const std::string& pack, uint32_t capacity);
   ~Model();
   void reset();
+  // A single text boundary owns a copy of GDP and pending hidden rows.
+  // Its KV rows remain in this slot until reset or a successful resume.
+  uint32_t resume_prompt(Rows ids, bool speculative);
+  void save_prompt(Rows ids, uint32_t pending, bool speculative);
+  void discard_prompt();
   void save();
   // After save and one verification step, commit a nonempty proper
   // prefix. False leaves state unchanged for restore and replay.

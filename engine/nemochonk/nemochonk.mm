@@ -37,6 +37,13 @@ struct Slot {
 struct Model::Impl {
   Model& m;
   Slot slot;
+  struct Prompt {
+    Tokens ids;
+    std::vector<unsigned char> data;
+    uint32_t pending = 0, mtp_pos = 0;
+    bool speculative = false;
+  } prompt;
+  void copy_prompt(bool restore);
   uint32_t layers = 0, M = 0, saved_pos = 0, saved_mtp = 0;
   // Each GDP bank holds ng layers. Every dispatch overwrites its
   // entire destination, so only the initial bank needs clearing.
@@ -835,7 +842,19 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
       fprintf(stderr,"nemochonk GDP prefixes exceed wired budget, using replay\n");
     }
   }
+  size_t snapshot = 0;
+  if (dankattn::env_b_alias("DANKATTN_NC_RESUME",nullptr,false)) {
+    const size_t need = state_bytes + conv_bytes + MAXM*D*sizeof(float);
+    if (total + need + size_t(m.cap)*4 <= WIRED_LIMIT) {
+      snapshot = need;
+      total += need + size_t(m.cap)*4;
+    } else fprintf(stderr,"nemochonk prompt checkpoint exceeds wired budget, disabled\n");
+  }
   mtl::check_wired_limit(total,m.C.dev);
+  if (snapshot) {
+    prompt.data.resize(snapshot);
+    prompt.ids.reserve(m.cap);
+  }
   if (total>WIRED_LIMIT) mtl::die("NemoChonk wired budget exceeded");
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
   string root=mtl::tree_root()+"/engine/kernels/";
@@ -876,7 +895,56 @@ Model::Model(const string& pack,uint32_t capacity) : cap(capacity) {
 }
 Model::~Model() { gpu.wait_copies(); }
 
+// Speculative verification rotates the GDP banks. Copy the active bank
+// out of that rotation, and restore into bank zero. KV/index writes only
+// append past the saved positions, including the shifted draft position.
+void Model::Impl::copy_prompt(bool restore) {
+  m.gpu.wait_copies();
+  auto* cursor = prompt.data.data();
+  auto transfer = [&](Buffer buf, size_t offset, size_t bytes) {
+    auto* live = static_cast<unsigned char*>(buf.contents) + offset;
+    if (restore) memcpy(live,cursor,bytes);
+    else memcpy(cursor,live,bytes);
+    cursor += bytes;
+  };
+  for (Buffer buf : {slot.state, slot.conv}) {
+    size_t bytes = buf.length / banks;
+    transfer(buf, restore ? 0 : (read_base/ng)*bytes, bytes);
+  }
+  if (prompt.speculative && m.has_mtp)
+    transfer(tmp("hidden"),0,prompt.pending*D*sizeof(float));
+}
+
+void Model::discard_prompt() { impl->prompt.ids.clear(); }
+
+void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
+  auto& p = impl->prompt;
+  discard_prompt();
+  if (p.data.empty() || ids.size()!=pos || !pending || pending>MAXM ||
+      !impl->slot.image_positions.empty() ||
+      (speculative && has_mtp && mtp_pos+pending!=pos)) return;
+  p.pending = pending;
+  p.mtp_pos = mtp_pos;
+  p.speculative = speculative;
+  impl->copy_prompt(false);
+  p.ids.assign(ids.begin(),ids.end());
+}
+
+uint32_t Model::resume_prompt(Rows ids, bool speculative) {
+  auto& p = impl->prompt;
+  // An identical retry needs fresh logits. Only extend a complete boundary.
+  if (p.ids.empty() || p.speculative!=speculative || ids.size()<=p.ids.size() ||
+      !std::equal(p.ids.begin(),p.ids.end(),ids.begin())) return 0;
+  impl->copy_prompt(true);
+  impl->read_base=impl->write_base=impl->prefixes=0;
+  pos = uint32_t(p.ids.size());
+  mtp_pos = p.mtp_pos;
+  discard_prompt();
+  return p.pending;
+}
+
 void Model::reset() {
+  discard_prompt();
   gpu.wait_copies();
   pos=mtp_pos=0;
   auto& s=impl->slot;

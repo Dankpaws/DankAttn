@@ -177,3 +177,19 @@ TBD — populate via recipe_provenance.py --render-card after Mac Studio pack & 
 
 Record the pack hashes, source revision, hardware, OS, build flags, CAP, per-prompt
 KL and agreement, prefill and decode rates, and accepted versus proposed drafts.
+
+### Prompt reuse (experimental)
+
+Set `DANKATTN_NC_RESUME=1` on the worker to retain the last text prompt in
+memory. A strict token extension with matching speculation mode reuses that
+boundary. Retries, branches, images and mode changes start cold. Cancellation
+or errors discard the boundary. Use only within one trust domain since the
+slot is shared across requests. The default is off. Allow about 30.4 MiB for
+a full pack plus four bytes per context token. The worker reports reused tokens
+through OPUS. Prefill chunk boundaries can affect floating point reductions.
+
+Run `DANKATTN_NC_RESUME=1 build/dankattn-nemochonk PACK resumecheck` for
+uninterrupted versus restored logits and drafts. Run
+`python3 nemochonk/check_resume.py build/dankattn-nemochonk PACK` to check
+the worker protocol with reuse off and on. Set DANKATTN_CAP to at least 8517
+for the protocol test.

@@ -4,6 +4,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   using namespace dankattn;
   auto start = std::chrono::steady_clock::now();
   auto error = [&](const std::string& reason) {
+    m.discard_prompt();
     proto::send_err(q.rid, reason);
     in.forget(q.rid);
   };
@@ -13,10 +14,13 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   for (auto t : q.force) if (t >= VOCAB) return error("invalid forced token");
 
   bool constrained = q.flags & 64u, thinking = q.flags & 4u;
-  Decoder dec(m, (q.flags & 1u) && (!constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED")));
+  bool spec = (q.flags & 1u) && (!constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
+  Decoder dec(m, spec, false, q.imgs.empty() ? Rows(q.ids) : Rows{});
+  const uint32_t reused = m.pos;
   bad = m.images(q.ids, q.imgs, &q.cancel);
   if (!bad.empty()) return error(bad);
-  uint32_t row = dec.feed(q.ids, &q.cancel);
+  uint32_t row = dec.feed(Rows(q.ids).subspan(reused), &q.cancel);
+  if (!q.cancel && q.imgs.empty()) m.save_prompt(q.ids, dec.pending, spec);
   double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   uint32_t count = 0, thoughts = 0, anchor = 0;
   uint32_t max_new = std::min(q.max_new, m.cap - uint32_t(q.ids.size()));
@@ -90,7 +94,8 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     if (emit(anchor)) break;
     have_anchor = true;
   }
-  sched::finish_request(in, q, 0, count, dec.speculate ? dec.rounds : 0, dec.accepted,
+  if (q.cancel || closed) m.discard_prompt();
+  sched::finish_request(in, q, reused, count, dec.speculate ? dec.rounds : 0, dec.accepted,
                         count >= max_new, pms, start, FAMILY, "slot", 0);
 }
 

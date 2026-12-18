@@ -117,6 +117,48 @@ static int check(Model& m, Tokens ids, bool pf) {
   return different ? 1 : 0;
 }
 
+// Compare the exact same prefill boundaries, with and without intervening
+// generation. A single cold prefill can change floating point reduction order.
+static int resume_check(Model& m) {
+  Tokens ids(8192);
+  for (size_t i=0; i<ids.size(); ++i) ids[i]=1000+i;
+  Tokens suffix{1111,2222,3333}, reference_drafts;
+  std::vector<float> reference;
+  for (bool spec : {false,true}) for (size_t n : {16,17,2048,2049,8192}) {
+    auto prefix = Rows(ids).first(n);
+    auto check = [&](Decoder& d, bool resumed) {
+      d.feed(suffix);
+      if (m.pos!=n+suffix.size() || d.history.size()!=m.pos) mtl::die("bad resume position");
+      auto end = m.row(suffix.size());
+      if (!resumed) reference.assign(m.row(0),end);
+      else if (memcmp(reference.data(),m.row(0),reference.size()*sizeof(float)))
+        mtl::die("resume logit mismatch");
+      auto drafts = d.catch_up(1234,3);
+      if (!resumed) reference_drafts = drafts;
+      else if (drafts!=reference_drafts) mtl::die("resume draft mismatch");
+    };
+    Decoder ref(m,spec);
+    ref.feed(prefix);
+    check(ref,false);
+    Decoder trial(m,spec);
+    trial.feed(prefix);
+    m.save_prompt(prefix,trial.pending,spec);
+    // Force partial commits and overwrite scratch, GDP and both KV tails.
+    uint32_t anchor = 55555;
+    for (int i=0; i<6; ++i)
+      trial.round(anchor,4,[&](uint32_t,uint32_t){ return 55556u+i; },
+                  [](uint32_t){ return false; });
+    Tokens next(prefix.begin(),prefix.end());
+    next.insert(next.end(),suffix.begin(),suffix.end());
+    Decoder restored(m,spec,false,next);
+    if (m.pos!=n || !std::equal(prefix.begin(),prefix.end(),restored.history.begin(),
+                                restored.history.end())) mtl::die("resume miss");
+    check(restored,true);
+    printf("resumecheck n=%zu spec=%d PASS\n",n,spec);
+  }
+  return 0;
+}
+
 // Compare a chain of partial commits with the same tokens fed directly.
 // Poison the rejected suffix so stale convolution, KV or hidden rows show up
 // on the next step. Each keep length starts at all three ring offsets.
@@ -217,6 +259,11 @@ int main(int argc, char** argv) {
     if (mode == "serve") {
       Model m(argv[1], cap ? cap : MAX_CTX);
       return serve(m);
+    }
+    if (mode == "resumecheck") {
+      if (cap && cap < 8256) mtl::die("insufficient resumecheck CAP");
+      Model m(argv[1],cap ? cap : 8256);
+      return resume_check(m);
     }
     bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";

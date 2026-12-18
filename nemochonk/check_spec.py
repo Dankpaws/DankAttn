@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 
-def run(worker, ids, rid, spec, controls=None):
+def run(worker, ids, rid, spec, controls=None, *, stats=None):
     def read(fmt):
         return struct.unpack(fmt, worker.stdout.read(struct.calcsize(fmt)))
 
@@ -33,7 +33,9 @@ def run(worker, ids, rid, spec, controls=None):
         if owner != rid:
             raise RuntimeError("unexpected response ID")
         if tag == 0xFFFFFFFF:
-            _, _, generated, rounds, accepted, _, _, _ = read("<6I2f")
+            reused, prompt, generated, rounds, accepted, _, prefill, wall = read("<6I2f")
+            if stats is not None:
+                stats.update(reused=reused, prompt=prompt, prefill_ms=prefill, wall_ms=wall)
             if generated != len(tokens) or (spec and not rounds):
                 raise RuntimeError(f"unexpected statistics {generated=} {rounds=}")
             print(f"{rid=} {generated=} {rounds=} {accepted=}")
