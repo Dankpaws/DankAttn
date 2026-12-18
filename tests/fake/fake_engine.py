@@ -53,7 +53,7 @@ while True:
     if magic == 0x5843504F:  # OPCX cancel
         rd("<I")
         continue
-    if magic in (0x4B4D504F, 0x4646504F):  # OPMK mask / OPFF fast-forward
+    if magic in (0x4B4D504F, 0x424D504F, 0x4646504F):  # OPMK or OPMB mask / OPFF fast-forward
         _, mn = rd("<II")
         if mn:
             rd(f"<{mn}I")
