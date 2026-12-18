@@ -197,11 +197,19 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       if (L.q->cancel || L.closed || L.invalid) {
         m.set_active_lane(L.lane);
         m.discard_prompt();
+      } else if (L.q->imgs.empty() && L.dec && L.dec->history.size() == m.lane_pos(L.lane) &&
+                 L.dec->history.size() > L.q->ids.size()) {
+        // Save assistant-end Radix checkpoint so follow-up turns skip re-prefilling generated output.
+        m.set_active_lane(L.lane);
+        restore(L);
+        const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
+        m.save_prompt(L.dec->history, save_pnd, L.dec->speculate, false);
       }
       sched::finish_request(in, *L.q, L.reused, L.count, L.dec && L.dec->speculate ? L.dec->rounds : 0,
                             L.dec ? L.dec->accepted : 0, L.count >= L.max_new, L.pms, L.start,
                             FAMILY, "lane", int(L.lane));
     }
+    m.release_lane_pages(L.lane);
     L.occupied = false;
     L.q.reset();
     L.dec.reset();
@@ -309,43 +317,25 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       };
       bool any_occupied = false;
       for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
+      const size_t radix_hit = q->imgs.empty() ? m.radix_match_len(q->ids, lane_spec(0)) : 0;
+      const size_t new_toks = q->ids.size() > radix_hit ? (q->ids.size() - radix_hit) : 0;
+      const uint32_t headroom_pages = any_occupied ? 16u : 1u;
+      const uint32_t need_pages = uint32_t((new_toks + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE) + headroom_pages;
+      const bool pool_ok = !any_occupied || m.pool_available_pages() >= need_pages;
       const bool allow_primary = !primary_waiting;
       int chosen = -1;
-      // 1. Prefer a free fitting lane with the longest cached prompt prefix match.
-      if (q->imgs.empty()) {
-        size_t best_match = 0;
-        for (uint32_t i = 0; i < nlanes; ++i) {
-          if (i == 0 && !allow_primary) continue;
-          if (lanes[i].occupied || !lane_fits(i, *q)) continue;
-          const size_t hit = m.lane_prefix_match(i, q->ids, lane_spec(i));
-          if (hit > best_match) {
-            best_match = hit;
-            chosen = int(i);
-          }
-        }
-      }
-      // 2. Otherwise pick a cold/LRU free fitting lane.
-      if (chosen < 0) {
+      if (pool_ok) {
         if (!q->imgs.empty()) {
           if (allow_primary && !lanes[0].occupied) chosen = 0;
-        } else if (!any_occupied && allow_primary && !lanes[0].occupied && m.lane_last_used(0) == 0) {
+        } else if (!any_occupied && allow_primary && !lanes[0].occupied) {
           chosen = 0;
         } else {
-          // Prefer unused side lanes first, then least-recently-used fitting lane (preserving lane 0 on ties).
-          uint64_t best_used = UINT64_MAX;
+          // Any free lane can mount any Radix checkpoint zero-copy; prefer free side lanes first,
+          // then lane 0 if allowed.
           for (uint32_t i = 1; i < nlanes; ++i) {
-            if (lanes[i].occupied || !lane_fits(i, *q)) continue;
-            const uint64_t lu = m.lane_last_used(i);
-            if (chosen < 0 || lu < best_used ||
-                (lu == best_used && m.lane_capacity(i) < m.lane_capacity(uint32_t(chosen)))) {
-              best_used = lu;
-              chosen = int(i);
-            }
+            if (!lanes[i].occupied && lane_fits(i, *q)) { chosen = int(i); break; }
           }
-          if (allow_primary && !lanes[0].occupied && lane_fits(0, *q)) {
-            const uint64_t lu0 = m.lane_last_used(0);
-            if (chosen < 0 || lu0 < best_used) chosen = 0;
-          }
+          if (chosen < 0 && allow_primary && !lanes[0].occupied && lane_fits(0, *q)) chosen = 0;
         }
       }
       if (chosen < 0) {
@@ -625,16 +615,19 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     size_t pf_rem = SIZE_MAX;
     for (auto& L : lanes) {
       if (!L.occupied || !L.prefilling || L.q->cancel) continue;
-      // Check if another lane just published a shared prefix we can fork right now (AR lanes only,
-      // so spec-capable lanes preserve MTP + per-lane prompt checkpoints across turns).
-      if (!L.spec && L.q->imgs.empty() && L.prompt_off == 0) {
-        const uint32_t forked = m.fork_shared_prefix(L.lane, L.q->ids);
-        if (forked) {
-          L.reused = forked;
-          L.prompt_off = forked;
-          L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + forked);
-          L.dec->pending = 0;
-          L.dec->speculate = false;
+      // Check if another lane just published a Radix checkpoint for a shared prefix (zero-copy COW + MTP!).
+      if (L.q->imgs.empty() && L.prompt_off == 0) {
+        if (m.radix_match_len(L.q->ids, L.spec) >= 128) {
+          m.set_active_lane(L.lane);
+          const uint32_t pnd = m.resume_prompt(L.q->ids, L.spec);
+          if (pnd && m.pos > 0) {
+            L.reused = m.pos;
+            L.prompt_off = m.pos;
+            L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + m.pos);
+            L.dec->pending = pnd;
+            L.dec->speculate = L.spec;
+            snapshot(L);
+          }
         }
       }
       const size_t rem = L.q->ids.size() - L.prompt_off;
@@ -672,14 +665,13 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       if (L.q->cancel) {
         finish_lane(L);
       } else {
-        if (L.q->imgs.empty() && L.prompt_off >= 128 &&
-            (L.prompt_off == shared_boundary ||
-             (L.prompt_off < L.q->ids.size() && (L.prompt_off % 4096) == 0))) {
-          m.save_shared_prefix(L.lane, Rows(L.q->ids).first(L.prompt_off));
+        if (L.q->imgs.empty() && L.prompt_off >= 128 && L.prompt_off == shared_boundary &&
+            L.prompt_off < L.q->ids.size()) {
+          // Publish a zero-copy Radix checkpoint at the shared prefix boundary (preserving MTP!).
+          const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
+          m.save_prompt(Rows(L.q->ids).first(L.prompt_off), save_pnd, L.dec->speculate, false);
         }
         if (L.prompt_off >= L.q->ids.size()) {
-          if (L.q->imgs.empty() && L.q->ids.size() >= 128)
-            m.save_shared_prefix(L.lane, Rows(L.q->ids));
           L.prefilling = false;
           L.row = res.row;
           snapshot(L);

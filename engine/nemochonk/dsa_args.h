@@ -14,14 +14,16 @@ using nc_u32 = uint32_t;
 struct NcNormArgs { nc_u32 width; };  // 3072 Q or 128 K (round result to BF16)
 struct NcDsaArgs { nc_u32 p0, fp8; }; // fp8=1 trunk, 0 MTP
 enum { NC_IDX_SG = 4, NC_IDX_BQ = 4 * NC_IDX_SG, NC_IDX_BK = 32, NC_IDX_KPANELS = 4,
-       NC_IDX_TILE_K = NC_IDX_BK * NC_IDX_KPANELS, NC_IDX_ITEMS = 8 };
+       NC_IDX_TILE_K = NC_IDX_BK * NC_IDX_KPANELS, NC_IDX_ITEMS = 8,
+       NC_PAGE_SHIFT = 8, NC_PAGE_SIZE = 1u << NC_PAGE_SHIFT,
+       NC_PAGE_MASK = NC_PAGE_SIZE - 1u, NC_MAX_PAGES = 4096u };
 struct NcIndexArgs {
   nc_u32 p0, first, stride, width, rows, parts; // first = local query offset of this slab
 };
-// Per-lane descriptor for batched AR DSA decode (1 row per lane, B <= 16).
+// Per-lane descriptor for batched AR/MTP DSA decode (1-2 rows per lane, B <= 16).
 struct NcLaneDsa {
   nc_u32 pos;      // logical position before storing this lane's token
-  nc_u32 kv_base;  // physical token base offset in unified KV buffers (multiple of 128)
+  nc_u32 lane_id;  // logical lane index (0..15) into page_table[lane_id * NC_MAX_PAGES]
 };
 struct NcDsaLanesArgs {
   nc_u32 B, fp8, stride, width, parts, pad;
