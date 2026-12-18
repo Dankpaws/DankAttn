@@ -801,6 +801,17 @@ kernel void nc_kv_store_fp8_lanes(device const float* k [[buffer(0)]], device co
   nc_quant128((g.y < 2 ? k : v) + src_i * 128, g.y < 2 ? K : V, g.y < 2 ? sk : sv, dst_i, lane);
 }
 
+kernel void nc_kv_store_bf16_lanes(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                                   device bfloat* K [[buffer(2)]], device bfloat* V [[buffer(3)]],
+                                   constant NcDsaLanesArgs& a [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                   ushort t [[thread_index_in_threadgroup]]) {
+  if (row >= a.B) return;
+  const size_t phys = size_t(a.lanes[row].kv_base + a.lanes[row].pos) * 256 + t;
+  const size_t src = size_t(row) * 256 + t;
+  K[phys] = bfloat(k[src]);
+  V[phys] = bfloat(v[src]);
+}
+
 #define NC_IDX_LANES_BUFFERS device const uchar4* q [[buffer(0)]], device const uchar4* k [[buffer(1)]], \
     device const float* qs [[buffer(2)]], device const float* ks [[buffer(3)]], \
     device const float* wi [[buffer(4)]], device uint* selected [[buffer(5)]], \

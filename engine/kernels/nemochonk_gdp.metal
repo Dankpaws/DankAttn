@@ -658,3 +658,122 @@ kernel void nc_gdp_decode_step_ogate_lanes(device const float* mixed [[buffer(0)
     out[oi + 32] = float(bfloat(ry * r * float(norm[d + 32])));
   }
 }
+
+// Batched K=1 speculative verify across B independent lanes (2 rows per lane: anchor + draft).
+// Grid: (NC_C4/32 + 2, B), 32 threads.
+// Writes post-anchor (keep=1) ring into L.read_slot and post-draft (keep=2) ring into L.write_slot.
+kernel void nc_gdp_conv_silu_gates_lanes_v2(device const float4* raw [[buffer(0)]],
+                                            device const bfloat4* conv [[buffer(1)]],
+                                            device float4* ring [[buffer(2)]],
+                                            device float4* mixed [[buffer(3)]],
+                                            device const float* decay [[buffer(4)]],
+                                            device const float* beta_logits [[buffer(5)]],
+                                            device const float* a_log [[buffer(6)]],
+                                            device const float* dt_bias [[buffer(7)]],
+                                            device float* g [[buffer(8)]],
+                                            device float* beta [[buffer(9)]],
+                                            constant NcGdpLanesArgs& a [[buffer(10)]],
+                                            uint2 tg [[threadgroup_position_in_grid]],
+                                            ushort lane [[thread_index_in_simdgroup]]) {
+  const uint block = tg.x, b = tg.y;
+  if (b >= a.B) return;
+  if (block >= NC_C4 / 32) {
+    const uint t = block - NC_C4 / 32;
+    if (lane < 24) {
+      const uint i = (b * 2 + t) * 24 + lane;
+      g[i] = -exp(a_log[lane]) * nc_softplus(decay[i] + dt_bias[lane]);
+      for (uint j = 0; j < 3; ++j)
+        beta[i * 3 + j] = sigm(beta_logits[i * 3 + j]);
+    }
+    return;
+  }
+  const uint c = block * 32 + lane;
+  const NcLaneGdp L = a.lanes[b];
+  const uint rslot = L.read_slot + a.cache;
+  const uint wslot = L.write_slot + a.cache;
+  device float4* rhist = ring + size_t(rslot) * 3 * NC_C4 + c;
+  float4 x0 = rhist[(L.pos % 3) * NC_C4];
+  float4 x1 = rhist[((L.pos + 1) % 3) * NC_C4];
+  float4 x2 = rhist[((L.pos + 2) % 3) * NC_C4];
+  const float4x4 w = transpose(float4x4(float4(conv[4*c]), float4(conv[4*c+1]),
+                                       float4(conv[4*c+2]), float4(conv[4*c+3])));
+  for (uint t = 0; t < 2; ++t) {
+    const uint i = (b * 2 + t) * NC_C4 + c;
+    const float4 x3 = float4(bfloat4(raw[i]));
+    const float4 y = fma(x3, w[3], fma(x2, w[2], fma(x1, w[1], x0 * w[0])));
+    float4 x = float4(bfloat4(float4(silu(y.x), silu(y.y), silu(y.z), silu(y.w))));
+    if (block < NC_VBASE / 128) {
+      const float inv = rsqrt(simd_sum(dot(x, x)) + 1e-6f);
+      x = float4(bfloat4(x * inv));
+    }
+    mixed[i] = x;
+    x0 = x1;
+    x1 = x2;
+    x2 = x3;
+    const uint end = L.pos + t + 1;
+    device float4* dst = ring + size_t(t == 0 ? rslot : wslot) * 3 * NC_C4 + c;
+    dst[(end % 3) * NC_C4] = x0;
+    dst[((end + 1) % 3) * NC_C4] = x1;
+    dst[((end + 2) % 3) * NC_C4] = x2;
+  }
+}
+
+// Grid: (24, B), 1024 threads.
+// Writes post-anchor (keep=1) state into L.read_slot and post-draft (keep=2) state into L.write_slot.
+kernel void nc_gdp_decode_step_ogate_lanes_v2(device const float* mixed [[buffer(0)]],
+                                              device const float* g [[buffer(1)]],
+                                              device const float* beta [[buffer(2)]],
+                                              device float* state [[buffer(3)]],
+                                              device const float* gate [[buffer(4)]],
+                                              device const bfloat* norm [[buffer(5)]],
+                                              device float* out [[buffer(6)]],
+                                              constant NcGdpLanesArgs& a [[buffer(7)]],
+                                              uint2 p [[threadgroup_position_in_grid]],
+                                              ushort sg [[simdgroup_index_in_threadgroup]],
+                                              ushort lane [[thread_index_in_simdgroup]]) {
+  const uint h = p.x, b = p.y;
+  if (b >= a.B) return;
+  const NcLaneGdp L = a.lanes[b];
+  const uint rslot = L.read_slot + a.cache;
+  const uint wslot = L.write_slot + a.cache;
+  threadgroup float readout[2][64];
+  device float4* rows = (device float4*)state + (h * 64 + sg) * 32 + lane;
+  float4 s0 = rows[size_t(rslot) * 24 * 64 * 32];
+  float4 s1 = rows[size_t(rslot) * 24 * 64 * 32 + 32 * 32];
+  for (uint t = 0; t < 2; ++t) {
+    const uint row = b * 2 + t;
+    const uint i = row * 24 + h;
+    device const float* x = mixed + row * NC_CHANNELS;
+    const float scale = exp(g[i]);
+    s0 *= scale;
+    s1 *= scale;
+    for (uint j = 0; j < 3; ++j) {
+      const uint k = h * 3 + j;
+      const float4 key = ((device const float4*)(x + 3072 + k * 128))[lane];
+      const float gain = beta[i * 3 + j];
+      device const float* v = x + NC_VBASE + k * 64 + sg;
+      nc_delta(s0, key, v[0], gain);
+      nc_delta(s1, key, v[32], gain);
+    }
+    const float4 q = ((device const float4*)(x + h * 128))[lane];
+    const float y0 = simd_sum(dot(s0, q)) * 0.08838834764831845f;
+    const float y1 = simd_sum(dot(s1, q)) * 0.08838834764831845f;
+    if (!lane) {
+      readout[t][sg] = y0;
+      readout[t][sg + 32] = y1;
+    }
+    const uint dst = t == 0 ? rslot : wslot;
+    rows[size_t(dst) * 24 * 64 * 32] = s0;
+    rows[size_t(dst) * 24 * 64 * 32 + 32 * 32] = s1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < 2) {
+    const uint row = b * 2 + sg;
+    const uint d = h * 64 + lane, oi = row * 1536 + d;
+    const float rx = float(bfloat(readout[sg][lane])) * silu(gate[oi]);
+    const float ry = float(bfloat(readout[sg][lane + 32])) * silu(gate[oi + 32]);
+    const float r = rsqrt(simd_sum(fma(rx, rx, ry * ry)) / 64.0f + 1e-5f);
+    out[oi] = float(bfloat(rx * r * float(norm[d])));
+    out[oi + 32] = float(bfloat(ry * r * float(norm[d + 32])));
+  }
+}

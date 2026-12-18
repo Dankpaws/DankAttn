@@ -560,6 +560,101 @@ static int swarm_check(Model& m, uint32_t B, uint32_t prefix_len, uint32_t suffi
          pf_ms, total_ms, cold_est_ms, cold_est_ms / total_ms);
   return diff_any ? 1 : 0;
 }
+
+// Verify batched K=1 MTP speculation (draft_lanes_k1 + step_lanes_v2 + commit_lanes_v2)
+// produces bit-identical greedy tokens to isolated M=1 AR runs across B lanes.
+static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) {
+  if (!m.has_mtp) mtl::die("lanespeccheck requires MTP pack");
+  if (B < 2 || B > m.spec_lane_limit()) mtl::die("lanespeccheck B exceeds spec_lane_limit");
+  std::vector<Tokens> prompts(B), ref_out(B), spec_out(B);
+  for (uint32_t b = 0; b < B; ++b) {
+    prompts[b].resize(ctx);
+    for (uint32_t i = 0; i < ctx; ++i)
+      prompts[b][i] = uint32_t(1000 + ((b + 1) * 997 + i * 131) % 30000);
+  }
+  // Batched K=1 MTP run.
+  std::vector<uint32_t> lane_ids(B);
+  std::vector<Tokens> hist(B);
+  std::vector<uint32_t> anchors(B), pending(B);
+  for (uint32_t b = 0; b < B; ++b) {
+    lane_ids[b] = b;
+    m.reset_lane(b);
+    Decoder d(m, true, true);
+    uint32_t row = d.feed(prompts[b]);
+    m.capture_lane_hidden(b, 0, d.pending);
+    hist[b] = d.history;
+    pending[b] = d.pending;
+    anchors[b] = d.winners[row];
+    spec_out[b].push_back(anchors[b]);
+  }
+  uint32_t tot_proposed = 0, tot_accepted = 0;
+  double draft_ms = 0, verify_ms = 0;
+  const auto t_start = std::chrono::steady_clock::now();
+  for (uint32_t r = 0; r < rounds; ++r) {
+    std::vector<Tokens> shifted(B);
+    for (uint32_t b = 0; b < B; ++b) {
+      shifted[b].assign(hist[b].end() - pending[b] + 1, hist[b].end());
+      shifted[b].push_back(anchors[b]);
+    }
+    const auto td0 = std::chrono::steady_clock::now();
+    auto drafts = m.draft_lanes_k1(lane_ids, shifted);
+    const auto td1 = std::chrono::steady_clock::now();
+    draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+    Tokens pairs;
+    pairs.reserve(B * 2);
+    for (uint32_t b = 0; b < B; ++b) {
+      pairs.push_back(anchors[b]);
+      pairs.push_back(drafts[b]);
+    }
+    auto winners = m.step_lanes_v2(lane_ids, pairs, true);
+    const auto tv1 = std::chrono::steady_clock::now();
+    verify_ms += std::chrono::duration<double, std::milli>(tv1 - td1).count();
+    std::vector<uint32_t> keeps(B, 1u);
+    for (uint32_t b = 0; b < B; ++b) {
+      uint32_t t0 = winners[b * 2];
+      hist[b].push_back(anchors[b]);
+      spec_out[b].push_back(t0);
+      ++tot_proposed;
+      if (t0 == drafts[b]) {
+        uint32_t t1 = winners[b * 2 + 1];
+        hist[b].push_back(drafts[b]);
+        spec_out[b].push_back(t1);
+        anchors[b] = t1;
+        keeps[b] = 2u;
+        ++tot_accepted;
+      } else {
+        anchors[b] = t0;
+        keeps[b] = 1u;
+      }
+      pending[b] = keeps[b];
+    }
+    m.commit_lanes_v2(lane_ids, keeps);
+  }
+  const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+  // Reference: isolated M=1 AR runs for each lane.
+  bool ok = true;
+  for (uint32_t b = 0; b < B; ++b) {
+    m.reset_lane(0);
+    Decoder d(m, false, true);
+    uint32_t row = d.feed(prompts[b]);
+    uint32_t tok = d.winners[row];
+    ref_out[b].push_back(tok);
+    for (size_t i = 1; i < spec_out[b].size(); ++i) {
+      auto w = m.step_greedy(Rows(&tok, 1), false);
+      tok = w[0];
+      ref_out[b].push_back(tok);
+    }
+    if (ref_out[b] != spec_out[b]) ok = false;
+  }
+  const uint32_t tot_committed = tot_proposed + tot_accepted;
+  const double agg_tps = (double(tot_committed) * 1000.0) / wall_ms;
+  printf("lanespeccheck B=%u ctx=%u rounds=%u committed=%u acc=%u/%u (%.1f%%) agg=%.2f tok/s per_lane=%.2f tok/s draft=%.2fms/r verify=%.2fms/r %s\n",
+         B, ctx, rounds, tot_committed, tot_accepted, tot_proposed,
+         100.0 * tot_accepted / std::max(1u, tot_proposed),
+         agg_tps, agg_tps / B, draft_ms / rounds, verify_ms / rounds,
+         ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
 } // namespace nemochonk
 
 int main(int argc, char** argv) {
@@ -602,6 +697,14 @@ int main(int argc, char** argv) {
       uint32_t req = std::max<uint32_t>(plen + slen + 64, 2048);
       Model m(argv[1], cap ? cap : req);
       return swarm_check(m, B, plen, slen);
+    }
+    if (mode == "lanespeccheck") {
+      uint32_t B = argc > 3 ? uint32_t(atoi(argv[3])) : 2;
+      uint32_t ctx = argc > 4 ? uint32_t(atoi(argv[4])) : 1024;
+      uint32_t rounds = argc > 5 ? uint32_t(atoi(argv[5])) : 16;
+      uint32_t req = std::max<uint32_t>(ctx + rounds * 2 + 64, 2048);
+      Model m(argv[1], cap ? cap : req);
+      return lane_spec_check(m, B, ctx, rounds);
     }
     bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";

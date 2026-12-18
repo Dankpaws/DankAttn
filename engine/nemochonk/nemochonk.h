@@ -67,6 +67,12 @@ struct Model {
   // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
   // Leaves logits in row(0..B-1); returns greedy winners when greedy=true.
   Rows step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy = false);
+  // Batched K=1 MTP speculative decode across 1..4 independent lanes (2 rows per lane).
+  uint32_t spec_lane_limit() const;
+  void capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count);
+  Tokens draft_lanes_k1(std::span<const uint32_t> lanes, const std::vector<Tokens>& shifted);
+  Rows step_lanes_v2(std::span<const uint32_t> lanes, Rows pairs, bool greedy = false);
+  void commit_lanes_v2(std::span<const uint32_t> lanes, std::span<const uint32_t> keeps);
   // Shared-prefix checkpoint cache across concurrent lanes (zero redundant prefill).
   // Saves the active lane's GDP bank + trunk KV [0..pos) for tokens[0..pos).
   void save_shared_prefix(uint32_t lane, Rows tokens);
