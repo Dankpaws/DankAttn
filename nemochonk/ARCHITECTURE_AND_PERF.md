@@ -193,3 +193,9 @@ uninterrupted versus restored logits and drafts. Run
 `python3 nemochonk/check_resume.py build/dankattn-nemochonk PACK` to check
 the worker protocol with reuse off and on. Set DANKATTN_CAP to at least 8517
 for the protocol test.
+
+Check `usage.prompt_tokens_details.cached_tokens` on chat responses. A tool
+result can reuse the prompt before the last assistant reply even when the
+client reformats that reply. Keep tool schemas, settings and prior history
+stable. An unrelated request can replace the slot, including an automatic
+chat title. See the [optional OpenCode plugin](../integrations/opencode/README.md).

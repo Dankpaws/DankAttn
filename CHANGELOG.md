@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- NemoChonk can now [resume a text prompt](nemochonk/ARCHITECTURE_AND_PERF.md#prompt-reuse-experimental) across requests with `DANKATTN_NC_RESUME=1`. This opt-in cache holds one prompt per worker. An [optional OpenCode plugin](integrations/opencode/README.md) helps keep automatic titles from evicting the first prompt before a tool result arrives.
+
 ## v2026.12.17
 
 - **Experimental Day-0 support for NemoChonk-Nano-95B-A7B-Preview (`nemochonk`):** Native Metal 4 engine (`build/dankattn-nemochonk`, port `:8345`) for `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active, 40 blocks: 32 Gated DeltaProduct + 8 DSA sparse-MQA with per-layer FP8 top-2048 indexers, 3-stream wide residuals, 512-expert top-10 latent MoE, depth-3 MTP speculative drafter, and Pixtral ViT vision overlay).
