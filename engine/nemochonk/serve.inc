@@ -382,7 +382,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       m.set_active_lane(L.lane);
       L.dec = std::make_unique<Decoder>(m, L.spec, L.gpu_greedy,
           q->imgs.empty() ? Rows(q->ids) : Rows{});
-      if (!m.pos && q->imgs.empty()) {
+      if (!m.pos && !L.spec && q->imgs.empty()) {
         const uint32_t forked = m.fork_shared_prefix(L.lane, q->ids);
         if (forked) {
           L.dec->history.assign(q->ids.begin(), q->ids.begin() + forked);
@@ -619,12 +619,15 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       did_work = true;
     }
 
-    // 4. Run one interleaved prefill slice on the oldest prefilling lane.
+    // 4. Run one interleaved prefill slice on the lane with shortest remaining prefill (SRPF),
+    //    tie-breaking by oldest start time so short incremental continuations never stall behind cold prefills.
     ActiveLane* pf_lane = nullptr;
+    size_t pf_rem = SIZE_MAX;
     for (auto& L : lanes) {
       if (!L.occupied || !L.prefilling || L.q->cancel) continue;
-      // Check if another lane just published a shared prefix we can fork right now.
-      if (L.q->imgs.empty() && L.prompt_off == 0) {
+      // Check if another lane just published a shared prefix we can fork right now (AR lanes only,
+      // so spec-capable lanes preserve MTP + per-lane prompt checkpoints across turns).
+      if (!L.spec && L.q->imgs.empty() && L.prompt_off == 0) {
         const uint32_t forked = m.fork_shared_prefix(L.lane, L.q->ids);
         if (forked) {
           L.reused = forked;
@@ -634,7 +637,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           L.dec->speculate = false;
         }
       }
-      if (!pf_lane || L.start < pf_lane->start) pf_lane = &L;
+      const size_t rem = L.q->ids.size() - L.prompt_off;
+      if (!pf_lane || rem < pf_rem || (rem == pf_rem && L.start < pf_lane->start)) {
+        pf_lane = &L;
+        pf_rem = rem;
+      }
     }
     if (pf_lane) {
       auto& L = *pf_lane;
@@ -677,7 +684,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           L.row = res.row;
           snapshot(L);
           L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
-          if (L.q->imgs.empty()) m.save_prompt(L.q->ids, L.dec->pending, L.spec);
+          if (L.q->imgs.empty()) {
+            const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
+            m.save_prompt(L.q->ids, save_pnd, L.dec->speculate);
+          }
           poll_ctrl(L);
           if (L.closed) {
             finish_lane(L);
