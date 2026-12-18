@@ -356,11 +356,12 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   const bool fp32 = bits == pack::W8 ? (n == D || n == LATENT || n == VOCAB) :
                     bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
   if (bits == pack::W8) {
-    if (packed != (M > MAXM) || n%(packed ? 64 : 4) || k%128 || w.scales.bytes != elems/32)
+    if (packed != (M > MAXM) || (packed ? n%64 : M != 1 && n%4) || k%128 || w.scales.bytes != elems/32)
       mtl::die("invalid W8 GDP layout");
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
                         M == 5 ? nc_w8_verify_five : nc_w8_verify;
-    const auto groups = packed ? grid(n/64,(M+127)/128) : grid(n/4,M == 5 ? 1 : (M+3)/4);
+    const auto groups = packed ? grid(n/64,(M+127)/128) : M == 1 ? grid((n+7)/8) :
+                        grid(n/4,M == 5 ? 1 : (M+3)/4);
     run(kernel,groups,packed ? 256 : 128,
         {input,w.data,w.scales,y},NcBf16Args{n,k,M,uint32_t(fp32)},4,order);
     return;
