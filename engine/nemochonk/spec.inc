@@ -1,3 +1,7 @@
+#ifdef __OBJC__
+Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy);
+#endif
+
 // The anchor has been sampled and emitted but has not entered the target.
 // pending counts target hidden rows whose shifted labels are now known,
 // except for the last label (the next anchor).
@@ -48,20 +52,33 @@ struct Decoder {
       if (greedy && pending) winners = m.restored_greedy();
       return 0;
     }
+#ifdef __OBJC__
+    const char* fold = std::getenv("DANKATTN_NC_TAIL_FOLD");
+    const bool fold_tail = !fold || std::string_view(fold) != "0";
+#else
+    // The synchronous decoder harness only implements full-row logits.
+    constexpr bool fold_tail = false;
+#endif
     while (!ids.empty()) {
       if (cancel && cancel->load()) break;
-      size_t lim = ids.size() > MAXM ? std::min<size_t>(PFM, ids.size() - 1) : ids.size();
+      const size_t reserve = !fold_tail && ids.size() > MAXM ? 1 : 0;
+      const size_t lim = std::min<size_t>(PFM, ids.size() - reserve);
       auto chunk = ids.first(lim);
       // A resumed prompt or a previous feed can still own pending hidden rows.
       if (pending) catch_up(chunk.front(), 0);
       if (cancel && cancel->load()) break;
       ids = ids.subspan(chunk.size());
       const bool advance_mtp = !ids.empty() && speculate && m.has_mtp;
+      const bool folded = ids.empty() && chunk.size() > MAXM;
       if (advance_mtp) m.step_prefill_with_mtp(chunk, ids.front());
+#ifdef __OBJC__
+      else if (folded && speculate && m.has_mtp) winners = step_tail_with_mtp(m, chunk, greedy);
+#endif
       else if (greedy && ids.empty()) winners = m.step_greedy(chunk, true);
       else m.step(chunk, ids.empty(), true);
       m.shortlist_add(chunk);
-      pending = advance_mtp ? 0 : uint32_t(chunk.size());
+      // Folded logits and the sole pending hidden row both start at row zero.
+      pending = advance_mtp ? 0 : folded ? 1 : uint32_t(chunk.size());
       history.insert(history.end(), chunk.begin(), chunk.end());
     }
     return pending ? pending - 1 : 0;

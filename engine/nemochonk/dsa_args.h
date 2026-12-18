@@ -13,7 +13,8 @@ using nc_u32 = uint32_t;
 // Bind buffers in listed order, followed by the indicated constant struct.
 struct NcNormArgs { nc_u32 width; };  // 3072 Q or 128 K (round result to BF16)
 struct NcDsaArgs { nc_u32 p0, fp8; }; // fp8=1 trunk, 0 MTP
-enum { NC_IDX_SG = 4, NC_IDX_BQ = 4 * NC_IDX_SG, NC_IDX_BK = 32 };
+enum { NC_IDX_SG = 4, NC_IDX_BQ = 4 * NC_IDX_SG, NC_IDX_BK = 32, NC_IDX_KPANELS = 4,
+       NC_IDX_TILE_K = NC_IDX_BK * NC_IDX_KPANELS, NC_IDX_ITEMS = 8 };
 struct NcIndexArgs {
   nc_u32 p0, first, stride, width, rows, parts; // first = local query offset of this slab
 };
@@ -34,7 +35,7 @@ constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 // Index bindings: qi8,ki8,qs,ks,wi,selected,scratch,NcIndexArgs
 //   selected uint32[M,2048], scratch uint32[R,stride], width >= p0+first+R.
 //   stride = 2*width + 3 + 257*parts (scores, half-width scores and IDs, metadata).
-//   nc_idx_scores (ceil(width/32),ceil(R/16))/128 or nc_idx_scores_small ceil(width/8)/256
+//   nc_idx_scores (ceil(width/128),ceil(R/16))/128 or nc_idx_scores_small ceil(width/8)/256
 //   nc_idx_hist (parts,R)/256, nc_idx_cut R/256, nc_idx_compact (parts,R)/256
 //   nc_idx_score_topk2048 R/(1024 or 256)
 // nc_dsa_decode (M,8,16)/256 or nc_dsa_prefill M/128:

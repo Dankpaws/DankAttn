@@ -373,80 +373,69 @@ static inline void nc_store_pair(device bfloat* out, uint row, uint rows,
     *(device bfloat4*)out = lo;
 }
 
-// GDP's 24 decay and 72 beta columns form two 48-column tiles. Read
-// the existing BF16 frag (x is already BF16-rounded) twice instead of
-// reading FP32 x four times. Each SIMD group computes 16x24. Alternating
-// 80x36 panels need only one barrier per K step, plus the final store.
-kernel void nc_raw_gdp_pf(device const uint4* frag [[buffer(0)]],
-                          device const bfloat4* decay [[buffer(1)]],
-                          device const bfloat4* beta [[buffer(2)]],
-                          device float4* yd [[buffer(3)]],
-                          device float4* yb [[buffer(4)]],
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+// Three 64x32 tiles across N. The first spans the decay/beta split at
+// column 24. Alternate K64 panels to publish and retire in one barrier.
+kernel void nc_raw_gdp_pf(device const bfloat4* frag [[buffer(0)]],
+                          device const uint4* decay [[buffer(1)]],
+                          device const uint4* beta [[buffer(2)]],
+                          device float* yd [[buffer(3)]],
+                          device float* yb [[buffer(4)]],
                           constant uint& M [[buffer(5)]],
                           uint2 p [[threadgroup_position_in_grid]],
                           ushort sg [[simdgroup_index_in_threadgroup]],
-                          ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup float4 panels[2][80 * 9];
-  const uint row = p.y * 32, col = p.x * 48;
-  const uint2 pair = nc_frag_pair(t % 64);
-  const uint r = (t / 64) * 16 + pair.y;
-  const uint n = t / 8, k4 = t % 8;
-  simdgroup_float8x8 acc[2][3];
-  #pragma unroll
-  for (uint i = 0; i < 2; ++i) {
-    #pragma unroll
-    for (uint j = 0; j < 3; ++j)
-      acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  }
+                          ushort lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp::tensor_ops;
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+  for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
 
-  for (uint k = 0; k < 96; ++k) {
-    threadgroup float4* panel = panels[k & 1];
-    const uint off = ((2 * p.y + t / 64) * 96 + k) * 64 + t % 64;
-    const uint4 word = row + r + 8 < M ? frag[off] :
-        uint4(row + r < M ? ((device const uint2*)frag)[2 * off] : uint2(0), uint2(0));
-    panel[r * 9 + pair.x / 4] = float4(as_type<bfloat4>(word.xy));
-    panel[(r + 8) * 9 + pair.x / 4] = float4(as_type<bfloat4>(word.zw));
+  threadgroup bfloat4 panel[2][2][8][32];
+  const uint rb = p.y * 4 + sg;
+  // Four lanes load each K32 row, scattering adjacent quartets to
+  // consecutive lanes of the transposed right operand.
+  const uint col = p.x * 32 + sg * 8 + (lane >> 2);
+  device const uint4* w = col < 24 ? decay + col * 384 : beta + (col - 24) * 384;
+  const uint q = sg + 2 * (lane & 2);
+  const uint dst = ((lane >> 1) & 6) | ((lane & 1) << 3) | (lane & 16);
+  for (uint k = 0; k < 96; k += 2) {
+    const uint bank = (k >> 1) & 1;
     #pragma unroll
-    for (uint j = 0; j < 48; j += 16) {
-      const uint c = col + n + j;
-      const uint u = k * 8 + k4;
-      panel[(32 + n + j) * 9 + k4] =
-          float4(c < 24 ? decay[c * 768 + u] : beta[(c - 24) * 768 + u]);
+    for (uint u = 0; u < 2; ++u) {
+      const uint4 word = w[(k + u) * 4 + (lane & 3)];
+      panel[bank][u][q][dst] = as_type<bfloat4>(word.xy);
+      panel[bank][u][q][dst + 1] = as_type<bfloat4>(word.zw);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (uint q = 0; q < 8; q += 2) {
-      simdgroup_float8x8 a, b;
-      simdgroup_load(a, (threadgroup float*)(panel + (sg / 2 * 16) * 9 + q), 36);
-      simdgroup_load(b, (threadgroup float*)(panel + (sg / 2 * 16 + 8) * 9 + q), 36);
-      #pragma unroll
-      for (uint j = 0; j < 3; ++j) {
-        simdgroup_float8x8 w;
-        const uint c = 32 + sg % 2 * 24 + j * 8;
-        simdgroup_load(w, (threadgroup float*)(panel + c * 9 + q), 36, ulong2(0), true);
-        simdgroup_multiply_accumulate(acc[0][j], a, w, acc[0][j]);
-        simdgroup_multiply_accumulate(acc[1][j], b, w, acc[1][j]);
+    if (rb * 16 >= M) continue;
+    for (uint u = 0; u < 2; ++u) {
+      device const bfloat4* xp = frag + ((rb * 96 + k + u) * 32 + lane) * 4;
+      for (int j = 0; j < 4; ++j) {
+        const bfloat4 v = xp[j];
+        xa[4*j] = v.x; xa[4*j+1] = v.y; xa[4*j+2] = v.z; xa[4*j+3] = v.w;
       }
+      for (int j = 0; j < 8; ++j) {
+        const bfloat4 v = panel[bank][u][j][lane];
+        wb[4*j] = v.x; wb[4*j+1] = v.y; wb[4*j+2] = v.z; wb[4*j+3] = v.w;
+      }
+      op.run(xa, wb, acc);
     }
   }
-  // K ends in panel 1. Panel 0 is free after the last loop barrier.
-  #pragma unroll
-  for (uint i = 0; i < 2; ++i) {
-    #pragma unroll
-    for (uint j = 0; j < 3; ++j) {
-      const uint m = sg / 2 * 16 + i * 8, c = sg % 2 * 6 + j * 2;
-      simdgroup_store(acc[i][j], (threadgroup float*)&panels[0][m * 12 + c], 48);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  #pragma unroll
-  for (uint i = t; i < 32 * 12; i += 128) {
-    const uint m = row + i / 12, c = col / 4 + i % 12;
-    if (m < M) {
-      const float4 y = float4(bfloat4(panels[0][i]));
-      if (c < 6) yd[m * 6 + c] = y;
-      else yb[m * 18 + c - 6] = y;
-    }
+  const uint m0 = rb * 16 + ((lane >> 1) & 3) + 4 * (lane >> 4);
+  const uint n0 = p.x * 32 + 4 * (lane & 1) + (lane & 8);
+  for (int i = 0; i < 16; ++i) {
+    const uint m = m0 + 8 * ((i >> 2) & 1);
+    if (m >= M) continue;
+    const uint n = n0 + (i & 3) + 16 * (i >> 3);
+    const float y = float(bfloat(acc[i]));
+    if (n < 24) yd[m * 24 + n] = y;
+    else yb[m * 72 + n - 24] = y;
   }
 }
 

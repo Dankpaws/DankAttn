@@ -260,6 +260,56 @@ static int resume_check(Model& m) {
     if (m.pos || m.resume_prompt(prompts.back(),spec)) mtl::die("stale resume after miss");
     printf("resumecheck n=%zu spec=%d PASS\n",n,spec);
   }
+#ifdef __OBJC__
+  // Compare with uninterrupted decode, including a stop during verification
+  // and a length stop that needs the final emitted anchor committed.
+  if (!m.lineages.empty()) for (bool spec : {false,true}) for (bool length : {false,true}) {
+    const auto root=Rows(ids).first(17);
+    const Tokens suffix{EOS,777,888};
+    m.reset();
+    m.select_lineage(root,spec,32);
+    Decoder live(m,spec,false,root);
+    live.feed(root);
+    m.save_prompt(root,live.pending,spec);
+    uint32_t anchor=55555;
+    for (uint32_t i=0;i<4;++i)
+      live.round(anchor,4,[&](uint32_t,uint32_t){ return 55556u+i; },
+                 [&](uint32_t){ return i==3; });
+    if (length) live.feed(Rows(&anchor,1));
+    auto committed=live.history;
+    if (committed.size()<=root.size() || committed.size()!=m.pos)
+      mtl::die("bad assistant history");
+    const auto last=live.pending-1;
+    std::vector<float> raw(m.row(last),m.row(last+1));
+    m.save_assistant(committed,live.pending,spec);
+    live.feed(suffix);
+    std::vector<float> expected(m.row(0),m.row(suffix.size()));
+    auto drafts=live.catch_up(1234,3);
+
+    if (m.lineages.size()>1) {
+      const Tokens side{42u+2u*spec+length};
+      m.select_lineage(side,spec,0);
+      if (!m.active) mtl::die("side request evicted primary");
+      Decoder helper(m,spec,false,side);
+      if (m.pos) mtl::die("unexpected side hit");
+      helper.feed(side);
+      m.save_prompt(side,helper.pending,spec);
+    }
+    auto next=committed;
+    if (length) next.insert(next.end(),suffix.begin(),suffix.end());
+    m.select_lineage(next,spec,8);
+    Decoder resumed(m,spec,false,next);
+    if (m.active || resumed.history!=committed || m.pos!=committed.size())
+      mtl::die("missed assistant boundary");
+    if (!length && memcmp(raw.data(),m.row(0),VOCAB*sizeof(float)))
+      mtl::die("assistant exact retry logit mismatch");
+    resumed.feed(suffix);
+    if (memcmp(expected.data(),m.row(0),expected.size()*sizeof(float)) ||
+        resumed.catch_up(1234,3)!=drafts) mtl::die("assistant continuation mismatch");
+    printf("resumecheck assistant spec=%d length=%d lineages=%zu PASS\n",
+           spec,length,m.lineages.size());
+  }
+#endif
   return 0;
 }
 

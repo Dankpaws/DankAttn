@@ -61,6 +61,7 @@ struct Model::Impl {
   uint32_t shortlist_prefix = 0, shortlist_count = 0;
   std::vector<uint8_t> shortlist_seen;
   id<MTLHeap> heap;
+  size_t score_slab_bytes = 0;
   size_t used = 0;
   // All scratch keys are literals. Resolve them at compile time while keeping
   // allocations lazy and checking each request against the original size.
@@ -244,7 +245,8 @@ struct Model::Impl {
     auto e = bind(kernel,args);
     [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
   }
-  static constexpr size_t max_elems = PFM * TOP_K * EXPERT_H;
+  static constexpr size_t max_elems = size_t(PFM) * TOP_K * EXPERT_H;
+  const bool fuse_w1 = dankattn::env_b_alias("DANKATTN_NC_FUSE_W1",nullptr,true);
   Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
     Buffer f = tmp("frag",max_elems*2);
@@ -365,6 +367,8 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (bits == pack::W8) {
     if (packed != (M > MAXM) || (packed ? n%64 : M != 1 && n%4) || k%128 || w.scales.bytes != elems/32)
       mtl::die("invalid W8 GDP layout");
+    // Only these two consumers accept compact BF16 rows.
+    if (packed && !fp32 && n != QKV && n != O_GATE) mtl::die("unexpected W8 prefill output");
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
                         M == 5 ? nc_w8_verify_five : nc_w8_verify;
     const auto groups = packed ? grid(n/64,(M+127)/128) : M == 1 ? grid((n+7)/8) :
@@ -424,12 +428,15 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (fp32) pkey += "_fp32";
   const uint32_t ch = expert_chunks(M);
   if (grouped && M > MAXM) pkey += "_prefill" + std::to_string(ch);
+  const bool fused = grouped && !down && M > MAXM && fuse_w1;
+  if (fused) pkey += "_relu2_mxfp8";
   auto& p = prefill_pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
     if (grouped) {
       defs.insert({{"GROUPED","1"},{"MMP_CH",std::to_string(ch)},{"MMP_NF","4"},{"MMP_FAST","1"}});
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
+      if (fused) defs.emplace("NC_RELU2_MXFP8_EPI","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
     p = m.C.pipe(operands(mm_src,bits,use_mmp,fp32),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
@@ -528,13 +535,13 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
     route_scores(p,shortcut);
     route_plan(p);
   }
-  auto h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
+  auto h=tmp("expert_h",max_elems*sizeof(float));
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4);
   const bool use_mmp = M > MAXM;
   if (!pair) mm(p+"down_proj",weights.at(p+"down_proj").bits,LATENT,D,use_mmp && packed ? packed : shortcut,lat,use_mmp && packed != nil);
   mm(p+"experts_w1",41,EXPERT_H,LATENT,lat,h);
-  // Decode W1 writes W2-ready fragments into expert_h. Its own input uses tmp("frag").
-  if (use_mmp) h=relu_frag(h,EXPERT_H,true);
+  // Decode and fused prefill write W2 fragments into expert_h. W1 still reads tmp("frag").
+  if (use_mmp && !fuse_w1) h=relu_frag(h,EXPERT_H,true);
   mm(p+"experts_w2",41,LATENT,EXPERT_H,h,z,true,true);
   return finish_moe(p,x,mx,Joined);
 }
@@ -599,7 +606,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
       if (w.n != n || w.k != D || w.experts != 1) mtl::die("wrong GDP projection shape");
       return w.data;
     };
-    run(nc_raw_gdp_pf,grid(2,(M+31)/32),128,
+    run(nc_raw_gdp_pf,grid(3,(M+63)/64),128,
         {packed,projection("w_decay",24),projection("w_beta",72),decay,beta_l},M,5,parallel_pf ? Independent : Joined);
   } else {
     mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
@@ -622,18 +629,20 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
     }
   } else {
     auto o=tmp("gdp_o");
+    const bool compact = use_mmp && gdp_bits == pack::W8;
+    const NcGdpConvArgs conv_args{a,compact};
     if (pf) {
       static_assert(QKV % 128 == 0 && NC_CONV_TILE >= 3);
       const auto conv_grid = grid(QKV/128+NC_CONV_TILE,(M+NC_CONV_TILE-1)/NC_CONV_TILE);
       // Reuse mixed as BF16 scratch and g as [scale, beta0, beta1, beta2].
       run(nc_gdp_conv_silu_gates_pf,conv_grid,32,
           {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
-           raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},a,9);
+           raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},conv_args,9);
       run(nc_gdp_prefill_chunk,grid(GDP_HEADS,8),128,{mixed,g,slot.state,o},a,4);
     } else {
-      if (use_mmp && read_base == write_base) {
+      if (use_mmp && (compact || read_base == write_base)) {
         const auto conv_grid = grid(QKV/128,(M+NC_CONV_TILE-1)/NC_CONV_TILE);
-        run(nc_gdp_conv_silu_pf,conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
+        run(nc_gdp_conv_silu_pf,conv_grid,32,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},conv_args,4);
       } else {
         run(nc_gdp_conv_silu,grid(QKV/256),256,{qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed},a,4);
       }
@@ -641,7 +650,8 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
           raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,7);
       run(nc_gdp_decode_step,grid(GDP_HEADS,16),128,{mixed,g,beta,slot.state,o},a,5);
     }
-    run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},uint32_t(use_mmp && !quant),4);
+    run(nc_gdp_ogate_norm,grid(GDP_HEADS,M),32,{o,gate,raw(p+"o_norm",O_GATE),f},
+        NcGdpNormArgs{use_mmp && !quant,pf && use_mmp,compact},4);
   }
   // Joined pack retires routed W1's latent frag. W2 reads expert_h,
   // so it can still run independently alongside wo.
@@ -698,20 +708,20 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     const uint32_t width = pos+M;
     const uint32_t parts = M <= MAXM && width > 4096 ? 32 : 4;
     // Compact only up to half a row, so scores and IDs share one extra row.
-    const uint32_t stride = 2*width + 3 + 257*parts;
-    const size_t bytes = score_bytes(m.cap);
-    const uint32_t rows = score_rows(m.cap,stride);
-    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",bytes)};
+    const uint32_t stride = score_stride(width,parts);
+    const uint32_t rows = score_batch_rows(score_slab_bytes,stride,M);
+    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",score_slab_bytes)};
     for (uint32_t first=0; first<M; first+=rows) {
       const uint32_t count = std::min(rows,M-first);
       NcIndexArgs ia{pos,first,stride,width,count,parts};
       const uint32_t keys = pos+first+count;
       if (keys > INDEX_TOPK) {
-        if (count <= MAXM)
+        // A short final slab of a prefill must use the same MPP reduction.
+        if (M <= MAXM)
           run(nc_idx_scores_small,grid((keys+7)/8),256,args,ia,7);
         else {
           static_assert(NC_IDX_SG == 4 && NC_IDX_BQ == 16 && NC_IDX_BK == 32);
-          run(nc_idx_scores,grid((keys+NC_IDX_BK-1)/NC_IDX_BK,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
+          run(nc_idx_scores,grid((keys+NC_IDX_TILE_K-1)/NC_IDX_TILE_K,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
               32*NC_IDX_SG,args,ia,7);
         }
         run(nc_idx_hist,grid(parts,count),256,args,ia,7);
@@ -848,22 +858,43 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (want_logits) {
+  const bool folded = want_logits && n > MAXM;
+  const uint32_t logit_rows = folded ? 1 : n;
+  constexpr size_t row_bytes = D*sizeof(float);
+  if (folded) {
+    // Match the M=1 decode kernels without packing or projecting earlier rows.
+    Raw last{h,(n-1)*row_bytes,row_bytes};
+    auto& w=weight("output.weight",size_t(VOCAB)*D,lmhead_bits);
+    if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
+    const NcBf16Args args{VOCAB,D,1,1};
+    if (lmhead_bits == pack::W8) {
+      if (w.scales.bytes != size_t(VOCAB)*D/32) mtl::die("invalid W8 output scales");
+      run(nc_w8_mm,grid((VOCAB+7)/8),128,{last,w.data,w.scales,m.logits},args,4);
+    } else {
+      run(nc_bf16_mm,grid(VOCAB/4),128,{last,w.data,m.logits},args,3);
+    }
+  } else if (want_logits) {
     mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
-    last_logit_row = n-1;
   }
+  if (want_logits) last_logit_row = logit_rows-1;
   if (greedy) {
     static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
     static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
     auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
-    run(nc_argmax_logits,grid(NC_LOGIT_PARTS,M),256,{m.logits,part});
-    run(nc_argmax_logits_final,grid(M),256,{part,greedy});
+    run(nc_argmax_logits,grid(NC_LOGIT_PARTS,logit_rows),256,{m.logits,part});
+    run(nc_argmax_logits_final,grid(logit_rows),256,{part,greedy});
   }
   if (next != VOCAB) {
-    mtp(Raw{tokens,sizeof(uint32_t),ids.size_bytes()},h,m.mtp_pos,true);
-    m.mtp_pos+=n;
+    // A folded final chunk only has labels ids[1..n). The anchor is unknown.
+    M = folded ? n-1 : n;
+    mtp(Raw{tokens,sizeof(uint32_t),M*sizeof(uint32_t)},h,m.mtp_pos,true);
+    m.mtp_pos+=M;
+    M = n;
   }
   end();
+  // draft_multi and prompt snapshots consume pending hidden rows from row zero.
+  if (folded && next != VOCAB)
+    memcpy(h.contents,static_cast<const char*>(h.contents)+(n-1)*row_bytes,row_bytes);
   read_base=write_base;
   m.pos+=n;
 }
@@ -1104,12 +1135,30 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   vision=nc_vision_load(m.C,dir);
 }
 
+// Inactive lineages park their Metal buffers and prompt slots here. The
+// active lineage uses Impl::slot and Impl::prompts directly. GDP banks and
+// scratch are shared, since each boundary carries its own recurrent state.
+struct Model::Lineage {
+  uint32_t capacity;
+  uint64_t used = 0;
+  std::vector<KV> trunk;
+  KV draft{};
+  std::vector<Impl::Prompt> prompts;
+  Impl::Prompt assistant;
+};
+
 static size_t prompt_slot_count(size_t total, size_t per_slot) {
   if (!dankattn::env_b_alias("DANKATTN_NC_RESUME",nullptr,false)) return 0;
   size_t slots = std::clamp(dankattn::env_i_alias("DANKATTN_NC_RESUME_SLOTS",nullptr,3),1,4);
   if (total + slots*per_slot <= WIRED_LIMIT) return slots;
   fprintf(stderr,"nemochonk prompt checkpoints exceed wired budget, disabled\n");
   return 0;
+}
+
+static bool matches(const auto& p, Rows ids, bool spec, bool mtp) {
+  return !p.ids.empty() && p.speculative==spec && p.ids.size()<=ids.size() &&
+         (!spec || !mtp || p.mtp_pos+p.pending==p.ids.size()) &&
+         std::equal(p.ids.begin(),p.ids.end(),ids.begin());
 }
 
 Model::Impl::Impl(Model& model, const string& dir) : m(model) {
@@ -1142,11 +1191,18 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   uint32_t na=0;
   for (uint32_t i=0;i<layers;++i) BLOCKS[i].gdp ? ++ng : ++na;
   const size_t state_bytes=size_t(ng)*GDP_HEADS*DV*DK*4, conv_bytes=size_t(ng)*(CONV_K-1)*QKV*4;
-  const size_t arena=scratch_bytes(m.cap);
+  // Charge the score slab once, using the same capacity for all dispatches.
+  constexpr size_t fixed_arena=scratch_bytes(0);
   // FP32 scales per 128 values. Reserve room for runtime constants,
   // page rounding and one full-resolution vision encode.
-  size_t total=bytes+shortlist_bytes+arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
+  size_t total=bytes+shortlist_bytes+fixed_arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
                +(64u<<20)+(vision ? (1ull<<30) : 0);
+  const size_t available=total < WIRED_LIMIT ? WIRED_LIMIT-total : 0;
+  score_slab_bytes=score_bytes(m.cap,available);
+  if (m.cap > INDEX_TOPK && score_slab_bytes < score_tile_bytes(m.cap))
+    mtl::die("NemoChonk wired budget cannot fit a DSA score tile");
+  const size_t arena=fixed_arena+score_slab_bytes;
+  total+=score_slab_bytes;
   if (dankattn::env_b_alias("DANKATTN_NC_PREFIX",nullptr,true)) {
     const size_t extra=NC_GDP_PREFIXES*(state_bytes+conv_bytes);
     if (total+extra<=WIRED_LIMIT) {
@@ -1160,11 +1216,39 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
   const size_t slots = prompt_slot_count(total,per_slot);
   total += slots*per_slot;
+  // Keep the assistant separate so even a single prompt slot supports
+  // exact retries. Under memory pressure retain the original prompt cache.
+  const size_t requested=std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
+  const uint32_t side=std::clamp(dankattn::env_i_alias("DANKATTN_NC_SIDE_CAP",nullptr,16384),1,int(m.cap));
+  const size_t side_bytes=size_t(side)*(na*660+(m.has_mtp?1156:0)) +
+                          (slots+1)*(snapshot+size_t(side)*sizeof(uint32_t)) + (2u<<20);
+  size_t count=0;
+  if (slots && total+per_slot<=WIRED_LIMIT) {
+    total+=per_slot;
+    count=1;
+    while (count<requested && total+side_bytes<=WIRED_LIMIT) {
+      total+=side_bytes;
+      ++count;
+    }
+  }
+  if (slots)
+    fprintf(stderr,"nemochonk prompt slots %zu lineages %zu/%zu side cap %u assistant %s\n",
+            slots,std::max<size_t>(1,count),requested,count>1 ? side : 0,count ? "on" : "off");
   mtl::check_wired_limit(total,m.C.dev);
+  auto init_prompt=[&](Prompt& p, uint32_t capacity) {
+    p.data.resize(snapshot);
+    p.ids.reserve(capacity);
+  };
   prompts.resize(slots);
-  for (auto& prompt : prompts) {
-    prompt.data.resize(snapshot);
-    prompt.ids.reserve(m.cap);
+  for (auto& p : prompts) init_prompt(p,m.cap);
+  for (size_t i=0;i<count;++i) {
+    auto& l=*m.lineages.emplace_back(std::make_unique<Lineage>());
+    l.capacity=i ? side : m.cap;
+    init_prompt(l.assistant,l.capacity);
+    if (i) {
+      l.prompts.resize(slots);
+      for (auto& p : l.prompts) init_prompt(p,side);
+    }
   }
   if (total>WIRED_LIMIT) mtl::die("NemoChonk wired budget exceeded");
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
@@ -1195,13 +1279,18 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   }
   slot.state=m.C.buf(banks*state_bytes);
   slot.conv=m.C.buf(banks*conv_bytes);
-  auto cache=[&](bool fp8) {
-    auto buf=[&](size_t stride){ return m.C.buf(stride*m.cap); };
+  auto cache=[&](bool fp8, uint32_t capacity) {
+    auto buf=[&](size_t stride){ return m.C.buf(stride*capacity); };
     return KV{buf(fp8?256:512),buf(fp8?256:512),fp8?buf(8):tmp("dummy"),
               fp8?buf(8):tmp("dummy"),buf(128),buf(4)};
   };
-  for (uint32_t a=0;a<na;++a) slot.trunk.push_back(cache(true));
-  if (m.has_mtp) slot.draft=cache(false);
+  for (uint32_t a=0;a<na;++a) slot.trunk.push_back(cache(true,m.cap));
+  if (m.has_mtp) slot.draft=cache(false,m.cap);
+  for (size_t i=1;i<count;++i) {
+    auto& l=*m.lineages[i];
+    for (uint32_t a=0;a<na;++a) l.trunk.push_back(cache(true,side));
+    if (m.has_mtp) l.draft=cache(false,side);
+  }
   m.C.track=false;
   m.gpu.init(m.C.dev);
   m.gpu.add_heap(heap);
@@ -1241,6 +1330,100 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
   }
 }
 
+uint32_t Model::full_capacity() const {
+  return lineages.empty() ? cap : lineages.front()->capacity;
+}
+
+void Model::select_lineage(Rows ids, bool spec, uint32_t max_new, bool text) {
+  if (lineages.empty()) return;
+  const size_t need=ids.size()+size_t(max_new);
+  if (need>full_capacity()) mtl::die("request exceeds lineage capacity");
+  size_t chosen=0, longest=0;
+  for (size_t i=0;i<lineages.size();++i) {
+    auto& l=*lineages[i];
+    auto consider=[&](const Impl::Prompt& p) {
+      if (text && p.ids.size()>longest && matches(p,ids,spec,has_mtp)) {
+        chosen=i;
+        longest=p.ids.size();
+      }
+    };
+    consider(l.assistant);
+    for (auto& p : i==active ? impl->prompts : l.prompts) consider(p);
+  }
+  // Fill an empty primary first. Once occupied, recycle the least recently
+  // used side that can hold the entire request, including verification.
+  if (!longest && lineages[0]->used) {
+    for (size_t i=1;i<lineages.size();++i)
+      if (need<=lineages[i]->capacity && (!chosen || lineages[i]->used<lineages[chosen]->used))
+        chosen=i;
+  }
+  auto activate=[&](size_t index) {
+    if (index==active) return;
+    gpu.wait_copies();
+    auto exchange=[&](Lineage& l) {
+      impl->slot.trunk.swap(l.trunk);
+      if (has_mtp) std::swap(impl->slot.draft,l.draft);
+      impl->prompts.swap(l.prompts);
+    };
+    exchange(*lineages[active]);
+    exchange(*lineages[index]);
+    active=index;
+    cap=lineages[index]->capacity;
+    impl->slot.image_positions.clear();
+    impl->slot.embeddings.clear();
+  };
+  if (need>lineages[chosen]->capacity) {
+    // A growing side conversation needs the primary. Copy only its valid
+    // prefix once, including shifted draft KV, before retiring the side.
+    activate(0);
+    auto& src=*lineages[chosen];
+    gpu.wait_copies();
+    auto copy_kv=[](KV& dst, const KV& from, size_t n, bool fp8) {
+      auto copy=[&](Buffer d, Buffer s, size_t stride) {
+        memcpy(d.contents,s.contents,n*stride);
+      };
+      copy(dst.k,from.k,fp8?256:512);
+      copy(dst.v,from.v,fp8?256:512);
+      if (fp8) {
+        copy(dst.sk,from.sk,8);
+        copy(dst.sv,from.sv,8);
+      }
+      copy(dst.index,from.index,128);
+      copy(dst.scale,from.scale,4);
+    };
+    for (size_t a=0;a<src.trunk.size();++a)
+      copy_kv(impl->slot.trunk[a],src.trunk[a],longest,true);
+    auto promote=[&](Impl::Prompt& dst, Impl::Prompt& p) {
+      dst.ids.clear();
+      if (matches(p,ids,spec,has_mtp)) {
+        dst=p;
+        if (has_mtp && spec && p.ids.size()==longest)
+          copy_kv(impl->slot.draft,src.draft,p.mtp_pos,false);
+      }
+      p.ids.clear();
+    };
+    for (size_t i=0;i<src.prompts.size();++i) promote(impl->prompts[i],src.prompts[i]);
+    promote(lineages[0]->assistant,src.assistant);
+    src.used=0;
+  } else {
+    activate(chosen);
+  }
+}
+
+void Model::save_assistant(Rows ids, uint32_t pending, bool spec) {
+  if (lineages.empty() || ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
+      !impl->slot.image_positions.empty() || (spec && has_mtp && mtp_pos+pending!=pos)) return;
+  auto& p=lineages[active]->assistant;
+  p.pending=pending;
+  p.mtp_pos=mtp_pos;
+  p.speculative=spec;
+  // Verification may have projected rejected rows after the committed
+  // prefix. A replay without projection leaves those verification logits.
+  impl->last_logit_row=pending-1;
+  impl->copy_prompt(p,false,true);
+  p.ids.assign(ids.begin(),ids.end());
+}
+
 size_t Model::prompt_slots() const { return impl->prompts.size(); }
 
 void Model::shortlist_reset() {
@@ -1266,6 +1449,12 @@ void Model::shortlist_add(Rows ids) {
 }
 
 void Model::discard_prompt() {
+#ifdef __OBJC__
+  if (!lineages.empty()) {
+    lineages[active]->assistant.ids.clear();
+    lineages[active]->used=0;
+  }
+#endif
   for (auto& p : impl->prompts) p.ids.clear();
 }
 
@@ -1276,6 +1465,9 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
       !impl->slot.image_positions.empty() ||
       (speculative && has_mtp && mtp_pos+pending!=pos)) return discard_prompt();
 
+#ifdef __OBJC__
+  if (!lineages.empty()) lineages[active]->used=++clock_tick;
+#endif
   // Resume left only ancestors. Reuse an equal boundary or the first free slot.
   auto it = std::find_if(slots.begin(),slots.end(),[&](const auto& p) {
     return p.ids.empty() || p.ids.size()==pos;
@@ -1294,17 +1486,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   auto& slots = impl->prompts;
-  // KV/index rows are shared. Drop every skipped descendant before any new
-  // writes. An exact retry also restores the final logits into row zero.
-  for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
-    auto& p = *it;
-    if (p.ids.empty()) continue;
-    if (p.speculative!=speculative || p.ids.size()>ids.size() ||
-        (speculative && has_mtp && p.mtp_pos+p.pending!=p.ids.size()) ||
-        !std::equal(p.ids.begin(),p.ids.end(),ids.begin())) {
-      p.ids.clear();
-      continue;
-    }
+  auto restore=[&](auto& p) {
     impl->copy_prompt(p,true,p.ids.size()==ids.size());
     impl->read_base=impl->write_base=impl->prefixes=0;
     pos = uint32_t(p.ids.size());
@@ -1312,6 +1494,23 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     shortlist_reset();
     shortlist_add(ids.first(pos));
     return p.pending;
+  };
+  // The assistant checkpoint is always the youngest descendant. Consume
+  // it before saving a new prompt, even on an exact assistant retry.
+#ifdef __OBJC__
+  if (!lineages.empty()) {
+    auto& p=lineages[active]->assistant;
+    const auto pending=matches(p,ids,speculative,has_mtp) ? restore(p) : 0;
+    p.ids.clear();
+    if (pending) return pending;
+  }
+#endif
+  // Drop skipped descendants before the first write to shared KV rows.
+  for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
+    auto& p=*it;
+    if (p.ids.empty()) continue;
+    if (matches(p,ids,speculative,has_mtp)) return restore(p);
+    p.ids.clear();
   }
   return 0;
 }
@@ -1389,15 +1588,28 @@ static void validate(Rows ids, uint32_t remaining, uint32_t max_rows) {
       *std::max_element(ids.begin(),ids.end())>=VOCAB) mtl::die("invalid step");
 }
 void Model::step(Rows ids, bool want_logits, bool prefill) {
-  validate(ids,cap-pos,(prefill && !want_logits) ? PFM : MAXM);
+  validate(ids,cap-pos,prefill ? PFM : MAXM);
   @autoreleasepool { impl->forward(ids,want_logits,prefill); }
 }
 Rows Model::step_greedy(Rows ids, bool prefill) {
-  validate(ids,cap-pos,MAXM);
+  validate(ids,cap-pos,prefill ? PFM : MAXM);
   @autoreleasepool {
     auto tokens=impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t));
     impl->forward(ids,true,prefill,tokens);
-    return Rows((const uint32_t*)tokens.contents,ids.size());
+    return Rows((const uint32_t*)tokens.contents,ids.size()>MAXM ? 1 : ids.size());
+  }
+}
+
+// Like step_prefill_with_mtp, but the last label is already inside ids.
+// Requesting logits tells forward to exclude the staged lookahead from MTP.
+Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy) {
+  validate(ids,m.cap-m.pos,PFM);
+  if (ids.size()<=MAXM || !m.has_mtp || m.mtp_pos!=m.pos) mtl::die("invalid MTP tail");
+  @autoreleasepool {
+    Buffer tokens=greedy ? m.impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t)) : nil;
+    m.impl->forward(ids,true,true,tokens,ids.back());
+    if (!greedy) return {};
+    return Rows((const uint32_t*)tokens.contents,1);
   }
 }
 Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
