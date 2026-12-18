@@ -1,45 +1,88 @@
 // GDP symmetric W8, group size 64. Buffers: X, row-major signed bytes
 // [N,K], row-major half scales [N,K/64], FP32 Y, NcBf16Args.
-// N % 4 == K % 128 == 0. Decode/verify launch 128 threads, grid (N/4,ceil(M/4))
-// except M=5 uses one row tile. Prefill consumes the existing BF16 frag.
-static inline float4 nc_w8_input(device const float4* x, uint m, uint q, uint stride) {
-  return x[m * stride + q];
+// K % 128 == 0. Four SIMD groups per decode/verify TG cover eight
+// decode columns or four verify columns. Prefill uses the BF16 frag.
+
+static inline float nc_w8_reduce(float4 acc) {
+  float s = (acc.x + acc.y) + (acc.z + acc.w);
+#pragma clang loop unroll(full)
+  for (ushort mask = 16; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
+  return s;
 }
 
-static inline float4 nc_w8_input(device const bfloat4* x, uint m, uint q, uint stride) {
-  return float4(x[frag_off(m, q * 4, stride * 4) / 4]);
-}
-
-template<uint Rows, typename X>
-static inline float nc_w8_tile(device const X* x, device const char4* w,
-                               device const half* scales, device float* y,
-                               constant NcBf16Args& a, uint m, uint n, ushort lane) {
-  const uint stride = a.K / 4;
-  float4 acc[Rows] = {};
-  // Physical lane == logical quartet. Each step reads 128 contiguous
-  // bytes and two scales. Dequantize once in FP32 for all live rows.
-  for (uint q = lane; q < stride; q += 32) {
-    const uint i = n * stride + q;
-    const float4 weight = float4(w[i]) * float(scales[i / 16]);
+// Pair two output columns for decode, or reuse one weight across Rows
+// tokens for verify. Keep the latter at most five float4 accumulators.
+template<uint Rows, bool Pair>
+static inline void nc_w8_step(device const float4* x, device const char4* w0,
+                              device const char4* w1, uint stride, uint q,
+                              half s0, half s1, thread float4* acc) {
+  const char4 v0 = w0[q];
+  if constexpr (Pair) {
+    const char4 v1 = w1[q];
+    const float4 input = x[q];
+    acc[0] = fma(input, float4(v0) * float(s0), acc[0]);
+    acc[1] = fma(input, float4(v1) * float(s1), acc[1]);
+  } else {
+    const float4 weight = float4(v0) * float(s0);
 #pragma clang loop unroll(full)
     for (uint r = 0; r < Rows; ++r)
-      acc[r] = fma(nc_w8_input(x, m + r, q, stride), weight, acc[r]);
+      acc[r] = fma(x[r * stride + q], weight, acc[r]);
   }
-  float first_row = 0;
-#pragma clang loop unroll(full)
-  for (uint r = 0; r < Rows; ++r) {
-    float s = (acc[r].x + acc[r].y) + (acc[r].z + acc[r].w);
-    // Same logical reduction as nc_bf16_tile, without its lane permutation.
-#pragma clang loop unroll(full)
-    for (ushort mask = 16; mask; mask >>= 1) s += simd_shuffle_xor(s, mask);
-    if (!r) first_row = s;
-    if (y && !lane) y[(m + r) * a.N + n] = a.fp32 ? s : float(bfloat(s));
-  }
-  return first_row;
 }
 
-template<typename X>
-static inline void nc_w8_rows(device const X* x, device const char4* w,
+template<uint Rows, bool Pair>
+static inline void nc_w8_accumulate(device const float4* x, device const char4* w,
+                                    device const half* scales, uint K, uint n0, uint n1,
+                                    ushort lane, thread float4* acc) {
+  const uint stride = K / 4;
+  device const char4* w0 = w + n0 * stride;
+  device const char4* w1 = w + n1 * stride;
+  device const half* sc0 = scales + n0 * (K / 64);
+  device const half* sc1 = scales + n1 * (K / 64);
+  const uint side = lane >> 4;
+  if (K % 256 == 0) {
+    // Each aligned half4 covers two successive 128-element steps.
+    // Lanes 0..15 consume x,z and lanes 16..31 consume y,w.
+    for (uint b = 0; b < K / 256; ++b) {
+      const half4 s0 = ((device const half4*)sc0)[b];
+      half4 s1 = half4(0);
+      if constexpr (Pair) s1 = ((device const half4*)sc1)[b];
+      const uint q = b * 64 + lane;
+      nc_w8_step<Rows, Pair>(x, w0, w1, stride, q, s0[side], s1[side], acc);
+      nc_w8_step<Rows, Pair>(x, w0, w1, stride, q + 32, s0[side + 2], s1[side + 2], acc);
+    }
+  } else {
+    // Rows with an odd number of 128-element steps can be half4-misaligned.
+    for (uint q = lane; q < stride; q += 32) {
+      half s1 = 0;
+      if constexpr (Pair) s1 = sc1[q / 16];
+      nc_w8_step<Rows, Pair>(x, w0, w1, stride, q, sc0[q / 16], s1, acc);
+    }
+  }
+}
+
+static inline float2 nc_w8_pair(device const float4* x, device const char4* w,
+                                device const half* scales, uint K, uint n0, uint n1,
+                                ushort lane) {
+  float4 acc[2] = {};
+  nc_w8_accumulate<1, true>(x, w, scales, K, n0, n1, lane, acc);
+  return float2(nc_w8_reduce(acc[0]), nc_w8_reduce(acc[1]));
+}
+
+template<uint Rows>
+static inline void nc_w8_tile(device const float4* x, device const char4* w,
+                              device const half* scales, device float* y,
+                              constant NcBf16Args& a, uint m, uint n, ushort lane) {
+  float4 acc[Rows] = {};
+  nc_w8_accumulate<Rows, false>(x + m * (a.K / 4), w, scales, a.K, n, n, lane, acc);
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < Rows; ++r) {
+    const float s = nc_w8_reduce(acc[r]);
+    if (!lane) y[(m + r) * a.N + n] = a.fp32 ? s : float(bfloat(s));
+  }
+}
+
+static inline void nc_w8_rows(device const float4* x, device const char4* w,
                               device const half* scales, device float* y,
                               constant NcBf16Args& a, uint m, uint n, ushort lane) {
   switch (a.M - m) {
@@ -58,7 +101,14 @@ kernel void nc_w8_mm(device const float4* x [[buffer(0)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]]) {
-  nc_w8_tile<1>(x, w, scales, y, a, 0, tg.x * 4 + sg, lane);
+  const uint n = tg.x * 8 + sg * 2;
+  if (n >= a.N) return;
+  const bool paired = n + 1 < a.N;
+  const float2 s = nc_w8_pair(x, w, scales, a.K, n, paired ? n + 1 : n, lane);
+  if (!lane) {
+    y[n] = a.fp32 ? s.x : float(bfloat(s.x));
+    if (paired) y[n + 1] = a.fp32 ? s.y : float(bfloat(s.y));
+  }
 }
 
 kernel void nc_w8_verify(device const float4* x [[buffer(0)]],
@@ -95,14 +145,21 @@ static inline void nc_w8_head(device const float4* x, device const char4* w,
       partials[i] = empty;
   }
   Partial best = empty;
-  for (uint j = 0; j < 4; ++j) {
-    uint n = group * 16 + sg * 4 + j;
+  for (uint j = 0; j < 4; j += 2) {
+    const uint i = group * 16 + sg * 4 + j;
+    uint n0 = i, n1 = i + 1;
+    bool paired = true;
     if constexpr (Indexed) {
-      if (n >= a.N) break;
-      n = ids[n];
+      if (i >= a.N) break;
+      paired = i + 1 < a.N;
+      n0 = ids[i];
+      n1 = paired ? ids[i + 1] : n0;
     }
-    const float s = nc_w8_tile<1>(x, w, scales, nullptr, a, 0, n, lane);
-    if (!lane) best = nc_head_merge(best, nc_candidate(as_type<uint>(s), n));
+    const float2 s = nc_w8_pair(x, w, scales, a.K, n0, n1, lane);
+    if (!lane) {
+      best = nc_head_merge(best, nc_candidate(as_type<uint>(s.x), n0));
+      if (paired) best = nc_head_merge(best, nc_candidate(as_type<uint>(s.y), n1));
+    }
   }
   if (!lane) tmp[sg] = best;
   threadgroup_barrier(mem_flags::mem_threadgroup);
