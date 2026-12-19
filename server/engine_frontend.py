@@ -744,39 +744,48 @@ class EngineProc:
     def _resume_pending(self):
         """Resubmit the requests held when the engine exited, to the restarted engine."""
         while True:
-            with self.streams_lock:
-                if not self.pending:
-                    return
-                rid = self.pending.pop(0)
-                rec = self.reqs.get(rid)
-                cb = self.streams.get(rid)
-                if rec is None or cb is None:
-                    continue
-                rec["resumes"] += 1
-                gen = list(rec["gen"])
-                budget = 0
-                if rec["think_budget"] and rec["thinking"]:
-                    # the engine counts the budget per submission; 1 is the floor so the flag stays meaningful
-                    budget = max(1, rec["think_budget"] - rec["nthink"])
-                pkt = self._pack(
-                    rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
-                    rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
-                    rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
-                )
+            # Match _reply_frontier's lock order. Until we own the writer,
+            # cancel can remove the pending RID locally. After the pop its
+            # OPCX must wait for this OPUS, even if the pipe blocks.
+            with self.write_lock:
+                with self.streams_lock:
+                    if not self.pending:
+                        return
+                    rid = self.pending.pop(0)
+                    rec = self.reqs.get(rid)
+                    cb = self.streams.get(rid)
+                    if rec is None or cb is None:
+                        continue
+                    rec["resumes"] += 1
+                    gen = list(rec["gen"])
+                    budget = 0
+                    if rec["think_budget"] and rec["thinking"]:
+                        # the engine counts the budget per submission; 1 is the floor so the flag stays meaningful
+                        budget = max(1, rec["think_budget"] - rec["nthink"])
+                    pkt = self._pack(
+                        rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
+                        rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
+                        rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
+                    )
+                try:
+                    self.engine.stdin.write(pkt)
+                    self.engine.stdin.flush()
+                except Exception:
+                    with self.streams_lock:
+                        self._release_foreground_locked(rid)
+                        cb = self.streams.pop(rid, None)
+                        self.reqs.pop(rid, None)
+                    if cb is None:  # demux already delivered the terminal event
+                        continue
+                else:
+                    cb = None
+            if cb is not None:
+                cb({"error": "engine exited"})
+                continue
             with self.load_lock:
                 self.metrics["requests_resumed_total"] += 1
             print(f"dankattn: resuming rid {rid} after {len(gen)} streamed tokens "
                   f"(prompt {len(rec['ids'])}, remaining {rec['max_new'] - len(gen)})", file=sys.stderr, flush=True)
-            try:
-                with self.write_lock:
-                    self.engine.stdin.write(pkt)
-                    self.engine.stdin.flush()
-            except Exception:
-                with self.streams_lock:
-                    self._release_foreground_locked(rid)
-                    self.streams.pop(rid, None)
-                    self.reqs.pop(rid, None)
-                cb({"error": "engine exited"})
 
     def _idle_watchdog(self):
         poll = min(5.0, max(0.5, self.idle_unload_s / 4.0))
