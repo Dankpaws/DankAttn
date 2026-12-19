@@ -46,8 +46,7 @@ Use `--cases` followed by one or more names to select a subset. The default
 suite excludes session. Requests use low reasoning effort, seed 1 and
 `--temperature 0` (greedy). Supply a positive temperature to sample with the
 server's default min-p. Keep sampling settings identical in paired runs.
-Odd-numbered workers
-receive half of `--tokens` (default 256) to exercise uneven completion,
+Odd-numbered workers receive half of `--tokens` (default 256) to exercise uneven completion,
 except in reserve and session. `--timeout` sets the socket timeout in
 seconds (default 900).
 
@@ -140,9 +139,11 @@ reference, invalid stream, or empty run exits nonzero.
   `peak_rss_mib` is peak observed engine-process RSS from `ps`, using the PID
   from `/v1/metrics`. This does not isolate wired Metal memory. `mean_gpu_pct`
   averages system-wide device utilization from a single macOS AGXAccelerator
-  registry entry when available. Check the sample counts, especially on short
-  runs. Sampling adds overhead and may miss peaks. Neither metric measures
-  shader occupancy or memory bandwidth.
+  registry entry when available. `peak_gpu_system_mib` is the highest observed
+  device-wide "In use system memory" value from the same entry. This includes
+  other GPU clients. Check sample counts, especially on short runs. Sampling
+  adds overhead and may miss peaks. These fields cannot measure shader
+  occupancy or memory bandwidth.
 
 Older releases can omit detailed timing and verification fields. Keep those
 nulls when comparing versions.

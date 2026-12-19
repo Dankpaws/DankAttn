@@ -332,7 +332,11 @@ def sample_resources(pid, stop, samples):
                                               timeout=2, stderr=subprocess.DEVNULL)
                 devices = plistlib.loads(raw)
                 if len(devices) == 1:
-                    pct = float(devices[0]["PerformanceStatistics"]["Device Utilization %"])
+                    stats = devices[0]["PerformanceStatistics"]
+                    used = stats.get("In use system memory")
+                    if isinstance(used, int) and used >= 0:
+                        sample["gpu_system_mib"] = used / 2**20
+                    pct = float(stats["Device Utilization %"])
                     if 0 <= pct <= 100:
                         sample["gpu_pct"] = pct
             except (OSError, ValueError, TypeError, KeyError, plistlib.InvalidFileException,
@@ -358,7 +362,9 @@ def measured_trial(client, args, case, context, width):
         sampler.join()
     rss = [s["rss_mib"] for s in samples if "rss_mib" in s]
     gpu = [s["gpu_pct"] for s in samples if "gpu_pct" in s]
-    result.update(peak_rss_mib=max(rss, default=None), rss_samples=len(rss),
+    used = [s["gpu_system_mib"] for s in samples if "gpu_system_mib" in s]
+    result.update(peak_gpu_system_mib=max(used, default=None), gpu_system_samples=len(used),
+                  peak_rss_mib=max(rss, default=None), rss_samples=len(rss),
                   mean_gpu_pct=ratio(sum(gpu), len(gpu)), gpu_samples=len(gpu))
     return result
 

@@ -320,13 +320,13 @@ class BenchmarkTests(unittest.TestCase):
             self.assertFalse(json.loads(report)["match"])
 
     def test_samples(self):
-        device = {"PerformanceStatistics": {"Device Utilization %": 72}}
+        device = {"PerformanceStatistics": {"Device Utilization %": 72, "In use system memory": 80 * 2**30}}
         stop, samples = threading.Event(), []
         with patch.object(bench.sys, "platform", "darwin"), patch.object(
                 bench.subprocess, "check_output", side_effect=[b"2048", plistlib.dumps([device])]), \
                 patch.object(stop, "wait", side_effect=lambda _: stop.set()):
             bench.sample_resources(999, stop, samples)
-        self.assertEqual(samples, [dict(rss_mib=2, gpu_pct=72)])
+        self.assertEqual(samples, [dict(rss_mib=2, gpu_pct=72, gpu_system_mib=81920)])
 
 
 if __name__ == "__main__":
