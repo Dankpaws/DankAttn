@@ -310,7 +310,7 @@ struct Model::Impl {
   X(moe_router_top10_single) \
   X(mtp_chain) X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
-  X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
+  X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_prefill) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
@@ -573,14 +573,14 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   // logits in FP32. GDP internal projections and index keys retain BF16.
   const bool fp32 = bits == pack::W8 ? (n == D || n == LATENT || n == VOCAB) :
                     bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
+  // Three K=1 lanes produce six rows. Reuse one weight load across
+  // all six, preserving each dot product's original accumulation order.
+  const uint32_t tile = M % 8 == 0 ? 8 : M % 6 == 0 ? 6 : M % 5 == 0 ? 5 : 4;
   if (bits == pack::W8) {
     if (packed != (M > MAXM) || (packed ? n%64 : M != 1 && n%4) || k%128 || w.scales.bytes != elems/32)
       mtl::die("invalid W8 GDP layout");
     // Only these two consumers accept compact BF16 rows.
     if (packed && !fp32 && n != QKV && n != O_GATE) mtl::die("unexpected W8 prefill output");
-    // Three K=1 lanes produce six rows. Reuse one weight load across
-    // all six, preserving each dot product's original accumulation order.
-    const uint32_t tile = M % 8 == 0 ? 8 : M % 6 == 0 ? 6 : M % 5 == 0 ? 5 : 4;
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
                         tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
                         tile == 5 ? nc_w8_verify_five : nc_w8_verify;
@@ -616,8 +616,11 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     if (n%32 || k%32) mtl::die("invalid MXFP8 decode layout");
     if (M == 1)
       run(nc_mxfp8_mm_m1,grid(n/8),64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
-    else
-      run(M == 5 ? nc_mxfp8_mm_five : nc_mxfp8_mm,grid(n/16,M == 5 ? 1 : (M+3)/4),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
+    else {
+      const auto kernel = tile == 8 ? nc_mxfp8_mm_eight : tile == 6 ? nc_mxfp8_mm_six :
+                          tile == 5 ? nc_mxfp8_mm_five : nc_mxfp8_mm;
+      run(kernel,grid(n/16,(M+tile-1)/tile),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
+    }
     return;
   }
   if (grouped && M == 1) {
