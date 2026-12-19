@@ -201,9 +201,27 @@ The controller initializes plain-pass cost from Prime v2 Studio timings
 and updates it from observed passes by batch size and context. Every 12
 rounds, a lane can try a deeper proposal if it accepted all drafts at
 least ten times and beat plain decode cost per token by over 10%.
-Deeper proposals must beat the previous depth. Slow low-acceptance lanes
-can retry after 48 plain steps. Drafts at successive depths share one GPU
-submission. Only committed labels advance the persistent draft cursor.
+Deeper proposals must beat the previous depth. Drafts at successive depths
+share one GPU submission. Only committed labels advance the persistent
+draft cursor.
+
+In a group, one lane on plain decode would still wait for the other lanes'
+drafts. Every 24 rounds the scheduler measures how far the largest remaining
+token budget fell. When the elapsed time is over 3% higher than the estimated
+plain cost for that progress, all siblings switch to plain decode for 96
+steps. A membership change resets the comparison. Token budgets only
+approximate time to completion because stop tokens can end a request early.
+
+The W8 and MXFP8 paths use six- or eight-row tiles when the entire batch
+divides evenly into those tiles. In particular, three lanes with one draft
+each need one six-row tile. Other batches use exact five-row tiles when
+possible, or four-row tiles with a partial last tile.
+
+For unmasked min-p sampling without top-k, nucleus filtering, penalties or
+logprobs, the CPU saves one peak per 64 logits and revisits only blocks
+that reach the threshold. Each Gumbel variate depends on seed, position and
+token ID. Ascending ID traversal preserves tie-breaking without sorting.
+Unsupported requests and nonfinite maxima use the standard sampler.
 
 The paged cache keeps shared ancestors while slots remain. Under pressure
 it protects active references and prefers to retain branch points.
