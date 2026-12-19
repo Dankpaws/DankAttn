@@ -484,6 +484,7 @@ cmd_run() {
       cd "$ROOT"
       exec "$py" "$M_SERVER" "$@" ;;
     nemochonk)
+      if [ -n "$OPT_LANES" ]; then export DANKATTN_NC_LANES="$OPT_LANES"; fi
       pack=$(cd "$pack" && pwd)
       cd "$ROOT"
       exec "$py" "$M_SERVER" --pack "$pack" --engine "$M_BIN" --port "$port" \
@@ -572,7 +573,10 @@ cmd_serve() {
     nemochonk)
       export NEMOCHONK_PORT="${OPT_PORT:-${NEMOCHONK_PORT:-$M_DEFAULT_PORT}}" DANKATTN_IDLE_UNLOAD="$idle"
       export NEMOCHONK_CAP="${OPT_CAP:-${NEMOCHONK_CAP:-1048576}}"
-      if [ "$action" = start ]; then export NEMOCHONK_PACK="$pack"; fi
+      if [ "$action" = start ]; then
+        export NEMOCHONK_PACK="$pack"
+        if [ -n "$OPT_LANES" ]; then export DANKATTN_NC_LANES="$OPT_LANES"; fi
+      fi
       exec sh "$ROOT/server/nemochonk_serve.sh" "$action" ;;
     ernie55)
       port="${OPT_PORT:-${E5_PORT:-$M_DEFAULT_PORT}}"
@@ -761,7 +765,7 @@ Options for run / serve:
   --pack <dir>           Path to model pack directory
   --port <port>          HTTP port (default: 8344 qwen4, 8342 inkling2, 8341 hy4, 8343 ernie55, 8345 nemochonk)
   --cap <tokens>         Main slot context capacity (overrides auto-size)
-  --lanes <n>            Concurrent lanes / side lanes (qwen4: off unless set)
+  --lanes <n>            Concurrent lanes / side lanes (qwen4: off unless set, nemochonk: auto)
   --side-cap <tokens>    Context of each lane / side lane (overrides auto-size)
   --power <mode>         auto | performance | eco (inkling2, default: auto)
   --idle-unload <sec>    Unload the engine after N idle seconds, restart on the next request

@@ -36,7 +36,8 @@ On NemoChonk, `dankattn run nemochonk` sizes the serving pool at startup
 and batches requests as they arrive. Check `lanes_capacity` at `/v1/metrics`.
 The in-memory prefix cache is shared by clients of that process. Use separate
 workers for separate trust domains. Set `DANKATTN_NC_LANES=1` to restore the
-single-slot server. See [memory and scheduling](nemochonk/ARCHITECTURE_AND_PERF.md#concurrent-serving)
+single-slot server. An explicit `--lanes` on `run` or `serve start` overrides
+the environment. See [memory and scheduling](nemochonk/ARCHITECTURE_AND_PERF.md#concurrent-serving)
 and the [synthetic agent benchmark](bench/nc_concurrent.md). Set
 `DANKATTN_NC_TIMINGS=1` on a test server to include per-token delivery times
 and verification counters in streaming chat usage.

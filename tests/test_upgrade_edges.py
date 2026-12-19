@@ -11,6 +11,40 @@ import unittest
 SRC = Path(os.environ.get("SOURCE", ".")).resolve()
 
 
+class NemoChonkLaunch(unittest.TestCase):
+    def test_lane_precedence(self):
+        with tempfile.TemporaryDirectory(prefix="lane tests ") as tmp:
+            root = Path(tmp)
+            server = root / "server"
+            server.mkdir()
+            (server / "nemochonk_pack.py").touch()
+            (server / "nemochonk_server.py").write_text(
+                'import os\nprint("run", os.environ.get("DANKATTN_NC_LANES", "unset"))\n'
+            )
+            (server / "nemochonk_serve.sh").write_text('echo "$1" "${DANKATTN_NC_LANES-unset}"\n')
+            engine = root / "build/dankattn-nemochonk"
+            engine.parent.mkdir()
+            engine.touch(mode=0o700)
+            pack = root / "models/nemochonk-pack"
+            pack.mkdir(parents=True)
+            (pack / "manifest.json").write_text("{}")
+            env = dict(PATH=os.environ["PATH"], HOME=tmp, DANKATTN_HOME=tmp, PYTHON=sys.executable)
+            for command in (["run", "nemochonk"], ["serve", "nemochonk", "start"]):
+                for inherited, flags, expected in (
+                    ({}, [], "unset"),
+                    ({"DANKATTN_NC_LANES": "3"}, [], "3"),
+                    ({"DANKATTN_NC_LANES": "3"}, ["--lanes", "1"], "1"),
+                    ({}, ["--lanes", "4"], "4"),
+                ):
+                    with self.subTest(command=command, inherited=inherited, flags=flags):
+                        output = subprocess.check_output(
+                            ["sh", SRC / "bin/dankattn", *command, *flags],
+                            env={**env, **inherited}, cwd=root, text=True, timeout=10,
+                        )
+                        action = "run" if command[0] == "run" else "start"
+                        self.assertEqual(output.strip(), f"{action} {expected}")
+
+
 class Updates(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="release tests ")
