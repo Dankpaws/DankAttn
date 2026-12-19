@@ -115,13 +115,13 @@ try:
         assert again["reused"] == len(ids) and again["out"] == j["out"]
     if os.getenv("DANKATTN_NC_BRANCH_CACHE") == "1":
         root = tok.encode(" garden" * 17000).ids
-        left, right = root + [1111, 1112], root + [2222, 2223]
+        left, right = root + base["chat_primes"], root + base["raw_code"]
         group([left], [8], True)
         fork = group([right], [32], True)[0]
         assert 16384 <= fork["reused"] <= len(root) and fork["rounds"]
         assert group([right], [32], False)[0]["out"] == fork["out"]
         root = tok.encode(" mountain" * 5001).ids
-        pair = group([root + [1011], root + [1022]], [32, 32], True)
+        pair = group([root + [1011] + base["raw_code"], root + [1022] + base["raw_code"]], [32, 32], True)
         assert max(j["reused"] for j in pair) == len(root)
         assert all(j["rounds"] for j in pair)
     assert eng.state["restarts"] == 0
