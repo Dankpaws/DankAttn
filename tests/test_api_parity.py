@@ -11,6 +11,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import unittest
 import uuid
 
@@ -118,10 +119,11 @@ class FakeEngineProc:
             "last_decode_tps": 0.0, "last_prefill_tps": 0.0,
             "requests_resumed_total": 0,
         }
-        import threading
         self.load_lock = threading.Lock()
         self.submitted = []
         self._rid = 0
+
+    submit_async = ef.EngineProc.submit_async
 
     def ensure_awake(self, timeout=60.0):
         return
@@ -221,6 +223,40 @@ def _build_test_app(script_fn):
 # ── Tests ────────────────────────────────────────────────────────────────────
 
 class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_during_second_choice(self):
+        app, eng = _build_test_app(None)
+        loop = asyncio.get_running_loop()
+        entered, late_cancel = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        cancelled = []
+
+        def submit(*args, **kw):
+            eng._rid += 1
+            if eng._rid == 2:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+            return eng._rid
+
+        def cancel(rid):
+            cancelled.append(rid)
+            if rid == 2:
+                loop.call_soon_threadsafe(late_cancel.set)
+
+        eng.submit, eng.cancel = submit, cancel
+        req = TestClient(app)._call("POST", "/v1/completions", dict(prompt=[1], n=3))
+        task = asyncio.create_task(req)
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(cancelled, [1])
+        finally:
+            release.set()
+        await asyncio.wait_for(late_cancel.wait(), 3)
+        self.assertEqual(cancelled, [1, 2])
+        self.assertEqual(eng._rid, 2)
+
     async def test_burst_shares_wakeup_and_rearms(self):
         class Loop:
             def __init__(self):

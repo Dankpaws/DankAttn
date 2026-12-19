@@ -1801,29 +1801,25 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
 
-
-        def _submit_one(choice_idx: int):
-            q: asyncio.Queue = asyncio.Queue()
-            cb = eng.metered(queue_callback(loop, q))
-            c_seed = (seed + choice_idx) & ((1 << 64) - 1)
-            eid = eng.submit(
-                ids, max_new, True, temp, top_p, top_k, c_seed, cb,
-                min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
-            )
-            return eid, q
-
         lanes = []
         try:
             for i in range(n_choices):
-                lanes.append(await asyncio.to_thread(_submit_one, i))
-        except Unavailable as e:
+                q = asyncio.Queue()
+                cb = eng.metered(queue_callback(loop, q))
+                # submit_async owns a late result until we take the RID here.
+                eid = await eng.submit_async(
+                    ids, max_new, True, temp, top_p, top_k, (seed + i) & ((1 << 64) - 1), cb,
+                    min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
+                )
+                lanes.append((eid, q))
+        except BaseException as e:
             for eid, _ in lanes:
                 eng.cancel(eid)
-            return unavailable(str(e))
-        except struct.error as e:
-            for eid, _ in lanes:
-                eng.cancel(eid)
-            return bad_request(f"request does not fit the engine protocol: {e}")
+            if isinstance(e, Unavailable):
+                return unavailable(str(e))
+            if isinstance(e, struct.error):
+                return bad_request(f"request does not fit the engine protocol: {e}")
+            raise
 
         from completion import complete_text
         return await complete_text(request, body, eng, lanes, tok, rid, created, model_id,
