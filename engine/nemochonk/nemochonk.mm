@@ -94,6 +94,7 @@ struct Model::Impl {
   };
   std::vector<RadixCkpt> ckpts;
   uint64_t next_ckpt_id = 0;
+  bool last_resume_was_spec = true;
   RadixCkpt* find_ckpt_by_id(uint64_t id) {
     if (!id) return nullptr;
     for (auto& c : ckpts) if (c.ckpt_id == id) return &c;
@@ -2288,7 +2289,9 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     for (auto& c : impl->ckpts) {
       if (!impl->ckpt_valid(c)) { c.ids.clear(); continue; }
       if (c.ids.size() == ids.size() && !c.has_logits) continue;
-      if (matches(c, ids, speculative, has_mtp) && (!best || c.ids.size() > best->ids.size()))
+      const bool ok_spec = matches(c, ids, speculative, has_mtp) || matches(c, ids, false, has_mtp);
+      if (ok_spec && (!best || c.ids.size() > best->ids.size() ||
+                      (c.ids.size() == best->ids.size() && c.speculative == speculative && best->speculative != speculative)))
         best = &c;
     }
     if (!best) return 0;
@@ -2332,6 +2335,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     best->last_used = ++clock_tick;
     L.last_used = best->last_used;
     L.base_ckpt_id = best->ckpt_id;
+    impl->last_resume_was_spec = best->speculative;
     impl->pin_lane_ckpt(impl->active_lane, *best);
     impl->sync_active_to_lane();
     return best->pending;
@@ -2496,9 +2500,13 @@ size_t Model::radix_match_len(Rows ids, bool speculative) const {
   for (const auto& c : impl->ckpts) {
     if (!impl->ckpt_valid(c)) continue;
     if (c.ids.size() == ids.size() && !c.has_logits) continue;
-    if (c.ids.size() > best && matches(c, ids, speculative, has_mtp)) best = c.ids.size();
+    if ((matches(c, ids, speculative, has_mtp) || matches(c, ids, false, has_mtp)) && c.ids.size() > best)
+      best = c.ids.size();
   }
   return best;
+}
+bool Model::last_resumed_spec() const {
+  return impl->last_resume_was_spec;
 }
 uint32_t Model::pool_available_pages() const {
   return impl->avail_pages();

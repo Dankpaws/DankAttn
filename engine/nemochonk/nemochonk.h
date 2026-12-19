@@ -64,6 +64,7 @@ struct Model {
   uint32_t lane_pos(uint32_t lane) const;
   size_t lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const;
   size_t radix_match_len(Rows ids, bool speculative) const;
+  bool last_resumed_spec() const;
   uint32_t pool_available_pages() const;
   uint32_t pool_total_pages() const;
   void release_lane_pages(uint32_t lane);

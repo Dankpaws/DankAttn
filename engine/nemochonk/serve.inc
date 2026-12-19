@@ -314,12 +314,16 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         continue;
       }
       const bool req_constrained = (q->flags & 64u) != 0;
-      auto lane_spec = [&](uint32_t i) -> bool {
-        return (i < m.spec_lane_limit()) && (q->flags & 1u) &&
-               (!req_constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
-      };
       bool any_occupied = false;
       for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
+      auto lane_spec = [&](uint32_t i) -> bool {
+        if (i >= m.spec_lane_limit() || !(q->flags & 1u)) return false;
+        if (req_constrained && !nc_opt_in("DANKATTN_NC_CONSTRAINED")) return false;
+        // When batched K=1 MTP is disabled, keep full adaptive solo MTP on idle lane 0
+        // and skip unused MTP draft prefill on concurrent multi-lane admissions.
+        if (lane_spec_max_b < 2 && (any_occupied || i != 0)) return false;
+        return true;
+      };
       const size_t radix_hit = q->imgs.empty() ? m.radix_match_len(q->ids, lane_spec(0)) : 0;
       const size_t new_toks = q->ids.size() > radix_hit ? (q->ids.size() - radix_hit) : 0;
       const uint32_t headroom_pages = any_occupied ? 16u : 1u;
@@ -382,6 +386,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           L.dec->pending = 0;
           L.dec->speculate = false;
         }
+      }
+      if (m.pos && !m.last_resumed_spec()) {
+        L.dec->speculate = false;
+        if (m.pos < q->ids.size()) L.dec->pending = 0;
       }
       if (m.pos) snapshot(L);
       L.reused = m.pos;
@@ -651,11 +659,12 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           m.set_active_lane(L.lane);
           const uint32_t pnd = m.resume_prompt(L.q->ids, L.spec);
           if (pnd && m.pos > 0) {
+            const bool kept_spec = L.spec && m.last_resumed_spec();
             L.reused = m.pos;
             L.prompt_off = m.pos;
             L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + m.pos);
-            L.dec->pending = pnd;
-            L.dec->speculate = L.spec;
+            L.dec->pending = kept_spec ? pnd : 0u;
+            L.dec->speculate = kept_spec;
             snapshot(L);
           }
         }
