@@ -554,7 +554,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       for (auto i : spec_ready) {
         auto& L = lanes[i];
         L.policy.resize(ready);
-        if (allow && L.policy.depth) {
+        if (allow && ar_ready.empty() && L.policy.depth) {
           compact(L);
           draft = true;
         }
@@ -723,13 +723,16 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
             L.reused = m.pos;
             L.prompt_off = m.pos;
             L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + m.pos);
-            L.dec->pending = kept_spec ? pnd : 0u;
+            L.dec->pending = (kept_spec || m.pos == L.q->ids.size()) ? pnd : 0u;
             L.dec->speculate = kept_spec;
             snapshot(L);
           }
         }
       }
       const size_t rem = L.q->ids.size() - L.prompt_off;
+      // An exact mount left its logits in shared scratch. Consume them before
+      // scanning another lane that could restore a different checkpoint.
+      if (!rem) { pf_lane = &L; break; }
       if (!pf_lane || rem < pf_rem || (rem == pf_rem && L.start < pf_lane->start)) {
         pf_lane = &L;
         pf_rem = rem;

@@ -1,0 +1,124 @@
+"""Studio regression. Set NEMOCHONK_PACK and run with PYTHONPATH=server,
+passing prompts.json with raw_code, raw_paris and chat_primes token arrays.
+"""
+
+import json
+import os
+import queue
+import sys
+import time
+from pathlib import Path
+
+from nemochonk_server import MIN_P, NemoEngine, Tekken
+
+pack = os.environ["NEMOCHONK_PACK"]
+tok = Tekken(Path(pack) / "tekken.json")
+base = json.loads(Path(sys.argv[1]).read_text())
+exe = str(Path("build/dankattn-nemochonk").resolve())
+eng = NemoEngine(
+    [exe, pack, "serve"],
+    env=dict(
+        os.environ,
+        DANKATTN_CAP="1048576",
+        DANKATTN_NC_CKPT_SLOTS="4",
+        DANKATTN_NC_LANES="8",
+        DANKATTN_NC_LANE_SPEC_MAX_B="4",
+        DANKATTN_NC_LANE_DEPTH="4",
+        DANKATTN_NC_LANE_ADAPTIVE="1",
+    ),
+    default_stops=[tok.special("</s>")],
+    think_end=tok.special("[/THINK]"),
+    think_force=[tok.special("[/THINK]")],
+)
+eng.ensure_awake(120)
+
+
+def group(prompts, limits, spec, cancel=False, temp=0.0):
+    streams = queue.Queue()
+    jobs = []
+    for i, (ids, n) in enumerate(zip(prompts, limits)):
+        rid = eng.submit(
+            ids,
+            n,
+            spec,
+            temp,
+            1.0,
+            0,
+            42,
+            lambda x, i=i: streams.put((i, x)),
+            min_p=MIN_P,
+        )
+        jobs.append(dict(id=rid, out=[]))
+    completed = 0
+    while completed < len(jobs):
+        i, x = streams.get(timeout=90)
+        if isinstance(x, int):
+            jobs[i]["out"].append(x)
+            if cancel and i == 1 and len(jobs[i]["out"]) == 6:
+                eng.cancel(jobs[i]["id"])
+        if isinstance(x, dict):
+            assert "error" not in x, x
+            jobs[i].update(x)
+            completed += 1
+    print(
+        "spec",
+        spec,
+        "cancel",
+        cancel,
+        [(j["generated"], j["reused"], j["rounds"], j["accepted"]) for j in jobs],
+        flush=True,
+    )
+    return jobs
+
+
+try:
+    prompts = [
+        base["raw_code"],
+        base["chat_primes"],
+        base["raw_paris"],
+        base["raw_code"],
+    ]
+    limits = [80, 96, 29, 17]
+    # Short prompts avoid reusing an AR-only checkpoint in the spec control.
+    batched = group(prompts, limits, True)
+    assert sum(j["rounds"] for j in batched) > 0
+    ref = group(prompts, limits, False)
+    assert [j["out"] for j in batched] == [j["out"] for j in ref]
+    stopped = group(prompts, limits, True, True)
+    assert len(stopped[1]["out"]) < len(ref[1]["out"])
+    for i in [0, 2, 3]:
+        assert stopped[i]["out"] == ref[i]["out"]
+    # Verify the next call after cancellation and assistant-end restore.
+    suffix = (
+        [tok.special("</s>"), tok.special("[INST]")]
+        + tok.encode("Write a Python function to sort a list of integers.").ids
+        + [tok.special("[/INST]")]
+    )
+    follow = [prompts[i] + stopped[i]["out"] + suffix for i in [0, 2]]
+    resumed = group(follow, [18, 18], True)
+    assert all(j["reused"] > len(prompts[0]) and j["generated"] > 0 for j in resumed)
+    retry = group(follow, [18, 18], True)
+    assert [j["out"] for j in resumed] == [j["out"] for j in retry]
+    prompts = [base["chat_primes"] for _ in range(4)]
+    lengths = [139, 167, 192, 224]
+    mixed = group(prompts, lengths, True, temp=1.0)
+    reference = group(prompts, lengths, False, temp=1.0)
+    assert [j["out"] for j in mixed] == [j["out"] for j in reference]
+    assert mixed[-1]["rounds"] and mixed[0]["generated"] == 139
+    root = base["raw_code"] + tok.encode(" sample" * 4095).ids
+    group([root], [1], True)
+    for i, n in enumerate([1, 17, 255, 255, 511, 1031, 17, 31]):
+        ids = root + tok.encode(" " + chr(97 + i) + " sample" * n).ids
+        j = group([ids], [1], i != 6)[0]
+        assert j["reused"] >= len(root), (i, len(root), j["reused"])
+        again = group([ids], [1], False)[0]
+        assert again["reused"] == len(ids) and again["out"] == j["out"]
+    assert eng.state["restarts"] == 0
+    print("lifecycle PASS")
+finally:
+    eng._sleep_req = True
+    eng.engine.stdin.close()
+    for _ in range(300):
+        if not eng.state["pid"]:
+            break
+        time.sleep(0.1)
