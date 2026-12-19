@@ -252,11 +252,16 @@ The paged cache keeps shared ancestors while slots remain. Under pressure
 it protects active references and prefers to retain branch points.
 Physical page reuse can still invalidate unpinned checkpoints.
 
-Within those classes, eviction weighs rebuild cost (GreedyDual-Size): a
-checkpoint's priority is the eviction inflation at its last save or resume
-plus the tokens past its nearest valid ancestor, and each eviction raises
-the inflation to the victim's priority. Long prompts outlive many short
-requests but still age out when unused. Every request saves up to two
+Within those classes, eviction weighs rebuild cost and reuse
+(GreedyDual-Size-Frequency). A checkpoint's priority is the eviction
+inflation at its last save or resume, plus its hit count times its rebuild
+cost. The cost is the tokens past its nearest valid ancestor plus 192 for
+the fixed prefill overhead (about 40 ms on the M5 Ultra). Each eviction
+raises the inflation to the victim's priority. Long prompts outlive many
+short requests, often-reused short prompts outlive single-use answers, and
+unused entries still age out. Without the hit count, short shared prompts
+were evicted ahead of answers nobody resumed, costing 42–180 ms of prefill
+per lane. Every request saves up to two
 checkpoints, so with 32 slots plain least-recently-used order dropped a
 28.8K prompt after about 16 short requests; re-prefilling it took 17.7 s.
 `DANKATTN_NC_CKPT_EVICT=lru` restores the previous order.

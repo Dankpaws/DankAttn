@@ -95,6 +95,7 @@ struct Model::Impl {
     uint32_t branch_count = 0;
     bool has_logits = true;
     double gd_base = 0;  // eviction inflation when last saved or resumed
+    uint32_t gd_hits = 1; // saves and resumes since this slot was filled
   };
   std::vector<RadixCkpt> ckpts;
   double gd_inflation = 0;
@@ -2204,6 +2205,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         L.base_ckpt_id = c.ckpt_id;
         L.last_used = c.last_used = ++clock_tick;
         c.gd_base = impl->gd_inflation;
+        ++c.gd_hits;
         if (with_logits) impl->pin_lane_ckpt(impl->active_lane, c);
         return;
       }
@@ -2217,12 +2219,14 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       for (const auto& child : impl->ckpts)
         if (auto* parent = impl->find_ckpt_by_id(child.parent_ckpt_id))
           ++parent->branch_count;
-      // Rebuild cost: tokens past the nearest valid ancestor still in the cache.
+      // Rebuild cost in tokens: those past the nearest valid ancestor still in
+      // the cache, plus a fixed prefill overhead (~40 ms, about 192 tokens of
+      // Prime v2 prefill on the M5 Ultra), weighted by how often it was used.
       auto cost = [&](const Impl::RadixCkpt& c) {
         size_t base = 0;
         for (auto* p = impl->find_ckpt_by_id(c.parent_ckpt_id); p; p = impl->find_ckpt_by_id(p->parent_ckpt_id))
           if (impl->ckpt_valid(*p)) { base = p->ids.size(); break; }
-        return double(c.ids.size() > base ? c.ids.size() - base : 1);
+        return double(c.gd_hits) * (double(c.ids.size() > base ? c.ids.size() - base : 0) + 192.0);
       };
       auto rank = [&](const auto& c) {
         return std::pair{c.branch_count >= 2 ? 2 : c.ckpt_id == parent_id ? 1 : 0,
@@ -2243,6 +2247,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     dst->has_logits = with_logits;
     dst->last_used = ++clock_tick;
     dst->gd_base = impl->gd_inflation;
+    dst->gd_hits = 1;
     dst->pages.assign(L.pages.begin(), L.pages.begin() + npages);
     dst->page_gens.resize(npages);
     for (uint32_t i = 0; i < npages; ++i) {
@@ -2337,6 +2342,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     shortlist_add(ids.first(pos));
     best->last_used = ++clock_tick;
     best->gd_base = impl->gd_inflation;
+    ++best->gd_hits;
     L.last_used = best->last_used;
     L.base_ckpt_id = best->ckpt_id;
     impl->last_resume_was_spec = best->speculative;
