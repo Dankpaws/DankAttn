@@ -63,7 +63,7 @@ struct Model::Impl {
     uint32_t read_base = 0;
     uint32_t write_base = 0;
     uint32_t pending_count = 0;
-    std::vector<float> pending_hidden; // up to 2*D floats for batched K=1 MTP
+    std::vector<float> pending_hidden; // committed target rows awaiting shifted labels
     std::vector<Prompt> prompts;
     std::vector<uint32_t> pages; // pinned physical page IDs for logical pages [0..pages.size()-1]
     uint64_t last_used = 0;
@@ -71,6 +71,9 @@ struct Model::Impl {
     uint64_t pinned_ckpt_id = 0;
   };
   std::vector<Lane> lanes;
+  uint32_t prefix_bank(const Lane& l, uint32_t offset) const {
+    return l.gdp_base + ((l.read_base - l.gdp_base) / ng + offset) % l.gdp_banks * ng;
+  }
   Buffer page_table = nil; // uint32_t[MAXM * NC_MAX_PAGES]
   bool paged_mode = false;
   uint32_t total_pages = 0;
@@ -477,7 +480,7 @@ struct Model::Impl {
                        const NcDsaLanesArgs& da, bool any_select, uint32_t max_keys);
   void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil, uint32_t next=VOCAB);
   void forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Buffer greedy=nil);
-  void forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, Buffer greedy=nil);
+  void forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, Rows widths, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
   void nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx=UINT32_MAX);
 };
@@ -1014,7 +1017,7 @@ void Model::Impl::gdp_lanes(const string& p, Buffer x, Buffer mx, Buffer y, cons
   mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
   mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l,false,false,order);
   run(v2 ? nc_gdp_conv_silu_gates_lanes_v2 : nc_gdp_conv_silu_gates_lanes,
-      grid(QKV/128+(v2 ? 2 : 1),ga.B),32,
+      grid(QKV/128+(v2 ? ga.pad0 : 1),ga.B),32,
       {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
        raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g,beta},ga,10);
   if (overlap) {
@@ -1373,11 +1376,12 @@ void Model::Impl::forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Bu
   load_active_from_lane(active_lane);
 }
 
-void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, Buffer greedy) {
+void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, Rows widths, Buffer greedy) {
   sync_active_to_lane();
   const uint32_t B = uint32_t(lane_ids.size());
-  const uint32_t total_M = B * 2;
-  if (!B || total_M > MAXM || pairs.size() != total_M) mtl::die("invalid step_lanes_v2 batch");
+  const uint32_t total_M = uint32_t(pairs.size());
+  uint32_t row = 0;
+  if (!B || total_M > MAXM || (!widths.empty() && widths.size() != B)) mtl::die("invalid step_lanes_v2 batch");
   NcGdpLanesArgs ga{};
   ga.B = B;
   NcDsaLanesArgs da{};
@@ -1389,17 +1393,23 @@ void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pair
     const uint32_t l = lane_ids[i];
     if (l >= lanes.size()) mtl::die("lane index out of range");
     const auto& L = lanes[l];
-    if (L.pos + 2 > L.cap || pairs[i*2] >= VOCAB || pairs[i*2+1] >= VOCAB)
-      mtl::die("lane v2 step out of range");
-    ensure_lane_pages(l, L.pos + 2);
-    const uint32_t other = (L.read_base == L.gdp_base) ? (L.gdp_base + ng) : L.gdp_base;
-    ga.lanes[i] = {L.read_base, other, L.pos, 0};
-    da.lanes[i*2] = {L.pos, l};
-    da.lanes[i*2+1] = {L.pos + 1, l};
-    const uint32_t keys = L.pos + 2;
+    const uint32_t n = widths.empty() ? 2 : widths[i];
+    if (!n || n > 5 || n > L.gdp_banks || L.pos + n > L.cap || row + n > total_M)
+      mtl::die("invalid lane verify width");
+    ensure_lane_pages(l, L.pos + n);
+    ga.pad0 = std::max(ga.pad0, n);
+    auto& desc = ga.lanes[i];
+    desc = {L.read_base, prefix_bank(L, 1), L.pos, row, n};
+    for (uint32_t j = 0; j < n; ++j) {
+      if (pairs[row] >= VOCAB) mtl::die("invalid verify token");
+      if (j >= 2) desc.extra[j-2] = prefix_bank(L, j);
+      da.lanes[row++] = {L.pos + j, l};
+    }
+    const uint32_t keys = L.pos + n;
     if (keys > max_keys) max_keys = keys;
     if (keys > INDEX_TOPK) any_select = true;
   }
+  if (row != total_M) mtl::die("invalid verify layout");
   if (any_select) {
     da.width = max_keys;
     da.parts = max_keys > 4096 ? 32 : 4;
@@ -1824,16 +1834,19 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   size_t count = 0;
   size_t requested = 1;
   uint32_t side = 16384;
+  const uint32_t side_banks = uint32_t(std::clamp(
+      dankattn::env_i_alias("DANKATTN_NC_LANE_DEPTH", nullptr, 1), 1, 4)) + 1;
   if (req_lanes > 1) {
+    if (banks < side_banks) mtl::die("deep speculation requires GDP prefixes");
     paged_mode = true;
     // Account for alignment padding on the base cap0_aligned pages + page_table buffer.
     total += size_t(cap0_aligned - m.cap) * (na * 660 + (m.has_mtp ? 1156 : 0));
     total += size_t(MAXM) * NC_MAX_PAGES * sizeof(uint32_t);
     // Reserve GDP banks for each logical lane (all lanes have full m.cap logical capacity and MTP).
-    const size_t per_lane_gdp = 2 * (state_bytes + conv_bytes);
+    const size_t per_lane_gdp = side_banks * (state_bytes + conv_bytes);
     while (num_lanes < req_lanes && total + per_lane_gdp <= WIRED_LIMIT) {
       total += per_lane_gdp;
-      total_gdp_banks += 2;
+      total_gdp_banks += side_banks;
       ++num_lanes;
     }
     spec_lanes = m.has_mtp ? num_lanes : 1u;
@@ -1890,8 +1903,8 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   lanes.resize(num_lanes);
   lanes[0] = {m.cap, 0, 0, banks, 0, 0, 0, 0};
   for (uint32_t l = 1; l < num_lanes; ++l) {
-    const uint32_t gdp_off = (banks + 2 * (l - 1)) * ng;
-    lanes[l] = {m.cap, 0, gdp_off, 2, 0, 0, gdp_off, gdp_off};
+    const uint32_t gdp_off = (banks + side_banks * (l - 1)) * ng;
+    lanes[l] = {m.cap, 0, gdp_off, side_banks, 0, 0, gdp_off, gdp_off};
   }
   mtl::check_wired_limit(total,m.C.dev);
   auto init_prompt=[&](Prompt& p, uint32_t capacity) {
@@ -2637,7 +2650,7 @@ Tokens Model::draft_lanes_k1(std::span<const uint32_t> lane_ids, const std::vect
     p.run(Impl::nc_mtp_ffn_norm, grid(total_M), 256, {x, p.raw("mtp.ffn_norm", D), z, rr, mx});
     auto [routed, shared] = p.moe("mtp.moe.", shortcut, nil, nil, mx);
     p.run(Impl::nc_mtp_out_norm, grid(total_M), 256, {rr, p.raw("mtp.out_norm", D), routed, shared, out});
-    auto tok_buf = p.tmp("draft_tokens", MAX_MTP_DEPTH * sizeof(uint32_t) + MTP_DEPTH * sizeof(float));
+    auto tok_buf = p.tmp("draft_tokens", MAXM * sizeof(uint32_t));
     for (uint32_t i = 0; i < B; ++i)
       p.nc_argmax_vocab(Raw{tok_buf, i * sizeof(uint32_t), sizeof(uint32_t)}, nullptr, last_row[i]);
     p.end();
@@ -2652,36 +2665,81 @@ Tokens Model::draft_lanes_k1(std::span<const uint32_t> lane_ids, const std::vect
   }
 }
 
-Rows Model::step_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, bool greedy) {
-  if (lane_ids.empty() || lane_ids.size() * 2 > MAXM || pairs.size() != lane_ids.size() * 2)
-    mtl::die("invalid step_lanes_v2 arguments");
+// Chain normalized draft hidden rows only for lanes requesting another proposal.
+// The draft KV cursor survives only through the shifted target labels.
+Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anchors, Rows widths) {
+  const size_t B = ids.size();
+  if (B != widths.size() || B != anchors.size() || B != shifted.size() || B > MAXM)
+    mtl::die("invalid draft layout");
+  Tokens offsets, packed, active, index;
+  std::vector<Tokens> labels;
+  for (size_t i = 0; i < B; ++i) {
+    if (!widths[i] || widths[i] > 5 || packed.size() + widths[i] > MAXM)
+      mtl::die("invalid draft width");
+    offsets.push_back(uint32_t(packed.size()));
+    packed.resize(packed.size() + widths[i]);
+    packed[offsets[i]] = anchors[i];
+    if (widths[i] > 1) {
+      active.push_back(ids[i]);
+      index.push_back(uint32_t(i));
+      labels.push_back(shifted[i]);
+    }
+  }
+  for (uint32_t depth = 1; !active.empty(); ++depth) {
+    auto drafts = draft_lanes_k1(active, labels);
+    const auto* h = static_cast<const float*>(impl->tmp("draft_hidden").contents);
+    uint32_t row = 0, next = 0;
+    for (size_t j = 0; j < active.size(); ++j) {
+      const auto i = index[j];
+      packed[offsets[i]+depth] = drafts[j];
+      row += uint32_t(labels[j].size());
+      auto& l = impl->lanes[active[j]];
+      if (depth + 1 < widths[i]) {
+        l.pending_count = 1;
+        l.pending_hidden.assign(h + (row-1)*D, h + row*D);
+        active[next] = active[j];
+        index[next] = i;
+        labels[next++] = Tokens{drafts[j]};
+      } else {
+        l.mtp_pos -= depth - 1;
+      }
+    }
+    active.resize(next);
+    labels.resize(next);
+    index.resize(next);
+    impl->load_active_from_lane(impl->active_lane);
+  }
+  return packed;
+}
+
+Rows Model::step_lanes_v2(Rows lane_ids, Rows pairs, bool greedy, Rows widths) {
+  if (lane_ids.empty() || pairs.size() > MAXM) mtl::die("invalid step_lanes_v2 arguments");
   @autoreleasepool {
     Buffer tokens = greedy ? impl->tmp("greedy_tokens", MAXM * sizeof(uint32_t)) : nil;
-    impl->forward_lanes_v2(lane_ids, pairs, tokens);
+    impl->forward_lanes_v2(lane_ids, pairs, widths, tokens);
     if (!greedy) return {};
-    return Rows((const uint32_t*)tokens.contents, lane_ids.size() * 2);
+    return Rows((const uint32_t*)tokens.contents, pairs.size());
   }
 }
 
-void Model::commit_lanes_v2(std::span<const uint32_t> lane_ids, std::span<const uint32_t> keeps) {
+void Model::commit_lanes_v2(std::span<const uint32_t> lane_ids, std::span<const uint32_t> keeps, Rows widths) {
+  size_t row = 0;
+  if (!widths.empty() && widths.size() != keeps.size()) mtl::die("invalid commit widths");
   if (lane_ids.size() != keeps.size()) mtl::die("invalid commit_lanes_v2");
   const float* h = static_cast<const float*>(impl->tmp("hidden").contents);
   for (size_t i = 0; i < lane_ids.size(); ++i) {
     const uint32_t l = lane_ids[i];
     const uint32_t k = keeps[i];
-    if (l >= impl->lanes.size() || (k != 1 && k != 2)) mtl::die("invalid keep in commit_lanes_v2");
+    const uint32_t width = widths.empty() ? 2 : widths[i];
+    if (l >= impl->lanes.size() || !k || k > width || row + width > MAXM)
+      mtl::die("invalid commit prefix");
     auto& L = impl->lanes[l];
-    if (k == 2) {
-      L.read_base = (L.read_base == L.gdp_base) ? (L.gdp_base + impl->ng) : L.gdp_base;
-      L.write_base = L.read_base;
-    } else {
-      // keep=1 state was written in-place into L.read_base.
-      L.write_base = L.read_base;
-    }
+    L.read_base = L.write_base = impl->prefix_bank(L, k-1);
     L.pos += k;
     L.pending_count = k;
     L.pending_hidden.resize(size_t(k) * D);
-    memcpy(L.pending_hidden.data(), h + (i * 2) * D, size_t(k) * D * sizeof(float));
+    memcpy(L.pending_hidden.data(), h + row * D, size_t(k) * D * sizeof(float));
+    row += width;
   }
   impl->load_active_from_lane(impl->active_lane);
 }
@@ -2833,7 +2891,7 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
     const bool gated=depth==4 && fourth_margin>0;
     constexpr size_t offset=MAX_MTP_DEPTH*sizeof(uint32_t);
     constexpr size_t margin_bytes=MTP_DEPTH*sizeof(float);
-    auto tokens=p.tmp("draft_tokens",offset+margin_bytes);
+    auto tokens=p.tmp("draft_tokens",MAXM*sizeof(uint32_t));
     const uint32_t* drafted=nullptr;
     for (uint32_t i=0;i<depth;++i) {
       Raw token{tokens,i*sizeof(uint32_t),sizeof(uint32_t)};

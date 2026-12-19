@@ -197,7 +197,8 @@ struct NcLaneGdp {
   NcUint read_slot;   // base GDP bank offset (multiple of ng)
   NcUint write_slot;  // dst GDP bank offset (multiple of ng)
   NcUint pos;         // absolute token position for this lane
-  NcUint pad;
+  NcUint row, width;
+  NcUint extra[3]; // GDP destinations for prefixes 3..5
 };
 struct NcGdpLanesArgs {
   NcUint B;           // active lanes (1..NC_GDP_MAXM)
@@ -223,7 +224,7 @@ static_assert(sizeof(NcPlanArgs) == 24);
 static_assert(sizeof(NcGdpArgs) == 20);
 static_assert(sizeof(NcGdpConvArgs) == 24);
 static_assert(sizeof(NcGdpNormArgs) == 12);
-static_assert(sizeof(NcLaneGdp) == 16);
-static_assert(sizeof(NcGdpLanesArgs) == 16 + NC_GDP_MAXM * 16);
+static_assert(sizeof(NcLaneGdp) == 32);
+static_assert(sizeof(NcGdpLanesArgs) == 16 + NC_GDP_MAXM * 32);
 #endif
 #endif

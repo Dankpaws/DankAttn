@@ -679,8 +679,9 @@ kernel void nc_gdp_conv_silu_gates_lanes_v2(device const float4* raw [[buffer(0)
   if (b >= a.B) return;
   if (block >= NC_C4 / 32) {
     const uint t = block - NC_C4 / 32;
+    if (t >= a.lanes[b].width) return;
     if (lane < 24) {
-      const uint i = (b * 2 + t) * 24 + lane;
+      const uint i = (a.lanes[b].row + t) * 24 + lane;
       g[i] = -exp(a_log[lane]) * nc_softplus(decay[i] + dt_bias[lane]);
       for (uint j = 0; j < 3; ++j)
         beta[i * 3 + j] = sigm(beta_logits[i * 3 + j]);
@@ -697,8 +698,8 @@ kernel void nc_gdp_conv_silu_gates_lanes_v2(device const float4* raw [[buffer(0)
   float4 x2 = rhist[((L.pos + 2) % 3) * NC_C4];
   const float4x4 w = transpose(float4x4(float4(conv[4*c]), float4(conv[4*c+1]),
                                        float4(conv[4*c+2]), float4(conv[4*c+3])));
-  for (uint t = 0; t < 2; ++t) {
-    const uint i = (b * 2 + t) * NC_C4 + c;
+  for (uint t = 0; t < L.width; ++t) {
+    const uint i = (a.lanes[b].row + t) * NC_C4 + c;
     const float4 x3 = float4(bfloat4(raw[i]));
     const float4 y = fma(x3, w[3], fma(x2, w[2], fma(x1, w[1], x0 * w[0])));
     float4 x = float4(bfloat4(float4(silu(y.x), silu(y.y), silu(y.z), silu(y.w))));
@@ -711,7 +712,7 @@ kernel void nc_gdp_conv_silu_gates_lanes_v2(device const float4* raw [[buffer(0)
     x1 = x2;
     x2 = x3;
     const uint end = L.pos + t + 1;
-    device float4* dst = ring + size_t(t == 0 ? rslot : wslot) * 3 * NC_C4 + c;
+    device float4* dst = ring + size_t(t == 0 ? rslot : t == 1 ? wslot : L.extra[t-2] + a.cache) * 3 * NC_C4 + c;
     dst[(end % 3) * NC_C4] = x0;
     dst[((end + 1) % 3) * NC_C4] = x1;
     dst[((end + 2) % 3) * NC_C4] = x2;
@@ -719,7 +720,7 @@ kernel void nc_gdp_conv_silu_gates_lanes_v2(device const float4* raw [[buffer(0)
 }
 
 // Grid: (24, B), 1024 threads.
-// Writes post-anchor (keep=1) state into L.read_slot and post-draft (keep=2) state into L.write_slot.
+// Save a separate state for each possible accepted prefix.
 kernel void nc_gdp_decode_step_ogate_lanes_v2(device const float* mixed [[buffer(0)]],
                                               device const float* g [[buffer(1)]],
                                               device const float* beta [[buffer(2)]],
@@ -736,12 +737,12 @@ kernel void nc_gdp_decode_step_ogate_lanes_v2(device const float* mixed [[buffer
   const NcLaneGdp L = a.lanes[b];
   const uint rslot = L.read_slot + a.cache;
   const uint wslot = L.write_slot + a.cache;
-  threadgroup float readout[2][64];
+  threadgroup float readout[5][64];
   device float4* rows = (device float4*)state + (h * 64 + sg) * 32 + lane;
   float4 s0 = rows[size_t(rslot) * 24 * 64 * 32];
   float4 s1 = rows[size_t(rslot) * 24 * 64 * 32 + 32 * 32];
-  for (uint t = 0; t < 2; ++t) {
-    const uint row = b * 2 + t;
+  for (uint t = 0; t < L.width; ++t) {
+    const uint row = a.lanes[b].row + t;
     const uint i = row * 24 + h;
     device const float* x = mixed + row * NC_CHANNELS;
     const float scale = exp(g[i]);
@@ -762,13 +763,13 @@ kernel void nc_gdp_decode_step_ogate_lanes_v2(device const float* mixed [[buffer
       readout[t][sg] = y0;
       readout[t][sg + 32] = y1;
     }
-    const uint dst = t == 0 ? rslot : wslot;
+    const uint dst = t == 0 ? rslot : t == 1 ? wslot : L.extra[t-2] + a.cache;
     rows[size_t(dst) * 24 * 64 * 32] = s0;
     rows[size_t(dst) * 24 * 64 * 32 + 32 * 32] = s1;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg < 2) {
-    const uint row = b * 2 + sg;
+  if (sg < L.width) {
+    const uint row = L.row + sg;
     const uint d = h * 64 + lane, oi = row * 1536 + d;
     const float rx = float(bfloat(readout[sg][lane])) * silu(gate[oi]);
     const float ry = float(bfloat(readout[sg][lane + 32])) * silu(gate[oi + 32]);

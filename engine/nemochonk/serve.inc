@@ -154,6 +154,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   const size_t pf_slice = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_PF_SLICE", nullptr, 256), 64, int(PFM)));
   const uint32_t lane_spec_max_b = uint32_t(std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_LANE_SPEC_MAX_B", nullptr, 2), 0, int(m.spec_lane_limit())));
+  const uint32_t depth_limit = uint32_t(std::clamp(
+      dankattn::env_i_alias("DANKATTN_NC_LANE_DEPTH", nullptr, 1), 1, 4));
+  const bool adaptive = nc_opt_in("DANKATTN_NC_LANE_ADAPTIVE");
+  struct Baseline { double ms = 0; unsigned count = 0; };
+  Baseline costs[MAXM+1][5]{};
   bool prefer_ar = false;
   size_t spec_rr = 0;
   const uint32_t primary_cap = m.lane_capacity(0);
@@ -174,6 +179,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     std::vector<float> saved_logits;
     Tokens mask;
     Clock::time_point start;
+    LanePolicy policy;
     double pms = 0;
   };
   std::vector<ActiveLane> lanes(nlanes);
@@ -208,7 +214,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
         m.save_prompt(L.dec->history, save_pnd, L.dec->speculate, false);
       }
-      sched::finish_request(in, *L.q, L.reused, L.count, L.dec && L.dec->speculate ? L.dec->rounds : 0,
+      sched::finish_request(in, *L.q, L.reused, L.count, L.dec ? L.dec->rounds : 0,
                             L.dec ? L.dec->accepted : 0, L.count >= L.max_new, L.pms, L.start,
                             FAMILY, "lane", int(L.lane));
     }
@@ -364,6 +370,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       L.q = q;
       L.start = Clock::now();
       L.pms = 0;
+      L.policy = {};
       L.count = L.thoughts = L.anchor = L.row = L.reused = 0;
       L.constrained = req_constrained;
       L.thinking = (q->flags & 4u) != 0;
@@ -525,8 +532,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
                            L.count + 2 <= L.max_new &&
                            m.lane_pos(L.lane) + 2 < m.lane_capacity(L.lane) &&
                            (!L.thinking || L.thoughts + 2 <= L.q->budget);
-      if (lane_ok) spec_ready.push_back(L.lane);
+      // An AR lane can share the target pass with speculating siblings.
+      if (lane_ok || (adaptive && !L.policy.depth && !L.constrained)) spec_ready.push_back(L.lane);
       else ar_ready.push_back(L.lane);
+    }
+    if (adaptive && std::none_of(spec_ready.begin(), spec_ready.end(),
+            [&](uint32_t i) { return lanes[i].policy.depth > 0; })) {
+      ar_ready.insert(ar_ready.end(), spec_ready.begin(), spec_ready.end());
+      spec_ready.clear();
     }
     const bool solo_side_spec = (active_count == 1 && ar_ready.empty() && spec_ready.size() == 1 && spec_ready[0] > 0);
     const bool spec_can_run = (spec_ready.size() >= 2) || solo_side_spec;
@@ -538,7 +551,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       uint32_t total_pending = 0;
       const size_t nspec = spec_ready.size();
       const size_t start = spec_rr % nspec;
-      for (size_t k = 0; k < nspec && batch_lanes.size() < lane_spec_max_b; ++k) {
+      for (size_t k = 0; k < nspec && batch_lanes.size() < std::min(lane_spec_max_b, MAXM/2); ++k) {
         const uint32_t li = spec_ready[(start + k) % nspec];
         auto& L = lanes[li];
         if (total_pending + L.dec->pending > MAXM) continue;
@@ -549,55 +562,73 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       }
       spec_rr = (start + batch_lanes.size()) % nspec;
       if (batch_lanes.size() >= 2 || (solo_side_spec && batch_lanes.size() == 1)) {
-        std::vector<Tokens> shifted(batch_lanes.size());
-        for (size_t i = 0; i < batch_lanes.size(); ++i) {
+        const size_t B = batch_lanes.size();
+        uint32_t max_pos = 0;
+        for (auto li : batch_lanes) max_pos = std::max(max_pos, m.lane_pos(li));
+        auto& cost = costs[B][std::min(4u, max_pos / 65536u)];
+        const bool calibrate = adaptive && cost.count < 4;
+        std::vector<Tokens> shifted(B);
+        Tokens widths(B, 1), limits(B, 0);
+        for (size_t i = 0; i < B; ++i) {
           auto& L = lanes[batch_lanes[i]];
+          if (!L.policy.depth) continue;
           const uint32_t pnd = L.dec->pending;
           shifted[i].assign(L.dec->history.end() - pnd + 1, L.dec->history.end());
           shifted[i].push_back(L.anchor);
+          uint32_t room = std::min(L.max_new - L.count, m.lane_capacity(L.lane) - m.lane_pos(L.lane));
+          if (L.thinking) room = std::min(room, L.q->budget - L.thoughts);
+          limits[i] = std::min(room-1, adaptive ? L.policy.depth : depth_limit);
         }
-        auto drafts = m.draft_lanes_k1(batch_lanes, shifted);
-        Tokens pairs;
-        pairs.reserve(batch_lanes.size() * 2);
-        for (size_t i = 0; i < batch_lanes.size(); ++i) {
-          pairs.push_back(batch_tokens[i]);
-          pairs.push_back(drafts[i]);
+        // Distribute the 16 verifier rows fairly. Each lane owns its anchor.
+        size_t rows = B;
+        for (uint32_t k = 1; k <= depth_limit; ++k)
+          for (size_t i = 0; i < B && rows < MAXM; ++i)
+            if (limits[i] >= k) { ++widths[i]; ++rows; }
+        auto begin = Clock::now();
+        auto pairs = m.draft_lanes(batch_lanes, shifted, batch_tokens, widths);
+        if (calibrate) {
+          // Keep the shifted KV aligned but time only a one-row target pass.
+          pairs = batch_tokens;
+          widths.assign(B, 1);
+          begin = Clock::now();
         }
-        auto winners = m.step_lanes_v2(batch_lanes, pairs, batch_gpu_greedy);
-        std::vector<uint32_t> keeps(batch_lanes.size(), 1u);
-        for (size_t i = 0; i < batch_lanes.size(); ++i) {
+        auto winners = m.step_lanes_v2(batch_lanes, pairs, batch_gpu_greedy, widths);
+        Tokens keeps(B, 0), done(B, 0);
+        uint32_t offset = 0;
+        for (size_t i = 0; i < B; ++i) {
           auto& L = lanes[batch_lanes[i]];
           const uint32_t pos0 = m.lane_pos(L.lane) + 1;
-          uint32_t t0 = sample_live_row(L, uint32_t(i * 2), pos0,
-              batch_gpu_greedy && (i * 2) < winners.size(),
-              batch_gpu_greedy && (i * 2) < winners.size() ? winners[i * 2] : 0u);
-          L.dec->history.push_back(batch_tokens[i]);
-          ++L.dec->rounds;
-          ++L.dec->proposed;
-          bool stop0 = emit_tok(L, t0, false);
-          if (!stop0 && t0 == drafts[i] && L.count < L.max_new) {
-            uint32_t t1 = sample_live_row(L, uint32_t(i * 2 + 1), pos0 + 1,
-                batch_gpu_greedy && (i * 2 + 1) < winners.size(),
-                batch_gpu_greedy && (i * 2 + 1) < winners.size() ? winners[i * 2 + 1] : 0u);
-            L.dec->history.push_back(drafts[i]);
+          L.dec->rounds += widths[i] > 1;
+          L.dec->proposed += widths[i]-1;
+          for (uint32_t j = 0; j < widths[i]; ++j) {
+            const uint32_t row = offset + j;
+            const bool fast = batch_gpu_greedy && row < winners.size();
+            const auto t = sample_live_row(L, row, pos0+j, fast, fast ? winners[row] : 0u);
+            L.dec->history.push_back(pairs[row]);
+            ++keeps[i];
+            L.anchor = t;
+            done[i] = emit_tok(L, t, false);
+            if (done[i] || j+1 == widths[i] || t != pairs[row+1]) break;
             ++L.dec->accepted;
-            keeps[i] = 2u;
-            L.dec->pending = 2u;
-            if (emit_tok(L, t1, false)) finish_lane(L);
-            else L.anchor = t1;
-          } else {
-            keeps[i] = 1u;
-            L.dec->pending = 1u;
-            if (stop0) finish_lane(L);
-            else L.anchor = t0;
           }
+          offset += widths[i];
           L.ctrl_ready = false;
         }
         fflush(stdout);
-        m.commit_lanes_v2(batch_lanes, keeps);
-        for (size_t i = 0; i < batch_lanes.size(); ++i) {
+        // Commit every lane before finish_lane can release pages or restore scratch.
+        m.commit_lanes_v2(batch_lanes, keeps, widths);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now()-begin).count();
+        if (calibrate) { cost.ms += ms; ++cost.count; }
+        offset = 0;
+        for (size_t i = 0; i < B; ++i) {
           auto& L = lanes[batch_lanes[i]];
-          if (L.occupied) m.shortlist_add(Rows(pairs).subspan(i * 2, keeps[i]));
+          if (adaptive && !calibrate)
+            L.policy.observe(widths[i]-1, keeps[i], ms, cost.ms / cost.count, depth_limit);
+          if (!L.policy.depth) L.dec->speculate = false;
+          L.dec->pending = L.dec->speculate ? keeps[i] : 0;
+          m.shortlist_add(Rows(pairs).subspan(offset, keeps[i]));
+          offset += widths[i];
+          if (done[i]) finish_lane(L);
         }
         prefer_ar = !ar_ready.empty();
         did_work = true;
