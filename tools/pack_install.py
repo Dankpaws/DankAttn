@@ -1,14 +1,18 @@
 """Create a sibling staging directory and atomically publish a checked pack."""
 
+from contextlib import contextmanager
 import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
 
 def guard(dest):
+    if not dest.name or dest.name == ".." or dest.resolve() in (Path.cwd(), *Path.cwd().parents):
+        raise ValueError(f"Unsafe pack destination: {str(dest)!r}")
     if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
         raise ValueError(f"Refusing to replace file or symlink: {dest}")
     if not dest.exists() or not any(dest.iterdir()):
@@ -39,10 +43,39 @@ def exchange(stage, dest):
         raise OSError(err, os.strerror(err), str(dest))
 
 
+@contextmanager
+def conversion(output, validate):
+    """Write only new files, then assemble and check a complete sibling pack."""
+    dest = Path(output)
+    guard(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    original = dest.stat() if dest.exists() else None
+    manifest = dest / "manifest.json"
+    before = manifest.read_bytes() if manifest.exists() else None
+    stage = Path(tempfile.mkdtemp(prefix=".convert-", dir=dest.parent))
+    try:
+        yield stage
+        if original:
+            # Link only after all writers have closed. Opening a linked shard
+            # for writing would also truncate the installed copy.
+            changed = set(os.listdir(stage))
+            shutil.copytree(dest, stage, symlinks=True, copy_function=os.link,
+                            dirs_exist_ok=True, ignore=lambda path, names: changed if Path(path) == dest else ())
+        validate(stage)
+        if original:
+            if dest.is_symlink() or not os.path.samestat(original, dest.stat()):
+                raise RuntimeError("Pack replaced during conversion")
+            if (manifest.read_bytes() if manifest.exists() else None) != before:
+                raise RuntimeError("Manifest changed during conversion")
+            exchange(stage, dest)
+        else:
+            os.rename(stage, dest)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def main(path, stage=None):
     dest = Path(path)
-    if not dest.name or dest.name == ".." or dest.resolve() in (Path.cwd(), *Path.cwd().parents):
-        raise ValueError(f"Unsafe pack destination: {path!r}")
     guard(dest)  # Check again after a potentially long download.
     if stage is None:
         dest.parent.mkdir(parents=True, exist_ok=True)

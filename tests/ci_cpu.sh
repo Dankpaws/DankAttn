@@ -70,7 +70,7 @@ run_step "serve packet fixture" "$PY" tests/served_exact.py --fixture
 if [ -n "${INKLING_REPLAY_PACK:-}" ]; then
   run_step "Inkling SSE replay" "$PY" tests/inkling_replay.py "$INKLING_REPLAY_PACK"
 fi
-for t in tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_qwen4_chat.py \
+for t in tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_pack_conversion.py tests/test_qwen4_chat.py \
          tests/test_qwen4_grammar.py \
          tests/test_qwen4_tools.py \
          tests/test_tool_validity_harness.py \

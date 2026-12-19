@@ -26,7 +26,21 @@ def vision():
 
 
 def pack_vision(source, out, manifest=None):
-    out.mkdir(parents=True, exist_ok=True)
+    with base.conversion(out, validate) as stage:
+        write_vision(source, out, stage, manifest)
+
+
+def validate(stage):
+    m = json.loads((stage / "manifest.json").read_text())
+    if m["n_layers_packed"]:
+        base.check_pack(stage)
+    else:
+        name = m["overlays"]["vision"]
+        if base.sha256(stage / name) != m["provenance"]["pack_sha256"][name]:
+            raise ValueError("vision shard SHA-256 mismatch")
+
+
+def write_vision(source, out, stage, manifest):
     path = out / "manifest.json"
     if manifest is None:
         manifest = json.loads(path.read_text()) if path.exists() else base.new_manifest(source, 0)
@@ -34,8 +48,8 @@ def pack_vision(source, out, manifest=None):
             raise ValueError("incompatible manifest")
         if path.exists():
             manifest["provenance"]["vision_source_sha256"] = base.new_manifest(source, 0)["provenance"]["source_sha256"]
-    base.emit(source, out, manifest, vision(), "vision")
-    base.save(out, manifest)
+    base.emit(source, stage, manifest, vision(), "vision")
+    base.save(stage, manifest)
 
 
 if __name__ == "__main__":

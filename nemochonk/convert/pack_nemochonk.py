@@ -20,6 +20,10 @@ if __package__:
 else:
     import layout
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from server.nemochonk_pack import check_pack
+from tools.pack_install import conversion
+
 INDEX = "consolidated.safetensors.index.json"
 HEADER = struct.Struct("<8sIIQQ")
 DESC = struct.Struct("<64sIIII4I6Q")
@@ -285,19 +289,44 @@ def save(out, manifest):
     tmp.replace(out / "manifest.json")
 
 
+def retain_overlays(out, m):
+    path = out / "manifest.json"
+    if not path.exists():
+        return
+    old = json.loads(path.read_text())
+    if old.get("engine") != "nemochonk" or old.get("format_version") != 1:
+        raise ValueError("incompatible manifest")
+    prev, new = old["provenance"], m["provenance"]
+    for kind, name in old["overlays"].items():
+        if not name or m["overlays"].get(kind):
+            continue
+        if kind != "vision" and prev["source_sha256"] != new["source_sha256"]:
+            raise ValueError(f"Cannot reuse {kind} with a different checkpoint. Choose a new --out.")
+        i, j = old["files"].index(name), len(m["files"])
+        m["files"].append(name)
+        m["overlays"][kind] = name
+        m["tensors"].extend(dict(t, file=j, sfile=j) for t in old["tensors"] if t["file"] == i)
+        new["pack_sha256"][name] = prev["pack_sha256"][name]
+        if kind in prev:
+            new[kind] = prev[kind]
+        if kind == "vision":
+            new["vision_source_sha256"] = prev.get("vision_source_sha256", prev["source_sha256"])
+
+
 def pack(source, out, layers, with_mtp):
     if not 1 <= layers <= len(source.table):
         raise ValueError("--layers must be 1..40")
-    out.mkdir(parents=True, exist_ok=True)
-    m = new_manifest(source, layers)
-    for name in ("params.json", "tekken.json"):
-        tmp = out / (name + ".partial")
-        shutil.copyfile(source.root / name, tmp)
-        tmp.replace(out / name)
-    emit(source, out, m, trunk(source.table[:layers]))
-    if with_mtp:
-        emit(source, out, m, draft(), "mtp")
-    save(out, m)
+    with conversion(out, check_pack) as stage:
+        m = new_manifest(source, layers)
+        for name in ("params.json", "tekken.json"):
+            shutil.copyfile(source.root / name, stage / name)
+            if sha256(stage / name) != m["provenance"]["source_sha256"][name]:
+                raise ValueError(f"Checkpoint changed during conversion: {name}")
+        emit(source, stage, m, trunk(source.table[:layers]))
+        if with_mtp:
+            emit(source, stage, m, draft(), "mtp")
+        retain_overlays(out, m)
+        save(stage, m)
     return m
 
 

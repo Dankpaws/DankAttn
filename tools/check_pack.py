@@ -5,8 +5,8 @@ from pathlib import Path
 import sys
 
 
-def check(directory):
-    item = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+def check(directory, manifest="manifest.json"):
+    item = json.loads((directory / manifest).read_text(encoding="utf-8"))
     if not isinstance(item, dict) or not isinstance(item.get("files"), list) or not item["files"]:
         raise ValueError("manifest.json has no shard list")
     files = item["files"]
