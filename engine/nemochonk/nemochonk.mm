@@ -318,6 +318,7 @@ struct Model::Impl {
   X(mtp_chain) X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
+  X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
   X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_prefill) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
@@ -369,7 +370,10 @@ struct Model::Impl {
     if (capacity < bytes) mtl::die(("scratch overflow " + string(scratch_names[key.index])).c_str());
     return b;
   }
+  const unsigned pair_mask = dankattn::env_u_alias("DANKATTN_NC_W8_PAIR_MASK",nullptr,0);
+  bool batch_decode = false;
   void begin(uint32_t rows) {
+    batch_decode = false;
     M = rows;
     last = pso_count;
     rec.prof = m.profile;
@@ -589,6 +593,15 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       mtl::die("invalid W8 GDP layout");
     // Only these two consumers accept compact BF16 rows.
     if (packed && !fp32 && n != QKV && n != O_GATE) mtl::die("unexpected W8 prefill output");
+    if (batch_decode && n % 8 == 0 && M <= 8 && (pair_mask & (1u << M))) {
+      const auto pair = M == 2 ? nc_w8_pair_2 : M == 3 ? nc_w8_pair_3 :
+                        M == 4 ? nc_w8_pair_4 : M == 6 ? nc_w8_pair_6 :
+                        M == 8 ? nc_w8_pair_8 : pso_count;
+      if (pair != pso_count) {
+        run(pair,grid(n/8),128,{input,w.data,w.scales,y},NcBf16Args{n,k,M,uint32_t(fp32)},4,order);
+        return;
+      }
+    }
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
                         tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
                         tile == 5 ? nc_w8_verify_five : nc_w8_verify;
@@ -1319,6 +1332,7 @@ void Model::Impl::forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Bu
   auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
   memcpy(tokens.contents,ids.data(),B*4);
   begin(B);
+  batch_decode = true;
   flat(nc_embed_repeat,D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
   struct WideWrite {
     Buffer update, shared;
@@ -1451,6 +1465,7 @@ void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pair
   auto tokens=tmp("ids"), streams=tmp("streams",PFM*3*D*sizeof(float));
   memcpy(tokens.contents,pairs.data(),total_M*4);
   begin(total_M);
+  batch_decode = lane_ids.size() > 1;
   flat(nc_embed_repeat,D,{tokens,raw("embed.weight",size_t(VOCAB)*D),streams},M);
   struct WideWrite {
     Buffer update, shared;

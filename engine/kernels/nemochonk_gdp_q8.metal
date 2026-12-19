@@ -19,9 +19,14 @@ static inline void nc_w8_step(device const float4* x, device const char4* w0,
   const char4 v0 = w0[q];
   if constexpr (Pair) {
     const char4 v1 = w1[q];
-    const float4 input = x[q];
-    acc[0] = fma(input, float4(v0) * float(s0), acc[0]);
-    acc[1] = fma(input, float4(v1) * float(s1), acc[1]);
+    const float4 weight0 = float4(v0) * float(s0);
+    const float4 weight1 = float4(v1) * float(s1);
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r) {
+      const float4 input = x[r * stride + q];
+      acc[2*r] = fma(input, weight0, acc[2*r]);
+      acc[2*r+1] = fma(input, weight1, acc[2*r+1]);
+    }
   } else {
     const float4 weight = float4(v0) * float(s0);
 #pragma clang loop unroll(full)
@@ -109,6 +114,76 @@ kernel void nc_w8_mm(device const float4* x [[buffer(0)]],
     y[n] = a.fp32 ? s.x : float(bfloat(s.x));
     if (paired) y[n + 1] = a.fp32 ? s.y : float(bfloat(s.y));
   }
+}
+
+// Share each activation between two adjacent columns without changing
+// the per-output FMA chain or SIMD reduction order.
+template<uint Rows>
+static inline void nc_w8_columns(device const float4* x, device const char4* w,
+                                  device const half* scales, device float* y,
+                                  constant NcBf16Args& a, uint n, ushort lane) {
+  float4 acc[Rows * 2] = {};
+  nc_w8_accumulate<Rows, true>(x, w, scales, a.K, n, n + 1, lane, acc);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < Rows * 2; ++i) {
+    const float v = nc_w8_reduce(acc[i]);
+    if (!lane) y[(i / 2) * a.N + n + (i % 2)] = a.fp32 ? v : float(bfloat(v));
+  }
+}
+
+kernel void nc_w8_pair_2(device const float4* x [[buffer(0)]],
+                         device const char4* w [[buffer(1)]],
+                         device const half* scales [[buffer(2)]],
+                         device float* y [[buffer(3)]],
+                         constant NcBf16Args& a [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_columns<2>(x, w, scales, y, a, tg.x * 8 + sg * 2, lane);
+}
+
+kernel void nc_w8_pair_3(device const float4* x [[buffer(0)]],
+                         device const char4* w [[buffer(1)]],
+                         device const half* scales [[buffer(2)]],
+                         device float* y [[buffer(3)]],
+                         constant NcBf16Args& a [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_columns<3>(x, w, scales, y, a, tg.x * 8 + sg * 2, lane);
+}
+
+kernel void nc_w8_pair_4(device const float4* x [[buffer(0)]],
+                         device const char4* w [[buffer(1)]],
+                         device const half* scales [[buffer(2)]],
+                         device float* y [[buffer(3)]],
+                         constant NcBf16Args& a [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_columns<4>(x, w, scales, y, a, tg.x * 8 + sg * 2, lane);
+}
+
+kernel void nc_w8_pair_6(device const float4* x [[buffer(0)]],
+                         device const char4* w [[buffer(1)]],
+                         device const half* scales [[buffer(2)]],
+                         device float* y [[buffer(3)]],
+                         constant NcBf16Args& a [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_columns<6>(x, w, scales, y, a, tg.x * 8 + sg * 2, lane);
+}
+
+kernel void nc_w8_pair_8(device const float4* x [[buffer(0)]],
+                         device const char4* w [[buffer(1)]],
+                         device const half* scales [[buffer(2)]],
+                         device float* y [[buffer(3)]],
+                         constant NcBf16Args& a [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_columns<8>(x, w, scales, y, a, tg.x * 8 + sg * 2, lane);
 }
 
 kernel void nc_w8_verify(device const float4* x [[buffer(0)]],
