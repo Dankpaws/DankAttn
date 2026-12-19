@@ -41,6 +41,14 @@ template<size_t N> struct PageBudget {
   void release(size_t lane) { claims[lane] = {}; }
 };
 
+// Avoid a second launch for a short suffix. In particular, a verifier-sized
+// suffix can select different kernels and change an otherwise greedy result.
+inline size_t prefill_slice(size_t remaining, size_t target, size_t tail, size_t maximum) {
+  if (remaining > target && remaining <= maximum && remaining - target <= tail)
+    return remaining;
+  return target;
+}
+
 // Hardware limits affect only automatic serving. A primary that already
 // exceeds the reported allowance keeps the old warning and single-slot path.
 inline uint32_t automatic_lanes(uint64_t budget, uint64_t base, uint64_t per_lane) {

@@ -32,6 +32,15 @@ Memory recommendations reflect the [automatic profiles](docs/install.md). Check 
 
 **Experimental packs:** `nemochonk` (Mistral 5 Nano Preview / NemoChonk 95B-A7B, 96 GB+, port `:8345`) is available via `dankattn pull nemochonk` / `dankattn run nemochonk`. See [NemoChonk architecture, opt-in flags, and benchmarks](nemochonk/ARCHITECTURE_AND_PERF.md) and the [optional OpenCode plugin](integrations/opencode/README.md).
 
+On NemoChonk, `dankattn run nemochonk` sizes the serving pool at startup
+and batches requests as they arrive. Check `lanes_capacity` at `/v1/metrics`.
+The in-memory prefix cache is shared by clients of that process. Use separate
+workers for separate trust domains. Set `DANKATTN_NC_LANES=1` to restore the
+single-slot server. See [memory and scheduling](nemochonk/ARCHITECTURE_AND_PERF.md#concurrent-serving)
+and the [synthetic agent benchmark](bench/nc_concurrent.md). Set
+`DANKATTN_NC_TIMINGS=1` on a test server to include per-token delivery times
+and verification counters in streaming chat usage.
+
 **Legacy packs:** `qwen4-35b-w8`, `inkling2` (Inkling-2-Mini), and `ernie55` (ERNIE-5.5-Flash-Preview) remain available in the CLI and source tree for existing installs, but are no longer routinely tested or updated. See [docs/support.md](docs/support.md#legacy-packs).
 
 ## Benchmarks

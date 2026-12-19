@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- NemoChonk serving selects up to eight lanes based on memory headroom. Concurrent requests can reuse work beyond a cached parent. Admission reserves prompt and verification space as requests progress. Explicit lane settings still take precedence.
+- Added a [streaming benchmark](bench/nc_concurrent.md) for concurrent agents, with optional queue, token and speculative verification timings.
+
 ## v2026.12.17.1
 
 ### NemoChonk Wave 3 performance, precision, and speculative decoding (#92)

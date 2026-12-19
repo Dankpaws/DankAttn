@@ -173,6 +173,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       dankattn::env_i_alias("DANKATTN_NC_DECODE_QUANTA", nullptr, automatic ? 3 : 1), 1, 16);
   unsigned decode_credit = 0;
   const size_t pf_slice = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_PF_SLICE", nullptr, automatic ? 1024 : 256), 64, int(PFM)));
+  const size_t pf_tail = automatic && !std::getenv("DANKATTN_NC_PF_SLICE") ? NC_PAGE_SIZE : 0;
   const uint32_t lane_spec_max_b = uint32_t(std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_LANE_SPEC_MAX_B", nullptr, automatic ? 4 : 2), 0, int(m.spec_lane_limit())));
   const uint32_t depth_limit = uint32_t(std::clamp(
@@ -922,8 +923,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     }
     // Allow a bounded decode burst between long prefill slices. Never delay
     // a short continuation, an exact mount, or a prefill with no ready peers.
+    const size_t pf_limit = prefill_slice(pf_rem, pf_slice, pf_tail, PFM);
     if (pf_lane && did_work && decoding_count && pf_rem != SIZE_MAX &&
-        pf_rem > pf_slice && decode_credit) {
+        pf_rem > pf_limit && decode_credit) {
       --decode_credit;
       continue;
     }
@@ -933,8 +935,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       for (auto& peer : lanes)
         if (peer.occupied && peer.prefilling) ++peer.skipped;
       L.skipped = 0;
-      if (decoding_count && pf_rem > pf_slice) decode_credit = decode_quanta - 1;
-      size_t slice = decoding_count > 0 ? pf_slice : PFM;
+      if (decoding_count && pf_rem != SIZE_MAX && pf_rem > pf_limit) decode_credit = decode_quanta - 1;
+      size_t slice = decoding_count > 0 ? pf_limit : PFM;
       // Single-flight swarm prefix detection: if another waiting/prefilling lane shares
       // a common prefix > L.prompt_off, stop cleanly on that boundary and publish a checkpoint.
       size_t shared_boundary = 0;

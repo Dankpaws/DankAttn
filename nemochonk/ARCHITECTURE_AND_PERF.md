@@ -177,8 +177,8 @@ Lookup uses a fixed depth-3 availability threshold and tracks its own yield
 and time by match-length bucket and proposed span. The CLI reports the
 actual depth histogram, lookup acceptance, prefix selections and replays.
 
-**Experimental batched MTP.** With multiple lanes enabled, set
-`DANKATTN_NC_LANE_SPEC_MAX_B` to at least 2 to batch speculative requests.
+**Experimental batched MTP.** Automatic serving enables batched speculation.
+Set `DANKATTN_NC_LANE_SPEC_MAX_B` below 2 to disable batched drafts.
 This controls how many lanes may draft together. The solo path on lane 0
 has its own policy. Constrained requests do not draft in batches; they ride
 along at width 1 (see below).
@@ -351,10 +351,59 @@ Verified on **Apple M5 Ultra (96 GiB, 64-core GPU, macOS 27.3, `iogpu.wired_limi
 
 Fixture precision gate (`CAP=1048576`, `OVERLAP=1`, vs. FP32 golden): `raw_paris` KL `2.286e-3` (20/20 top-1), `raw_code` KL `3.992e-3` (26/26), `chat_primes` KL `8.459e-3` (24/24), `long_3k` KL `3.790e-2` (99.54% across all 3,072 positions, 8/8 on final scored rows). `prefixcheck` (`keep=1..4` banks + `keep=5..15` compact GDP tape, serial & `OVERLAP=1`) and `resumecheck` (10/10) passed bit-exact. Prompt resume (`check_resume.py`, `DANKATTN_NC_RESUME=1`): 8,192-token follow-up prefill **111 ms** vs. 1,710 ms cold; 8,467-token follow-up **14 ms** vs. 1,808 ms cold.
 
+### Concurrent serving
+
+Without a lane override, `serve` budgets up to eight lanes from the lower of
+86.5 GiB and the GPU wired allowance (Metal's recommended working set if the
+override is unset). Model weights, scratch, the requested primary context,
+vision allowance and recurrent state come first. A 256 MiB cushion enters
+the lane count. A pack that already exceeds the allowance retains the old
+single-slot warning. The engine never edits the system limit. CLI numerical
+checks and throughput modes retain their explicit lane configuration.
+
+The engine allocates Metal buffers once. A request takes physical KV pages
+as it advances. Every lane has the same logical context limit. The scheduler
+charges each full prompt, including queued prefill slices, plus enough output
+space for the next verification or forced span. Shared pages count against
+each reader's grant. This can delay a very large group even if all readers
+ultimately share a prefix. No decision depends on a future cache hit.
+
+Before admission and at each growth boundary, the scheduler tries to finish
+the request needing the fewest additional pages. If it fits, the simulation
+returns its pages and tests the next request. A failed test leaves the
+previous grants intact. New requests wait in order under memory pressure.
+A running request can wait at a page boundary with its state intact. This
+assumes clients eventually send required grammar masks or cancel. Images
+require lane zero. Cancelling or finishing returns a lane's grant.
+
+Decode work alternates with prefill slices. After four missed slices an
+unrelated prefill gets priority over shorter arrivals. Work toward a shared
+fork also advances its waiters. Before doing local work, a waiting request can
+switch from a warm ancestor to a newer matching checkpoint. Exact hits need
+saved logits. A speculative reader privately copies pages starting with the
+first uncommitted draft row, even if the target ends on a full page. A failed
+copy releases its temporary pins and falls back to cold prefill. Cache state
+lasts only for the worker lifetime. Use a single trust domain per worker.
+
+The server reports the allocated lane count at `/v1/metrics`. For test
+servers only, `DANKATTN_NC_TIMINGS=1` adds per-token timings to single-choice
+chat usage. The server retains one timestamp per committed token for the
+request and sends the intervals at completion. Resumed and multiple-choice
+requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
+
 ### Environment variables and opt-in flags
 
 | Variable | Default | Mode | Behavior |
 | --- | --- | --- | --- |
+| `DANKATTN_NC_LANES` | Automatic for serving | `1..16` | Explicit lane count subject to the engine budget. `1` selects the single-slot path. |
+| `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
+| `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Recurrent checkpoint target, reduced if necessary. |
+| `DANKATTN_NC_BRANCH_CACHE` | Automatic `1`, explicit lanes `0` | Paged | Save forkable speculative boundaries for shared and late prompts. |
+| `DANKATTN_NC_PF_SLICE` | Automatic `1024`, explicit lanes `256` | Paged | Prefill target during contention. Automatic serving can finish up to 256 extra tokens in the same slice. An explicit slice is a hard limit. |
+| `DANKATTN_NC_DECODE_QUANTA` | Automatic `3`, explicit lanes `1` | Paged | Decode iterations between long prefill slices. |
+| `DANKATTN_NC_LANE_SPEC_MAX_B` | Automatic `4`, explicit lanes `2` | Paged | Upper bound on lanes drafting together. |
+| `DANKATTN_NC_LANE_ADAPTIVE` | Automatic `1`, explicit lanes `0` | Paged | Use readiness and cost to select batched speculation. |
+| `DANKATTN_NC_TIMINGS` | `0` | HTTP, opt-in | Detailed timing and proposal counts for the benchmark. |
 | `DANKATTN_NC_OVERLAP` | `0` | Opt-in (`1`) | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
 | `DANKATTN_NC_PREFIX` | `1` | Default-on (`0` disables) | GDP prefix banks (`keep=1..4`) + compact update tape (`keep=5..15`) for partial-commit rollback. |
 | `DANKATTN_NC_MTP_LMHEAD` | `32k` launcher, `0` engine | Configurable | Draft shortlist or full vocabulary (`0`). |
@@ -371,7 +420,7 @@ Fixture precision gate (`CAP=1048576`, `OVERLAP=1`, vs. FP32 golden): `raw_paris
 | `DANKATTN_MTP_DEPTH` | unset | Optional (`1..4`) | Fix MTP draft depth; overrides both `DANKATTN_NC_ADAPTIVE` and `DANKATTN_NC_FOURTH_MARGIN`. |
 | `NEMOCHONK_CAP` / `DANKATTN_CAP` | `1048576` | Server/CLI | Context capacity (affects KV and checkpoint memory budget). |
 
-### Prompt reuse (experimental)
+### Single-slot prompt reuse (experimental)
 
 Set `DANKATTN_NC_RESUME=1` on the worker to retain multiple text-prompt
 checkpoints in memory along the active conversation lineage (`3` boundaries by

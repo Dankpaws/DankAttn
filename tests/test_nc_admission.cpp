@@ -10,6 +10,13 @@ int main() {
   assert(automatic_lanes(4096*MiB, 3584*MiB, 64*MiB) == 5);
   assert(automatic_lanes(8192*MiB, 3584*MiB, 64*MiB) == 8);
 
+  assert(prefill_slice(1030, 1024, 256, 4096) == 1030);
+  assert(prefill_slice(1280, 1024, 256, 4096) == 1280);
+  assert(prefill_slice(1281, 1024, 256, 4096) == 1024);
+  assert(prefill_slice(1030, 1024, 0, 4096) == 1024);
+  assert(prefill_slice(1030, 1024, 256, 1024) == 1024);
+  assert(prefill_slice(SIZE_MAX, 1024, 256, 4096) == 1024);
+
   // Same-tick cold prompts cannot both claim the last pages. Cancellation
   // immediately returns the grant, even if no prefill slice ran.
   PageBudget<3> b{10};
