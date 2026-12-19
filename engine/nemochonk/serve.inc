@@ -151,6 +151,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   using namespace dankattn;
   using Clock = std::chrono::steady_clock;
   const uint32_t nlanes = m.lane_count();
+  const bool branch_cache = nc_opt_in("DANKATTN_NC_BRANCH_CACHE");
   const size_t pf_slice = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_PF_SLICE", nullptr, 256), 64, int(PFM)));
   const uint32_t lane_spec_max_b = uint32_t(std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_LANE_SPEC_MAX_B", nullptr, 2), 0, int(m.spec_lane_limit())));
@@ -872,16 +873,28 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (shared_boundary && shared_boundary - L.prompt_off < slice)
           slice = shared_boundary - L.prompt_off;
       }
+      // A late sibling cannot use a full prompt checkpoint if its tail differs.
+      // Keep one natural chunk boundary near the end of a large cold suffix.
+      const size_t end = L.prompt_off + slice;
+      const size_t total = L.q->ids.size();
+      const bool late = !shared_boundary && total - L.reused >= 16384 &&
+                        end < total && total - end <= slice;
+      const bool publish = branch_cache && L.q->imgs.empty() &&
+                           (late || (end == shared_boundary && end < total));
       m.set_active_lane(L.lane);
       restore(L);
-      auto res = L.dec->feed_slice(Rows(L.q->ids).subspan(L.prompt_off), slice, &L.q->cancel);
+      Rows suffix = Rows(L.q->ids).subspan(L.prompt_off);
+      // Normal MTP prefill consumes the next token as a shifted label.
+      // Finish this chunk independently so either sibling can supply it.
+      if (publish && L.dec->speculate) suffix = suffix.first(slice);
+      auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel);
       L.prompt_off += res.consumed;
       if (L.q->cancel) {
         finish_lane(L);
       } else {
-        if (L.q->imgs.empty() && L.prompt_off >= 128 && L.prompt_off == shared_boundary &&
+        if (L.q->imgs.empty() && L.prompt_off >= 128 && (L.prompt_off == shared_boundary || (publish && L.prompt_off == end)) &&
             L.prompt_off < L.q->ids.size()) {
-          // Publish a zero-copy Radix checkpoint at the shared prefix boundary (preserving MTP!).
+          snapshot(L);
           const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
           m.save_prompt(Rows(L.q->ids).first(L.prompt_off), save_pnd, L.dec->speculate, false);
         }
