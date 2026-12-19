@@ -70,7 +70,7 @@ run_step "serve packet fixture" "$PY" tests/served_exact.py --fixture
 if [ -n "${INKLING_REPLAY_PACK:-}" ]; then
   run_step "Inkling SSE replay" "$PY" tests/inkling_replay.py "$INKLING_REPLAY_PACK"
 fi
-for t in tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_qwen4_chat.py \
+for t in tests/test_nc_concurrent_bench.py tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_qwen4_chat.py \
          tests/test_qwen4_grammar.py \
          tests/test_qwen4_tools.py \
          tests/test_tool_validity_harness.py \
@@ -100,7 +100,7 @@ run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py t
 run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
 run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
 
-for t in tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
+for t in tests/test_nc_admission.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
   run_step "$t" check_cpp "$t"
 done
 
