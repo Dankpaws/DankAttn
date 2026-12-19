@@ -341,7 +341,7 @@ struct Model::Impl {
   uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
   const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
-  const bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
+  bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
   // Each Joined dispatch waits for every preceding dispatch. Independent
   // dispatches share the last barrier and may run in either order.
   enum Order { Joined, Independent };
@@ -373,7 +373,7 @@ struct Model::Impl {
     if (capacity < bytes) mtl::die(("scratch overflow " + string(scratch_names[key.index])).c_str());
     return b;
   }
-  const unsigned pair_mask = dankattn::env_u_alias("DANKATTN_NC_W8_PAIR_MASK",nullptr,0);
+  unsigned pair_mask = dankattn::env_u_alias("DANKATTN_NC_W8_PAIR_MASK",nullptr,0);
   bool batch_decode = false;
   void begin(uint32_t rows) {
     batch_decode = false;
@@ -1909,6 +1909,12 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   if (req_lanes > 1 && total + per_lane_gdp <= budget) {
     if (banks < side_banks) mtl::die("deep speculation requires GDP prefixes");
     paged_mode = true;
+    // Select established W8 dispatches once, after validating the layout.
+    // Explicit lane profiles, single-slot serving and CLI checks stay unchanged.
+    if (automatic && gdp_bits == pack::W8) {
+      if (!std::getenv("DANKATTN_NC_OVERLAP")) overlap_enabled = true;
+      if (!std::getenv("DANKATTN_NC_W8_PAIR_MASK")) pair_mask = 92; // 2, 3, 4 or 6 rows
+    }
     while (num_lanes < req_lanes && total + per_lane_gdp <= budget) {
       total += per_lane_gdp;
       total_gdp_banks += side_banks;

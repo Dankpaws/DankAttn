@@ -923,7 +923,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     }
     // Allow a bounded decode burst between long prefill slices. Never delay
     // a short continuation, an exact mount, or a prefill with no ready peers.
-    const size_t pf_limit = prefill_slice(pf_rem, pf_slice, pf_tail, PFM);
+    const size_t consumed = pf_lane ? pf_lane->prompt_off - pf_lane->reused : 0;
+    const size_t pf_limit = prefill_slice(pf_rem, pf_slice, pf_tail, PFM, consumed);
     if (pf_lane && did_work && decoding_count && pf_rem != SIZE_MAX &&
         pf_rem > pf_limit && decode_credit) {
       --decode_credit;

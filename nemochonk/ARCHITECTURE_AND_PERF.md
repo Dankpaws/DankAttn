@@ -101,7 +101,7 @@ and roleplay but lost 3.7% on reasoning. Adaptive mode remains opt-in.
 ## Experimental shortcut overlap
 
 Set `DANKATTN_NC_OVERLAP=1` before launch to overlap the routed MoE branch
-with both GDP and DSA mixers on Metal 4. The default is serial. During decode
+with both GDP and DSA mixers on Metal 4. Automatic multi-lane W8 GDP serving enables overlap. Other configurations default to serial. During decode
 and target verification (1–16 rows), all 28 MoE blocks (20 GDP + 8 DSA) overlap
 their routed branch with mixer work; GDP blocks follow the schedule below.
 During prefill, the same flag groups independent GDP projections, sparse Q/K/V
@@ -399,12 +399,13 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
 | `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Recurrent checkpoint target, reduced if necessary. |
 | `DANKATTN_NC_BRANCH_CACHE` | Automatic `1`, explicit lanes `0` | Paged | Save forkable speculative boundaries for shared and late prompts. |
-| `DANKATTN_NC_PF_SLICE` | Automatic `1024`, explicit lanes `256` | Paged | Prefill target during contention. Automatic serving can finish up to 256 extra tokens in the same slice. An explicit slice is a hard limit. |
+| `DANKATTN_NC_PF_SLICE` | Automatic `1024`, explicit lanes `256` | Paged | Prefill target during contention. Automatic serving can finish up to 256 extra tokens in the same slice within a solo prefill chunk. An explicit slice is a hard limit. |
 | `DANKATTN_NC_DECODE_QUANTA` | Automatic `3`, explicit lanes `1` | Paged | Decode iterations between long prefill slices. |
 | `DANKATTN_NC_LANE_SPEC_MAX_B` | Automatic `4`, explicit lanes `2` | Paged | Upper bound on lanes drafting together. |
 | `DANKATTN_NC_LANE_ADAPTIVE` | Automatic `1`, explicit lanes `0` | Paged | Use readiness and cost to select batched speculation. |
 | `DANKATTN_NC_TIMINGS` | `0` | HTTP, opt-in | Detailed timing and proposal counts for the benchmark. |
-| `DANKATTN_NC_OVERLAP` | `0` | Opt-in (`1`) | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
+| `DANKATTN_NC_W8_PAIR_MASK` | Automatic W8 GDP `92`, otherwise `0` | Paged | Pair output columns for batched W8 matrix row counts selected by the bit mask (92 selects 2, 3, 4 and 6). |
+| `DANKATTN_NC_OVERLAP` | Automatic paged W8 GDP `1`, otherwise `0` | `0`, `1` | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
 | `DANKATTN_NC_PREFIX` | `1` | Default-on (`0` disables) | GDP prefix banks (`keep=1..4`) + compact update tape (`keep=5..15`) for partial-commit rollback. |
 | `DANKATTN_NC_MTP_LMHEAD` | `32k` launcher, `0` engine | Configurable | Draft shortlist or full vocabulary (`0`). |
 | `DANKATTN_NC_FOURTH_MARGIN` | `0` | Opt-in (positive) | GPU confidence margin threshold for attempting a 4th MTP draft. |
