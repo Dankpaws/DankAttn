@@ -890,6 +890,40 @@ kernel void nc_idx_scores_four_lanes(NC_IDX_LANES_BUFFERS, uint2 g [[threadgroup
   }
 }
 
+// Adjacent verification rows on the same lane read the same keys.
+// Keep the two causal limits separate, including at the dense/sparse boundary.
+kernel void nc_idx_scores_pair_lanes(NC_IDX_LANES_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
+                                      ushort t [[thread_index_in_threadgroup]]) {
+  const uint b = g.y * 2;
+  const uint first = g.x * 32 + (t / 32) * 4, lane = t % 32;
+  const uint last = a.lanes[b + 1].pos;
+  if (last < 2048 || first > last) return;
+  const uint phys = nc_phys(pt + size_t(a.lanes[b].lane_id) * NC_MAX_PAGES, first);
+  float4 query[8];
+  float weight[8];
+  #pragma unroll
+  for (uint h = 0; h < 8; ++h) {
+    query[h] = nc_expand(q[(b * 4 + h) * 32 + lane]);
+    weight[h] = nc_idx_weight(wi[b * 4 + h], qs[b * 4 + h]);
+  }
+  #pragma unroll
+  for (uint j = 0; j < 4; ++j) {
+    if (first + j > last) break;
+    const float4 key = nc_expand(k[size_t(phys + j) * 32 + lane]);
+    const float scale = ks[phys + j];
+    #pragma unroll
+    for (uint r = 0; r < 2; ++r) {
+      const uint pos = a.lanes[b + r].pos;
+      if (pos < 2048 || first + j > pos) continue;
+      float score = 0;
+      #pragma unroll
+      for (uint h = 4*r; h < 4*r + 4; ++h)
+        score = nc_idx_accumulate(score, query[h], key, scale, weight[h]);
+      if (!lane) scratch[size_t(b + r) * a.stride + first + j] = nc_idx_bits(score);
+    }
+  }
+}
+
 kernel void nc_idx_hist_lanes(NC_IDX_LANES_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
                               ushort t [[thread_index_in_threadgroup]]) {
   if (g.y >= a.B) return;
