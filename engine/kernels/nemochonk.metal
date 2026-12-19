@@ -793,6 +793,19 @@ static inline bfloat nc_mtp_quant(float normalized) {
   return nc_quant_value(float(bfloat(normalized)), scale, code);
 }
 
+// Each deeper proposal consumes the preceding normalized hidden row and token.
+kernel void nc_mtp_chain(device const float* src [[buffer(0)]],
+                         device const uint* tokens [[buffer(1)]],
+                         device float* dst [[buffer(2)]],
+                         device uint* ids [[buffer(3)]],
+                         constant uint2* from [[buffer(4)]],
+                         uint row [[threadgroup_position_in_grid]],
+                         ushort tid [[thread_index_in_threadgroup]]) {
+  if (!tid) ids[row] = tokens[from[row].y];
+  for (uint d = tid; d < 3072; d += 256)
+    dst[row * 3072 + d] = src[from[row].x * 3072 + d];
+}
+
 kernel void nc_mtp_concat_norm_mxfp8(device const bfloat* table [[buffer(0)]],
                                      device const float* h [[buffer(1)]],
                                      device const bfloat* norm_e [[buffer(2)]],

@@ -190,14 +190,24 @@ a GDP state bank for every possible prefix. Extra banks for side lanes
 count against the wired budget and can reduce available lanes or pages.
 Depths above 1 require prefix banks on the primary lane.
 
-`DANKATTN_NC_LANE_ADAPTIVE=1` starts each lane at depth 1. The worker
-times four anchor-only target passes per batch size and context bucket.
-Every eight speculative rounds it compares each lane's committed tokens
-per millisecond with that baseline. Productive lanes can increase depth.
-Unproductive lanes can switch to plain decoding while sharing the target
-pass with their siblings. After a lane stops maintaining draft KV it
-stays on plain decoding for the rest of the request. A subsequent request
-that restores a target-only checkpoint also lacks draft KV.
+`DANKATTN_NC_LANE_ADAPTIVE=1` starts at one proposal per eligible lane
+and resets on batch size changes. It requires `DANKATTN_NC_LANE_SPEC_MAX_B`
+of at least two. The adaptive worker uses one plain pass for sampled
+batches above three, greedy batches above four or batches above the
+configured limit. It can replay up to 128 deferred hidden rows to resume
+speculation when the batch shrinks. A target-only checkpoint lacks draft KV.
+
+The controller initializes plain-pass cost from Prime v2 Studio timings
+and updates it from observed passes by batch size and context. Every 12
+rounds, a lane can try a deeper proposal if it accepted all drafts at
+least ten times and beat plain decode cost per token by over 10%.
+Deeper proposals must beat the previous depth. Slow low-acceptance lanes
+can retry after 48 plain steps. Drafts at successive depths share one GPU
+submission. Only committed labels advance the persistent draft cursor.
+
+The paged cache keeps shared ancestors while slots remain. Under pressure
+it protects active references and prefers to retain branch points.
+Physical page reuse can still invalidate unpinned checkpoints.
 
 To exercise each commit length deterministically, set
 `DANKATTN_NC_CHECK_PREFIXES=1` for `lanespeccheck 3 4095 12` with

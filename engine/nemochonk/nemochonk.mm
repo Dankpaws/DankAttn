@@ -308,7 +308,7 @@ struct Model::Impl {
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_scores_multi) X(moe_router_scores_five) \
   X(moe_router_top10) X(moe_router_top10_plan) \
   X(moe_router_top10_single) \
-  X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
+  X(mtp_chain) X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_prefill) \
@@ -2574,127 +2574,96 @@ void Model::capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count)
   memcpy(L.pending_hidden.data(), h, size_t(count) * D * sizeof(float));
 }
 
-Tokens Model::draft_lanes_k1(std::span<const uint32_t> lane_ids, const std::vector<Tokens>& shifted) {
-  if (!has_mtp || lane_ids.empty() || lane_ids.size() > impl->spec_lanes || shifted.size() != lane_ids.size())
-    mtl::die("invalid draft_lanes_k1");
-  impl->sync_active_to_lane();
-  const uint32_t B = uint32_t(lane_ids.size());
-  uint32_t total_M = 0;
-  uint32_t last_row[MAXM]{};
-  for (uint32_t i = 0; i < B; ++i) {
-    const uint32_t l = lane_ids[i];
-    if (l >= impl->spec_lanes) mtl::die("draft_lanes_k1 lane exceeds spec_lanes");
-    const uint32_t cnt = uint32_t(shifted[i].size());
-    if (!cnt || cnt != impl->lanes[l].pending_count || total_M + cnt > MAXM)
-      mtl::die("draft_lanes_k1 pending mismatch");
-    total_M += cnt;
-    last_row[i] = total_M - 1;
+// Submit all proposal depths together. Only shifted target rows advance the
+// persistent draft cursor. Speculative KV beyond it is overwritten on reentry.
+Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anchors, Rows widths) {
+  const size_t B = ids.size();
+  if (!has_mtp || !B || B != widths.size() || B != anchors.size() || B != shifted.size() || B > MAXM)
+    mtl::die("invalid draft layout");
+  auto& p = *impl;
+  p.sync_active_to_lane();
+  Tokens packed;
+  uint32_t offsets[MAXM]{}, last_row[MAXM]{}, max_width = 1;
+  for (size_t i = 0; i < B; ++i) {
+    if (!widths[i] || widths[i] > 5 || packed.size() + widths[i] > MAXM)
+      mtl::die("invalid draft width");
+    offsets[i] = uint32_t(packed.size());
+    packed.resize(packed.size() + widths[i]);
+    packed[offsets[i]] = anchors[i];
+    if (widths[i] == 1) continue;
+    if (ids[i] >= p.spec_lanes) mtl::die("invalid draft lane");
+    auto& L = p.lanes[ids[i]];
+    if (shifted[i].empty() || shifted[i].size() != L.pending_count ||
+        L.mtp_pos + shifted[i].size() + widths[i]-2 > L.cap)
+      mtl::die("draft pending mismatch");
+    p.ensure_lane_pages(ids[i], L.mtp_pos + L.pending_count + widths[i]-2);
+    max_width = std::max(max_width, widths[i]);
   }
+  if (max_width == 1) return packed;
   @autoreleasepool {
-    auto& p = *impl;
-    auto id_buf = p.tmp("ids");
-    auto hid_buf = p.tmp("hidden");
-    auto* id_dst = static_cast<uint32_t*>(id_buf.contents);
-    auto* hid_dst = static_cast<float*>(hid_buf.contents);
-    NcDsaLanesArgs da{};
-    da.B = total_M;
-    da.fp8 = MTP_FP8_KV;
-    uint32_t max_keys = 0;
-    bool any_select = false;
-    uint32_t r = 0;
-    for (uint32_t i = 0; i < B; ++i) {
-      const auto& L = p.lanes[lane_ids[i]];
-      const uint32_t cnt = uint32_t(shifted[i].size());
-      p.ensure_lane_pages(lane_ids[i], L.mtp_pos + cnt);
-      memcpy(id_dst + r, shifted[i].data(), cnt * sizeof(uint32_t));
-      memcpy(hid_dst + size_t(r) * D, L.pending_hidden.data(), size_t(cnt) * D * sizeof(float));
-      for (uint32_t j = 0; j < cnt; ++j) {
-        const uint32_t pos_j = L.mtp_pos + j;
-        if (pos_j >= L.cap) mtl::die("draft_lanes_k1 mtp_pos overflow");
-        da.lanes[r + j] = {pos_j, lane_ids[i]};
-        if (pos_j + 1 > max_keys) max_keys = pos_j + 1;
-        if (pos_j + 1 > INDEX_TOPK) any_select = true;
-      }
-      r += cnt;
-    }
-    if (any_select) {
-      da.width = max_keys;
-      da.parts = max_keys > 4096 ? 32 : 4;
-      da.stride = score_stride(da.width, da.parts);
-    }
-    p.begin(total_M);
+    auto id_buf = p.tmp("ids"), hid_buf = p.tmp("hidden");
+    auto tok_buf = p.tmp("draft_tokens", MAXM * sizeof(uint32_t));
     auto concat = p.tmp("frag", Impl::max_elems * 2);
     auto table = p.raw("embed.weight", size_t(VOCAB) * D);
     auto out = p.tmp("draft_hidden"), x = p.tmp("mtp_x"), rr = p.tmp("mtp_r"), z = p.tmp("update");
     auto input = p.tmp("x"), shortcut = p.tmp("shortcut");
     auto mx = p.tmp("wide_frag", PFM * D * 2);
-    p.run(Impl::nc_mtp_concat_norm_mxfp8, grid(2, total_M), 256,
-          {table, hid_buf, p.raw("mtp.norm_e", D), p.raw("mtp.norm_h", D), concat, id_buf});
-    p.mm("mtp.linear", 80, D, 2 * D, concat, x, true);
-    p.run(Impl::nc_mtp_attn_norm, grid(total_M), 256, {x, p.raw("mtp.attn_norm", D), input, mx});
-    p.attention_lanes("mtp.", input, z, p.slot.draft, mx, {}, da, any_select, max_keys);
-    p.run(Impl::nc_mtp_short_norm, grid(total_M), 256, {x, p.raw("mtp.short_norm", D), shortcut});
-    p.run(Impl::nc_mtp_ffn_norm, grid(total_M), 256, {x, p.raw("mtp.ffn_norm", D), z, rr, mx});
-    auto [routed, shared] = p.moe("mtp.moe.", shortcut, nil, nil, mx);
-    p.run(Impl::nc_mtp_out_norm, grid(total_M), 256, {rr, p.raw("mtp.out_norm", D), routed, shared, out});
-    auto tok_buf = p.tmp("draft_tokens", MAXM * sizeof(uint32_t));
-    for (uint32_t i = 0; i < B; ++i)
-      p.nc_argmax_vocab(Raw{tok_buf, i * sizeof(uint32_t), sizeof(uint32_t)}, nullptr, last_row[i]);
+    for (uint32_t depth = 1; depth < max_width; ++depth) {
+      std::array<std::array<uint32_t, 2>, MAXM> from{};
+      NcDsaLanesArgs da{};
+      da.fp8 = MTP_FP8_KV;
+      uint32_t total_M = 0, max_keys = 0;
+      for (size_t i = 0; i < B; ++i) {
+        if (widths[i] <= depth) continue;
+        const auto& L = p.lanes[ids[i]];
+        const auto cnt = depth == 1 ? L.pending_count : 1u;
+        if (total_M + cnt > MAXM) mtl::die("draft row overflow");
+        if (depth == 1) {
+          memcpy(static_cast<uint32_t*>(id_buf.contents) + total_M, shifted[i].data(), cnt * sizeof(uint32_t));
+          memcpy(static_cast<float*>(hid_buf.contents) + total_M * D, L.pending_hidden.data(), cnt * D * sizeof(float));
+        } else {
+          from[total_M] = {last_row[i], offsets[i]+depth-1};
+        }
+        const auto pos = depth == 1 ? L.mtp_pos : L.mtp_pos + L.pending_count + depth-2;
+        for (uint32_t j = 0; j < cnt; ++j) da.lanes[total_M++] = {pos+j, ids[i]};
+        last_row[i] = total_M-1;
+        max_keys = std::max(max_keys, pos+cnt);
+      }
+      da.B = total_M;
+      const bool any_select = max_keys > INDEX_TOPK;
+      if (any_select) {
+        da.width = max_keys;
+        da.parts = max_keys > 4096 ? 32 : 4;
+        da.stride = score_stride(da.width, da.parts);
+      }
+      if (depth == 1) p.begin(total_M);
+      else {
+        p.M = total_M;
+        p.run(Impl::nc_mtp_chain, grid(total_M), 256, {out, tok_buf, hid_buf, id_buf}, from, 4);
+      }
+      p.run(Impl::nc_mtp_concat_norm_mxfp8, grid(2, total_M), 256,
+            {table, hid_buf, p.raw("mtp.norm_e", D), p.raw("mtp.norm_h", D), concat, id_buf});
+      p.mm("mtp.linear", 80, D, 2 * D, concat, x, true);
+      p.run(Impl::nc_mtp_attn_norm, grid(total_M), 256, {x, p.raw("mtp.attn_norm", D), input, mx});
+      p.attention_lanes("mtp.", input, z, p.slot.draft, mx, {}, da, any_select, max_keys);
+      p.run(Impl::nc_mtp_short_norm, grid(total_M), 256, {x, p.raw("mtp.short_norm", D), shortcut});
+      p.run(Impl::nc_mtp_ffn_norm, grid(total_M), 256, {x, p.raw("mtp.ffn_norm", D), z, rr, mx});
+      auto [routed, shared] = p.moe("mtp.moe.", shortcut, nil, nil, mx);
+      p.run(Impl::nc_mtp_out_norm, grid(total_M), 256, {rr, p.raw("mtp.out_norm", D), routed, shared, out});
+      for (size_t i = 0; i < B; ++i)
+        if (widths[i] > depth)
+          p.nc_argmax_vocab(Raw{tok_buf, (offsets[i]+depth)*sizeof(uint32_t), sizeof(uint32_t)}, nullptr, last_row[i]);
+    }
     p.end();
-    for (uint32_t i = 0; i < B; ++i) {
-      auto& L = p.lanes[lane_ids[i]];
-      L.mtp_pos += uint32_t(shifted[i].size());
+    const auto* tokens = static_cast<const uint32_t*>(tok_buf.contents);
+    for (size_t i = 0; i < B; ++i) {
+      if (widths[i] == 1) continue;
+      std::copy_n(tokens + offsets[i]+1, widths[i]-1, packed.begin()+offsets[i]+1);
+      auto& L = p.lanes[ids[i]];
+      L.mtp_pos += L.pending_count;
       L.pending_count = 0;
     }
     p.load_active_from_lane(p.active_lane);
-    const auto* first = static_cast<const uint32_t*>(tok_buf.contents);
-    return Tokens(first, first + B);
-  }
-}
-
-// Chain normalized draft hidden rows only for lanes requesting another proposal.
-// The draft KV cursor survives only through the shifted target labels.
-Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anchors, Rows widths) {
-  const size_t B = ids.size();
-  if (B != widths.size() || B != anchors.size() || B != shifted.size() || B > MAXM)
-    mtl::die("invalid draft layout");
-  Tokens offsets, packed, active, index;
-  std::vector<Tokens> labels;
-  for (size_t i = 0; i < B; ++i) {
-    if (!widths[i] || widths[i] > 5 || packed.size() + widths[i] > MAXM)
-      mtl::die("invalid draft width");
-    offsets.push_back(uint32_t(packed.size()));
-    packed.resize(packed.size() + widths[i]);
-    packed[offsets[i]] = anchors[i];
-    if (widths[i] > 1) {
-      active.push_back(ids[i]);
-      index.push_back(uint32_t(i));
-      labels.push_back(shifted[i]);
-    }
-  }
-  for (uint32_t depth = 1; !active.empty(); ++depth) {
-    auto drafts = draft_lanes_k1(active, labels);
-    const auto* h = static_cast<const float*>(impl->tmp("draft_hidden").contents);
-    uint32_t row = 0, next = 0;
-    for (size_t j = 0; j < active.size(); ++j) {
-      const auto i = index[j];
-      packed[offsets[i]+depth] = drafts[j];
-      row += uint32_t(labels[j].size());
-      auto& l = impl->lanes[active[j]];
-      if (depth + 1 < widths[i]) {
-        l.pending_count = 1;
-        l.pending_hidden.assign(h + (row-1)*D, h + row*D);
-        active[next] = active[j];
-        index[next] = i;
-        labels[next++] = Tokens{drafts[j]};
-      } else {
-        l.mtp_pos -= depth - 1;
-      }
-    }
-    active.resize(next);
-    labels.resize(next);
-    index.resize(next);
-    impl->load_active_from_lane(impl->active_lane);
   }
   return packed;
 }
