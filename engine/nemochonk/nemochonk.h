@@ -76,6 +76,8 @@ struct Model {
   Rows step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy = false);
   // Batched speculation. Widths include the anchor and must sum to at most MAXM.
   uint32_t spec_lane_limit() const;
+  void defer_lane_hidden(uint32_t lane, uint32_t row);
+  void compact_lane_hidden(Rows history, uint32_t pending);
   void restore_lane_hidden(uint32_t count);
   bool has_lane_hidden(uint32_t lane, uint32_t count) const;
   void capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count);

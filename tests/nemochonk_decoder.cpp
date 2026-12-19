@@ -553,9 +553,16 @@ static void test_prefix() {
 }
 
 static void test_lane_policy() {
+  LaneCosts cost;
+  cost.observe(3, 0, 100);
+  assert(cost.baseline(3, 0)>11.4 && cost.baseline(3, 65536)==11.9);
+  assert(!LanePolicy::batch_allowed(4,4,false));
+  assert(LanePolicy::batch_allowed(3,3,false));
+  assert(!LanePolicy::batch_allowed(3,2,true));
+  assert(LanePolicy::batch_allowed(4,4,true));
   LanePolicy fast, slow;
   for (unsigned depth = 1; depth <= 4; ++depth) {
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 12; ++i) {
       fast.observe(depth, depth + 1, 14, 10, 4);
       slow.observe(1, 1, 14, 10, 4);
     }
@@ -563,10 +570,15 @@ static void test_lane_policy() {
     assert(slow.depth == 0);
   }
   // Even a high acceptance rate must pay for the additional verification.
-  for (int i = 0; i < 8; ++i) fast.observe(4, 5, 60, 10, 4);
-  assert(fast.depth == 3);
-  for (int i = 0; i < 8; ++i) fast.observe(3, 4, 15, 10, 3);
-  assert(fast.depth == 3);
+  for (int i = 0; i < 12; ++i) fast.observe(4, 5, 60, 10, 4);
+  for (int i = 0; i < 12; ++i) fast.observe(3, 4, 15, 10, 3);
+  for (int i=0; i<47; ++i) slow.plain_step();
+  assert(!slow.depth);
+  slow.plain_step();
+  assert(slow.depth==1);
+  assert(fast.depth==3);
+  fast.resize(2);
+  assert(fast.depth==1 && !fast.samples);
 }
 
 static void test_policy() {

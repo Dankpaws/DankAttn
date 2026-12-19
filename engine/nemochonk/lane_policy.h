@@ -3,23 +3,65 @@
 #include <cstdint>
 
 namespace nemochonk {
-// Measure elapsed cost for the entire batch, and useful tokens per lane.
-// A lane that abandons draft KV must stay on AR until its next admission.
+// Measured milliseconds per target pass, indexed by ready lanes and context.
+// Seed the estimate from the Prime v2 screen, then learn from actual AR work.
+struct LaneCosts {
+  static constexpr double prior[4][4] = {
+    {8, 9, 9, 10}, {10.7, 11.1, 11.7, 12.9},
+    {11.4, 11.9, 13.7, 14}, {13, 13.7, 15.7, 16.5}
+  };
+  double measured[4][4]{};
+  static unsigned bucket(uint32_t pos) { return std::min(3u, pos / 65536u); }
+  double baseline(unsigned b, uint32_t pos) const {
+    const auto i = std::min(b, 4u)-1, j = bucket(pos);
+    return measured[i][j] ? measured[i][j] : prior[i][j];
+  }
+  void observe(unsigned b, uint32_t pos, double ms) {
+    if (!b || b > 4 || ms <= 0) return;
+    const auto old = baseline(b, pos);
+    measured[b-1][bucket(pos)] = old + 0.125*(std::clamp(ms, old*0.5, old*2)-old);
+  }
+};
+
 struct LanePolicy {
-  uint32_t depth = 1, samples = 0, tokens = 0, full = 0;
-  double elapsed = 0;
-  void observe(uint32_t tried, uint32_t kept, double ms, double baseline, uint32_t limit) {
-    if (!depth || !tried || baseline <= 0) return;
+  unsigned depth = 1, samples = 0, tokens = 0, full = 0, batch = 0, cooldown = 0;
+  double elapsed = 0, previous[5]{};
+  static bool batch_allowed(unsigned ready, unsigned limit, bool greedy) {
+    return ready && ready <= limit && ready <= (greedy ? 4u : 3u);
+  }
+  void clear_window() { samples = tokens = full = 0; elapsed = 0; }
+  void resize(unsigned b) {
+    if (batch == b) return;
+    batch = b;
+    clear_window();
+    depth = 1;
+    cooldown = 0;
+    std::fill_n(previous, 5, 0.);
+  }
+  void plain_step() {
+    if (cooldown && !--cooldown) depth = 1;
+  }
+  void observe(unsigned tried, unsigned kept, double ms, double baseline, unsigned limit) {
+    if (!depth || tried != depth || ms <= 0 || baseline <= 0) return;
     elapsed += ms;
     tokens += kept;
-    full += kept == tried + 1;
-    if (++samples < 8) return;
-    const double gain = tokens * baseline / elapsed;
-    if (gain < 0.97) --depth;
-    else if (gain > 1.05 && full >= 4 && depth < limit) ++depth;
-    else if (full <= 1 && depth > 1) --depth;
-    elapsed = 0;
-    samples = tokens = full = 0;
+    full += kept == tried+1;
+    if (++samples < 12) return;
+    const double per_token = elapsed/tokens;
+    // A probe must beat its previous depth, not just beat AR.
+    if (depth > 1 && (per_token >= previous[depth-1]*0.99 || per_token > baseline)) {
+      --depth;
+      cooldown = 48;
+    } else if (depth == 1 && per_token > baseline*1.10 && full <= 5) {
+      depth = 0;
+      cooldown = 48;
+    } else if (cooldown) {
+      cooldown = cooldown > samples ? cooldown-samples : 0;
+    } else if (depth < limit && full >= 10 && per_token < baseline*0.9) {
+      previous[depth] = per_token;
+      ++depth;
+    }
+    clear_window();
   }
 };
 }
