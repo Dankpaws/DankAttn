@@ -20,7 +20,6 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   auto bad = proto::bad_token_ids(q, VOCAB);
   if (!bad.empty()) return error(bad);
   if (q.ids.empty() || q.ids.size() >= capacity) return error("prompt outside context capacity");
-  for (auto t : q.force) if (t >= VOCAB) return error("invalid forced token");
 
   bool constrained = q.flags & 64u, thinking = q.flags & 4u;
   bool spec = (q.flags & 1u) && (!constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));
@@ -276,15 +275,12 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         q = in.queue.front();
       }
       auto bad = proto::bad_token_ids(*q, VOCAB);
-      if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap ||
-          std::any_of(q->force.begin(), q->force.end(), [](uint32_t t){ return t >= VOCAB; })) {
+      if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap) {
         {
           std::lock_guard lock(in.mu);
           if (!in.queue.empty() && in.queue.front() == q) in.queue.pop_front();
         }
-        proto::send_err(q->rid, !bad.empty() ? bad :
-                        (q->ids.empty() || q->ids.size() >= primary_cap) ? "prompt outside context capacity"
-                                                                           : "invalid forced token");
+        proto::send_err(q->rid, !bad.empty() ? bad : "prompt outside context capacity");
         in.forget(q->rid);
         continue;
       }

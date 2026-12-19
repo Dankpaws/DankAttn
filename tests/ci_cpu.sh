@@ -90,7 +90,11 @@ check_cpp() {
   tmpbin=$(mktemp "${TMPDIR:-/tmp}/dankattn_test.XXXXXX") || return 1
   trap 'rm -f "$tmpbin"' EXIT
   rc=0
-  "$CXX" -std=c++20 -O2 -Iengine "$1" -o "$tmpbin" && "$tmpbin" || rc=$?
+  # On macOS also test the actual speculative OPFF consumer with CPU stubs.
+  if [ "$1" = tests/test_token_ids.cpp ] && [ "$(uname -s)" = Darwin ]; then
+    set -- -x objective-c++ -fobjc-arc -framework Metal -framework Foundation "$1"
+  fi
+  "$CXX" -std=c++20 -O2 -Iengine "$@" -o "$tmpbin" && "$tmpbin" || rc=$?
   rm -f "$tmpbin"
   trap - EXIT
   return "$rc"
@@ -100,7 +104,7 @@ run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py t
 run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
 run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
 
-for t in tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
+for t in tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
   run_step "$t" check_cpp "$t"
 done
 

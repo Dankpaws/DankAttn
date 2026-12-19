@@ -148,7 +148,7 @@ void error(const Req& q, const std::string& msg) {
 void end(const Req& q, uint32_t reused, uint32_t n, uint32_t rounds, uint32_t accepted, float prefill_ms, float wall_ms,
          bool length = false) {
   std::lock_guard<std::mutex> g(out_mu);
-  dankattn::proto::send_end(q.rid, reused, uint32_t(q.ids.size()), n, rounds, accepted, length ? 1u : 0u, prefill_ms, wall_ms);
+  dankattn::proto::send_result(q, reused, n, rounds, accepted, length, prefill_ms, wall_ms);
 }
 void forget(uint32_t rid) { inbox_state().forget(rid); }
 
@@ -382,7 +382,7 @@ struct ServeHook : qwen::ExactHook {
   ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; observe = observe_only(q); }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
-    return in.pop_ctrl(q.rid, q.cancel, is_ff, ids);
+    return in.pop_checked_ctrl(q, m.vocab, is_ff, ids);
   }
   void probe(const std::vector<uint32_t>& d) override {
     dankattn::proto::send_spec_probe(q.rid, d);

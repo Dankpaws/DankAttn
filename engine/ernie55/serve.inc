@@ -384,7 +384,7 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
   };
 
   const auto res = dankattn::serve_loop::run_exact_spec_round(
-      in, *a.q, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
+      in, *a.q, m.vocab, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
       emit_ff,
       [&](uint32_t t) { return dankattn::sched::is_stop_token(m.eos, *a.q, t); },
       [&](const std::vector<uint32_t>& batch) -> bool {

@@ -127,6 +127,12 @@ struct Inbox {
     return true;
   }
 
+  // Validate the whole jump outside the inbox lock, before any consumer
+  // emits tokens, updates penalties or feeds a prefix to the model.
+  bool pop_checked_ctrl(const Req& req, uint32_t vocab, bool& is_ff, std::vector<uint32_t>& ids) {
+    return pop_ctrl(req.rid, req.cancel, is_ff, ids) && (!is_ff || req.accept_jump(ids, vocab));
+  }
+
   // Nonblocking check for an OPMK/OPFF control packet: returns 1 if popped, 0 if pending, -1 if closed/cancelled.
   int try_pop_ctrl(uint32_t rid, const std::atomic<bool>& cancel, bool& out_is_ff, std::vector<uint32_t>& out) {
     std::lock_guard<std::mutex> g(mu);
@@ -259,7 +265,7 @@ inline bool sample_or_jump_forward_gpu(
   for (;;) {
     if (constrained) {
       bool is_ff = false;
-      if (!inbox.pop_ctrl(req.rid, req.cancel, is_ff, ctrl_ids)) return false;
+      if (!inbox.pop_checked_ctrl(req, vocab, is_ff, ctrl_ids)) return false;
       if (is_ff) {
         if (ctrl_ids.empty()) continue;
         std::vector<uint32_t> fed;
@@ -294,8 +300,7 @@ inline void finish_request(
     std::chrono::steady_clock::time_point t0, const char* tag,
     const char* slot_kind, int slot_id, const char* extra_log = "") {
   const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-  proto::send_end(req.rid, reused, uint32_t(req.ids.size()), n_gen, rounds, accepted,
-                  length ? 1u : 0u, float(prefill_ms), wall);
+  proto::send_result(req, reused, n_gen, rounds, accepted, length, prefill_ms, wall);
   if (tag && *tag) {
     fprintf(stderr, "%s: rid %u %s %d prompt %zu (reused %u, prefill %.0f ms) gen %u in %.0f ms%s\n",
             tag, req.rid, slot_kind ? slot_kind : "slot", slot_id, req.ids.size(),
