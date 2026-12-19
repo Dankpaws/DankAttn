@@ -94,8 +94,14 @@ struct Model::Impl {
     uint32_t active_refs = 0;
     uint32_t branch_count = 0;
     bool has_logits = true;
+    double gd_base = 0;  // eviction inflation when last saved or resumed
   };
   std::vector<RadixCkpt> ckpts;
+  double gd_inflation = 0;
+  bool ckpt_lru = [] {
+    const char* v = std::getenv("DANKATTN_NC_CKPT_EVICT");
+    return v && std::string_view(v) == "lru";
+  }();
   uint64_t next_ckpt_id = 0;
   bool last_resume_was_spec = true;
   RadixCkpt* find_ckpt_by_id(uint64_t id) {
@@ -2197,6 +2203,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       if (c.has_logits || !with_logits) {
         L.base_ckpt_id = c.ckpt_id;
         L.last_used = c.last_used = ++clock_tick;
+        c.gd_base = impl->gd_inflation;
         if (with_logits) impl->pin_lane_ckpt(impl->active_lane, c);
         return;
       }
@@ -2210,15 +2217,23 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       for (const auto& child : impl->ckpts)
         if (auto* parent = impl->find_ckpt_by_id(child.parent_ckpt_id))
           ++parent->branch_count;
+      // Rebuild cost: tokens past the nearest valid ancestor still in the cache.
+      auto cost = [&](const Impl::RadixCkpt& c) {
+        size_t base = 0;
+        for (auto* p = impl->find_ckpt_by_id(c.parent_ckpt_id); p; p = impl->find_ckpt_by_id(p->parent_ckpt_id))
+          if (impl->ckpt_valid(*p)) { base = p->ids.size(); break; }
+        return double(c.ids.size() > base ? c.ids.size() - base : 1);
+      };
       auto rank = [&](const auto& c) {
         return std::pair{c.branch_count >= 2 ? 2 : c.ckpt_id == parent_id ? 1 : 0,
-                         c.last_used};
+                         impl->ckpt_lru ? double(c.last_used) : c.gd_base + cost(c)};
       };
       for (auto& c : impl->ckpts) {
         if (c.active_refs) continue;
         if (!dst || rank(c) < rank(*dst)) dst = &c;
       }
       if (!dst) return; // All slots pinned. Live lanes still own their pages.
+      if (!impl->ckpt_lru) impl->gd_inflation = std::max(impl->gd_inflation, rank(*dst).second);
     }
     dst->ckpt_id = ++impl->next_ckpt_id;
     dst->parent_ckpt_id = impl->find_ckpt_by_id(parent_id) ? parent_id : 0;
@@ -2227,6 +2242,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     dst->speculative = speculative;
     dst->has_logits = with_logits;
     dst->last_used = ++clock_tick;
+    dst->gd_base = impl->gd_inflation;
     dst->pages.assign(L.pages.begin(), L.pages.begin() + npages);
     dst->page_gens.resize(npages);
     for (uint32_t i = 0; i < npages; ++i) {
@@ -2320,6 +2336,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     mtp_pos = best->mtp_pos;
     shortlist_add(ids.first(pos));
     best->last_used = ++clock_tick;
+    best->gd_base = impl->gd_inflation;
     L.last_used = best->last_used;
     L.base_ckpt_id = best->ckpt_id;
     impl->last_resume_was_spec = best->speculative;

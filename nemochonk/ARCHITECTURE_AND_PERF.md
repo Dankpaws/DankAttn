@@ -252,6 +252,15 @@ The paged cache keeps shared ancestors while slots remain. Under pressure
 it protects active references and prefers to retain branch points.
 Physical page reuse can still invalidate unpinned checkpoints.
 
+Within those classes, eviction weighs rebuild cost (GreedyDual-Size): a
+checkpoint's priority is the eviction inflation at its last save or resume
+plus the tokens past its nearest valid ancestor, and each eviction raises
+the inflation to the victim's priority. Long prompts outlive many short
+requests but still age out when unused. Every request saves up to two
+checkpoints, so with 32 slots plain least-recently-used order dropped a
+28.8K prompt after about 16 short requests; re-prefilling it took 17.7 s.
+`DANKATTN_NC_CKPT_EVICT=lru` restores the previous order.
+
 To exercise each commit length deterministically, set
 `DANKATTN_NC_CHECK_PREFIXES=1` for `lanespeccheck 3 4095 12` with
 at least three lanes and depth 4. The check substitutes proposals from
@@ -347,6 +356,11 @@ Fixture precision gate (`CAP=1048576`, `OVERLAP=1`, vs. FP32 golden): `raw_paris
 | `DANKATTN_NC_FOURTH_MARGIN` | `0` | Opt-in (positive) | GPU confidence margin threshold for attempting a 4th MTP draft. |
 | `DANKATTN_NC_ADAPTIVE` | `0` | Opt-in (`1`) | Request-local adaptive MTP depth (1–3 + AR cooldown) and lookup profitability tracking. |
 | `DANKATTN_NC_CONSTRAINED` | `0` | Opt-in (`1`) | Enable speculative decoding on grammar-constrained (`json_object` / `json_schema`) requests. |
+| `DANKATTN_NC_LANE_GROUP_DEPTH` | `1` | With `LANE_ADAPTIVE=1` (`1..LANE_DEPTH`) | Max drafts per lane in batches of two or more. Solo lanes still probe up to `LANE_DEPTH`. |
+| `DANKATTN_NC_LANE_GROUP_PAUSE` | `0` | Opt-in (`1`) | Restore the 24-round group fallback to plain decode. |
+| `DANKATTN_NC_LANE_RIDERS` | `1` | Default-on (`0` disables) | Non-drafting lanes join sampled speculative passes at width 1. |
+| `DANKATTN_NC_MASK_WAIT_US` | `0` | Opt-in (`0..50000`) | Wait this long for a constrained lane's next mask before stepping its siblings. |
+| `DANKATTN_NC_CKPT_EVICT` | `cost` | `lru` restores LRU | Radix checkpoint eviction order within protection classes. |
 | `DANKATTN_NC_RESUME` | `0` | Opt-in (`1`) | Multi-boundary in-memory text-prompt checkpoint cache on the worker. |
 | `DANKATTN_NC_RESUME_SLOTS` | `3` | With `RESUME=1` (`1..4`) | Number of retained prompt checkpoint boundaries along the active lineage. |
 | `DANKATTN_MTP_DEPTH` | unset | Optional (`1..4`) | Fix MTP draft depth; overrides both `DANKATTN_NC_ADAPTIVE` and `DANKATTN_NC_FOURTH_MARGIN`. |
