@@ -2149,10 +2149,11 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     auto is_shared_branch = [&](uint64_t id, uint64_t self_id) {
       if (!id) return false;
       for (const auto& o : impl->ckpts) {
-        if (o.ckpt_id && o.ckpt_id != self_id && o.parent_ckpt_id == id && impl->ckpt_valid(o)) {
+        if (o.ckpt_id && o.ckpt_id != self_id && o.parent_ckpt_id == id &&
+            o.has_logits && impl->ckpt_valid(o)) {
           const size_t lim = std::min(o.ids.size(), ids.size());
           if (!std::equal(o.ids.begin(), o.ids.begin() + lim, ids.begin()))
-            return true; // a sibling diverged from this checkpoint — keep it as a shared root
+            return true; // a sibling prompt checkpoint diverged from this root
         }
       }
       return false;
@@ -2160,10 +2161,14 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     auto can_replace_linear = [&](const Impl::RadixCkpt& c) {
       if (!impl->ckpt_valid(c)) return false;
       if (c.has_logits != with_logits || c.speculative != speculative) return false;
-      if (c.ids.size() >= ids.size() || c.ids.size() * 2 < ids.size()) return false;
-      if (is_shared_branch(c.ckpt_id, c.ckpt_id)) return false;
       const uint32_t ext_refs = c.active_refs - (L.pinned_ckpt_id == c.ckpt_id && c.active_refs > 0 ? 1u : 0u);
       if (ext_refs > 0) return false;
+      if (!with_logits) {
+        // Replace the previous assistant-end checkpoint attached to this same prompt checkpoint.
+        return parent_id != 0 && c.parent_ckpt_id == parent_id;
+      }
+      if (c.ids.size() >= ids.size() || c.ids.size() * 2 < ids.size()) return false;
+      if (is_shared_branch(c.ckpt_id, c.ckpt_id)) return false;
       return std::equal(c.ids.begin(), c.ids.end(), ids.begin());
     };
     Impl::RadixCkpt* dst = nullptr;
@@ -2236,6 +2241,14 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     }
     impl->copy_prompt(*dst, false, with_logits);
     dst->ids.assign(ids.begin(), ids.end());
+    if (std::getenv("DANKATTN_NC_CKPT_DEBUG")) {
+      size_t valid_n = 0;
+      for (const auto& c : impl->ckpts) if (impl->ckpt_valid(c)) ++valid_n;
+      fprintf(stderr, "ckpt save lane=%u len=%zu wlog=%d spec=%d pend=%u mode=%s slot=%td valid=%zu/%zu\n",
+              impl->active_lane, ids.size(), int(with_logits), int(speculative), pending,
+              exact_dup ? "dup" : (reused_in_place ? "replace" : "alloc/evict"),
+              dst - impl->ckpts.data(), valid_n, impl->ckpts.size());
+    }
     L.base_ckpt_id = dst->ckpt_id;
     L.last_used = dst->last_used;
     if (with_logits) impl->pin_lane_ckpt(impl->active_lane, *dst);
