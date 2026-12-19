@@ -258,42 +258,55 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
             f"http://127.0.0.1:{port}{path}", data=raw,
             headers={"Content-Type": "application/json"}, method="POST",
         )
-        router.inflight += 1
-        if body.get("stream"):
+        def open_backend():
             try:
-                resp = await asyncio.to_thread(urllib.request.urlopen, req, timeout=600.0)
-            except urllib.error.HTTPError as e:
-                router.inflight -= 1
-                return Response(content=e.read(), status_code=e.code, media_type="application/json")
-            except Exception as e:
-                router.inflight -= 1
-                return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=502)
+                resp = urllib.request.urlopen(req, timeout=600.0)
+            except urllib.error.HTTPError as error:
+                with error:
+                    return Response(content=error.read(), status_code=error.code, media_type="application/json")
+            if body.get("stream"):
+                return resp
+            with resp:
+                return Response(content=resp.read(), status_code=resp.status, media_type="application/json")
 
-            async def _stream():
-                try:
-                    while True:
-                        line = await asyncio.to_thread(resp.readline)
-                        if not line:
-                            break
-                        yield line
-                finally:
+        def finish(resp=None):
+            try:
+                if resp is not None and not isinstance(resp, Response):
                     resp.close()
-                    router.inflight -= 1
+            finally:
+                router.inflight -= 1
 
-            return StreamingResponse(_stream(), media_type="text/event-stream")
+        def abandoned(future):
+            # The worker may still be opening a stream or reading a buffered
+            # reply. Only its completion permits the next model switch.
+            finish(None if future.cancelled() or future.exception() is not None else future.result())
 
+        worker = asyncio.get_running_loop().run_in_executor(None, open_backend)
+        router.inflight += 1
         try:
-            def _do():
-                with urllib.request.urlopen(req, timeout=600.0) as r:
-                    return r.status, r.read()
-            status, payload = await asyncio.to_thread(_do)
-            return Response(content=payload, status_code=status, media_type="application/json")
-        except urllib.error.HTTPError as e:
-            return Response(content=e.read(), status_code=e.code, media_type="application/json")
+            resp = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            worker.add_done_callback(abandoned)
+            raise
         except Exception as e:
+            finish()
             return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=502)
-        finally:
-            router.inflight -= 1
+
+        if isinstance(resp, Response):
+            finish()
+            return resp
+
+        async def _stream():
+            try:
+                while True:
+                    line = await asyncio.to_thread(resp.readline)
+                    if not line:
+                        break
+                    yield line
+            finally:
+                finish(resp)
+
+        return StreamingResponse(_stream(), media_type="text/event-stream")
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
