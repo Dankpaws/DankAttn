@@ -1949,6 +1949,8 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
     shortlist_ids=m.C.buf(shortlist_bytes);
     auto* ids=static_cast<uint32_t*>(shortlist_ids.contents);
     for (uint32_t i=0;i<shortlist_prefix;++i) ids[i]=i;
+    // Paged lanes share this list and skip the per-request shortlist reset.
+    shortlist_count = shortlist_prefix;
     shortlist_seen.resize((VOCAB-shortlist_prefix+7)/8);
   }
   slot.state=m.C.buf(total_gdp_banks*state_bytes);
