@@ -64,8 +64,148 @@ struct Model::Impl {
     uint32_t write_base = 0;
     uint32_t pending_count = 0;
     std::vector<float> pending_hidden; // up to 2*D floats for batched K=1 MTP
+    std::vector<Prompt> prompts;
+    std::vector<uint32_t> pages; // pinned physical page IDs for logical pages [0..pages.size()-1]
+    uint64_t last_used = 0;
+    uint64_t base_ckpt_id = 0;
+    uint64_t pinned_ckpt_id = 0;
   };
   std::vector<Lane> lanes;
+  Buffer page_table = nil; // uint32_t[MAXM * NC_MAX_PAGES]
+  bool paged_mode = false;
+  uint32_t total_pages = 0;
+  struct PhysPage {
+    uint32_t pin = 0;
+    uint64_t gen = 1;
+    uint64_t last_used = 0;
+  };
+  std::vector<PhysPage> phys_pages;
+  std::vector<uint32_t> free_pages;
+  uint64_t page_clock = 0;
+  struct RadixCkpt : Prompt {
+    std::vector<uint32_t> pages;
+    std::vector<uint64_t> page_gens;
+    uint64_t last_used = 0;
+    uint64_t ckpt_id = 0;
+    uint64_t parent_ckpt_id = 0;
+    uint32_t active_refs = 0;
+    uint32_t branch_count = 0;
+    bool has_logits = true;
+  };
+  std::vector<RadixCkpt> ckpts;
+  uint64_t next_ckpt_id = 0;
+  bool last_resume_was_spec = true;
+  RadixCkpt* find_ckpt_by_id(uint64_t id) {
+    if (!id) return nullptr;
+    for (auto& c : ckpts) if (c.ckpt_id == id) return &c;
+    return nullptr;
+  }
+  void release_lane_ckpt_pin(uint32_t lane) {
+    if (!paged_mode || lane >= lanes.size()) return;
+    auto& L = lanes[lane];
+    if (L.pinned_ckpt_id) {
+      if (auto* c = find_ckpt_by_id(L.pinned_ckpt_id); c && c->active_refs > 0)
+        c->active_refs--;
+      L.pinned_ckpt_id = 0;
+    }
+  }
+  void pin_lane_ckpt(uint32_t lane, RadixCkpt& c) {
+    if (!paged_mode || lane >= lanes.size()) return;
+    auto& L = lanes[lane];
+    if (L.pinned_ckpt_id == c.ckpt_id) return;
+    release_lane_ckpt_pin(lane);
+    c.active_refs++;
+    L.pinned_ckpt_id = c.ckpt_id;
+  }
+  bool ckpt_valid(const RadixCkpt& c) const {
+    if (c.ids.empty() || c.pages.size() != c.page_gens.size()) return false;
+    for (size_t i = 0; i < c.pages.size(); ++i) {
+      const uint32_t pid = c.pages[i];
+      if (pid >= phys_pages.size() || phys_pages[pid].gen != c.page_gens[i]) return false;
+    }
+    return true;
+  }
+  uint32_t alloc_page() {
+    while (!free_pages.empty()) {
+      const uint32_t pid = free_pages.back();
+      free_pages.pop_back();
+      if (phys_pages[pid].pin == 0) {
+        phys_pages[pid].gen++;
+        return pid;
+      }
+    }
+    uint32_t victim = UINT32_MAX;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0; i < total_pages; ++i) {
+      if (phys_pages[i].pin == 0 && phys_pages[i].last_used < oldest) {
+        oldest = phys_pages[i].last_used;
+        victim = i;
+      }
+    }
+    if (victim != UINT32_MAX) phys_pages[victim].gen++;
+    return victim;
+  }
+  void copy_page_tokens(uint32_t dst_pid, uint32_t src_pid, uint32_t count) {
+    if (!count) return;
+    m.gpu.wait_copies();
+    const size_t dst_tok = size_t(dst_pid) * NC_PAGE_SIZE;
+    const size_t src_tok = size_t(src_pid) * NC_PAGE_SIZE;
+    auto copy_kv = [&](KV& kv, bool fp8) {
+      auto cp = [&](Buffer b, size_t stride) {
+        memcpy(static_cast<char*>(b.contents) + dst_tok * stride,
+               static_cast<const char*>(b.contents) + src_tok * stride,
+               size_t(count) * stride);
+      };
+      cp(kv.k, fp8 ? 256 : 512);
+      cp(kv.v, fp8 ? 256 : 512);
+      if (fp8) { cp(kv.sk, 8); cp(kv.sv, 8); }
+      cp(kv.index, 128);
+      cp(kv.scale, 4);
+    };
+    for (auto& kv : slot.trunk) copy_kv(kv, true);
+    if (m.has_mtp) copy_kv(slot.draft, false);
+  }
+  void ensure_lane_pages(uint32_t lane, uint32_t needed_tokens) {
+    if (!paged_mode || lane >= lanes.size()) return;
+    const uint32_t need_pages = (needed_tokens + NC_PAGE_SIZE - 1) / NC_PAGE_SIZE;
+    if (need_pages > NC_MAX_PAGES) mtl::die("lane page count exceeds NC_MAX_PAGES");
+    auto& L = lanes[lane];
+    auto* pt = static_cast<uint32_t*>(page_table.contents) + size_t(lane) * NC_MAX_PAGES;
+    while (L.pages.size() < need_pages) {
+      const uint32_t pid = alloc_page();
+      if (pid == UINT32_MAX) mtl::die("paged KV pool exhausted");
+      phys_pages[pid].pin++;
+      phys_pages[pid].last_used = ++page_clock;
+      pt[L.pages.size()] = pid;
+      L.pages.push_back(pid);
+    }
+    if (!L.pages.empty()) phys_pages[L.pages.back()].last_used = ++page_clock;
+  }
+  void release_lane_pages_impl(uint32_t lane) {
+    if (!paged_mode || lane >= lanes.size()) return;
+    release_lane_ckpt_pin(lane);
+    auto& L = lanes[lane];
+    for (uint32_t pid : L.pages) {
+      if (pid < phys_pages.size()) {
+        if (phys_pages[pid].pin > 0) phys_pages[pid].pin--;
+        phys_pages[pid].last_used = ++page_clock;
+      }
+    }
+    L.pages.clear();
+    L.base_ckpt_id = 0;
+  }
+  uint32_t avail_pages() const {
+    if (!paged_mode) return total_pages;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < total_pages; ++i) if (phys_pages[i].pin == 0) ++n;
+    return n;
+  }
+  std::vector<Prompt>& lane_prompts(uint32_t lane) {
+    return lane == 0 || lane >= lanes.size() ? prompts : lanes[lane].prompts;
+  }
+  const std::vector<Prompt>& lane_prompts(uint32_t lane) const {
+    return lane == 0 || lane >= lanes.size() ? prompts : lanes[lane].prompts;
+  }
   uint32_t active_lane = 0;
   uint32_t spec_lanes = 1;
   uint32_t total_gdp_banks = 2;
@@ -752,17 +892,16 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
 
 void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
                             bool cache_only, const string& route, uint32_t kv_base) {
+  (void)kv_base;
   const bool overlap = !route.empty() && M <= MAXM;
-  const size_t kv_off = size_t(kv_base) * (fp8 ? 256 : 512);
-  const size_t sc_off = fp8 ? size_t(kv_base) * 8 : 0;
-  const size_t idx_off = size_t(kv_base) * 128;
-  const size_t isc_off = size_t(kv_base) * 4;
-  Arg kv_k = kv_off ? Arg(Raw{kv.k, kv_off, 0}) : Arg(kv.k);
-  Arg kv_v = kv_off ? Arg(Raw{kv.v, kv_off, 0}) : Arg(kv.v);
-  Arg kv_sk = sc_off ? Arg(Raw{kv.sk, sc_off, 0}) : Arg(kv.sk);
-  Arg kv_sv = sc_off ? Arg(Raw{kv.sv, sc_off, 0}) : Arg(kv.sv);
-  Arg kv_idx = idx_off ? Arg(Raw{kv.index, idx_off, 0}) : Arg(kv.index);
-  Arg kv_isc = isc_off ? Arg(Raw{kv.scale, isc_off, 0}) : Arg(kv.scale);
+  const uint32_t pt_lane = lanes.empty() ? 0u : active_lane;
+  Arg pt_arg = pt_lane ? Arg(Raw{page_table, size_t(pt_lane) * NC_MAX_PAGES * sizeof(uint32_t), 0}) : Arg(page_table);
+  Arg kv_k = Arg(kv.k);
+  Arg kv_v = Arg(kv.v);
+  Arg kv_sk = Arg(kv.sk);
+  Arg kv_sv = Arg(kv.sv);
+  Arg kv_idx = Arg(kv.index);
+  Arg kv_isc = Arg(kv.scale);
   Buffer latent=nil, input=nil, h=nil, combined=nil;
   if (overlap) {
     // Trunk decode supplies Q/K/V in wide_frag. Router and down only read shortcut.
@@ -778,8 +917,8 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   if (overlap) route_plan(route,Independent);
   mm(p+"mqa.wv",80,256,D,f,v,true,false,kv_order);
   NcDsaArgs a{pos,uint32_t(fp8)};
-  if (fp8) run(nc_kv_store_fp8,grid(M,4),32,{k,v,kv_k,kv_v,kv_sk,kv_sv},a,6);
-  else run(nc_kv_store_bf16,grid(M),256,{k,v,kv_k,kv_v},a,4);
+  if (fp8) run(nc_kv_store_fp8,grid(M,4),32,{k,v,kv_k,kv_v,kv_sk,kv_sv,pt_arg},a,7);
+  else run(nc_kv_store_bf16,grid(M),256,{k,v,kv_k,kv_v,pt_arg},a,5);
 
   string i=p+"idx.";
   auto qi=tmp("qi"), ki=tmp("ki"), wi=tmp("wi"), norm=tmp("norm");
@@ -798,17 +937,17 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   if (overlap) input=frag(latent,LATENT,true,1,Independent);
   run(nc_layernorm_f32,grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
   if (!select) {
-    run(nc_idx_key_store,grid(M),32,{norm,kv_idx,kv_isc},a,3);
+    run(nc_idx_key_store,grid(M),32,{norm,kv_idx,kv_isc,pt_arg},a,4);
     if (cache_only) return;
   } else {
-    run(nc_idx_fp8_quant_store,grid(M),32,{qi,norm,q8,kv_idx,qs,kv_isc},a,6);
+    run(nc_idx_fp8_quant_store,grid(M),32,{qi,norm,q8,kv_idx,qs,kv_isc,pt_arg},a,7);
     mm(i+"weights_proj",16,4,D,x,wi);
     const uint32_t width = pos+M;
     const uint32_t parts = M <= MAXM && width > 4096 ? 32 : 4;
     // Compact only up to half a row, so scores and IDs share one extra row.
     const uint32_t stride = score_stride(width,parts);
     const uint32_t rows = score_batch_rows(score_slab_bytes,stride,M);
-    Args args{q8,kv_idx,qs,kv_isc,wi,sel,tmp("scores",score_slab_bytes)};
+    Args args{q8,kv_idx,qs,kv_isc,wi,sel,tmp("scores",score_slab_bytes),pt_arg};
     for (uint32_t first=0; first<M; first+=rows) {
       const uint32_t count = std::min(rows,M-first);
       NcIndexArgs ia{pos,first,stride,width,count,parts};
@@ -816,17 +955,17 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
       if (keys > INDEX_TOPK) {
         // A short final slab of a prefill must use the same MPP reduction.
         if (M <= MAXM)
-          run(nc_idx_scores_small,grid((keys+7)/8),256,args,ia,7);
+          run(nc_idx_scores_small,grid((keys+7)/8),256,args,ia,8);
         else {
           static_assert(NC_IDX_SG == 4 && NC_IDX_BQ == 16 && NC_IDX_BK == 32);
           run(nc_idx_scores,grid((keys+NC_IDX_TILE_K-1)/NC_IDX_TILE_K,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
-              32*NC_IDX_SG,args,ia,7);
+              32*NC_IDX_SG,args,ia,8);
         }
-        run(nc_idx_hist,grid(parts,count),256,args,ia,7);
-        run(nc_idx_cut,grid(count),256,args,ia,7);
-        run(nc_idx_compact,grid(parts,count),256,args,ia,7);
+        run(nc_idx_hist,grid(parts,count),256,args,ia,8);
+        run(nc_idx_cut,grid(count),256,args,ia,8);
+        run(nc_idx_compact,grid(parts,count),256,args,ia,8);
       }
-      run(nc_idx_score_topk2048,grid(count),count <= MAXM ? 1024 : 256,args,ia,7);
+      run(nc_idx_score_topk2048,grid(count),count <= MAXM ? 1024 : 256,args,ia,8);
     }
   }
   // Pair W1 with top-k (key store for short contexts), W2 with decode,
@@ -838,10 +977,10 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   const bool merged = M <= MAXM;
   if (!merged) {
     static_assert(Q_HEADS == 16 && KV_HEADS == 1 && HEAD_DIM == 256 && FP8_GROUP == 128);
-    run(nc_dsa_prefill,grid(M),128,{q,kv_k,kv_v,kv_sk,kv_sv,sel,o},a,7);
+    run(nc_dsa_prefill,grid(M),128,{q,kv_k,kv_v,kv_sk,kv_sv,sel,o,pt_arg},a,8);
   } else {
     auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
-    run(nc_dsa_decode,grid(M,Q_HEADS/2,ASPLIT),256,{q,kv_k,kv_v,kv_sk,kv_sv,sel,part},a,7);
+    run(nc_dsa_decode,grid(M,Q_HEADS/2,ASPLIT),256,{q,kv_k,kv_v,kv_sk,kv_sv,sel,part,pt_arg},a,8);
     if (overlap)
       mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
     run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
@@ -910,8 +1049,8 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
   mm(p+"mqa.wk",80,256,D,f,k,true,false,Joined);
   if (overlap) route_plan(route,Independent);
   mm(p+"mqa.wv",80,256,D,f,v,true,false,Joined);
-  if (da.fp8) run(nc_kv_store_fp8_lanes,grid(da.B,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv},da,6);
-  else run(nc_kv_store_bf16_lanes,grid(da.B),256,{k,v,kv.k,kv.v},da,4);
+  if (da.fp8) run(nc_kv_store_fp8_lanes,grid(da.B,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv,page_table},da,7);
+  else run(nc_kv_store_bf16_lanes,grid(da.B),256,{k,v,kv.k,kv.v,page_table},da,5);
 
   string i=p+"idx.";
   auto qi=tmp("qi"), ki=tmp("ki"), wi=tmp("wi"), norm=tmp("norm");
@@ -924,23 +1063,23 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
   if (overlap) input=frag(latent,LATENT,true,1,Independent);
   run(nc_layernorm_f32,grid(M),128,{ki,raw(i+"k_norm_w",128),raw(i+"k_norm_b",128),norm},NcNormArgs{128},4);
   if (!any_select) {
-    run(nc_idx_key_store_lanes,grid(da.B),32,{norm,kv.index,kv.scale},da,3);
+    run(nc_idx_key_store_lanes,grid(da.B),32,{norm,kv.index,kv.scale,page_table},da,4);
   } else {
-    run(nc_idx_fp8_quant_store_lanes,grid(da.B),32,{qi,norm,q8,kv.index,qs,kv.scale},da,6);
+    run(nc_idx_fp8_quant_store_lanes,grid(da.B),32,{qi,norm,q8,kv.index,qs,kv.scale,page_table},da,7);
     mm(i+"weights_proj",16,4,D,x,wi);
-    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",score_slab_bytes)};
-    run(nc_idx_scores_small_lanes,grid((max_keys+7)/8,da.B),256,args,da,7);
-    run(nc_idx_hist_lanes,grid(da.parts,da.B),256,args,da,7);
-    run(nc_idx_cut_lanes,grid(da.B),256,args,da,7);
-    run(nc_idx_compact_lanes,grid(da.parts,da.B),256,args,da,7);
-    run(nc_idx_score_topk2048_lanes,grid(da.B),1024,args,da,7);
+    Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",score_slab_bytes),page_table};
+    run(nc_idx_scores_small_lanes,grid((max_keys+7)/8,da.B),256,args,da,8);
+    run(nc_idx_hist_lanes,grid(da.parts,da.B),256,args,da,8);
+    run(nc_idx_cut_lanes,grid(da.B),256,args,da,8);
+    run(nc_idx_compact_lanes,grid(da.parts,da.B),256,args,da,8);
+    run(nc_idx_score_topk2048_lanes,grid(da.B),1024,args,da,8);
   }
   if (overlap) {
     h=tmp("expert_h",PFM*TOP_K*EXPERT_H*4);
     mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
   }
   auto part=tmp("attn_part",MAXM*NC_PART_FLOATS*4);
-  run(nc_dsa_decode_lanes,grid(da.B,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part},da,7);
+  run(nc_dsa_decode_lanes,grid(da.B,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part,page_table},da,8);
   if (overlap)
     mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
   run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
@@ -951,6 +1090,7 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next) {
   uint32_t n=uint32_t(ids.size());
+  ensure_lane_pages(active_lane, m.pos + n);
   // Only the first forward after save reads and writes different banks.
   static_assert(NC_GDP_PREFIXES == MAX_MTP_DEPTH && NC_GDP_PREFIXES + 1 <= MAXM);
   prefixes = !pf && banks > 2 && read_base != write_base && n <= MAXM ? n-1 : 0;
@@ -1128,8 +1268,9 @@ void Model::Impl::forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Bu
     if (l >= lanes.size()) mtl::die("lane index out of range");
     const auto& L = lanes[l];
     if (L.pos >= L.cap || ids[i] >= VOCAB) mtl::die("lane step out of range");
+    ensure_lane_pages(l, L.pos + 1);
     ga.lanes[i] = {L.read_base, L.write_base, L.pos, 0};
-    da.lanes[i] = {L.pos, L.kv_base};
+    da.lanes[i] = {L.pos, l};
     const uint32_t keys = L.pos + 1;
     if (keys > max_keys) max_keys = keys;
     if (keys > INDEX_TOPK) any_select = true;
@@ -1250,10 +1391,11 @@ void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pair
     const auto& L = lanes[l];
     if (L.pos + 2 > L.cap || pairs[i*2] >= VOCAB || pairs[i*2+1] >= VOCAB)
       mtl::die("lane v2 step out of range");
+    ensure_lane_pages(l, L.pos + 2);
     const uint32_t other = (L.read_base == L.gdp_base) ? (L.gdp_base + ng) : L.gdp_base;
     ga.lanes[i] = {L.read_base, other, L.pos, 0};
-    da.lanes[i*2] = {L.pos, L.kv_base};
-    da.lanes[i*2+1] = {L.pos + 1, L.kv_base};
+    da.lanes[i*2] = {L.pos, l};
+    da.lanes[i*2+1] = {L.pos + 1, l};
     const uint32_t keys = L.pos + 2;
     if (keys > max_keys) max_keys = keys;
     if (keys > INDEX_TOPK) any_select = true;
@@ -1666,66 +1808,91 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
     }
   }
   const uint32_t req_lanes = uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_LANES",nullptr,1),1,int(MAXM)));
-  const uint32_t raw_side_cap = uint32_t(std::clamp(
-      dankattn::env_i_alias("DANKATTN_NC_LANE_CAP","DANKATTN_NC_SIDE_CAP",16384),128,int(m.cap)));
-  const uint32_t side_lane_cap = std::min(m.cap, ((raw_side_cap + 127u) / 128u) * 128u);
-  const uint32_t cap0_aligned = req_lanes > 1 ? ((m.cap + 127u) / 128u) * 128u : m.cap;
+  const uint32_t min_pages = (m.cap + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
+  const uint32_t cap0_aligned = min_pages * NC_PAGE_SIZE;
+  const size_t page_bytes = size_t(NC_PAGE_SIZE) * (na * 660 + (m.has_mtp ? 1156 : 0));
+  const size_t snapshot = state_bytes + conv_bytes + (MAXM*D + VOCAB)*sizeof(float);
+  const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
   total_gdp_banks = banks;
+  total_pages = min_pages;
   total_kv_cap = cap0_aligned;
   total_draft_cap = cap0_aligned;
   spec_lanes = 1;
   uint32_t num_lanes = 1;
+  size_t slots = 0;
+  size_t ckpt_slots = 0;
+  size_t count = 0;
+  size_t requested = 1;
+  uint32_t side = 16384;
   if (req_lanes > 1) {
-    // Account for lane 0 KV alignment padding (if any).
+    paged_mode = true;
+    // Account for alignment padding on the base cap0_aligned pages + page_table buffer.
     total += size_t(cap0_aligned - m.cap) * (na * 660 + (m.has_mtp ? 1156 : 0));
-    const size_t per_lane_bytes = 2 * (state_bytes + conv_bytes) + size_t(side_lane_cap) * na * 660;
-    const size_t draft_lane_bytes = m.has_mtp ? size_t(side_lane_cap) * 1156 : 0;
-    while (num_lanes < req_lanes) {
-      const bool want_draft = m.has_mtp && num_lanes < 4;
-      const size_t need_bytes = per_lane_bytes + (want_draft ? draft_lane_bytes : 0);
-      if (total + need_bytes > WIRED_LIMIT) break;
-      total += need_bytes;
+    total += size_t(MAXM) * NC_MAX_PAGES * sizeof(uint32_t);
+    // Reserve GDP banks for each logical lane (all lanes have full m.cap logical capacity and MTP).
+    const size_t per_lane_gdp = 2 * (state_bytes + conv_bytes);
+    while (num_lanes < req_lanes && total + per_lane_gdp <= WIRED_LIMIT) {
+      total += per_lane_gdp;
       total_gdp_banks += 2;
-      total_kv_cap += side_lane_cap;
-      if (want_draft) {
-        total_draft_cap += side_lane_cap;
-        ++spec_lanes;
-      }
       ++num_lanes;
     }
-    fprintf(stderr,"nemochonk lanes %u/%u (spec %u) primary cap %u side cap %u (kv %u, gdp banks %u)\n",
-            num_lanes, req_lanes, spec_lanes, m.cap, side_lane_cap, total_kv_cap, total_gdp_banks);
+    spec_lanes = m.has_mtp ? num_lanes : 1u;
+    // Allocate a shared Radix checkpoint pool (each slot holds GDP state + hidden + logits).
+    // With per-lineage ancestor deduplication, each active session uses <=2 slots (prompt + assistant);
+    // 32 slots leaves ample headroom for shared prefixes and branches across 8 lanes.
+    const size_t req_ckpts = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_CKPT_SLOTS",nullptr,32),4,64));
+    const size_t ckpt_bytes = snapshot + (1u << 20); // ~32.4 MiB per checkpoint
+    const size_t ckpt_budget = total < WIRED_LIMIT ? (WIRED_LIMIT - total) / 5 : 0;
+    while (ckpt_slots < req_ckpts && (ckpt_slots + 1) * ckpt_bytes <= ckpt_budget && total + ckpt_bytes <= WIRED_LIMIT) {
+      total += ckpt_bytes;
+      ++ckpt_slots;
+    }
+    if (!ckpt_slots && total + ckpt_bytes <= WIRED_LIMIT) {
+      total += ckpt_bytes;
+      ckpt_slots = 1;
+    }
+    // Size the unified physical KV page pool from remaining wired headroom (up to target pool tokens).
+    const uint32_t default_pool = m.cap >= 65536u ? 2097152u : (m.cap * num_lanes);
+    const uint32_t target_tokens = uint32_t(std::clamp(
+        dankattn::env_i_alias("DANKATTN_NC_POOL_TOKENS",nullptr,int(default_pool)),
+        int(cap0_aligned), int(4u << 20)));
+    const uint32_t target_pages = (target_tokens + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
+    const size_t safety_margin = m.cap >= 65536u ? (256u << 20) : 0;
+    const size_t pool_avail = (total + safety_margin < WIRED_LIMIT) ? (WIRED_LIMIT - safety_margin - total) : 0;
+    const uint32_t extra_pages = uint32_t(std::min<size_t>(target_pages - min_pages, pool_avail / page_bytes));
+    total_pages = min_pages + extra_pages;
+    total += size_t(extra_pages) * page_bytes;
+    total_kv_cap = total_pages * NC_PAGE_SIZE;
+    total_draft_cap = total_kv_cap;
+    fprintf(stderr,"nemochonk paged lanes %u/%u (spec %u) cap %u pool %u tok (%u pages x %u, gdp banks %u, ckpts %zu)\n",
+            num_lanes, req_lanes, spec_lanes, m.cap, total_kv_cap, total_pages, NC_PAGE_SIZE, total_gdp_banks, ckpt_slots);
+  } else {
+    total += size_t(cap0_aligned - m.cap) * (na * 660 + (m.has_mtp ? 1156 : 0));
+    total += size_t(MAXM) * NC_MAX_PAGES * sizeof(uint32_t);
+    slots = prompt_slot_count(total,per_slot);
+    total += slots*per_slot;
+    requested = std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
+    side = uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_SIDE_CAP",nullptr,16384),1,int(m.cap)));
+    const size_t side_bytes=size_t(side)*(na*660+(m.has_mtp?1156:0)) +
+                            (slots+1)*(snapshot+size_t(side)*sizeof(uint32_t)) + (2u<<20);
+    if (slots && total+per_slot<=WIRED_LIMIT) {
+      total+=per_slot;
+      count=1;
+      while (count<requested && total+side_bytes<=WIRED_LIMIT) {
+        total+=side_bytes;
+        ++count;
+      }
+    }
+    if (slots)
+      fprintf(stderr,"nemochonk prompt slots %zu lineages %zu/%zu side cap %u assistant %s\n",
+              slots,std::max<size_t>(1,count),requested,count>1 ? side : 0,count ? "on" : "off");
   }
   lanes.resize(num_lanes);
   lanes[0] = {m.cap, 0, 0, banks, 0, 0, 0, 0};
   for (uint32_t l = 1; l < num_lanes; ++l) {
-    const uint32_t kv_off = cap0_aligned + (l - 1) * side_lane_cap;
     const uint32_t gdp_off = (banks + 2 * (l - 1)) * ng;
-    lanes[l] = {side_lane_cap, kv_off, gdp_off, 2, 0, 0, gdp_off, gdp_off};
+    lanes[l] = {m.cap, 0, gdp_off, 2, 0, 0, gdp_off, gdp_off};
   }
-  const size_t snapshot = state_bytes + conv_bytes + (MAXM*D + VOCAB)*sizeof(float);
-  const size_t per_slot = snapshot + size_t(m.cap)*sizeof(uint32_t);
-  const size_t slots = prompt_slot_count(total,per_slot);
-  total += slots*per_slot;
-  // Keep the assistant separate so even a single prompt slot supports
-  // exact retries. Under memory pressure retain the original prompt cache.
-  // In multi-lane mode slot.trunk is unified across lanes, so disable lineage swapping.
-  const size_t requested = num_lanes > 1 ? 1 : std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
-  const uint32_t side=std::clamp(dankattn::env_i_alias("DANKATTN_NC_SIDE_CAP",nullptr,16384),1,int(m.cap));
-  const size_t side_bytes=size_t(side)*(na*660+(m.has_mtp?1156:0)) +
-                          (slots+1)*(snapshot+size_t(side)*sizeof(uint32_t)) + (2u<<20);
-  size_t count=0;
-  if (slots && num_lanes == 1 && total+per_slot<=WIRED_LIMIT) {
-    total+=per_slot;
-    count=1;
-    while (count<requested && total+side_bytes<=WIRED_LIMIT) {
-      total+=side_bytes;
-      ++count;
-    }
-  }
-  if (slots)
-    fprintf(stderr,"nemochonk prompt slots %zu lineages %zu/%zu side cap %u assistant %s\n",
-            slots,std::max<size_t>(1,count),requested,count>1 ? side : 0,count ? "on" : "off");
   mtl::check_wired_limit(total,m.C.dev);
   auto init_prompt=[&](Prompt& p, uint32_t capacity) {
     p.data.resize(snapshot);
@@ -1733,6 +1900,8 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   };
   prompts.resize(slots);
   for (auto& p : prompts) init_prompt(p,m.cap);
+  ckpts.resize(ckpt_slots);
+  for (auto& c : ckpts) c.data.resize(snapshot);
   for (size_t i=0;i<count;++i) {
     auto& l=*m.lineages.emplace_back(std::make_unique<Lineage>());
     l.capacity=i ? side : m.cap;
@@ -1771,6 +1940,18 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   }
   slot.state=m.C.buf(total_gdp_banks*state_bytes);
   slot.conv=m.C.buf(total_gdp_banks*conv_bytes);
+  page_table=m.C.buf(size_t(MAXM)*NC_MAX_PAGES*sizeof(uint32_t));
+  {
+    auto* pt = static_cast<uint32_t*>(page_table.contents);
+    for (uint32_t l = 0; l < MAXM; ++l)
+      for (uint32_t p = 0; p < NC_MAX_PAGES; ++p)
+        pt[size_t(l) * NC_MAX_PAGES + p] = p < total_pages ? p : 0u;
+  }
+  if (paged_mode) {
+    phys_pages.resize(total_pages);
+    free_pages.reserve(total_pages);
+    for (uint32_t p = total_pages; p > 0; --p) free_pages.push_back(p - 1);
+  }
   auto cache=[&](bool fp8, uint32_t capacity) {
     auto buf=[&](size_t stride){ return m.C.buf(stride*capacity); };
     return KV{buf(fp8?256:512),buf(fp8?256:512),fp8?buf(8):tmp("dummy"),
@@ -1808,9 +1989,10 @@ void Model::Impl::copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
     else memcpy(cursor,live,bytes);
     cursor += bytes;
   };
+  const size_t lane_bank = lanes.empty() ? 0 : (lanes[active_lane].gdp_base / ng);
   for (Buffer buf : {slot.state, slot.conv}) {
     size_t bytes = buf.length / total_gdp_banks;
-    transfer(buf, restore ? 0 : (read_base/ng)*bytes, bytes);
+    transfer(buf, restore ? lane_bank * bytes : (read_base/ng)*bytes, bytes);
   }
   if (prompt.speculative && m.has_mtp)
     transfer(tmp("hidden"),0,prompt.pending*D*sizeof(float));
@@ -1941,25 +2123,148 @@ void Model::shortlist_add(Rows ids) {
 }
 
 void Model::discard_prompt() {
+  if (impl->paged_mode) {
+    impl->release_lane_pages_impl(impl->active_lane);
+    return;
+  }
 #ifdef __OBJC__
   if (!lineages.empty()) {
     lineages[active]->assistant.ids.clear();
     lineages[active]->used=0;
   }
 #endif
-  for (auto& p : impl->prompts) p.ids.clear();
+  for (auto& p : impl->lane_prompts(impl->active_lane)) p.ids.clear();
+  if (impl->active_lane < impl->lanes.size()) impl->lanes[impl->active_lane].last_used = 0;
 }
 
-void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
-  auto& slots = impl->prompts;
+void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_logits) {
+  if (impl->paged_mode) {
+    if (impl->ckpts.empty()) return;
+    if (ids.size() != pos || !pos || pending > MAXM || pending > pos ||
+        (impl->active_lane == 0 && !impl->slot.image_positions.empty()) ||
+        (speculative && (!pending || (has_mtp && mtp_pos + pending != pos)))) return;
+    const uint32_t npages = (pos + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
+    auto& L = impl->lanes[impl->active_lane];
+    if (L.pages.size() < npages) return;
+    const uint64_t parent_id = L.base_ckpt_id;
+    auto is_shared_branch = [&](uint64_t id, uint64_t self_id) {
+      if (!id) return false;
+      for (const auto& o : impl->ckpts) {
+        if (o.ckpt_id && o.ckpt_id != self_id && o.parent_ckpt_id == id &&
+            o.has_logits && impl->ckpt_valid(o)) {
+          const size_t lim = std::min(o.ids.size(), ids.size());
+          if (!std::equal(o.ids.begin(), o.ids.begin() + lim, ids.begin()))
+            return true; // a sibling prompt checkpoint diverged from this root
+        }
+      }
+      return false;
+    };
+    auto can_replace_linear = [&](const Impl::RadixCkpt& c) {
+      if (!impl->ckpt_valid(c)) return false;
+      if (c.has_logits != with_logits || c.speculative != speculative) return false;
+      const uint32_t ext_refs = c.active_refs - (L.pinned_ckpt_id == c.ckpt_id && c.active_refs > 0 ? 1u : 0u);
+      if (ext_refs > 0) return false;
+      if (!with_logits) {
+        // Replace the previous assistant-end checkpoint attached to this same prompt checkpoint.
+        return parent_id != 0 && c.parent_ckpt_id == parent_id;
+      }
+      if (c.ids.size() >= ids.size() || c.ids.size() * 2 < ids.size()) return false;
+      if (is_shared_branch(c.ckpt_id, c.ckpt_id)) return false;
+      return std::equal(c.ids.begin(), c.ids.end(), ids.begin());
+    };
+    Impl::RadixCkpt* dst = nullptr;
+    // 1. Exact duplicate checkpoint (same tokens & speculative mode).
+    for (auto& c : impl->ckpts) {
+      if (impl->ckpt_valid(c) && c.ids.size() == ids.size() && c.speculative == speculative &&
+          std::equal(c.ids.begin(), c.ids.end(), ids.begin())) {
+        dst = &c;
+        break;
+      }
+    }
+    // 2. Replace the longest unpinned linear ancestor of this session with matching
+    //    (has_logits, speculative), so each active session uses at most 2 slots (prompt + assistant)
+    //    without touching shared system-prompt branch points or sibling sessions.
+    bool reused_in_place = false;
+    if (!dst) {
+      for (auto& c : impl->ckpts) {
+        if (can_replace_linear(c) && (!dst || c.ids.size() > dst->ids.size())) {
+          dst = &c;
+        }
+      }
+      reused_in_place = (dst != nullptr);
+    }
+    // 3. Any empty or invalidated slot.
+    if (!dst) {
+      for (auto& c : impl->ckpts) {
+        if (!impl->ckpt_valid(c)) {
+          c.ckpt_id = 0;
+          c.parent_ckpt_id = 0;
+          c.active_refs = 0;
+          dst = &c;
+          break;
+        }
+      }
+    }
+    // 4. Evict LRU unpinned leaf checkpoint first, then LRU unpinned, then global LRU.
+    if (!dst) {
+      auto pick_lru = [&](bool require_unpinned, bool require_leaf) -> Impl::RadixCkpt* {
+        Impl::RadixCkpt* best = nullptr;
+        for (auto& c : impl->ckpts) {
+          const uint32_t ext_refs = c.active_refs - (L.pinned_ckpt_id == c.ckpt_id && c.active_refs > 0 ? 1u : 0u);
+          if (require_unpinned && ext_refs > 0) continue;
+          if (require_leaf && is_shared_branch(c.ckpt_id, c.ckpt_id)) continue;
+          if (!best || c.last_used < best->last_used) best = &c;
+        }
+        return best;
+      };
+      dst = pick_lru(true, true);
+      if (!dst) dst = pick_lru(true, false);
+      if (!dst) dst = pick_lru(false, false);
+      dst->parent_ckpt_id = 0;
+      dst->active_refs = 0;
+    }
+    const bool exact_dup = (!reused_in_place && dst->ckpt_id != 0 && dst->ids.size() == ids.size());
+    if (!reused_in_place && !exact_dup) {
+      dst->ckpt_id = ++impl->next_ckpt_id;
+      dst->parent_ckpt_id = parent_id;
+    }
+    dst->pending = pending ? pending : 1u;
+    dst->mtp_pos = mtp_pos;
+    dst->speculative = speculative;
+    dst->has_logits = dst->has_logits && exact_dup ? true : with_logits;
+    dst->last_used = ++clock_tick;
+    dst->pages.assign(L.pages.begin(), L.pages.begin() + npages);
+    dst->page_gens.resize(npages);
+    for (uint32_t i = 0; i < npages; ++i) {
+      const uint32_t pid = dst->pages[i];
+      dst->page_gens[i] = impl->phys_pages[pid].gen;
+      impl->phys_pages[pid].last_used = ++impl->page_clock;
+    }
+    impl->copy_prompt(*dst, false, with_logits);
+    dst->ids.assign(ids.begin(), ids.end());
+    if (std::getenv("DANKATTN_NC_CKPT_DEBUG")) {
+      size_t valid_n = 0;
+      for (const auto& c : impl->ckpts) if (impl->ckpt_valid(c)) ++valid_n;
+      fprintf(stderr, "ckpt save lane=%u len=%zu wlog=%d spec=%d pend=%u mode=%s slot=%td valid=%zu/%zu\n",
+              impl->active_lane, ids.size(), int(with_logits), int(speculative), pending,
+              exact_dup ? "dup" : (reused_in_place ? "replace" : "alloc/evict"),
+              dst - impl->ckpts.data(), valid_n, impl->ckpts.size());
+    }
+    L.base_ckpt_id = dst->ckpt_id;
+    L.last_used = dst->last_used;
+    if (with_logits) impl->pin_lane_ckpt(impl->active_lane, *dst);
+    return;
+  }
+  auto& slots = impl->lane_prompts(impl->active_lane);
   if (slots.empty()) return;
   if (ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
-      !impl->slot.image_positions.empty() ||
+      (impl->active_lane == 0 && !impl->slot.image_positions.empty()) ||
       (speculative && has_mtp && mtp_pos+pending!=pos)) return discard_prompt();
 
 #ifdef __OBJC__
   if (!lineages.empty()) lineages[active]->used=++clock_tick;
 #endif
+  if (impl->active_lane < impl->lanes.size()) impl->lanes[impl->active_lane].last_used = ++clock_tick;
   // Resume left only ancestors. Reuse an equal boundary or the first free slot.
   auto it = std::find_if(slots.begin(),slots.end(),[&](const auto& p) {
     return p.ids.empty() || p.ids.size()==pos;
@@ -1972,22 +2277,83 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative) {
   it->pending = pending;
   it->mtp_pos = mtp_pos;
   it->speculative = speculative;
-  impl->copy_prompt(*it,false,true);
+  impl->copy_prompt(*it,false,with_logits);
   it->ids.assign(ids.begin(),ids.end());
 }
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
-#ifdef __OBJC__
-  if (impl->active_lane != 0) return 0; // side lanes do not own the primary checkpoints
-#endif
-  auto& slots = impl->prompts;
+  if (ids.empty()) return 0;
+  if (impl->paged_mode) {
+    impl->release_lane_pages_impl(impl->active_lane);
+    Impl::RadixCkpt* best = nullptr;
+    for (auto& c : impl->ckpts) {
+      if (!impl->ckpt_valid(c)) { c.ids.clear(); continue; }
+      if (c.ids.size() == ids.size() && !c.has_logits) continue;
+      const bool ok_spec = matches(c, ids, speculative, has_mtp) || matches(c, ids, false, has_mtp);
+      if (ok_spec && (!best || c.ids.size() > best->ids.size() ||
+                      (c.ids.size() == best->ids.size() && c.speculative == speculative && best->speculative != speculative)))
+        best = &c;
+    }
+    if (!best) return 0;
+    const uint32_t n = uint32_t(best->ids.size());
+    const uint32_t full_pages = n / NC_PAGE_SIZE;
+    const uint32_t tail_toks = n % NC_PAGE_SIZE;
+    auto& L = impl->lanes[impl->active_lane];
+    auto* pt = static_cast<uint32_t*>(impl->page_table.contents) + size_t(impl->active_lane) * NC_MAX_PAGES;
+    // Pin full pages zero-copy (read-only COW).
+    L.pages.reserve(full_pages + (tail_toks ? 1u : 0u));
+    for (uint32_t lp = 0; lp < full_pages; ++lp) {
+      const uint32_t pid = best->pages[lp];
+      impl->phys_pages[pid].pin++;
+      impl->phys_pages[pid].last_used = ++impl->page_clock;
+      pt[lp] = pid;
+      L.pages.push_back(pid);
+    }
+    // Partial tail page gets a private copy (<= 255 tokens) so appending never mutates shared KV.
+    if (tail_toks > 0) {
+      const uint32_t src_tail = best->pages[full_pages];
+      impl->phys_pages[src_tail].pin++; // protect from alloc_page()
+      const uint32_t new_tail = impl->alloc_page();
+      if (new_tail == UINT32_MAX) {
+        impl->phys_pages[src_tail].pin--;
+        impl->release_lane_pages_impl(impl->active_lane);
+        return 0;
+      }
+      impl->copy_page_tokens(new_tail, src_tail, tail_toks);
+      impl->phys_pages[src_tail].pin--;
+      impl->phys_pages[new_tail].pin++;
+      impl->phys_pages[new_tail].last_used = ++impl->page_clock;
+      pt[full_pages] = new_tail;
+      L.pages.push_back(new_tail);
+    }
+    impl->copy_prompt(*best, true, n == ids.size());
+    impl->read_base = impl->write_base = L.gdp_base;
+    impl->prefixes = 0;
+    pos = n;
+    mtp_pos = best->mtp_pos;
+    shortlist_add(ids.first(pos));
+    best->last_used = ++clock_tick;
+    L.last_used = best->last_used;
+    L.base_ckpt_id = best->ckpt_id;
+    impl->last_resume_was_spec = best->speculative;
+    impl->pin_lane_ckpt(impl->active_lane, *best);
+    impl->sync_active_to_lane();
+    return best->pending;
+  }
+  auto& slots = impl->lane_prompts(impl->active_lane);
+  const uint32_t lane_base = impl->lanes.empty() ? 0u : impl->lanes[impl->active_lane].gdp_base;
   auto restore=[&](auto& p) {
     impl->copy_prompt(p,true,p.ids.size()==ids.size());
-    impl->read_base=impl->write_base=impl->prefixes=0;
+    impl->read_base=impl->write_base=lane_base;
+    impl->prefixes=0;
     pos = uint32_t(p.ids.size());
     mtp_pos = p.mtp_pos;
-    shortlist_reset();
+    if (impl->lanes.size() <= 1) shortlist_reset();
     shortlist_add(ids.first(pos));
+    if (impl->active_lane < impl->lanes.size()) {
+      impl->lanes[impl->active_lane].last_used = ++clock_tick;
+      impl->sync_active_to_lane();
+    }
     return p.pending;
   };
   // The assistant checkpoint is always the youngest descendant. Consume
@@ -2023,10 +2389,8 @@ Rows Model::restored_greedy() {
 }
 
 void Model::reset() {
-  if (impl->active_lane == 0) {
-    shortlist_reset();
-    discard_prompt();
-  }
+  if (impl->lanes.size() <= 1) shortlist_reset();
+  discard_prompt();
   gpu.wait_copies();
   pos=mtp_pos=0;
   auto& s=impl->slot;
@@ -2121,6 +2485,42 @@ uint32_t Model::lane_pos(uint32_t lane) const {
   if (lane >= impl->lanes.size()) mtl::die("lane_pos out of range");
   return lane == impl->active_lane ? pos : impl->lanes[lane].pos;
 }
+size_t Model::lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const {
+  if (impl->paged_mode) return radix_match_len(ids, speculative);
+  if (lane >= impl->lanes.size() || ids.empty()) return 0;
+  size_t best = 0;
+  for (const auto& p : impl->lane_prompts(lane)) {
+    if (p.ids.size() > best && matches(p, ids, speculative, has_mtp)) best = p.ids.size();
+  }
+  return best;
+}
+size_t Model::radix_match_len(Rows ids, bool speculative) const {
+  if (!impl->paged_mode || ids.empty()) return 0;
+  size_t best = 0;
+  for (const auto& c : impl->ckpts) {
+    if (!impl->ckpt_valid(c)) continue;
+    if (c.ids.size() == ids.size() && !c.has_logits) continue;
+    if ((matches(c, ids, speculative, has_mtp) || matches(c, ids, false, has_mtp)) && c.ids.size() > best)
+      best = c.ids.size();
+  }
+  return best;
+}
+bool Model::last_resumed_spec() const {
+  return impl->last_resume_was_spec;
+}
+uint32_t Model::pool_available_pages() const {
+  return impl->avail_pages();
+}
+uint32_t Model::pool_total_pages() const {
+  return impl->total_pages;
+}
+void Model::release_lane_pages(uint32_t lane) {
+  impl->release_lane_pages_impl(lane);
+}
+uint64_t Model::lane_last_used(uint32_t lane) const {
+  if (lane >= impl->lanes.size()) return 0;
+  return impl->lanes[lane].last_used;
+}
 void Model::set_active_lane(uint32_t lane) {
   if (lane >= impl->lanes.size()) mtl::die("set_active_lane out of range");
   if (lane == impl->active_lane) return;
@@ -2159,6 +2559,9 @@ void Model::restore_lane_hidden(uint32_t count) {
   if (!count || count != L.pending_count) mtl::die("lane hidden count mismatch");
   gpu.wait_copies();
   memcpy(impl->tmp("hidden").contents, L.pending_hidden.data(), size_t(count) * D * sizeof(float));
+}
+bool Model::has_lane_hidden(uint32_t lane, uint32_t count) const {
+  return lane < impl->lanes.size() && count > 0 && count == impl->lanes[lane].pending_count;
 }
 
 void Model::capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count) {
@@ -2202,12 +2605,13 @@ Tokens Model::draft_lanes_k1(std::span<const uint32_t> lane_ids, const std::vect
     for (uint32_t i = 0; i < B; ++i) {
       const auto& L = p.lanes[lane_ids[i]];
       const uint32_t cnt = uint32_t(shifted[i].size());
+      p.ensure_lane_pages(lane_ids[i], L.mtp_pos + cnt);
       memcpy(id_dst + r, shifted[i].data(), cnt * sizeof(uint32_t));
       memcpy(hid_dst + size_t(r) * D, L.pending_hidden.data(), size_t(cnt) * D * sizeof(float));
       for (uint32_t j = 0; j < cnt; ++j) {
         const uint32_t pos_j = L.mtp_pos + j;
         if (pos_j >= L.cap) mtl::die("draft_lanes_k1 mtp_pos overflow");
-        da.lanes[r + j] = {pos_j, L.kv_base};
+        da.lanes[r + j] = {pos_j, lane_ids[i]};
         if (pos_j + 1 > max_keys) max_keys = pos_j + 1;
         if (pos_j + 1 > INDEX_TOPK) any_select = true;
       }
@@ -2320,8 +2724,19 @@ void Model::save_shared_prefix(uint32_t lane, Rows tokens) {
   for (size_t a = 0; a < na; ++a) {
     const auto& kv = impl->slot.trunk[a];
     auto copy_out = [&](Buffer b, size_t stride) {
-      memcpy(out, static_cast<const char*>(b.contents) + size_t(L.kv_base) * stride, size_t(n) * stride);
-      out += size_t(n) * stride;
+      if (impl->paged_mode) {
+        uint32_t rem = n, lp = 0;
+        while (rem > 0) {
+          const uint32_t chunk = std::min<uint32_t>(rem, NC_PAGE_SIZE);
+          const size_t phys = size_t(L.pages[lp++]) * NC_PAGE_SIZE;
+          memcpy(out, static_cast<const char*>(b.contents) + phys * stride, size_t(chunk) * stride);
+          out += size_t(chunk) * stride;
+          rem -= chunk;
+        }
+      } else {
+        memcpy(out, static_cast<const char*>(b.contents) + size_t(L.kv_base) * stride, size_t(n) * stride);
+        out += size_t(n) * stride;
+      }
     };
     copy_out(kv.k, 256);
     copy_out(kv.v, 256);
@@ -2349,6 +2764,8 @@ uint32_t Model::fork_shared_prefix(uint32_t lane, Rows ids) {
   gpu.wait_copies();
   auto& L = impl->lanes[lane];
   const uint32_t n = uint32_t(best->tokens.size());
+  impl->release_lane_pages_impl(lane);
+  impl->ensure_lane_pages(lane, n);
   const size_t state_bank = impl->slot.state.length / impl->total_gdp_banks;
   const size_t conv_bank = impl->slot.conv.length / impl->total_gdp_banks;
   const size_t bank_idx = L.gdp_base / impl->ng;
@@ -2359,8 +2776,19 @@ uint32_t Model::fork_shared_prefix(uint32_t lane, Rows ids) {
   for (size_t a = 0; a < na; ++a) {
     auto& kv = impl->slot.trunk[a];
     auto copy_in = [&](Buffer b, size_t stride) {
-      memcpy(static_cast<char*>(b.contents) + size_t(L.kv_base) * stride, src, size_t(n) * stride);
-      src += size_t(n) * stride;
+      if (impl->paged_mode) {
+        uint32_t rem = n, lp = 0;
+        while (rem > 0) {
+          const uint32_t chunk = std::min<uint32_t>(rem, NC_PAGE_SIZE);
+          const size_t phys = size_t(L.pages[lp++]) * NC_PAGE_SIZE;
+          memcpy(static_cast<char*>(b.contents) + phys * stride, src, size_t(chunk) * stride);
+          src += size_t(chunk) * stride;
+          rem -= chunk;
+        }
+      } else {
+        memcpy(static_cast<char*>(b.contents) + size_t(L.kv_base) * stride, src, size_t(n) * stride);
+        src += size_t(n) * stride;
+      }
     };
     copy_in(kv.k, 256);
     copy_in(kv.v, 256);
@@ -2393,6 +2821,7 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
   validate(ids,cap-mtp_pos,depth ? MAXM : PFM);
   if (!has_mtp || depth > MAX_MTP_DEPTH || (depth && depth-1 > cap-mtp_pos-ids.size()))
     mtl::die("invalid MTP step");
+  impl->ensure_lane_pages(impl->active_lane, mtp_pos + uint32_t(ids.size()) + depth);
   @autoreleasepool {
     auto& p=*impl;
     auto input=p.tmp("ids");

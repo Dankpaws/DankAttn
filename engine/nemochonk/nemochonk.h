@@ -44,7 +44,7 @@ struct Model {
   size_t prompt_slots() const;
   uint32_t resume_prompt(Rows ids, bool speculative);
   Rows restored_greedy();
-  void save_prompt(Rows ids, uint32_t pending, bool speculative);
+  void save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_logits = true);
   void discard_prompt();
   void save();
   // After save and one verification step, commit a nonempty proper
@@ -62,6 +62,13 @@ struct Model {
   uint32_t lane_count() const;
   uint32_t lane_capacity(uint32_t lane) const;
   uint32_t lane_pos(uint32_t lane) const;
+  size_t lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const;
+  size_t radix_match_len(Rows ids, bool speculative) const;
+  bool last_resumed_spec() const;
+  uint32_t pool_available_pages() const;
+  uint32_t pool_total_pages() const;
+  void release_lane_pages(uint32_t lane);
+  uint64_t lane_last_used(uint32_t lane) const;
   void set_active_lane(uint32_t lane);
   void reset_lane(uint32_t lane);
   // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
@@ -70,6 +77,7 @@ struct Model {
   // Batched K=1 MTP speculative decode across 1..4 independent lanes (2 rows per lane).
   uint32_t spec_lane_limit() const;
   void restore_lane_hidden(uint32_t count);
+  bool has_lane_hidden(uint32_t lane, uint32_t count) const;
   void capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count);
   Tokens draft_lanes_k1(std::span<const uint32_t> lanes, const std::vector<Tokens>& shifted);
   Rows step_lanes_v2(std::span<const uint32_t> lanes, Rows pairs, bool greedy = false);
