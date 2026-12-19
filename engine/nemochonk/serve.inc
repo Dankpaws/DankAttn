@@ -158,6 +158,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       dankattn::env_i_alias("DANKATTN_NC_LANE_DEPTH", nullptr, 1), 1, 4));
   const bool adaptive = nc_opt_in("DANKATTN_NC_LANE_ADAPTIVE");
   LaneCosts costs;
+  BatchProgress progress;
   bool prefer_ar = false;
   size_t spec_rr = 0;
   const uint32_t primary_cap = m.lane_capacity(0);
@@ -549,12 +550,24 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const auto ready = uint32_t(spec_ready.size()+ar_ready.size());
       const bool greedy = std::all_of(spec_ready.begin(), spec_ready.end(),
           [&](uint32_t i) { return lanes[i].gpu_greedy; });
-      const bool allow = LanePolicy::batch_allowed(ready, lane_spec_max_b, greedy);
+      bool allow = ar_ready.empty() && LanePolicy::batch_allowed(ready, lane_spec_max_b, greedy);
+      if (allow && ready >= 2) {
+        uint64_t ids[4]{};
+        unsigned n = 0, remaining = 0;
+        for (auto i : spec_ready) {
+          const auto& L = lanes[i];
+          ids[n++] = L.q->rid;
+          remaining = std::max(remaining, L.max_new-L.count);
+        }
+        allow = progress.allow(ids, n, remaining);
+      } else {
+        progress = {};
+      }
       bool draft = false;
       for (auto i : spec_ready) {
         auto& L = lanes[i];
         L.policy.resize(ready);
-        if (allow && ar_ready.empty() && L.policy.depth) {
+        if (allow && L.policy.depth) {
           compact(L);
           draft = true;
         }
@@ -639,6 +652,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         // Commit every lane before finish_lane can release pages or restore scratch.
         m.commit_lanes_v2(batch_lanes, keeps, widths);
         const double ms = std::chrono::duration<double, std::milli>(Clock::now()-begin).count();
+        if (adaptive && B >= 2 && B == nspec) {
+          unsigned remaining = 0;
+          for (auto li : batch_lanes) {
+            const auto& L = lanes[li];
+            remaining = std::max(remaining, L.max_new-L.count);
+          }
+          progress.observe(remaining, ms, baseline);
+        }
         offset = 0;
         for (size_t i = 0; i < B; ++i) {
           auto& L = lanes[batch_lanes[i]];
@@ -648,8 +669,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
             L.policy.plain_step();
           } else {
             L.dec->pending = keeps[i];
+            // A single plain lane would still wait for the drafts of its
+            // siblings. Let group progress control fallback in sampled batches.
             if (adaptive && !done[i])
-              L.policy.observe(widths[i]-1, keeps[i], ms, baseline, depth_limit);
+              L.policy.observe(widths[i]-1, keeps[i], ms, baseline, depth_limit, B == 1);
           }
           m.shortlist_add(Rows(pairs).subspan(offset, keeps[i]));
           offset += widths[i];

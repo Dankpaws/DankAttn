@@ -23,6 +23,34 @@ struct LaneCosts {
   }
 };
 
+// Compare the change in the longest remaining token budget over the same
+// passes. The identity of the lagging request may change within a window.
+struct BatchProgress {
+  uint64_t members[4]{};
+  unsigned size = 0, rounds = 0, longest = 0, pause = 0;
+  double elapsed = 0;
+
+  bool allow(const uint64_t* ids, unsigned n, unsigned remaining) {
+    if (!n || n > 4) { *this = {}; return false; }
+    if (size != n || !std::equal(ids, ids+n, members)) {
+      *this = {};
+      std::copy_n(ids, n, members);
+      size = n;
+    }
+    if (pause) { --pause; return false; }
+    if (!rounds) longest = remaining;
+    return true;
+  }
+  void observe(unsigned remaining, double ms, double baseline) {
+    elapsed += ms;
+    if (++rounds < 24) return;
+    if (longest > remaining && elapsed > baseline * (longest-remaining) * 1.03)
+      pause = 96;
+    rounds = 0;
+    elapsed = 0;
+  }
+};
+
 struct LanePolicy {
   unsigned depth = 1, samples = 0, tokens = 0, full = 0, batch = 0, cooldown = 0;
   double elapsed = 0, previous[5]{};
@@ -41,7 +69,7 @@ struct LanePolicy {
   void plain_step() {
     if (cooldown && !--cooldown) depth = 1;
   }
-  void observe(unsigned tried, unsigned kept, double ms, double baseline, unsigned limit) {
+  void observe(unsigned tried, unsigned kept, double ms, double baseline, unsigned limit, bool allow_plain = true) {
     if (!depth || tried != depth || ms <= 0 || baseline <= 0) return;
     elapsed += ms;
     tokens += kept;
@@ -52,7 +80,7 @@ struct LanePolicy {
     if (depth > 1 && (per_token >= previous[depth-1]*0.99 || per_token > baseline)) {
       --depth;
       cooldown = 48;
-    } else if (depth == 1 && per_token > baseline*1.10 && full <= 5) {
+    } else if (allow_plain && depth == 1 && per_token > baseline*1.10 && full <= 5) {
       depth = 0;
       cooldown = 48;
     } else if (cooldown) {

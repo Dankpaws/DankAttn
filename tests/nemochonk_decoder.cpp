@@ -553,6 +553,23 @@ static void test_prefix() {
 }
 
 static void test_lane_policy() {
+  BatchProgress group;
+  uint64_t ids[] = {1, 2, 3};
+  for (unsigned t = 0; t < 24; ++t) {
+    assert(group.allow(ids, 3, 400-t));
+    group.observe(399-t, 15, 12);
+  }
+  for (unsigned t = 0; t < 96; ++t) assert(!group.allow(ids, 3, 376-t));
+  assert(group.allow(ids, 3, 280));
+  for (unsigned t = 0; t < 24; ++t) {
+    assert(group.allow(ids, 3, 280-2*t));
+    group.observe(278-2*t, 15, 12);
+  }
+  assert(group.allow(ids, 3, 232));
+  group.pause = 32;
+  ids[1] = 4;
+  assert(group.allow(ids, 3, 240));
+  assert(!group.allow(ids, 5, 240));
   LaneCosts cost;
   cost.observe(3, 0, 100);
   assert(cost.baseline(3, 0)>11.4 && cost.baseline(3, 65536)==11.9);
