@@ -28,6 +28,24 @@ def stub():
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):
+    def test_timing_packets_and_ready_capacity(self):
+        p = stub()
+        p.state_cv, p.state, p._sleep_req, p._burst_stats = threading.Condition(), {}, False, {}
+        p.engine.pid = 1
+        replies = {1: [], 2: []}
+        p.streams = {rid: items.append for rid, items in replies.items()}
+        def end(rid):
+            return struct.pack("<II", rid, 0xFFFFFFFF) + bytes(32)
+        p.engine.stdout = io.BytesIO(
+            struct.pack("<II", 3, 0xFFFFFFFD)
+            + struct.pack("<5If", 2, 0xFFFFFFF3, 11, 5, 9, 12.5)
+            + end(1) + end(2))
+        p._demux(p.engine)
+        self.assertEqual(p.reported_lanes, 3)
+        self.assertNotIn("timings", replies[1][0])
+        self.assertEqual(replies[2][0]["timings"], dict(
+            draft_tokens=11, verify_passes=5, verified_tokens=9, queue_ms=12.5))
+
     async def test_foreground_lifecycle(self):
         p = stub()
 
