@@ -659,9 +659,8 @@ kernel void nc_gdp_decode_step_ogate_lanes(device const float* mixed [[buffer(0)
   }
 }
 
-// Batched K=1 speculative verify across B independent lanes (2 rows per lane: anchor + draft).
-// Grid: (NC_C4/32 + 2, B), 32 threads.
-// Writes post-anchor (keep=1) ring into L.read_slot and post-draft (keep=2) ring into L.write_slot.
+// Grid (NC_C4/32 + max_width, B), 32 threads. Each lane saves its
+// ring after every prefix so the host can commit without replay.
 kernel void nc_gdp_conv_silu_gates_lanes_v2(device const float4* raw [[buffer(0)]],
                                             device const bfloat4* conv [[buffer(1)]],
                                             device float4* ring [[buffer(2)]],

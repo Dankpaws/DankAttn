@@ -192,7 +192,7 @@ struct NcGdpNormArgs {
   NcUint packed, readout_bf16, gate_bf16;
 };
 
-// Per-lane descriptor for batched AR GDP decode (1 row per lane, B <= NC_GDP_MAXM).
+// Per-lane GDP descriptor. Verification packs 1..5 rows per lane.
 struct NcLaneGdp {
   NcUint read_slot;   // base GDP bank offset (multiple of ng)
   NcUint write_slot;  // dst GDP bank offset (multiple of ng)
@@ -203,7 +203,7 @@ struct NcLaneGdp {
 struct NcGdpLanesArgs {
   NcUint B;           // active lanes (1..NC_GDP_MAXM)
   NcUint cache;       // GDP layer index within bank (0..ng-1)
-  NcUint pad0, pad1;
+  NcUint max_width, pad;
   NcLaneGdp lanes[NC_GDP_MAXM];
 };
 

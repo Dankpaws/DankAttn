@@ -6,6 +6,7 @@
 #include "engine/nemochonk/kernel_args.h"
 #include "engine/nemochonk/vision.h"
 #include "engine/nemochonk/policy.h"
+#include "engine/nemochonk/lane_policy.h"
 #include <bit>
 #include <cassert>
 #include <cstdlib>
@@ -95,7 +96,15 @@ struct Model {
   std::vector<Prompt> prompts;
   size_t prompt_slots() const;
   void discard_prompt();
-  void save_prompt(Rows, uint32_t, bool);
+  // Single-lane CPU model. The Metal checks exercise paged resume and lane state.
+  struct Lane { uint32_t gdp_base = 0; uint64_t last_used = 0; };
+  std::array<Lane,1> lanes{};
+  uint32_t active_lane = 0;
+  uint64_t clock_tick = 0;
+  std::vector<Prompt>& lane_prompts(uint32_t lane) { assert(!lane); return prompts; }
+  void sync_active_to_lane() {}
+  void ensure_lane_pages(uint32_t lane, uint32_t end) { assert(!lane && end <= cap); }
+  void save_prompt(Rows, uint32_t, bool, bool = true);
   uint32_t resume_prompt(Rows, bool);
   Rows restored_greedy();
   void copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
@@ -181,7 +190,7 @@ struct Model {
   void shortlist_reset();
   void shortlist_add(Rows);
   struct Raw { Buffer b; size_t off=0, bytes=0; };
-  uint32_t input[PFM], output[MAX_MTP_DEPTH+MTP_DEPTH], hidden, draft_hidden;
+  uint32_t input[PFM], output[MAXM], hidden, draft_hidden;
   uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
   bool chain=false, cache_pass=false;
   Buffer tmp(std::string_view key, size_t bytes=0) {
@@ -541,6 +550,23 @@ static void test_prefix() {
     assert(m.shifted==Tokens(expected.begin()+1,expected.end()));
   }
   unsetenv("DANKATTN_MTP_DEPTH");
+}
+
+static void test_lane_policy() {
+  LanePolicy fast, slow;
+  for (unsigned depth = 1; depth <= 4; ++depth) {
+    for (int i = 0; i < 8; ++i) {
+      fast.observe(depth, depth + 1, 14, 10, 4);
+      slow.observe(1, 1, 14, 10, 4);
+    }
+    assert(fast.depth == std::min(depth + 1, 4u));
+    assert(slow.depth == 0);
+  }
+  // Even a high acceptance rate must pay for the additional verification.
+  for (int i = 0; i < 8; ++i) fast.observe(4, 5, 60, 10, 4);
+  assert(fast.depth == 3);
+  for (int i = 0; i < 8; ++i) fast.observe(3, 4, 15, 10, 3);
+  assert(fast.depth == 3);
 }
 
 static void test_policy() {
@@ -1041,6 +1067,7 @@ int main() {
   nemochonk::test_margin();
   nemochonk::test_gate_drift();
   nemochonk::test_prefix();
+  nemochonk::test_lane_policy();
   nemochonk::test_policy();
   nemochonk::test_prefill_mtp();
   nemochonk::test_round_flush();

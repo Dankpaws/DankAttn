@@ -1017,7 +1017,7 @@ void Model::Impl::gdp_lanes(const string& p, Buffer x, Buffer mx, Buffer y, cons
   mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
   mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l,false,false,order);
   run(v2 ? nc_gdp_conv_silu_gates_lanes_v2 : nc_gdp_conv_silu_gates_lanes,
-      grid(QKV/128+(v2 ? ga.pad0 : 1),ga.B),32,
+      grid(QKV/128+(v2 ? ga.max_width : 1),ga.B),32,
       {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
        raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g,beta},ga,10);
   if (overlap) {
@@ -1397,7 +1397,7 @@ void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pair
     if (!n || n > 5 || n > L.gdp_banks || L.pos + n > L.cap || row + n > total_M)
       mtl::die("invalid lane verify width");
     ensure_lane_pages(l, L.pos + n);
-    ga.pad0 = std::max(ga.pad0, n);
+    ga.max_width = std::max(ga.max_width, n);
     auto& desc = ga.lanes[i];
     desc = {L.read_base, prefix_bank(L, 1), L.pos, row, n};
     for (uint32_t j = 0; j < n; ++j) {
@@ -2136,11 +2136,11 @@ void Model::shortlist_add(Rows ids) {
 }
 
 void Model::discard_prompt() {
+#ifdef __OBJC__
   if (impl->paged_mode) {
     impl->release_lane_pages_impl(impl->active_lane);
     return;
   }
-#ifdef __OBJC__
   if (!lineages.empty()) {
     lineages[active]->assistant.ids.clear();
     lineages[active]->used=0;
@@ -2151,6 +2151,7 @@ void Model::discard_prompt() {
 }
 
 void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_logits) {
+#ifdef __OBJC__
   if (impl->paged_mode) {
     if (impl->ckpts.empty()) return;
     if (ids.size() != pos || !pos || pending > MAXM || pending > pos ||
@@ -2268,6 +2269,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     if (with_logits) impl->pin_lane_ckpt(impl->active_lane, *dst);
     return;
   }
+#endif
   auto& slots = impl->lane_prompts(impl->active_lane);
   if (slots.empty()) return;
   if (ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
@@ -2296,6 +2298,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   if (ids.empty()) return 0;
+#ifdef __OBJC__
   if (impl->paged_mode) {
     impl->release_lane_pages_impl(impl->active_lane);
     Impl::RadixCkpt* best = nullptr;
@@ -2353,6 +2356,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     impl->sync_active_to_lane();
     return best->pending;
   }
+#endif
   auto& slots = impl->lane_prompts(impl->active_lane);
   const uint32_t lane_base = impl->lanes.empty() ? 0u : impl->lanes[impl->active_lane].gdp_base;
   auto restore=[&](auto& p) {
@@ -2891,6 +2895,7 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
     const bool gated=depth==4 && fourth_margin>0;
     constexpr size_t offset=MAX_MTP_DEPTH*sizeof(uint32_t);
     constexpr size_t margin_bytes=MTP_DEPTH*sizeof(float);
+    static_assert(offset+margin_bytes <= MAXM*sizeof(uint32_t));
     auto tokens=p.tmp("draft_tokens",MAXM*sizeof(uint32_t));
     const uint32_t* drafted=nullptr;
     for (uint32_t i=0;i<depth;++i) {

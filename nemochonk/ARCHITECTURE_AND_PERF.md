@@ -177,6 +177,34 @@ Lookup uses a fixed depth-3 availability threshold and tracks its own yield
 and time by match-length bucket and proposed span. The CLI reports the
 actual depth histogram, lookup acceptance, prefix selections and replays.
 
+**Experimental batched MTP.** With multiple lanes enabled, set
+`DANKATTN_NC_LANE_SPEC_MAX_B` to at least 2 to batch speculative requests.
+This controls how many lanes may draft together. The solo path on lane 0
+has its own policy. Constrained requests stay out of batched speculation.
+
+`DANKATTN_NC_LANE_DEPTH` caps drafts per lane (1 by default, up to 4).
+The verifier fits 16 target rows, including one anchor per lane. With
+four equally deep lanes it fits three drafts each. Three lanes can each
+try four. The scheduler packs each lane's rows consecutively and reserves
+a GDP state bank for every possible prefix. Extra banks for side lanes
+count against the wired budget and can reduce available lanes or pages.
+Depths above 1 require prefix banks on the primary lane.
+
+`DANKATTN_NC_LANE_ADAPTIVE=1` starts each lane at depth 1. The worker
+times four anchor-only target passes per batch size and context bucket.
+Every eight speculative rounds it compares each lane's committed tokens
+per millisecond with that baseline. Productive lanes can increase depth.
+Unproductive lanes can switch to plain decoding while sharing the target
+pass with their siblings. After a lane stops maintaining draft KV it
+stays on plain decoding for the rest of the request. A subsequent request
+that restores a target-only checkpoint also lacks draft KV.
+
+To exercise each commit length deterministically, set
+`DANKATTN_NC_CHECK_PREFIXES=1` for `lanespeccheck 3 4095 12` with
+at least three lanes and depth 4. The check substitutes proposals from
+a serial greedy reference and rotates the first mismatching position.
+Its throughput is artificial. Omit this flag to test actual drafts.
+
 The fourth-draft gate defaults to off (`DANKATTN_NC_FOURTH_MARGIN=0`).
 A finite positive threshold enables a fourth draft when all three initial
 top-1 minus top-2 logit gaps meet the threshold. The GPU measures gaps
