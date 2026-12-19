@@ -379,8 +379,10 @@ require lane zero. Cancelling or finishing returns a lane's grant.
 Decode work alternates with prefill slices. After four missed slices an
 unrelated prefill gets priority over shorter arrivals. Work toward a shared
 fork also advances its waiters. Before doing local work, a waiting request can
-switch from a warm ancestor to a newer matching checkpoint. Exact hits need
-saved logits. A speculative reader privately copies pages starting with the
+switch from a warm ancestor to a newer matching checkpoint. While the
+shared extension remains in the cache, eviction treats that ancestor as a
+branch point so the parent can resume from the same state. This preference
+can yield to memory pressure. Exact hits need saved logits. A speculative reader privately copies pages starting with the
 first uncommitted draft row, even if the target ends on a full page. A failed
 copy releases its temporary pins and falls back to cold prefill. Cache state
 lasts only for the worker lifetime. Use a single trust domain per worker.

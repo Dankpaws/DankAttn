@@ -95,6 +95,7 @@ struct Model::Impl {
     uint64_t parent_ckpt_id = 0;
     uint32_t active_refs = 0;
     uint32_t branch_count = 0;
+    bool shared_parent = false;
     bool has_logits = true;
     double gd_base = 0;  // eviction inflation when last saved or resumed
     uint32_t gd_hits = 1; // saves and resumes since this slot was filled
@@ -2270,7 +2271,10 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         return double(c.gd_hits) * (double(c.ids.size() > base ? c.ids.size() - base : 0) + 192.0);
       };
       auto rank = [&](const auto& c) {
-        return std::pair{c.branch_count >= 2 ? 2 : c.ckpt_id == parent_id ? 1 : 0,
+        // A coalesced fanout has just one child here, the shared extension.
+        // Protect the original return point while that child still exists.
+        const bool fanout = c.branch_count >= 2 || (c.branch_count && c.shared_parent);
+        return std::pair{fanout ? 2 : c.ckpt_id == parent_id ? 1 : 0,
                          impl->ckpt_lru ? double(c.last_used) : c.gd_base + cost(c)};
       };
       for (auto& c : impl->ckpts) {
@@ -2289,6 +2293,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     dst->last_used = ++clock_tick;
     dst->gd_base = impl->gd_inflation;
     dst->gd_hits = 1;
+    dst->shared_parent = false;
     dst->pages.assign(L.pages.begin(), L.pages.begin() + npages);
     dst->page_gens.resize(npages);
     for (uint32_t i = 0; i < npages; ++i) {
@@ -2341,6 +2346,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   if (ids.empty()) return 0;
 #ifdef __OBJC__
   if (impl->paged_mode) {
+    const auto previous = impl->lanes[impl->active_lane].pinned_ckpt_id;
     impl->release_lane_pages_impl(impl->active_lane);
     auto* best = impl->radix_match(ids, speculative);
     if (!best) return 0;
@@ -2368,6 +2374,13 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     L.last_used = best->last_used;
     L.base_ckpt_id = best->ckpt_id;
     impl->last_resume_was_spec = resume_spec;
+    // Another lane built a longer prefix while this request was waiting.
+    // Count the old checkpoint as a fork even though the lanes now share
+    // a single continuation. This is an eviction preference, never a pin.
+    if (previous && previous != best->ckpt_id) {
+      auto* prior = impl->find_ckpt_by_id(previous);
+      if (prior && prior->ids.size() < n) prior->shared_parent = true;
+    }
     impl->pin_lane_ckpt(impl->active_lane, *best);
     impl->sync_active_to_lane();
     return best->pending;
