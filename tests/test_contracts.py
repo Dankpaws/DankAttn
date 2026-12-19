@@ -196,6 +196,63 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
         await res.body_iterator.aclose()
         self.assertCountEqual(eng.cancelled, [1, 2])
 
+    async def test_composed_schema_delivery(self):
+        string = {"type": "string"}
+        integer = {"type": "integer"}
+        cases = [
+            ({"anyOf": [string], "oneOf": [integer]}, False),
+            ({"$ref": "#/$defs/missing"}, False),
+            ({"type": "string", "anyOf": [string], "minLength": 2}, False),
+            ({"const": "x", "type": "integer"}, False),
+            ({"enum": ["x"], "type": "integer"}, False),
+            ({"$defs": {"s": string}, "$ref": "#/$defs/s", "type": "integer"}, False),
+            ({"anyOf": [string], "oneOf": [string]}, True),
+            ({"oneOf": [string, {"const": "x"}]}, False),
+        ]
+        for schema, valid in cases:
+            with self.subTest(schema=schema):
+                rf = dict(type="json_schema", json_schema=dict(name="s", schema=schema))
+                opts = dict(response_format=rf, stream_options={"include_usage": True})
+                obj = await complete(Engine(), [tokens('"x"')], False, **opts)
+                parts = await collect(await complete(Engine(), [tokens('"x"')], True, **opts))
+                self.assertEqual(obj["usage"]["dankattn"]["schema"]["valid"], valid)
+                self.assertEqual(json.loads(parts[-2][6:])["usage"], obj["usage"])
+
+                rf["json_schema"]["strict"] = True
+                obj = await complete(Engine(), [tokens('"x"')], False, **opts)
+                parts = await collect(await complete(Engine(), [tokens('"x"')], True, **opts))
+                if valid:
+                    self.assertEqual(obj["choices"][0]["message"]["content"], '"x"')
+                    self.assertIn("[DONE]", parts[-1])
+                    self.assertEqual(json.loads(parts[1][6:])["choices"][0]["delta"]["content"], '"x"')
+                else:
+                    self.assertEqual(json.loads(obj.body)["error"]["code"], "invalid_structured_output")
+                    self.assertEqual(json.loads(parts[-1][6:])["error"]["code"], "invalid_structured_output")
+                    self.assertNotIn("[DONE]", "".join(parts))
+                    for part in parts[:-1]:
+                        self.assertFalse(json.loads(part[6:])["choices"][0]["delta"].get("content"))
+
+    def test_schema_references_checked_before_submission(self):
+        for ref in ("#/$defs/missing", "https://example.invalid/schema"):
+            schema = {"anyOf": [{"type": "string"}, {"$ref": ref}]}
+            with self.assertRaises(ef.BadRequest):
+                ef.parse_chat_params(dict(response_format=dict(type="json_schema", json_schema=dict(schema=schema))))
+            self.assertFalse(ef.validate_json_schema("x", schema)[0])
+
+    def test_schema_mask_intersections(self):
+        for schema in ({"anyOf": [{"type": "string"}], "oneOf": [{"type": "integer"}]},
+                       {"const": "x", "type": "integer"}, {"enum": ["x"], "type": "integer"},
+                       {"$defs": {"s": {"type": "string"}}, "$ref": "#/$defs/s", "type": "integer"},
+                       {"$defs": {"s": {"anyOf": [{"type": "string"}]}},
+                        "$ref": "#/$defs/s", "anyOf": [{"type": "integer"}]},
+                       {"anyOf": [{"$ref": "#"}, {"type": "integer"}]},
+                       {"$ref": "#/$defs/missing"}):
+            self.assertFalse(ef.JsonSchemaDFA(schema).feed('"x"'), schema)
+        for key in ("anyOf", "allOf", "oneOf"):
+            dfa = ef.JsonSchemaDFA({"type": "number", key: [{"type": "integer"}]})
+            self.assertTrue(dfa.feed("42") and dfa.is_complete())
+            self.assertFalse(dfa.feed(".1"))
+
     async def test_schema_and_usage_independent_of_finish_order(self):
         scripts = [tokens('{"x":1}', reused=9, burst_tokens=3, burst_chunks=1, burst_rollbacks=1),
                    tokens("[]", reused=1)]

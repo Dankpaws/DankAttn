@@ -11,7 +11,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format, schema_system_hint, validate_json_schema
+from json_schema_dfa import (JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format,
+                             schema_system_hint, schema_validator, validate_json_schema)
 from responses_compat import register_responses_routes
 
 # Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
@@ -1867,6 +1868,13 @@ def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_t
     logprobs = bool(body.get("logprobs"))
     top_logprobs = num(body, "top_logprobs", int, 0, 0, 20) if logprobs else None
     rf = parse_response_format(body)
+    if rf and rf["type"] == "json_schema":
+        if not isinstance(rf["strict"], bool):
+            raise BadRequest("response_format.json_schema.strict must be a boolean")
+        try:
+            schema_validator(rf["schema"])
+        except ValueError as exc:
+            raise BadRequest(f"invalid response_format schema: {exc}") from exc
     raw_format = body.get("response_format")
     if raw_format is not None and rf is None and not (
             isinstance(raw_format, dict) and raw_format.get("type") == "text"):

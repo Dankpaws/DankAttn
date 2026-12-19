@@ -132,6 +132,8 @@ class Choice:
                 calls = []
         if rf:
             content, self.schema = check_schema(content, rf)
+            if rf.get("strict") and not self.schema["valid"]:
+                raise ef.ModelOutputError("invalid_structured_output", "Output failed JSON Schema validation")
         msg = {"role": "assistant", "content": content or None}
         if self.sp.reasoning:
             msg["reasoning_content"] = self.sp.reasoning
@@ -153,19 +155,20 @@ class Choice:
             yield self.delta(tool_calls=[dict(c, index=i) for i, c in enumerate(calls)])
 
 
+def _reject_constant(value):
+    raise ValueError(f"{value} is not a JSON number")
+
+
 def check_schema(content, rf):
     cleaned = content or ""
     lines = cleaned.strip().split("\n")
     if cleaned.lstrip().startswith("```") and len(lines) >= 3 and lines[-1].strip() == "```":
         cleaned = "\n".join(lines[1:-1]).strip()
     try:
-        value = json.loads(cleaned)
+        value = json.loads(cleaned, parse_constant=_reject_constant)
     except ValueError as exc:
         return content, {"valid": False, "error": f"invalid json: {exc}"}
-    try:
-        ok, err = validate_json_schema(value, rf.get("schema"))
-    except (TypeError, ValueError, RecursionError) as exc:
-        return content, {"valid": False, "error": f"schema evaluation failed: {exc}"}
+    ok, err = validate_json_schema(value, rf.get("schema"))
     return cleaned, {"valid": ok, **({"error": err} if err else {})}
 
 
@@ -225,6 +228,7 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
     stream = body.get("stream", False)
     mode = stream_usage_mode or ef.parse_stream_options(body)
     rf = parse_response_format(body)
+    strict = bool(rf and rf.get("strict"))
     want_lp = bool(body.get("logprobs"))
     keep = max((len(s) - 1 for s in stop_strs), default=0)
     marker = tool_start if use_tools else None
@@ -261,9 +265,17 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
                         for choice in choices:
                             yield ef.make_sse_chunk(*meta, {"role": "assistant", "content": ""}, index=choice.index)
                     for delta, lp in deltas:
-                        if stream:
+                        if stream and not strict:
                             yield ef.make_sse_chunk(*meta, delta, logprobs=lp, index=c.index)
                     if c.stats is not None:
+                        # Strict SSE must publish exactly the validated message,
+                        # including any fence removal, never speculative deltas.
+                        if stream and strict:
+                            delta = dict(c.result["message"])
+                            delta.pop("role")
+                            if "tool_calls" in delta:
+                                delta["tool_calls"] = [dict(call, index=i) for i, call in enumerate(delta["tool_calls"])]
+                            yield ef.make_sse_chunk(*meta, delta, logprobs=c.result.get("logprobs"), index=c.index)
                         finished += 1
                         if stream:
                             u = usage(choices) if finished == len(choices) and mode == "inline" else None

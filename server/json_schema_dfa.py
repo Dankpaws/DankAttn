@@ -1,4 +1,4 @@
-"""Zero-dependency incremental JSON & JSON-Schema DFA and vocabulary masker for DankAttn.
+"""Incremental JSON & JSON-Schema DFA and vocabulary masker for DankAttn.
 
 Supports OpenAI `response_format`:
   - {"type": "json_object"}
@@ -22,52 +22,140 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
+from jsonschema import Draft202012Validator, SchemaError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
 
-def _resolve_ref(schema: dict, root: dict, _depth: int = 0, flatten_all_of: bool = True) -> dict:
-    if not isinstance(schema, dict) or _depth > 16:
-        return schema if isinstance(schema, dict) else {}
+
+def schema_validator(schema):
+    """Check even references in branches that successful anyOf could skip."""
+    try:
+        Draft202012Validator.check_schema(schema)
+        registry = Registry()  # No remote retrieval.
+        root = DRAFT202012.create_resource(schema)
+        pending = [(root, registry.resolver_with_root(root))]
+        while pending:
+            resource, resolver = pending.pop()
+            obj = resource.contents
+            if isinstance(obj, bool):
+                continue
+            for key in ("$ref", "$dynamicRef"):
+                if key in obj:
+                    ref = obj[key]
+                    if not ref.startswith("#"):
+                        raise ValueError("only local schema references are supported")
+                    target = resolver.lookup(ref).contents
+                    if not isinstance(target, (dict, bool)):
+                        raise ValueError("reference does not identify a schema")
+            for child in resource.subresources():
+                pending.append((child, resolver.in_subresource(child)))
+        return Draft202012Validator(schema, registry=registry)
+    except SchemaError as exc:
+        raise ValueError(exc.message) from exc
+    except (Unresolvable, RecursionError, TypeError, KeyError, IndexError) as exc:
+        raise ValueError("invalid or unresolved schema reference") from exc
+
+
+def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None) -> tuple[bool, str]:
+    """Apply Draft 2020-12 to the original schema, never the DFA approximation."""
+    if schema is None:
+        return True, ""
+    try:
+        validator = schema_validator(schema if root is None else root)
+        if root is not None:
+            validator = validator.evolve(schema=schema)
+        error = next(validator.iter_errors(val), None)
+    except (Unresolvable, RecursionError, TypeError, ValueError, ArithmeticError, re.error) as exc:
+        return False, f"schema evaluation failed: {exc}"
+    return (False, error.message) if error else (True, "")
+
+
+def _type_set(t):
+    types = {t} if isinstance(t, str) else set(t)
+    if "number" in types:
+        types.add("integer")
+    return types
+
+
+_JSON_TYPES = frozenset(("object", "array", "string", "number", "integer", "boolean", "null"))
+_VALUE_TYPES = {type(None): "null", bool: "boolean", int: "integer", float: "number",
+                str: "string", list: "array", dict: "object"}
+
+
+def _value_type(value):
+    if isinstance(value, float) and value.is_integer():
+        return "integer"
+    return _VALUE_TYPES[type(value)]
+
+
+def _allowed_types(schema, root, refs=()):
+    # Only descend through alternatives at this value. A child property
+    # starts a new value, so recursive object definitions still work.
+    sch = _resolve_ref(schema, root, refs)
+    if isinstance(schema, dict) and "$ref" in schema:
+        refs = (*refs, schema["$ref"])
+    allowed = set(_JSON_TYPES)
+    if "type" in sch:
+        allowed &= _type_set(sch["type"])
+    elif "properties" in sch:
+        allowed &= {"object"}
+    if "const" in sch:
+        allowed &= {_value_type(sch["const"])}
+    if "enum" in sch:
+        allowed &= {_value_type(v) for v in sch["enum"]}
+    # Alternatives form a union within each keyword. Sibling keywords must
+    # all hold. Exact oneOf cardinality needs the complete value.
+    for key in ("anyOf", "oneOf"):
+        if key in sch:
+            alternatives = set()
+            for sub in sch[key]:
+                alternatives.update(_allowed_types(sub, root, refs))
+            allowed &= alternatives
+    return allowed
+
+
+def _resolve_ref(schema: dict, root: dict, refs=()) -> dict:
+    if schema is False:
+        return {"type": []}
+    if not isinstance(schema, dict):
+        return {}
     if "$ref" in schema:
-        ref = schema["$ref"]
-        if isinstance(ref, str) and ref.startswith("#/"):
-            cur: Any = root
-            for part in ref[2:].split("/"):
-                part = part.replace("~1", "/").replace("~0", "~")
-                if isinstance(cur, dict) and part in cur:
-                    cur = cur[part]
-                else:
-                    cur = None
-                    break
-            if isinstance(cur, dict):
-                schema = _resolve_ref(cur, root, _depth + 1, flatten_all_of=flatten_all_of)
-    if flatten_all_of and isinstance(schema.get("allOf"), list) and schema["allOf"]:
-        return _merge_all_of(schema, root, _depth + 1)
+        if schema["$ref"] in refs:
+            return {"type": []}
+        refs = (*refs, schema["$ref"])
+        try:
+            target = Registry().resolver_with_root(DRAFT202012.create_resource(root)).lookup(schema["$ref"]).contents
+        except (Unresolvable, ValueError, TypeError, IndexError):
+            return {"type": []}
+        siblings = {k: v for k, v in schema.items() if k != "$ref"}
+        resolved = _resolve_ref(target, root, refs)
+        if not siblings:
+            return resolved
+        schema = {"allOf": [resolved, siblings]}
+    if isinstance(schema.get("allOf"), list) and schema["allOf"]:
+        return _merge_all_of(schema, root, refs)
     return schema
 
 
-def _merge_all_of(schema: dict, root: dict, _depth: int = 0) -> dict:
+def _merge_all_of(schema: dict, root: dict, refs=()) -> dict:
     """Flatten `allOf` subschemas into a single effective schema dict for incremental DFA matching."""
-    parts = [s for s in schema.get("allOf", []) if isinstance(s, dict)]
+    parts = schema.get("allOf", [])
     if not parts:
         return schema
     merged: dict[str, Any] = {k: v for k, v in schema.items() if k != "allOf"}
-    allowed_types: set[str] | None = None
-    if "type" in merged:
-        t0 = merged["type"]
-        allowed_types = {t0} if isinstance(t0, str) else (set(t0) if isinstance(t0, list) else None)
+    allowed_types = _allowed_types(merged, root, refs)
     props: dict[str, Any] = dict(merged.get("properties") or {})
     req: list[str] = list(merged.get("required") or [])
     req_seen = set(req)
     addl = merged.get("additionalProperties", True)
     for raw_sub in parts:
-        sub = _resolve_ref(raw_sub, root, _depth)
-        if "type" in sub:
-            st = sub["type"]
-            st_set = {st} if isinstance(st, str) else (set(st) if isinstance(st, list) else set())
-            allowed_types = st_set if allowed_types is None else (allowed_types & st_set)
+        sub = _resolve_ref(raw_sub, root, refs)
+        allowed_types &= _allowed_types(sub, root, refs)
         if "properties" in sub and isinstance(sub["properties"], dict):
             for k, v in sub["properties"].items():
                 if k in props and isinstance(props[k], dict) and isinstance(v, dict):
-                    props[k] = _merge_all_of({"allOf": [props[k], v]}, root, _depth + 1)
+                    props[k] = _merge_all_of({"allOf": [props[k], v]}, root, refs)
                 else:
                     props[k] = v
         for r in sub.get("required") or []:
@@ -82,7 +170,7 @@ def _merge_all_of(schema: dict, root: dict, _depth: int = 0) -> dict:
         for k in ("const", "enum", "items", "minLength", "maxLength", "minItems", "maxItems", "anyOf", "oneOf"):
             if k in sub and k not in merged:
                 merged[k] = sub[k]
-    if allowed_types is not None:
+    if allowed_types != _JSON_TYPES:
         if len(allowed_types) == 1:
             merged["type"] = next(iter(allowed_types))
         else:
@@ -94,98 +182,6 @@ def _merge_all_of(schema: dict, root: dict, _depth: int = 0) -> dict:
     if addl is not True:
         merged["additionalProperties"] = addl
     return merged
-
-
-def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None) -> tuple[bool, str]:
-    """Validate a parsed JSON value against a JSON Schema subset (object/array/string/number/integer/boolean/null/enum/anyOf/oneOf)."""
-    if not schema:
-        return True, ""
-    if root is None:
-        root = schema
-    schema = _resolve_ref(schema, root, flatten_all_of=False)
-
-    if isinstance(schema.get("allOf"), list):
-        for sub in schema["allOf"]:
-            ok, err = validate_json_schema(val, sub, root)
-            if not ok:
-                return False, f"allOf: {err}"
-
-    if "const" in schema:
-        if val != schema["const"] or type(val) is not type(schema["const"]):
-            return False, f"expected const {schema['const']!r}"
-        return True, ""
-
-    if "enum" in schema:
-        if not any(val == e and type(val) is type(e) for e in schema["enum"]):
-            return False, f"value {val!r} not in enum {schema['enum']!r}"
-        return True, ""
-
-    for comb in ("anyOf", "oneOf"):
-        if comb in schema:
-            hits = [validate_json_schema(val, sub, root)[0] for sub in schema[comb]]
-            ok = sum(hits) >= 1 if comb == "anyOf" else sum(hits) == 1
-            return (True, "") if ok else (False, f"value did not satisfy {comb}")
-
-    t = schema.get("type")
-    if isinstance(t, list):
-        for st in t:
-            ok, _ = validate_json_schema(val, dict(schema, type=st), root)
-            if ok:
-                return True, ""
-        return False, f"value did not match any type in {t}"
-
-    if t == "null":
-        return (val is None, "expected null")
-    if t == "boolean":
-        return (isinstance(val, bool), "expected boolean")
-    if t == "integer":
-        return (isinstance(val, int) and not isinstance(val, bool), "expected integer")
-    if t == "number":
-        return (isinstance(val, (int, float)) and not isinstance(val, bool), "expected number")
-    if t == "string":
-        if not isinstance(val, str):
-            return False, "expected string"
-        if "minLength" in schema and len(val) < schema["minLength"]:
-            return False, "string shorter than minLength"
-        if "maxLength" in schema and len(val) > schema["maxLength"]:
-            return False, "string longer than maxLength"
-        return True, ""
-    if t == "array":
-        if not isinstance(val, list):
-            return False, "expected array"
-        if "minItems" in schema and len(val) < schema["minItems"]:
-            return False, "array shorter than minItems"
-        if "maxItems" in schema and len(val) > schema["maxItems"]:
-            return False, "array longer than maxItems"
-        item_schema = schema.get("items")
-        if isinstance(item_schema, dict):
-            for idx, el in enumerate(val):
-                ok, err = validate_json_schema(el, item_schema, root)
-                if not ok:
-                    return False, f"[{idx}]: {err}"
-        return True, ""
-    if t == "object" or "properties" in schema:
-        if not isinstance(val, dict):
-            return False, "expected object"
-        props = schema.get("properties") or {}
-        req = schema.get("required") or []
-        for k in req:
-            if k not in val:
-                return False, f"missing required key {k!r}"
-        addl = schema.get("additionalProperties", True)
-        for k, v in val.items():
-            if k in props:
-                ok, err = validate_json_schema(v, props[k], root)
-                if not ok:
-                    return False, f".{k}: {err}"
-            elif addl is False:
-                return False, f"unexpected additional property {k!r}"
-            elif isinstance(addl, dict):
-                ok, err = validate_json_schema(v, addl, root)
-                if not ok:
-                    return False, f".{k}: {err}"
-        return True, ""
-    return True, ""
 
 
 _WS = frozenset(" \t\r\n")
@@ -220,7 +216,7 @@ class JsonSchemaDFA:
 
     def __init__(self, schema: dict | None = None, root: dict | None = None):
         self.root = root or schema or {}
-        self.schema = _resolve_ref(schema or {}, self.root)
+        self.schema = _resolve_ref(schema, self.root)
         self._root_key = _fingerprint(self.root)
         self.stack: list[_Frame] = []
         self.mode: str = "value"  # "value"|"string"|"str_esc"|"str_u1".."str_u4"|"num_sign"|"num_zero"|"num_int"|"num_dot"|"num_frac"|"num_e"|"num_esign"|"num_exp"|"lit"|"done"
@@ -293,40 +289,7 @@ class JsonSchemaDFA:
         return c
 
     def _allowed_types(self, sch: dict) -> set[str]:
-        sch = _resolve_ref(sch, self.root)
-        if "const" in sch:
-            v = sch["const"]
-            if v is None: return {"null"}
-            if isinstance(v, bool): return {"boolean"}
-            if isinstance(v, int): return {"integer"}
-            if isinstance(v, float): return {"number"}
-            if isinstance(v, str): return {"string"}
-            if isinstance(v, list): return {"array"}
-            if isinstance(v, dict): return {"object"}
-        if "enum" in sch:
-            out: set[str] = set()
-            for v in sch["enum"]:
-                if v is None: out.add("null")
-                elif isinstance(v, bool): out.add("boolean")
-                elif isinstance(v, int): out.add("integer")
-                elif isinstance(v, float): out.add("number")
-                elif isinstance(v, str): out.add("string")
-                elif isinstance(v, list): out.add("array")
-                elif isinstance(v, dict): out.add("object")
-            return out
-        if "anyOf" in sch or "oneOf" in sch:
-            out = set()
-            for sub in sch.get("anyOf") or sch.get("oneOf") or ():
-                out |= self._allowed_types(sub)
-            return out
-        t = sch.get("type")
-        if isinstance(t, str):
-            return {t}
-        if isinstance(t, list):
-            return set(t)
-        if "properties" in sch:
-            return {"object"}
-        return {"object", "array", "string", "number", "integer", "boolean", "null"}
+        return _allowed_types(sch, self.root)
 
     def _finish_value(self):
         if not self.stack:
@@ -497,7 +460,7 @@ class JsonSchemaDFA:
                     props = top.schema.get("properties") or {}
                     addl = top.schema.get("additionalProperties", True)
                     sub = props.get(top.cur_key) if top.cur_key in props else (addl if isinstance(addl, dict) else {})
-                    self.cur_schema = _resolve_ref(sub or {}, self.root)
+                    self.cur_schema = _resolve_ref(sub, self.root)
                     top.expect = "val"
                     self.mode = "value"
                     return True
@@ -512,13 +475,13 @@ class JsonSchemaDFA:
                     self._finish_value()
                     return True
                 if top.expect == "comma_or_end" and ch == ",":
-                    item_s = top.schema.get("items") if isinstance(top.schema.get("items"), dict) else {}
+                    item_s = top.schema.get("items", {})
                     self.cur_schema = _resolve_ref(item_s, self.root)
                     top.expect = "val"
                     self.mode = "value"
                     return True
                 if top.expect == "val_or_end":
-                    item_s = top.schema.get("items") if isinstance(top.schema.get("items"), dict) else {}
+                    item_s = top.schema.get("items", {})
                     self.cur_schema = _resolve_ref(item_s, self.root)
                     self.mode = "value"
                     return self.feed_char(ch)
@@ -763,7 +726,8 @@ def parse_response_format(body: dict) -> dict | None:
     if rtype == "json_schema":
         js = rf.get("json_schema")
         if isinstance(js, dict) and isinstance(js.get("schema"), dict):
-            return {"type": "json_schema", "name": js.get("name", "response"), "schema": js["schema"]}
+            return {"type": "json_schema", "name": js.get("name", "response"),
+                    "schema": js["schema"], "strict": js.get("strict", False)}
     return None
 
 
