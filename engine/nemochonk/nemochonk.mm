@@ -67,6 +67,8 @@ struct Model::Impl {
     std::vector<Prompt> prompts;
     std::vector<uint32_t> pages; // pinned physical page IDs for logical pages [0..pages.size()-1]
     uint64_t last_used = 0;
+    uint64_t base_ckpt_id = 0;
+    uint64_t pinned_ckpt_id = 0;
   };
   std::vector<Lane> lanes;
   Buffer page_table = nil; // uint32_t[MAXM * NC_MAX_PAGES]
@@ -84,9 +86,36 @@ struct Model::Impl {
     std::vector<uint32_t> pages;
     std::vector<uint64_t> page_gens;
     uint64_t last_used = 0;
+    uint64_t ckpt_id = 0;
+    uint64_t parent_ckpt_id = 0;
+    uint32_t active_refs = 0;
+    uint32_t branch_count = 0;
     bool has_logits = true;
   };
   std::vector<RadixCkpt> ckpts;
+  uint64_t next_ckpt_id = 0;
+  RadixCkpt* find_ckpt_by_id(uint64_t id) {
+    if (!id) return nullptr;
+    for (auto& c : ckpts) if (c.ckpt_id == id) return &c;
+    return nullptr;
+  }
+  void release_lane_ckpt_pin(uint32_t lane) {
+    if (!paged_mode || lane >= lanes.size()) return;
+    auto& L = lanes[lane];
+    if (L.pinned_ckpt_id) {
+      if (auto* c = find_ckpt_by_id(L.pinned_ckpt_id); c && c->active_refs > 0)
+        c->active_refs--;
+      L.pinned_ckpt_id = 0;
+    }
+  }
+  void pin_lane_ckpt(uint32_t lane, RadixCkpt& c) {
+    if (!paged_mode || lane >= lanes.size()) return;
+    auto& L = lanes[lane];
+    if (L.pinned_ckpt_id == c.ckpt_id) return;
+    release_lane_ckpt_pin(lane);
+    c.active_refs++;
+    L.pinned_ckpt_id = c.ckpt_id;
+  }
   bool ckpt_valid(const RadixCkpt& c) const {
     if (c.ids.empty() || c.pages.size() != c.page_gens.size()) return false;
     for (size_t i = 0; i < c.pages.size(); ++i) {
@@ -153,6 +182,7 @@ struct Model::Impl {
   }
   void release_lane_pages_impl(uint32_t lane) {
     if (!paged_mode || lane >= lanes.size()) return;
+    release_lane_ckpt_pin(lane);
     auto& L = lanes[lane];
     for (uint32_t pid : L.pages) {
       if (pid < phys_pages.size()) {
@@ -161,6 +191,7 @@ struct Model::Impl {
       }
     }
     L.pages.clear();
+    L.base_ckpt_id = 0;
   }
   uint32_t avail_pages() const {
     if (!paged_mode) return total_pages;
@@ -1806,9 +1837,11 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
     }
     spec_lanes = m.has_mtp ? num_lanes : 1u;
     // Allocate a shared Radix checkpoint pool (each slot holds GDP state + hidden + logits).
-    const size_t req_ckpts = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_CKPT_SLOTS",nullptr,24),4,48));
+    // With per-lineage ancestor deduplication, each active session uses <=2 slots (prompt + assistant);
+    // 32 slots leaves ample headroom for shared prefixes and branches across 8 lanes.
+    const size_t req_ckpts = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_CKPT_SLOTS",nullptr,32),4,64));
     const size_t ckpt_bytes = snapshot + (1u << 20); // ~32.4 MiB per checkpoint
-    const size_t ckpt_budget = total < WIRED_LIMIT ? (WIRED_LIMIT - total) / 6 : 0;
+    const size_t ckpt_budget = total < WIRED_LIMIT ? (WIRED_LIMIT - total) / 5 : 0;
     while (ckpt_slots < req_ckpts && (ckpt_slots + 1) * ckpt_bytes <= ckpt_budget && total + ckpt_bytes <= WIRED_LIMIT) {
       total += ckpt_bytes;
       ++ckpt_slots;
@@ -2112,7 +2145,26 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     const uint32_t npages = (pos + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
     auto& L = impl->lanes[impl->active_lane];
     if (L.pages.size() < npages) return;
+    const uint64_t parent_id = L.base_ckpt_id;
+    auto is_parent_of_other = [&](uint64_t id, uint64_t self_id) {
+      if (!id) return false;
+      for (const auto& o : impl->ckpts) {
+        if (o.ckpt_id && o.ckpt_id != self_id && o.parent_ckpt_id == id && impl->ckpt_valid(o))
+          return true;
+      }
+      return false;
+    };
+    auto can_replace_linear = [&](const Impl::RadixCkpt& c) {
+      if (!impl->ckpt_valid(c)) return false;
+      if (c.has_logits != with_logits || c.speculative != speculative) return false;
+      if (c.ids.size() >= ids.size() || c.ids.size() * 2 < ids.size()) return false;
+      if (is_parent_of_other(c.ckpt_id, c.ckpt_id)) return false;
+      const uint32_t ext_refs = c.active_refs - (L.pinned_ckpt_id == c.ckpt_id && c.active_refs > 0 ? 1u : 0u);
+      if (ext_refs > 0) return false;
+      return std::equal(c.ids.begin(), c.ids.end(), ids.begin());
+    };
     Impl::RadixCkpt* dst = nullptr;
+    // 1. Exact duplicate checkpoint (same tokens & speculative mode).
     for (auto& c : impl->ckpts) {
       if (impl->ckpt_valid(c) && c.ids.size() == ids.size() && c.speculative == speculative &&
           std::equal(c.ids.begin(), c.ids.end(), ids.begin())) {
@@ -2120,19 +2172,57 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         break;
       }
     }
+    // 2. Replace the longest unpinned linear ancestor of this session with matching
+    //    (has_logits, speculative), so each active session uses at most 2 slots (prompt + assistant)
+    //    without touching shared system-prompt branch points or sibling sessions.
+    bool reused_in_place = false;
     if (!dst) {
       for (auto& c : impl->ckpts) {
-        if (!impl->ckpt_valid(c)) { dst = &c; break; }
+        if (can_replace_linear(c) && (!dst || c.ids.size() > dst->ids.size())) {
+          dst = &c;
+        }
+      }
+      reused_in_place = (dst != nullptr);
+    }
+    // 3. Any empty or invalidated slot.
+    if (!dst) {
+      for (auto& c : impl->ckpts) {
+        if (!impl->ckpt_valid(c)) {
+          c.ckpt_id = 0;
+          c.parent_ckpt_id = 0;
+          c.active_refs = 0;
+          dst = &c;
+          break;
+        }
       }
     }
+    // 4. Evict LRU unpinned leaf checkpoint first, then LRU unpinned, then global LRU.
     if (!dst) {
-      dst = &*std::min_element(impl->ckpts.begin(), impl->ckpts.end(),
-                               [](const auto& a, const auto& b) { return a.last_used < b.last_used; });
+      auto pick_lru = [&](bool require_unpinned, bool require_leaf) -> Impl::RadixCkpt* {
+        Impl::RadixCkpt* best = nullptr;
+        for (auto& c : impl->ckpts) {
+          const uint32_t ext_refs = c.active_refs - (L.pinned_ckpt_id == c.ckpt_id && c.active_refs > 0 ? 1u : 0u);
+          if (require_unpinned && ext_refs > 0) continue;
+          if (require_leaf && is_parent_of_other(c.ckpt_id, c.ckpt_id)) continue;
+          if (!best || c.last_used < best->last_used) best = &c;
+        }
+        return best;
+      };
+      dst = pick_lru(true, true);
+      if (!dst) dst = pick_lru(true, false);
+      if (!dst) dst = pick_lru(false, false);
+      dst->parent_ckpt_id = 0;
+      dst->active_refs = 0;
+    }
+    const bool exact_dup = (!reused_in_place && dst->ckpt_id != 0 && dst->ids.size() == ids.size());
+    if (!reused_in_place && !exact_dup) {
+      dst->ckpt_id = ++impl->next_ckpt_id;
+      dst->parent_ckpt_id = parent_id;
     }
     dst->pending = pending ? pending : 1u;
     dst->mtp_pos = mtp_pos;
     dst->speculative = speculative;
-    dst->has_logits = with_logits;
+    dst->has_logits = dst->has_logits && exact_dup ? true : with_logits;
     dst->last_used = ++clock_tick;
     dst->pages.assign(L.pages.begin(), L.pages.begin() + npages);
     dst->page_gens.resize(npages);
@@ -2143,7 +2233,9 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     }
     impl->copy_prompt(*dst, false, with_logits);
     dst->ids.assign(ids.begin(), ids.end());
+    L.base_ckpt_id = dst->ckpt_id;
     L.last_used = dst->last_used;
+    if (with_logits) impl->pin_lane_ckpt(impl->active_lane, *dst);
     return;
   }
   auto& slots = impl->lane_prompts(impl->active_lane);
@@ -2223,6 +2315,8 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     shortlist_add(ids.first(pos));
     best->last_used = ++clock_tick;
     L.last_used = best->last_used;
+    L.base_ckpt_id = best->ckpt_id;
+    impl->pin_lane_ckpt(impl->active_lane, *best);
     impl->sync_active_to_lane();
     return best->pending;
   }
