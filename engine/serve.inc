@@ -792,9 +792,9 @@ struct Server {
       Run& r = *by[k];
       Think th = r.th;
       uint32_t n = r.n;
-      for (uint32_t j = 0; j < e.size(); j++)
-        if (is_stop(r, e[j]) || th.spent(e[j]) || ++n >= r.max_new || r.q->cancel) return j + 1;
-      return uint32_t(e.size());
+      return dankattn::plan::speculative_prefix(e, r.guard, loop_guard_lim, [&](uint32_t t) {
+        return is_stop(r, t) || th.spent(t) || ++n >= r.max_new || r.q->cancel;
+      });
     };
     lanes[0]->spec_lanes_round(*lanes[0], L, x, acc, out, live, UINT32_MAX, nullptr, &cut);
     spec_rounds++;
@@ -1556,9 +1556,9 @@ struct Server {
         std::function<uint32_t(uint32_t, const std::vector<uint32_t>&)> cut = [&](uint32_t k, const std::vector<uint32_t>& e) {
           Think tk_c = th[k];
           uint32_t nk = n[k];
-          for (uint32_t j = 0; j < e.size(); j++)
-            if (stop_tok(k, e[j]) || tk_c.spent(e[j]) || ++nk >= max_new[k] || g[k]->cancel) return j + 1;
-          return uint32_t(e.size());
+          return dankattn::plan::speculative_prefix(e, guards[k], loop_guard_lim, [&](uint32_t t) {
+            return stop_tok(k, t) || tk_c.spent(t) || ++nk >= max_new[k] || g[k]->cancel;
+          });
         };
         drv.spec_lanes_round(drv, L, x, acc, out, on, UINT32_MAX, nullptr, &cut);
         steps++;
