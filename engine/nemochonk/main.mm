@@ -1,3 +1,4 @@
+#include "admission.h"
 #include "min_p.h"
 #include "lane_policy.h"
 #include "nemochonk.h"
@@ -673,7 +674,7 @@ int main(int argc, char** argv) {
     std::string mode = argv[2];
     uint32_t cap = dankattn::env_u_alias("DANKATTN_CAP","NEMOCHONK_CAP",0);
     if (mode == "serve") {
-      Model m(argv[1], cap ? cap : MAX_CTX);
+      Model m(argv[1], cap ? cap : MAX_CTX, true);
       return serve(m);
     }
     if (mode == "resumecheck") {

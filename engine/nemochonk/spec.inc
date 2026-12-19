@@ -20,6 +20,7 @@ struct Decoder {
   Tokens history;
   SuffixLookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
+  uint32_t verify_passes = 0, verified_tokens = 0;
 
   Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode) {
     if (speculate && m.has_mtp) {
@@ -182,6 +183,7 @@ struct Decoder {
     else m.step(v);
     const auto verified = Clock::now();
     ++rounds;
+    verify_passes += v.size() > 1;
     proposed += span;
     if (!match && !singleton) {
       ++by_depth[span];

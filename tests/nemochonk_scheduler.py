@@ -113,6 +113,18 @@ try:
         assert j["reused"] >= len(root), (i, len(root), j["reused"])
         again = group([ids], [1], False)[0]
         assert again["reused"] == len(ids) and again["out"] == j["out"]
+    # The final shifted draft key lives in a full page. Borrow that page
+    # for AR, then let two speculative readers supply different labels.
+    aligned = tok.encode(" river" * 512).ids[:512]
+    assert len(aligned) == 512
+    original = group([aligned], [1], True)[0]
+    ar = group([aligned], [1], False)[0]
+    assert ar["reused"] == 512 and ar["out"] == original["out"]
+    branches = [aligned + [label] + base["raw_code"] for label in (1011, 1022)]
+    split = group(branches, [32, 32], True)
+    assert all(j["reused"] == 512 and j["rounds"] for j in split)
+    control = group(branches, [32, 32], False)
+    assert [j["out"] for j in split] == [j["out"] for j in control]
     if os.getenv("DANKATTN_NC_BRANCH_CACHE") == "1":
         root = tok.encode(" garden" * 17000).ids
         left, right = root + base["chat_primes"], root + base["raw_code"]
@@ -124,6 +136,15 @@ try:
         pair = group([root + [1011] + base["raw_code"], root + [1022] + base["raw_code"]], [32, 32], True)
         assert max(j["reused"] for j in pair) == len(root)
         assert all(j["rounds"] for j in pair)
+        # All three mount the same warm ancestor before the first finishes
+        # the common extension. The final twin should also mount exact logits.
+        warm = tok.encode(" meadow" * 2049).ids
+        group([warm], [1], True)
+        shared = warm + tok.encode(" forest" * 6145).ids
+        left, right = shared + [1011], shared + [1022]
+        forks = group([left, right, right], [1, 1, 1], True)
+        assert [j["reused"] for j in forks] == [len(warm), len(shared), len(right)]
+        assert forks[1]["out"] == forks[2]["out"] and forks[1]["generated"] == 1
     assert eng.state["restarts"] == 0
     print("lifecycle PASS")
 finally:

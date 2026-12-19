@@ -1,5 +1,7 @@
 #define DANKATTN_MTL4_IMPL
 #include "nemochonk.h"
+#include "checkpoint_pages.h"
+#include "admission.h"
 #include "pack_format.h"
 #include "kernel_args.h"
 #include "dsa_args.h"
@@ -345,7 +347,7 @@ struct Model::Impl {
   enum Order { Joined, Independent };
   dankattn::ResidencyKeeper keeper;
 
-  Impl(Model& model, const string& dir);
+  Impl(Model& model, const string& dir, bool serving);
   void load(const string& dir, size_t& bytes);
   Weight& weight(const string& name, size_t elements, uint32_t bits) {
     auto it = weights.find(name);
@@ -1803,10 +1805,10 @@ struct Model::Lineage {
   Impl::Prompt assistant;
 };
 
-static size_t prompt_slot_count(size_t total, size_t per_slot) {
+static size_t prompt_slot_count(size_t total, size_t per_slot, size_t budget = WIRED_LIMIT) {
   if (!dankattn::env_b_alias("DANKATTN_NC_RESUME",nullptr,false)) return 0;
   size_t slots = std::clamp(dankattn::env_i_alias("DANKATTN_NC_RESUME_SLOTS",nullptr,3),1,4);
-  if (total + slots*per_slot <= WIRED_LIMIT) return slots;
+  if (total + slots*per_slot <= budget) return slots;
   fprintf(stderr,"nemochonk prompt checkpoints exceed wired budget, disabled\n");
   return 0;
 }
@@ -1817,7 +1819,7 @@ static bool matches(const auto& p, Rows ids, bool spec, bool mtp) {
          std::equal(p.ids.begin(),p.ids.end(),ids.begin());
 }
 
-Model::Impl::Impl(Model& model, const string& dir) : m(model) {
+Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   if (!m.cap || m.cap>MAX_CTX) mtl::die("context out of range");
   size_t bytes=0;
   load(dir,bytes);
@@ -1853,7 +1855,19 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   // page rounding and one full-resolution vision encode.
   size_t total=bytes+shortlist_bytes+fixed_arena+2*(state_bytes+conv_bytes)+size_t(m.cap)*(na*660+(m.has_mtp?1156:0))
                +(64u<<20)+(vision ? (1ull<<30) : 0);
-  const size_t available=total < WIRED_LIMIT ? WIRED_LIMIT-total : 0;
+  const bool automatic = serving && !std::getenv("DANKATTN_NC_LANES");
+  uint64_t budget = WIRED_LIMIT;
+  if (automatic) {
+    uint64_t mb = 0;
+    size_t len = sizeof(mb);
+    if (sysctlbyname("iogpu.wired_limit_mb", &mb, &len, nullptr, 0)) mb = 0;
+    const uint64_t limit = mb ? mb << 20 : uint64_t(m.C.dev.recommendedMaxWorkingSetSize);
+    budget = std::min(budget, limit);
+  }
+  // If even the minimum tile cannot fit, preserve the existing single
+  // stream startup warning instead of failing an otherwise loadable pack.
+  const uint64_t slab_limit = budget >= total + score_tile_bytes(m.cap) ? budget : WIRED_LIMIT;
+  const size_t available=total < slab_limit ? slab_limit-total : 0;
   score_slab_bytes=score_bytes(m.cap,available);
   if (m.cap > INDEX_TOPK && score_slab_bytes < score_tile_bytes(m.cap))
     mtl::die("NemoChonk wired budget cannot fit a DSA score tile");
@@ -1861,14 +1875,13 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   total+=score_slab_bytes;
   if (dankattn::env_b_alias("DANKATTN_NC_PREFIX",nullptr,true)) {
     const size_t extra=NC_GDP_PREFIXES*(state_bytes+conv_bytes);
-    if (total+extra<=WIRED_LIMIT) {
+    if (total+extra<=budget) {
       banks+=NC_GDP_PREFIXES;
       total+=extra;
     } else {
       fprintf(stderr,"nemochonk GDP prefixes exceed wired budget, using replay\n");
     }
   }
-  const uint32_t req_lanes = uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_LANES",nullptr,1),1,int(MAXM)));
   const uint32_t min_pages = (m.cap + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
   const uint32_t cap0_aligned = min_pages * NC_PAGE_SIZE;
   const size_t page_bytes = size_t(NC_PAGE_SIZE) * (na * 660 + (m.has_mtp ? 1156 : 0));
@@ -1887,15 +1900,16 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   uint32_t side = 16384;
   const uint32_t side_banks = uint32_t(std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_LANE_DEPTH", nullptr, 1), 1, 4)) + 1;
-  if (req_lanes > 1) {
+  total += size_t(cap0_aligned - m.cap) * (na * 660 + (m.has_mtp ? 1156 : 0));
+  total += size_t(MAXM) * NC_MAX_PAGES * sizeof(uint32_t);
+  const size_t per_lane_gdp = side_banks * (state_bytes + conv_bytes);
+  const uint32_t req_lanes = automatic
+      ? (banks >= side_banks ? automatic_lanes(budget, total, per_lane_gdp) : 1u)
+      : uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_LANES",nullptr,1),1,int(MAXM)));
+  if (req_lanes > 1 && total + per_lane_gdp <= budget) {
     if (banks < side_banks) mtl::die("deep speculation requires GDP prefixes");
     paged_mode = true;
-    // Account for alignment padding on the base cap0_aligned pages + page_table buffer.
-    total += size_t(cap0_aligned - m.cap) * (na * 660 + (m.has_mtp ? 1156 : 0));
-    total += size_t(MAXM) * NC_MAX_PAGES * sizeof(uint32_t);
-    // Reserve GDP banks for each logical lane (all lanes have full m.cap logical capacity and MTP).
-    const size_t per_lane_gdp = side_banks * (state_bytes + conv_bytes);
-    while (num_lanes < req_lanes && total + per_lane_gdp <= WIRED_LIMIT) {
+    while (num_lanes < req_lanes && total + per_lane_gdp <= budget) {
       total += per_lane_gdp;
       total_gdp_banks += side_banks;
       ++num_lanes;
@@ -1906,12 +1920,12 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
     // 32 slots leaves ample headroom for shared prefixes and branches across 8 lanes.
     const size_t req_ckpts = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_CKPT_SLOTS",nullptr,32),4,64));
     const size_t ckpt_bytes = snapshot + (1u << 20); // ~32.4 MiB per checkpoint
-    const size_t ckpt_budget = total < WIRED_LIMIT ? (WIRED_LIMIT - total) / 5 : 0;
-    while (ckpt_slots < req_ckpts && (ckpt_slots + 1) * ckpt_bytes <= ckpt_budget && total + ckpt_bytes <= WIRED_LIMIT) {
+    const size_t ckpt_budget = total < budget ? (budget - total) / 5 : 0;
+    while (ckpt_slots < req_ckpts && (ckpt_slots + 1) * ckpt_bytes <= ckpt_budget && total + ckpt_bytes <= budget) {
       total += ckpt_bytes;
       ++ckpt_slots;
     }
-    if (!ckpt_slots && total + ckpt_bytes <= WIRED_LIMIT) {
+    if (!ckpt_slots && total + ckpt_bytes <= budget) {
       total += ckpt_bytes;
       ckpt_slots = 1;
     }
@@ -1922,7 +1936,7 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
         int(cap0_aligned), int(4u << 20)));
     const uint32_t target_pages = (target_tokens + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
     const size_t safety_margin = m.cap >= 65536u ? (256u << 20) : 0;
-    const size_t pool_avail = (total + safety_margin < WIRED_LIMIT) ? (WIRED_LIMIT - safety_margin - total) : 0;
+    const size_t pool_avail = (total + safety_margin < budget) ? (budget - safety_margin - total) : 0;
     const uint32_t extra_pages = uint32_t(std::min<size_t>(target_pages - min_pages, pool_avail / page_bytes));
     total_pages = min_pages + extra_pages;
     total += size_t(extra_pages) * page_bytes;
@@ -1931,18 +1945,16 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
     fprintf(stderr,"nemochonk paged lanes %u/%u (spec %u) cap %u pool %u tok (%u pages x %u, gdp banks %u, ckpts %zu)\n",
             num_lanes, req_lanes, spec_lanes, m.cap, total_kv_cap, total_pages, NC_PAGE_SIZE, total_gdp_banks, ckpt_slots);
   } else {
-    total += size_t(cap0_aligned - m.cap) * (na * 660 + (m.has_mtp ? 1156 : 0));
-    total += size_t(MAXM) * NC_MAX_PAGES * sizeof(uint32_t);
-    slots = prompt_slot_count(total,per_slot);
+    slots = prompt_slot_count(total,per_slot,budget);
     total += slots*per_slot;
     requested = std::clamp(dankattn::env_i_alias("DANKATTN_NC_LINEAGES",nullptr,2),1,8);
     side = uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_SIDE_CAP",nullptr,16384),1,int(m.cap)));
     const size_t side_bytes=size_t(side)*(na*660+(m.has_mtp?1156:0)) +
                             (slots+1)*(snapshot+size_t(side)*sizeof(uint32_t)) + (2u<<20);
-    if (slots && total+per_slot<=WIRED_LIMIT) {
+    if (slots && total+per_slot<=budget) {
       total+=per_slot;
       count=1;
-      while (count<requested && total+side_bytes<=WIRED_LIMIT) {
+      while (count<requested && total+side_bytes<=budget) {
         total+=side_bytes;
         ++count;
       }
@@ -2037,8 +2049,8 @@ Model::Impl::Impl(Model& model, const string& dir) : m(model) {
   m.gpu.add_buffers(m.C.made);
   keeper.start({m.gpu.own_rs},1000);
 }
-Model::Model(const string& pack,uint32_t capacity) : cap(capacity) {
-  impl=std::make_unique<Impl>(*this,pack);
+Model::Model(const string& pack,uint32_t capacity,bool serving) : cap(capacity) {
+  impl=std::make_unique<Impl>(*this,pack,serving);
   reset();
 }
 Model::~Model() { gpu.wait_copies(); }
@@ -2327,36 +2339,17 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     auto* best = impl->radix_match(ids, speculative);
     if (!best) return 0;
     const uint32_t n = uint32_t(best->ids.size());
-    const uint32_t full_pages = n / NC_PAGE_SIZE;
-    const uint32_t tail_toks = n % NC_PAGE_SIZE;
     auto& L = impl->lanes[impl->active_lane];
     auto* pt = static_cast<uint32_t*>(impl->page_table.contents) + size_t(impl->active_lane) * NC_MAX_PAGES;
-    // Pin full pages zero-copy (read-only COW).
-    L.pages.reserve(full_pages + (tail_toks ? 1u : 0u));
-    for (uint32_t lp = 0; lp < full_pages; ++lp) {
-      const uint32_t pid = best->pages[lp];
-      impl->phys_pages[pid].pin++;
-      impl->phys_pages[pid].last_used = ++impl->page_clock;
-      pt[lp] = pid;
-      L.pages.push_back(pid);
+    // AR readers never update draft KV, even when borrowing a speculative checkpoint.
+    const bool resume_spec = speculative && best->speculative;
+    const uint32_t writable_from = resume_spec && has_mtp ? best->mtp_pos : n;
+    if (!mount_checkpoint_pages(*impl, L.pages, best->pages, n, writable_from)) {
+      std::fill_n(pt, NC_MAX_PAGES, 0u);
+      impl->last_resume_was_spec = false;
+      return 0;  // The caller resets and prefills cold.
     }
-    // Partial tail page gets a private copy (<= 255 tokens) so appending never mutates shared KV.
-    if (tail_toks > 0) {
-      const uint32_t src_tail = best->pages[full_pages];
-      impl->phys_pages[src_tail].pin++; // protect from alloc_page()
-      const uint32_t new_tail = impl->alloc_page();
-      if (new_tail == UINT32_MAX) {
-        impl->phys_pages[src_tail].pin--;
-        impl->release_lane_pages_impl(impl->active_lane);
-        return 0;
-      }
-      impl->copy_page_tokens(new_tail, src_tail, tail_toks);
-      impl->phys_pages[src_tail].pin--;
-      impl->phys_pages[new_tail].pin++;
-      impl->phys_pages[new_tail].last_used = ++impl->page_clock;
-      pt[full_pages] = new_tail;
-      L.pages.push_back(new_tail);
-    }
+    std::copy(L.pages.begin(), L.pages.end(), pt);
     impl->copy_prompt(*best, true, n == ids.size());
     impl->read_base = impl->write_base = L.gdp_base;
     impl->prefixes = 0;
@@ -2368,7 +2361,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     ++best->gd_hits;
     L.last_used = best->last_used;
     L.base_ckpt_id = best->ckpt_id;
-    impl->last_resume_was_spec = best->speculative;
+    impl->last_resume_was_spec = resume_spec;
     impl->pin_lane_ckpt(impl->active_lane, *best);
     impl->sync_active_to_lane();
     return best->pending;
@@ -2533,6 +2526,9 @@ size_t Model::radix_match_len(Rows ids, bool speculative) const {
   const auto* best = impl->radix_match(ids, speculative);
   return best ? best->ids.size() : 0;
 }
+uint64_t Model::radix_revision() const {
+  return impl->next_ckpt_id;
+}
 bool Model::last_resumed_spec() const {
   return impl->last_resume_was_spec;
 }
@@ -2544,6 +2540,11 @@ uint32_t Model::pool_total_pages() const {
 }
 void Model::release_lane_pages(uint32_t lane) {
   impl->release_lane_pages_impl(lane);
+  // A text checkpoint hit on the next request bypasses reset().
+  if (!lane) {
+    impl->slot.image_positions.clear();
+    impl->slot.embeddings.clear();
+  }
 }
 uint64_t Model::lane_last_used(uint32_t lane) const {
   if (lane >= impl->lanes.size()) return 0;

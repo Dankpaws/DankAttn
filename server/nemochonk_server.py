@@ -31,6 +31,28 @@ class NemoEngine(EngineProc):
         # The shared legacy completions route requests speculation by default.
         return super()._submit(ids, max_new, spec and not self.no_spec, *args, **kwargs)
 
+    def metered(self, cb):
+        deliver = super().metered(cb)
+        if self.env.get("DANKATTN_NC_TIMINGS") != "1":
+            return deliver
+        # Timestamp raw committed token IDs before detokenization, including
+        # hidden reasoning and tokens coalesced into a single SSE chunk.
+        start = time.monotonic()
+        stamps = []
+
+        def timed(item):
+            if isinstance(item, int):
+                stamps.append(time.monotonic())
+            elif isinstance(item, dict) and stamps and len(stamps) == item.get("generated"):
+                item.setdefault("timings", {}).update(
+                    first_token_ms=1000 * (stamps[0] - start),
+                    first_token_monotonic_ms=1000 * stamps[0],
+                    token_gaps_ms=[round(1000 * (b-a), 4) for a, b in zip(stamps, stamps[1:])])
+            deliver(item)
+
+        timed.reject = deliver.reject
+        return timed
+
     def _spawn(self):
         reader, writer = os.pipe()
         try:
@@ -104,7 +126,7 @@ def create_app(args):
     vision = bool(check_pack(pack, verify_gdp=quant in ("1", "auto", "w8", "mxfp8"))["overlays"].get("vision"))
     end = tok.special("[/THINK]")
     eng = NemoEngine([args.engine, args.pack, "serve"],
-                     env=dict(os.environ, NEMOCHONK_CAP=str(args.cap), DANKATTN_CAP=str(args.cap)),
+                     env=dict(os.environ, _DANKATTN_NC_REPORT="1", NEMOCHONK_CAP=str(args.cap), DANKATTN_CAP=str(args.cap)),
                      default_stops=[tok.special("</s>")], think_end=end, think_force=[end],
                      idle_unload_s=args.idle_unload)
 
@@ -120,7 +142,7 @@ def create_app(args):
         lanes_cap = max(1, min(16, int(os.environ.get("DANKATTN_NC_LANES", "1"))))
     except ValueError:
         lanes_cap = 1
-    register_common_routes(app, eng, args.model_id, args.cap, lambda: lanes_cap, None, tok,
+    register_common_routes(app, eng, args.model_id, args.cap, lambda: getattr(eng, "reported_lanes", lanes_cap), None, tok,
                            encode_fn=lambda body: encode(body)[0],
                            extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}})
 

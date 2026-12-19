@@ -26,7 +26,7 @@ struct Model {
   double gpu_ms = 0;
   std::map<std::string, double> timings;
 
-  Model(const std::string& pack, uint32_t capacity);
+  Model(const std::string& pack, uint32_t capacity, bool serving = false);
   ~Model();
   void reset();
   void shortlist_reset();
@@ -64,6 +64,7 @@ struct Model {
   uint32_t lane_pos(uint32_t lane) const;
   size_t lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const;
   size_t radix_match_len(Rows ids, bool speculative) const;
+  uint64_t radix_revision() const;
   bool last_resumed_spec() const;
   uint32_t pool_available_pages() const;
   uint32_t pool_total_pages() const;

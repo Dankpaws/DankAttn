@@ -628,10 +628,13 @@ class EngineProc:
 
     def _demux(self, proc):
         out = proc.stdout
+        timings = {}
         try:
             while True:
                 rid, w = struct.unpack("<II", read_exact(out, 8))
                 if w == 0xFFFFFFFD:
+                    if rid:
+                        self.reported_lanes = rid
                     with self.state_cv:
                         self.state.update(state="up", since=time.time())
                         self.last_active = time.monotonic()
@@ -642,6 +645,11 @@ class EngineProc:
                     if resume:
                         threading.Thread(target=self._resume_pending, daemon=True).start()
                     continue
+                if w == 0xFFFFFFF3:  # optional per-request verification and queue counters
+                    drafts, passes, emitted, wait = struct.unpack("<3If", read_exact(out, 16))
+                    timings[rid] = dict(draft_tokens=drafts, verify_passes=passes,
+                                        verified_tokens=emitted, queue_ms=wait)
+                    continue
                 final = w >= 0xFFFFFFFE
                 if w == 0xFFFFFFFF:
                     s = struct.unpack("<6I2f", read_exact(out, 32))
@@ -649,12 +657,15 @@ class EngineProc:
                         reused=s[0], prompt=s[1], generated=s[2], rounds=s[3], accepted=s[4],
                         length=bool(s[5] & 1), prefill_ms=s[6], wall_ms=s[7],
                     )
+                    if rid in timings:
+                        item["timings"] = timings.pop(rid)
                     bs = self._burst_stats.pop(rid, None)
                     if bs is not None:
                         item["burst_tokens"], item["burst_chunks"], item["burst_rollbacks"] = bs
                 elif w == 0xFFFFFFFE:
                     (n,) = struct.unpack("<I", read_exact(out, 4))
                     self._burst_stats.pop(rid, None)
+                    timings.pop(rid, None)
                     item = {"error": read_exact(out, n).decode("utf-8", "replace")}
                 elif w in (RESP_TREE_FRONTIER, RESP_TREE_LEAF, RESP_TREE_STATS):
                     (n,) = struct.unpack("<I", read_exact(out, 4))

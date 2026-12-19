@@ -179,6 +179,8 @@ def usage(choices):
                 "burst_chunks", "burst_rollbacks", "resumed"):
         st[key] = sum(s.get(key, 0) for s in rows)
     out = ef.make_usage(st, sum(c.sp.n_reasoning for c in choices))
+    if len(rows) == 1 and "timings" in st and not st.get("resumed"):
+        out["dankattn"].update(st["timings"])
     if choices[0].schema is not None:
         schemas = [c.schema for c in choices]
         out["dankattn"]["schema"] = schemas[0] if len(choices) == 1 else {

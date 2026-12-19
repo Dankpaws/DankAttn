@@ -1,4 +1,5 @@
 #include "engine/nemochonk/min_p.h"
+#include "engine/nemochonk/checkpoint_pages.h"
 // CPU harness. The Python test supplies the production request, draft and image functions.
 #include "engine/core/proto.h"
 #include "engine/lookup.h"
@@ -1107,12 +1108,65 @@ static void test_controls() {
   }
   unsetenv("DANKATTN_NC_CONSTRAINED");
 }
+
+static void test_checkpoint_pages() {
+  struct Pool {
+    struct Page { uint32_t pin = 0, copied = 0; uint64_t last_used = 0; };
+    std::array<Page,5> phys_pages{};
+    uint64_t page_clock = 0;
+    uint32_t alloc_page() {
+      // Prefer evicting the source if the mount failed to protect it.
+      for (uint32_t i = 0; i < phys_pages.size(); ++i)
+        if (!phys_pages[i].pin) return i;
+      return UINT32_MAX;
+    }
+    void copy_page_tokens(uint32_t dst, uint32_t src, uint32_t count) {
+      assert(dst != src && phys_pages[src].pin && phys_pages[dst].pin == 1);
+      assert(src * NC_PAGE_SIZE + count <= 2 * NC_PAGE_SIZE + MAXM);
+      phys_pages[dst].copied = count;
+    }
+  };
+  // An AR reader (pending=0) can share every complete target page. An
+  // MTP reader must privatize even a full page containing pending rows.
+  constexpr uint32_t boundary = 2 * NC_PAGE_SIZE;
+  for (uint32_t n = boundary - MAXM; n <= boundary + MAXM; ++n) {
+    const Tokens src = n <= boundary ? Tokens{0,1} : Tokens{0,1,2};
+    for (uint32_t pending = 0; pending <= MAXM; ++pending) {
+      Pool pool;
+      Tokens pages;
+      assert(mount_checkpoint_pages(pool, pages, src, n, n - pending));
+      assert(pages.size() == src.size());
+      for (uint32_t i = 0; i < pages.size(); ++i) {
+        const bool shared = (i+1)*NC_PAGE_SIZE <= n-pending;
+        assert((pages[i] == src[i]) == shared);
+        assert(pool.phys_pages[src[i]].pin == uint32_t(shared));
+        const auto& page = pool.phys_pages[pages[i]];
+        assert(page.pin == 1 && page.last_used);
+        assert(page.copied == (shared ? 0u : std::min<uint32_t>(n-i*NC_PAGE_SIZE, NC_PAGE_SIZE)));
+      }
+    }
+  }
+  // Fail either allocation of a two-page writable tail. Keep the other
+  // reader's pins intact and leave no partial mount or speculative writes.
+  for (uint32_t free : {0u,1u}) {
+    Pool pool;
+    pool.phys_pages[0].pin = pool.phys_pages[4].pin = 1;
+    pool.phys_pages[3].pin = 1-free;
+    const auto before = pool.phys_pages;
+    Tokens pages;
+    assert(!mount_checkpoint_pages(pool, pages, Tokens{0,1,2}, boundary+1, boundary-1));
+    assert(pages.empty());
+    for (uint32_t i = 0; i < before.size(); ++i)
+      assert(pool.phys_pages[i].pin == before[i].pin && !pool.phys_pages[i].copied);
+  }
+}
 } // namespace nemochonk
 
 int main() {
   unsetenv("DANKATTN_NC_ADAPTIVE");
   unsetenv("DANKATTN_NC_CONSTRAINED");
   unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+  nemochonk::test_checkpoint_pages();
   nemochonk::test_suffix_lookup();
   nemochonk::test_suffix_resume();
   nemochonk::test_suffix_greedy();
