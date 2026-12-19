@@ -2530,6 +2530,14 @@ Rows Model::step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy) {
   }
 }
 
+// Drop a lane's pending hidden rows after it stops drafting for the request.
+void Model::clear_lane_hidden(uint32_t lane) {
+  if (lane >= impl->lanes.size()) mtl::die("invalid clear_lane_hidden");
+  auto& L = impl->lanes[lane];
+  L.pending_count = 0;
+  L.pending_hidden.clear();
+}
+
 uint32_t Model::spec_lane_limit() const {
   return has_mtp ? impl->spec_lanes : 0u;
 }

@@ -180,7 +180,8 @@ actual depth histogram, lookup acceptance, prefix selections and replays.
 **Experimental batched MTP.** With multiple lanes enabled, set
 `DANKATTN_NC_LANE_SPEC_MAX_B` to at least 2 to batch speculative requests.
 This controls how many lanes may draft together. The solo path on lane 0
-has its own policy. Constrained requests stay out of batched speculation.
+has its own policy. Constrained requests do not draft in batches; they ride
+along at width 1 (see below).
 
 `DANKATTN_NC_LANE_DEPTH` caps drafts per lane (1 by default, up to 4).
 The verifier fits 16 target rows, including one anchor per lane. With
@@ -205,12 +206,36 @@ Deeper proposals must beat the previous depth. Drafts at successive depths
 share one GPU submission. Only committed labels advance the persistent
 draft cursor.
 
-In a group, one lane on plain decode would still wait for the other lanes'
-drafts. Every 24 rounds the scheduler measures how far the largest remaining
-token budget fell. When the elapsed time is over 3% higher than the estimated
-plain cost for that progress, all siblings switch to plain decode for 96
-steps. A membership change resets the comparison. Token budgets only
-approximate time to completion because stop tokens can end a request early.
+Deeper proposals are only probed by a lane drafting alone. Batches of two
+or more draft one token per lane (`DANKATTN_NC_LANE_GROUP_DEPTH`, default 1):
+in the 2026-12-19 Studio study, depth-2 probes in batches rarely held and
+their windows cost 2–5% against fixed depth 1.
+
+In sampled batches, lanes that cannot draft, such as constrained requests,
+lanes without draft state or lanes near a token limit, ride in the
+speculative verify pass at width 1 instead of forcing every lane into one
+plain pass (`DANKATTN_NC_LANE_RIDERS`, default 1). A rider without draft
+state gives up speculation for the rest of the request, as on the plain
+path. Greedy batches keep the single plain pass: there a constrained rider
+paid for its siblings' wider verify rows.
+
+A constrained lane needs the server's next mask before each step. The
+server usually answers within a few hundred microseconds, but the
+scheduler does not wait, so the lane often misses every other step while
+its siblings run. `DANKATTN_NC_MASK_WAIT_US=3000` (opt-in, default 0) waits
+up to that long for the mask when another lane could run. In the study it
+cut time to the last token of mixed schema batches by 13–25% and removed a
+bimodal 3.4 s / 5.0 s split, but its siblings slowed by up to 20% because
+they no longer get the constrained lane's turns.
+
+The earlier group fallback is off by default
+(`DANKATTN_NC_LANE_GROUP_PAUSE=1` restores it). It measured progress of the
+largest remaining budget every 24 rounds and switched all siblings to plain
+decode for 96 steps when drafting looked more than 3% slower. Noisy windows
+triggered it often enough that it lost to always drafting. Setting
+`DANKATTN_NC_LANE_GROUP_PAUSE=1`, `DANKATTN_NC_LANE_GROUP_DEPTH` equal to
+`DANKATTN_NC_LANE_DEPTH`, `DANKATTN_NC_LANE_RIDERS=0` and
+`DANKATTN_NC_MASK_WAIT_US=0` restores the previous scheduler exactly.
 
 The W8 and MXFP8 paths use six- or eight-row tiles when the entire batch
 divides evenly into those tiles. In particular, three lanes with one draft
