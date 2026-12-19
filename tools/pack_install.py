@@ -1,0 +1,60 @@
+"""Create a sibling staging directory and atomically publish a checked pack."""
+
+import ctypes
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+
+def guard(dest):
+    if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+        raise ValueError(f"Refusing to replace file or symlink: {dest}")
+    if not dest.exists() or not any(dest.iterdir()):
+        return
+    manifest = dest / "manifest.json"
+    if manifest.is_file() and not manifest.is_symlink():
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and (data.get("format") or data.get("engine")) in (
+            "opus-pack-v0", "opus-hy4-pack-v0", "dankattn-inkling2-v1", "dankattn-ernie55-v1", "nemochonk"
+        ):
+            return
+    raise ValueError(f"Refusing to replace non-pack directory: {dest}")
+
+
+def exchange(stage, dest):
+    # A normal rename cannot replace a populated directory. Never move the
+    # installed pack aside first: a crash would leave its path missing.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(stage), os.fsencode(dest)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(src, dst, 0x2)  # RENAME_SWAP
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    else:
+        raise OSError("Atomic pack exchange unavailable. Choose a new --dir.")
+    if result:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), str(dest))
+
+
+def main(path, stage=None):
+    dest = Path(path)
+    if not dest.name or dest.name == ".." or dest.resolve() in (Path.cwd(), *Path.cwd().parents):
+        raise ValueError(f"Unsafe pack destination: {path!r}")
+    guard(dest)  # Check again after a potentially long download.
+    if stage is None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        print(tempfile.mkdtemp(prefix=".pull-", dir=dest.parent.resolve()))
+    elif dest.exists():
+        exchange(stage, dest)  # The caller now cleans up the old pack at stage.
+    else:
+        os.rename(stage, dest)
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except (OSError, ValueError) as exc:
+        sys.exit(f"[dankattn] ERROR: {exc}")

@@ -329,7 +329,7 @@ ensure_pack() {
   fi
 }
 
-cmd_pull() {
+cmd_pull() (
   [ $# -ge 1 ] || die "Usage: dankattn pull <model|org/repo> [--dir <path>]. See 'dankattn models'."
   case "$1" in
     */*)  # any Hugging Face repo holding a DankAttn pack; run it afterwards with `dankattn run <repo name>`
@@ -348,25 +348,28 @@ cmd_pull() {
   done
 
   py="$(pick_python)"
-  mkdir -p "$(dirname "$dest")"
+  stage="$("$py" "$ROOT/tools/pack_install.py" "$dest")"
+  trap 'rm -rf "$stage"' EXIT
+  trap 'exit 1' HUP INT TERM
   say "Downloading $M_HF_REPO -> $dest"
   if [ -x "$ROOT/.venv/bin/hf" ]; then
-    "$ROOT/.venv/bin/hf" download "$M_HF_REPO" --local-dir "$dest"
+    "$ROOT/.venv/bin/hf" download "$M_HF_REPO" --local-dir "$stage"
   elif command -v hf >/dev/null 2>&1; then
-    hf download "$M_HF_REPO" --local-dir "$dest"
+    hf download "$M_HF_REPO" --local-dir "$stage"
   else
     "$py" -c '
 import sys
 from huggingface_hub import snapshot_download
 repo, dest = sys.argv[1], sys.argv[2]
 snapshot_download(repo_id=repo, local_dir=dest)
-' "$M_HF_REPO" "$dest"
+' "$M_HF_REPO" "$stage"
   fi
-  if ! problem="$(check_pack "$dest" auto 2>&1)"; then
-    die "Incomplete pack at $dest ($problem). Check the repository and retry the download."
+  if ! problem="$(check_pack "$stage" auto 2>&1)"; then
+    die "Incomplete pack downloaded for $dest ($problem). Check the repository and retry the download."
   fi
+  "$py" "$ROOT/tools/pack_install.py" "$dest" "$stage"
   say "Ready: $dest"
-}
+)
 
 parse_serve_opts() {
   OPT_PACK=""
@@ -734,6 +737,8 @@ Legacy packs (no routine testing or promised fixes)
 Usage:
   dankattn pull <model|org/repo> [--dir <path>]
       Download pre-packed weights from Hugging Face (org/repo: any DankAttn pack repo, saved under models/).
+      Use a dedicated pack directory. A successful pull replaces its entire contents.
+      Downloads need temporary space for a complete pack alongside the installed copy.
 
   dankattn run [<model>|<pack dir>] [options]
       Run the OpenAI-compatible server in the foreground (Ctrl-C to stop).
