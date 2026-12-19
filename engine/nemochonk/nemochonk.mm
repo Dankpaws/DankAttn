@@ -2146,11 +2146,14 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     auto& L = impl->lanes[impl->active_lane];
     if (L.pages.size() < npages) return;
     const uint64_t parent_id = L.base_ckpt_id;
-    auto is_parent_of_other = [&](uint64_t id, uint64_t self_id) {
+    auto is_shared_branch = [&](uint64_t id, uint64_t self_id) {
       if (!id) return false;
       for (const auto& o : impl->ckpts) {
-        if (o.ckpt_id && o.ckpt_id != self_id && o.parent_ckpt_id == id && impl->ckpt_valid(o))
-          return true;
+        if (o.ckpt_id && o.ckpt_id != self_id && o.parent_ckpt_id == id && impl->ckpt_valid(o)) {
+          const size_t lim = std::min(o.ids.size(), ids.size());
+          if (!std::equal(o.ids.begin(), o.ids.begin() + lim, ids.begin()))
+            return true; // a sibling diverged from this checkpoint — keep it as a shared root
+        }
       }
       return false;
     };
@@ -2158,7 +2161,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       if (!impl->ckpt_valid(c)) return false;
       if (c.has_logits != with_logits || c.speculative != speculative) return false;
       if (c.ids.size() >= ids.size() || c.ids.size() * 2 < ids.size()) return false;
-      if (is_parent_of_other(c.ckpt_id, c.ckpt_id)) return false;
+      if (is_shared_branch(c.ckpt_id, c.ckpt_id)) return false;
       const uint32_t ext_refs = c.active_refs - (L.pinned_ckpt_id == c.ckpt_id && c.active_refs > 0 ? 1u : 0u);
       if (ext_refs > 0) return false;
       return std::equal(c.ids.begin(), c.ids.end(), ids.begin());
@@ -2203,7 +2206,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         for (auto& c : impl->ckpts) {
           const uint32_t ext_refs = c.active_refs - (L.pinned_ckpt_id == c.ckpt_id && c.active_refs > 0 ? 1u : 0u);
           if (require_unpinned && ext_refs > 0) continue;
-          if (require_leaf && is_parent_of_other(c.ckpt_id, c.ckpt_id)) continue;
+          if (require_leaf && is_shared_branch(c.ckpt_id, c.ckpt_id)) continue;
           if (!best || c.last_used < best->last_used) best = &c;
         }
         return best;
