@@ -1,3 +1,4 @@
+#include "engine/nemochonk/min_p.h"
 // CPU harness. The Python test supplies the production request, draft and image functions.
 #include "engine/core/proto.h"
 #include "engine/lookup.h"
@@ -552,6 +553,28 @@ static void test_prefix() {
   unsetenv("DANKATTN_MTP_DEPTH");
 }
 
+static void test_min_p() {
+  constexpr unsigned V = 4096;
+  std::vector<float> scores(V+1);
+  auto* x = scores.data()+1; // no alignment assumption
+  for (unsigned n = 0; n < 80; ++n) {
+    for (unsigned i = 0; i < V; ++i)
+      x[i] = n < 4 ? 1.f : float(dankattn::sample::hmix(i+n) % 1000) / 24.f;
+    x[n] = std::numeric_limits<float>::quiet_NaN();
+    x[V-1] = x[V-2] = n % 2 ? 44.f : 0.f;
+    const float temp = n % 3 ? 1.f : 0.7f;
+    const float min_p = n % 4 ? 0.005f : 1.f;
+    const uint64_t seed = 0xabcd123400000000ull + n;
+    float lp;
+    std::vector<std::pair<uint32_t,float>> tops;
+    const auto ref = dankattn::sample::sample_and_logprobs(
+        x,V,nullptr,temp,1,0,min_p,seed,n,false,0,lp,tops);
+    assert(sample_min_p<V>(x,temp,min_p,seed,n) == ref);
+  }
+  x[0] = std::numeric_limits<float>::infinity();
+  assert(sample_min_p<V>(x,1,0.005f,42,0) == UINT32_MAX);
+}
+
 static void test_lane_policy() {
   BatchProgress group;
   uint64_t ids[] = {1, 2, 3};
@@ -1096,6 +1119,7 @@ int main() {
   nemochonk::test_margin();
   nemochonk::test_gate_drift();
   nemochonk::test_prefix();
+  nemochonk::test_min_p();
   nemochonk::test_lane_policy();
   nemochonk::test_policy();
   nemochonk::test_prefill_mtp();

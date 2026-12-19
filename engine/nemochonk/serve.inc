@@ -255,6 +255,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     if (L.gpu_greedy && use_winner) {
       if (winner != 0 || !std::isnan(m.row(r)[0])) return winner;
     }
+    if (!L.constrained && !(q.flags & (128u | 256u)) && q.temp > 0 && q.top_p == 1 &&
+        !q.top_k && q.min_p > 0 && q.min_p <= 1) {
+      const auto t = sample_min_p<VOCAB>(m.row(r), q.temp, q.min_p, q.seed, pos);
+      if (t != UINT32_MAX) return t;
+    }
     float lp;
     std::vector<std::pair<uint32_t, float>> tops;
     auto t = sched::sample_row_exact(q, sampler, m.C, m.logits, size_t(r) * VOCAB * 4, VOCAB,
