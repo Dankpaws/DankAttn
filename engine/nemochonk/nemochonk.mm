@@ -311,7 +311,7 @@ struct Model::Impl {
   X(mtp_chain) X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
-  X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_prefill) \
+  X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_prefill) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
@@ -578,10 +578,14 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       mtl::die("invalid W8 GDP layout");
     // Only these two consumers accept compact BF16 rows.
     if (packed && !fp32 && n != QKV && n != O_GATE) mtl::die("unexpected W8 prefill output");
+    // Three K=1 lanes produce six rows. Reuse one weight load across
+    // all six, preserving each dot product's original accumulation order.
+    const uint32_t tile = M % 8 == 0 ? 8 : M % 6 == 0 ? 6 : M % 5 == 0 ? 5 : 4;
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
-                        M == 5 ? nc_w8_verify_five : nc_w8_verify;
+                        tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
+                        tile == 5 ? nc_w8_verify_five : nc_w8_verify;
     const auto groups = packed ? grid(n/64,(M+127)/128) : M == 1 ? grid((n+7)/8) :
-                        grid(n/4,M == 5 ? 1 : (M+3)/4);
+                        grid(n/4,(M+tile-1)/tile);
     if (packed && pprof_detail && rec.prof) {
       op_label_override = (n == QKV) ? "nc_w8_pf_wqkv" :
                           (n == O_GATE) ? "nc_w8_pf_wogate" :

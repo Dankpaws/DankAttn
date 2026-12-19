@@ -11,7 +11,7 @@ static inline float nc_w8_reduce(float4 acc) {
 }
 
 // Pair two output columns for decode, or reuse one weight across Rows
-// tokens for verify. Keep the latter at most five float4 accumulators.
+// tokens for verify. Keep a float4 accumulator for each row in the tile.
 template<uint Rows, bool Pair>
 static inline void nc_w8_step(device const float4* x, device const char4* w0,
                               device const char4* w1, uint stride, uint q,
@@ -130,7 +130,29 @@ kernel void nc_w8_verify_five(device const float4* x [[buffer(0)]],
                               uint2 tg [[threadgroup_position_in_grid]],
                               ushort sg [[simdgroup_index_in_threadgroup]],
                               ushort lane [[thread_index_in_simdgroup]]) {
-  nc_w8_tile<5>(x, w, scales, y, a, 0, tg.x * 4 + sg, lane);
+  nc_w8_tile<5>(x, w, scales, y, a, tg.y * 5, tg.x * 4 + sg, lane);
+}
+
+kernel void nc_w8_verify_six(device const float4* x [[buffer(0)]],
+                              device const char4* w [[buffer(1)]],
+                              device const half* scales [[buffer(2)]],
+                              device float* y [[buffer(3)]],
+                              constant NcBf16Args& a [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_tile<6>(x, w, scales, y, a, tg.y * 6, tg.x * 4 + sg, lane);
+}
+
+kernel void nc_w8_verify_eight(device const float4* x [[buffer(0)]],
+                              device const char4* w [[buffer(1)]],
+                              device const half* scales [[buffer(2)]],
+                              device float* y [[buffer(3)]],
+                              constant NcBf16Args& a [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_tile<8>(x, w, scales, y, a, tg.y * 8, tg.x * 4 + sg, lane);
 }
 
 template<bool Indexed, typename Partial>
