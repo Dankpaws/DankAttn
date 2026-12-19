@@ -310,7 +310,7 @@ struct Model::Impl {
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_lanes) X(gdp_decode_step_ogate_lanes_v2) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
   X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_fp8_quant_store_lanes) X(idx_key_store) X(idx_key_store_lanes) \
   X(idx_score_topk2048) X(idx_score_topk2048_lanes) X(idx_scores) \
-  X(idx_hist) X(idx_hist_lanes) X(idx_cut) X(idx_cut_lanes) X(idx_compact) X(idx_compact_lanes) X(idx_scores_small) X(idx_scores_small_lanes) \
+  X(idx_hist) X(idx_hist_lanes) X(idx_cut) X(idx_cut_lanes) X(idx_compact) X(idx_compact_lanes) X(idx_scores_small) X(idx_scores_small_lanes) X(idx_scores_four_lanes) \
   X(kv_store_bf16) X(kv_store_bf16_lanes) X(kv_store_fp8) X(kv_store_fp8_lanes) X(layernorm_f32) X(moe_combine_rmsnorm) \
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_scores_multi) X(moe_router_scores_five) \
   X(moe_router_top10) X(moe_router_top10_plan) \
@@ -336,6 +336,7 @@ struct Model::Impl {
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
   uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
+  const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
   const bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
   // Each Joined dispatch waits for every preceding dispatch. Independent
   // dispatches share the last barrier and may run in either order.
@@ -1099,7 +1100,8 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
     run(nc_idx_fp8_quant_store_lanes,grid(da.B),32,{qi,norm,q8,kv.index,qs,kv.scale,page_table},da,7);
     mm(i+"weights_proj",16,4,D,x,wi);
     Args args{q8,kv.index,qs,kv.scale,wi,sel,tmp("scores",score_slab_bytes),page_table};
-    run(nc_idx_scores_small_lanes,grid((max_keys+7)/8,da.B),256,args,da,8);
+    if (four_keys) run(nc_idx_scores_four_lanes,grid((max_keys+31)/32,da.B),256,args,da,8);
+    else run(nc_idx_scores_small_lanes,grid((max_keys+7)/8,da.B),256,args,da,8);
     run(nc_idx_hist_lanes,grid(da.parts,da.B),256,args,da,8);
     run(nc_idx_cut_lanes,grid(da.B),256,args,da,8);
     run(nc_idx_compact_lanes,grid(da.parts,da.B),256,args,da,8);
