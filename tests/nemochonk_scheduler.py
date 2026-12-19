@@ -48,7 +48,7 @@ def group(prompts, limits, spec, cancel=False, temp=0.0):
             lambda x, i=i: streams.put((i, x)),
             min_p=MIN_P,
         )
-        jobs.append(dict(id=rid, out=[]))
+        jobs.append({"id": rid, "out": []})
     completed = 0
     while completed < len(jobs):
         i, x = streams.get(timeout=90)
