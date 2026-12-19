@@ -145,6 +145,14 @@ try:
         forks = group([left, right, right], [1, 1, 1], True)
         assert [j["reused"] for j in forks] == [len(warm), len(shared), len(right)]
         assert forks[1]["out"] == forks[2]["out"] and forks[1]["generated"] == 1
+        # A longer earlier waiter must not lend its decode delay to either
+        # exact follower. A decode between mount and sample overwrites logits.
+        unrelated = tok.encode(" desert" * 5010).ids
+        identical = tok.encode(" waterfall" * 400).ids + base["raw_code"]
+        group5 = group([base["raw_code"], unrelated] + [identical] * 3,
+                       [64, 1, 1, 1, 1], True)
+        assert all(j["reused"] == len(identical) for j in group5[-2:])
+        assert group5[2]["out"] == group5[3]["out"] == group5[4]["out"]
     assert eng.state["restarts"] == 0
     print("lifecycle PASS")
 finally:

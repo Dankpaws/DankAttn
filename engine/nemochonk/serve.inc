@@ -585,6 +585,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         restore(L);
         if (L.have_anchor) {
           L.dec->feed(Rows(&L.anchor, 1), &L.q->cancel);
+          // A stop inside the forced span can immediately publish this anchor.
+          if (!L.q->cancel) snapshot(L);
           L.have_anchor = false;
         }
         if (L.q->cancel) { finish_lane(L); continue; }
@@ -910,7 +912,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const size_t rem = L.q->ids.size() - L.prompt_off;
       // An exact mount left its logits in shared scratch. Consume them before
       // scanning another lane that could restore a different checkpoint.
-      if (!rem) { pf_lane = &L; break; }
+      if (!rem) {
+        pf_lane = &L;
+        pf_rem = 0; // Discard the earlier candidate's length and its decode delay.
+        break;
+      }
       // Age ready prefills after four missed slices. Among overdue lanes
       // rotate by missed opportunities, then prefer a shorter continuation.
       const unsigned age = L.skipped >= 4 ? L.skipped : 0;
