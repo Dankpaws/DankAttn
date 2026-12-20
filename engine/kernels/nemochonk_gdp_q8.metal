@@ -231,6 +231,18 @@ kernel void nc_w8_verify_eight(device const float4* x [[buffer(0)]],
   nc_w8_tile<8>(x, w, scales, y, a, tg.y * 8, tg.x * 4 + sg, lane);
 }
 
+kernel void nc_w8_verify_thirteen(device const float4* x [[buffer(0)]],
+                              device const char4* w [[buffer(1)]],
+                              device const half* scales [[buffer(2)]],
+                              device float* y [[buffer(3)]],
+                              constant NcBf16Args& a [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+  if (tg.y == 0) nc_w8_tile<8>(x, w, scales, y, a, 0, tg.x * 4 + sg, lane);
+  else nc_w8_tile<5>(x, w, scales, y, a, 8, tg.x * 4 + sg, lane);
+}
+
 template<bool Indexed, typename Partial>
 static inline void nc_w8_head(device const float4* x, device const char4* w,
                               device const half* scales, device Partial* partials,

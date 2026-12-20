@@ -476,6 +476,7 @@ static int lane_check(Model& m) {
   rc |= run_case("short-2", {16, 24}, 4);
   if (L >= 4) rc |= run_case("short-4", {8, 17, 33, 64}, 4);
   if (L >= 8) rc |= run_case("short-8", {8, 12, 16, 20, 24, 28, 32, 40}, 3);
+  if (L >= 13) rc |= run_case("short-13", std::vector<uint32_t>(13, 32), 3);
   if (m.lane_capacity(0) >= 2100 && m.lane_capacity(1) >= 2100)
     rc |= run_case("mixed-sparse", {2052, 64}, 3);
   if (L >= 4 && m.lane_capacity(1) >= 2100)

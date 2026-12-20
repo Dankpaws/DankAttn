@@ -334,9 +334,9 @@ struct Model::Impl {
   X(mtp_chain) X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp4_moe_single_pipe) X(mxfp4_moe_single_relu_frag_pipe) \
-  X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
+  X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_thirteen) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
-  X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_prefill) \
+  X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
@@ -611,7 +611,9 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                     bits == 16 && (n == D || n == LATENT || n == VOCAB || n == EXPERTS);
   // Three K=1 lanes produce six rows. Reuse one weight load across
   // all six, preserving each dot product's original accumulation order.
-  const uint32_t tile = M % 8 == 0 ? 8 : M % 6 == 0 ? 6 : M % 5 == 0 ? 5 : 4;
+  // Thirteen rows use an eight-row tile and a five-row tail, avoiding
+  // four scans of each projection while keeping the other grids intact.
+  const uint32_t tile = (M == 13 || M % 8 == 0) ? 8 : M % 6 == 0 ? 6 : M % 5 == 0 ? 5 : 4;
   if (bits == pack::W8) {
     if (packed != (M > MAXM) || (packed ? n%64 : M != 1 && n%4) || k%128 || w.scales.bytes != elems/32)
       mtl::die("invalid W8 GDP layout");
@@ -627,7 +629,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       }
     }
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
-                        tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
+                        M == 13 ? nc_w8_verify_thirteen : tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
                         tile == 5 ? nc_w8_verify_five : nc_w8_verify;
     const auto groups = packed ? grid(n/(w8_pf_opt ? 32 : 64),(M+127)/128) : M == 1 ? grid((n+7)/8) :
                         grid(n/4,(M+tile-1)/tile);
@@ -662,7 +664,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     if (M == 1)
       run(nc_mxfp8_mm_m1,grid(n/8),64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     else {
-      const auto kernel = tile == 8 ? nc_mxfp8_mm_eight : tile == 6 ? nc_mxfp8_mm_six :
+      const auto kernel = M == 13 ? nc_mxfp8_mm_thirteen : tile == 8 ? nc_mxfp8_mm_eight : tile == 6 ? nc_mxfp8_mm_six :
                           tile == 5 ? nc_mxfp8_mm_five : nc_mxfp8_mm;
       run(kernel,grid(n/16,(M+tile-1)/tile),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     }
