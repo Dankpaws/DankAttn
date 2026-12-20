@@ -359,11 +359,11 @@ struct Model::Impl {
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
   uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
-  const bool gdp_wave = dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,false);
-  const uint32_t gdp_wave_rows = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_ROWS",nullptr,4) : 4;
+  const bool gdp_wave = dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,true);
+  const uint32_t gdp_wave_rows = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_ROWS",nullptr,1) : 4;
   const uint32_t gdp_wave_sgs = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_SGS",nullptr,4) : 4;
   bool batch_draft_head = false;
-  bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,false);
+  bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,true);
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
   const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
   bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
@@ -399,7 +399,7 @@ struct Model::Impl {
     return b;
   }
   unsigned pair_mask = dankattn::env_u_alias("DANKATTN_NC_W8_PAIR_MASK",nullptr,0);
-  bool w8_pf_pipe = dankattn::env_u_alias("DANKATTN_NC_W8_PF_PIPE",nullptr,0) == 1;
+  bool w8_pf_pipe = dankattn::env_u_alias("DANKATTN_NC_W8_PF_PIPE",nullptr,1) == 1;
   bool w8_pf_opt = w8_pf_pipe || dankattn::env_u_alias("DANKATTN_NC_W8_PF_OPT",nullptr,0) == 1;
   bool batch_decode = false;
   void begin(uint32_t rows) {
@@ -492,18 +492,18 @@ struct Model::Impl {
     [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
   }
   static constexpr size_t max_elems = size_t(PFM) * TOP_K * EXPERT_H;
-  const bool combine_stripe = dankattn::env_u_alias("DANKATTN_NC_COMBINE_STRIPE",nullptr,0) == 1;
-  const bool mx_lut_pipe = dankattn::env_u_alias("DANKATTN_NC_MX_LUT_PIPE",nullptr,0) == 1;
-  const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,0) == 1;
-  const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,0) == 1;
+  const bool combine_stripe = dankattn::env_u_alias("DANKATTN_NC_COMBINE_STRIPE",nullptr,1) == 1;
+  const bool mx_lut_pipe = dankattn::env_u_alias("DANKATTN_NC_MX_LUT_PIPE",nullptr,1) == 1;
+  const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,1) == 1;
+  const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,1) == 1;
   const bool gdp_q4a = dankattn::env_u_alias("DANKATTN_NC_GDP_Q4A",nullptr,0) == 1;
   struct Q4aEntry { Raw data, meta; };
   std::map<string, Q4aEntry> q4a_weights;
-  const bool quant_solo = dankattn::env_u_alias("DANKATTN_NC_QUANT_SOLO",nullptr,0) == 1;
+  const bool quant_solo = dankattn::env_u_alias("DANKATTN_NC_QUANT_SOLO",nullptr,1) == 1;
   const bool mx_i8 = dankattn::env_u_alias("DANKATTN_NC_MX_PF_I8",nullptr,0) == 1;
   const bool dsa_i8 = dankattn::env_u_alias("DANKATTN_NC_DSA_PF_I8",nullptr,0) == 1;
   const bool w8_i8 = dankattn::env_u_alias("DANKATTN_NC_W8_PF_I8",nullptr,0) == 1;
-  const bool fuse_dense = dankattn::env_u_alias("DANKATTN_NC_PF_FUSE_DENSE",nullptr,0) == 1;
+  const bool fuse_dense = dankattn::env_u_alias("DANKATTN_NC_PF_FUSE_DENSE",nullptr,1) == 1;
   const bool fuse_w1 = dankattn::env_b_alias("DANKATTN_NC_FUSE_W1",nullptr,true);
   Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
@@ -734,7 +734,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   }
   if (grouped && M == 1) {
     static_assert(LATENT % 256 == 0 && EXPERT_H % 256 == 0); // Two 128-wide K steps per loop.
-    static const bool innov = dankattn::env_b_alias("DANKATTN_NC_MOE_DEC_INNOV","NC_MOE_DEC_INNOV",false);
+    static const bool innov = dankattn::env_b_alias("DANKATTN_NC_MOE_DEC_INNOV","NC_MOE_DEC_INNOV",true);
     const auto kernel = innov
         ? (down ? nc_mxfp4_moe_single_pipe : nc_mxfp4_moe_single_relu_frag_pipe)
         : (down ? nc_mxfp4_moe_single : nc_mxfp4_moe_single_relu_frag);
@@ -762,8 +762,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (fused) pkey += "_relu2_mxfp8";
   const char* innov = grouped && M > MAXM && bits == 41 ? getenv("DANKATTN_NC_MMPG_INNOV") : nullptr;
   const bool mmpg_innov = innov && innov[0] == '1' && innov[1] == '\0';
-  const char* deep = grouped && M > MAXM && bits == 41 ? getenv("DANKATTN_NC_MMPG_DEEP") : nullptr;
-  const bool mmpg_deep = deep && deep[0] == '1' && deep[1] == '\0';
+  const bool mmpg_deep = grouped && M > MAXM && bits == 41 && dankattn::env_b_alias("DANKATTN_NC_MMPG_DEEP",nullptr,true);
   if (mmpg_deep) pkey += "_deep";
   else if (mmpg_innov) pkey += "_innov";
   auto& p = prefill_pipes[pkey];
@@ -2035,7 +2034,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   const size_t shortlist_bytes=shortlist_prefix ? VOCAB*sizeof(uint32_t) : 0;
   if (lmhead_bits == pack::W8 && !draft_head) {
     batch_draft_head = gdp_bits == pack::W8 &&
-        dankattn::env_s_alias("DANKATTN_NC_BATCH_DRAFT_HEAD",nullptr,"0") == "1";
+        dankattn::env_s_alias("DANKATTN_NC_BATCH_DRAFT_HEAD",nullptr,"1") == "1";
     if (batch_draft_head) fprintf(stderr,"nemochonk batched W8 draft head enabled\n");
     if (shortlist_prefix) {
       draft_argmax=nc_w8_lmhead_argmax_indexed;

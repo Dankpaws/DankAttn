@@ -167,7 +167,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   using Clock = std::chrono::steady_clock;
   const uint32_t nlanes = m.lane_count();
   const bool automatic = !std::getenv("DANKATTN_NC_LANES");
-  const bool boundary_logits = env_b_alias("DANKATTN_NC_BOUNDARY_LOGITS", nullptr, false);
+  const bool boundary_logits = env_b_alias("DANKATTN_NC_BOUNDARY_LOGITS", nullptr, true);
   const bool branch_cache = env_b_alias("DANKATTN_NC_BRANCH_CACHE", nullptr, automatic);
   const unsigned decode_quanta = std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_DECODE_QUANTA", nullptr, automatic ? 3 : 1), 1, 16);
