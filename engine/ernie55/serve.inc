@@ -140,7 +140,7 @@ struct Active {
   dankattn::BurstEdit::Match burst_m;
   uint32_t burst_prop = 0;
   bool constrained() const { return (q->flags & 64u) != 0u; }
-  bool needs_exact() const { return (q->flags & (64u | 128u | 256u)) != 0u; }
+  bool needs_exact() const { return q->exact_lane() || thinking; }
 };
 
 static uint32_t slot_pos(const ernie55::Model& m, int s) { return s == m.cur_slot ? m.pos : m.slots_[size_t(s)].pos; }
@@ -154,7 +154,7 @@ static bool emit_tok(ernie55::Model& m, Active& a, uint32_t t) {
   if (t == UINT32_MAX || dankattn::sched::is_stop_token(m.eos, *a.q, t)) return true;
   put(a.q->rid, t);
   a.n++;
-  if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
+  a.q->account_thinking(t, a.thinking, a.nthink);
   if (a.guard.push(t, cfg().loop_guard)) { a.looped = true; a.length = true; return true; }
   if (a.n >= a.q->max_new || slot_pos(m, a.slot) + 1 >= slot_cap(m, a.slot)) { a.length = true; return true; }
   return a.q->cancel.load();
@@ -175,7 +175,7 @@ static uint32_t sample_row(ernie55::Model& m, Active& a, uint32_t row, uint32_t 
   float lpv = 0.0f;
   std::vector<std::pair<uint32_t, float>> tv;
   const uint32_t t = dankattn::sched::sample_row_exact(*a.q, gpu_sampler(), m.C, m.logits_buf,
-                                                      size_t(row) * m.vocab * 4u, m.vocab, allow, 0.0f, pos, lpv, tv, &m.mtl4);
+                                                      size_t(row) * m.vocab * 4u, m.vocab, allow, 0.0f, pos, lpv, tv, &m.mtl4, a.q->forced_token());
   if (lp) *lp = lpv;
   if (tops) *tops = std::move(tv);
   return t;
@@ -319,7 +319,7 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
     a.reused = m.resume(q->ids);
     a.rest.assign(q->ids.begin() + a.reused, q->ids.end());
     a.spec = (q->flags & 1u) && cfg().draft_k > 0 && (cfg().spec_constrained || !a.needs_exact());
-    a.thinking = (q->flags & 4u) != 0u;
+    a.thinking = q->start_thinking();
     if (!q->prediction.empty()) a.burst.set_prediction(q->prediction, (q->flags & 1024u) == 0u);
     busy[size_t(sl)] = true;
     active.push_back(std::move(a));
@@ -370,6 +370,19 @@ static void index_new(ernie55::Model& m, Active& a, size_t from) {
   if (h.size() >= 3) a.ng.index_range(h, std::max<size_t>(2, from > 0 ? from : 0), h.size());
 }
 
+static size_t feed_jump(ernie55::Model& m, Active& a, const std::vector<uint32_t>& ids) {
+  const size_t from = m.history.size();
+  for (size_t off = 0; off < ids.size() && !a.q->cancel; off += ernie55::PREFILL_M) {
+    const size_t end = std::min(ids.size(), off + size_t(ernie55::PREFILL_M));
+    double ms = 0;
+    m.step({ids.begin() + off, ids.begin() + end}, &ms, true, true);
+    a.pms += ms;
+  }
+  index_new(m, a, from);
+  think_floor(m, a, 0, 0);
+  return 0;
+}
+
 // One exact round for one lane on its own (the slot is made current): feed anchor + drafts, sample each row at
 // its position, accept while the sample equals the draft. Constrained requests get the anchor's mask (or a
 // jump-forward span) first and speculative masks for the drafts (SPEC_PROBE / OPSM) while the GPU runs.
@@ -378,14 +391,12 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
   m.use_slot(a.slot);
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
   std::vector<uint32_t> drafts;
-  draft_for(m, a, std::min<uint32_t>({cfg().draft_k, ernie55::MAXM - 1u, room, a.q->max_new > a.n ? a.q->max_new - a.n : 0u}), drafts);
+  if (a.q->forced_token() == UINT32_MAX)
+    draft_for(m, a, std::min<uint32_t>({cfg().draft_k, ernie55::MAXM - 1u, room, a.q->max_new > a.n ? a.q->max_new - a.n : 0u}), drafts);
   const size_t from = m.history.size();
   auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
   auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t {
-    const size_t fr = m.history.size();
-    m.step(ft, nullptr, true, true);
-    index_new(m, a, fr);
-    return 0u;
+    return feed_jump(m, a, ft);
   };
 
   const auto res = dankattn::serve_loop::run_exact_spec_round(
@@ -393,20 +404,9 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
       emit_ff,
       [&](uint32_t t) { return dankattn::sched::is_stop_token(m.eos, *a.q, t); },
       [&](const std::vector<uint32_t>& batch) -> bool {
-        const size_t fr = m.history.size();
-        double g = 0.0;
-        size_t off = 0;
-        while (off < batch.size()) {
-          const size_t e = std::min(batch.size(), off + size_t(ernie55::PREFILL_M));
-          std::vector<uint32_t> c(batch.begin() + long(off), batch.begin() + long(e));
-          m.step(c, &g, true, true);
-          off = e;
-        }
-        a.pms += g;
-        index_new(m, a, fr);
-        think_floor(m, a, 0, 0);
+        feed_jump(m, a, batch);
         return !dankattn::sched::sample_or_jump_forward_gpu(
-            in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, a.b, emit_ff, feed_ff, &m.mtl4);
+            in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, a.b, emit_ff, feed_ff, m.cap, a.length, &m.mtl4);
       },
       [&](const std::vector<uint32_t>& v, double* gms) { m.step(v, gms, true, false); },
       [&](uint32_t p0, uint32_t) { m.truncate(p0 + 1u); },
@@ -427,7 +427,7 @@ static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
           a.rows += rows;
           a.verify_ms += g;
         }
-      });
+      }, &a.length);
   return res.stopped;
 }
 
@@ -551,10 +551,10 @@ static int run(ernie55::Model& m) {
           a.rest.clear();
           m.save_ckpt();
           auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
-          auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t { m.step(ft, nullptr, true, true); return 0u; };
+          auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t { return feed_jump(m, a, ft); };
           think_floor(m, a, 0, 0);
           if (!dankattn::sched::sample_or_jump_forward_gpu(in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab,
-                                                           0.0f, m.pos, a.b, emit_ff, feed_ff))
+                                                           0.0f, m.pos, a.b, emit_ff, feed_ff, m.cap, a.length, &m.mtl4))
             a.q->cancel = true;
         }
         break;
@@ -563,26 +563,6 @@ static int run(ernie55::Model& m) {
       std::vector<size_t> dec;
       for (size_t i = 0; i < active.size(); i++) if (!active[i].prefilling && !active[i].q->cancel.load()) dec.push_back(i);
       if (dec.empty()) continue;
-
-      // 2) thinking budget: emit the forced close, feed it, sample the next token
-      bool forced = false;
-      for (size_t i : dec) {
-        Active& a = active[i];
-        if (a.thinking && a.q->budget && a.nthink >= a.q->budget && !a.q->force.empty()) {
-          a.thinking = false;
-          bool stop = false;
-          for (uint32_t t : a.q->force) if ((stop = emit_tok(m, a, t))) break;
-          fflush(stdout);
-          if (stop) { a.q->cancel = true; forced = true; continue; }
-          m.use_slot(a.slot);
-          const size_t from = m.history.size();
-          m.step(a.q->force, nullptr, true, true);
-          index_new(m, a, from);
-          a.b = sample_row(m, a, 0, m.pos, 0, nullptr, nullptr, nullptr);
-          forced = true;
-        }
-      }
-      if (forced) continue;
 
       // 3) emit every anchor; exact lanes run alone, plain lanes run one joint round (or alone if single)
       std::vector<bool> done(active.size(), false);

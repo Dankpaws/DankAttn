@@ -25,7 +25,38 @@
 
 namespace dankattn::sched {
 
-using Req = proto::Request;
+// Serving state belongs to the consumer, independent of wire cancellation.
+struct Req : proto::Request {
+  mutable const char* failure = nullptr;
+  bool input_row_rng = false;
+  size_t closing = SIZE_MAX;
+
+  bool start_thinking() {
+    if (!(flags & 4u)) return false;
+    if (budget || force.empty()) return true;
+    closing = 0;
+    return false;
+  }
+  uint32_t forced_token() const { return closing < force.size() ? force[closing] : UINT32_MAX; }
+  void account_thinking(uint32_t t, bool& thinking, uint32_t& nthink) {
+    if (closing < force.size()) { ++closing; return; }
+    if (!thinking) return;
+    if (t == think_end) thinking = false;
+    else if (++nthink >= budget && !force.empty()) {
+      thinking = false;
+      closing = 0;
+    }
+  }
+  bool exact_lane() const {
+    return (flags & (64u | 128u | 256u)) || closing < force.size();
+  }
+};
+
+inline void send_result(const Req& q, uint32_t reused, uint32_t n, uint32_t rounds,
+                        uint32_t accepted, bool length, float prefill_ms, float wall_ms) {
+  if (q.failure) return proto::send_err(q.rid, q.failure);
+  proto::send_result(q, reused, n, rounds, accepted, length, prefill_ms, wall_ms);
+}
 using ReqP = std::shared_ptr<Req>;
 
 // Thread-safe OPUS/OPCX/OPMK/OPFF packet reader, request inbox, cancel tracker, and control queue.
@@ -38,7 +69,7 @@ struct Inbox {
   std::mutex mu;
   std::condition_variable cv;
   std::deque<ReqP> queue;
-  std::map<uint32_t, ReqP> live;
+  std::map<uint32_t, std::shared_ptr<proto::Request>> live;
   std::map<uint32_t, std::deque<CtrlMsg>> mask_q;
   std::map<uint32_t, std::deque<std::vector<std::vector<uint32_t>>>> spec_mask_q;
   bool closed = false;
@@ -59,6 +90,7 @@ struct Inbox {
           cv.notify_all();
           continue;
         }
+        if (kind == proto::PacketKind::Mask && mask_words.empty()) sample::canonicalize(mask_ids);
         if (kind == proto::PacketKind::Mask || kind == proto::PacketKind::FastForward) {
           std::lock_guard<std::mutex> g(mu);
           if (live.count(ctrl_rid)) {
@@ -69,6 +101,7 @@ struct Inbox {
           continue;
         }
         if (kind == proto::PacketKind::SpecMasks) {
+          for (auto& row : spec_masks) sample::canonicalize(row);
           std::lock_guard<std::mutex> g(mu);
           if (live.count(ctrl_rid)) {
             spec_mask_q[ctrl_rid].push_back(std::move(spec_masks));
@@ -112,14 +145,22 @@ struct Inbox {
     queue.push_front(std::move(q));
   }
 
+  // A missing response must not strand the serving thread indefinitely.
+  // Predicate waits use a single deadline even with unrelated inbox traffic.
+  std::chrono::milliseconds control_timeout{5000};
+
   // Block until an OPMK mask or OPFF fast-forward span arrives for `rid`, or until cancelled / EOF.
-  bool pop_ctrl(uint32_t rid, const std::atomic<bool>& cancel, bool& out_is_ff, std::vector<uint32_t>& out) {
+  bool pop_ctrl(uint32_t rid, const std::atomic<bool>& cancel, bool& out_is_ff, std::vector<uint32_t>& out,
+                const char** failure = nullptr) {
     std::unique_lock<std::mutex> g(mu);
-    cv.wait(g, [&] {
+    if (!cv.wait_for(g, control_timeout, [&] {
       if (closed || cancel.load()) return true;
       auto it = mask_q.find(rid);
       return it != mask_q.end() && !it->second.empty();
-    });
+    })) {
+      if (failure) *failure = "timed out waiting for decoding control";
+      return false;
+    }
     if (cancel.load()) return false;
     auto it = mask_q.find(rid);
     if (it == mask_q.end() || it->second.empty()) return false;
@@ -135,8 +176,11 @@ struct Inbox {
 
   // Validate the whole jump outside the inbox lock, before any consumer
   // emits tokens, updates penalties or feeds a prefix to the model.
-  bool pop_checked_ctrl(const Req& req, uint32_t vocab, bool& is_ff, std::vector<uint32_t>& ids) {
-    return pop_ctrl(req.rid, req.cancel, is_ff, ids) && (!is_ff || req.accept_jump(ids, vocab));
+  template<class Request>
+  bool pop_checked_ctrl(const Request& req, uint32_t vocab, bool& is_ff, std::vector<uint32_t>& ids) {
+    const char** error = nullptr;
+    if constexpr (requires { req.failure; }) error = &req.failure;
+    return pop_ctrl(req.rid, req.cancel, is_ff, ids, error) && (!is_ff || req.accept_jump(ids, vocab));
   }
 
   // Nonblocking check for an OPMK/OPFF control packet: returns 1 if popped, 0 if pending, -1 if closed/cancelled.
@@ -156,13 +200,17 @@ struct Inbox {
   }
 
   // Block until an OPSM speculative mask batch arrives for `rid`, or until cancelled / EOF.
-  bool pop_spec_masks(uint32_t rid, const std::atomic<bool>& cancel, std::vector<std::vector<uint32_t>>& out) {
+  bool pop_spec_masks(uint32_t rid, const std::atomic<bool>& cancel, std::vector<std::vector<uint32_t>>& out,
+                      const char** failure = nullptr) {
     std::unique_lock<std::mutex> g(mu);
-    cv.wait(g, [&] {
+    if (!cv.wait_for(g, control_timeout, [&] {
       if (closed || cancel.load()) return true;
       auto it = spec_mask_q.find(rid);
       return it != spec_mask_q.end() && !it->second.empty();
-    });
+    })) {
+      if (failure) *failure = "timed out waiting for decoding control";
+      return false;
+    }
     if (cancel.load()) return false;
     auto it = spec_mask_q.find(rid);
     if (it == spec_mask_q.end() || it->second.empty()) return false;
@@ -185,7 +233,7 @@ struct Inbox {
   }
 };
 
-inline bool is_stop_token(uint32_t eos, const Req& q, uint32_t tok) {
+inline bool is_stop_token(uint32_t eos, const proto::Request& q, uint32_t tok) {
   return tok == eos || std::find(q.stops.begin(), q.stops.end(), tok) != q.stops.end();
 }
 
@@ -228,7 +276,7 @@ inline uint32_t sample_row_exact(
     Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
-  // Default on across all Metal 4 engines (bit-identical to CPU sampler, 1.5x faster on wide masks).
+  // Default on across all Metal 4 engines.
   // Set DANKATTN_GPU_SAMPLE=0 to fall back to the CPU sampler.
   static const bool use_gpu = !(getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) == 0);
   out_lp = 0.0f;
@@ -236,16 +284,19 @@ inline uint32_t sample_row_exact(
   const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
   const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
   const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
-  // Only dispatch GPU sampler when an OPMK mask or logprobs are requested: plain unconstrained
+  // Use GPU sampling for Hy4/Inkling2 exact rows and for masks/logprobs. Plain unconstrained
   // decode (e.g. ERNIE-5.5) already has CPU-synced logits and avoids an extra GPU roundtrip/sync.
-  // Direct lane callers watch cancellation. Const callers handle the sentinel themselves.
+  // Hy4 and Inkling2 key Gumbel noise by the input row.
+  if (req.input_row_rng && pos) --pos;
   auto checked = [&](uint32_t tok) {
-    if constexpr (!std::is_const_v<Request>) {
-      if (tok == UINT32_MAX) req.cancel = true;
+    if (tok == UINT32_MAX) {
+      req.failure = "sampling failed: no valid token in logits or mask";
+      // Direct sampler clients also use cancel as their stop signal.
+      if constexpr (!std::is_const_v<Request>) req.cancel = true;
     }
     return tok;
   };
-  if (use_gpu && !has_pen && (allowed != nullptr || want_lp)) {
+  if (use_gpu && !has_pen && (req.input_row_rng || allowed != nullptr || want_lp)) {
     return checked(gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
@@ -263,6 +314,35 @@ inline uint32_t sample_row_exact(
       req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, selected));
 }
 
+// batch may already contain the emitted anchor. Its row counts against
+// room even though the model position won't move until after publication.
+template<class Request, class Emit>
+inline bool emit_jump(const Request& req, const std::vector<uint32_t>& ids,
+                      std::vector<uint32_t>& batch, size_t room, bool* length, Emit&& emit) {
+  batch.reserve(std::min(room, batch.size() + ids.size()));
+  bool stop = false;
+  for (uint32_t t : ids) {
+    if (batch.size() >= room || req.cancel) break;
+    if constexpr (requires { req.forced_token(); }) {
+      if (req.forced_token() != UINT32_MAX && req.forced_token() != t) {
+        req.failure = "jump-forward conflicts with thinking closure";
+        stop = true;
+        break;
+      }
+    }
+    // An OPFF token is the only branch at this position.
+    if (req.flags & 128u) proto::send_logprob(req.rid, t, 0.0f, {});
+    batch.push_back(t);
+    if (req.flags & 256u) req.seen_counts[t]++;
+    if (emit(t)) { stop = true; break; }
+  }
+  fflush(stdout);
+  if (stop || req.cancel) return false;
+  if (batch.size() < room) return true;
+  if (length) *length = true;
+  return false;
+}
+
 // Jump-forward + masked/logprobs/penalty sampler: handles any queued OPFF forced-token spans in a single
 // batched forward pass (`feed_ff_fn`) before sampling the next branching token under OPMK/logprobs/penalties.
 // `emit_fn(tok)` returns true if the request should stop (EOS/stop/max_new/cap/cancel).
@@ -273,27 +353,22 @@ inline bool sample_or_jump_forward_gpu(
     Inbox& inbox, const Req& req, GpuSampler& gs, mtl::Ctx& C,
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     float default_min_p, uint32_t& pos_ref, uint32_t& out_tok,
-    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
+    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, uint32_t cap, bool& length,
+    Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
   const bool constrained = (req.flags & 64u) != 0u;
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
   std::vector<uint32_t> ctrl_ids;
   for (;;) {
+    if (req.cancel) return false;
+    if (pos_ref >= cap) { length = true; return false; }
     if (constrained) {
       bool is_ff = false;
       if (!inbox.pop_checked_ctrl(req, vocab, is_ff, ctrl_ids)) return false;
       if (is_ff) {
         if (ctrl_ids.empty()) continue;
         std::vector<uint32_t> fed;
-        fed.reserve(ctrl_ids.size());
-        bool stopped = false;
-        for (uint32_t t : ctrl_ids) {
-          fed.push_back(t);
-          if (has_pen) req.seen_counts[t]++;
-          if (emit_fn(t)) { stopped = true; break; }
-        }
-        fflush(stdout);
-        if (stopped) return false;
+        if (!emit_jump(req, ctrl_ids, fed, cap - pos_ref, &length, emit_fn)) return false;
         logits_byte_off = feed_ff_fn(fed);
         if (req.cancel.load()) return false;
         continue;
@@ -301,6 +376,7 @@ inline bool sample_or_jump_forward_gpu(
     }
     float lp_val = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
+    if (req.forced_token() != UINT32_MAX) selected = req.forced_token();
     out_tok = sample_row_exact(
         req, gs, C, logits_buf, logits_byte_off, vocab,
         constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops, mtl4, selected);
@@ -317,7 +393,7 @@ inline void finish_request(
     std::chrono::steady_clock::time_point t0, const char* tag,
     const char* slot_kind, int slot_id, const char* extra_log = "") {
   const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-  proto::send_result(req, reused, n_gen, rounds, accepted, length, prefill_ms, wall);
+  sched::send_result(req, reused, n_gen, rounds, accepted, length, prefill_ms, wall);
   if (tag && *tag) {
     fprintf(stderr, "%s: rid %u %s %d prompt %zu (reused %u, prefill %.0f ms) gen %u in %.0f ms%s\n",
             tag, req.rid, slot_kind ? slot_kind : "slot", slot_id, req.ids.size(),

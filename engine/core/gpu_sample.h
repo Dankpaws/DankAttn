@@ -75,7 +75,7 @@ struct GpuSampler {
       const proto::PackedMask* packed = nullptr) {
     out_lp = 0.0f;
     out_tops.clear();
-    if (vocab == 0 || !logits_buf) return UINT32_MAX;
+    if (vocab == 0 || !logits_buf || (selected != UINT32_MAX && selected >= vocab)) return UINT32_MAX;
     ensure_init(C, vocab, mtl4);
 
     const bool use_mask = (allowed != nullptr && !allowed->empty());

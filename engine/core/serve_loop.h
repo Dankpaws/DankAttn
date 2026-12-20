@@ -43,19 +43,21 @@ struct ExactSpecResult {
 //              float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) -> uint32_t
 //   commit_round(uint32_t p0, uint32_t mrows, uint32_t emitted,
 //                const std::vector<uint32_t>& v, double verify_ms) -> void
-template <typename EmitFn, typename IsStopFn, typename FeedFFBatchFn, typename VerifyStepFn,
+template <typename Request, typename EmitFn, typename IsStopFn, typename FeedFFBatchFn, typename VerifyStepFn,
           typename RollbackCancelFn, typename SampleRowFn, typename CommitRoundFn>
 inline ExactSpecResult run_exact_spec_round(
-    sched::Inbox& in, sched::Req& q, uint32_t vocab, uint32_t& anchor, uint32_t p0, uint32_t cap,
+    sched::Inbox& in, Request& q, uint32_t vocab, uint32_t& anchor, uint32_t p0, uint32_t cap,
     uint32_t gen_n, bool thinking, uint32_t nthink, std::vector<uint32_t>& drafts,
     EmitFn&& emit_tok, IsStopFn&& is_stop_tok, FeedFFBatchFn&& feed_ff_batch,
     VerifyStepFn&& verify_step, RollbackCancelFn&& rollback_cancel,
-    SampleRowFn&& sample_row, CommitRoundFn&& commit_round) {
+    SampleRowFn&& sample_row, CommitRoundFn&& commit_round, bool* length = nullptr) {
   ExactSpecResult res;
   const bool constrained = (q.flags & 64u) != 0u;
   const bool want_lp = (q.flags & 128u) != 0u;
   const bool has_pen = (q.flags & 256u) != 0u;
   const uint32_t tok_in = anchor;
+  const char** error = nullptr;
+  if constexpr (requires { q.failure; }) error = &q.failure;
 
   // 1) Consume anchor's control message (OPFF jump-forward or OPMK_0 mask)
   std::vector<uint32_t> mask0;
@@ -67,22 +69,9 @@ inline ExactSpecResult run_exact_spec_round(
     }
     if (is_ff) {
       res.did_ff = true;
-      std::vector<uint32_t> batch;
-      batch.reserve(1u + mask0.size());
-      batch.push_back(tok_in);
-      bool stopped = false;
-      for (uint32_t t : mask0) {
-        if (q.cancel) { stopped = true; break; }
-        batch.push_back(t);
-        if (has_pen) q.seen_counts[t]++;
-        if (emit_tok(t)) { stopped = true; break; }
-      }
-      fflush(stdout);
-      if (stopped) {
-        res.stopped = true;
-        return res;
-      }
-      res.stopped = feed_ff_batch(batch);
+      std::vector<uint32_t> batch{tok_in};
+      const size_t room = cap > p0 ? cap - p0 : 0u;
+      res.stopped = !sched::emit_jump(q, mask0, batch, room, length, emit_tok) || feed_ff_batch(batch);
       return res;
     }
     // Early reject: if drafts[0] is disallowed by mask0, skip speculative rows
@@ -106,7 +95,7 @@ inline ExactSpecResult run_exact_spec_round(
 
   // 3) Collect speculative masks (already computed during GPU step)
   std::vector<std::vector<uint32_t>> spec_masks;
-  if (q.cancel || (constrained && !drafts.empty() && !in.pop_spec_masks(q.rid, q.cancel, spec_masks))) {
+  if (q.cancel || (constrained && !drafts.empty() && !in.pop_spec_masks(q.rid, q.cancel, spec_masks, error))) {
     rollback_cancel(p0, mrows);
     res.stopped = true;
     return res;
