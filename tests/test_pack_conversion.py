@@ -33,6 +33,36 @@ class PackConversion(unittest.TestCase):
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.out.iterdir()}
 
+    @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_overlay_cli(self):
+        name = "L0.attn.o"
+        weight = "model.language_model.layers.0.self_attn.o_proj.weight"
+        save_file({weight: torch.ones(32, 128)}, self.root / "weights.safetensors")
+        (self.root / "model.safetensors.index.json").write_text(json.dumps(
+            {"weight_map": {weight: "weights.safetensors"}}))
+        torch.save({"s": {}}, self.root / "calib.pt")
+        (self.out / "base.bin").write_bytes(b"base")
+        dest = self.root / "overlay"
+        cmd = [sys.executable, ROOT / "convert/overlay.py", self.root, self.out, dest,
+               self.root / "calib.pt", "4", "32"]
+        for bad in ("embed", "L0.unknown"):
+            t = dict(file=0, off=0, bytes=4, N=32)
+            self.manifest.write_text(json.dumps(dict(format="opus-pack-v0", files=["base.bin"], config={},
+                tensors={name: t, bad: t}, rel_mse={}, precision="base")))
+            result = subprocess.run([*cmd, ".*"], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(bad, result.stderr)
+            self.assertFalse(dest.exists())
+        before = self.manifest.read_bytes()
+        result = subprocess.run([*cmd, name, "--sidecar", "test"], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check(dest)
+        check(self.out, "overlays/test.manifest.json")
+        self.assertEqual(self.manifest.read_bytes(), before)
+        side = json.loads((self.out / "overlays/test.manifest.json").read_text())
+        self.assertEqual(side["tensors"][name]["file"], 0)
+        self.assertTrue((self.out / side["files"][0]).samefile(dest / "pack-ovl-00.bin"))
+
     def test_overlay_ownership(self):
         man = dict(files=["base.bin", "pack-mtp-00.bin", "pack-dh-00.bin"],
                    tensors={"MTP.old": dict(file=1), "MTP.lm_head_sub": dict(file=2, sfile=2)},
