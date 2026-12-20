@@ -400,6 +400,10 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_NC_LANES` | Automatic for serving | `1..16` | Explicit lane count subject to the engine budget. `1` selects the single-slot path. |
 | `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
 | `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Recurrent checkpoint target, reduced if necessary. |
+| `DANKATTN_NC_GDP_WAVE` | `0` | Experimental | Keep four value rows per SIMD group in registers for GDP prefill over 16 tokens. |
+| `DANKATTN_NC_INDEX_MPP` | `0` | Experimental | Use matrix scoring when every pair of verification rows shares a lane and starts at position 131072 or later. |
+| `DANKATTN_NC_BOUNDARY_LOGITS` | `0` | Experimental | With branch cache, finalize shared and late boundaries with raw logits so exact repeats can mount them. Assistant snapshots still require a suffix. |
+| `DANKATTN_NC_CACHE_STATS` | `0` | Diagnostic | Print cumulative paged mount counters to stderr. Longer stale, draft-incomplete and logit-free candidates can accompany partial hits. Slot replacements count all capacity evictions and cannot identify the cause of an individual miss. |
 | `DANKATTN_NC_BRANCH_CACHE` | Automatic `1`, explicit lanes `0` | Paged | Save forkable speculative boundaries for shared and late prompts. |
 | `DANKATTN_NC_PF_SLICE` | Automatic `1024`, explicit lanes `256` | Paged | Prefill target during contention. Automatic serving can finish up to 256 extra tokens in the same slice within a solo prefill chunk. An explicit slice is a hard limit. |
 | `DANKATTN_NC_DECODE_QUANTA` | Automatic `3`, explicit lanes `1` | Paged | Decode iterations between long prefill slices. |

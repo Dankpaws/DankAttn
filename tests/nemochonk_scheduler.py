@@ -126,6 +126,17 @@ try:
     control = group(branches, [32, 32], False)
     assert [j["out"] for j in split] == [j["out"] for j in control]
     if os.getenv("DANKATTN_NC_BRANCH_CACHE") == "1":
+        if os.getenv("DANKATTN_NC_BOUNDARY_LOGITS") == "1":
+            # The original requests consume longer prompts. The next request
+            # ends exactly at their branch point and needs the saved raw row.
+            for n, temp in [(2047, 0.0), (2048, 0.7), (2049, 0.0)]:
+                root = [1] + [1600 + n] * (n - 1)
+                pair = group([root + [3501]*128, root + [3502]*128], [1, 1], True)
+                assert max(j["reused"] for j in pair) == n
+                hit = group([root], [32], True, temp=temp)[0]
+                repeat = group([root], [32], True, temp=temp)[0]
+                assert hit["reused"] == repeat["reused"] == n
+                assert hit["out"] == repeat["out"] and hit["rounds"]
         root = tok.encode(" garden" * 17000).ids
         left, right = root + base["chat_primes"], root + base["raw_code"]
         group([left], [8], True)
