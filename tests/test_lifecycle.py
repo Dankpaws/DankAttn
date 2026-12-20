@@ -1,6 +1,11 @@
 """Deterministic failure injection for the engine boundary."""
 import asyncio
 import io
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
 import itertools
 from pathlib import Path
 import struct
@@ -25,6 +30,67 @@ def stub():
     p.ensure_awake = lambda: None
     p.RESUME_MAX = 1
     return p
+
+
+class BackgroundLaunch(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="serve test ")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        for name in ("server", "build", "pack", "other"):
+            (self.root / name).mkdir()
+        for name in ("pack", "other"):
+            (self.root / name / "manifest.json").touch()
+        (self.root / "build/dankattn").touch(mode=0o700)
+        self.wrapper = self.root / "server/dankattn_serve.sh"
+        shutil.copy(Path(__file__).resolve().parents[1] / "server/dankattn_serve.sh", self.wrapper)
+        self.server = self.wrapper.with_name("dankattn_server.py")
+        # Exercise the real background child and ps with deterministic, offline
+        # substitutes for the listener query and the authenticated HTTP server.
+        lsof = self.root / "lsof"
+        lsof.write_text('#!/bin/sh\ncat "$HOME/pid" 2>/dev/null\n')
+        lsof.chmod(0o755)
+        (self.root / "http").mkdir()
+        (self.root / "http/__init__.py").touch()
+        (self.root / "http/client.py").write_text("""from pathlib import Path
+HTTPException = OSError
+class HTTPConnection:
+    def __init__(self, *args, **kwargs): pass
+    def request(self, method, path):
+        self.status = 200 if path == "/health" else 401
+    def getresponse(self):
+        if not (Path.home() / "pid").exists():
+            raise ConnectionRefusedError
+        return self
+    def read(self): return b'{"state":"up"}'
+    def close(self): pass
+""")
+
+    def start(self, pack="pack"):
+        return subprocess.run(["sh", self.wrapper, "start"], capture_output=True, text=True, timeout=10,
+                              env=dict(PATH=str(self.root) + os.pathsep + os.environ["PATH"], HOME=str(self.root),
+                                       PYTHONPATH=str(self.root), PYTHON=sys.executable, DANKATTN_PORT="8344",
+                                       DANKATTN_PACK=str(self.root / pack), DANKATTN_API_KEY="test",
+                                       DANKATTN_START_WAIT="6"))
+
+    def test_early_exit(self):
+        self.server.write_text('print("broken import")\nraise SystemExit(17)\n')
+        result = self.start()
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertIn("broken import", result.stderr)
+
+    def test_authenticated_health_and_port_conflict(self):
+        self.server.write_text("""import os, time
+from pathlib import Path
+assert os.environ["DANKATTN_API_KEY"] == "test"
+Path("pid").write_text(str(os.getpid()))
+time.sleep(12)
+""")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.addCleanup(os.kill, int((self.root / "pid").read_text()), signal.SIGTERM)
+        self.assertIn("already up", self.start().stdout)
+        self.assertNotEqual(self.start("other").returncode, 0)
 
 
 class Lifecycle(unittest.IsolatedAsyncioTestCase):

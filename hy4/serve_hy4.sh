@@ -20,12 +20,9 @@ else PY=python3; fi
 LOG=$T/hy4-server.log
 case "$1" in
   start)
-    if curl -sf -m 2 localhost:$PORT/health >/dev/null; then echo "already up"; exit 0; fi
     [ -x "$T/build/dankattn-hy4" ] || { echo "no engine at $T/build/dankattn-hy4 (run hy4/build_hy4.sh)"; exit 1; }
-    (cd "$T" && exec nohup "$PY" server/hy4_server.py \
-      --pack "$PACK" --engine "$T/build/dankattn-hy4" --port $PORT --cap "$HY4_CAP") >> "$LOG" 2>&1 < /dev/null &
-    for i in $(seq 1 600); do curl -sf -m 2 localhost:$PORT/health >/dev/null && { echo "HY4_READY ${i}s"; exit 0; }; sleep 1; done
-    echo "start failed; see $LOG"; exit 1 ;;
+    exec sh "$T/server/dankattn_serve.sh" --launch HY4_READY "${DANKATTN_START_WAIT:-600}" "$LOG" \
+      hy4_server.py --pack "$PACK" --engine "$T/build/dankattn-hy4" --port "$PORT" --cap "$HY4_CAP" ;;
   stop)
     p=$(lsof -ti tcp:$PORT -sTCP:LISTEN)
     [ -n "$p" ] && kill $p && echo "stopped $p" || echo "not running"

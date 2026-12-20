@@ -33,6 +33,8 @@ Examples:
     --hole parse_args::"Parse --timeout and --json flags" \\
     --hole fetch::"Use timeout and retry once on 5xx"
 """
+import hashlib
+import unicodedata
 import argparse, json, os, re, secrets, stat, sys, time, urllib.error, urllib.request
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -97,7 +99,15 @@ def _case_insensitive(fd, tmp):
     return os.path.samestat(os.stat(tmp, dir_fd=fd), other)
 
 
-def _publish(outputs, dry_run):
+def _snapshot(fd, name):
+    _regular(fd, name)
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as f:
+        info = os.fstat(f.fileno())
+        data = f.read()
+    return data, (info.st_dev, info.st_ino, hashlib.sha256(data).digest())
+
+
+def _publish(outputs, dry_run, expected=None):
     """Stage all outputs before replacing any file. Keep originals for rollback."""
     retained = set()
 
@@ -130,7 +140,10 @@ def _publish(outputs, dry_run):
             stack.callback(_unlink, fd, tmp)
             with os.fdopen(raw, "wb") as f:
                 parent = os.fstat(fd)
-                key = (parent.st_dev, parent.st_ino, name.casefold() if _case_insensitive(fd, tmp) else name)
+                alias = name.casefold() if _case_insensitive(fd, tmp) else name
+                if sys.platform == "darwin":
+                    alias = unicodedata.normalize("NFD", alias)
+                key = (parent.st_dev, parent.st_ino, alias)
                 if key in destinations:
                     raise ValueError(f"duplicate output path: {path}")
                 destinations.add(key)
@@ -147,6 +160,8 @@ def _publish(outputs, dry_run):
         committed = []
         try:
             for fd, name, tmp, backup, path in staged:
+                if expected is not None and (not backup or _snapshot(fd, name)[1] != expected):
+                    raise ValueError(f"infill conflict: input changed during generation: {path}")
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
                 committed.append((fd, name, backup, path))
         except BaseException:
@@ -299,9 +314,9 @@ def cmd_infill(args) -> int:
     out_path = os.path.abspath(args.out) if args.out else in_path
     with _parent(in_path) as fd:
         name = os.path.basename(in_path)
-        _regular(fd, name)
-        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), encoding="utf-8") as f:
-            code = f.read()
+        data, snapshot = _snapshot(fd, name)
+        code = data.decode("utf-8")
+    in_place = out_path == in_path or (os.path.exists(out_path) and os.path.samefile(in_path, out_path))
 
     holes = None
     if args.hole:
@@ -327,7 +342,7 @@ def cmd_infill(args) -> int:
     expected = ({h["id"] for h in holes} if holes else
                 set(re.findall(r"\[\[(?:EDIT|MASK):([A-Za-z0-9_.\-]+)\]\]", code)))
     regions, st = _validate(res, expected)
-    _publish([(out_path, _content(res.get("code"), "code"))], args.dry_run)
+    _publish([(out_path, _content(res.get("code"), "code"))], args.dry_run, snapshot if in_place else None)
     summary = {
         "ok": True,
         "dry_run": bool(args.dry_run),

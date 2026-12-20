@@ -14,10 +14,8 @@ export INK_CAP=${INK_CAP:-32768} INK_LANES=${INK_LANES:-4} INK_RING_SLACK=${INK_
 pids() { pgrep -f "inkling2_server.py --pack" ; pgrep -f "build/dankattn-inkling2 .* serve"; }
 case "$1" in
   start)
-    if curl -sf -m 2 localhost:$PORT/health >/dev/null; then echo "already up"; exit 0; fi
-    cd "$T" && nohup "$PY" server/inkling2_server.py --pack "$PACK" --port $PORT >> "$LOG" 2>&1 < /dev/null &
-    for i in $(seq 1 120); do curl -sf -m 2 localhost:$PORT/health >/dev/null && { echo "INKLING2_READY ${i}s"; exit 0; }; sleep 1; done
-    echo "start failed; see $LOG"; exit 1 ;;
+    exec sh "$T/server/dankattn_serve.sh" --launch INKLING2_READY "${DANKATTN_START_WAIT:-120}" "$LOG" \
+      inkling2_server.py --pack "$PACK" --port "$PORT" ;;
   stop)
     pkill -f "inkling2_server.py --pack"; sleep 2; pkill -f "build/dankattn-inkling2 .* serve"
     for i in $(seq 1 20); do [ -z "$(pids)" ] && { echo stopped; exit 0; }; sleep 1; done
