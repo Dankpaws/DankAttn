@@ -31,8 +31,12 @@ struct Decoder {
     if (lookup_only) {
       speculate = false;
       if (const char* s = std::getenv("DANKATTN_NC_LOOKUP_SPAN")) {
-        if (std::string_view(s) == "4") lookup_span = 4;
-        else if (std::string_view(s) == "8") lookup_span = 8;
+        std::string_view sv(s);
+        if (sv == "4") lookup_span = 4;
+        else if (sv == "7") lookup_span = 7;
+        else if (sv == "8") lookup_span = 8;
+        else if (sv == "12") lookup_span = 12;
+        else if (sv == "15") lookup_span = 15;
       }
     }
     if (speculate && m.has_mtp) {

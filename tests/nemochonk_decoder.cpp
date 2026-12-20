@@ -419,7 +419,7 @@ static void test_suffix_greedy() {
 
 static void test_lookup_only() {
   setenv("DANKATTN_NC_LOOKUP_ONLY","1",1);
-  for (uint32_t span : {4u,8u,15u}) for (bool reject : {false,true}) {
+  for (uint32_t span : {4u,7u,8u,12u,15u}) for (bool reject : {false,true}) {
     setenv("DANKATTN_NC_LOOKUP_SPAN",std::to_string(span).c_str(),1);
     Model m;
     m.prompts.resize(1);
