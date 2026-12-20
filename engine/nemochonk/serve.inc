@@ -666,10 +666,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       for (auto i : spec_ready) {
         auto& L = lanes[i];
         L.policy.resize(ready);
-        if (allow && L.policy.depth) {
-          compact(L);
-          draft = true;
-        }
+        if (allow && L.policy.depth) draft = true;
       }
       // An oversized batch runs one wide AR pass. Splitting it into smaller
       // speculative groups would reread the weights and stall the other lanes.
@@ -679,8 +676,6 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         ar_ready.insert(ar_ready.end(), spec_ready.begin(), spec_ready.end());
         spec_ready.clear();
       }
-    } else {
-      for (auto i : spec_ready) compact(lanes[i]);
     }
     const bool solo_side_spec = (active_count == 1 && ar_ready.empty() && spec_ready.size() == 1 && spec_ready[0] > 0);
     const bool spec_can_run = (spec_ready.size() >= 2) || solo_side_spec ||
@@ -695,7 +690,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const size_t nspec = spec_ready.size();
       const size_t start = spec_rr % nspec;
       uint32_t pending_rows = 0;
-      for (auto i : spec_ready) if (lanes[i].policy.depth) pending_rows += lanes[i].dec->pending;
+      // A lone ready decoder with a prefilling peer still runs plain AR.
+      // Keep its deferred rows until a verifier actually needs the draft KV.
+      for (auto i : spec_ready) {
+        auto& L = lanes[i];
+        if (!L.policy.depth) continue;
+        compact(L);
+        pending_rows += L.dec->pending;
+      }
       if (pending_rows > MAXM) {
         for (auto i : spec_ready) {
           auto& L = lanes[i];
