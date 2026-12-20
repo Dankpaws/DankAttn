@@ -3098,69 +3098,57 @@ kernel void ink_sample_rows(device const float* y [[buffer(0)]], device uint* ou
                             ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
   const SampRow a = sr[m];
   threadgroup float bv[32], bm[32], bse[32], bsl[32];
-  threadgroup uint bi[32], pn[2];
+  threadgroup uint bi[32], pn[2], counts[32];
   threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.ld;
   const float scale = (a.inv_t > 0.0f) ? a.inv_t : 1.0f;
-  float mx = -INFINITY;
-  for (uint i = tid; i < a.N; i += ntg) mx = max(mx, r[i] * scale);
-  mx = simd_max(mx);
-  if ((tid & 31) == 0) bm[tid / 32] = mx;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float M_ = bm[0];
-  for (uint s = 1; s < ntg / 32; s++) M_ = max(M_, bm[s]);
+  const float M_ = sampling_peak(r, a.N, scale, bm, tid, ntg);
   const float M_raw = (a.inv_t > 0.0f) ? (M_ / a.inv_t) : M_;
 
   float se = 0.0f, sl = 0.0f;
-  if (a.inv_t <= 0.0f) {
-    for (uint i = tid; i < a.N; i += ntg) {
-      const float raw = r[i];
-      se += exp(raw - M_raw);
-      sl += raw;
-    }
-    se = simd_sum(se);
-    sl = simd_sum(sl);
-    if ((tid & 31) == 0) { bse[tid / 32] = se; bsl[tid / 32] = sl; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-      float tse = 0.0f, tsl = 0.0f;
-      for (uint s = 0; s < ntg / 32; s++) { tse += bse[s]; tsl += bsl[s]; }
-      conf_out[m] = (M_raw + log(max(tse, 1e-30f))) - (tsl / float(a.N)) - log(float(a.N));
-    }
-    return;
-  }
-
-  const float floor_ = trunc_floor(r, a.N, a.inv_t, M_, a.lmin, a.top_p, a.top_k, bm, hist, pn, tid, ntg);
+  uint count = 0;
+  const bool samp = a.inv_t > 0.0f;
+  const TopKCut cut = samp ? trunc_cut(r, nullptr, 0u, a.N, scale, M_, a.lmin, a.top_p, a.top_k,
+                                       hist, pn, tid, ntg)
+                           : TopKCut{-INFINITY, 0xFFFFFFFFu};
   float v = -INFINITY;
   uint idx = 0;
   for (uint i = tid; i < a.N; i += ntg) {
     const float raw = r[i];
+    const float l = raw * scale;
+    if (!isfinite(l)) continue;
+    // Confidence uses the entire finite row, before truncation.
+    ++count;
     se += exp(raw - M_raw);
     sl += raw;
-    const float l = raw * a.inv_t;
-    if (l < floor_) continue;
+    if (!samp || !in_top_k(l, i, cut)) continue;
     const float sc = l + gumbel(a.s0, a.s1, a.pos, i);
     if (sc > v) { v = sc; idx = i; }
   }
   se = simd_sum(se);
   sl = simd_sum(sl);
+  count = simd_sum(count);
   for (ushort off = 16; off > 0; off >>= 1) {
     const float ov = simd_shuffle_down(v, off);
     const uint oi = simd_shuffle_down(idx, off);
     if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if ((tid & 31) == 0) { bv[tid / 32] = v; bi[tid / 32] = idx; bse[tid / 32] = se; bsl[tid / 32] = sl; }
+  if ((tid & 31) == 0) {
+    bv[tid / 32] = v; bi[tid / 32] = idx;
+    bse[tid / 32] = se; bsl[tid / 32] = sl; counts[tid / 32] = count;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {
     float b = bv[0]; uint bix = bi[0];
+    uint valid = 0;
     float tse = 0.0f, tsl = 0.0f;
     for (uint s = 0; s < ntg / 32; s++) {
+      valid += counts[s];
       tse += bse[s]; tsl += bsl[s];
       if (s > 0 && (bv[s] > b || (bv[s] == b && bi[s] < bix))) { b = bv[s]; bix = bi[s]; }
     }
-    out[m] = bix;
-    conf_out[m] = (M_raw + log(max(tse, 1e-30f))) - (tsl / float(a.N)) - log(float(a.N));
+    if (samp) out[m] = bix;
+    conf_out[m] = valid ? (M_raw + log(max(tse, 1e-30f))) - (tsl / float(valid)) - log(float(valid)) : 0.0f;
   }
 }
 

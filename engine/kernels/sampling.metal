@@ -1,5 +1,5 @@
 // Shared bit-exact GPU sampling helpers (threadgroup sum, radix float keys, Gumbel draw,
-// min_p / top_k / top_p truncation floor, and GPU OPMK bitmask + logprobs kernel)
+// min_p / top_k / top_p truncation cutoff, and GPU OPMK bitmask + logprobs kernel)
 // included by hy4.metal / inkling2.metal and compiled standalone by engine/core/gpu_sample.h.
 // Math and reduction order are intentionally fixed so decode, verify, and speculation stay bit-identical.
 #ifdef DANK_SAMPLING_STANDALONE
@@ -157,27 +157,21 @@ static inline TopKCut trunc_cut(device const float* r, device const uint* mask, 
   return cut;
 }
 
-// Legacy native kernels consume a scalar floor. Serving uses the full cutoff
-// below for truncated draws, since a scalar alone cannot express an ID tie.
-static inline float trunc_floor(device const float* r, uint N, float it, float peak, float lmin,
-                                float top_p, uint top_k, threadgroup float* bm,
-                                threadgroup atomic_uint* hist, threadgroup uint* state,
-                                ushort tid, ushort ntg) {
-  if (!isfinite(peak)) {
-    float v = -INFINITY;
-    for (uint i = tid; i < N; i += ntg) {
-      const float l = r[i] * it;
-      if (isfinite(l)) v = max(v, l);
-    }
-    v = simd_max(v);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((tid & 31u) == 0u) bm[tid / 32] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    peak = bm[0];
-    for (uint s = 1; s < ntg / 32; ++s) peak = max(peak, bm[s]);
-    if (!isfinite(peak)) return INFINITY;
+// Native rows use the same finite support for truncation and confidence.
+// Each SIMD group writes one maximum. All threads read the same peak.
+static inline float sampling_peak(device const float* r, uint N, float scale,
+                                  threadgroup float* bm, ushort tid, ushort ntg) {
+  float v = -INFINITY;
+  for (uint i = tid; i < N; i += ntg) {
+    const float l = r[i] * scale;
+    if (isfinite(l)) v = max(v, l);
   }
-  return trunc_cut(r, nullptr, 0u, N, it, peak, lmin, top_p, top_k, hist, state, tid, ntg).value;
+  v = simd_max(v);
+  if ((tid & 31u) == 0u) bm[tid / 32] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float peak = bm[0];
+  for (uint s = 1; s < ntg / 32; ++s) peak = max(peak, bm[s]);
+  return peak;
 }
 
 #ifdef DANK_SAMPLING_STANDALONE
