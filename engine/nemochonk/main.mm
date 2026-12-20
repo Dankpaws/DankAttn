@@ -381,11 +381,11 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   m.profile = mode == "dprof";
   auto emit = [&](uint32_t t) {
     if (t == EOS && mode != "bench" && mode != "dprof") return true;
-    if (mode == "gen" || dec.speculate) printf("%s%u", count ? " " : "", t);
+    if (mode == "gen" || dec.verifying()) printf("%s%u", count ? " " : "", t);
     return ++count >= n;
   };
   if (mode != "pprof" && n && !emit(anchor)) {
-    if (dec.speculate) {
+    if (dec.verifying()) {
       while (!dec.round(anchor, n-count-1, greedy, emit)) {}
     } else {
       // AR needs neither proposal allocation nor a growing lookup history.
@@ -394,17 +394,17 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
       } while (!emit(anchor));
     }
   }
-  if (mode == "gen" || dec.speculate) puts("");
+  if (mode == "gen" || dec.verifying()) puts("");
   double dt = dankattn::host_now() - mid;
   fprintf(stderr, "prefill %zu %.2f tok/s decode %u %.2f tok/s gpu %.2f ms\n",
           ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
   if (count > 1)
     fprintf(stderr, "decode tokens %u wall %.2f ms gpu %.2f ms\n", count-1, dt*1000, m.gpu_ms-prefill_gpu_ms);
-  if (dec.speculate) {
+  if (dec.verifying()) {
     fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%) depth %u lookup rounds %u proposed %u\n",
-            m.has_mtp?"mtp":"lookup",
+            m.has_mtp && dec.speculate?"mtp":"lookup",
             dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed),
-            m.has_mtp ? dec.mtp_depth : 0, dec.lookup_rounds, dec.lookup_tokens);
+            m.has_mtp && dec.speculate ? dec.mtp_depth : 0, dec.lookup_rounds, dec.lookup_tokens);
     fprintf(stderr, "policy %s AR %u MTP depths 1..4 %u %u %u %u lookup accepted %u "
                     "prefix selections %u replays %u draft %.2f verify %.2f recovery %.2f ms\n",
             dec.policy.enabled ? "adaptive" : "fixed", dec.by_depth[0], dec.by_depth[1],
@@ -583,6 +583,7 @@ static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) 
     for (uint32_t i = 0; i < ctx; ++i)
       prompts[b][i] = uint32_t(1000 + ((b + 1) * 997 + i * 131) % 30000);
   }
+  const bool trace_drafts = nc_opt_in("DANKATTN_NC_TRACE_DRAFTS");
   const bool oracle = nc_opt_in("DANKATTN_NC_CHECK_PREFIXES");
   for (uint32_t b = 0; b < B; ++b) {
     m.reset_lane(0);
@@ -626,6 +627,11 @@ static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) 
     for (uint32_t k=2; k<=depth; ++k)
       for (uint32_t b=0; b<B && rows<MAXM; ++b) { ++widths[(b+r)%B]; ++rows; }
     auto pairs = m.draft_lanes(lane_ids, shifted, anchors, widths);
+    if (trace_drafts) {
+      fprintf(stderr, "draft %u", r);
+      for (auto t : pairs) fprintf(stderr, " %u", t);
+      fprintf(stderr, "\n");
+    }
     if (oracle) {
       uint32_t base = 0;
       for (uint32_t b = 0; b < B; ++b) {

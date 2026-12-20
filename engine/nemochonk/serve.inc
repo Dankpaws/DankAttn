@@ -41,7 +41,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
       q.rep_pen == 1.0f && q.pres_pen == 0.0f && q.freq_pen == 0.0f && q.logit_bias.empty();
   const uint32_t max_new = std::min(q.max_new, capacity - uint32_t(q.ids.size()));
 #ifdef __OBJC__
-  m.select_lineage(q.ids,spec,max_new,q.imgs.empty());
+  m.select_lineage(q.ids,spec && !nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),max_new,q.imgs.empty());
   selected = true;
 #endif
   Decoder dec(m, spec, gpu_greedy, q.imgs.empty() ? Rows(q.ids) : Rows{});
@@ -49,7 +49,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   bad = m.images(q.ids, q.imgs, &q.cancel);
   if (!bad.empty()) return error(bad);
   uint32_t row = dec.feed(Rows(q.ids).subspan(reused), &q.cancel);
-  if (!q.cancel && q.imgs.empty()) m.save_prompt(q.ids, dec.pending, spec);
+  if (!q.cancel && q.imgs.empty()) m.save_prompt(q.ids, dec.pending, dec.speculate);
   double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   uint32_t count = 0, thoughts = 0, anchor = 0;
   Rows forced_tail;
@@ -99,12 +99,12 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     control();
     if (closed) break;
     if (invalid) return error(jump ? "invalid jump token" : "invalid mask");
-    if (have_anchor && !force && !jump && (!constrained || dec.speculate)) {
+    if (have_anchor && !force && !jump && (!constrained || dec.verifying())) {
       auto room = max_new - count - 1;
       if (thinking && thoughts < q.budget) room = std::min(room, q.budget - thoughts - 1);
       auto before = [&](uint32_t r) { return !r || control(); };
       // Grammar controls depend on immediate delivery of each token.
-      const bool batch = dec.speculate && !constrained && !(q.flags & 128u);
+      const bool batch = dec.verifying() && !constrained && !(q.flags & 128u);
       const auto prior = count;
       auto emit_round = [&](uint32_t t) { return emit(t, !batch); };
       auto flush = [&] { if (batch && count != prior) fflush(stdout); };
@@ -148,12 +148,12 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     if (!forced_tail.empty()) dec.feed(forced_tail,&q.cancel);
     else if (dec.history.size()+1==end) dec.feed(Rows(&anchor,1),&q.cancel);
     if (!q.cancel && dec.history.size()==end)
-      m.save_assistant(dec.history,dec.pending,spec);
+      m.save_assistant(dec.history,dec.pending,dec.speculate);
   }
 #endif
   if (q.cancel || closed || invalid) m.discard_prompt();
   report_timing(q, start, dec);
-  sched::finish_request(in, q, reused, count, dec.speculate ? dec.rounds : 0, dec.accepted,
+  sched::finish_request(in, q, reused, count, dec.verifying() ? dec.rounds : 0, dec.accepted,
                         count >= max_new, pms, start, FAMILY, "slot", 0);
 }
 
@@ -458,6 +458,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       m.set_active_lane(L.lane);
       L.dec = std::make_unique<Decoder>(m, L.spec, L.gpu_greedy,
           q->imgs.empty() ? Rows(q->ids) : Rows{});
+      L.spec = L.dec->speculate; // Radix mounts must use the same cache mode as Decoder.
       if (!m.pos && !L.spec && q->imgs.empty()) {
         const uint32_t forked = m.fork_shared_prefix(L.lane, q->ids);
         if (forked) {
@@ -557,10 +558,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     if (active_count == 1 && lanes[0].occupied) {
       auto& L = lanes[0];
       const bool force = L.thinking && L.thoughts >= L.q->budget && !L.q->force.empty();
-      if (!L.prefilling && !L.blocked && L.have_anchor && L.dec->speculate && !L.constrained && !force && !L.jump) {
+      if (!L.prefilling && !L.blocked && L.have_anchor && L.dec->verifying() && !L.constrained && !force && !L.jump) {
         m.set_active_lane(0);
         compact(L);
-        if (!m.has_mtp || m.mtp_pos + L.dec->pending == m.pos) {
+        if (L.dec->lookup_only || !m.has_mtp || m.mtp_pos + L.dec->pending == m.pos) {
           restore(L);
           auto room = L.max_new - L.count - 1;
           if (L.thinking && L.thoughts < L.q->budget) room = std::min(room, L.q->budget - L.thoughts - 1);

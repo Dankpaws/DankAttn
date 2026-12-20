@@ -327,6 +327,80 @@ kernel void nc_w8_lmhead_pair_indexed(device const float4* x [[buffer(0)]],
   nc_w8_head<true>(x, w, scales, partials, a, ids, tmp, NcPair{{0, 0xffffffffu}, 0}, group, sg, lane);
 }
 
+// Pending counts differ on the first depth. Compact only the final hidden
+// row of each active lane, leaving the original rows intact for nc_mtp_chain.
+kernel void nc_w8_batch_gather(device const float4* src [[buffer(0)]],
+                               device float4* x [[buffer(1)]],
+                               constant NcDraftBatch& a [[buffer(2)]],
+                               uint r [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+  const uint stride = a.K / 4;
+  for (uint q = tid; q < stride; q += 256)
+    x[r * stride + q] = src[a.src[r] * stride + q];
+}
+
+template<uint Rows>
+static inline void nc_w8_batch_scan(device const float4* x, device const char4* w,
+                                    device const half* scales, device NcWinner* parts,
+                                    device const uint* ids, constant NcDraftBatch& a,
+                                    threadgroup NcWinner* tmp, uint group, ushort sg, ushort lane) {
+  NcWinner best[Rows];
+  for (uint r = 0; r < Rows; ++r) best[r] = {0, 0xffffffffu};
+  for (uint j = 0; j < 4; j += 2) {
+    const uint i = group * 16 + sg * 4 + j;
+    if (i >= a.N) break;
+    const uint n0 = a.indexed ? ids[i] : i;
+    const uint n1 = i + 1 < a.N ? (a.indexed ? ids[i+1] : i+1) : n0;
+    float4 acc[2*Rows] = {};
+    nc_w8_accumulate<Rows, true>(x, w, scales, a.K, n0, n1, lane, acc);
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r) {
+      const float s0 = nc_w8_reduce(acc[2*r]);
+      const float s1 = nc_w8_reduce(acc[2*r+1]);
+      if (!lane) {
+        best[r] = nc_best(best[r], nc_candidate(as_type<uint>(s0), n0));
+        if (i+1 < a.N) best[r] = nc_best(best[r], nc_candidate(as_type<uint>(s1), n1));
+      }
+    }
+  }
+  if (!lane) for (uint r = 0; r < Rows; ++r) tmp[4*r+sg] = best[r];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane) for (uint r = 0; r < Rows; ++r) {
+    const uint t = 4*r;
+    parts[r*((a.N+15)/16)+group] = nc_best(nc_best(tmp[t], tmp[t+1]), nc_best(tmp[t+2], tmp[t+3]));
+  }
+}
+
+kernel void nc_w8_batch_head(device const float4* x [[buffer(0)]],
+                             device const char4* w [[buffer(1)]],
+                             device const half* scales [[buffer(2)]],
+                             device NcWinner* parts [[buffer(3)]],
+                             device const uint* ids [[buffer(4)]],
+                             constant NcDraftBatch& a [[buffer(5)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             ushort sg [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcWinner tmp[16];
+  switch (a.count) {
+    case 2: nc_w8_batch_scan<2>(x,w,scales,parts,ids,a,tmp,group,sg,lane); break;
+    case 3: nc_w8_batch_scan<3>(x,w,scales,parts,ids,a,tmp,group,sg,lane); break;
+    case 4: nc_w8_batch_scan<4>(x,w,scales,parts,ids,a,tmp,group,sg,lane); break;
+  }
+}
+
+kernel void nc_w8_batch_final(device const NcWinner* parts [[buffer(0)]],
+                              device uint* tokens [[buffer(1)]],
+                              constant NcDraftBatch& a [[buffer(2)]],
+                              uint r [[threadgroup_position_in_grid]],
+                              ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcWinner tmp[8];
+  NcWinner v = {0, 0xffffffffu};
+  const uint count = (a.N+15)/16;
+  for (uint i = tid; i < count; i += 256) v = nc_best(v, parts[r*count+i]);
+  v = nc_group_best(v, tmp, tid);
+  if (!tid) tokens[a.dst[r]] = v.token;
+}
+
 #ifdef __METAL_VERSION__
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>

@@ -80,6 +80,11 @@ struct NcQuantArgs {
 // nc_argmax_logits(logits, partials) (256,M) groups of 256.
 // nc_argmax_logits_final(partials, tokens) M groups of 256.
 enum : NcUint { NC_LM_PARTS = 262144 / 16, NC_LOGIT_PARTS = 256 };
+// Compact active draft rows, then scatter their winners into packed lane spans.
+struct NcDraftBatch {
+  NcUint count, indexed, N, K;
+  NcUint src[4], dst[4];
+};
 struct NcWinner { NcUint key, token; };
 
 // Order IEEE float bits as unsigned integers, including subnormals. Both

@@ -1131,7 +1131,12 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   const uint Mloc = live ? min(16u, a.M - rb * 16) : 0;
   const uint row0 = rb * 16;
   X += size_t(rb) * KS * 64;
+#ifdef NC_RELU2_MXFP8_EPI
+  // frag_off takes global rows, so preserve the unshifted base.
+  device bfloat4* frag = (device bfloat4*)Y;
+#else
   Y += size_t(rb) * 16 * a.N;
+#endif
   constexpr auto desc =
       matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroup> op;
@@ -1262,7 +1267,11 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   for (int i = 0; i < 16; i++) { acc0[i] = c0[i]; if (has1) acc1[i] = c1[i]; }
 #endif
   const uint nb0 = nf0 * 32;
-#if EPI == 1
+#ifdef NC_RELU2_MXFP8_EPI
+  nc_relu2_mxfp8_regs(acc0, nb0, Mloc, row0, n0, m0, frag, a.N);
+  nc_relu2_mxfp8_regs(acc1, nb0 + 32, Mloc, row0, n0, m0, frag, a.N);
+  return;
+#elif EPI == 1
   epi1_regs(acc0, Y, a.N, nb0, Mloc, row0, n0, m0, E0, a);
   if (has1) epi1_regs(acc1, Y, a.N, nb0 + 32, Mloc, row0, n0, m0, E0, a);
   return;

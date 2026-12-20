@@ -10,7 +10,7 @@ namespace nemochonk {
 // (the first token AFTER a trigram). Verify collisions against history itself.
 class SuffixLookup {
  public:
-  static constexpr uint32_t N = 3, MAXLEN = 32, CAND = 32;
+  static constexpr uint32_t N = 3, MAXLEN = 32, LONG_MATCH = 128, CAND = 32;
   struct Result {
     uint32_t p = 0, match_len = 0, prop_len = 0;
     bool clipped = false;
@@ -44,10 +44,10 @@ class SuffixLookup {
   }
 
   Result find(std::span<const uint32_t> history, std::span<const uint32_t> tail,
-              uint32_t room) const {
+              uint32_t room, uint32_t match_cap = MAXLEN) const {
     if (!room || tail.size() < N || !indexed) return {};
     uint32_t b = bucket(tail.data()+tail.size()-N);
-    uint32_t limit = uint32_t(std::min<size_t>(MAXLEN, tail.size()));
+    uint32_t limit = uint32_t(std::min<size_t>(std::min(match_cap, LONG_MATCH), tail.size()));
     // Keep only longest matches, grouping by first continuation token.
     // Traversal is newest first, so the first group wins equal vote counts.
     struct Group { uint32_t p, votes; };

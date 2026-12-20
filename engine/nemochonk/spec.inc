@@ -8,6 +8,10 @@ Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy);
 struct Decoder {
   Model& m;
   bool speculate, greedy;
+  // Only speculate owns shifted draft state and speculative checkpoints.
+  bool lookup_only;
+  bool verifying() const { return speculate || lookup_only; }
+  uint32_t lookup_span = MAXM - 1;
   Rows winners;
   uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
   DepthPolicy policy;
@@ -22,7 +26,15 @@ struct Decoder {
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
   uint32_t verify_passes = 0, verified_tokens = 0;
 
-  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode) {
+  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode),
+      lookup_only(spec && nc_opt_in("DANKATTN_NC_LOOKUP_ONLY")) {
+    if (lookup_only) {
+      speculate = false;
+      if (const char* s = std::getenv("DANKATTN_NC_LOOKUP_SPAN")) {
+        if (std::string_view(s) == "4") lookup_span = 4;
+        else if (std::string_view(s) == "8") lookup_span = 8;
+      }
+    }
     if (speculate && m.has_mtp) {
       const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
       if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
@@ -111,7 +123,7 @@ struct Decoder {
     match = 0;
     clipped = gated = false;
     Tokens v{anchor};
-    if (!speculate) return v;
+    if (!verifying()) return v;
     const uint32_t room = std::min({limit, MAXM - 1, m.cap - m.pos - 1});
     // A singleton mask supplies a legal proposal without running any
     // draft heads. Still sample both target rows under their own controls.
@@ -123,13 +135,14 @@ struct Decoder {
     if (policy.enabled) policy.prepare(m.pos);
     if (room && history.size() > lookup.N) {
       lookup.sync(history);
-      std::array<uint32_t, SuffixLookup::MAXLEN> tail;
-      auto n = std::min(history.size(), tail.size()-1);
+      std::array<uint32_t, SuffixLookup::LONG_MATCH> tail;
+      const auto cap = lookup_only ? SuffixLookup::LONG_MATCH : SuffixLookup::MAXLEN;
+      auto n = std::min<size_t>(history.size(), cap-1);
       std::copy_n(history.end()-n, n, tail.begin());
       tail[n] = anchor;
-      auto hit = lookup.find(history, Rows(tail).first(n+1), room);
+      auto hit = lookup.find(history, Rows(tail).first(n+1), std::min(room, lookup_span), cap);
       // With MTP, require a full draft before the current trigram.
-      if (hit.prop_len && (!m.has_mtp || history.size()-hit.p >= mtp_depth + lookup.N - 1) &&
+      if (hit.prop_len && (lookup_only || !m.has_mtp || history.size()-hit.p >= mtp_depth + lookup.N - 1) &&
           policy.use_lookup(hit.match_len, hit.prop_len, pending)) {
         match = hit.match_len;
         clipped = hit.clipped;
@@ -138,10 +151,11 @@ struct Decoder {
         ++lookup_rounds;
         lookup_tokens += hit.prop_len;
         // Advance only committed MTP keys/values before step overwrites hidden.
-        catch_up(anchor, 0);
+        if (!lookup_only) catch_up(anchor, 0);
         return v;
       }
     }
+    if (lookup_only) return v; // A miss consumes only the anchor.
     auto depth = policy.enabled && room ? policy.choose(m.pos, pending) : mtp_depth;
     clipped = room < depth;
     // Never extend a clipped round, a lookup, an AR probe or an explicit depth.

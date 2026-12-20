@@ -315,6 +315,7 @@ struct Model::Impl {
   Scratch scratch[std::size(scratch_names)];
   // Fixed kernels share one index for the PSO and profiler name.
 #define NC_KERNELS(X) \
+  X(stripe_combine) X(solo_quant) \
   X(bf16_lmhead_argmax_indexed) X(bf16_lmhead_pair_indexed) \
   X(w8_lmhead_argmax) X(w8_lmhead_pair) X(w8_lmhead_argmax_indexed) X(w8_lmhead_pair_indexed) \
   X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
@@ -335,6 +336,7 @@ struct Model::Impl {
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp4_moe_single_pipe) X(mxfp4_moe_single_relu_frag_pipe) \
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_thirteen) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
+  X(w8_batch_gather) X(w8_batch_head) X(w8_batch_final) \
   X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
   X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
@@ -357,6 +359,7 @@ struct Model::Impl {
   const bool gdp_wave = dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,false);
   const uint32_t gdp_wave_rows = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_ROWS",nullptr,4) : 4;
   const uint32_t gdp_wave_sgs = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_SGS",nullptr,4) : 4;
+  bool batch_draft_head = false;
   bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,false);
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
   const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
@@ -486,6 +489,9 @@ struct Model::Impl {
     [e dispatchThreads:grid(n,rows) threadsPerThreadgroup:grid(256)];
   }
   static constexpr size_t max_elems = size_t(PFM) * TOP_K * EXPERT_H;
+  const bool combine_stripe = dankattn::env_u_alias("DANKATTN_NC_COMBINE_STRIPE",nullptr,0) == 1;
+  const bool quant_solo = dankattn::env_u_alias("DANKATTN_NC_QUANT_SOLO",nullptr,0) == 1;
+  const bool fuse_dense = dankattn::env_u_alias("DANKATTN_NC_PF_FUSE_DENSE",nullptr,0) == 1;
   const bool fuse_w1 = dankattn::env_b_alias("DANKATTN_NC_FUSE_W1",nullptr,true);
   Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
     static_assert(DENSE_H%128 == 0 && SHARED_H%128 == 0 && EXPERT_H%128 == 0);
@@ -507,14 +513,16 @@ struct Model::Impl {
       const uint32_t rows = mx ? M*factor : M;
       run(mx ? nc_mxfp8_quant_act_pf : nc_frag_pf,grid(k/32,(rows+15)/16),
           64,{x,f},NcFragArgs{k,rows},2);
-    } else if (mx)
+    } else if (mx && M == 1 && quant_solo && k%32 == 0)
+      run(nc_solo_quant,grid(k/32,factor),32,{x,f},k,2,order);
+    else if (mx)
       run(nc_mxfp8_quant_act,grid((k/32+3)/4,M*factor),128,
           {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1u},4,order);
     else run(nc_frag,grid((k/32+3)/4,M),128,{x,f},k,2);
     return f;
   }
   void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
-          Buffer input, Buffer y, bool packed=false, bool down=false, Order order=Joined);
+          Buffer input, Buffer y, bool packed=false, bool down=false, Order order=Joined, bool dense_epi=false);
   void dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order=Joined);
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
   void gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffer y, uint32_t cache, bool pf,
@@ -595,7 +603,7 @@ static constexpr uint32_t expert_chunks(uint32_t rows) {
 }
 
 void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
-                     Buffer input, Buffer y, bool packed, bool down, Order order) {
+                     Buffer input, Buffer y, bool packed, bool down, Order order, bool dense_epi) {
   const bool grouped = bits == 41;
   // A sibling cannot implicitly pack into shared frag scratch. Only
   // direct BF16/W8 decode and prepacked single dispatches are eligible.
@@ -696,6 +704,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   const uint32_t ch = expert_chunks(M);
   if (grouped && M > MAXM) pkey += "_prefill" + std::to_string(ch);
   const bool fused = grouped && !down && M > MAXM && fuse_w1;
+  if (dense_epi) pkey += "_dense_relu2";
   if (fused) pkey += "_relu2_mxfp8";
   const char* innov = grouped && M > MAXM && bits == 41 ? getenv("DANKATTN_NC_MMPG_INNOV") : nullptr;
   const bool mmpg_innov = innov && innov[0] == '1' && innov[1] == '\0';
@@ -713,6 +722,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       else if (mmpg_innov) defs.emplace("NC_MMPG_INNOV","1");
       if (fused) defs.emplace("NC_RELU2_MXFP8_EPI","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
+    if (dense_epi) defs.emplace("NC_RELU2_MXFP8_EPI","1");
     if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
     p = m.C.pipe(operands(mm_src,bits,use_mmp,fp32),grouped?"mmpg":use_mmp?"mmp":"mm2",defs);
   }
@@ -763,8 +773,10 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
 
 void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order) {
   auto a = tmp("dense",PFM*DENSE_H*4);
-  mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil,false,order);
-  mm(p+"w2",80,D,h,relu_frag(a,h,false),y,true);
+  // Fused W1 writes BF16 fragments into dense, leaving its input scratch intact.
+  const bool fused = M > MAXM && fuse_dense;
+  mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil,false,order,fused);
+  mm(p+"w2",80,D,h,fused ? a : relu_frag(a,h,false),y,true);
 }
 
 void Model::Impl::route_scores(const string& p, Buffer shortcut) {
@@ -824,6 +836,10 @@ std::pair<Buffer,Buffer> Model::Impl::moe(const string& p, Buffer shortcut, Buff
 Buffer Model::Impl::combine_moe(const string& p, Order order) {
   const bool use_mmp = M > MAXM;
   auto z=tmp("expert_z",PFM*TOP_K*LATENT*4), combined=tmp("combined");
+  if (M == 1 && combine_stripe) {
+    run(nc_stripe_combine,grid(1),256,{z,tmp("prob"),raw(p+"expert_norm",LATENT),combined},0,-1,order);
+    return combined;
+  }
   run(nc_moe_combine_rmsnorm,grid(M),256,{z,tmp("cidx"),tmp("prob"),raw(p+"expert_norm",LATENT),combined},
       std::array<uint32_t,2>{uint32_t(use_mmp),uint32_t(M == 1)},5,order);
   return combined;
@@ -1873,6 +1889,9 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   load(dir,bytes);
   const size_t shortlist_bytes=shortlist_prefix ? VOCAB*sizeof(uint32_t) : 0;
   if (lmhead_bits == pack::W8 && !draft_head) {
+    batch_draft_head = gdp_bits == pack::W8 &&
+        dankattn::env_s_alias("DANKATTN_NC_BATCH_DRAFT_HEAD",nullptr,"0") == "1";
+    if (batch_draft_head) fprintf(stderr,"nemochonk batched W8 draft head enabled\n");
     if (shortlist_prefix) {
       draft_argmax=nc_w8_lmhead_argmax_indexed;
       draft_pair=nc_w8_lmhead_pair_indexed;
@@ -2050,6 +2069,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (w8_pf_pipe) core+="\n#define NC_W8_PF_PIPE 1\n";
     core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
   }
+  if (combine_stripe || quant_solo) core+="\n"+mtl::slurp(root+"nemochonk_solo.metal");
   gdp_src=mtl::slurp(root+(gdp_wave ? "nemochonk_gdp_wave.metal" : "nemochonk_gdp.metal"));
   if (gdp_wave && (gdp_wave_rows==1 || gdp_wave_rows==2)) gdp_src.insert(0, "#define NC_GDP_WAVE_ROWS " + std::to_string(gdp_wave_rows) + "\n");
   if (gdp_wave && gdp_wave_sgs!=4) gdp_src.insert(0, "#define NC_GDP_WAVE_SGS " + std::to_string(gdp_wave_sgs) + "\n");
@@ -2057,8 +2077,11 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   mm_src=mtl::slurp(root+"mm2.metal");
   for (size_t i=0;i<pso_count;++i) {
     std::string_view fn = names[i];
+    if (i==nc_stripe_combine && !combine_stripe) continue;
+    if (i==nc_solo_quant && !quant_solo) continue;
     if (i==nc_idx_scores_mpp_lanes && !index_mpp) continue;
     if (i==nc_gdp_wave && !gdp_wave) continue;
+    if (fn.starts_with("nc_w8_batch_") && !batch_draft_head) continue;
     if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
     if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair) continue;
     bool dsa = fn.starts_with("nc_dsa") || fn.starts_with("nc_kv") ||
@@ -2815,9 +2838,34 @@ Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anc
       p.run(Impl::nc_mtp_ffn_norm, grid(total_M), 256, {x, p.raw("mtp.ffn_norm", D), z, rr, mx});
       auto [routed, shared] = p.moe("mtp.moe.", shortcut, nil, nil, mx);
       p.run(Impl::nc_mtp_out_norm, grid(total_M), 256, {rr, p.raw("mtp.out_norm", D), routed, shared, out});
-      for (size_t i = 0; i < B; ++i)
-        if (widths[i] > depth)
-          p.nc_argmax_vocab(Raw{tok_buf, (offsets[i]+depth)*sizeof(uint32_t), sizeof(uint32_t)}, nullptr, last_row[i]);
+      NcDraftBatch batch{};
+      auto score = [&] {
+        if (!batch.count) return;
+        if (batch.count == 1) {
+          p.nc_argmax_vocab(Raw{tok_buf, batch.dst[0]*sizeof(uint32_t), sizeof(uint32_t)}, nullptr, batch.src[0]);
+        } else {
+          auto& w = p.weight("output.weight", size_t(VOCAB)*D, pack::W8);
+          if (w.n != VOCAB || w.k != D || w.experts != 1) mtl::die("wrong output shape");
+          batch.indexed = p.shortlist_prefix != 0;
+          batch.N = batch.indexed ? p.shortlist_count : VOCAB;
+          batch.K = D;
+          // Both buffers are dead until the next chain. Joined dispatches
+          // finish scattering tokens before either scratch region is reused.
+          static_assert(4*NC_LM_PARTS*sizeof(NcWinner) <= PFM*D*sizeof(float));
+          p.run(Impl::nc_w8_batch_gather, grid(batch.count), 256, {out, hid_buf}, batch, 2);
+          p.run(Impl::nc_w8_batch_head, grid((batch.N+15)/16), 128,
+                {hid_buf, w.data, w.scales, input, batch.indexed ? p.shortlist_ids : id_buf}, batch, 5);
+          p.run(Impl::nc_w8_batch_final, grid(batch.count), 256, {input, tok_buf}, batch, 2);
+        }
+        batch.count = 0;
+      };
+      for (size_t i = 0; i < B; ++i) {
+        if (widths[i] <= depth) continue;
+        batch.src[batch.count] = last_row[i];
+        batch.dst[batch.count++] = offsets[i]+depth;
+        if (!p.batch_draft_head || batch.count == 4) score();
+      }
+      score();
     }
     p.end();
     const auto* tokens = static_cast<const uint32_t*>(tok_buf.contents);

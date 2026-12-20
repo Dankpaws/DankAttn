@@ -417,6 +417,50 @@ static void test_suffix_greedy() {
   }
 }
 
+static void test_lookup_only() {
+  setenv("DANKATTN_NC_LOOKUP_ONLY","1",1);
+  for (uint32_t span : {4u,8u,15u}) for (bool reject : {false,true}) {
+    setenv("DANKATTN_NC_LOOKUP_SPAN",std::to_string(span).c_str(),1);
+    Model m;
+    m.prompts.resize(1);
+    Tokens prompt(PFM,42);
+    for (uint32_t t=100;t<180;++t) prompt.push_back(t);
+    // Recent 32-token match has a different continuation.
+    for (uint32_t t=132;t<164;++t) prompt.push_back(t);
+    prompt.push_back(900);
+    for (uint32_t t=100;t<163;++t) prompt.push_back(t);
+    Decoder initial(m,true);
+    initial.feed(prompt);
+    assert(!initial.speculate && initial.lookup_only && !m.mtp_pos && !m.waits);
+    m.save_prompt(prompt,initial.pending,initial.speculate);
+    Decoder d(m,true,false,prompt);
+    assert(m.pos==prompt.size() && d.history==prompt);
+    uint32_t anchor=163, calls=0;
+    auto sample=[&](uint32_t row,uint32_t pos) {
+      assert(pos==prompt.size()+calls+1 && row==calls);
+      ++calls;
+      return reject && calls==3 ? 999u : 163+calls;
+    };
+    auto emit=[&](uint32_t) { return !reject && calls==4; };
+    assert(d.round(anchor,15,sample,emit)==!reject);
+    assert(d.match==64 && d.lookup_tokens==span && calls==(reject ? 3u : 4u));
+    for (uint32_t t=163;t<163+calls;++t) prompt.push_back(t);
+    assert(d.history==prompt && m.pos==prompt.size());
+    if (reject) {
+      assert(d.propose(anchor,15)==Tokens{999});
+      assert(d.propose(anchor,15,Tokens{77})==Tokens({999,77}));
+      assert(!d.round(anchor,15,[&](uint32_t r,uint32_t pos) {
+        assert(!r && pos==prompt.size()+1);
+        return 55u;
+      },emit));
+      assert(d.history.back()==999 && anchor==55 && m.pos==prompt.size()+1);
+    }
+    assert(!m.mtp_pos && !m.waits && !m.predictions && m.shifted.empty());
+  }
+  unsetenv("DANKATTN_NC_LOOKUP_ONLY");
+  unsetenv("DANKATTN_NC_LOOKUP_SPAN");
+}
+
 static void test_margin() {
   unsetenv("DANKATTN_MTP_DEPTH");
   for (auto value : {"","0","-1","nan","inf","2oops"}) {
@@ -1165,6 +1209,7 @@ static void test_checkpoint_pages() {
 } // namespace nemochonk
 
 int main() {
+  unsetenv("DANKATTN_NC_LOOKUP_ONLY");
   unsetenv("DANKATTN_NC_ADAPTIVE");
   unsetenv("DANKATTN_NC_CONSTRAINED");
   unsetenv("DANKATTN_NC_FOURTH_MARGIN");
@@ -1172,6 +1217,7 @@ int main() {
   nemochonk::test_suffix_lookup();
   nemochonk::test_suffix_resume();
   nemochonk::test_suffix_greedy();
+  nemochonk::test_lookup_only();
   nemochonk::test_margin();
   nemochonk::test_gate_drift();
   nemochonk::test_prefix();
