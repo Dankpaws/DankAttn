@@ -3875,8 +3875,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       Rec rv;
       begin(rv, nullptr);
       encode_trunk(rv, MV, 1, pos);
-      struct { uint32_t E, B, df2_ctx_pos, df2_mask_id, left, think_left, think_end, nstop, stops[8]; } aa{
-          E, K_next + 1u, df2_ctx_pos, df2_mask_id, max_new - n, think_left ? think_left() : 0xFFFFFFFFu, think_end_id,
+      Df2AccArgs aa{
+          E, K_next + 1u, df2_ctx_pos, df2_mask_id, max_new - n, think_left ? think_left() : 0xFFFFFFFFu, think_end_id, eos,
           uint32_t(stop_ids.size()), {}};
       for (size_t i = 0; i < stop_ids.size(); i++) aa.stops[i] = stop_ids[i];
       id<MTLComputeCommandEncoder> ea = rv.op("df2.accept");
@@ -4026,7 +4026,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     bool nt_forced = false;  // exact: nt is a forced token already emitted
     if (xh) {
       std::vector<std::vector<uint32_t>> pm;
-      if (probed && !xh->probe_masks(pm)) { pending = true; a_prev = 0; stopped = true; break; }
+      if ((probed && !xh->probe_masks(pm)) || xh->cancelled()) { pending = true; a_prev = 0; stopped = true; break; }
       const uint32_t p0 = pos;
       const size_t row_b = size_t(vocab) * 4;
       if (forced_round) {
@@ -4042,6 +4042,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         for (uint32_t r = 0;; r++) {
           const std::vector<uint32_t>* allow = r == 0 ? &xmask : (r - 1 < pm.size() ? &pm[r - 1] : nullptr);
           g[r] = xh->sample(logits, size_t(r) * row_b, allow, p0 + 1 + r, r);
+          if (xh->cancelled()) break;
           if (r < E && g[r] == c[r] && (!xh->constrained || r < pm.size()) && !is_stop(g[r])) continue;
           a = r;
           break;
@@ -4179,9 +4180,17 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     x = nt;
     bool go = true;
     if (xh) {
+      // A cancelled verify retains only the already delivered anchor.
+      if (xh->cancelled()) { a_prev = 0; stopped = true; break; }
       if (probed && a) xh->accept(a);
       if (!forced_round)
-        for (uint32_t k = 0; k < a && go; k++) { xh->lp(k, c[k]); go = cb(c[k]) && ++n < max_new; }
+        for (uint32_t k = 0; k < a && go; k++) {
+          if (xh->cancelled()) { a_prev = k; go = false; break; }
+          xh->lp(k, c[k]);
+          go = cb(c[k]) && ++n < max_new;
+          if (!go) a_prev = k;
+        }
+      if (xh->cancelled()) go = false;
       if (go && !nt_forced) { xh->lp(a, nt); go = cb(nt) && ++n < max_new; }
       if (!go) break;
       if (on_round_yield && (!has_yield_work || has_yield_work())) {

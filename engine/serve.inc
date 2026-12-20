@@ -380,6 +380,7 @@ struct ServeHook : qwen::ExactHook {
   qwen::Model& m;
   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
   ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; observe = observe_only(q); }
+  bool cancelled() const override { return q.cancel.load(); }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
     return in.pop_checked_ctrl(q, m.vocab, is_ff, ids);

@@ -105,12 +105,10 @@ inline ExactSpecResult run_exact_spec_round(
 
   // 3) Collect speculative masks (already computed during GPU step)
   std::vector<std::vector<uint32_t>> spec_masks;
-  if (constrained && !drafts.empty()) {
-    if (!in.pop_spec_masks(q.rid, q.cancel, spec_masks)) {
-      rollback_cancel(p0, mrows);
-      res.stopped = true;
-      return res;
-    }
+  if (q.cancel || (constrained && !drafts.empty() && !in.pop_spec_masks(q.rid, q.cancel, spec_masks))) {
+    rollback_cancel(p0, mrows);
+    res.stopped = true;
+    return res;
   }
 
   // 4) Bit-exact row-by-row verify over logits[0..mrows-1]
@@ -121,6 +119,11 @@ inline ExactSpecResult run_exact_spec_round(
     if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
     VerifiedTok vt;
     vt.tok = sample_row(r, p0 + 1u + r, allow, vt.lp, vt.tops);
+    if (q.cancel) {
+      rollback_cancel(p0, mrows);
+      res.stopped = true;
+      return res;
+    }
     if (has_pen) q.seen_counts[vt.tok]++;
     const bool can_cont =
         (r + 1u < mrows) &&

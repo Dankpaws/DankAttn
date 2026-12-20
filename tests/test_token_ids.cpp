@@ -47,10 +47,32 @@ static void check_speculative_jump() {
   q->rid = 3;
   q->flags = 64u | 256u;
   in.live[q->rid] = q;
+  q->cancel = true;
+  bool ff = false;
+  Tokens ids;
+  std::vector<Tokens> masks;
+  in.mask_q[q->rid].push_back({false, {3}, {}});
+  in.spec_mask_q[q->rid].push_back({{4}});
+  assert(!in.pop_ctrl(q->rid, q->cancel, ff, ids));
+  assert(in.try_pop_ctrl(q->rid, q->cancel, ff, ids) == -1);
+  assert(!in.pop_spec_masks(q->rid, q->cancel, masks));
+  q->cancel = false;
+  assert(in.pop_ctrl(q->rid, q->cancel, ff, ids) && ids == Tokens{3});
+  assert(in.pop_spec_masks(q->rid, q->cancel, masks) && masks.front() == Tokens{4});
   in.mask_q[q->rid].push_back({true, {1, 2, vocab}, {}});
   uint32_t anchor = 5;
   Tokens drafts;
   auto unexpected = [](auto&&...) { assert(false); return 0u; };
+  in.mask_q[q->rid].push_front({false, {}, {}});
+  bool rolled_back = false;
+  auto cancelled = serve_loop::run_exact_spec_round(
+      in, *q, vocab, anchor, 0, 64, 0, false, 0, drafts,
+      unexpected, unexpected, unexpected,
+      [&](auto&&...) { q->cancel = true; },
+      [&](uint32_t p, uint32_t rows) { assert(!p && rows == 1); rolled_back = true; },
+      unexpected, unexpected);
+  assert(cancelled.stopped && rolled_back && anchor == 5);
+  q->cancel = false;
   auto result = serve_loop::run_exact_spec_round(
       in, *q, vocab, anchor, 0, 64, 0, false, 0, drafts,
       unexpected, unexpected, unexpected, unexpected, unexpected, unexpected, unexpected);

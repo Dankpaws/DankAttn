@@ -115,6 +115,7 @@ struct Inbox {
       auto it = mask_q.find(rid);
       return it != mask_q.end() && !it->second.empty();
     });
+    if (cancel.load()) return false;
     auto it = mask_q.find(rid);
     if (it == mask_q.end() || it->second.empty()) return false;
     auto& msg = it->second.front();
@@ -136,6 +137,7 @@ struct Inbox {
   // Nonblocking check for an OPMK/OPFF control packet: returns 1 if popped, 0 if pending, -1 if closed/cancelled.
   int try_pop_ctrl(uint32_t rid, const std::atomic<bool>& cancel, bool& out_is_ff, std::vector<uint32_t>& out) {
     std::lock_guard<std::mutex> g(mu);
+    if (cancel.load()) return -1;
     auto it = mask_q.find(rid);
     if (it != mask_q.end() && !it->second.empty()) {
       auto& msg = it->second.front();
@@ -156,6 +158,7 @@ struct Inbox {
       auto it = spec_mask_q.find(rid);
       return it != spec_mask_q.end() && !it->second.empty();
     });
+    if (cancel.load()) return false;
     auto it = spec_mask_q.find(rid);
     if (it == spec_mask_q.end() || it->second.empty()) return false;
     out = std::move(it->second.front());
