@@ -25,33 +25,40 @@ def vision():
         yield "vit." + w, "vision_language_adapter." + w + ".weight", 16
 
 
-def pack_vision(source, out, manifest=None):
+def pack_vision(source, out, manifest=None, *, allow_cross_checkpoint_vision=False):
     with base.conversion(out, validate) as stage:
-        write_vision(source, out, stage, manifest)
+        updated = write_vision(source, out, stage, manifest, allow_cross_checkpoint_vision)
+    if manifest is not None:
+        manifest.update(updated)
 
 
 def validate(stage):
     m = json.loads((stage / "manifest.json").read_text())
     if m["n_layers_packed"]:
         base.check_pack(stage)
-    else:
-        name = m["overlays"]["vision"]
-        if base.sha256(stage / name) != m["provenance"]["pack_sha256"][name]:
-            raise ValueError("vision shard SHA-256 mismatch")
+    base.validate_overlays(stage, m)
 
 
-def write_vision(source, out, stage, manifest):
+def write_vision(source, out, stage, manifest, allow_cross_checkpoint_vision):
     path = out / "manifest.json"
-    if manifest is None:
-        manifest = json.loads(path.read_text()) if path.exists() else base.new_manifest(source, 0)
-        if manifest["engine"] != "nemochonk" or manifest["format_version"] != 1:
-            raise ValueError("incompatible manifest")
-        if path.exists():
-            manifest["provenance"]["vision_source_sha256"] = base.new_manifest(source, 0)["provenance"]["source_sha256"]
+    current = json.loads(path.read_text()) if path.exists() else None
+    if manifest is not None and manifest != current:
+        raise ValueError("supplied manifest differs from installed pack")
+    fresh = base.new_manifest(source, 0)
+    manifest = current if current is not None else fresh
+    if manifest["engine"] != "nemochonk" or manifest["format_version"] != 1:
+        raise ValueError("incompatible manifest")
+    origin = fresh["provenance"]["source_sha256"]
+    if (manifest["n_layers_packed"] and origin != manifest["provenance"]["source_sha256"]
+            and not allow_cross_checkpoint_vision):
+        raise ValueError("vision checkpoint differs from trunk, use --allow-cross-checkpoint-vision")
+    manifest["provenance"]["vision_source_sha256"] = origin
     base.emit(source, stage, manifest, vision(), "vision")
+    base.validate_projector(manifest)
     base.save(stage, manifest)
+    return manifest
 
 
 if __name__ == "__main__":
     args = base.parser().parse_args()
-    pack_vision(base.Source(args.src), args.out)
+    pack_vision(base.Source(args.src), args.out, allow_cross_checkpoint_vision=args.allow_cross_checkpoint_vision)

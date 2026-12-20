@@ -69,6 +69,28 @@ class WriterTests(unittest.TestCase):
                         {"code": "new", "regions": {"x": "new"}})
             self.assertEqual(other.read_text(), "original")
 
+    def test_destination_aliases(self):
+        args = self.write + ["--file", "Model.py::one", "--file", "model.py::two"]
+        response = {"regions": {"Model.py": "one", "model.py": "two"}}
+        with patch.object(cli, "_case_insensitive", return_value=True):
+            self.assertIn("duplicate output", self.invoke(args, response))
+        self.assertEqual(list(self.base.iterdir()), [self.file])
+        os.link(self.file, self.base / "b")
+        args = self.write + ["--file", "a::one", "--file", "b::two"]
+        self.assertIn("duplicate output", self.invoke(args, {"regions": {"a": "one", "b": "two"}}))
+        self.assertEqual(self.file.read_text(), "[[EDIT:x]]")
+
+    def test_native_case_sensitivity(self):
+        args = self.write + ["--file", "Model.py::one", "--file", "model.py::two"]
+        response = {"regions": {"Model.py": "one", "model.py": "two"}}
+        if (self.base / "A").exists():
+            self.assertIn("duplicate output", self.invoke(args, response))
+            self.assertFalse((self.base / "Model.py").exists())
+        else:
+            self.invoke(args, response, success=True)
+            self.assertEqual((self.base / "Model.py").read_text(), "one\n")
+            self.assertEqual((self.base / "model.py").read_text(), "two\n")
+
     def test_rollback(self):
         args = self.write + [arg for name in "abc" for arg in ("--file", name + "::test")]
         replace = os.replace
@@ -98,6 +120,23 @@ class WriterTests(unittest.TestCase):
         backup, = self.base.glob(".dankattn-*.old")
         self.assertIn(str(backup), msg)
         self.assertEqual(backup.read_text(), "[[EDIT:x]]")
+
+    def test_infill_conflicts(self):
+        for replace in (False, True):
+            self.file.write_text("[[EDIT:x]]")
+            def edit(*args):
+                if replace:
+                    other = self.base / "save"
+                    other.write_bytes(self.file.read_bytes())
+                    other.replace(self.file)
+                else:
+                    self.file.write_text("editor")
+                return {"code": "generated", "regions": {"x": "ok"}}
+            with patch.object(cli, "_post_json", side_effect=edit), patch.object(sys, "argv", ["cli", *self.infill]), \
+                 patch.object(sys, "stderr", io.StringIO()) as err:
+                self.assertNotEqual(cli.main(), 0)
+                self.assertIn("conflict", err.getvalue())
+            self.assertEqual(self.file.read_text(), "[[EDIT:x]]" if replace else "editor")
 
     def test_success_and_dry_run(self):
         self.file.chmod(0o750)

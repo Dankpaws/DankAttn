@@ -289,7 +289,7 @@ async def chat(request: Request):
         stop_strs=stop_strs, parse_tools_for_sp=lambda sp_i: parse_tools(sp_i.content, use_tools),
         use_tools=use_tools, tool_start=TOOL_START, tool_strip_re=CALLS_RE, tool_lookback=24,
         tool_stream_parser_factory=Hy4StreamToolParser,
-        stream_usage_mode=p["stream_usage_mode"],
+        stream_usage_mode=p["stream_usage_mode"], response_format=rf,
     )
 
 

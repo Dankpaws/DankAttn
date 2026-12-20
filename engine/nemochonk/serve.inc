@@ -56,8 +56,11 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   auto sample = [&](uint32_t r, uint32_t pos) {
     if (gpu_greedy) {
       const auto winner = dec.winners[r];
-      // nc_candidate ranks a leading NaN first, while sample_row_exact skips it.
-      if (winner != 0 || !std::isnan(m.row(r)[0])) return winner;
+#ifndef __OBJC__
+      // The CPU decoder can synthesize winners without allocating logits.
+      if (m.scores.empty()) return winner;
+#endif
+      if (finite_winner(m.row(r), winner)) return winner;
     }
     float lp;
     std::vector<std::pair<uint32_t, float>> tops;
@@ -167,8 +170,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   using Clock = std::chrono::steady_clock;
   const uint32_t nlanes = m.lane_count();
   const bool automatic = !std::getenv("DANKATTN_NC_LANES");
+  const bool checkpoints = m.prompt_slots() != 0;
   const bool boundary_logits = env_b_alias("DANKATTN_NC_BOUNDARY_LOGITS", nullptr, true);
-  const bool branch_cache = env_b_alias("DANKATTN_NC_BRANCH_CACHE", nullptr, automatic);
+  const bool branch_cache = checkpoints && env_b_alias("DANKATTN_NC_BRANCH_CACHE", nullptr, automatic);
   const unsigned decode_quanta = std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_DECODE_QUANTA", nullptr, automatic ? 3 : 1), 1, 16);
   unsigned decode_credit = 0;
@@ -254,7 +258,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       m.restore_lane_hidden(L.dec->pending);
   };
 
-  bool lane_released = false;
+  bool lane_released = false, shortlist_dirty = false;
+  // Only drafting reads the shortlist. Coalesce all retirements since the
+  // previous draft, including forced spans that finish before joint decode.
+  auto refresh_shortlist = [&] {
+    if (!shortlist_dirty) return;
+    rebuild_shortlist(m, lanes);
+    shortlist_dirty = false;
+  };
   auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
     if (!L.occupied) return;
     if (!err.empty()) {
@@ -266,7 +277,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       if (L.q->cancel || L.closed || L.invalid) {
         m.set_active_lane(L.lane);
         m.discard_prompt();
-      } else if (L.q->imgs.empty() && L.dec && L.dec->history.size() == m.lane_pos(L.lane) &&
+      } else if (checkpoints && L.q->imgs.empty() && L.dec && L.dec->history.size() == m.lane_pos(L.lane) &&
                  L.dec->history.size() > L.q->ids.size() &&
                  (!L.dec->speculate || !m.has_mtp || m.has_lane_hidden(L.lane, L.dec->pending))) {
         // Save assistant-end Radix checkpoint so follow-up turns skip re-prefilling generated output.
@@ -286,6 +297,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     L.occupied = false;
     L.q.reset();
     L.dec.reset();
+    shortlist_dirty = true;
     L.mask.clear();
     L.saved_logits.clear();
     L.has_saved_logits = false;
@@ -308,7 +320,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   auto sample_live_row = [&](ActiveLane& L, uint32_t r, uint32_t pos, bool use_winner, uint32_t winner) -> uint32_t {
     auto& q = *L.q;
     if (L.gpu_greedy && use_winner) {
-      if (winner != 0 || !std::isnan(m.row(r)[0])) return winner;
+      if (finite_winner(m.row(r), winner)) return winner;
     }
     if (!L.constrained && !(q.flags & (128u | 256u)) && q.temp > 0 && q.top_p == 1 &&
         !q.top_k && q.min_p > 0 && q.min_p <= 1) {
@@ -327,7 +339,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   auto sample_saved_logits = [&](ActiveLane& L, uint32_t pos) -> uint32_t {
     auto& q = *L.q;
     if (L.gpu_greedy && L.has_saved_greedy) {
-      if (L.saved_greedy != 0 || !std::isnan(L.saved_logits[0])) return L.saved_greedy;
+      if (finite_winner(L.saved_logits.data(), L.saved_greedy)) return L.saved_greedy;
     }
     memcpy(m.logits.contents, L.saved_logits.data(), size_t(VOCAB) * sizeof(float));
     float lp;
@@ -354,6 +366,19 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   };
 
   std::weak_ptr<sched::Req> validated_waiter;
+  bool warned_constrained = false;
+  auto drain_cancelled = [&] {
+    std::vector<sched::ReqP> cancelled;
+    {
+      std::lock_guard lock(in.mu);
+      take_cancelled(in.queue, cancelled);
+    }
+    for (const auto& q : cancelled) {
+      if (validated_waiter.lock() == q) validated_waiter.reset();
+      proto::send_end(q->rid, 0, uint32_t(q->ids.size()), 0, 0, 0, 0, 0, 0);
+      in.forget(q->rid);
+    }
+  };
   auto admit = [&]() {
     size_t scan_idx = 0;
     bool primary_waiting = false;
@@ -364,16 +389,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (scan_idx >= in.queue.size()) return scan_idx;
         q = in.queue[scan_idx];
       }
-      if (q->cancel) {
-        if (validated_waiter.lock() == q) validated_waiter.reset();
-        {
-          std::lock_guard lock(in.mu);
-          in.queue.erase(in.queue.begin() + ptrdiff_t(scan_idx));
-        }
-        proto::send_end(q->rid, 0, uint32_t(q->ids.size()), 0, 0, 0, 0, 0, 0);
-        in.forget(q->rid);
-        continue;
-      }
+      if (q->cancel) return scan_idx; // Raced the drain. Retry on the next tick.
       // The reader only appends. Requests are immutable apart from cancellation.
       auto bad = validated_waiter.lock() == q ? std::string{} : proto::bad_token_ids(*q, VOCAB);
       if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap ||
@@ -392,14 +408,6 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const bool req_constrained = (q->flags & 64u) != 0;
       bool any_occupied = false;
       for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
-      auto lane_spec = [&](uint32_t i) -> bool {
-        if (i >= m.spec_lane_limit() || !(q->flags & 1u)) return false;
-        if (req_constrained && !nc_opt_in("DANKATTN_NC_CONSTRAINED")) return false;
-        // When batched K=1 MTP is disabled, keep full adaptive solo MTP on idle lane 0
-        // and skip unused MTP draft prefill on concurrent multi-lane admissions.
-        if (lane_spec_max_b < 2 && (any_occupied || i != 0)) return false;
-        return true;
-      };
       // All paged lanes have the full logical context. Only images require
       // lane zero. Clip requested output identically to the single-slot path.
       int chosen = -1;
@@ -449,19 +457,27 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           q->rep_pen == 1.0f && q->pres_pen == 0.0f && q->freq_pen == 0.0f && q->logit_bias.empty();
       const uint32_t lcap = m.lane_capacity(L.lane);
       L.max_new = std::min(q->max_new, lcap - uint32_t(q->ids.size()));
-      L.spec = lane_spec(L.lane);
+      const bool requested = (q->flags & 1u) != 0;
+      if (requested && L.constrained && !warned_constrained && nc_opt_in("DANKATTN_NC_CONSTRAINED")) {
+        fprintf(stderr, "nemochonk paged verification lacks mask support, falling back to AR "
+                        "for constrained requests despite DANKATTN_NC_CONSTRAINED=1\n");
+        warned_constrained = true;
+      }
+      const auto mode = paged_spec(requested, L.constrained, nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),
+                                   L.lane, m.spec_lane_limit(), lane_spec_max_b >= 2, any_occupied);
       L.have_anchor = L.ctrl_ready = L.waiting_ctrl = L.jump = L.invalid = L.closed = false;
       L.has_saved_logits = L.has_saved_greedy = false;
       L.mask.clear();
 
       m.set_active_lane(L.lane);
-      L.dec = std::make_unique<Decoder>(m, L.spec, L.gpu_greedy,
-          q->imgs.empty() ? Rows(q->ids) : Rows{});
+      L.dec = std::make_unique<Decoder>(m, mode == PagedSpec::Mtp, L.gpu_greedy,
+          q->imgs.empty() ? Rows(q->ids) : Rows{}, mode == PagedSpec::Lookup);
       L.spec = L.dec->speculate; // Radix mounts must use the same cache mode as Decoder.
       if (!m.pos && !L.spec && q->imgs.empty()) {
         const uint32_t forked = m.fork_shared_prefix(L.lane, q->ids);
         if (forked) {
           L.dec->history.assign(q->ids.begin(), q->ids.begin() + forked);
+          m.shortlist_add(L.dec->history);
           L.dec->pending = 0;
           L.dec->speculate = false;
         }
@@ -494,6 +510,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
 
   for (;;) @autoreleasepool {
     lane_released = false;
+    drain_cancelled();
     const size_t scanned = admit();
 
     // Retire cancelled / finished / closed / invalid lanes.
@@ -530,7 +547,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         {
           std::unique_lock lock(in.mu);
           in.cv.wait_for(lock, std::chrono::microseconds(mask_wait_us), [&] {
-            if (in.closed) return true;
+            if (in.closed || queued_cancelled(in.queue)) return true;
             for (const auto& L : lanes) {
               if (!L.occupied || L.prefilling || L.blocked || !L.waiting_ctrl) continue;
               if (L.q->cancel) return true;
@@ -553,7 +570,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
 
     bool did_work = false;
 
-    // 1. Solo MTP fast path on lane 0 when no other lane is active.
+    // 1. Solo MTP or suffix verification on lane 0 when no other lane is active.
     if (active_count == 1 && lanes[0].occupied) {
       auto& L = lanes[0];
       const bool force = L.thinking && L.thoughts >= L.q->budget && !L.q->force.empty();
@@ -573,6 +590,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           auto emit_round = [&](uint32_t t) { return emit_tok(L, t, !batch); };
           auto flush = [&] { if (batch && L.count != prior) fflush(stdout); };
           const auto passes = L.dec->verify_passes;
+          refresh_shortlist();
           const bool round_done = L.dec->round(L.anchor, room, sample, emit_round, &L.q->cancel,
                                                Decoder::AlwaysSample{}, {}, flush);
           if (L.dec->verify_passes > passes) L.dec->verified_tokens += L.count - prior;
@@ -698,8 +716,6 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const size_t nspec = spec_ready.size();
       const size_t start = spec_rr % nspec;
       uint32_t pending_rows = 0;
-      // A lone ready decoder with a prefilling peer still runs plain AR.
-      // Keep its deferred rows until a verifier actually needs the draft KV.
       for (auto i : spec_ready) {
         auto& L = lanes[i];
         if (!L.policy.depth) continue;
@@ -729,7 +745,6 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (batch_lanes.size() + riders.size() > std::min(lane_spec_max_b, MAXM/2) ||
             batch_lanes.size() != nspec) {
           // Does not fit: one wide plain pass for everyone, as before.
-          ar_ready.insert(ar_ready.end(), spec_ready.begin(), spec_ready.end());
           ar_ready.insert(ar_ready.end(), riders.begin(), riders.end());
           batch_lanes.clear();
           rider.clear();
@@ -768,6 +783,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         for (uint32_t k = 1; k <= (adaptive ? lane_limit(B) : depth_limit); ++k)
           for (size_t i = 0; i < B && rows < MAXM; ++i)
             if (limits[i] >= k) { ++widths[i]; ++rows; }
+        refresh_shortlist();
         auto begin = Clock::now();
         auto pairs = m.draft_lanes(batch_lanes, shifted, batch_tokens, widths);
         auto winners = m.step_lanes_v2(batch_lanes, pairs, batch_gpu_greedy, widths);
@@ -829,7 +845,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
             if (adaptive && !done[i])
               L.policy.observe(widths[i]-1, keeps[i], ms, baseline, lane_limit(B), B == 1);
           }
-          if (!rider[i]) m.shortlist_add(Rows(pairs).subspan(offset, keeps[i]));
+          m.shortlist_add(Rows(pairs).subspan(offset, keeps[i]));
           offset += widths[i];
           if (done[i]) finish_lane(L);
         }
@@ -838,11 +854,12 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         did_work = true;
       }
     }
-    // A stream of one-token cache hits must not suppress plain decode.
-    if (!verified_batch && (!ar_ready.empty() || !spec_ready.empty())) {
-      // Run AR only on ar_ready lanes when available (leaving spec_ready lanes untouched with MTP alive!).
-      // If only a single spec-eligible lane is ready (e.g. while siblings prefill), keep its MTP synced.
-      std::vector<uint32_t> batch_lanes = !ar_ready.empty() ? std::move(ar_ready) : std::move(spec_ready);
+    // Only hold back spec lanes when a runnable verifier yielded to AR.
+    // Otherwise step everyone and defer draft rows in the common AR path.
+    if (!verified_batch && (!spec_can_run || run_spec_now))
+      ar_ready.insert(ar_ready.end(), spec_ready.begin(), spec_ready.end());
+    if (!verified_batch && !ar_ready.empty()) {
+      auto batch_lanes = std::move(ar_ready);
       Tokens batch_tokens;
       batch_tokens.reserve(batch_lanes.size());
       bool batch_gpu_greedy = true;
@@ -855,6 +872,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       for (auto li : batch_lanes) max_pos = std::max(max_pos, m.lane_pos(li));
       const auto begin = Clock::now();
       auto winners = m.step_lanes(batch_lanes, batch_tokens, batch_gpu_greedy);
+      m.shortlist_add(batch_tokens);
       // Collect every hidden row before a finishing sibling restores shared scratch.
       for (size_t i = 0; i < batch_lanes.size(); ++i) {
         auto& L = lanes[batch_lanes[i]];
@@ -957,13 +975,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // Single-flight swarm prefix detection: if another waiting/prefilling lane shares
       // a common prefix > L.prompt_off, stop cleanly on that boundary and publish a checkpoint.
       size_t shared_boundary = 0;
-      if (L.q->imgs.empty()) {
+      if (checkpoints && L.q->imgs.empty()) {
         auto check_peer = [&](ActiveLane& other) {
-          const auto& peer = other.q->ids;
-          const size_t lim = std::min(L.q->ids.size(), peer.size());
-          size_t k = 0;
-          while (k < lim && L.q->ids[k] == peer[k]) ++k;
-          if (k == L.q->ids.size()) k = k > 0 ? k - 1 : 0; // strict prefix so at least 1 token remains
+          const size_t k = shared_prompt_boundary(L.q->ids, other.q->ids, boundary_logits);
           if (k >= 128 && k > L.prompt_off) {
             if (!shared_boundary || k < shared_boundary) shared_boundary = k;
             // Work toward this sibling's own fork counts as progress. Aging
@@ -1012,7 +1026,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           L.row = res.row;
           snapshot(L);
           L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
-          if (L.q->imgs.empty()) {
+          if (checkpoints && L.q->imgs.empty()) {
             const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
             m.save_prompt(L.q->ids, save_pnd, L.dec->speculate);
           }
@@ -1047,7 +1061,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         // Only newly arrived work can use a spare lane. An image waiting
         // for lane zero or an unchanged full queue must not spin this loop.
         if (in.closed || in.queue.size() > scanned) return true;
-        if (auto q = validated_waiter.lock(); q && q->cancel) return true;
+        if (queued_cancelled(in.queue)) return true;
         for (const auto& L : lanes) {
           if (!L.occupied) continue;
           if (L.q->cancel) return true;

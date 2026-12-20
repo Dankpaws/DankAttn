@@ -66,6 +66,8 @@ def main():
     ap.add_argument("--nseq", type=int, default=4, help="number of sequences")
     ap.add_argument("--tokenizer", help="tokenizer.json (default: QWEN4_TOKENIZER, then the checkpoint's)")
     a = ap.parse_args()
+    if a.nseq < 1:
+        ap.error("--nseq must be at least 1")
     if a.seq < WINDOW or a.seq % WINDOW:
         ap.error(f"--seq must be a positive multiple of {WINDOW}")
 
@@ -82,8 +84,10 @@ def main():
 
     golden.STATS = golden.Stats()
     for i, win in enumerate(windows(per_file, a.seq, a.nseq)):
-        golden.forward(a.ckpt, torch.tensor(win, dtype=torch.long), log=lambda s: None)
+        golden.forward(a.ckpt, torch.tensor(win, dtype=torch.long), log=lambda s: None, stats_only=True)
         print("seq", i, "done", flush=True)
+    if not golden.STATS.s or not golden.STATS.n:
+        sys.exit("no calibration statistics collected")
     torch.save({"s": golden.STATS.s, "n": golden.STATS.n}, a.out)
     print("saved", len(golden.STATS.s), "stat sets")
 

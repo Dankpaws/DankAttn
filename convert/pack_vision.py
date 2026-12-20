@@ -34,11 +34,17 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import convert.pack as P  # noqa: E402
+from tools import pack_install  # noqa: E402
 
 torch.set_grad_enabled(False)
 
 
 def main(src, out):
+    with pack_install.in_place(out, vision=True):
+        _write(src, out)
+
+
+def _write(src, out):
     t0 = time.time()
     idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
     cfg = json.load(open(os.path.join(src, "config.json")))

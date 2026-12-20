@@ -18,20 +18,87 @@ elif [ -x "$T/.venv/bin/python" ]; then PY="$T/.venv/bin/python"
 else PY=python3; fi
 front() { pgrep -f "dankattn_server.py --pack .* --port $PORT( |$)"; }
 case "$1" in
+  --launch)
+    # Shared by the family wrappers. Keep a process handle until the exact
+    # listener we started reports that its engine is serving.
+    shift
+    exec "$PY" - "$T" "$@" <<'LAUNCH'
+from collections import deque
+import http.client
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root, tag, timeout, log, server, *args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+pack = args.index("--pack") + 1
+args[pack] = str(Path(args[pack]).resolve())
+server = str(Path(root) / "server" / server)
+command = [sys.executable, server, *args]
+timeout = int(timeout)
+
+
+def listeners():
+    return subprocess.run(["lsof", "-nP", "-t", "-iTCP:" + str(port), "-sTCP:LISTEN"],
+                          capture_output=True, text=True).stdout.split()
+
+
+def ready(seconds):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=seconds)
+    try:
+        conn.request("GET", "/health")
+        response = conn.getresponse()
+        return response.status == 200 and json.loads(response.read()).get("state") in ("up", "sleeping")
+    except (OSError, ValueError, http.client.HTTPException, AttributeError):
+        return False
+    finally:
+        conn.close()
+
+
+owners = listeners()
+if owners:
+    cmd = subprocess.run(["ps", "-ww", "-p", owners[0], "-o", "command="],
+                         capture_output=True, text=True).stdout.strip()
+    if len(owners) == 1 and cmd.endswith(" ".join(command[1:])) and ready(2):
+        print("already up")
+        sys.exit(0)
+    sys.exit(f"Port {port} already in use by a different or unavailable instance")
+
+start = time.monotonic()
+with open(log, "ab") as output:
+    child = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=output,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+while child.poll() is None:
+    remaining = timeout - (time.monotonic() - start)
+    if remaining <= 0:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+        break
+    if ready(min(2, remaining)) and listeners() == [str(child.pid)] and child.poll() is None:
+        print(f"{tag} {time.monotonic() - start:.1f}s")
+        sys.exit(0)
+    try:
+        child.wait(timeout=min(1, remaining))
+    except subprocess.TimeoutExpired:
+        pass
+rc = child.wait()
+print(f"start failed (exit {rc}); see {log}", file=sys.stderr)
+with open(log, errors="replace") as stream:
+    print("".join(deque(stream, 20)), file=sys.stderr)
+sys.exit(rc if rc > 0 else 1)
+LAUNCH
+    ;;
   start)
-    if curl -sf -m 2 "localhost:$PORT/v1/models" >/dev/null; then echo "already up"; exit 0; fi
     [ -x "$T/build/dankattn" ] || { echo "no engine at $T/build/dankattn (run: sh build.sh qwen4)"; exit 1; }
     [ -f "$PACK/manifest.json" ] || { echo "no pack at $PACK (set DANKATTN_PACK)"; exit 1; }
     set -- --pack "$PACK" --engine "$T/build/dankattn" --port "$PORT" --cap "$CAP"
     [ -n "$MODEL_ID" ] && set -- "$@" --model-id "$MODEL_ID"
-    # the subshell's own output goes to the log (exec), so an ssh caller is not held open by the server
-    (cd "$T" && exec nohup "$PY" server/dankattn_server.py "$@") >> "$LOG" 2>&1 < /dev/null &
-    # /v1/models answers 200 only once the engine reports ready (503 while it loads)
-    for i in $(seq 1 "${DANKATTN_START_WAIT:-600}"); do
-      curl -sf -m 2 "localhost:$PORT/v1/models" >/dev/null && { echo "$READY_TAG ${i}s"; exit 0; }
-      sleep 1
-    done
-    echo "start failed; see $LOG"; exit 1 ;;
+    exec sh "$0" --launch "$READY_TAG" "${DANKATTN_START_WAIT:-600}" "$LOG" dankattn_server.py "$@" ;;
   stop)
     fe=$(front)
     [ -n "$fe" ] || { echo "not running on :$PORT"; exit 0; }

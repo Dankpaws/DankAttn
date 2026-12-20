@@ -31,10 +31,23 @@ latest_tag() {
   printf '%s\n' "$tags" | sed -n '1s|.*refs/tags/||p'
 }
 
+# Historical build scripts enumerate engine names in case arms.
+supports_target() {
+  git show "$1:build.sh" | grep -Eq "^[[:space:]]*$2[|)]"
+}
+
+check_target() {
+  case "$requested" in
+    auto|all) return 0 ;;
+  esac
+  supports_target "$1" "$requested" || die "$requested is unsupported by $1. Checkout unchanged."
+}
+
 sync_checkout() (
   cd "$1"
   [ -e .git ] || die "This installation is not a Git checkout."
   ref=$2
+  requested=${3:-auto}
   tag=""
   # Older releases do not ignore downloaded packs or the previous environment.
   # Exclude only untracked runtime files. Tracked edits must still stop an update.
@@ -52,6 +65,7 @@ sync_checkout() (
   if [ -z "$ref" ] && [ -n "$branch" ]; then
     if git rev-parse --verify -q '@{upstream}' >/dev/null; then
       git fetch
+      check_target '@{upstream}'
       git merge --ff-only --no-overwrite-ignore '@{upstream}'
       exit 0
     fi
@@ -61,6 +75,7 @@ sync_checkout() (
     tag=$(latest_tag origin) || die "Cannot read release tags from origin."
     if [ -z "$tag" ]; then
       git fetch origin refs/heads/main
+      check_target FETCH_HEAD
       git checkout --no-overwrite-ignore --detach FETCH_HEAD
       exit 0
     fi
@@ -71,6 +86,7 @@ sync_checkout() (
   fi
   if [ -n "$tag" ]; then
     git fetch origin "refs/tags/$tag:refs/tags/$tag"
+    check_target "refs/tags/$tag"
     git checkout --no-overwrite-ignore --detach "refs/tags/$tag"
     exit 0
   fi
@@ -78,6 +94,7 @@ sync_checkout() (
   git check-ref-format --branch "$ref" >/dev/null || die "Invalid branch name."
   remote="refs/remotes/origin/$ref"
   git fetch origin "refs/heads/$ref:$remote"
+  check_target "$remote"
   if git show-ref -q --verify "refs/heads/$ref"; then
     git merge-base --is-ancestor "refs/heads/$ref" "$remote" ||
       die "Local $ref has commits outside origin/$ref. Resolve them before switching."
@@ -95,8 +112,8 @@ sync_checkout() (
 
 # Parse the installer in full before it can replace its own file.
 main() {
-  if [ "$#" -eq 2 ] && [ "$1" = --sync-checkout ]; then
-    sync_checkout . "$2"
+  if [ "$#" -ge 2 ] && [ "$1" = --sync-checkout ]; then
+    sync_checkout . "$2" "${3:-auto}"
     return
   fi
 
@@ -154,7 +171,7 @@ find_python() {
     [ -n "$cand" ] || continue
     if command -v "$cand" >/dev/null 2>&1; then
       if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-        command -v "$cand"
+        "$cand" -c 'import sys; print(sys._base_executable)'
         return 0
       fi
     fi
@@ -180,7 +197,26 @@ fi
 if [ -f "$HOME_DIR/engine/inkling2/inkling2.mm" ]; then
   say "Using existing DankAttn directory: $HOME_DIR"
   if [ -e "$HOME_DIR/.git" ] && { [ "$HOME_DIR" = "$HOME/.dankattn" ] || [ -n "${DANKATTN_HOME:-}" ]; }; then
-    sync_checkout "$HOME_DIR" "$REF"
+    # Keep errexit active inside sync_checkout, even on a late Git failure.
+    (
+      cd "$HOME_DIR"
+      old_head=$(git rev-parse --verify HEAD)
+      invalidate_changed_checkout() {
+        new_head=$(git rev-parse --verify HEAD)
+        [ "$old_head" != "$new_head" ] || return 0
+        mkdir -p build
+        : > build/.setup-incomplete
+        for exe in build/dankattn build/dankattn-inkling2 build/dankattn-hy4 build/dankattn-ernie55 build/dankattn-nemochonk; do
+          if [ -x "$exe" ]; then
+            : > "$exe.rebuild"
+            rm -f "$exe"
+          fi
+          rm -f "$exe.revision"
+        done
+      }
+      trap invalidate_changed_checkout EXIT
+      sync_checkout . "$REF"
+    )
   fi
 else
   if [ -e "$HOME_DIR" ] && [ ! -d "$HOME_DIR/.git" ]; then
@@ -194,27 +230,42 @@ else
   git clone --branch "$REF" --single-branch "$REPO" "$HOME_DIR"
 fi
 
+HOME_DIR=$(CDPATH= cd -P -- "$HOME_DIR" && pwd)
 # Python environment: the tested versions in requirements.lock, verified by server/selfcheck.py
 # (DANKATTN_DEPS=latest installs the newest versions requirements.txt allows, falling back to the lock)
+mkdir -p "$HOME_DIR/build"
+: > "$HOME_DIR/build/.setup-incomplete"
+revision=$(git -C "$HOME_DIR" rev-parse --verify HEAD 2>/dev/null || true)
 PYTHON="$PY" sh "$HOME_DIR/tools/setup_venv.sh" || die "Python environment setup failed (see above)."
 
-# Build Metal 4 engine binaries
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  say "Compiling Qwen4-35B-A3B engine..."
-  sh "$HOME_DIR/build.sh" qwen4
-  say "Compiling Inkling-2-Mini engine..."
-  sh "$HOME_DIR/inkling2/build_inkling2.sh"
-  say "Compiling Hy4-flash engine..."
-  sh "$HOME_DIR/hy4/build_hy4.sh"
-  say "Compiling ERNIE-5.5-Flash engine..."
-  sh "$HOME_DIR/ernie55/build_ernie55.sh"
+  for engine in qwen4 inkling2 hy4 ernie55 nemochonk; do
+    exe="$HOME_DIR/build/dankattn-$engine"
+    if [ "$engine" = qwen4 ]; then exe="$HOME_DIR/build/dankattn"; fi
+    if [ -n "$revision" ] && ! (cd "$HOME_DIR" && supports_target HEAD "$engine"); then
+      warn "Skipping $engine (unavailable in this release)"
+      continue
+    fi
+    say "Compiling $engine engine..."
+    if grep -q -- '--auto' "$HOME_DIR/build.sh"; then
+      sh "$HOME_DIR/build.sh" --auto "$engine"
+    else
+      sh "$HOME_DIR/build.sh" "$engine"
+    fi
+    [ -x "$exe" ] || die "Build did not produce $exe"
+  done
 else
   say "Skipping engine compilation (--skip-build)"
 fi
+if [ -n "$revision" ]; then
+  [ "$(git -C "$HOME_DIR" rev-parse --verify HEAD)" = "$revision" ] || die "Checkout changed during installation. Retry install."
+fi
+rm -f "$HOME_DIR/build/.setup-incomplete"
 
 # Install `dankattn` CLI symlink
 chmod +x "$HOME_DIR/bin/dankattn"
 mkdir -p "$BIN_DIR"
+BIN_DIR=$(CDPATH= cd -P -- "$BIN_DIR" && pwd)
 ln -sf "$HOME_DIR/bin/dankattn" "$BIN_DIR/dankattn"
 say "Installed CLI: $BIN_DIR/dankattn -> $HOME_DIR/bin/dankattn"
 

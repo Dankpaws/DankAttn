@@ -25,6 +25,11 @@ inline float gumbel_noise(uint64_t seed, uint32_t pos, uint32_t tok) {
   return -std::log(-std::log(u));
 }
 
+inline void canonicalize(std::vector<uint32_t>& ids) {
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+}
+
 // Sample one token from `logits[0..V-1]`, optionally restricting to `allowed` (non-empty) and
 // optionally computing exact log-softmax logprob + top-K logprobs over the (masked) distribution.
 inline uint32_t sample_and_logprobs(
@@ -36,25 +41,38 @@ inline uint32_t sample_and_logprobs(
     float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops, uint32_t selected = UINT32_MAX) {
   out_lp = 0.0f;
   out_tops.clear();
-  if (V == 0) return 0;
+  if (V == 0 || (selected != UINT32_MAX && selected >= V)) return UINT32_MAX;
 
   const bool use_mask = (allowed != nullptr && !allowed->empty());
+  // Inbox masks are already canonical. Also support direct CPU callers.
+  std::vector<uint32_t> unique;
+  if (use_mask && std::adjacent_find(allowed->begin(), allowed->end(),
+          [](uint32_t a, uint32_t b) { return a >= b; }) != allowed->end()) {
+    unique = *allowed;
+    canonicalize(unique);
+    allowed = &unique;
+  }
   float max_l = -std::numeric_limits<float>::infinity();
-  uint32_t best_id = 0;
+  uint32_t best_id = UINT32_MAX;
 
   if (use_mask) {
     for (uint32_t id : *allowed) {
       if (id >= V) continue;
       const float v = logits[id];
+      if (!std::isfinite(v)) continue;
       if (v > max_l || (v == max_l && id < best_id)) { max_l = v; best_id = id; }
     }
   } else {
     for (uint32_t id = 0; id < V; id++) {
       const float v = logits[id];
+      if (!std::isfinite(v)) continue;
       if (v > max_l) { max_l = v; best_id = id; }
     }
   }
 
+  if (best_id == UINT32_MAX) return UINT32_MAX;
+  if (selected < V && (!std::isfinite(logits[selected]) ||
+      (use_mask && std::find(allowed->begin(), allowed->end(), selected) == allowed->end()))) return UINT32_MAX;
   uint32_t chosen = best_id;
   if (selected < V) chosen = selected;
   else if (temp > 0.0f) {
@@ -67,21 +85,27 @@ inline uint32_t sample_and_logprobs(
       for (uint32_t id : *allowed) {
         if (id >= V) continue;
         const float ls = logits[id] * inv_t;
-        if (ls >= min_floor) cands.emplace_back(ls, id);
+        if (std::isfinite(ls) && ls >= min_floor) cands.emplace_back(ls, id);
       }
     } else {
       const float cut = std::max(min_floor, max_s - 18.0f);
       for (uint32_t id = 0; id < V; id++) {
         const float ls = logits[id] * inv_t;
-        if (ls >= cut) cands.emplace_back(ls, id);
+        if (std::isfinite(ls) && ls >= cut) cands.emplace_back(ls, id);
       }
     }
     if (!cands.empty()) {
-      std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+      const auto ahead = [](const auto& a, const auto& b) {
         return a.first > b.first || (a.first == b.first && a.second < b.second);
-      });
-      if (top_k > 0 && cands.size() > top_k) cands.resize(top_k);
-      if (top_p > 0.0f && top_p < 1.0f && cands.size() > 1) {
+      };
+      const bool nucleus = top_p > 0.0f && top_p < 1.0f;
+      if (top_k > 0 && cands.size() > top_k) {
+        std::partial_sort(cands.begin(), cands.begin() + top_k, cands.end(), ahead);
+        cands.resize(top_k);
+      } else if (nucleus) {
+        std::sort(cands.begin(), cands.end(), ahead);
+      }
+      if (nucleus && cands.size() > 1) {
         double sum = 0.0;
         for (const auto& c : cands) sum += std::exp(double(c.first - max_s));
         const double lim = double(top_p) * sum;
@@ -131,6 +155,7 @@ inline uint32_t sample_and_logprobs(
       for (uint32_t id : *allowed) {
         if (id >= V) continue;
         const float v = logits[id];
+        if (!std::isfinite(v)) continue;
         const float d = v - max_l;
         if (d > -24.0f) z += std::exp(double(d));
         if (k_cap > 0u) push_top(v, id);
@@ -138,6 +163,7 @@ inline uint32_t sample_and_logprobs(
     } else {
       for (uint32_t id = 0; id < V; id++) {
         const float v = logits[id];
+        if (!std::isfinite(v)) continue;
         const float d = v - max_l;
         if (d > -24.0f) z += std::exp(double(d));
         if (k_cap > 0u) push_top(v, id);

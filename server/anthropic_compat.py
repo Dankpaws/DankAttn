@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from json_schema_dfa import exact_dumps
 import uuid
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -231,10 +232,10 @@ def openai_to_anthropic(resp: dict, model_id: str) -> dict:
         "role": "assistant",
         "model": resp.get("model") or model_id,
         "content": blocks,
-        "stop_reason": _map_stop_reason(choice.get("finish_reason")),
-        "stop_sequence": None,
+        "stop_reason": "stop_sequence" if choice.get("stop_sequence") else _map_stop_reason(choice.get("finish_reason")),
+        "stop_sequence": choice.get("stop_sequence"),
         "usage": {
-            "input_tokens": usage.get("prompt_tokens", 0),
+            "input_tokens": max(0, usage.get("prompt_tokens", 0) - cached),
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": cached,
             "output_tokens": usage.get("completion_tokens", 0),
@@ -249,6 +250,8 @@ def _sse(event: str, data: dict) -> str:
 def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, payload_too_large_fn, PayloadTooLargeCls,
                               encode_fn=None):
     """Attach /v1/messages and /v1/messages/count_tokens to a DankAttn FastAPI app."""
+
+    from engine_frontend import OwnedEventStream
 
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(request: Request):
@@ -285,7 +288,10 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             return _anthropic_err(500, "api_error", "chat completions endpoint not registered")
 
         oai_body = anthropic_to_openai(body, model_id)
-        oai_bytes = json.dumps(oai_body, ensure_ascii=False).encode("utf-8")
+        try:
+            oai_bytes = exact_dumps(oai_body).encode("utf-8")
+        except (ValueError, RecursionError):
+            return _anthropic_err(400, "invalid_request_error", "invalid or deeply nested JSON")
         sent = [False]
 
         async def _recv():
@@ -311,6 +317,7 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             blk_idx = -1
             cur_kind = None  # "thinking" | "text" | ("tool", tool_index)
             stop_reason = "end_turn"
+            stop_sequence = None
             out_tokens = 0
             in_tokens = 0
             cached_tokens = 0
@@ -412,15 +419,16 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
                                     "delta": {"type": "input_json_delta", "partial_json": arg_d},
                                 })
                     if ch.get("finish_reason"):
-                        stop_reason = _map_stop_reason(ch["finish_reason"])
+                        stop_sequence = ch.get("stop_sequence")
+                        stop_reason = "stop_sequence" if stop_sequence else _map_stop_reason(ch["finish_reason"])
 
             if cur_kind is not None:
                 yield _sse("content_block_stop", {"type": "content_block_stop", "index": blk_idx})
             yield _sse("message_delta", {
                 "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
                 "usage": {
-                    "input_tokens": in_tokens,
+                    "input_tokens": max(0, in_tokens - cached_tokens),
                     "cache_creation_input_tokens": 0,
                     "cache_read_input_tokens": cached_tokens,
                     "output_tokens": out_tokens,
@@ -428,4 +436,10 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             })
             yield _sse("message_stop", {"type": "message_stop"})
 
-        return StreamingResponse(_translate_sse(), media_type="text/event-stream")
+        async def close_chat():
+            # The primed response owns resources even before its first event.
+            close = getattr(res, "aclose", None) or getattr(res.body_iterator, "aclose", None)
+            if close is not None:
+                await close()
+
+        return OwnedEventStream(_translate_sse(), close_chat)

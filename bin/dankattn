@@ -17,12 +17,13 @@ resolve_root() {
   cd -P "$(dirname "$src")/.." && pwd
 }
 
-ROOT="${DANKATTN_HOME:-$(resolve_root)}"
+ROOT=$(CDPATH= cd -P -- "${DANKATTN_HOME:-$(resolve_root)}" && pwd)
 
 # Keep legacy names available for downloads and single-pack auto-detection.
 ACTIVE_MODELS="qwen4-35b-prime qwen4-35b hy4 nemochonk"
 LEGACY_MODELS="qwen4-35b-w8 inkling2 ernie55"
 MODELS="$ACTIVE_MODELS $LEGACY_MODELS"
+override="${DANKATTN_PACK:-${OPUS_PACK:-}}"
 
 say()  { printf '[dankattn] %s\n' "$*"; }
 warn() { printf '[dankattn] WARNING: %s\n' "$*" >&2; }
@@ -100,7 +101,7 @@ model_meta() {
       M_NAME="hy4-v3"; M_HF_REPO="Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3"
       M_PACK_DIRNAME="pack-g64-gptq-v3"; family_meta hy4 ;;
     nemochonk|nemochonk-nano|mistral-5-nano)
-      M_NAME="nemochonk"; M_HF_REPO="Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn"; M_PACK_DIRNAME="nemochonk-pack"; M_MODEL_ID="nemochonk"; family_meta nemochonk ;;
+      M_NAME="nemochonk"; M_HF_REPO="Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime"; M_PACK_DIRNAME="nemochonk-pack"; M_MODEL_ID="nemochonk"; family_meta nemochonk ;;
     ernie55|ernie|ernie-5.5|ernie-5.5-flash)
       M_NAME="ernie55"; M_HF_REPO="Dankpaws/ERNIE-5.5-Flash-Preview-DankAttn-w2-g32"
       M_PACK_DIRNAME="pack-ernie55-w2-g32-w8attn"; family_meta ernie55 ;;
@@ -280,26 +281,30 @@ check_wired_limit() {
   fi
 }
 
+checkout_revision() {
+  if [ -f "$ROOT/.source-revision" ]; then cat "$ROOT/.source-revision"
+  elif [ -e "$ROOT/.git" ]; then git -C "$ROOT" rev-parse --verify HEAD
+  fi
+}
+
+binary_current() {
+  [ -x "$1" ] && [ ! -f "$1.rebuild" ] || return 1
+  [ -z "$2" ] && return 0
+  [ "$(cat "$1.revision" 2>/dev/null)" = "$2" ] &&
+    [ "$(head -1 "$1.build-info" 2>/dev/null)" = "$(shasum -a 256 < "$1" | cut -d' ' -f1)" ]
+}
+
 ensure_binary() {
   [ ! -f "$ROOT/build/.setup-incomplete" ] || die "Python setup failed. Rerun dankattn update before starting."
-  if [ ! -x "$M_BIN" ]; then
-    say "Binary $M_BIN not found; compiling now..."
-    sh "$ROOT/build.sh" "$M_BUILD"
-    rm -f "$M_BIN.rebuild"
+  if ! binary_current "$M_BIN" "$(checkout_revision)"; then
+    say "Binary $M_BIN missing or stale; compiling now..."
+    sh "$ROOT/build.sh" --ensure "$M_BUILD"
+    binary_current "$M_BIN" "$(checkout_revision)" || die "Build did not produce a current $M_BIN"
   fi
 }
 
 check_pack() {
-  # Native v1 stores a descriptor list with three ranges per tensor.
-  family=${M_FAMILY:-}
-  if [ "${2:-}" = auto ]; then
-    family=$(pack_format "$1")
-  fi
-  if [ "$family" = nemochonk ]; then
-    "$(pick_python)" "$ROOT/server/nemochonk_pack.py" "$1"
-    return $?
-  fi
-  "$(pick_python)" "$ROOT/tools/check_pack.py" "$1"
+  "$(pick_python)" "$ROOT/tools/check_pack.py" "$1" "${2:-${M_FAMILY:-auto}}"
 }
 
 legacy_notice() {
@@ -332,44 +337,32 @@ ensure_pack() {
 }
 
 cmd_pull() (
-  [ $# -ge 1 ] || die "Usage: dankattn pull <model|org/repo> [--dir <path>]. See 'dankattn models'."
+  [ $# -ge 1 ] || die "Usage: dankattn pull <model|org/repo> [--dir <path>] [--revision <ref>]. See 'dankattn models'."
   case "$1" in
     */*)  # any Hugging Face repo holding a DankAttn pack; run it afterwards with `dankattn run <repo name>`
-      M_NAME="${1##*/}"; M_HF_REPO="$1"; M_PACK_DIRNAME="$M_NAME" ;;
+      M_FAMILY=auto; M_NAME="${1##*/}"; M_HF_REPO="$1"; M_PACK_DIRNAME="$M_NAME" ;;
     *) model_meta "$1"
        [ -n "$M_HF_REPO" ] || die "'$1' is a local pack; nothing to download"
        if [ "$cmd" = pull ]; then legacy_notice; fi ;;  # --pull already checked in ensure_pack
   esac
   shift
+  revision=""
   dest="$ROOT/models/$M_PACK_DIRNAME"
   while [ $# -gt 0 ]; do
     case "$1" in
+      --revision) [ $# -ge 2 ] || die "--revision requires a ref"; revision="$2"; shift 2 ;;
       --dir) [ $# -ge 2 ] || die "--dir requires a path"; dest="$2"; shift 2 ;;
       *) die "Unknown option for pull: $1" ;;
     esac
   done
 
   py="$(pick_python)"
-  stage="$("$py" "$ROOT/tools/pack_install.py" "$dest")"
-  trap 'rm -rf "$stage"' EXIT
-  trap 'exit 1' HUP INT TERM
+  policy=custom
+  if [ "$dest" = "$ROOT/models/$M_PACK_DIRNAME" ]; then policy=managed; fi
   say "Downloading $M_HF_REPO -> $dest"
-  if [ -x "$ROOT/.venv/bin/hf" ]; then
-    "$ROOT/.venv/bin/hf" download "$M_HF_REPO" --local-dir "$stage"
-  elif command -v hf >/dev/null 2>&1; then
-    hf download "$M_HF_REPO" --local-dir "$stage"
-  else
-    "$py" -c '
-import sys
-from huggingface_hub import snapshot_download
-repo, dest = sys.argv[1], sys.argv[2]
-snapshot_download(repo_id=repo, local_dir=dest)
-' "$M_HF_REPO" "$stage"
-  fi
-  if ! problem="$(check_pack "$stage" auto 2>&1)"; then
-    die "Incomplete pack downloaded for $dest ($problem). Check the repository and retry the download."
-  fi
-  "$py" "$ROOT/tools/pack_install.py" "$dest" "$stage"
+  hf=$(command -v hf || true)
+  if [ -x "$ROOT/.venv/bin/hf" ]; then hf="$ROOT/.venv/bin/hf"; fi
+  "$py" "$ROOT/tools/pack_install.py" "$dest" "$policy" "$M_HF_REPO" "$revision" "$M_FAMILY" "$hf"
   say "Ready: $dest"
 )
 
@@ -406,27 +399,33 @@ parse_serve_opts() {
   if [ -n "$OPT_API_KEY" ]; then export DANKATTN_API_KEY="$OPT_API_KEY"; fi
 }
 
-other_packs() {
-  # Additional pack directories under models/ (pulled from another repo, or converted)
-  for d in "$ROOT"/models/*; do
-    [ -f "$d/manifest.json" ] || continue
-    known=0
-    for m in $MODELS; do model_meta "$m"; [ "$(basename "$d")" = "$M_PACK_DIRNAME" ] && known=1; done
-    [ "$known" -eq 1 ] || basename "$d"
-  done
+# Keep paths quoted, including local names with spaces or shell patterns.
+first_visit() {
+  canonical=$(CDPATH= cd -P -- "$1" && pwd) || return 1
+  case "$seen" in *"
+$canonical
+"*) return 1 ;; esac
+  seen="$seen$canonical
+"
 }
 
 installed_model() {
-  # The installed model or pack, if exactly one is installed
+  seen="
+"
   found=""
   for m in $MODELS; do
     model_meta "$m"
     p="$(find_pack "")"
-    if [ -f "$p/manifest.json" ] && check_pack "$p" >/dev/null 2>&1; then found="$found $m"; fi
+    [ -f "$p/manifest.json" ] && first_visit "$p" && check_pack "$p" >/dev/null 2>&1 || continue
+    [ -z "$found" ] || return 0
+    if [ "$M_FAMILY" = qwen ] && [ -n "$override" ]; then found=$canonical; else found=$m; fi
   done
-  set -- $found $(other_packs)
-  [ $# -eq 1 ] && echo "$1"
-  return 0
+  for d in "$ROOT"/models/*; do
+    [ -f "$d/manifest.json" ] && first_visit "$d" && check_pack "$d" auto >/dev/null 2>&1 || continue
+    [ -z "$found" ] || return 0
+    found=$canonical
+  done
+  printf '%s\n' "$found"
 }
 
 pick_model_arg() {
@@ -606,9 +605,20 @@ model_group() {
   for m in "$@"; do
     model_meta "$m"
     p="$(find_pack "")"
+    if [ "$M_FAMILY" = qwen ] && [ -n "$override" ]; then
+      [ "$m" = qwen4-35b ] || continue
+      M_NAME=$(basename "$p")
+      M_PACK_PATH=$p
+      M_HF_REPO=""
+    fi
+    if [ -d "$p" ]; then first_visit "$p" || continue; fi
     if [ ! -f "$p/manifest.json" ]; then
-      st="not downloaded (run: dankattn pull $M_NAME)"
-      if [ "$M_FAMILY" = nemochonk ]; then st="local pack required ($p)"; fi
+      if [ -z "$M_HF_REPO" ]; then
+        st="incomplete ($p, missing manifest.json)"
+        incomplete=1
+      else
+        st="not downloaded (run: dankattn pull $M_NAME)"
+      fi
     elif problem="$(check_pack "$p" 2>&1)"; then
       st="installed ($p)"
     else
@@ -621,7 +631,7 @@ model_group() {
       qwen)     resolve_qwen4_profile ;;
       inkling2) resolve_inkling2_profile ;;
       hy4)      resolve_hy4_profile 2>/dev/null ;;
-      nemochonk) P_TIER_NOTE="Mistral 5 Nano Preview, local pack, ${NEMOCHONK_CAP:-1048576} ctx" ;;
+      nemochonk) P_TIER_NOTE="Mistral 5 Nano Preview, Prime, ${NEMOCHONK_CAP:-1048576} ctx" ;;
       ernie55)  resolve_ernie55_profile 2>/dev/null ;;
     esac
     if [ "$M_FAMILY" = hy4 ] || [ "$M_FAMILY" = ernie55 ]; then
@@ -633,16 +643,20 @@ model_group() {
 }
 
 model_status() {
+  seen="
+"
   incomplete=0
   echo "Active packs"
   model_group $ACTIVE_MODELS
   echo "Legacy packs (no routine testing or promised fixes)"
   model_group $LEGACY_MODELS
-  extra_packs="$(other_packs)"
-  if [ -n "$extra_packs" ]; then echo "Other local packs"; fi
-  for n in $extra_packs; do
-    if problem="$(check_pack "$ROOT/models/$n" auto 2>&1)"; then
-      printf '  %-15s: installed (%s)\n    -> run with: dankattn run %s\n' "$n" "$ROOT/models/$n" "$n"
+  heading=0
+  for d in "$ROOT"/models/*; do
+    [ -f "$d/manifest.json" ] && first_visit "$d" || continue
+    if [ "$heading" = 0 ]; then echo "Other local packs"; heading=1; fi
+    n=$(basename "$d")
+    if problem="$(check_pack "$d" auto 2>&1)"; then
+      printf '  %-15s: installed (%s)\n    -> run with: dankattn run "%s"\n' "$n" "$d" "$n"
     else
       printf '  %-15s: incomplete (%s, %s)\n' "$n" "$ROOT/models/$n" "$problem"
       incomplete=1
@@ -661,7 +675,12 @@ cmd_doctor() {
   wired="$(detect_wired_limit_mb)"
   py="$(pick_python 2>/dev/null || echo 'missing')"
 
+  setup_ok=1
   echo "DankAttn Doctor"
+  if [ -f "$ROOT/build/.setup-incomplete" ]; then
+    echo "  Setup        : incomplete (rerun dankattn update)"
+    setup_ok=0
+  fi
   echo "  Install root : $ROOT"
   echo "  Version      : $(git -C "$ROOT" describe --tags --always 2>/dev/null || echo unknown)"
   echo "  Platform     : $(uname -s)/$(uname -m)"
@@ -685,15 +704,20 @@ cmd_doctor() {
     if sc="$("$ROOT/.venv/bin/python" "$ROOT/server/selfcheck.py" 2>&1)"; then
       echo "  Front end    : OK"
     else
+      setup_ok=0
       echo "  Front end    : BROKEN (run: sh $ROOT/tools/setup_venv.sh --force)"
       printf '%s\n' "$sc" | sed 's/^/                 /'
     fi
   else
+    setup_ok=0
     echo "  Front end    : no .venv (run: sh $ROOT/tools/setup_venv.sh)"
   fi
+  revision="$(checkout_revision)"
   for bin in dankattn dankattn-inkling2 dankattn-hy4 dankattn-ernie55 dankattn-nemochonk; do
-    if [ -x "$ROOT/build/$bin" ]; then
+    if binary_current "$ROOT/build/$bin" "$revision"; then
       echo "  Binary       : build/$bin (OK)"
+    elif [ -x "$ROOT/build/$bin" ]; then
+      echo "  Binary       : build/$bin (stale, will rebuild on launch)"
     else
       echo "  Binary       : build/$bin (not built)"
     fi
@@ -702,26 +726,18 @@ cmd_doctor() {
   echo ""
   echo "Model Packs & Auto-Sized Profiles:"
   model_status
-  [ "$incomplete" -eq 0 ]
+  [ "$setup_ok" -eq 1 ] && [ "$incomplete" -eq 0 ]
 }
 
 cmd_router() {
   py="$(pick_python)"
-  port="8340"
-  models_dir="$ROOT/models"
-  extra=""
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --port)        port="$2"; shift 2 ;;
-      --models-dir)  models_dir="$2"; shift 2 ;;
-      --config|--idle-unload|--allow-host|--api-key|--max-body-mb)
-                     extra="$extra $1 $2"; shift 2 ;;
-      *)             extra="$extra $1"; shift ;;
-    esac
+  [ ! -f "$ROOT/build/.setup-incomplete" ] || die "Python setup failed. Rerun dankattn update before starting."
+  targets=$("$py" "$ROOT/tools/check_pack.py" --router "$ROOT" "$@")
+  for family in $targets; do
+    family_meta "$family"
+    ensure_binary
   done
-  say "Starting DankAttn multi-model router on :$port (models: $models_dir)..."
-  # shellcheck disable=SC2086
-  exec "$py" "$ROOT/server/router.py" --port "$port" --models-dir "$models_dir" $extra
+  exec "$py" "$ROOT/server/router.py" "$@"
 }
 
 cmd_version() {
@@ -736,16 +752,17 @@ DankAttn — Native Metal 4 LLM inference engine for Apple Silicon
 Active packs
   qwen4-35b-prime    Qwen4-35B-A3B Prime, recommended on 64 GB+ Macs
   qwen4-35b          Qwen4-35B-A3B W4, fits 32 GB+ Macs
-  nemochonk          Mistral 5 Nano Preview (local pack)
+  nemochonk          Mistral 5 Nano Preview (Prime)
   hy4                Hy4-flash, 96 GB+
 
 Legacy packs (no routine testing or promised fixes)
   qwen4-35b-w8 (original W8), inkling2, ernie55
 
 Usage:
-  dankattn pull <model|org/repo> [--dir <path>]
+  dankattn pull <model|org/repo> [--dir <path>] [--revision <ref>]
       Download pre-packed weights from Hugging Face (org/repo: any DankAttn pack repo, saved under models/).
       Use a dedicated pack directory. A successful pull replaces its entire contents.
+      Interrupted downloads resume on retry with the same destination, repo and ref.
       Downloads need temporary space for a complete pack alongside the installed copy.
 
   dankattn run [<model>|<pack dir>] [options]
@@ -761,7 +778,7 @@ Usage:
   dankattn router [--port 8340] [--models-dir <dir>] [--idle-unload <sec>] [options]
       Run the single-port multi-model router (auto-switches RAM-exclusive packs on demand).
 
-  dankattn update [--main | --ref <tag|branch>] [qwen4|inkling2|hy4|ernie55|all]
+  dankattn update [--main | --ref <tag|branch>] [qwen4|inkling2|hy4|ernie55|nemochonk|all]
       Pull the latest DankAttn release (or --main) and rebuild installed binaries.
 
   dankattn doctor

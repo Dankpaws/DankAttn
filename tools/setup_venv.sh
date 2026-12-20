@@ -42,7 +42,10 @@ find_python() {
     [ -n "$cand" ] || continue
     if command -v "$cand" >/dev/null 2>&1 &&
        "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-      command -v "$cand"
+      interpreter=$("$cand" -c 'import sys; print(sys._base_executable)') || continue
+      case "$interpreter" in "$VENV"/*|"$PREV"/*) continue ;; esac
+      [ -x "$interpreter" ] || continue
+      echo "$interpreter"
       return 0
     fi
   done

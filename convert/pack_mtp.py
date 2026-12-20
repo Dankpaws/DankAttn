@@ -8,8 +8,11 @@ from safetensors import safe_open
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from tools.check_pack import check
 from tools.pack_install import conversion, replace_overlay
+from convert.overlay import layout, validate_files, validate_weights
 from convert.pack import Writer, _env, gu_rows, hc_up_rows
 
+mb, egs = layout("qwen", "expert", _env("MTP_EXPERT_BITS", "4"), _env("EXPERT_GS", "128"),
+                 "MTP_EXPERT_BITS/EXPERT_GS")
 src, out = sys.argv[1], sys.argv[2]
 handles = {}
 
@@ -27,7 +30,7 @@ class Appender(Writer):
             self.cur.close()
         name = f"pack-mtp-{len(self.files):02d}.bin"
         self.files.append(name)
-        self.cur = open(os.path.join(self.out, name), "wb")
+        self.cur = open(os.path.join(self.out, name), "xb")
         self.size = 0
 
 
@@ -51,6 +54,8 @@ def hc(dst, p):
 with conversion(out, check) as stage:
     with open(os.path.join(out, "manifest.json")) as f:
         man = json.load(f)
+    validate_files(man["files"])
+    validate_weights(man)
     with open(os.path.join(src, "model.safetensors.index.json")) as f:
         idx = json.load(f)["weight_map"]
     tc = man["config"]
@@ -74,11 +79,9 @@ with conversion(out, check) as stage:
         cat = torch.cat(ws, 0)
         rel[d + ".moe.in"] = W.linear(d + ".moe.in", cat, 8, 128, n_pad=32 * math.ceil(cat.shape[0] / 32))
         rel[d + ".moe.sdown"] = W.linear(d + ".moe.sdown", T(m + "shared_expert.down_proj.weight"), 8, 128)
-        egs = int(_env("EXPERT_GS", "128"))
         gu = T(m + "experts.gate_up_proj", torch.bfloat16)
         if man.get("layout", {}).get("moe_gu"):
             gu = gu[:, gu_rows(tc["moe_intermediate_size"])]
-        mb = int(_env("MTP_EXPERT_BITS", "4"))  # draft-only experts
         rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", gu, mb, egs)
         rel[d + ".moe.dn"] = W.linear_experts(d + ".moe.dn", T(m + "experts.down_proj", torch.bfloat16), mb, egs)
         hc(d + ".mix", "mtp.hyper_connection_mixer.")
@@ -91,7 +94,8 @@ with conversion(out, check) as stage:
         W.raw(d + ".norm_hid", T("mtp.pre_fc_norm_hidden.weight").numpy())
 
     replace_overlay(man, "pack-mtp-", W, rel)
+    validate_files(man["files"])
     man["mtp"] = True
     with (stage / "manifest.json").open("w") as f:
-        json.dump(man, f, indent=1)
+        json.dump(man, f, indent=1, allow_nan=False)
 print("mtp appended:", W.files, {k: f"{v:.2e}" for k, v in rel.items()})

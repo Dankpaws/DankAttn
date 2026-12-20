@@ -1,4 +1,4 @@
-// Configurable SIMD groups per threadgroup, 1 or 4 value rows per SG.
+// Configurable SIMD groups per threadgroup, 1, 2 or 4 value rows per SG.
 #include "nemochonk_gdp.metal"
 #ifndef NC_GDP_WAVE_ROWS
 #define NC_GDP_WAVE_ROWS 4
@@ -12,9 +12,11 @@ using NcWaveValues = float;
 #elif NC_GDP_WAVE_ROWS == 2
 using NcWaveStorage = bfloat2;
 using NcWaveValues = float2;
-#else
+#elif NC_GDP_WAVE_ROWS == 4
 using NcWaveStorage = bfloat4;
 using NcWaveValues = float4;
+#else
+#error "NC_GDP_WAVE_ROWS must be 1, 2 or 4"
 #endif
 
 kernel void nc_gdp_wave(device const bfloat4* mixed [[buffer(0)]],

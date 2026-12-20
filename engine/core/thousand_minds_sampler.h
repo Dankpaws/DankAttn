@@ -310,6 +310,14 @@ inline PreparedCandidates prepare_candidates(
 
   using namespace sampler_detail;
   const auto* mask = allowed && !allowed->empty() ? allowed : nullptr;
+  std::vector<uint32_t> unique_mask;
+  if (mask && policy.backend == SamplerBackend::CpuFull &&
+      std::adjacent_find(mask->begin(), mask->end(),
+          [](uint32_t a, uint32_t b) { return a >= b; }) != mask->end()) {
+    unique_mask = *mask;
+    sample::canonicalize(unique_mask);
+    mask = &unique_mask;
+  }
   const auto retain = [&](const Candidate* ranked, size_t keep) {
     out.ids.reserve(keep);
     out.logits.reserve(keep);

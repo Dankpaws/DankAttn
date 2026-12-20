@@ -328,6 +328,11 @@ kernel void nc_mxfp4_moe_single_relu_frag_pipe(
 #endif
 }
 
+// Shared by the router and both expert projections.
+static inline uint nc_mx4_tile_rows(uint M) {
+  return (M == 5 || M == 6) ? M : 4u;
+}
+
 template<bool Down, typename Out>
 static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
                              device const bfloat4* x, device Out* y, device const uint* slots,
@@ -337,8 +342,8 @@ static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
                              uint2 tg, ushort sg, ushort lane) {
   // Each token visits an expert at most once. For M <= 6 every active
   // expert has exactly one tile, so tile and slot prefixes coincide.
-  const uint tr = (a.M == 5 || a.M == 6) ? a.M : 4u;
-  const uint tile = a.M <= 6 ? tg.y << 16 : wtile[tg.y];
+  const uint tr = nc_mx4_tile_rows(a.M);
+  const uint tile = a.M <= tr ? tg.y << 16 : wtile[tg.y];
   const uint z = tile >> 16, start = (tile & 65535) * tr;
   const uint row = roff[z] + start;
   // Each N fragment occupies K uint4s and K UE8M0 bytes.
@@ -346,19 +351,15 @@ static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
   w += offset;
   scales += offset;
   const uint col = tg.x * 32;
+  // Remaining expert rows may span several tiles. Only write this slice.
   const uint rem = rcnt[z] - start;
-  if (a.M == 6 && rem >= 6) {
-    nc_mx4_tile<6, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
-  } else if (a.M == 5 && rem >= 5) {
-    nc_mx4_tile<5, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
-  } else {
-    switch (rem) {
-      case 1: nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-      case 2: nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-      case 3: nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-      case 5: nc_mx4_tile<5, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-      default: nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-    }
+  switch (rem < tr ? rem : tr) {
+    case 1: nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 2: nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 3: nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 4: nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 5: nc_mx4_tile<5, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 6: nc_mx4_tile<6, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
   }
 }
 

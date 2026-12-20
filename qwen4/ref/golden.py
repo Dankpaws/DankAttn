@@ -73,6 +73,7 @@ class Cfg:
         c = json.load(open(os.path.join(root, "config.json")))
         t = c["text_config"]
         self.__dict__.update(t)
+        self.output_gate_type = t.get("output_gate_type") or t["hidden_act"]
         self.eos = t["eos_token_id"][0] if isinstance(t["eos_token_id"], list) else t["eos_token_id"]
         rp = t["rope_parameters"]
         self.rope_theta = rp["rope_theta"]
@@ -282,7 +283,7 @@ def gdn(W, p, x, cfg, key=None):
         out[t] = (S * q[t][:, :, None]).sum(1)
     nw = W.get(p + "norm.weight")
     o = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + cfg.rms_norm_eps)
-    o = nw * o * torch.sigmoid(z) if (cfg.output_gate_type or cfg.hidden_act) == "sigmoid" else nw * o * F.silu(z)
+    o = nw * o * torch.sigmoid(z) if cfg.output_gate_type == "sigmoid" else nw * o * F.silu(z)
     if STATS is not None and key:
         STATS.add(key + ".out", o.reshape(T, -1))
     return o.reshape(T, -1) @ W.get(p + "out_proj.weight").T
@@ -377,9 +378,10 @@ def moe(W, p, x, cfg, route_log=None, key=None):
 
 
 # ---------------------------------------------------------------- model
-def forward(root, ids, capture=None, log=print):
+def forward(root, ids, capture=None, log=print, *, stats_only=False):
     """Teacher-forced forward over token ids [T]; returns f32 logits [T, V].
 
+    stats_only skips loading the vocabulary projection and returns None.
     capture: optional dict; filled with per-layer inputs for calibration
     ("L{i}.attn_in", "L{i}.mlp_in" -> [T, H] mixed inputs) and routing.
     """
@@ -416,6 +418,8 @@ def forward(root, ids, capture=None, log=print):
         capture["final"] = x.clone()
     if STATS is not None:
         STATS.add("lm_head", x)
+    if stats_only:
+        return None
     return x @ W.get("lm_head.weight").T
 
 

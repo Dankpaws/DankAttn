@@ -29,6 +29,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "convert"))
 import pack as P  # noqa: E402
+from tools import pack_install  # noqa: E402
 from layout import pack_mxfp8_codes, pack_nvfp4_codes, pack_scales  # noqa: E402
 
 torch.set_grad_enabled(False)
@@ -185,6 +186,11 @@ def main():
     ap.add_argument("--mtp-bits", type=int, default=6, choices=[6, 8], help="Bits for DSpark MTP MLP (default 6)")
     ap.add_argument("--no-mtp", action="store_true")
     args = ap.parse_args()
+    with pack_install.in_place(args.out):
+        _write(args)
+
+
+def _write(args):
 
     t0 = time.time()
     os.makedirs(args.out, exist_ok=True)

@@ -1,5 +1,5 @@
 # Automatic zero-GPU test suite on every push to main and every pull request.
-# Runs on GitHub-hosted Linux runners (~30s), never touches the Mac Studio.
+# Runs on GitHub-hosted Linux runners, never touches the Mac Studio.
 name: ci-cpu
 on:
   pull_request:
@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # Exercise the real tagged updater in test_upgrade_edges.py
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -23,5 +25,9 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install --quiet -r requirements.lock
           .venv/bin/python -m pip install --quiet -r tests/requirements-ci.txt
+      - name: Install CPU-only PyTorch
+        run: .venv/bin/python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
       - name: Run CPU CI suite
+        env:
+          DANKATTN_CI_REQUIRE_CONVERT: "1"
         run: sh tests/ci_cpu.sh

@@ -33,6 +33,8 @@ Examples:
     --hole parse_args::"Parse --timeout and --json flags" \\
     --hole fetch::"Use timeout and retry once on 5xx"
 """
+import hashlib
+import unicodedata
 import argparse, json, os, re, secrets, stat, sys, time, urllib.error, urllib.request
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -88,7 +90,24 @@ def _unlink(fd, name):
         os.unlink(name, dir_fd=fd)
 
 
-def _publish(outputs, dry_run):
+def _case_insensitive(fd, tmp):
+    # Probe the actual destination directory using our exclusive staging file.
+    try:
+        other = os.stat(tmp.upper(), dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(os.stat(tmp, dir_fd=fd), other)
+
+
+def _snapshot(fd, name):
+    _regular(fd, name)
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as f:
+        info = os.fstat(f.fileno())
+        data = f.read()
+    return data, (info.st_dev, info.st_ino, hashlib.sha256(data).digest())
+
+
+def _publish(outputs, dry_run, expected=None):
     """Stage all outputs before replacing any file. Keep originals for rollback."""
     retained = set()
 
@@ -98,6 +117,8 @@ def _publish(outputs, dry_run):
 
     with ExitStack() as stack:
         staged = []
+        destinations = set()
+        originals = {}
         for path, data in outputs:
             try:
                 fd = stack.enter_context(_parent(path, create=not dry_run))
@@ -107,12 +128,25 @@ def _publish(outputs, dry_run):
                 raise
             name = os.path.basename(path)
             old = _regular(fd, name)
+            if old:
+                identity = (old.st_dev, old.st_ino)
+                if identity in originals and os.path.samefile(originals[identity], path):
+                    raise ValueError(f"duplicate output path: {path}")
+                originals[identity] = path
             if dry_run:
                 continue
             tmp = ".dankattn-" + secrets.token_hex(16)
             raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             stack.callback(_unlink, fd, tmp)
             with os.fdopen(raw, "wb") as f:
+                parent = os.fstat(fd)
+                alias = name.casefold() if _case_insensitive(fd, tmp) else name
+                if sys.platform == "darwin":
+                    alias = unicodedata.normalize("NFD", alias)
+                key = (parent.st_dev, parent.st_ino, alias)
+                if key in destinations:
+                    raise ValueError(f"duplicate output path: {path}")
+                destinations.add(key)
                 f.write(data)
                 if old:
                     os.fchmod(raw, old.st_mode & 0o777)
@@ -126,6 +160,8 @@ def _publish(outputs, dry_run):
         committed = []
         try:
             for fd, name, tmp, backup, path in staged:
+                if expected is not None and (not backup or _snapshot(fd, name)[1] != expected):
+                    raise ValueError(f"infill conflict: input changed during generation: {path}")
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
                 committed.append((fd, name, backup, path))
         except BaseException:
@@ -278,9 +314,9 @@ def cmd_infill(args) -> int:
     out_path = os.path.abspath(args.out) if args.out else in_path
     with _parent(in_path) as fd:
         name = os.path.basename(in_path)
-        _regular(fd, name)
-        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), encoding="utf-8") as f:
-            code = f.read()
+        data, snapshot = _snapshot(fd, name)
+        code = data.decode("utf-8")
+    in_place = out_path == in_path or (os.path.exists(out_path) and os.path.samefile(in_path, out_path))
 
     holes = None
     if args.hole:
@@ -306,7 +342,7 @@ def cmd_infill(args) -> int:
     expected = ({h["id"] for h in holes} if holes else
                 set(re.findall(r"\[\[(?:EDIT|MASK):([A-Za-z0-9_.\-]+)\]\]", code)))
     regions, st = _validate(res, expected)
-    _publish([(out_path, _content(res.get("code"), "code"))], args.dry_run)
+    _publish([(out_path, _content(res.get("code"), "code"))], args.dry_run, snapshot if in_place else None)
     summary = {
         "ok": True,
         "dry_run": bool(args.dry_run),

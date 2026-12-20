@@ -34,6 +34,9 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tools import pack_install
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "convert"))
 from layout import RK, RN, dequant, pack_codes, pack_scales, quantize  # noqa: E402
 
@@ -97,6 +100,11 @@ def requant(codes: bytes, scales: bytes, t: dict):
 
 def build(src: Path, out: Path, names: list[str], log=print) -> dict:
     """Write the variant; returns {tensor: rel_mse}."""
+    with pack_install.in_place(out):
+        return _build(src, out, names, log)
+
+
+def _build(src, out, names, log):
     man = json.loads((src / "manifest.json").read_text())
     ten = man["tensors"]
     chosen = set(dense_w8(man, names))
@@ -193,12 +201,15 @@ def sweep(a) -> dict:
             print(f"{s}: no dense W8 tensors, skipped", flush=True)
             continue
         out = work / f"{tag}-w4-{s.replace(',', '-')}"
-        try:
-            mse = build(src, out, parse_groups(s), log=lambda *x: None)
-            v = nll(a.bin, out, ids)
-        finally:
-            if not a.keep and out.exists():
-                shutil.rmtree(out)  # only what this run wrote: rewritten shards, manifest, symlinks
+        with pack_install.in_place(out):
+            if out.exists():
+                raise FileExistsError(out)
+            try:
+                mse = _build(src, out, parse_groups(s), log=lambda *x: None)
+                v = nll(a.bin, out, ids)
+            finally:
+                if not a.keep and out.exists():
+                    shutil.rmtree(out)  # only what this run wrote: rewritten shards, manifest, symlinks
         res["groups"][s] = dict(tensors=n, nll=v, delta_nll=round(v - res["base_nll"], 5),
                                 mean_rel_mse=float(np.mean(list(mse.values()))))
         print(f"{s}: {n} tensors, delta nll {v - res['base_nll']:+.4f}", flush=True)

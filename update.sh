@@ -34,19 +34,31 @@ main() {
   # Use the same checkout and recovery logic as a new installer.
   # Sync may switch the checkout before a later Git operation fails.
   sync_rc=0
-  sh install.sh --sync-checkout "$ref" || sync_rc=$?
+  sh install.sh --sync-checkout "$ref" "$target" || sync_rc=$?
 
   after="$(git describe --tags --exact-match 2>/dev/null || git describe --tags --always 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   req_after="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
 
   # A failed setup or build must never leave a previous revision executable.
   # Remember installed targets so an automatic retry still rebuilds them.
-  if [ "$old_head" != "$(git rev-parse HEAD)" ]; then
+  new_head="$(git rev-parse --verify HEAD)"
+  # Resolve the destination build interface before touching installed binaries.
+  # Older tags predate both NemoChonk and automatic freshness checks.
+  supported=""
+  for engine in qwen4 inkling2 hy4 ernie55 nemochonk; do
+    if grep -Eq "^[[:space:]]*$engine[|)]" build.sh; then
+      supported="$supported $engine"
+    fi
+  done
+  if [ "$old_head" != "$new_head" ]; then
+    mkdir -p build
+    : > build/.setup-incomplete
     for exe in build/dankattn build/dankattn-inkling2 build/dankattn-hy4 build/dankattn-ernie55 build/dankattn-nemochonk; do
       if [ -x "$exe" ]; then
         : > "$exe.rebuild"
         rm -f "$exe"
       fi
+      rm -f "$exe.revision"
     done
   fi
 
@@ -69,23 +81,30 @@ main() {
   rebuild() {
     engine=$1
     exe=$2
-    shift 2
     case "$target" in
       all|"$engine") ;;
       auto) [ -x "$exe" ] || [ -f "$exe.rebuild" ] || return 0 ;;
       *) return 0 ;;
     esac
-    sh "$@"
-    rm -f "$exe.rebuild"
+    case " $supported " in
+      *" $engine "*) ;;
+      *) echo "Skipping $engine (unavailable in $after)" >&2; return 0 ;;
+    esac
+    if [ "$target" = auto ] && grep -q -- '--auto' build.sh; then
+      sh build.sh --auto "$engine"
+    else
+      sh build.sh "$engine"
+    fi
+    [ -x "$exe" ] || { echo "Build did not produce $exe" >&2; exit 1; }
     built=1
   }
 
   built=0
-  rebuild inkling2 build/dankattn-inkling2 inkling2/build_inkling2.sh
-  rebuild hy4 build/dankattn-hy4 hy4/build_hy4.sh
-  rebuild ernie55 build/dankattn-ernie55 ernie55/build_ernie55.sh
-  rebuild nemochonk build/dankattn-nemochonk build.sh nemochonk
-  rebuild qwen4 build/dankattn build.sh qwen4
+  rebuild inkling2 build/dankattn-inkling2
+  rebuild hy4 build/dankattn-hy4
+  rebuild ernie55 build/dankattn-ernie55
+  rebuild nemochonk build/dankattn-nemochonk
+  rebuild qwen4 build/dankattn
 
   if [ "$built" -eq 0 ]; then
     echo "No existing binaries found in build/. Build one with:"
