@@ -281,9 +281,11 @@ check_wired_limit() {
 }
 
 ensure_binary() {
+  [ ! -f "$ROOT/build/.setup-incomplete" ] || die "Python setup failed. Rerun dankattn update before starting."
   if [ ! -x "$M_BIN" ]; then
     say "Binary $M_BIN not found; compiling now..."
     sh "$ROOT/build.sh" "$M_BUILD"
+    rm -f "$M_BIN.rebuild"
   fi
 }
 
@@ -442,6 +444,7 @@ cmd_run() {
 
   pack="$(find_pack "$OPT_PACK")"
   ensure_pack "$pack"
+  pack=$(CDPATH= cd -P -- "$pack" && pwd)
   ensure_binary
   py="$(pick_python)"
   port="${OPT_PORT:-$M_DEFAULT_PORT}"
@@ -487,7 +490,6 @@ cmd_run() {
       cd "$ROOT"
       exec "$py" "$M_SERVER" "$@" ;;
     nemochonk)
-      pack=$(cd "$pack" && pwd)
       cd "$ROOT"
       exec "$py" "$M_SERVER" --pack "$pack" --engine "$M_BIN" --port "$port" \
         --cap "${OPT_CAP:-${NEMOCHONK_CAP:-1048576}}" --idle-unload "$idle" ;;
@@ -530,6 +532,7 @@ cmd_serve() {
   if [ "$action" = "start" ]; then
     pack="$(find_pack "$OPT_PACK")"
     ensure_pack "$pack"
+    pack=$(CDPATH= cd -P -- "$pack" && pwd)
     ensure_binary
   fi
   idle="${OPT_IDLE_UNLOAD:-${DANKATTN_IDLE_UNLOAD:-0}}"

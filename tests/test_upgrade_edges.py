@@ -181,14 +181,34 @@ class Updates(unittest.TestCase):
         self.assertEqual(self.head(), self.new, p.stdout)
         self.assertTrue((self.home / ".local/bin/dankattn").samefile(custom / "bin/dankattn"))
 
+    def installed(self, name="dankattn"):
+        exe = self.root / "build" / name
+        exe.parent.mkdir(exist_ok=True)
+        exe.write_text("old binary")
+        exe.chmod(0o755)
+        return exe
+
+    def test_targeted_update_invalidates_other_engines(self):
+        other = self.installed("dankattn-hy4")
+        p = self.cmd("qwen4")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertFalse(other.exists())
+
     def test_failed_setup_is_visible(self):
+        exe = self.installed()
         (self.root / ".venv").mkdir()
         p = self.cmd(SETUP_RESULT="1")
+        self.assertFalse(exe.exists())
+        self.assertTrue((exe.parent / ".setup-incomplete").exists())
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertNotIn("DankAttn updated:", p.stdout)
 
     def test_build_failure_reported(self):
+        exe = self.installed()
         p = self.cmd("qwen4", BUILD_RESULT="1")
+        self.assertFalse(exe.exists())
+        retry = self.cmd(BUILD_RESULT="1")
+        self.assertNotEqual(retry.returncode, 0, retry.stdout)
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertNotIn("DankAttn updated:", p.stdout)
 

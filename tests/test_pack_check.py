@@ -68,6 +68,23 @@ class PackCheck(unittest.TestCase):
             timeout=15,
         )
 
+    def test_setup_failure_blocks_existing_binary(self):
+        self.scale.write_bytes(b"ab")
+        (self.root / "build/.setup-incomplete").touch()
+        p = self.cli("run", "qwen4-35b")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Rerun dankattn update", p.stderr)
+        self.assertNotIn("simulated start", p.stdout)
+
+    def test_relative_pack_survives_chdir(self):
+        self.scale.write_bytes(b"ab")
+        (self.root / "server/dankattn_server.py").write_text(
+            "import sys, pathlib\nprint(pathlib.Path(sys.argv[sys.argv.index('--pack')+1]).resolve())\n")
+        p = subprocess.run(["sh", SRC / "bin/dankattn", "run", "qwen4-35b", "--pack", NAME],
+                           cwd=self.pack.parent, env=self.env, text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(str(self.pack.resolve()), p.stdout)
+
     def test_support_labels_and_legacy_alias(self):
         for command in ("models", "doctor", "help"):
             packs = self.cli(command).stdout.split("Active packs", 1)[1]
