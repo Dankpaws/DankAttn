@@ -3,6 +3,7 @@
 // normal fast-path GPU sampling is completely untouched.
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -54,19 +55,32 @@ inline uint32_t sample_and_logprobs(
   }
   float max_l = -std::numeric_limits<float>::infinity();
   uint32_t best_id = UINT32_MAX;
+  bool any_nonfinite = false;
 
   if (use_mask) {
     for (uint32_t id : *allowed) {
       if (id >= V) continue;
       const float v = logits[id];
-      if (!std::isfinite(v)) continue;
+      if (!std::isfinite(v)) { any_nonfinite = true; continue; }
       if (v > max_l || (v == max_l && id < best_id)) { max_l = v; best_id = id; }
     }
   } else {
+    // Branchless non-finite check keeps the full-vocab scan fast/vectorizable on normal rows.
+    uint32_t bad = 0u;
     for (uint32_t id = 0; id < V; id++) {
       const float v = logits[id];
-      if (!std::isfinite(v)) continue;
+      bad |= (std::bit_cast<uint32_t>(v) & 0x7F800000u) == 0x7F800000u;
       if (v > max_l) { max_l = v; best_id = id; }
+    }
+    if (bad) {
+      any_nonfinite = true;
+      max_l = -std::numeric_limits<float>::infinity();
+      best_id = UINT32_MAX;
+      for (uint32_t id = 0; id < V; id++) {
+        const float v = logits[id];
+        if (!std::isfinite(v)) continue;
+        if (v > max_l) { max_l = v; best_id = id; }
+      }
     }
   }
 
@@ -89,9 +103,18 @@ inline uint32_t sample_and_logprobs(
       }
     } else {
       const float cut = std::max(min_floor, max_s - 18.0f);
-      for (uint32_t id = 0; id < V; id++) {
-        const float ls = logits[id] * inv_t;
-        if (std::isfinite(ls) && ls >= cut) cands.emplace_back(ls, id);
+      if (!any_nonfinite && std::isfinite(inv_t)) {
+        for (uint32_t id = 0; id < V; id++) {
+          const float ls = logits[id] * inv_t;
+          if (ls >= cut) {
+            if (std::isfinite(ls)) cands.emplace_back(ls, id);
+          }
+        }
+      } else {
+        for (uint32_t id = 0; id < V; id++) {
+          const float ls = logits[id] * inv_t;
+          if (std::isfinite(ls) && ls >= cut) cands.emplace_back(ls, id);
+        }
       }
     }
     if (!cands.empty()) {
