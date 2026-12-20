@@ -4,6 +4,7 @@
 
 - NemoChonk serving selects up to eight lanes based on memory headroom. Concurrent requests can reuse work beyond a cached parent. Admission reserves prompt and verification space as requests progress. Explicit lane settings still take precedence.
 - Added a [streaming benchmark](bench/nc_concurrent.md) for concurrent agents, with optional queue, token and speculative verification timings.
+- `qwen4/ref/calibrate.py` and the text-only f32 reference `qwen4/ref/golden.py` it runs are now public, so the importance statistics (`calib-2048.pt`) that `convert/pack.py` reads can be regenerated for a new checkpoint. The script's docstring gives the exact file list and settings behind the shipped Qwen4 statistics. `golden.py` is also the text oracle `golden_vl.py` already expected beside it. Validated on Qwen4-35B-A3B only.
 
 ## v2026.12.17.1
 
