@@ -33,6 +33,21 @@ static inline float gumbel(uint s0, uint s1, uint pos, uint t) {
   return -log(-log(u));
 }
 
+// Top-p bins sum up to N * 2^24. Count low-word wraps separately so each
+// weight keeps its original rounding. The tg_sum barriers finish all carries
+// before the scan. Top-k radix counts only need the first 256 words.
+constant uint TOP_P_WORDS = 2 * 256;
+static inline void top_p_add(threadgroup atomic_uint* hist, uint b, uint weight) {
+  const uint old = atomic_fetch_add_explicit(&hist[b], weight, memory_order_relaxed);
+  if (old + weight < old)
+    atomic_fetch_add_explicit(&hist[256 + b], 1u, memory_order_relaxed);
+}
+
+static inline ulong top_p_mass(threadgroup atomic_uint* hist, uint b) {
+  const ulong hi = atomic_load_explicit(&hist[256 + b], memory_order_relaxed);
+  return (hi << 32) | atomic_load_explicit(&hist[b], memory_order_relaxed);
+}
+
 // Compute the logit floor (in scaled-logit space r[i] * it) for min_p, top_k (4-pass 8-bit MSB radix select,
 // exact), and top_p (coarse 256-bin 0.125 log-prob histogram + fine 256-bin pass inside the bracket).
 static inline float trunc_floor(device const float* r, uint N, float it, float M_, float lmin,
@@ -66,7 +81,7 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
     floor_ = max(floor_, fkey_inv(pref_need[0]));
   }
   if (top_p > 0.0f && top_p < 1.0f) {
-    for (uint i = tid; i < 256; i += ntg) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    for (uint i = tid; i < TOP_P_WORDS; i += ntg) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float z = 0.0f;
     for (uint i = tid; i < N; i += ntg) {
@@ -75,7 +90,7 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
         const float w = exp(l - M_);
         z += w;
         const uint b = uint(clamp(int((M_ - l) * 8.0f), 0, 255));
-        atomic_fetch_add_explicit(&hist[b], uint(w * 65536.0f + 0.5f), memory_order_relaxed);
+        top_p_add(hist, b, uint(w * 65536.0f + 0.5f));
       }
     }
     const float Z = tg_sum(z, bm, tid, ntg);
@@ -85,19 +100,18 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
       ulong acc = 0;
       uint bstar = 255;
       for (uint b = 0; b < 256; b++) {
-        const ulong h = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        const ulong h = top_p_mass(hist, b);
         if (acc + h >= tgt_q) { bstar = b; break; }
         acc += h;
       }
       pref_need[0] = bstar;
-      pref_need[1] = uint(min(acc, ulong(0xFFFFFFFFu)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint bstar = pref_need[0];
     const float lo = bstar < 255 ? max(floor_, M_ - float(bstar + 1) * 0.125f) : max(floor_, M_ - 40.0f);
     const float hi = M_ - float(bstar) * 0.125f;
     if (hi > lo) {
-      for (uint i = tid; i < 256; i += ntg) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+      for (uint i = tid; i < TOP_P_WORDS; i += ntg) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const float inv_w = 256.0f / (hi - lo);
       float above = 0.0f;
@@ -108,7 +122,7 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
         } else if (l >= lo) {
           const float w = exp(l - M_);
           const uint b = uint(clamp(int((hi - l) * inv_w), 0, 255));
-          atomic_fetch_add_explicit(&hist[b], uint(w * 16777216.0f + 0.5f), memory_order_relaxed);
+          top_p_add(hist, b, uint(w * 16777216.0f + 0.5f));
         }
       }
       const float A = tg_sum(above, bm, tid, ntg);
@@ -118,7 +132,7 @@ static inline float trunc_floor(device const float* r, uint N, float it, float M
         ulong acc = 0;
         uint fstar = 255;
         for (uint b = 0; b < 256; b++) {
-          acc += atomic_load_explicit(&hist[b], memory_order_relaxed);
+          acc += top_p_mass(hist, b);
           if (acc >= rem_q) { fstar = b; break; }
         }
         pref_need[0] = fstar;
@@ -206,7 +220,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
   constexpr ushort NTG = 1024;
   threadgroup float sh_v[32];
   threadgroup uint sh_i[32];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   threadgroup uint pref_need[2];
   threadgroup atomic_uint top_cnt;
   threadgroup uint top_ids[64];
@@ -255,7 +269,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
       floor_ = max(floor_, radix_kth_masked(r, mask, a.use_mask, a.V, it, a.top_k, hist, pref_need, tid, NTG));
     }
     if (a.top_p > 0.0f && a.top_p < 1.0f) {
-      for (uint i = tid; i < 256u; i += NTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+      for (uint i = tid; i < TOP_P_WORDS; i += NTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       float z = 0.0f;
       for (uint i = tid; i < a.V; i += NTG) {
@@ -265,7 +279,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
           const float w = exp(l - M_);
           z += w;
           const uint b = uint(clamp(int((M_ - l) * 8.0f), 0, 255));
-          atomic_fetch_add_explicit(&hist[b], uint(w * 65536.0f + 0.5f), memory_order_relaxed);
+          top_p_add(hist, b, uint(w * 65536.0f + 0.5f));
         }
       }
       const float Z = tg_sum(z, sh_v, tid, NTG);
@@ -275,7 +289,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
         ulong acc = 0;
         uint bstar = 255u;
         for (uint b = 0; b < 256u; b++) {
-          const ulong h = atomic_load_explicit(&hist[b], memory_order_relaxed);
+          const ulong h = top_p_mass(hist, b);
           if (acc + h >= tgt_q) { bstar = b; break; }
           acc += h;
         }
@@ -286,7 +300,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
       const float lo = bstar < 255u ? max(floor_, M_ - float(bstar + 1u) * 0.125f) : max(floor_, M_ - 40.0f);
       const float hi = M_ - float(bstar) * 0.125f;
       if (hi > lo) {
-        for (uint i = tid; i < 256u; i += NTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        for (uint i = tid; i < TOP_P_WORDS; i += NTG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv_w = 256.0f / (hi - lo);
         float above = 0.0f;
@@ -298,7 +312,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
           } else if (l >= lo) {
             const float w = exp(l - M_);
             const uint b = uint(clamp(int((hi - l) * inv_w), 0, 255));
-            atomic_fetch_add_explicit(&hist[b], uint(w * 16777216.0f + 0.5f), memory_order_relaxed);
+            top_p_add(hist, b, uint(w * 16777216.0f + 0.5f));
           }
         }
         const float A = tg_sum(above, sh_v, tid, NTG);
@@ -308,7 +322,7 @@ kernel void dank_sample_masked_lp(device const float* r [[buffer(0)]],
           ulong acc = 0;
           uint fstar = 255u;
           for (uint b = 0; b < 256u; b++) {
-            acc += atomic_load_explicit(&hist[b], memory_order_relaxed);
+            acc += top_p_mass(hist, b);
             if (acc >= rem_q) { fstar = b; break; }
           }
           pref_need[0] = fstar;

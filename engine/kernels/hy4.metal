@@ -1468,7 +1468,7 @@ kernel void h4_sample(device const float* y [[buffer(0)]], device uint* out [[bu
                       ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
   threadgroup float bv[32], bm[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.N;
   const uint pos = a.p0 + m;
   float mx = -INFINITY;
@@ -1513,7 +1513,7 @@ kernel void h4_sample_tol(device const float* y [[buffer(0)]], device uint* out 
                           ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
   threadgroup float bv[32], bm[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.N;
   const uint pos = a.p0 + m;
   const float it = a.samp ? a.inv_t : 1.0f;
@@ -1566,7 +1566,7 @@ kernel void h4_pick_p(device const float* y [[buffer(0)]], device uint* out [[bu
   if (gate[0] == 0) return;  // a dead draft (h4_dgate): nothing reads its token
   threadgroup float bv[32], bm[32], bs[32], bv2[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.N;
   const bool samp = a.inv_t > 0.0f;  // greedy callers pass inv_t < 0
   const float it = samp ? a.inv_t : 1.0f;
@@ -1733,7 +1733,7 @@ kernel void h4_pick_p_lanes(device const float* y [[buffer(0)]], device uint* ou
   if (gate[0] == 0 || s2 >= max_d[m]) return;
   threadgroup float bv[32], bm[32], bs[32], bv2[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   const SampRow a = sr[m];
   device const float* r = y + size_t(m) * a.N;
   const bool samp = a.inv_t > 0.0f;
@@ -1798,7 +1798,7 @@ kernel void h4_sample_lanes(device const float* y [[buffer(0)]], device uint* ou
                             ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
   threadgroup float bv[32], bm[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   const SampRow a = sr[m];
   device const float* r = y + size_t(m) * a.N;
   float v = -INFINITY;
