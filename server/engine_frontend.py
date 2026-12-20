@@ -758,7 +758,8 @@ class EngineProc:
         with self.streams_lock:
             for rid, cb in list(self.streams.items()):
                 rec = self.reqs.get(rid)
-                if (rec is not None and not self._sleep_req and rec["resumes"] < self.RESUME_MAX
+                if (rec is not None and not rec["cancelled"] and not self._sleep_req
+                        and rec["resumes"] < self.RESUME_MAX
                         and len(rec["gen"]) < rec["max_new"]):
                     if rid not in self.pending:
                         self.pending.append(rid)
@@ -798,7 +799,7 @@ class EngineProc:
                     rid = self.pending.pop(0)
                     rec = self.reqs.get(rid)
                     cb = self.streams.get(rid)
-                    if rec is None or cb is None:
+                    if rec is None or rec["cancelled"] or cb is None:
                         continue
                     rec["resumes"] += 1
                     gen = list(rec["gen"])
@@ -959,7 +960,7 @@ class EngineProc:
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
                     top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
                     top_logprobs=top_logprobs, penalties=pen_arg, prediction=pred_arg, gen=[], thinking=bool(think_budget),
-                    nthink=0, resumes=0, t0=time.monotonic(),
+                    nthink=0, resumes=0, cancelled=False, t0=time.monotonic(),
                 )
             self.streams[rid] = cb
             if foreground and minds is None:
@@ -1193,12 +1194,16 @@ class EngineProc:
         with self.streams_lock:
             if rid not in self.streams:
                 return
+            # Permanently disable replay, keeping active stats and callback until END/ERR or EOF.
+            rec = self.reqs.get(rid)
+            if rec is not None:
+                rec["cancelled"] = True
             self._release_foreground_locked(rid)
             if rid in self.pending:
                 # held for resume: nothing in the engine to cancel; end the request here
                 self.pending.remove(rid)
                 cb = self.streams.pop(rid)
-                rec = self.reqs.pop(rid)
+                del self.reqs[rid]
             else:
                 cb = None
         if cb is not None:

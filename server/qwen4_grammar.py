@@ -219,7 +219,8 @@ class Q4Masker:
         return self.scan(top, JSON_CHARS)
 
     def allowed_ids(self, dfa, eos_ids=(), cache=None) -> list[int]:
-        if dfa.is_complete():
+        complete = dfa.is_complete()
+        if complete and not (isinstance(dfa, JsonSchemaDFA) and dfa.can_extend()):
             return list(eos_ids)
         if hasattr(dfa, "allowed"):
             out = dfa.allowed(self, cache)
@@ -230,7 +231,7 @@ class Q4Masker:
                 out = self.json_allowed(dfa)
                 if cache is not None:
                     cache[key] = out
-        if getattr(dfa, "accepts_eos", None) and dfa.accepts_eos():
+        if complete or (getattr(dfa, "accepts_eos", None) and dfa.accepts_eos()):
             out = out + [e for e in eos_ids if e not in out]
         return out
 

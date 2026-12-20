@@ -352,9 +352,9 @@ class TestJsonSchemaEdgeCasesAndFuzz(unittest.TestCase):
             self._assert_dfa_matches(s_num, valid, True)
         for invalid in ("01", "-01", ".5", "1.", "1e", "1e+", "+1", "-", "NaN", "Infinity"):
             self._assert_dfa_matches(s_num, invalid, False)
-        for valid_i in ("0", "-0", "42", "-999"):
+        for valid_i in ("0", "-0", "42", "-999", "1.0", "1e2"):
             self._assert_dfa_matches(s_int, valid_i, True)
-        for invalid_i in ("1.0", "0.5", "1e2", "01"):
+        for invalid_i in ("0.5", "01"):
             self._assert_dfa_matches(s_int, invalid_i, False)
 
     def test_ref_json_pointer_escaping(self):

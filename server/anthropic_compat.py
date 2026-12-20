@@ -250,6 +250,8 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
                               encode_fn=None):
     """Attach /v1/messages and /v1/messages/count_tokens to a DankAttn FastAPI app."""
 
+    from engine_frontend import OwnedEventStream
+
     @app.post("/v1/messages/count_tokens")
     async def anthropic_count_tokens(request: Request):
         try:
@@ -428,4 +430,10 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             })
             yield _sse("message_stop", {"type": "message_stop"})
 
-        return StreamingResponse(_translate_sse(), media_type="text/event-stream")
+        async def close_chat():
+            # The primed response owns resources even before its first event.
+            close = getattr(res, "aclose", None) or getattr(res.body_iterator, "aclose", None)
+            if close is not None:
+                await close()
+
+        return OwnedEventStream(_translate_sse(), close_chat)

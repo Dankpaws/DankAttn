@@ -248,14 +248,17 @@ def transcript(db, sid):
 
 
 @asynccontextmanager
-async def generation(api, sid):
+async def generation(api, sid, row=None):
     try:
         yield
     except BaseException as failure:
         try:
             await asyncio.wait_for(api(f"/api/session/{sid}/interrupt", {}), timeout=5)
         except Exception as exc:
-            failure.add_note(f"Session interrupt failed: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
+            failure.add_note(f"Session interrupt failed: {error}")
+            if row is not None:
+                row["interrupt_error"] = error
         raise
 
 
@@ -345,7 +348,7 @@ async def session(runtime, args, root, config, index, case, arm):
             if config.get("turn_budget_ms") and not config.get("session_controls"):
                 save(root / "turn-state" / label, {"turn_budget_ms": config["turn_budget_ms"]})
             begin = time.monotonic()
-            async with generation(api, sid):
+            async with generation(api, sid, row):
                 await api(f"/api/session/{sid}/prompt", {"text": prompt})
                 cancel = case.get("cancel_after_ms") if turn == 0 else None
                 stop = page.get_by_role("button", name="Stop generating")

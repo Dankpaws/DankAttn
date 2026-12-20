@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -33,6 +35,20 @@ _ROOT = os.path.abspath(os.path.join(_HERE, ".."))
 sys.path.insert(0, _HERE)
 
 from engine_frontend import OwnedEventStream, add_security_args, install_security_middleware, json_body, payload_too_large, PayloadTooLarge
+
+
+# All default executor threads may be waiting for backend data.
+_interrupts = ThreadPoolExecutor(max_workers=1, thread_name_prefix="router-shutdown")
+
+
+def _interrupt_read(resp):
+    raw = getattr(getattr(resp, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The peer or reader may already have closed the socket.
 
 
 def _ram_gb() -> int:
@@ -128,6 +144,7 @@ class ModelRouter:
         self.proc: subprocess.Popen | None = None
         self.inflight = 0
         self.switch_lock = asyncio.Lock()
+        self._switch_task: asyncio.Task | None = None
 
     def resolve(self, model_name: str | None) -> dict | None:
         if not model_name:
@@ -139,21 +156,24 @@ class ModelRouter:
         mid = self.alias_map.get(model_name) or self.alias_map.get(base)
         return self.models.get(mid) if mid else None
 
-    def _stop_active_sync(self):
-        if self.proc is None:
-            self.active_id = None
-            return
+    @staticmethod
+    def _stop_active_sync(proc):
         try:
-            self.proc.send_signal(signal.SIGTERM)
-            self.proc.wait(timeout=10)
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
         except Exception:
             try:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
+                proc.kill()
+                proc.wait(timeout=5)
             except Exception:
                 pass
-        self.proc = None
+
+    async def _stop_active(self):
+        proc = self.proc
         self.active_id = None
+        if proc is not None:
+            await asyncio.to_thread(self._stop_active_sync, proc)
+            self.proc = None
 
     def _wait_ready_sync(self, port: int, timeout_s: float = 90.0) -> bool:
         deadline = time.monotonic() + timeout_s
@@ -171,30 +191,48 @@ class ModelRouter:
             time.sleep(0.5)
         return False
 
+    def _switch_done(self, task):
+        if self._switch_task is task:
+            self._switch_task = None
+        if not task.cancelled():
+            task.exception()  # Observe failures even if the initiating request left.
+
     async def ensure_model(self, spec: dict) -> int:
         async with self.switch_lock:
+            # A cancelled caller leaves its shielded switch running. Let it finish
+            # before checking readiness or starting another teardown.
+            if self._switch_task is not None:
+                await asyncio.wait({self._switch_task})
             if self.active_id == spec["id"] and self.proc and self.proc.poll() is None:
                 return spec["port"]
             while self.inflight > 0:
                 await asyncio.sleep(0.2)
-            await asyncio.to_thread(self._stop_active_sync)
-            cmd = [
-                self.python_bin, spec["server"],
-                "--pack", spec["pack"],
-                "--engine", spec["engine"],
-                "--port", str(spec["port"]),
-                "--cap", str(spec.get("cap", 131072)),
-                "--model-id", spec["id"],
-            ]
-            if self.idle_unload_s > 0:
-                cmd += ["--idle-unload", str(self.idle_unload_s)]
-            self.proc = subprocess.Popen(cmd, env={**spec.get("env", {}), **os.environ})  # the caller's env wins
-            self.active_id = spec["id"]
-            ok = await asyncio.to_thread(self._wait_ready_sync, spec["port"])
-            if not ok:
-                await asyncio.to_thread(self._stop_active_sync)
+            task = asyncio.create_task(self._switch_model(spec))
+            self._switch_task = task
+            task.add_done_callback(self._switch_done)
+            return await asyncio.shield(task)
+
+    async def _switch_model(self, spec: dict) -> int:
+        await self._stop_active()
+        cmd = [
+            self.python_bin, spec["server"],
+            "--pack", spec["pack"],
+            "--engine", spec["engine"],
+            "--port", str(spec["port"]),
+            "--cap", str(spec.get("cap", 131072)),
+            "--model-id", spec["id"],
+        ]
+        if self.idle_unload_s > 0:
+            cmd += ["--idle-unload", str(self.idle_unload_s)]
+        self.proc = subprocess.Popen(cmd, env={**spec.get("env", {}), **os.environ})  # the caller's env wins
+        try:
+            if not await asyncio.to_thread(self._wait_ready_sync, spec["port"]):
                 raise RuntimeError(f"backend {spec['id']} failed to start")
-            return spec["port"]
+        except Exception:
+            await self._stop_active()
+            raise
+        self.active_id = spec["id"]
+        return spec["port"]
 
 
 def discover_models(models_dir: str, config_path: str | None) -> list[dict]:
@@ -218,6 +256,7 @@ def discover_models(models_dir: str, config_path: str | None) -> list[dict]:
 
 def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) -> FastAPI:
     app = FastAPI()
+    cleanups = set()
     install_security_middleware(app, allow_hosts=allow_hosts, api_key=api_key, max_body_mb=max_body_mb)
 
     @app.get("/health")
@@ -269,19 +308,37 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
             with resp:
                 return Response(content=resp.read(), status_code=resp.status, media_type="application/json")
 
-        def finish(resp=None):
+        loop = asyncio.get_running_loop()
+        reader = None
+
+        async def close_stream(resp):
             try:
-                if resp is not None and not isinstance(resp, Response):
-                    resp.close()
+                if reader is not None:
+                    # A cancelled waiter leaves the actual readline running.
+                    if not reader.done():
+                        await loop.run_in_executor(_interrupts, _interrupt_read, resp)
+                    await asyncio.gather(reader, return_exceptions=True)
+                await asyncio.to_thread(resp.close)
             finally:
                 router.inflight -= 1
+
+        def start_cleanup(resp):
+            # Keep cleanup alive even if the ASGI task is cancelled again.
+            task = asyncio.create_task(close_stream(resp))
+            cleanups.add(task)
+            task.add_done_callback(cleanups.discard)
+            return task
 
         def abandoned(future):
             # The worker may still be opening a stream or reading a buffered
             # reply. Only its completion permits the next model switch.
-            finish(None if future.cancelled() or future.exception() is not None else future.result())
+            result = None if future.cancelled() or future.exception() is not None else future.result()
+            if result is None or isinstance(result, Response):
+                router.inflight -= 1
+            else:
+                start_cleanup(result)
 
-        worker = asyncio.get_running_loop().run_in_executor(None, open_backend)
+        worker = loop.run_in_executor(None, open_backend)
         router.inflight += 1
         try:
             resp = await asyncio.shield(worker)
@@ -289,22 +346,25 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
             worker.add_done_callback(abandoned)
             raise
         except Exception as e:
-            finish()
+            router.inflight -= 1
             return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=502)
 
         if isinstance(resp, Response):
-            finish()
+            router.inflight -= 1
             return resp
 
         async def _stream():
+            nonlocal reader
             while True:
-                line = await asyncio.to_thread(resp.readline)
+                reader = loop.run_in_executor(None, resp.readline)
+                line = await asyncio.shield(reader)
+                reader = None
                 if not line:
                     break
                 yield line
 
         async def release():
-            finish(resp)
+            await asyncio.shield(start_cleanup(resp))
 
         return OwnedEventStream(_stream(), release)
 

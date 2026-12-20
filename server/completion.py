@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from contextlib import aclosing
+from decimal import Decimal
 
 from fastapi.responses import Response
 import engine_frontend as ef
@@ -65,7 +66,10 @@ class Choice:
             reason, content = self.sp.push(item)
             if self.sp.n_reasoning != before:
                 # Opening/closing controls have no visible text of their own.
-                if item not in (getattr(self.sp, "think_close_id", None), getattr(self.sp, "open_id", None)):
+                close_id = getattr(self.sp, "think_close_id", None)
+                closes = (item == close_id if close_id is not None else
+                          self.pending_lp["token"] == getattr(self.sp, "think_close", None))
+                if not closes and item != getattr(self.sp, "open_id", None):
                     self.reasoning_lps.append(self.pending_lp)
             else:
                 self.lp_starts.append(start)
@@ -149,7 +153,8 @@ class Choice:
                 # A partial second call invalidates the whole tool block.
                 content = self.sp.content.split(self.parser.BLOCK_OPEN, 1)[0]
                 calls = []
-        if rf:
+        tool_only = calls and not (content or "").strip()
+        if rf and not tool_only:
             content, self.schema = check_schema(content, rf)
             if rf.get("strict") and not self.schema["valid"]:
                 raise ef.ModelOutputError("invalid_structured_output", "Output failed JSON Schema validation")
@@ -186,8 +191,8 @@ def check_schema(content, rf):
     if cleaned.lstrip().startswith("```") and len(lines) >= 3 and lines[-1].strip() == "```":
         cleaned = "\n".join(lines[1:-1]).strip()
     try:
-        value = json.loads(cleaned, parse_constant=_reject_constant)
-    except ValueError as exc:
+        value = json.loads(cleaned, parse_float=Decimal, parse_constant=_reject_constant)
+    except (ValueError, ArithmeticError) as exc:
         return content, {"valid": False, "error": f"invalid json: {exc}"}
     ok, err = validate_json_schema(value, rf.get("schema"))
     return cleaned, {"valid": ok, **({"error": err} if err else {})}
@@ -205,10 +210,10 @@ def usage(choices):
     out = ef.make_usage(st, sum(c.sp.n_reasoning for c in choices))
     if len(rows) == 1 and "timings" in st and not st.get("resumed"):
         out["dankattn"].update(st["timings"])
-    if choices[0].schema is not None:
+    if any(c.schema is not None for c in choices):
         schemas = [c.schema for c in choices]
         out["dankattn"]["schema"] = schemas[0] if len(choices) == 1 else {
-            "valid": all(s["valid"] for s in schemas), "choices": schemas}
+            "valid": all(s["valid"] for s in schemas if s is not None), "choices": schemas}
     return out
 
 
@@ -245,12 +250,14 @@ class EngineFailure(Exception):
 async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new,
                    stop_strs, parse_tools_for_sp, use_tools, tool_start=None,
                    tool_strip_re=None, tool_lookback=24, tool_stream_parser_factory=None,
-                   stream_usage_mode=None, tools_take_truncated=False, on_end=None):
+                   stream_usage_mode=None, tools_take_truncated=False, on_end=None, response_format=None):
     choices = [Choice(i, eid, q, sp, tool_stream_parser_factory() if tool_stream_parser_factory else None)
                for i, (eid, q, sp) in enumerate(lanes)]
     stream = body.get("stream", False)
     mode = stream_usage_mode or ef.parse_stream_options(body)
-    rf = parse_response_format(body)
+    # The normalized schema holds the validator from admission. Adapters
+    # without one populate it on the first choice and reuse it for the rest.
+    rf = response_format or parse_response_format(body)
     strict = bool(rf and rf.get("strict"))
     want_lp = bool(body.get("logprobs"))
     keep = max((len(s) - 1 for s in stop_strs), default=0)

@@ -763,8 +763,13 @@ class TestCompletionEdges(unittest.TestCase):
             self.assertEqual(eng.cancelled, [2])
 
     def test_reasoning_logprobs(self):
+        for close_id in (33, None):
+            with self.subTest(close_id=close_id):
+                self.check_reasoning_logprobs(close_id)
+
+    def check_reasoning_logprobs(self, close_id):
         from completion import Choice
-        sp = ef.Splitter(FakeTokenizer(), True, "!", think_close_id=33)
+        sp = ef.Splitter(FakeTokenizer(), True, "!", think_close_id=close_id)
         c = Choice(0, 1, None, sp, None)
         chunks = []
         for t in b"R!AB":

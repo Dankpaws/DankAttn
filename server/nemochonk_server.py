@@ -18,6 +18,7 @@ from engine_frontend import (
     effective_tools, get_vocab_masker_async, install_security_middleware, json_body, parse_chat_params, payload_too_large,
     queue_callback, register_common_routes, run_chat_completion_n, unavailable,
 )
+from json_schema_dfa import JsonSchemaDFA
 from nemochonk_pack import check_pack
 from nemochonk_chat import MIN_P, Reply, Tekken, TekkenStreamToolParser, encode_chat
 
@@ -159,6 +160,11 @@ def create_app(args):
                 return bad_request("prompt exceeds context capacity")
             tools = effective_tools(body)[1]
             rf = p["response_format"]
+            if rf:
+                try:
+                    template = JsonSchemaDFA(rf["schema"])
+                except (TypeError, ValueError, KeyError) as exc:
+                    raise BadRequest(f"invalid response_format schema: {exc}") from exc
             masker = await get_vocab_masker_async(tok) if rf else None
             # The prompt ends outside [THINK]. JSON starts immediately, so a
             # forced [/THINK] at the budget boundary would corrupt the grammar.
@@ -171,7 +177,7 @@ def create_app(args):
                 if rf:
                     try:
                         driver = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops),
-                                                   allow_ff=p["top_logprobs"] is None, masker=masker)
+                                                   allow_ff=p["top_logprobs"] is None, masker=masker, dfa=template)
                     except (TypeError, ValueError, KeyError) as exc:
                         raise BadRequest(f"invalid response_format schema: {exc}") from exc
                     drivers.append(driver)
@@ -200,7 +206,7 @@ def create_app(args):
             parse_tools_for_sp=Reply.parse, tools_take_truncated=True, use_tools=tools,
             tool_stream_parser_factory=TekkenStreamToolParser if body.get("stream") and tools else None,
             tool_start=Reply.START, tool_strip_re=re.compile(Reply.START + ".*", re.S),
-            stream_usage_mode=p["stream_usage_mode"])
+            stream_usage_mode=p["stream_usage_mode"], response_format=rf)
 
     return app
 

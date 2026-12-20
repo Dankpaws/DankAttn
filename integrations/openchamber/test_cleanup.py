@@ -5,8 +5,10 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+import adapter
 import run
 
 
@@ -23,6 +25,43 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(oversized["id"])
         self.assertIn("error", oversized)
         self.assertEqual(reply["id"], 7)
+
+    def test_deep_frame_followed_by_ping(self):
+        nested = b"[" * 10000 + b"]" * 10000 + b"\n"
+        ping = b'{"jsonrpc":"2.0","method":"ping","id":7}\n'
+        p = subprocess.run([sys.executable, Path(__file__).with_name("adapter.py"),
+                            "--endpoint", "http://127.0.0.1:1234/v1"],
+                           input=nested + ping, capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        error, reply = map(json.loads, p.stdout.splitlines())
+        self.assertIsNone(error["id"])
+        self.assertEqual(error["error"]["code"], -32700)
+        self.assertEqual(reply["id"], 7)
+        self.assertEqual(reply["result"], {})
+
+    async def test_tool_call_errors_reply_to_request(self):
+        replies = asyncio.Queue()
+
+        async def frames(reader):
+            for rid, meta in enumerate(([], None), 1):
+                yield json.dumps({"method": "tools/call", "id": rid, "params": {"_meta": meta}})
+                reply = await asyncio.wait_for(replies.get(), 1)
+                self.assertEqual(reply["id"], rid)
+                self.assertEqual(reply["error"]["code"], -32602 if rid == 1 else -32603)
+
+        with patch.object(asyncio.get_running_loop(), "connect_read_pipe", AsyncMock()), \
+             patch.object(adapter, "frames", frames), \
+             patch.object(adapter, "send", lambda **reply: replies.put_nowait(reply)), \
+             patch.object(adapter, "normalized_arguments", side_effect=[{}, RuntimeError()]):
+            await adapter.serve(SimpleNamespace(timeout_s=1))
+
+    async def test_failed_interrupt_saved_with_turn_failure(self):
+        row = {}
+        api = AsyncMock(side_effect=RuntimeError("offline"))
+        with self.assertRaisesRegex(ValueError, "capture"):
+            async with run.generation(api, "err", row):
+                raise ValueError("capture")
+        self.assertEqual(row["interrupt_error"], "RuntimeError: offline")
 
     async def test_failed_peer_drains_generation(self):
         api = AsyncMock()

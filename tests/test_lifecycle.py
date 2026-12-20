@@ -107,6 +107,44 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         p.engine.stdin = io.BytesIO()
         return p, rid, replies
 
+    def test_cancel_then_eof_then_ready(self):
+        p = stub()
+        p.state_cv, p.state, p._sleep_req = threading.Condition(), {}, False
+        p.metrics["requests_resumed_total"] = 0
+        replies = []
+        rid = p.submit([1], 10, True, 1, 1, 10, 1, p.metered(replies.append))
+        self.assertIn(rid, p.reqs)
+        p.cancel(rid)
+        self.assertEqual(p.foreground_active(), 0)
+        self.assertEqual(p.load["waiting"], 1)
+        self.assertFalse(replies)
+
+        # The engine exits before acknowledging OPCX with END.
+        p.engine.stdout = io.BytesIO()
+        p._demux(p.engine)
+        self.assertFalse(p.pending or p.streams or p.reqs)
+        self.assertEqual(replies, [{"error": "engine exited"}])
+
+        ready = struct.pack("<II", 1, 0xFFFFFFFD)
+        p.engine = SimpleNamespace(pid=2, stdin=io.BytesIO(), stdout=io.BytesIO(ready))
+        p._demux(p.engine)
+        self.assertEqual(p.reported_lanes, 1)
+        self.assertEqual(p.engine.stdin.getvalue(), b"")
+        self.assertEqual(p.metrics["requests_resumed_total"], 0)
+        self.assertEqual(p.metrics["requests_errors"], 1)
+        self.assertEqual(p.foreground_active(), 0)
+        self.assertEqual(p.load, dict(waiting=0, running=0))
+        self.assertEqual(len(replies), 1)
+
+    def test_resume_rechecks_cancelled_record(self):
+        p, rid, replies = self.held_request()
+        p.reqs[rid]["cancelled"] = True  # simulate a stale pending entry
+        p._resume_pending()
+        self.assertFalse(p.pending)
+        self.assertEqual(p.engine.stdin.getvalue(), b"")
+        self.assertEqual(p.metrics["requests_resumed_total"], 0)
+        self.assertFalse(replies)
+
     def test_cancel_before_resume_takes_writer(self):
         p, rid, replies = self.held_request()
         # Pause the resume thread immediately before acquiring the writer.
