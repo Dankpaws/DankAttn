@@ -612,6 +612,16 @@ static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) 
     anchors[b] = d.winners[row];
     spec_out[b].push_back(anchors[b]);
   }
+  // Short prompts can leave up to MAXM pending rows per lane. Subsequent
+  // rounds keep at most the verification batch width across all lanes.
+  if (std::accumulate(pending.begin(), pending.end(), 0u) > MAXM) {
+    for (uint32_t b = 0; b < B; ++b) {
+      if (pending[b] <= 1) continue;
+      m.set_active_lane(b);
+      m.compact_lane_hidden(hist[b], pending[b]);
+      pending[b] = 1;
+    }
+  }
   uint32_t tot_proposed = 0, tot_accepted = 0;
   double draft_ms = 0, verify_ms = 0;
   const auto t_start = std::chrono::steady_clock::now();

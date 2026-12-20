@@ -1,0 +1,142 @@
+// c++ -std=c++20 tests/test_nc_release_fixes.cpp -o /tmp/nc_release && /tmp/nc_release
+#define NC_GDP_PLAN_TEST
+#include "../engine/nemochonk/nemochonk.mm"
+#include <bit>
+#include <cassert>
+#include <string>
+#include <atomic>
+#include <deque>
+#include <limits>
+#include <set>
+#include <vector>
+
+#define NC_SERVE_LOGIC_TEST
+namespace nemochonk {
+#include "../engine/nemochonk/spec.inc"
+}
+
+static void test_paged_checkpoint_slots() {
+  using nemochonk::paged_checkpoint_slots;
+  for (auto available : {0, 99, 100, 499, 500, 100000}) {
+    assert(paged_checkpoint_slots(false, 32, available, 100) == 0);
+    assert(paged_checkpoint_slots(true, 0, available, 100) == 0);
+  }
+  assert(paged_checkpoint_slots(true, 32, 99, 100) == 0);
+  assert(paged_checkpoint_slots(true, 32, 100, 100) == 1);
+  assert(paged_checkpoint_slots(true, 32, 1499, 100) == 2);
+  assert(paged_checkpoint_slots(true, 1, 100000, 100) == 4);
+  assert(paged_checkpoint_slots(true, 32, 100000, 100) == 32);
+  assert(paged_checkpoint_slots(true, 65, 100000, 100) == 64);
+}
+
+static void test_mmpg_mode() {
+  using enum nemochonk::MmpgMode;
+  using nemochonk::mmpg_mode;
+  assert(mmpg_mode(nullptr, nullptr) == Deep);
+  assert(mmpg_mode("0", nullptr) == Deep);
+  assert(mmpg_mode("1", nullptr) == Innov);
+  assert(mmpg_mode("1", "0") == Innov);
+  assert(mmpg_mode("1", "1") == Deep);
+  assert(mmpg_mode(nullptr, "0") == Base);
+  assert(mmpg_mode("0", "0") == Base);
+}
+
+static void test_queue() {
+  struct Request { std::atomic<bool> cancel; };
+  Request blocked{false}, first{true}, waiting{false}, second{true};
+  std::deque<Request*> queue{&blocked, &first, &waiting, &second};
+  std::vector<Request*> cancelled;
+  assert(nemochonk::queued_cancelled(queue));
+  nemochonk::take_cancelled(queue, cancelled);
+  assert(!nemochonk::queued_cancelled(queue));
+  nemochonk::take_cancelled(queue, cancelled);
+  assert((cancelled == std::vector<Request*>{&first, &second}));
+  assert((queue == std::deque<Request*>{&blocked, &waiting}));
+  blocked.cancel = waiting.cancel = true;
+  nemochonk::take_cancelled(queue, cancelled);
+  assert(queue.empty() && cancelled.size() == 4);
+}
+
+static void test_shortlist() {
+  struct Model {
+    std::set<unsigned> ids{0, 1, 2, 3, 4};
+    void shortlist_reset() { ids = {0, 1}; }
+    void shortlist_add(const std::vector<unsigned>& tokens) { ids.insert(tokens.begin(), tokens.end()); }
+  } model;
+  struct Decoder { std::vector<unsigned> history; } a{{2, 3}}, b{{3, 4}};
+  struct Lane { bool occupied; Decoder* dec; } lanes[] = {{true, &a}, {true, &b}};
+  lanes[0] = {false, nullptr};
+  nemochonk::rebuild_shortlist(model, lanes);
+  assert((model.ids == std::set<unsigned>{0, 1, 3, 4}));
+  lanes[1] = {false, nullptr};
+  nemochonk::rebuild_shortlist(model, lanes);
+  assert((model.ids == std::set<unsigned>{0, 1}));
+}
+
+static void test_paged_spec() {
+  using enum nemochonk::PagedSpec;
+  using nemochonk::paged_spec;
+  for (bool lookup : {false, true}) {
+    assert(paged_spec(false, false, lookup, 0, 0, false, false) == Off);
+    assert(paged_spec(true, true, lookup, 0, 4, true, false) == Off);
+    assert(paged_spec(true, false, lookup, 0, 0, false, false) == Lookup);
+    assert(paged_spec(true, false, lookup, 1, 0, false, true) == Off);
+  }
+  assert(paged_spec(true, false, true, 0, 4, true, false) == Lookup);
+  assert(paged_spec(true, false, false, 0, 4, false, false) == Mtp);
+  assert(paged_spec(true, false, false, 1, 4, false, true) == Off);
+  assert(paged_spec(true, false, false, 1, 4, true, true) == Mtp);
+}
+
+static void test_q4a_metadata() {
+  using nemochonk::q4a_metadata_fits;
+  assert(q4a_metadata_fits(0, 0));
+  assert(q4a_metadata_fits(-65504, 65504));
+  assert(q4a_metadata_fits(65504, 0));
+  assert(!q4a_metadata_fits(-127.f * 1024, 254.f * 1024 / 15));
+  assert(!q4a_metadata_fits(0, 127.f * 8192 / 15));
+  const float over = std::nextafter(65504.f, 65505.f);
+  const float inf = std::numeric_limits<float>::infinity();
+  for (float bad : {over, -over, inf, -inf, std::numeric_limits<float>::quiet_NaN()}) {
+    assert(!q4a_metadata_fits(bad, 1));
+    assert(!q4a_metadata_fits(0, bad));
+  }
+}
+
+using nemochonk::gdp_wave_plan;
+
+int main() {
+  test_paged_checkpoint_slots();
+  test_mmpg_mode();
+  test_queue();
+  test_shortlist();
+  test_paged_spec();
+  test_q4a_metadata();
+  auto defaults = gdp_wave_plan(nullptr, nullptr);
+  assert(defaults && defaults->rows == 1 && defaults->sgs == 4);
+  assert(defaults->groups() == 16 && defaults->threads() == 128);
+
+  for (unsigned rows = 0; rows <= 8; ++rows) {
+    for (unsigned sgs = 0; sgs <= 64; ++sgs) {
+      auto plan = gdp_wave_plan(std::to_string(rows).c_str(), std::to_string(sgs).c_str());
+      bool valid = (rows == 1 || rows == 2 || rows == 4) &&
+                   std::has_single_bit(sgs) && sgs <= 32 && rows * sgs <= 64;
+      assert(bool(plan) == valid);
+      if (!plan) continue;
+      assert(plan->threads() == 32 * sgs);
+      unsigned writes[64] = {};
+      for (unsigned y = 0; y < plan->groups(); ++y)
+        for (unsigned sg = 0; sg < plan->sgs; ++sg)
+          for (unsigned j = 0; j < plan->rows; ++j) {
+            unsigned row = (y * plan->sgs + sg) * plan->rows + j;
+            assert(row < 64);
+            ++writes[row];
+          }
+      for (auto count : writes) assert(count == 1);
+    }
+  }
+  for (auto invalid : {"", "-1", "2x", "3", "4294967295", "4294967297"}) {
+    assert(!gdp_wave_plan(invalid, nullptr));
+    assert(!gdp_wave_plan(nullptr, invalid));
+  }
+}

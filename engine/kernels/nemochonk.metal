@@ -681,7 +681,7 @@ kernel void nc_moe_router_top10_plan(device const float* logits [[buffer(0)]],
     atomic_fetch_or_explicit(&rows[expert], 1u << m, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint mask = atomic_load_explicit(&rows[tid], memory_order_relaxed);
-  const uint tr = a.tile_rows;
+  const uint tr = nc_mx4_tile_rows(a.M);
   const uint count = popcount(mask), tiles = (count + tr - 1) / tr;
   // Each field totals at most 16 * 10, so no carries between bytes.
   const uint packed = (tiles << 16) | (count << 8) | uint(count != 0);

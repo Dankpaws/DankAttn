@@ -1,3 +1,4 @@
+#ifndef NC_SERVE_LOGIC_TEST
 #ifdef __OBJC__
 Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy);
 #endif
@@ -26,8 +27,9 @@ struct Decoder {
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
   uint32_t verify_passes = 0, verified_tokens = 0;
 
-  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode),
-      lookup_only(spec && nc_opt_in("DANKATTN_NC_LOOKUP_ONLY")) {
+  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {},
+          bool target_only = false) : m(model), speculate(spec), greedy(greedy_mode),
+      lookup_only(target_only || (spec && nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"))) {
     if (lookup_only) {
       speculate = false;
       if (const char* s = std::getenv("DANKATTN_NC_LOOKUP_SPAN")) {
@@ -251,3 +253,34 @@ struct Decoder {
     return stop;
   }
 };
+#endif
+
+// Paged scheduling helpers shared with the CPU regression tests.
+// Call both queue helpers under the inbox lock. Send terminal packets after unlocking.
+static bool queued_cancelled(const auto& queue) {
+  return std::any_of(queue.begin(), queue.end(), [](const auto& q) { return q->cancel.load(); });
+}
+
+static void take_cancelled(auto& queue, auto& cancelled) {
+  std::erase_if(queue, [&](const auto& q) {
+    if (!q->cancel) return false;
+    cancelled.push_back(q);
+    return true;
+  });
+}
+
+static void rebuild_shortlist(auto& model, const auto& lanes) {
+  model.shortlist_reset();
+  for (const auto& lane : lanes)
+    if (lane.occupied) model.shortlist_add(lane.dec->history);
+}
+
+enum class PagedSpec { Off, Lookup, Mtp };
+
+static PagedSpec paged_spec(bool requested, bool constrained, bool lookup_only,
+                            uint32_t lane, uint32_t draft_lanes, bool batch, bool busy) {
+  if (!requested || constrained) return PagedSpec::Off;
+  if (lookup_only || !draft_lanes) return lane == 0 ? PagedSpec::Lookup : PagedSpec::Off;
+  if (lane >= draft_lanes || (!batch && (busy || lane != 0))) return PagedSpec::Off;
+  return PagedSpec::Mtp;
+}

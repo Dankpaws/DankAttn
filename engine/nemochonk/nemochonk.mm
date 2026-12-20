@@ -1,3 +1,51 @@
+#include "config.h"
+#include <optional>
+#include <cmath>
+
+namespace nemochonk {
+static size_t paged_checkpoint_slots(bool resume, int requested, uint64_t available, size_t bytes) {
+  if (!resume || requested == 0 || available < bytes) return 0;
+  // Spend up to one fifth of free memory, retaining one slot when it fits.
+  const size_t target = std::clamp(requested, 4, 64);
+  return std::min(target, std::max<size_t>(1, available / 5 / bytes));
+}
+
+enum class MmpgMode { Base, Deep, Innov };
+
+static MmpgMode mmpg_mode(const char* innov, const char* deep) {
+  const bool use_innov = innov && std::string_view(innov) == "1";
+  if (deep ? std::atoi(deep) != 0 : !use_innov) return MmpgMode::Deep;
+  return use_innov ? MmpgMode::Innov : MmpgMode::Base;
+}
+
+static bool q4a_metadata_fits(float minimum, float step) {
+  auto fits = [](float x) { return std::isfinite(x) && std::abs(x) <= 65504.0f; };
+  return fits(minimum) && fits(step);
+}
+
+struct GdpWavePlan {
+  uint32_t rows, sgs;
+  uint32_t groups() const { return DV / (rows * sgs); }
+  uint32_t threads() const { return 32 * sgs; }
+};
+
+static std::optional<GdpWavePlan> gdp_wave_plan(const char* rows_env, const char* sgs_env) {
+  auto parse = [](const char* value, uint32_t fallback) {
+    if (!value) return fallback;
+    const char* end = value + std::string_view(value).size();
+    uint32_t n = 0;
+    auto result = std::from_chars(value, end, n);
+    return result.ec == std::errc{} && result.ptr == end ? n : 0u;
+  };
+  const uint32_t rows = parse(rows_env, 1), sgs = parse(sgs_env, 4);
+  // Bound both factors before multiplication or division. Metal caps groups at 1024 threads.
+  if ((rows != 1 && rows != 2 && rows != 4) || !sgs || sgs > 1024 / 32 ||
+      DV % (rows * sgs) != 0) return std::nullopt;
+  return GdpWavePlan{rows, sgs};
+}
+} // namespace nemochonk
+
+#ifndef NC_GDP_PLAN_TEST
 #include "mx_pf_i8.h"
 #define DANKATTN_MTL4_IMPL
 #include "nemochonk.h"
@@ -12,7 +60,6 @@
 #include "../mm_args.h"
 #include <bit>
 #include <cerrno>
-#include <cmath>
 #include <cstddef>
 #include <unordered_map>
 
@@ -359,9 +406,13 @@ struct Model::Impl {
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
   uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
-  const bool gdp_wave = dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,true);
-  const uint32_t gdp_wave_rows = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_ROWS",nullptr,1) : 4;
-  const uint32_t gdp_wave_sgs = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_SGS",nullptr,4) : 4;
+  const std::optional<GdpWavePlan> gdp_wave = []() -> std::optional<GdpWavePlan> {
+    if (!dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,true)) return std::nullopt;
+    auto plan = gdp_wave_plan(std::getenv("DANKATTN_NC_GDP_ROWS"), std::getenv("DANKATTN_NC_GDP_SGS"));
+    if (!plan) mtl::die("DANKATTN_NC_GDP_ROWS must be 1, 2 or 4 and DANKATTN_NC_GDP_SGS must be "
+                        "1..32 with ROWS * SGS dividing 64 exactly");
+    return plan;
+  }();
   bool batch_draft_head = false;
   bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,true);
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
@@ -497,6 +548,7 @@ struct Model::Impl {
   const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,1) == 1;
   const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,1) == 1;
   const bool gdp_q4a = dankattn::env_u_alias("DANKATTN_NC_GDP_Q4A",nullptr,0) == 1;
+  bool use_q4a = false;
   struct Q4aEntry { Raw data, meta; };
   std::map<string, Q4aEntry> q4a_weights;
   const bool quant_solo = dankattn::env_u_alias("DANKATTN_NC_QUANT_SOLO",nullptr,1) == 1;
@@ -532,6 +584,13 @@ struct Model::Impl {
           {x,tmp("codes",max_elems),tmp("scales",max_elems/16),f},NcQuantArgs{k,1u},4,order);
     else run(nc_frag,grid((k/32+3)/4,M),128,{x,f},k,2);
     return f;
+  }
+  Raw quant_w8_pf(Buffer x, uint32_t k) {
+    static_assert(PFM % 16 == 0 && LATENT <= D && O_GATE <= D && D + D/64*4 <= QKV*4);
+    auto q = tmp("mixed",PFM*QKV*4);
+    Raw xs{q,size_t(PFM)*k,size_t(PFM)*(k/64)*4};
+    run(nc_w8_pf_quant,grid(k/64,(M+15)/16),32,{x,q,xs},std::array<uint32_t,2>{M,k},3);
+    return xs;
   }
   Raw quant_mx_pf(Buffer x, uint32_t k) {
     static_assert(DENSE_H + DENSE_H/64*4 <= QKV*4);
@@ -647,7 +706,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       mtl::die("invalid W8 GDP layout");
     // Only these two consumers accept compact BF16 rows.
     if (packed && !fp32 && n != QKV && n != O_GATE) mtl::die("unexpected W8 prefill output");
-    if (!packed && gdp_q4a) {
+    if (!packed && use_q4a) {
       if (auto it = q4a_weights.find(name); it != q4a_weights.end()) {
         const bool use_1row = M == 1 && w8_1row_sm && n <= 3072;
         const auto qk = M == 1 ? (use_1row ? nc_q4a_mm_1row : nc_q4a_mm_pair) : nc_q4a_verify;
@@ -681,12 +740,9 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     const bool i8 = packed && w8_i8 && ((k == D && (n == QKV || n == O_GATE || n == LATENT)) ||
                                         (n == D && (k == O_GATE || k == LATENT)));
     if (i8) {
-      static_assert(PFM % 16 == 0 && LATENT <= D && O_GATE <= D && D + D/64*4 <= QKV*4);
-      auto q = tmp("mixed",PFM*QKV*4);
-      Raw xs{q,size_t(PFM)*k,size_t(PFM)*(k/64)*4};
-      run(nc_w8_pf_quant,grid(k/64,(M+15)/16),32,{input,q,xs},std::array<uint32_t,2>{M,k},3);
+      Raw xs = prepared.b ? prepared : quant_w8_pf(input,k);
       run(fp32 ? nc_pf_i8_float : nc_w8_pf_i8,grid(n/32,(M+127)/128),256,{xs.b,w.data,w.scales,y,xs},
-          NcBf16Args{n,k,M,uint32_t(fp32)},5);
+          NcBf16Args{n,k,M,uint32_t(fp32)},5,prepared.b ? order : Joined);
       return;
     }
     run(kernel,groups,packed ? 256 : 128,
@@ -760,19 +816,19 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   const bool fused = grouped && !down && M > MAXM && fuse_w1;
   if (dense_epi) pkey += "_dense_relu2";
   if (fused) pkey += "_relu2_mxfp8";
-  const char* innov = grouped && M > MAXM && bits == 41 ? getenv("DANKATTN_NC_MMPG_INNOV") : nullptr;
-  const bool mmpg_innov = innov && innov[0] == '1' && innov[1] == '\0';
-  const bool mmpg_deep = grouped && M > MAXM && bits == 41 && dankattn::env_b_alias("DANKATTN_NC_MMPG_DEEP",nullptr,true);
-  if (mmpg_deep) pkey += "_deep";
-  else if (mmpg_innov) pkey += "_innov";
+  const auto mode = grouped && M > MAXM
+      ? mmpg_mode(std::getenv("DANKATTN_NC_MMPG_INNOV"), std::getenv("DANKATTN_NC_MMPG_DEEP"))
+      : MmpgMode::Base;
+  if (mode == MmpgMode::Deep) pkey += "_deep";
+  else if (mode == MmpgMode::Innov) pkey += "_innov";
   auto& p = prefill_pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
     if (grouped) {
       defs.insert({{"GROUPED","1"},{"MMP_CH",std::to_string(ch)},{"MMP_NF","4"},{"MMP_FAST","1"}});
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
-      if (mmpg_deep) defs.emplace("NC_MMPG_DEEP","1");
-      else if (mmpg_innov) defs.emplace("NC_MMPG_INNOV","1");
+      if (mode == MmpgMode::Deep) defs.emplace("NC_MMPG_DEEP","1");
+      else if (mode == MmpgMode::Innov) defs.emplace("NC_MMPG_INNOV","1");
       if (fused) defs.emplace("NC_RELU2_MXFP8_EPI","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     if (dense_epi) defs.emplace("NC_RELU2_MXFP8_EPI","1");
@@ -851,10 +907,10 @@ void Model::Impl::route_plan(const string& p, Order order) {
   if (M == 1) {
     run(nc_moe_router_top10_single,grid(1),32,{logits,bias,prob,tmp("slots")},0u,-1,order);
   } else {
-    const uint32_t tr = (M == 5 || M == 6) ? M : 4u;
+    // Small-batch planning and both projections share nc_mx4_tile_rows in Metal.
     run(nc_moe_router_top10_plan,grid(1),512,
         {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
-        NcPlanArgs{M,TOP_K,EXPERTS,tr,EXPERT_H/32,LATENT/32},10,order);
+        NcPlanArgs{M,TOP_K,EXPERTS,0,EXPERT_H/32,LATENT/32},10,order);
   }
 }
 
@@ -971,10 +1027,14 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
   auto gate=tmp("gate"), decay=tmp("decay"), beta_l=tmp("beta_l");
   auto g=tmp("g"), beta=tmp("beta"), f=tmp("ogate");
   const bool use_mmp = M > MAXM;
-  mm(p+"wqkv",gdp_bits,QKV,D,mix_in,qkv,prepacked,false,order);
+  // Both projections read the same INT8 rows in mixed. Join the quantizer
+  // before the first read and both readers before convolution reuses mixed.
+  Raw mix_i8;
+  if (use_mmp && gdp_bits == pack::W8 && w8_i8) mix_i8=quant_w8_pf(mix_in,D);
+  mm(p+"wqkv",gdp_bits,QKV,D,mix_in,qkv,prepacked,false,mix_i8.b ? Joined : order,false,mix_i8);
   const bool parallel_pf = overlap_enabled && use_mmp && packed && !rec.prof;
   mm(p+"wo_gate",gdp_bits,O_GATE,D,mix_in,gate,prepacked,false,
-     parallel_pf ? Independent : order);
+     parallel_pf ? Independent : order,false,mix_i8);
   auto projection = [&](const char* name, uint32_t n) {
     auto& w = weight(p+name,n*D,16);
     if (w.n != n || w.k != D || w.experts != 1) mtl::die("wrong GDP projection shape");
@@ -1018,7 +1078,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
           {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
            raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},conv_args,9);
       const bool wave = use_mmp && gdp_wave;
-      run(wave ? nc_gdp_wave : nc_gdp_prefill_chunk,grid(GDP_HEADS,wave ? (64/(gdp_wave_rows*gdp_wave_sgs)) : 8),wave ? gdp_wave_sgs*32 : 128,
+      run(wave ? nc_gdp_wave : nc_gdp_prefill_chunk,grid(GDP_HEADS,wave ? gdp_wave->groups() : 8),wave ? gdp_wave->threads() : 128,
           {mixed,g,slot.state,o},a,4);
     } else {
       if (use_mmp && (compact || read_base == write_base)) {
@@ -1913,7 +1973,11 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   if (prime && standalone_count!=expected.size()) mtl::die("incomplete standalone W8 GDP");
   if (!shard) mtl::die("missing trunk");
   if (enable_gdp && !seen_gdp) mtl::die("missing GDP overlay");
-  if (gdp_q4a && gdp_bits == pack::W8) {
+  use_q4a = gdp_q4a && gdp_bits == pack::W8;
+  if (gdp_q4a && !use_q4a)
+    fprintf(stderr, "nemochonk ignoring DANKATTN_NC_GDP_Q4A=1 (requires W8 GDP)\n");
+  if (use_q4a) {
+    const size_t original_files = files.size();
     size_t total_q4a = 0;
     for (const auto& [key, w] : weights) {
       if (key.find(".gdp.wqkv") == string::npos &&
@@ -1930,7 +1994,7 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
       const auto* src = reinterpret_cast<const int8_t*>(static_cast<const uint8_t*>(w.data.b.contents) + w.data.off);
       const auto* scs = reinterpret_cast<const _Float16*>(static_cast<const uint8_t*>(w.scales.b.contents) + w.scales.off);
       const uint32_t groups = w.k / 64;
-      for (uint32_t r = 0; r < w.n; ++r) {
+      for (uint32_t r = 0; use_q4a && r < w.n; ++r) {
         const size_t roff = size_t(r) * w.k;
         const size_t goff = size_t(r) * groups;
         for (uint32_t g = 0; g < groups; ++g) {
@@ -1943,7 +2007,15 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
           }
           const float lo = float(imin) * wsc;
           const float hi = float(imax) * wsc;
-          const _Float16 hsc = static_cast<_Float16>((hi - lo) / 15.0f);
+          const float step = (hi - lo) / 15.0f;
+          if (!q4a_metadata_fits(lo, step)) {
+            fprintf(stderr, "nemochonk GDP Q4A disabled: %s row %u group %u min=%g step=%g "
+                            "outside finite FP16 range, falling back to W8\n",
+                    key.c_str(), r, g, lo, step);
+            use_q4a = false;
+            break;
+          }
+          const _Float16 hsc = static_cast<_Float16>(step);
           const _Float16 hzp = static_cast<_Float16>(lo);
           const float fsc = float(hsc), fzp = float(hzp);
           const float inv = fsc > 0.0f ? (1.0f / fsc) : 0.0f;
@@ -1957,14 +2029,21 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
           }
         }
       }
+      if (!use_q4a) break;
       files.push_back(qb);
       files.push_back(mb);
       q4a_weights.emplace(key, Q4aEntry{Raw{qb, 0, qbytes}, Raw{mb, 0, mbytes}});
       total_q4a += qbytes + mbytes;
     }
-    bytes += total_q4a;
-    fprintf(stderr, "nemochonk GDP Q4A g64 enabled (%zu tensors, %.2f MiB)\n",
-            q4a_weights.size(), total_q4a / (1024.0 * 1024.0));
+    if (!use_q4a) {
+      // Drop every converted tensor. The original W8 mappings remain intact.
+      q4a_weights.clear();
+      files.resize(original_files);
+    } else {
+      bytes += total_q4a;
+      fprintf(stderr, "nemochonk GDP Q4A g64 enabled (%zu tensors, %.2f MiB)\n",
+              q4a_weights.size(), total_q4a / (1024.0 * 1024.0));
+    }
   }
   vision=nc_vision_load(m.C,dir);
 }
@@ -2135,17 +2214,12 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     // Allocate a shared Radix checkpoint pool (each slot holds GDP state + hidden + logits).
     // With per-lineage ancestor deduplication, each active session uses <=2 slots (prompt + assistant);
     // 32 slots leaves ample headroom for shared prefixes and branches across 8 lanes.
-    const size_t req_ckpts = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_CKPT_SLOTS",nullptr,32),4,64));
     const size_t ckpt_bytes = snapshot + (1u << 20); // ~32.4 MiB per checkpoint
-    const size_t ckpt_budget = total < budget ? (budget - total) / 5 : 0;
-    while (ckpt_slots < req_ckpts && (ckpt_slots + 1) * ckpt_bytes <= ckpt_budget && total + ckpt_bytes <= budget) {
-      total += ckpt_bytes;
-      ++ckpt_slots;
-    }
-    if (!ckpt_slots && total + ckpt_bytes <= budget) {
-      total += ckpt_bytes;
-      ckpt_slots = 1;
-    }
+    ckpt_slots = paged_checkpoint_slots(
+        dankattn::env_b_alias("DANKATTN_NC_RESUME",nullptr,true),
+        dankattn::env_i_alias("DANKATTN_NC_CKPT_SLOTS",nullptr,32),
+        total < budget ? budget - total : 0, ckpt_bytes);
+    total += ckpt_slots * ckpt_bytes;
     // Size the unified physical KV page pool from remaining wired headroom (up to target pool tokens).
     const uint32_t default_pool = m.cap >= 65536u ? 2097152u : (m.cap * num_lanes);
     const uint32_t target_tokens = uint32_t(std::clamp(
@@ -2215,12 +2289,13 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";
     if (w8_pf_pipe) core+="\n#define NC_W8_PF_PIPE 1\n";
     core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
-    if (gdp_q4a) core+="\n"+mtl::slurp(root+"nemochonk_gdp_q4a.metal");
+    if (use_q4a) core+="\n"+mtl::slurp(root+"nemochonk_gdp_q4a.metal");
   }
   if (combine_stripe || quant_solo) core+="\n"+mtl::slurp(root+"nemochonk_solo.metal");
   gdp_src=mtl::slurp(root+(gdp_wave ? "nemochonk_gdp_wave.metal" : "nemochonk_gdp.metal"));
-  if (gdp_wave && (gdp_wave_rows==1 || gdp_wave_rows==2)) gdp_src.insert(0, "#define NC_GDP_WAVE_ROWS " + std::to_string(gdp_wave_rows) + "\n");
-  if (gdp_wave && gdp_wave_sgs!=4) gdp_src.insert(0, "#define NC_GDP_WAVE_SGS " + std::to_string(gdp_wave_sgs) + "\n");
+  if (gdp_wave)
+    gdp_src.insert(0, "#define NC_GDP_WAVE_ROWS " + std::to_string(gdp_wave->rows) +
+                      "\n#define NC_GDP_WAVE_SGS " + std::to_string(gdp_wave->sgs) + "\n");
   dsa_src=mtl::slurp(root+"nemochonk_dsa.metal");
   mm_src=mtl::slurp(root+"mm2.metal");
   for (size_t i=0;i<pso_count;++i) {
@@ -2238,12 +2313,15 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (i==nc_pf_i8_float && !use_w8_i8 && !cache_i8) continue;
     if (i==nc_pf_i8_relu && !(cache_i8 && mx_i8 && fuse_dense)) continue;
     if (fn.starts_with("nc_w8_batch_") && !batch_draft_head) continue;
-    if (fn.starts_with("nc_q4a_") && !gdp_q4a) continue;
+    if (fn.starts_with("nc_q4a_") && !use_q4a) continue;
     if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
     if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair) continue;
     bool dsa = fn.starts_with("nc_dsa") || fn.starts_with("nc_kv") ||
                fn.starts_with("nc_idx") || fn == "nc_layernorm_f32";
     psos[i] = m.C.pipe(dsa ? dsa_src : fn.starts_with("nc_gdp") ? gdp_src : core,names[i]);
+    if (i == nc_gdp_wave && (psos[i].threadExecutionWidth != 32 ||
+                             gdp_wave->threads() > psos[i].maxTotalThreadsPerThreadgroup))
+      mtl::die("DANKATTN_NC_GDP_SGS exceeds the GDP wave pipeline limit or SIMD width is not 32");
   }
   // mtl::Ctx::pipe uses MTLMathModeSafe + MTLMathFloatingPointFunctionsPrecise.
   // Ctx::heap creates shared placement storage with MTLHazardTrackingModeTracked.
@@ -2270,7 +2348,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     shortlist_ids=m.C.buf(shortlist_bytes);
     auto* ids=static_cast<uint32_t*>(shortlist_ids.contents);
     for (uint32_t i=0;i<shortlist_prefix;++i) ids[i]=i;
-    // Paged lanes share this list and skip the per-request shortlist reset.
+    // Paged lanes rebuild the shared list when a lane retires.
     shortlist_count = shortlist_prefix;
     shortlist_seen.resize((VOCAB-shortlist_prefix+7)/8);
   }
@@ -2434,7 +2512,9 @@ void Model::save_assistant(Rows ids, uint32_t pending, bool spec) {
   p.ids.assign(ids.begin(),ids.end());
 }
 
-size_t Model::prompt_slots() const { return impl->prompts.size(); }
+size_t Model::prompt_slots() const {
+  return impl->paged_mode ? impl->ckpts.size() : impl->prompts.size();
+}
 
 void Model::shortlist_reset() {
   auto& p=*impl;
@@ -2885,6 +2965,7 @@ void Model::clear_lane_hidden(uint32_t lane) {
 }
 
 uint32_t Model::spec_lane_limit() const {
+  // This bounds draft KV only. Solo suffix verification uses the target alone.
   return has_mtp ? impl->spec_lanes : 0u;
 }
 
@@ -3329,3 +3410,4 @@ string Model::images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
   return {};
 }
 } // namespace nemochonk
+#endif // NC_GDP_PLAN_TEST
