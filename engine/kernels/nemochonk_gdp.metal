@@ -161,10 +161,31 @@ kernel void nc_gdp_conv_silu_gates(device const float4* raw [[buffer(0)]],
                                    device const float* dt_bias [[buffer(7)]],
                                    device float* g [[buffer(8)]],
                                    device float* beta [[buffer(9)]],
-                                   constant NcGdpArgs& a [[buffer(10)]],
+                                   device const float4* input [[buffer(10)]],
+                                   constant NcGdpArgs& a [[buffer(11)]],
                                    uint block [[threadgroup_position_in_grid]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
   if (block >= NC_C4 / 32) {
+    if (a.M == 1) {
+      // One SIMD group per gate. Match nc_bf16_tile in logical lane order,
+      // including its BF16 rounding before the gate nonlinearity.
+      const uint row = block - NC_C4 / 32;
+      const uint n = row < 24 ? row : row - 24;
+      device const bfloat4* w = (device const bfloat4*)(row < 24 ? decay : beta_logits);
+      float4 acc = {};
+#pragma clang loop unroll(full)
+      for (uint q = lane; q < 768; q += 32)
+        acc = fma(input[q], float4(w[n * 768 + q]), acc);
+      float v = (acc.x + acc.y) + (acc.z + acc.w);
+#pragma clang loop unroll(full)
+      for (ushort mask = 16; mask; mask >>= 1) v += simd_shuffle_xor(v, mask);
+      if (!lane) {
+        v = float(bfloat(v));
+        if (row < 24) g[n] = -exp(a_log[n]) * nc_softplus(v + dt_bias[n]);
+        else beta[n] = sigm(v);
+      }
+      return;
+    }
     if (lane < 24) {
       const uint i = (block - NC_C4 / 32) * 24 + lane;
       g[i] = -exp(a_log[lane]) * nc_softplus(decay[i] + dt_bias[lane]);

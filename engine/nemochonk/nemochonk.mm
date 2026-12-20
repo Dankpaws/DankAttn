@@ -904,25 +904,28 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
   const bool parallel_pf = overlap_enabled && use_mmp && packed && !rec.prof;
   mm(p+"wo_gate",gdp_bits,O_GATE,D,mix_in,gate,prepacked,false,
      parallel_pf ? Independent : order);
+  auto projection = [&](const char* name, uint32_t n) {
+    auto& w = weight(p+name,n*D,16);
+    if (w.n != n || w.k != D || w.experts != 1) mtl::die("wrong GDP projection shape");
+    return w.data;
+  };
+  const bool fused = !pf && M == 1;
   if (use_mmp && packed) {
     static_assert(GDP_HEADS == 24 && K_HH == 3 && D == 3072);
-    auto projection = [&](const char* name, uint32_t n) {
-      auto& w = weight(p+name,n*D,16);
-      if (w.n != n || w.k != D || w.experts != 1) mtl::die("wrong GDP projection shape");
-      return w.data;
-    };
     run(nc_raw_gdp_pf,grid(3,(M+63)/64),128,
         {packed,projection("w_decay",24),projection("w_beta",72),decay,beta_l},M,5,parallel_pf ? Independent : Joined);
-  } else {
+  } else if (!fused) {
     mm(p+"w_decay",16,GDP_HEADS,D,x,decay,false,false,order);
     mm(p+"w_beta",16,GDP_HEADS*K_HH,D,x,beta_l,false,false,order);
   }
   NcGdpArgs a{M,read_base+cache,m.pos,write_base+cache,prefixes ? ng : 0u};
   if (!pf && !use_mmp) {
     static_assert(MAXM == NC_GDP_MAXM && DK == 128 && DV == 64 && K_HH == 3 && GDP_HEADS == 24);
-    run(nc_gdp_conv_silu_gates,grid(QKV/128+M),32,
-        {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
-         raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g,beta},a,10);
+    run(nc_gdp_conv_silu_gates,grid(QKV/128+(fused ? 96 : M)),32,
+        {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,
+         fused ? Arg(projection("w_decay",GDP_HEADS)) : Arg(decay),
+         fused ? Arg(projection("w_beta",GDP_HEADS*K_HH)) : Arg(beta_l),
+         raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g,beta,x},a,11);
     if (overlap) {
       route_plan(route,Independent);
       input=frag(latent,LATENT,true,1,Independent);

@@ -135,7 +135,8 @@ struct NcPlanArgs {
 
 // One contiguous sequence per dispatch. Zero both histories on slot reset.
 // nc_gdp_conv_silu_gates(raw, conv:bf16, ring, mixed, decay, beta_logits,
-//   A_log, dt_bias, g, beta, args)  16896/128 + M groups of 32.
+//   A_log, dt_bias, g, beta, input, args)  16896/128 + M groups of 32.
+//   For M=1 pass BF16 decay/beta weights instead of logits and launch 96 gate groups.
 // nc_gdp_decode_step_ogate(mixed, g, beta, state, gate, norm:bf16, out, args)
 //   24 groups of 1024. M <= NC_GDP_MAXM, out[M,1536] rounded to BF16 in FP32.
 // nc_gdp_conv_silu(raw, conv:bf16, ring[slots,3,16896], mixed, args)
