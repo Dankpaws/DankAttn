@@ -111,6 +111,7 @@ static PrefixCache& pcache() { static PrefixCache p; return p; }
 static hy4spec::Spec& spec_state() { static hy4spec::Spec s; return s; }
 
 struct Active {
+  hy4spec::Prop proposal;
   ReqP q;
   int slot = -1;
   std::chrono::steady_clock::time_point t0;
@@ -346,7 +347,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
 }
 
 // Bit-exact step for a request with constrained decoding (OPMK/OPFF), logprobs, or penalties (flags & (64|128|256)):
-// uses DFly2 + context-lookup speculation with overlapped SPEC_PROBE/OPSM when a.spec is on, else 1-row.
+// uses DFly2 + context-lookup speculation with resumable SPEC_PROBE/OPSM when a.spec is on, else 1-row.
 // Caller has already emitted anchor a.b (and flushed stdout). Returns true if the request finished.
 static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Active& a) {
   m.use_slot(a.slot);
@@ -356,26 +357,38 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
   const uint32_t cmax = std::min(sp.emax, room);
   auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
+  bool fed = false;
   auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
     a.b = feed(m, ftoks, a.sx, a.ss, nullptr, &a.q->cancel);
+    fed = true;
     return size_t(a.sx) * size_t(m.lm_head.N) * 4u;
   };
 
-  if (a.q->forced_token() != UINT32_MAX || !a.spec || !m.slots_[a.slot].has_df_src || cmax == 0u || m.pos + sp.max_rows(m) + 1u >= m.cap) {
-    a.sx = 0;
-    a.b = m.step({tok_in}).back();
+  // A parked row already has its DFly source in the slot. Refresh it
+  // only when this turn actually wrote a new source into shared scratch.
+  const bool resume_row = a.q->control.wait == dankattn::sched::Wait::Row;
+  if (resume_row || a.q->forced_token() != UINT32_MAX || !a.spec || !m.slots_[a.slot].has_df_src ||
+      cmax == 0u || m.pos + sp.max_rows(m) + 1u >= m.cap) {
+    if (!resume_row) {
+      a.sx = 0;
+      a.b = m.step({tok_in}).back();
+    }
     bool stop = !dankattn::sched::sample_or_jump_forward_gpu(
         in, *a.q, gpu_sampler(), m.C, m.logits, 0u, m.vocab, m.default_min_p, m.pos, a.b,
         emit_ff, feed_ff, m.cap, a.length, &m.mtl4);
-    if (!stop) m.save_dfly_src(a.slot, a.sx);
+    if (!stop && (!resume_row || fed)) m.save_dfly_src(a.slot, a.sx);
     return stop;
   }
 
   // 1) Draft from anchor (overlaps with frontend computing OPFF/OPMK_0 for tok_in)
   if (!a.lk_synced) { sp.begin(m); a.lk_synced = true; }
   sp.st = a.st;
-  const hy4spec::Prop pr = sp.propose(m, tok_in, ~0u, ~0u, true, cmax, true, [&](uint32_t t) { return a.is_stop(m, t); });
-  std::vector<uint32_t> drafts = pr.c;
+  auto& pr = a.proposal;
+  if (!a.q->control.parked()) {
+    pr = sp.propose(m, tok_in, ~0u, ~0u, true, cmax, true, [&](uint32_t t) { return a.is_stop(m, t); });
+    a.st = sp.st;
+  }
+  auto& drafts = pr.c;
 
   const auto res = dankattn::serve_loop::run_exact_spec_round(
       in, *a.q, m.vocab, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
@@ -573,9 +586,7 @@ int main(hy4::Model& m) {
       }
 
       // 3) Count ready-to-decode requests
-      std::vector<size_t> dec_idx;
-      for (size_t i = 0; i < active.size(); i++)
-        if (!active[i].prefilling && !active[i].q->cancel.load()) dec_idx.push_back(i);
+      const auto dec_idx = in.decoding_lanes(active);
       if (dec_idx.empty()) continue;
 
       // 4a) Single-request fast path: full DFly2 + context-lookup speculation (identical to single-slot mode)
@@ -587,7 +598,7 @@ int main(hy4::Model& m) {
         const bool need_lg = a.needs_exact();
         bool stop = false;
         if (need_lg) {
-          stop = emit_tok(m, a, a.b);
+          stop = !a.q->control.parked() && emit_tok(m, a, a.b);
           fflush(stdout);
           if (!stop) stop = step_constrained_lane(m, in, a);
         } else if (!a.spec || !m.slots_[a.slot].has_df_src || m.pos + sp.max_rows(m) + 1 >= m.cap) {
@@ -632,7 +643,7 @@ int main(hy4::Model& m) {
       std::vector<bool> done(active.size(), false);
       for (size_t idx : dec_idx) {
         Active& a = active[idx];
-        if (emit_tok(m, a, a.b)) {
+        if (!a.q->control.parked() && emit_tok(m, a, a.b)) {
           done[idx] = true;
         } else if (a.needs_exact()) {
           lg_idx.push_back(idx);

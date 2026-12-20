@@ -1,7 +1,9 @@
 // Shared serving inbox, OPMK mask queue, cancellation, adaptive prefill chunking,
 // masked/logprobs sampling, and request completion helpers for all DankAttn engines.
 #pragma once
+#ifdef __OBJC__
 #include "gpu_sample.h"
+#endif
 #include "loop_guard.h"
 #include "proto.h"
 #include "sample.h"
@@ -25,8 +27,37 @@
 
 namespace dankattn::sched {
 
+// Owned by the serving thread. Row resumes sampling after a completed forward,
+// Anchor resumes a draft after emitting its anchor, Spec resumes after a probe.
+// Keep mask0 at a stable address for PackedMask even when active lanes move.
+enum class Wait { None, Row, Anchor, Spec };
+struct Control {
+  Wait wait = Wait::None;
+  std::chrono::steady_clock::time_point deadline{};
+  std::vector<uint32_t> mask0;
+  std::vector<float> row;
+  uint32_t selected = UINT32_MAX;
+
+  bool parked() const { return wait != Wait::None; }
+  int poll(int status, Wait phase, std::chrono::milliseconds timeout, const char** failure) {
+    if (!status) {
+      const auto now = std::chrono::steady_clock::now();
+      if (!parked()) {
+        wait = phase;
+        deadline = now + timeout;
+      }
+      if (now < deadline) return 0;
+      if (failure) *failure = "timed out waiting for decoding control";
+      status = -1;
+    }
+    wait = Wait::None;
+    return status;
+  }
+};
+
 // Serving state belongs to the consumer, independent of wire cancellation.
 struct Req : proto::Request {
+  mutable Control control;
   mutable const char* failure = nullptr;
   bool input_row_rng = false;
   size_t closing = SIZE_MAX;
@@ -145,8 +176,7 @@ struct Inbox {
     queue.push_front(std::move(q));
   }
 
-  // A missing response must not strand the serving thread indefinitely.
-  // Predicate waits use a single deadline even with unrelated inbox traffic.
+  // Per packet. Unrelated inbox traffic never extends a parked deadline.
   std::chrono::milliseconds control_timeout{5000};
 
   // Block until an OPMK mask or OPFF fast-forward span arrives for `rid`, or until cancelled / EOF.
@@ -199,6 +229,37 @@ struct Inbox {
     return (closed || cancel.load()) ? -1 : 0;
   }
 
+  int try_pop_spec_masks(uint32_t rid, const std::atomic<bool>& cancel,
+                         std::vector<std::vector<uint32_t>>& out) {
+    std::lock_guard<std::mutex> g(mu);
+    if (cancel.load()) return -1;
+    auto it = spec_mask_q.find(rid);
+    if (it == spec_mask_q.end() || it->second.empty()) return closed ? -1 : 0;
+    out = std::move(it->second.front());
+    it->second.pop_front();
+    return 1;
+  }
+
+  // Avoid switching model slots just to poll. Consumption still rechecks
+  // cancellation under mu. A timed-out lane runs once to report its error.
+  bool runnable(const Req& q) {
+    const auto& c = q.control;
+    if (!c.parked() || q.cancel || std::chrono::steady_clock::now() >= c.deadline) return true;
+    std::lock_guard<std::mutex> g(mu);
+    auto ready = [&](const auto& queues) {
+      auto it = queues.find(q.rid);
+      return it != queues.end() && !it->second.empty();
+    };
+    return closed || (c.wait == Wait::Spec ? ready(spec_mask_q) : ready(mask_q));
+  }
+
+  // Only used when all lanes are parked. Bound a missed wakeup or a
+  // queued request that cannot yet get a slot to one scheduler tick.
+  void idle_tick() {
+    std::unique_lock<std::mutex> lock(mu);
+    if (!closed) cv.wait_for(lock, std::chrono::milliseconds(1));
+  }
+
   // Block until an OPSM speculative mask batch arrives for `rid`, or until cancelled / EOF.
   bool pop_spec_masks(uint32_t rid, const std::atomic<bool>& cancel, std::vector<std::vector<uint32_t>>& out,
                       const char** failure = nullptr) {
@@ -217,6 +278,30 @@ struct Inbox {
     out = std::move(it->second.front());
     it->second.pop_front();
     return true;
+  }
+
+  // Prefill has its own scheduling pass. A resumed lane still has work
+  // on the previous anchor, so the caller must skip its usual emission.
+  template<class Active>
+  std::vector<size_t> decoding_lanes(const std::vector<Active>& active) {
+    std::vector<size_t> ready;
+    bool all_parked = !active.empty();
+    for (size_t i = 0; i < active.size(); ++i) {
+      const auto& a = active[i];
+      if (!a.q->control.parked()) all_parked = false;
+      if (!a.prefilling && !a.q->cancel && runnable(*a.q)) ready.push_back(i);
+    }
+    if (ready.empty() && all_parked) idle_tick();
+    return ready;
+  }
+
+  // A synchronous slot keeps its continuation on the stack. Each yield
+  // admits new arrivals and advances the pool by one scheduler turn.
+  template<class Yield>
+  void yield_control(const Req& q, Yield&& advance) {
+    while (!runnable(q)) {
+      if (!advance()) idle_tick();
+    }
   }
 
   // Wait while idle until either EOF or a queued request is ready (and `extra_ready()` is true).
@@ -266,6 +351,7 @@ inline void apply_penalties(const Req& req, const float* src, uint32_t vocab, st
   }
 }
 
+#ifdef __OBJC__
 // Exact single-row sampler shared by both 1-row OPMK/logprobs/penalties and speculative verify rows.
 template <class Request>
 inline uint32_t sample_row_exact(
@@ -314,6 +400,8 @@ inline uint32_t sample_row_exact(
       req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, selected));
 }
 
+#endif
+
 // batch may already contain the emitted anchor. Its row counts against
 // room even though the model position won't move until after publication.
 template<class Request, class Emit>
@@ -343,29 +431,43 @@ inline bool emit_jump(const Request& req, const std::vector<uint32_t>& ids,
   return false;
 }
 
-// Jump-forward + masked/logprobs/penalty sampler: handles any queued OPFF forced-token spans in a single
-// batched forward pass (`feed_ff_fn`) before sampling the next branching token under OPMK/logprobs/penalties.
-// `emit_fn(tok)` returns true if the request should stop (EOS/stop/max_new/cap/cancel).
-// `feed_ff_fn(toks)` feeds `toks` into the model and returns the byte offset of the final row in `logits_buf`.
-// Returns false if the request ended or was cancelled during jump-forward / waiting for a mask.
-template <typename EmitFn, typename FeedFfFn>
-inline bool sample_or_jump_forward_gpu(
-    Inbox& inbox, const Req& req, GpuSampler& gs, mtl::Ctx& C,
-    id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
-    float default_min_p, uint32_t& pos_ref, uint32_t& out_tok,
-    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, uint32_t cap, bool& length,
-    Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
+// A true result keeps the lane alive. Only publish out_tok when !parked().
+// On a miss copy the current row once, including after an OPFF feed. Restore
+// into row zero only on resume, outside any joint forward's consumption loop.
+template <class EmitFn, class FeedFfFn, class SampleFn>
+inline bool sample_or_jump(
+    Inbox& inbox, const Req& req, float* logits, size_t logits_byte_off, uint32_t vocab,
+    uint32_t& pos_ref, uint32_t& out_tok, EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn,
+    uint32_t cap, bool& length, uint32_t selected, SampleFn&& sample) {
+  auto& c = req.control;
   const bool constrained = (req.flags & 64u) != 0u;
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
-  std::vector<uint32_t> ctrl_ids;
+  auto& ctrl_ids = c.mask0;
   for (;;) {
-    if (req.cancel) return false;
+    if (req.cancel) { c.wait = Wait::None; return false; }
     if (pos_ref >= cap) { length = true; return false; }
     if (constrained) {
       bool is_ff = false;
-      if (!inbox.pop_checked_ctrl(req, vocab, is_ff, ctrl_ids)) return false;
+      const int status = c.poll(inbox.try_pop_ctrl(req.rid, req.cancel, is_ff, ctrl_ids),
+                                Wait::Row, inbox.control_timeout, &req.failure);
+      if (status < 0) return false;
+      if (!status) {
+        if (c.row.empty()) {
+          const float* src = logits + logits_byte_off / sizeof(float);
+          c.row.assign(src, src + vocab);
+          c.selected = selected;
+        }
+        return true;
+      }
+      if (!c.row.empty()) {
+        selected = c.selected;
+        logits_byte_off = 0;
+        std::memcpy(logits, c.row.data(), size_t(vocab) * sizeof(float));
+        c.row.clear();
+      }
       if (is_ff) {
+        if (!req.accept_jump(ctrl_ids, vocab)) return false;
         if (ctrl_ids.empty()) continue;
         std::vector<uint32_t> fed;
         if (!emit_jump(req, ctrl_ids, fed, cap - pos_ref, &length, emit_fn)) return false;
@@ -377,15 +479,30 @@ inline bool sample_or_jump_forward_gpu(
     float lp_val = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
     if (req.forced_token() != UINT32_MAX) selected = req.forced_token();
-    out_tok = sample_row_exact(
-        req, gs, C, logits_buf, logits_byte_off, vocab,
-        constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops, mtl4, selected);
+    out_tok = sample(logits_byte_off, constrained ? &ctrl_ids : nullptr, lp_val, tops, selected);
     if (out_tok == UINT32_MAX) return false;
     if (has_pen) req.seen_counts[out_tok]++;
     if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
     return true;
   }
 }
+
+#ifdef __OBJC__
+template <typename EmitFn, typename FeedFfFn>
+inline bool sample_or_jump_forward_gpu(
+    Inbox& inbox, const Req& req, GpuSampler& gs, mtl::Ctx& C,
+    id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
+    float default_min_p, uint32_t& pos_ref, uint32_t& out_tok,
+    EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, uint32_t cap, bool& length,
+    Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
+  return sample_or_jump(inbox, req, static_cast<float*>(logits_buf.contents), logits_byte_off, vocab,
+                        pos_ref, out_tok, emit_fn, feed_ff_fn, cap, length, selected,
+      [&](size_t off, const auto* ids, float& lp, auto& tops, uint32_t choice) {
+        return sample_row_exact(req, gs, C, logits_buf, off, vocab, ids, default_min_p,
+                                pos_ref, lp, tops, mtl4, choice);
+      });
+}
+#endif
 
 inline void finish_request(
     Inbox& inbox, const Req& req, uint32_t reused, uint32_t n_gen,

@@ -145,6 +145,8 @@ struct InkLookup {
 };
 
 struct Active {
+  std::vector<uint32_t> drafts;
+  ink2::LookupProp proposal;
   ReqP q;
   int lane = -1;
   std::chrono::steady_clock::time_point t0;
@@ -1022,23 +1024,21 @@ int main(ink2::Model& m) {
         break;
       }
 
-      std::vector<size_t> dec;
-      for (size_t i = 0; i < active.size(); i++)
-        if (!active[i].prefilling && !active[i].q->cancel.load()) dec.push_back(i);
+      const auto dec = in.decoding_lanes(active);
       if (dec.empty()) continue;
 
       // 3) Emit every decoding lane's pending token; lanes that stop on it leave the round
       std::vector<bool> done(active.size(), false);
       std::vector<size_t> step_idx, lg_idx;
       for (size_t i : dec) {
-        if (emit_tok(m, active[i], active[i].b)) done[i] = true;
+        if (!active[i].q->control.parked() && emit_tok(m, active[i], active[i].b)) done[i] = true;
         else if (active[i].q->exact_lane() || active[i].thinking) lg_idx.push_back(i);
         else step_idx.push_back(i);
       }
       fflush(stdout);
 
       // 3b) Constrained-decoding (OPMK/OPFF), logprobs, or penalty lanes:
-      //     bit-exact speculative verify (overlapped SPEC_PROBE/OPSM) when a.spec is on, else 1-row.
+      //     bit-exact speculative verify (resumable SPEC_PROBE/OPSM) when a.spec is on, else 1-row.
       for (size_t idx : lg_idx) {
         Active& a = active[idx];
         m.use_lane(a.lane);
@@ -1053,12 +1053,15 @@ int main(ink2::Model& m) {
           return off;
         };
 
-        if (a.q->forced_token() != UINT32_MAX || !a.spec || cmax == 0u) {
-          a.b = m.step({tok_in}).back();
-          if (m.has_mtp) m.mtp_commit(1u);
-          lane_hist()[a.lane].push_back(tok_in);
-          a.rounds++;
-          a.accepted++;
+        const bool resume_row = a.q->control.wait == dankattn::sched::Wait::Row;
+        if (resume_row || a.q->forced_token() != UINT32_MAX || !a.spec || cmax == 0u) {
+          if (!resume_row) {
+            a.b = m.step({tok_in}).back();
+            if (m.has_mtp) m.mtp_commit(1u);
+            lane_hist()[a.lane].push_back(tok_in);
+            a.rounds++;
+            a.accepted++;
+          }
           if (!dankattn::sched::sample_or_jump_forward_gpu(
                   in, *a.q, gpu_sampler(), m.C, m.b_logits, 0u, m.vocab_valid, 0.0f, m.pos, a.b,
                   emit_ff, feed_ff, lane_limit(m, a), a.length, &m.mtl4)) {
@@ -1069,20 +1072,24 @@ int main(ink2::Model& m) {
 
         // 1) Draft from anchor (overlaps with frontend computing OPFF/OPMK_0 for tok_in)
         auto& h = lane_hist()[a.lane];
-        ink2::LookupProp lprop{};
-        std::vector<uint32_t> drafts;
-        a.burst_prop = 0;
-        if (a.burst.propose_prediction(h, tok_in, cmax, drafts, &a.burst_m)) {
-          a.burst_prop = uint32_t(drafts.size());
-        } else {
-          lprop = ink2::lookup_prepare(*a.lk, h, tok_in, cmax, use_lookup);
-          if (lprop.lk_only) {
-            drafts = ink2::lookup_merge(*a.lk, h, lprop, {}, {}, cmax, draft_cut, m.big_gpu, 1u);
+        auto& lprop = a.proposal;
+        auto& drafts = a.drafts;
+        if (!a.q->control.parked()) {
+          drafts.clear();
+          lprop = {};
+          a.burst_prop = 0;
+          if (a.burst.propose_prediction(h, tok_in, cmax, drafts, &a.burst_m)) {
+            a.burst_prop = uint32_t(drafts.size());
           } else {
-            std::vector<std::vector<uint32_t>> d_out;
-            std::vector<std::vector<float>> d_probs;
-            m.draft_lanes({{a.lane, tok_in}}, std::min(draft_k, cmax), d_out, &d_probs);
-            drafts = ink2::lookup_merge(*a.lk, h, lprop, d_out[0], d_probs[0], cmax, draft_cut, m.big_gpu, 1u);
+            lprop = ink2::lookup_prepare(*a.lk, h, tok_in, cmax, use_lookup);
+            if (lprop.lk_only) {
+              drafts = ink2::lookup_merge(*a.lk, h, lprop, {}, {}, cmax, draft_cut, m.big_gpu, 1u);
+            } else {
+              std::vector<std::vector<uint32_t>> d_out;
+              std::vector<std::vector<float>> d_probs;
+              m.draft_lanes({{a.lane, tok_in}}, std::min(draft_k, cmax), d_out, &d_probs);
+              drafts = ink2::lookup_merge(*a.lk, h, lprop, d_out[0], d_probs[0], cmax, draft_cut, m.big_gpu, 1u);
+            }
           }
         }
 

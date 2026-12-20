@@ -120,6 +120,7 @@ static PrefixCache& pcache() { static PrefixCache p; return p; }
 using dankattn::sched::LoopGuard;
 
 struct Active {
+  std::vector<uint32_t> drafts;
   ReqP q;
   int slot = -1;
   std::chrono::steady_clock::time_point t0;
@@ -385,19 +386,28 @@ static size_t feed_jump(ernie55::Model& m, Active& a, const std::vector<uint32_t
 
 // One exact round for one lane on its own (the slot is made current): feed anchor + drafts, sample each row at
 // its position, accept while the sample equals the draft. Constrained requests get the anchor's mask (or a
-// jump-forward span) first and speculative masks for the drafts (SPEC_PROBE / OPSM) while the GPU runs.
+// jump-forward span) first and speculative masks for the drafts (SPEC_PROBE / OPSM) before verify.
 // The anchor has been emitted. Returns true when the request is finished.
 static bool round_single(ernie55::Model& m, Inbox& in, Active& a) {
   m.use_slot(a.slot);
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
-  std::vector<uint32_t> drafts;
-  if (a.q->forced_token() == UINT32_MAX)
-    draft_for(m, a, std::min<uint32_t>({cfg().draft_k, ernie55::MAXM - 1u, room, a.q->max_new > a.n ? a.q->max_new - a.n : 0u}), drafts);
+  auto& drafts = a.drafts;
+  if (!a.q->control.parked()) {
+    drafts.clear();
+    if (a.q->forced_token() == UINT32_MAX)
+      draft_for(m, a, std::min<uint32_t>({cfg().draft_k, ernie55::MAXM - 1u, room,
+                                         a.q->max_new > a.n ? a.q->max_new - a.n : 0u}), drafts);
+  }
   const size_t from = m.history.size();
   auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
   auto feed_ff = [&](const std::vector<uint32_t>& ft) -> size_t {
     return feed_jump(m, a, ft);
   };
+
+  if (a.q->control.wait == dankattn::sched::Wait::Row)
+    return !dankattn::sched::sample_or_jump_forward_gpu(
+        in, *a.q, gpu_sampler(), m.C, m.logits_buf, 0u, m.vocab, 0.0f, m.pos, a.b,
+        emit_ff, feed_ff, m.cap, a.length, &m.mtl4);
 
   const auto res = dankattn::serve_loop::run_exact_spec_round(
       in, *a.q, m.vocab, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
@@ -560,8 +570,7 @@ static int run(ernie55::Model& m) {
         break;
       }
 
-      std::vector<size_t> dec;
-      for (size_t i = 0; i < active.size(); i++) if (!active[i].prefilling && !active[i].q->cancel.load()) dec.push_back(i);
+      const auto dec = in.decoding_lanes(active);
       if (dec.empty()) continue;
 
       // 3) emit every anchor; exact lanes run alone, plain lanes run one joint round (or alone if single)
@@ -569,7 +578,7 @@ static int run(ernie55::Model& m) {
       std::vector<size_t> plain, exact;
       for (size_t i : dec) {
         Active& a = active[i];
-        if (emit_tok(m, a, a.b)) done[i] = true;
+        if (!a.q->control.parked() && emit_tok(m, a, a.b)) done[i] = true;
         else if (a.needs_exact() || !cfg().joint) exact.push_back(i);
         else plain.push_back(i);
       }

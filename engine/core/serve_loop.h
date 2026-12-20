@@ -19,6 +19,7 @@ struct VerifiedTok {
 };
 
 struct ExactSpecResult {
+  bool parked = false;
   bool stopped = false;   // true if request finished (stop token, max_new, cancel, EOF)
   bool did_ff = false;    // true if handled via OPFF jump-forward
   uint32_t emitted = 0;   // number of accepted draft tokens emitted (0..drafts.size())
@@ -60,10 +61,19 @@ inline ExactSpecResult run_exact_spec_round(
   if constexpr (requires { q.failure; }) error = &q.failure;
 
   // 1) Consume anchor's control message (OPFF jump-forward or OPMK_0 mask)
-  std::vector<uint32_t> mask0;
-  if (constrained) {
+  sched::Control local;
+  auto& control = [&]() -> sched::Control& {
+    if constexpr (requires { q.control; }) return q.control;
+    else return local;  // protocol-only callers
+  }();
+  auto& mask0 = control.mask0;
+  const bool probed = control.wait == sched::Wait::Spec;
+  if (constrained && !probed) {
     bool is_ff = false;
-    if (!in.pop_checked_ctrl(q, vocab, is_ff, mask0)) {
+    const int status = control.poll(in.try_pop_ctrl(q.rid, q.cancel, is_ff, mask0),
+                                    sched::Wait::Anchor, in.control_timeout, error);
+    if (!status) { res.parked = true; return res; }
+    if (status < 0 || (is_ff && !q.accept_jump(mask0, vocab))) {
       res.stopped = true;
       return res;
     }
@@ -72,6 +82,7 @@ inline ExactSpecResult run_exact_spec_round(
       std::vector<uint32_t> batch{tok_in};
       const size_t room = cap > p0 ? cap - p0 : 0u;
       res.stopped = !sched::emit_jump(q, mask0, batch, room, length, emit_tok) || feed_ff_batch(batch);
+      res.parked = control.parked();
       return res;
     }
     // Early reject: if drafts[0] is disallowed by mask0, skip speculative rows
@@ -81,21 +92,28 @@ inline ExactSpecResult run_exact_spec_round(
     }
   }
 
-  // 2) Send SPEC_PROBE so frontend computes masks[1..k] while GPU executes verify_step(v)
+  // Park before verify so no shared logits, rollback or drafter source
+  // buffers are live across a yield. The lane retains its proposal and anchor.
+  std::vector<std::vector<uint32_t>> spec_masks;
+  if (constrained && !drafts.empty()) {
+    if (!probed) proto::send_spec_probe(q.rid, drafts);
+    const int status = control.poll(in.try_pop_spec_masks(q.rid, q.cancel, spec_masks),
+                                    sched::Wait::Spec, in.control_timeout, error);
+    if (!status) { res.parked = true; return res; }
+    if (status < 0) { res.stopped = true; return res; }
+  }
+  if (q.cancel) { res.stopped = true; return res; }
   std::vector<uint32_t> v;
   v.reserve(1u + drafts.size());
   v.push_back(tok_in);
   v.insert(v.end(), drafts.begin(), drafts.end());
   const uint32_t mrows = uint32_t(v.size());
   res.mrows = mrows;
-  if (constrained && !drafts.empty()) proto::send_spec_probe(q.rid, drafts);
   double gms = 0.0;
   verify_step(v, &gms);
   res.verify_ms = gms;
 
-  // 3) Collect speculative masks (already computed during GPU step)
-  std::vector<std::vector<uint32_t>> spec_masks;
-  if (q.cancel || (constrained && !drafts.empty() && !in.pop_spec_masks(q.rid, q.cancel, spec_masks, error))) {
+  if (q.cancel) {
     rollback_cancel(p0, mrows);
     res.stopped = true;
     return res;
