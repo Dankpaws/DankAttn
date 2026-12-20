@@ -1,6 +1,6 @@
 """Create a sibling staging directory and atomically publish a checked pack."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 from datetime import datetime
 import fcntl
@@ -12,18 +12,48 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+
+
+_publications = threading.local()
 
 
 @contextmanager
 def publication_lock(dest):
     # Lock the stable parent, since exchange replaces the destination inode.
-    # Pulls and converters hold this only during inspection or publication.
+    # Staged writers lock briefly. Direct writers hold it throughout the update.
     fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        # Separate opens conflict even in one thread. Reuse its outer lock
+        # for siblings and aliases, never for another thread or forked child.
+        st = os.fstat(fd)
+        key = (os.getpid(), st.st_dev, st.st_ino)
+        held = vars(_publications).setdefault("held", set())
+        if key in held:
+            yield
+            return
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
     finally:
         os.close(fd)
+
+
+@contextmanager
+def in_place(output, *, vision=False):
+    """Serialize a direct writer from its first pack read through its last write."""
+    dest = Path(output).resolve()
+    with ExitStack() as stack:
+        # A nested vision pack can also be replaced with its text pack.
+        if vision and dest.name == "vision":
+            dest.parent.parent.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(publication_lock(dest.parent))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with publication_lock(dest):
+            yield
 
 
 def guard(dest, managed=False):

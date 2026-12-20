@@ -31,6 +31,7 @@ import torch
 from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from tools import pack_install
 from convert.ngram_consts import ngram_meta
 
 GROUP = 32
@@ -78,7 +79,6 @@ assert len(names) == tc.get("split_ngram_parts", len(names)), (len(names), tc.ge
 heads = (tc["ngram_size"] - 1) * tc["heads_per_ngram"]
 dim = tc["ple_embed_dim"] // heads
 assert dim % GROUP == 0 and dim % 8 == 0, dim
-os.makedirs(out, exist_ok=True)
 
 
 def st_offset(name):
@@ -94,86 +94,88 @@ def st_offset(name):
     return fp, 8 + n + a, t["shape"][0]
 
 
-if BF16:
-    shards = []
-    for n in names:
-        fp, off, R = st_offset(n)
-        shards.append(dict(file=fp, rows=R, w=off))
+with pack_install.in_place(out):
+    os.makedirs(out, exist_ok=True)
+    if BF16:
+        shards = []
+        for n in names:
+            fp, off, R = st_offset(n)
+            shards.append(dict(file=fp, rows=R, w=off))
+        assert len({s["rows"] for s in shards}) == 1, "non-uniform shards"
+        assert shards[0]["rows"] * len(shards) >= offs[-1] + sizes[-1], "table smaller than the hash range"
+        eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
+        json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=dim, group=GROUP, eos=eos,
+                       head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards, bits=16, requires=["ngram_bf16"],
+                       source=dict(layer=L, bits=16, rel_mse=0.0)), open(os.path.join(out, "ngram.json"), "w"))
+        print(f"done: {len(shards)} BF16 shards x {shards[0]['rows']} rows, dim {dim}, read in place from {src}")
+        sys.exit(0)
+    shards, files, num, den, t0 = [], [], 0.0, 0.0, time.time()
+    fh = None
+
+
+    def put(b):
+        pos = fh.tell()
+        fh.write(b)
+        pad = (-fh.tell()) % PAGE
+        if pad:
+            fh.write(b"\0" * pad)
+        return pos
+
+
+    try:
+        for i, n in enumerate(names):
+            fname = "ngram.bin" if ONE_FILE else f"ngram-{i:03d}.bin"
+            if fh is None or fh.name != os.path.join(out, fname):
+                if fh is not None:
+                    fh.close()
+                fh = open(os.path.join(out, fname), "wb")
+                files.append(fh.name)
+            w = get(n).float()  # [rows, dim]
+            R = w.shape[0]
+            assert w.shape[1] == dim, (n, w.shape)
+            g = w.view(R, dim // GROUP, GROUP)
+            lo, hi = g.amin(-1), g.amax(-1)
+            # scale and bias are stored in bf16, so quantize against the rounded values
+            s = ((hi - lo) / QMAX).clamp_min(1e-12).bfloat16().float()
+            b = lo.bfloat16().float()
+            q = ((g - b[..., None]) / s[..., None]).round().clamp(0, QMAX)
+            deq = (s[..., None] * q + b[..., None]).bfloat16().float()  # the engine's bf16(scale*q + bias)
+            num += float((deq - g).pow(2).sum()); den += float(g.pow(2).sum())
+            rec = dict(file=fname, rows=R)  # relative: engine resolves it against ngram.json's directory
+            if BITS == 8 and INLINE:
+                # one record per row: bf16 scale[G], bf16 bias[G], uint8 code[dim] (4 + 4 groups + 128 codes = 144 B for
+                # Qwen4), so a cold row is one page fault instead of three (codes, scales, biases in separate regions)
+                G = dim // GROUP
+                rows = np.concatenate([s.bfloat16().view(torch.int16).numpy().view(np.uint8).reshape(R, 2 * G),
+                                       b.bfloat16().view(torch.int16).numpy().view(np.uint8).reshape(R, 2 * G),
+                                       q.to(torch.uint8).numpy().reshape(R, dim)], axis=1)
+                rec["w"] = put(np.ascontiguousarray(rows).tobytes())
+            else:
+                if BITS == 8:
+                    codes = q.to(torch.uint8).numpy().reshape(R, dim)  # one byte per code, in dim order
+                else:
+                    qi = q.to(torch.int64).view(R, dim // 8, 8)
+                    word = torch.zeros(R, dim // 8, dtype=torch.int64)
+                    for k in range(8):
+                        word |= qi[..., k] << (4 * k)
+                    codes = word.to(torch.int32).numpy().astype("<u4")
+                rec["w"] = put(codes.tobytes())
+                rec["s"] = put(s.bfloat16().view(torch.int16).numpy().tobytes())
+                rec["b"] = put(b.bfloat16().view(torch.int16).numpy().tobytes())
+            shards.append(rec)
+            if i % 16 == 15 or i == len(names) - 1:
+                print(f"shard {i + 1}/{len(names)} rows {R} {time.time() - t0:.0f}s rel.mse {num / den:.3e}", flush=True)
+    finally:
+        if fh is not None:
+            fh.close()
     assert len({s["rows"] for s in shards}) == 1, "non-uniform shards"
     assert shards[0]["rows"] * len(shards) >= offs[-1] + sizes[-1], "table smaller than the hash range"
     eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
     json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=dim, group=GROUP, eos=eos,
-                   head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards, bits=16, requires=["ngram_bf16"],
-                   source=dict(layer=L, bits=16, rel_mse=0.0)), open(os.path.join(out, "ngram.json"), "w"))
-    print(f"done: {len(shards)} BF16 shards x {shards[0]['rows']} rows, dim {dim}, read in place from {src}")
-    sys.exit(0)
-shards, files, num, den, t0 = [], [], 0.0, 0.0, time.time()
-fh = None
-
-
-def put(b):
-    pos = fh.tell()
-    fh.write(b)
-    pad = (-fh.tell()) % PAGE
-    if pad:
-        fh.write(b"\0" * pad)
-    return pos
-
-
-try:
-    for i, n in enumerate(names):
-        fname = "ngram.bin" if ONE_FILE else f"ngram-{i:03d}.bin"
-        if fh is None or fh.name != os.path.join(out, fname):
-            if fh is not None:
-                fh.close()
-            fh = open(os.path.join(out, fname), "wb")
-            files.append(fh.name)
-        w = get(n).float()  # [rows, dim]
-        R = w.shape[0]
-        assert w.shape[1] == dim, (n, w.shape)
-        g = w.view(R, dim // GROUP, GROUP)
-        lo, hi = g.amin(-1), g.amax(-1)
-        # scale and bias are stored in bf16, so quantize against the rounded values
-        s = ((hi - lo) / QMAX).clamp_min(1e-12).bfloat16().float()
-        b = lo.bfloat16().float()
-        q = ((g - b[..., None]) / s[..., None]).round().clamp(0, QMAX)
-        deq = (s[..., None] * q + b[..., None]).bfloat16().float()  # the engine's bf16(scale*q + bias)
-        num += float((deq - g).pow(2).sum()); den += float(g.pow(2).sum())
-        rec = dict(file=fname, rows=R)  # relative: engine resolves it against ngram.json's directory
-        if BITS == 8 and INLINE:
-            # one record per row: bf16 scale[G], bf16 bias[G], uint8 code[dim] (4 + 4 groups + 128 codes = 144 B for
-            # Qwen4), so a cold row is one page fault instead of three (codes, scales, biases in separate regions)
-            G = dim // GROUP
-            rows = np.concatenate([s.bfloat16().view(torch.int16).numpy().view(np.uint8).reshape(R, 2 * G),
-                                   b.bfloat16().view(torch.int16).numpy().view(np.uint8).reshape(R, 2 * G),
-                                   q.to(torch.uint8).numpy().reshape(R, dim)], axis=1)
-            rec["w"] = put(np.ascontiguousarray(rows).tobytes())
-        else:
-            if BITS == 8:
-                codes = q.to(torch.uint8).numpy().reshape(R, dim)  # one byte per code, in dim order
-            else:
-                qi = q.to(torch.int64).view(R, dim // 8, 8)
-                word = torch.zeros(R, dim // 8, dtype=torch.int64)
-                for k in range(8):
-                    word |= qi[..., k] << (4 * k)
-                codes = word.to(torch.int32).numpy().astype("<u4")
-            rec["w"] = put(codes.tobytes())
-            rec["s"] = put(s.bfloat16().view(torch.int16).numpy().tobytes())
-            rec["b"] = put(b.bfloat16().view(torch.int16).numpy().tobytes())
-        shards.append(rec)
-        if i % 16 == 15 or i == len(names) - 1:
-            print(f"shard {i + 1}/{len(names)} rows {R} {time.time() - t0:.0f}s rel.mse {num / den:.3e}", flush=True)
-finally:
-    if fh is not None:
-        fh.close()
-assert len({s["rows"] for s in shards}) == 1, "non-uniform shards"
-assert shards[0]["rows"] * len(shards) >= offs[-1] + sizes[-1], "table smaller than the hash range"
-eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
-json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=dim, group=GROUP, eos=eos,
-               head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards,
-               **(dict(bits=8, requires=["ngram_q8"] + (["ngram_inline"] if INLINE else []),
-                       layout="inline" if INLINE else "regions") if BITS == 8 else {}),
-               source=dict(layer=L, bits=BITS, rel_mse=num / den)), open(os.path.join(out, "ngram.json"), "w"))
-print(f"done: {len(shards)} shards x {shards[0]['rows']} rows in {len(files)} file(s), dim {dim}, "
-      f"{sum(os.path.getsize(f) for f in files) / 2**30:.2f} GiB, "
-      f"rel.mse {num / den:.3e}, {time.time() - t0:.0f}s")
+                   head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards,
+                   **(dict(bits=8, requires=["ngram_q8"] + (["ngram_inline"] if INLINE else []),
+                           layout="inline" if INLINE else "regions") if BITS == 8 else {}),
+                   source=dict(layer=L, bits=BITS, rel_mse=num / den)), open(os.path.join(out, "ngram.json"), "w"))
+    print(f"done: {len(shards)} shards x {shards[0]['rows']} rows in {len(files)} file(s), dim {dim}, "
+          f"{sum(os.path.getsize(f) for f in files) / 2**30:.2f} GiB, "
+          f"rel.mse {num / den:.3e}, {time.time() - t0:.0f}s")

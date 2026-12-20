@@ -26,11 +26,17 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "convert"))
 import pack as P  # noqa: E402
+from tools import pack_install  # noqa: E402
 
 torch.set_grad_enabled(False)
 
 
 def main(ckpt, src_pack, dst_pack, stats=None):
+    with pack_install.in_place(dst_pack):
+        _write(ckpt, src_pack, dst_pack, stats)
+
+
+def _write(ckpt, src_pack, dst_pack, stats=None):
     t0 = time.time()
     src_man = json.load(open(os.path.join(src_pack, "manifest.json")))
     tc = src_man["config"]
