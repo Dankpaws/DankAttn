@@ -1531,7 +1531,21 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     c[i] = 0.0f;
     for (uint t = 0; t < CH; ++t) acc[t][i] = 0.0f;
   }
+#ifdef NC_MMPG_INNOV
+  // NC MXFP4 prefill has whole 128-wide K tiles. Carry two packed
+  // steps across the X gather instead of loading four at each tile.
+  uint4 vp[2][1];
+  uint2 scales[2];
+#pragma clang loop unroll(full)
+  for (uint u = 0; u < 2; ++u) {
+    vp[u][0] = Wp[u * 32];
+    scales[u] = nc_load_scales(Sp + u * 32 + n0);
+  }
+#endif
   for (uint kc = 0; kc < KS; kc += 4u) {
+#ifdef NC_MMPG_INNOV
+    constexpr uint nch = 4;
+#else
 #ifdef NC_PREFILL
     constexpr uint nch = 4; // LATENT and EXPERT_H are multiples of 128
 #else
@@ -1550,6 +1564,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #pragma clang loop unroll(full)
     for (uint u = 0; u < 4; ++u)
       scales[u] = nc_load_scales(Sp + (kc + u) * 32 + n0);
+#endif
 #endif
     const uint bank = (kc / 4u) % banks;
     if (sg < nch) {
@@ -1584,6 +1599,19 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #endif
       for (uint u = 0; u < nch; u++) {
         const uint ks = kc + u;
+#ifdef NC_MMPG_INNOV
+        // Unrolling makes the slot static. Refill before op.run, with
+        // the final two refills feeding the next tile's first two ops.
+        const uint slot = u & 1u;
+        unpack_w(vp[slot], wb);
+        const uint2 packed = scales[slot];
+        if (u < 2u || kc + 4u < KS) {
+          vp[slot][0] = Wp[(ks + 2u) * 32];
+          scales[slot] = nc_load_scales(Sp + (ks + 2u) * 32 + n0);
+        }
+        float s8[8];
+        nc_scales(packed, s8);
+#else
 #if WBITS == 40
         unpack_w(vp[u], wb, Sp + (2 * ks) * 32, Sp + (2 * ks + 1) * 32, m0);
 #else
@@ -1598,6 +1626,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
         const float4 s0 = float4(*(const device half4*)(sp + n0));
         const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
         const float s8[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+#endif
 #endif
 #endif
 #pragma clang loop unroll(full)

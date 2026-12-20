@@ -689,12 +689,16 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (grouped && M > MAXM) pkey += "_prefill" + std::to_string(ch);
   const bool fused = grouped && !down && M > MAXM && fuse_w1;
   if (fused) pkey += "_relu2_mxfp8";
+  const char* innov = grouped && M > MAXM && bits == 41 ? getenv("DANKATTN_NC_MMPG_INNOV") : nullptr;
+  const bool mmpg_innov = innov && innov[0] == '1' && innov[1] == '\0';
+  if (mmpg_innov) pkey += "_innov";
   auto& p = prefill_pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
     if (grouped) {
       defs.insert({{"GROUPED","1"},{"MMP_CH",std::to_string(ch)},{"MMP_NF","4"},{"MMP_FAST","1"}});
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
+      if (mmpg_innov) defs.emplace("NC_MMPG_INNOV","1");
       if (fused) defs.emplace("NC_RELU2_MXFP8_EPI","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
