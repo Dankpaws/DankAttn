@@ -121,6 +121,23 @@ class WriterTests(unittest.TestCase):
         self.assertIn(str(backup), msg)
         self.assertEqual(backup.read_text(), "[[EDIT:x]]")
 
+    def test_infill_conflicts(self):
+        for replace in (False, True):
+            self.file.write_text("[[EDIT:x]]")
+            def edit(*args):
+                if replace:
+                    other = self.base / "save"
+                    other.write_bytes(self.file.read_bytes())
+                    other.replace(self.file)
+                else:
+                    self.file.write_text("editor")
+                return {"code": "generated", "regions": {"x": "ok"}}
+            with patch.object(cli, "_post_json", side_effect=edit), patch.object(sys, "argv", ["cli", *self.infill]), \
+                 patch.object(sys, "stderr", io.StringIO()) as err:
+                self.assertNotEqual(cli.main(), 0)
+                self.assertIn("conflict", err.getvalue())
+            self.assertEqual(self.file.read_text(), "[[EDIT:x]]" if replace else "editor")
+
     def test_success_and_dry_run(self):
         self.file.chmod(0o750)
         response = {"code": "done", "regions": {"x": "done"}}

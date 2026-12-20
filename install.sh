@@ -31,10 +31,23 @@ latest_tag() {
   printf '%s\n' "$tags" | sed -n '1s|.*refs/tags/||p'
 }
 
+# Historical build scripts enumerate engine names in case arms.
+supports_target() {
+  git show "$1:build.sh" | grep -Eq "^[[:space:]]*$2[|)]"
+}
+
+check_target() {
+  case "$requested" in
+    auto|all) return 0 ;;
+  esac
+  supports_target "$1" "$requested" || die "$requested is unsupported by $1. Checkout unchanged."
+}
+
 sync_checkout() (
   cd "$1"
   [ -e .git ] || die "This installation is not a Git checkout."
   ref=$2
+  requested=${3:-auto}
   tag=""
   # Older releases do not ignore downloaded packs or the previous environment.
   # Exclude only untracked runtime files. Tracked edits must still stop an update.
@@ -52,6 +65,7 @@ sync_checkout() (
   if [ -z "$ref" ] && [ -n "$branch" ]; then
     if git rev-parse --verify -q '@{upstream}' >/dev/null; then
       git fetch
+      check_target '@{upstream}'
       git merge --ff-only --no-overwrite-ignore '@{upstream}'
       exit 0
     fi
@@ -61,6 +75,7 @@ sync_checkout() (
     tag=$(latest_tag origin) || die "Cannot read release tags from origin."
     if [ -z "$tag" ]; then
       git fetch origin refs/heads/main
+      check_target FETCH_HEAD
       git checkout --no-overwrite-ignore --detach FETCH_HEAD
       exit 0
     fi
@@ -71,6 +86,7 @@ sync_checkout() (
   fi
   if [ -n "$tag" ]; then
     git fetch origin "refs/tags/$tag:refs/tags/$tag"
+    check_target "refs/tags/$tag"
     git checkout --no-overwrite-ignore --detach "refs/tags/$tag"
     exit 0
   fi
@@ -78,6 +94,7 @@ sync_checkout() (
   git check-ref-format --branch "$ref" >/dev/null || die "Invalid branch name."
   remote="refs/remotes/origin/$ref"
   git fetch origin "refs/heads/$ref:$remote"
+  check_target "$remote"
   if git show-ref -q --verify "refs/heads/$ref"; then
     git merge-base --is-ancestor "refs/heads/$ref" "$remote" ||
       die "Local $ref has commits outside origin/$ref. Resolve them before switching."
@@ -95,8 +112,8 @@ sync_checkout() (
 
 # Parse the installer in full before it can replace its own file.
 main() {
-  if [ "$#" -eq 2 ] && [ "$1" = --sync-checkout ]; then
-    sync_checkout . "$2"
+  if [ "$#" -ge 2 ] && [ "$1" = --sync-checkout ]; then
+    sync_checkout . "$2" "${3:-auto}"
     return
   fi
 
@@ -154,7 +171,7 @@ find_python() {
     [ -n "$cand" ] || continue
     if command -v "$cand" >/dev/null 2>&1; then
       if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-        command -v "$cand"
+        "$cand" -c 'import sys; print(sys._base_executable)'
         return 0
       fi
     fi
@@ -213,6 +230,7 @@ else
   git clone --branch "$REF" --single-branch "$REPO" "$HOME_DIR"
 fi
 
+HOME_DIR=$(CDPATH= cd -P -- "$HOME_DIR" && pwd)
 # Python environment: the tested versions in requirements.lock, verified by server/selfcheck.py
 # (DANKATTN_DEPS=latest installs the newest versions requirements.txt allows, falling back to the lock)
 mkdir -p "$HOME_DIR/build"
@@ -224,12 +242,17 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   for engine in qwen4 inkling2 hy4 ernie55 nemochonk; do
     exe="$HOME_DIR/build/dankattn-$engine"
     if [ "$engine" = qwen4 ]; then exe="$HOME_DIR/build/dankattn"; fi
+    if [ -n "$revision" ] && ! (cd "$HOME_DIR" && supports_target HEAD "$engine"); then
+      warn "Skipping $engine (unavailable in this release)"
+      continue
+    fi
     say "Compiling $engine engine..."
-    rm -f "$exe.revision"
-    sh "$HOME_DIR/build.sh" "$engine"
+    if grep -q -- '--auto' "$HOME_DIR/build.sh"; then
+      sh "$HOME_DIR/build.sh" --auto "$engine"
+    else
+      sh "$HOME_DIR/build.sh" "$engine"
+    fi
     [ -x "$exe" ] || die "Build did not produce $exe"
-    if [ -n "$revision" ]; then printf '%s\n' "$revision" > "$exe.revision"; fi
-    rm -f "$exe.rebuild"
   done
 else
   say "Skipping engine compilation (--skip-build)"
@@ -242,6 +265,7 @@ rm -f "$HOME_DIR/build/.setup-incomplete"
 # Install `dankattn` CLI symlink
 chmod +x "$HOME_DIR/bin/dankattn"
 mkdir -p "$BIN_DIR"
+BIN_DIR=$(CDPATH= cd -P -- "$BIN_DIR" && pwd)
 ln -sf "$HOME_DIR/bin/dankattn" "$BIN_DIR/dankattn"
 say "Installed CLI: $BIN_DIR/dankattn -> $HOME_DIR/bin/dankattn"
 

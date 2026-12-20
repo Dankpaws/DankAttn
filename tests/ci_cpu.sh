@@ -43,7 +43,7 @@ run_step() {
 
 # 1. Shell script syntax checks
 check_sh() {
-  for s in build.sh install.sh update.sh \
+  for s in build.sh install.sh update.sh sync.sh bin/dankattn \
            server/dankattn_serve.sh server/dankattn_main_serve.sh server/qwen4_serve.sh \
            server/inkling2_serve.sh server/ernie55_serve.sh hy4/serve_hy4.sh \
            tests/gate.sh tests/gate_score_fixture.sh tests/ci_cpu.sh tests/gate_studio.sh tests/qwen4.sh \
@@ -105,11 +105,12 @@ check_cpp() {
   return "$rc"
 }
 run_step "NemoChonk decoder" env CXX="$CXX" "$PY" tests/nemochonk_decoder.py
+run_step "NemoChonk scale stripping" "$PY" -m pytest -q tests/test_strip_mx_fp16_scales.py
 run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py tests/test_nemochonk_pack_lmhead.py
 run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
 run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
 
-for t in tests/test_nc_admission.cpp tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
+for t in tests/test_nc_release_fixes.cpp tests/test_nc_admission.cpp tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
   run_step "$t" check_cpp "$t"
 done
 

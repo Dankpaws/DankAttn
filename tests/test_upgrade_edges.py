@@ -65,7 +65,7 @@ class Updates(unittest.TestCase):
         )
         self.git(self.origin, "init", "-q", "-b", "main")
         # Stub compilation and dependency installation. Exercise the actual git and CLI paths.
-        for rel in ("install.sh", "update.sh", ".gitignore", "bin/dankattn"):
+        for rel in ("build.sh", "install.sh", "update.sh", ".gitignore", "bin/dankattn"):
             p = self.origin / rel
             p.parent.mkdir(exist_ok=True)
             shutil.copy2(SRC / rel, p)
@@ -75,25 +75,34 @@ class Updates(unittest.TestCase):
             ("tools/setup_venv.sh", 'exit "$SETUP_RESULT"\n'),
             ("tools/check_pack.py", ""),
             ("server/dankattn_server.py", 'print("started")\n'),
-            ("build.sh", """set -e
-cd "$(dirname "$0")"
-echo "$1" >> "$HOME/builds"
-[ "$BUILD_RESULT" = 0 ] || exit "$BUILD_RESULT"
-mkdir -p build
-exe=build/dankattn
-if [ "$1" != qwen4 ]; then exe="$exe-$1"; fi
-echo rebuilt > "$exe"
-chmod +x "$exe"
-"""),
         ]:
             p = self.origin / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text)
-        self.env.update(SETUP_RESULT="0", BUILD_RESULT="0")
+        compiler = self.home / "compiler" / "mock-cxx"
+        compiler.parent.mkdir()
+        compiler.write_text("""#!/bin/sh
+set -e
+while [ "$1" != -o ]; do shift; done
+case "$2" in
+  */dankattn) echo qwen4 ;;
+  *) basename "$2" | cut -d- -f2 ;;
+esac >> "$HOME/builds"
+[ "$BUILD_RESULT" = 0 ] || exit "$BUILD_RESULT"
+echo rebuilt > "$2"
+chmod +x "$2"
+""")
+        compiler.chmod(0o755)
+        self.env.update(SETUP_RESULT="0", BUILD_RESULT="0", CXX="mock-cxx",
+                        PATH=str(compiler.parent) + os.pathsep + self.env["PATH"])
         ignores = self.origin / ".gitignore"
         new_ignores = ignores.read_text()
         ignores.write_text("build/\n.venv/\n__pycache__/\n")
+        build = self.origin / "build.sh"
+        current = build.read_text()
+        build.write_text(current.replace("  nemochonk)", "  unavailable)"))
         self.old = self.commit(self.origin, "old")
+        build.write_text(current)
         self.git(self.origin, "tag", "v1")
         self.git(
             self.home, "clone", "-q", "--branch", "v1", "--single-branch", self.origin.as_uri(), self.root
@@ -206,6 +215,36 @@ chmod +x "$exe"
             p = self.cmd(*args)
             self.assertNotEqual(p.returncode, 0, p.stdout)
             self.assertEqual(self.head(), local, p.stdout)
+
+    def test_activated_environment_replacement(self):
+        venv = self.root / ".venv"
+        subprocess.check_call([sys.executable, "-m", "venv", "--without-pip", venv])
+        (self.root / "requirements.lock").touch()
+        (self.root / "server/selfcheck.py").touch()
+        shutil.copy2(SRC / "tools/setup_venv.sh", self.root / "tools")
+        uv = self.home / "uv"
+        uv.write_text("""#!/bin/sh
+set -e
+if [ "$1" = venv ]; then
+  "$4" -m venv --without-pip "$5"
+fi
+""")
+        uv.chmod(0o755)
+        env = dict(self.env, PYTHON=str(venv / "bin/python"),
+                   PATH=str(self.home) + os.pathsep + self.env["PATH"])
+        subprocess.check_call(["sh", "tools/setup_venv.sh", "--force"], cwd=self.root, env=env)
+        self.assertTrue((venv / ".dankattn-requirements").exists())
+        self.assertTrue((self.root / ".venv.prev/bin/python").exists())
+
+    def test_sync_without_remote_command(self):
+        rsync = self.home / "rsync"
+        rsync.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$HOME/args"\n')
+        rsync.chmod(0o755)
+        env = dict(self.env, DANKATTN_HOST="example", PATH=str(self.home) + os.pathsep + self.env["PATH"])
+        subprocess.check_call(["sh", SRC / "sync.sh"], env=env)
+        args = (self.home / "args").read_text()
+        for pattern in ("/.venv*/", "/models/", "/pcache*/", ".source-revision"):
+            self.assertIn(pattern, args)
 
     def test_versioned_interpreter(self):
         # The Apple system Python can predate 3.11 even on a Mac with python3.12 on PATH.
@@ -384,13 +423,46 @@ main "$@"
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertEqual(self.head(), self.old)
 
+    def test_older_target_support(self):
+        self.assertEqual(self.cmd("all").returncode, 0)
+        exe = self.root / "build/dankattn-nemochonk"
+        result = self.cmd("--ref", "v1", "nemochonk")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported", result.stdout)
+        self.assertEqual(self.head(), self.new)
+        self.assertTrue(exe.exists())
+        result = self.cmd("--ref", "v1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Skipping nemochonk", result.stdout)
+        self.assertTrue((exe.parent / "dankattn").exists())
+
+    def test_manual_build_and_concurrent_launch(self):
+        cmd = ["sh", "build.sh"]
+        subprocess.check_call(cmd + ["qwen4", "-DCUSTOM"], cwd=self.root, env=self.env)
+        ensure = cmd + ["--ensure", "qwen4"]
+        subprocess.check_call(ensure, cwd=self.root, env=self.env)
+        (self.root / "build/dankattn").write_text("changed")
+        children = [subprocess.Popen(ensure, cwd=self.root, env=self.env) for _ in range(3)]
+        self.assertEqual([child.wait() for child in children], [0] * 3)
+        self.assertEqual((self.home / "builds").read_text().splitlines(), ["qwen4"] * 2)
+
+    def test_relative_install(self):
+        result = self.cmd(install=True, DANKATTN_HOME="./.dankattn", DANKATTN_BIN="./commands")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue((self.home / "commands/dankattn").samefile(self.root / "bin/dankattn"))
+
     def test_version_order_and_idempotence(self):
+        self.installed()
         self.git(self.origin, "tag", "v10", self.new)
         self.git(self.origin, "tag", "v9", self.old)
         for _ in range(2):
             p = self.cmd()
             self.assertEqual(p.returncode, 0, p.stdout)
             self.assertEqual(self.head(), self.new)
+
+        self.assertEqual((self.home / "builds").read_text().splitlines(), ["qwen4"])
+        self.assertEqual(self.cmd("qwen4").returncode, 0)
+        self.assertEqual((self.home / "builds").read_text().splitlines(), ["qwen4"] * 2)
 
     def test_tracked_changes_in_runtime_directory(self):
         model = self.root / "models/file"

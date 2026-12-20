@@ -31,13 +31,73 @@ nc_pfm_flag() {
   [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DDANKATTN_NC_PFM=4096"
 }
 
+# Automatic launches retain manual flags. Automatic updates additionally
+# compare the compiler configuration. An explicit target always forces a build.
+mode=force
+case "$1" in
+  --ensure|--auto) mode=$1; shift ;;
+esac
+
 build_one() {
   out="$1"
   shift
   mkdir -p "$(dirname "$out")"
-  $CXX $CXXFLAGS $(mp_flag "$@") "$@" -o "$out.new"
-  mv "$out.new" "$out"
-  echo "built $out"
+  python3 - "$mode" "$out" $CXX $CXXFLAGS $(mp_flag "$@") "$@" <<'BUILD'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+mode, name, *command = sys.argv[1:]
+out = Path(name)
+stamp = Path(name + ".revision")
+meta = Path(name + ".build-info")
+pending = Path(name + ".rebuild")
+config = hashlib.sha256(os.fsencode(repr(command))).hexdigest()
+
+
+def revision():
+    marker = Path(".source-revision")
+    if marker.exists():
+        return marker.read_text().strip()
+    if Path(".git").exists():
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    return ""
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+with open(name + ".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    rev = revision()
+    if mode != "force" and os.access(out, os.X_OK) and not pending.exists():
+        if not rev and mode != "--auto":
+            sys.exit(0)
+        if stamp.exists() and stamp.read_text().strip() == rev and meta.exists():
+            info = meta.read_text().splitlines()
+            if len(info) == 2 and info[0] == digest(out) and (mode != "--auto" or info[1] == config):
+                sys.exit(0)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".build-") as tmp:
+        binary = Path(tmp) / out.name
+        rc = subprocess.call(command + ["-o", str(binary)])
+        if rc:
+            sys.exit(rc)
+        if not os.access(binary, os.X_OK):
+            sys.exit("Build did not produce " + name)
+        if revision() != rev:
+            sys.exit("Checkout changed during build. Retry.")
+        stamp.unlink(missing_ok=True)
+        meta.write_text(digest(binary) + "\n" + config + "\n")
+        os.replace(binary, out)
+        stamp.write_text(rev + "\n")
+        pending.unlink(missing_ok=True)
+        print("built", out)
+BUILD
 }
 
 target="${1:-all}"
@@ -97,7 +157,7 @@ case "$target" in
     build_one "build/mmlad"         "$@" bench/mmlad.mm $FRAMEWORKS
     build_one "build/mmexp"         "$@" bench/mmexp.mm $FRAMEWORKS
     build_one "build/fmtpeak"       "$@" bench/fmtpeak.mm $FRAMEWORKS
-    mkdir -p build && $CXX -std=c++20 -O2 bench/cpuload.cpp -o build/cpuload.new && mv build/cpuload.new build/cpuload && echo "built build/cpuload"
+    CXXFLAGS="-std=c++20 -O2" build_one build/cpuload bench/cpuload.cpp
     ;;
   *)
     echo "usage: sh build.sh [all|qwen4|hy4|inkling2|ernie55|nemochonk|bench] [out] [extra clang flags...]" >&2
