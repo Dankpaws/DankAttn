@@ -39,6 +39,30 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["id"], 7)
         self.assertEqual(reply["result"], {})
 
+    async def test_duplicate_id_keeps_original_task_until_eof(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def call(*args):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        async def frames(reader):
+            frame = json.dumps({"method": "tools/call", "id": 2})
+            yield frame
+            await started.wait()
+            yield frame
+
+        with patch.object(asyncio.get_running_loop(), "connect_read_pipe", AsyncMock()), \
+             patch.object(adapter, "frames", frames), patch.object(adapter, "send") as send, \
+             patch.object(adapter, "call", side_effect=call) as job:
+            await adapter.serve(SimpleNamespace(timeout_s=1))
+            job.assert_awaited_once()
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(send.call_args.kwargs["error"]["code"], -32600)
+
     async def test_tool_call_errors_reply_to_request(self):
         replies = asyncio.Queue()
 

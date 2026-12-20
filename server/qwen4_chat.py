@@ -171,8 +171,10 @@ class Qwen4Reply(Splitter):
         self.stops = stops
         self.eos = None
         self.first = None
+        self.in_call = False
 
     def push(self, token):
+        self.channel = None
         if token in self.stops:
             # The engine emits the terminal id but excludes it from its token count.
             self.eos = token
@@ -182,7 +184,13 @@ class Qwen4Reply(Splitter):
         if not self.think and token in self.markers:
             if self.markers[token] == CALL_CLOSE and CALL_OPEN not in self.content:
                 raise ToolCallError("malformed_tool_call", "the model closed a tool call it never opened")
-        return super().push(token)
+        control = not self.think and token in self.markers
+        returned = super().push(token)
+        if control or self.in_call:
+            self.channel = "tool"
+        if control:
+            self.in_call = self.markers[token] == CALL_OPEN
+        return returned
 
     async def end(self, choice, stats, prompt, limit, submit, user_stops=()):
         """Keep one choice, its original prompt charge and its remaining allowance."""
