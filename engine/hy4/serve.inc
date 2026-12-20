@@ -374,7 +374,7 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
   std::vector<uint32_t> drafts = pr.c;
 
   const auto res = dankattn::serve_loop::run_exact_spec_round(
-      in, *a.q, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
+      in, *a.q, m.vocab, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
       emit_ff,
       [&](uint32_t t) { return a.is_stop(m, t); },
       [&](const std::vector<uint32_t>& batch) -> bool {

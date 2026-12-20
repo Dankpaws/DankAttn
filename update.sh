@@ -28,47 +28,64 @@ main() {
   done
 
   before="$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  old_head="$(git rev-parse HEAD)"
   req_before="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
 
   # Use the same checkout and recovery logic as a new installer.
-  sh install.sh --sync-checkout "$ref"
+  # Sync may switch the checkout before a later Git operation fails.
+  sync_rc=0
+  sh install.sh --sync-checkout "$ref" || sync_rc=$?
 
   after="$(git describe --tags --exact-match 2>/dev/null || git describe --tags --always 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)"
   req_after="$(git rev-parse HEAD:requirements.txt 2>/dev/null || true)"
 
+  # A failed setup or build must never leave a previous revision executable.
+  # Remember installed targets so an automatic retry still rebuilds them.
+  if [ "$old_head" != "$(git rev-parse HEAD)" ]; then
+    for exe in build/dankattn build/dankattn-inkling2 build/dankattn-hy4 build/dankattn-ernie55 build/dankattn-nemochonk; do
+      if [ -x "$exe" ]; then
+        : > "$exe.rebuild"
+        rm -f "$exe"
+      fi
+    done
+  fi
+
+  [ "$sync_rc" -eq 0 ] || exit "$sync_rc"
+
   # Every update: make sure the Python environment matches requirements.lock and passes its self-check (a no-op
   # taking about a second when it does; otherwise rebuilt, with the old environment kept on failure)
-  if [ -d .venv ] || [ "$req_before" != "$req_after" ]; then
+  if [ -d .venv ] || [ "$req_before" != "$req_after" ] || [ -f build/.setup-incomplete ]; then
+    mkdir -p build
+    : > build/.setup-incomplete
     sh tools/setup_venv.sh || {
       echo "error: source is at $after but Python setup failed. Repair it and rerun the update before restarting." >&2
       exit 1
     }
+    rm -f build/.setup-incomplete
   fi
 
   [ -f bin/dankattn ] && chmod +x bin/dankattn
 
-  built=0
+  rebuild() {
+    engine=$1
+    exe=$2
+    shift 2
+    case "$target" in
+      all|"$engine") ;;
+      auto) [ -x "$exe" ] || [ -f "$exe.rebuild" ] || return 0 ;;
+      *) return 0 ;;
+    esac
+    sh "$@"
+    rm -f "$exe.rebuild"
+    built=1
+  }
 
-  if [ "$target" = "inkling2" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-inkling2 ]; }; then
-    sh inkling2/build_inkling2.sh
-    built=1
-  fi
-  if [ "$target" = "hy4" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-hy4 ]; }; then
-    sh hy4/build_hy4.sh
-    built=1
-  fi
-  if [ "$target" = "ernie55" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-ernie55 ]; }; then
-    sh ernie55/build_ernie55.sh
-    built=1
-  fi
-  if [ "$target" = "nemochonk" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn-nemochonk ]; }; then
-    sh build.sh nemochonk
-    built=1
-  fi
-  if [ "$target" = "qwen4" ] || [ "$target" = "all" ] || { [ "$target" = "auto" ] && [ -x build/dankattn ]; }; then
-    sh build.sh qwen4
-    built=1
-  fi
+  built=0
+  rebuild inkling2 build/dankattn-inkling2 inkling2/build_inkling2.sh
+  rebuild hy4 build/dankattn-hy4 hy4/build_hy4.sh
+  rebuild ernie55 build/dankattn-ernie55 ernie55/build_ernie55.sh
+  rebuild nemochonk build/dankattn-nemochonk build.sh nemochonk
+  rebuild qwen4 build/dankattn build.sh qwen4
 
   if [ "$built" -eq 0 ]; then
     echo "No existing binaries found in build/. Build one with:"

@@ -148,7 +148,7 @@ void error(const Req& q, const std::string& msg) {
 void end(const Req& q, uint32_t reused, uint32_t n, uint32_t rounds, uint32_t accepted, float prefill_ms, float wall_ms,
          bool length = false) {
   std::lock_guard<std::mutex> g(out_mu);
-  dankattn::proto::send_end(q.rid, reused, uint32_t(q.ids.size()), n, rounds, accepted, length ? 1u : 0u, prefill_ms, wall_ms);
+  dankattn::proto::send_result(q, reused, n, rounds, accepted, length, prefill_ms, wall_ms);
 }
 void forget(uint32_t rid) { inbox_state().forget(rid); }
 
@@ -380,9 +380,10 @@ struct ServeHook : qwen::ExactHook {
   qwen::Model& m;
   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
   ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; observe = observe_only(q); }
+  bool cancelled() const override { return q.cancel.load(); }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
-    return in.pop_ctrl(q.rid, q.cancel, is_ff, ids);
+    return in.pop_checked_ctrl(q, m.vocab, is_ff, ids);
   }
   void probe(const std::vector<uint32_t>& d) override {
     dankattn::proto::send_spec_probe(q.rid, d);
@@ -792,9 +793,9 @@ struct Server {
       Run& r = *by[k];
       Think th = r.th;
       uint32_t n = r.n;
-      for (uint32_t j = 0; j < e.size(); j++)
-        if (is_stop(r, e[j]) || th.spent(e[j]) || ++n >= r.max_new || r.q->cancel) return j + 1;
-      return uint32_t(e.size());
+      return dankattn::plan::speculative_prefix(e, r.guard, loop_guard_lim, [&](uint32_t t) {
+        return is_stop(r, t) || th.spent(t) || ++n >= r.max_new || r.q->cancel;
+      });
     };
     lanes[0]->spec_lanes_round(*lanes[0], L, x, acc, out, live, UINT32_MAX, nullptr, &cut);
     spec_rounds++;
@@ -1556,9 +1557,9 @@ struct Server {
         std::function<uint32_t(uint32_t, const std::vector<uint32_t>&)> cut = [&](uint32_t k, const std::vector<uint32_t>& e) {
           Think tk_c = th[k];
           uint32_t nk = n[k];
-          for (uint32_t j = 0; j < e.size(); j++)
-            if (stop_tok(k, e[j]) || tk_c.spent(e[j]) || ++nk >= max_new[k] || g[k]->cancel) return j + 1;
-          return uint32_t(e.size());
+          return dankattn::plan::speculative_prefix(e, guards[k], loop_guard_lim, [&](uint32_t t) {
+            return stop_tok(k, t) || tk_c.spent(t) || ++nk >= max_new[k] || g[k]->cancel;
+          });
         };
         drv.spec_lanes_round(drv, L, x, acc, out, on, UINT32_MAX, nullptr, &cut);
         steps++;

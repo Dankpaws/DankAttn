@@ -14,6 +14,8 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pack as P  # noqa: E402
+from tools.check_pack import check
+from tools.pack_install import conversion
 
 torch.set_grad_enabled(False)
 
@@ -30,10 +32,24 @@ def main():
     t0 = time.time()
     cfg = json.load(open(os.path.join(args.src, "config.json")))
     dc = cfg["dflash_config"]
-    main_man = json.load(open(os.path.join(args.out, "manifest.json")))
-    v_valid = int(main_man["config"]["vocab_size"])
 
-    W = P.Writer(args.out, max_file=8 << 30)
+    def validate(stage):
+        check(stage)
+        check(stage, "dflash2_manifest.json")
+
+    with conversion(args.out, validate) as stage:
+        with open(os.path.join(args.out, "manifest.json")) as f:
+            v_valid = int(json.load(f)["config"]["vocab_size"])
+        W = P.Writer(stage, max_file=8 << 30)
+        try:
+            write_overlay(args, cfg, dc, v_valid, W)
+        finally:
+            W.close()
+        mb = sum((stage / name).stat().st_size for name in W.files) / 1e6
+    print(f"Packed Qwen4 DFlash2 overlay: {mb:.1f} MB ({W.files}) in {time.time() - t0:.1f}s", flush=True)
+
+
+def write_overlay(args, cfg, dc, v_valid, W):
 
     def _open_df2():
         if W.cur:
@@ -89,9 +105,6 @@ def main():
             raw_bf16("df2.sel.pred_cb", f.get_tensor("candidate_selector.predecessor_codebook")[:v_valid])
             raw_bf16("df2.sel.succ_cb", f.get_tensor("candidate_selector.successor_codebook")[:v_valid])
 
-    if W.cur:
-        W.cur.close()
-
     rp = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
     man = {
         "format": "dankattn-qwen4-dflash2-v1",
@@ -119,11 +132,8 @@ def main():
         "files": W.files,
         "tensors": W.tensors,
     }
-    with open(os.path.join(args.out, "dflash2_manifest.json"), "w") as f:
+    with open(W.out / "dflash2_manifest.json", "w") as f:
         json.dump(man, f, indent=2)
-
-    mb = sum(os.path.getsize(os.path.join(args.out, s)) for s in W.files) / 1e6
-    print(f"Packed Qwen4 DFlash2 overlay: {mb:.1f} MB ({W.files}) in {time.time() - t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

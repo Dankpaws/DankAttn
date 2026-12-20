@@ -2,6 +2,7 @@
 // masked/logprobs sampling, and request completion helpers for all DankAttn engines.
 #pragma once
 #include "gpu_sample.h"
+#include "loop_guard.h"
 #include "proto.h"
 #include "sample.h"
 #include <algorithm>
@@ -114,6 +115,7 @@ struct Inbox {
       auto it = mask_q.find(rid);
       return it != mask_q.end() && !it->second.empty();
     });
+    if (cancel.load()) return false;
     auto it = mask_q.find(rid);
     if (it == mask_q.end() || it->second.empty()) return false;
     auto& msg = it->second.front();
@@ -126,9 +128,16 @@ struct Inbox {
     return true;
   }
 
+  // Validate the whole jump outside the inbox lock, before any consumer
+  // emits tokens, updates penalties or feeds a prefix to the model.
+  bool pop_checked_ctrl(const Req& req, uint32_t vocab, bool& is_ff, std::vector<uint32_t>& ids) {
+    return pop_ctrl(req.rid, req.cancel, is_ff, ids) && (!is_ff || req.accept_jump(ids, vocab));
+  }
+
   // Nonblocking check for an OPMK/OPFF control packet: returns 1 if popped, 0 if pending, -1 if closed/cancelled.
   int try_pop_ctrl(uint32_t rid, const std::atomic<bool>& cancel, bool& out_is_ff, std::vector<uint32_t>& out) {
     std::lock_guard<std::mutex> g(mu);
+    if (cancel.load()) return -1;
     auto it = mask_q.find(rid);
     if (it != mask_q.end() && !it->second.empty()) {
       auto& msg = it->second.front();
@@ -149,6 +158,7 @@ struct Inbox {
       auto it = spec_mask_q.find(rid);
       return it != spec_mask_q.end() && !it->second.empty();
     });
+    if (cancel.load()) return false;
     auto it = spec_mask_q.find(rid);
     if (it == spec_mask_q.end() || it->second.empty()) return false;
     out = std::move(it->second.front());
@@ -173,25 +183,6 @@ struct Inbox {
 inline bool is_stop_token(uint32_t eos, const Req& q, uint32_t tok) {
   return tok == eos || std::find(q.stops.begin(), q.stops.end(), tok) != q.stops.end();
 }
-
-// Stops a reply stuck in an exact repetition: the last `limit` tokens all equal the token `p` before them
-// for some period p <= 64 (0 = disabled). Shared across all DankAttn engines via DANKATTN_LOOP_GUARD.
-struct LoopGuard {
-  static constexpr uint32_t P = 64;
-  uint32_t hist[P] = {}, run[P + 1] = {};
-  uint64_t n = 0;
-  bool push(uint32_t t, uint32_t limit) {
-    if (!limit) return false;
-    bool hit = false;
-    for (uint32_t p = 1; p <= P; p++) {
-      run[p] = (n >= p && hist[(n - p) % P] == t) ? run[p] + 1 : 0u;
-      if (run[p] >= limit) hit = true;
-    }
-    hist[n % P] = t;
-    n++;
-    return hit;
-  }
-};
 
 // Adaptive prefill chunk size: full `max_pf` when no lanes are decoding; shrinks to `dec_chunk`
 // (or half `dec_chunk` when 2+ lanes decode) to bound inter-token latency on active streams.
@@ -277,7 +268,7 @@ inline bool sample_or_jump_forward_gpu(
   for (;;) {
     if (constrained) {
       bool is_ff = false;
-      if (!inbox.pop_ctrl(req.rid, req.cancel, is_ff, ctrl_ids)) return false;
+      if (!inbox.pop_checked_ctrl(req, vocab, is_ff, ctrl_ids)) return false;
       if (is_ff) {
         if (ctrl_ids.empty()) continue;
         std::vector<uint32_t> fed;
@@ -312,8 +303,7 @@ inline void finish_request(
     std::chrono::steady_clock::time_point t0, const char* tag,
     const char* slot_kind, int slot_id, const char* extra_log = "") {
   const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
-  proto::send_end(req.rid, reused, uint32_t(req.ids.size()), n_gen, rounds, accepted,
-                  length ? 1u : 0u, float(prefill_ms), wall);
+  proto::send_result(req, reused, n_gen, rounds, accepted, length, prefill_ms, wall);
   if (tag && *tag) {
     fprintf(stderr, "%s: rid %u %s %d prompt %zu (reused %u, prefill %.0f ms) gen %u in %.0f ms%s\n",
             tag, req.rid, slot_kind ? slot_kind : "slot", slot_id, req.ids.size(),

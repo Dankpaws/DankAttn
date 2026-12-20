@@ -1465,7 +1465,7 @@ kernel void sample_rows(device const float* lg [[buffer(0)]], device uint* out [
   threadgroup uint cand_i[64];
   threadgroup float cand_v[64];
   device const float* r = lg + size_t(row) * a.N;
-  const uint K = min(top_k, 64u);
+  const uint K = min(min(top_k, 64u), a.N);
   // exact K-th largest key: 4-pass 8-bit radix select
   uint prefix = 0, mask = 0, need = K;
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -1646,7 +1646,7 @@ kernel void sample_merge(device const float* lg [[buffer(0)]], device uint* out 
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint K = min(top_k, 64u);
+  const uint K = min(min(top_k, 64u), a.N);
   if (tid < K) { cand_i[tid] = si[tid]; cand_v[tid] = r[si[tid]]; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0) {  // from here on sample_rows' code

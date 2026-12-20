@@ -46,7 +46,7 @@ struct ExactSpecResult {
 template <typename EmitFn, typename IsStopFn, typename FeedFFBatchFn, typename VerifyStepFn,
           typename RollbackCancelFn, typename SampleRowFn, typename CommitRoundFn>
 inline ExactSpecResult run_exact_spec_round(
-    sched::Inbox& in, sched::Req& q, uint32_t& anchor, uint32_t p0, uint32_t cap,
+    sched::Inbox& in, sched::Req& q, uint32_t vocab, uint32_t& anchor, uint32_t p0, uint32_t cap,
     uint32_t gen_n, bool thinking, uint32_t nthink, std::vector<uint32_t>& drafts,
     EmitFn&& emit_tok, IsStopFn&& is_stop_tok, FeedFFBatchFn&& feed_ff_batch,
     VerifyStepFn&& verify_step, RollbackCancelFn&& rollback_cancel,
@@ -61,7 +61,7 @@ inline ExactSpecResult run_exact_spec_round(
   std::vector<uint32_t> mask0;
   if (constrained) {
     bool is_ff = false;
-    if (!in.pop_ctrl(q.rid, q.cancel, is_ff, mask0)) {
+    if (!in.pop_checked_ctrl(q, vocab, is_ff, mask0)) {
       res.stopped = true;
       return res;
     }
@@ -105,12 +105,10 @@ inline ExactSpecResult run_exact_spec_round(
 
   // 3) Collect speculative masks (already computed during GPU step)
   std::vector<std::vector<uint32_t>> spec_masks;
-  if (constrained && !drafts.empty()) {
-    if (!in.pop_spec_masks(q.rid, q.cancel, spec_masks)) {
-      rollback_cancel(p0, mrows);
-      res.stopped = true;
-      return res;
-    }
+  if (q.cancel || (constrained && !drafts.empty() && !in.pop_spec_masks(q.rid, q.cancel, spec_masks))) {
+    rollback_cancel(p0, mrows);
+    res.stopped = true;
+    return res;
   }
 
   // 4) Bit-exact row-by-row verify over logits[0..mrows-1]
@@ -121,6 +119,11 @@ inline ExactSpecResult run_exact_spec_round(
     if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
     VerifiedTok vt;
     vt.tok = sample_row(r, p0 + 1u + r, allow, vt.lp, vt.tops);
+    if (q.cancel) {
+      rollback_cancel(p0, mrows);
+      res.stopped = true;
+      return res;
+    }
     if (has_pen) q.seen_counts[vt.tok]++;
     const bool can_cont =
         (r + 1u < mrows) &&

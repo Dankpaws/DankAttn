@@ -38,11 +38,16 @@ class PackCheck(unittest.TestCase):
         (self.root / "tools").mkdir()
         if (SRC / "tools/check_pack.py").exists():
             (self.root / "tools/check_pack.py").symlink_to(SRC / "tools/check_pack.py")
+        (self.root / "tools/pack_install.py").symlink_to(SRC / "tools/pack_install.py")
+        (self.root / "fixture.json").write_bytes(self.manifest.read_bytes())
         # The fake engine and downloader stay in this test's home and never make requests.
         for filename, code in [
             (
                 ".venv/bin/hf",
                 '#!/bin/sh\necho fetch >> "$HOME/calls"\n'
+                'cp "$HOME/fixture.json" "$4/manifest.json"\n'
+                'printf wxyz > "$4/shard.bin"\n'
+                'if [ "$REPAIR" = fail ]; then exit 73; fi\n'
                 'if [ "$REPAIR" = 1 ]; then printf xy > "$4/scale.bin"; fi\n',
             ),
             ("build/dankattn", "#!/bin/sh\nexit 2\n"),
@@ -62,6 +67,23 @@ class PackCheck(unittest.TestCase):
             text=True,
             timeout=15,
         )
+
+    def test_setup_failure_blocks_existing_binary(self):
+        self.scale.write_bytes(b"ab")
+        (self.root / "build/.setup-incomplete").touch()
+        p = self.cli("run", "qwen4-35b")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("Rerun dankattn update", p.stderr)
+        self.assertNotIn("simulated start", p.stdout)
+
+    def test_relative_pack_survives_chdir(self):
+        self.scale.write_bytes(b"ab")
+        (self.root / "server/dankattn_server.py").write_text(
+            "import sys, pathlib\nprint(pathlib.Path(sys.argv[sys.argv.index('--pack')+1]).resolve())\n")
+        p = subprocess.run(["sh", SRC / "bin/dankattn", "run", "qwen4-35b", "--pack", NAME],
+                           cwd=self.pack.parent, env=self.env, text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(str(self.pack.resolve()), p.stdout)
 
     def test_support_labels_and_legacy_alias(self):
         for command in ("models", "doctor", "help"):
@@ -111,6 +133,72 @@ class PackCheck(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("Ready:", p.stdout)
 
+    def test_failed_pull_preserves_install(self):
+        self.scale.write_bytes(b"ab")
+        for mode, status in (("fail", 73), ("0", 1)):
+            with self.subTest(mode=mode):
+                result = self.cli("pull", "org/repo", "--dir", self.pack, repair=mode)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.shard.read_bytes(), b"abcd")
+                self.assertEqual(self.scale.read_bytes(), b"ab")
+                self.assertEqual(list(self.pack.parent.iterdir()), [self.pack])
+
+    def test_path_and_python_downloaders(self):
+        hf = self.root / ".venv/bin/hf"
+        hf.rename(self.root / "hf")
+        self.env["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        result = self.cli("pull", "qwen4", repair="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.shard.read_bytes(), b"wxyz")
+        (self.root / "hf").unlink()
+        self.env["PATH"] = "/usr/bin:/bin"
+        (self.root / "huggingface_hub.py").write_text(
+            "from pathlib import Path\n"
+            "def snapshot_download(repo_id, local_dir):\n"
+            "    (Path(local_dir) / 'shard.bin').write_bytes(b'x')\n"
+            "    raise SystemExit(73)\n"
+        )
+        result = self.cli("pull", "qwen4")
+        self.assertEqual(result.returncode, 73, result.stderr)
+        self.assertEqual(self.shard.read_bytes(), b"wxyz")
+
+    def test_exchange_failure_preserves_install(self):
+        self.scale.write_bytes(b"ab")
+        # Simulate a filesystem without atomic directory exchange.
+        self.env["PYTHONPATH"] = str(self.root / "tools")
+        (self.root / "tools/ctypes.py").write_text("def CDLL(*args, **kwargs): return object()\n")
+        result = self.cli("pull", "qwen4", repair="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Atomic pack exchange unavailable", result.stderr)
+        self.assertEqual(self.shard.read_bytes(), b"abcd")
+        self.assertEqual(list(self.pack.parent.iterdir()), [self.pack])
+
+    def test_fresh_pull_and_replacement(self):
+        dest = self.root / "custom packs" / "test"
+        args = ("pull", "org/repo", "--dir", dest)
+        self.assertEqual(self.cli(*args, repair="fail").returncode, 73)
+        self.assertEqual(list(dest.parent.iterdir()), [])
+        for _ in range(2):
+            result = self.cli(*args, repair="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((dest / "shard.bin").read_bytes(), b"wxyz")
+            self.assertFalse((dest / "stale.bin").exists())
+            self.assertEqual(list(dest.parent.iterdir()), [dest])
+            (dest / "stale.bin").touch()
+
+    def test_pull_refuses_unrelated_directory_and_symlink(self):
+        custom = self.root / "custom"
+        custom.mkdir()
+        (custom / "manifest.json").write_text("{}")
+        link = self.root / "link"
+        link.symlink_to(self.pack)
+        for dest in (custom, link):
+            result = self.cli("pull", "qwen4", "--dir", dest, repair="1")
+            self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertEqual((custom / "manifest.json").read_text(), "{}")
+        self.assertTrue(link.is_symlink())
+
     def test_run_pull_repairs_once(self):
         p = self.cli("run", "qwen4")
         self.assertNotEqual(p.returncode, 0)
@@ -137,8 +225,11 @@ class PackCheck(unittest.TestCase):
         result = self.cli(*command)
         self.assertEqual(result.returncode, 73, result.stderr)
         dest = self.root / "models" / ("pack-" + variant)
-        expected = ["download", "Dankpaws/Hy4-flash-DankAttn-" + variant, "--local-dir", str(dest)]
-        self.assertEqual(args.read_text().splitlines(), expected)
+        *actual, stage = args.read_text().splitlines()
+        self.assertEqual(actual, ["download", "Dankpaws/Hy4-flash-DankAttn-" + variant, "--local-dir"])
+        self.assertEqual(Path(stage).parent, dest.parent.resolve())
+        self.assertTrue(Path(stage).name.startswith(".pull-"))
+        self.assertFalse(Path(stage).exists())
 
     def test_hy4_download_keeps_requested_version(self):
         for name, variant in (("hy4-v3", "g64-gptq-v3"), ("hy4", "v4-h128-w6"), ("hy4-v4", "v4-h128-w6")):

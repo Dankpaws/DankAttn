@@ -3099,7 +3099,7 @@ kernel void ink_sample_rows(device const float* y [[buffer(0)]], device uint* ou
   const SampRow a = sr[m];
   threadgroup float bv[32], bm[32], bse[32], bsl[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.ld;
   const float scale = (a.inv_t > 0.0f) ? a.inv_t : 1.0f;
   float mx = -INFINITY;

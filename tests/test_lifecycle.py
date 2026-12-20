@@ -98,6 +98,86 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.metrics["requests_errors"], 1)
         self.assertFalse(p.streams or p.reqs)
 
+    def held_request(self):
+        p = stub()
+        replies = []
+        rid = p.submit([1], 10, True, 1, 1, 10, 1, replies.append)
+        p.pending.append(rid)
+        p.metrics["requests_resumed_total"] = 0
+        p.engine.stdin = io.BytesIO()
+        return p, rid, replies
+
+    def test_cancel_before_resume_takes_writer(self):
+        p, rid, replies = self.held_request()
+        # Pause the resume thread immediately before acquiring the writer.
+        lock = p.write_lock
+        entered, release = threading.Event(), threading.Event()
+
+        class Gate:
+            def __enter__(self):
+                if threading.current_thread() is worker:
+                    entered.set()
+                    assert release.wait(3)
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        p.write_lock = Gate()
+        worker = threading.Thread(target=p._resume_pending)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            p.cancel(rid)
+        finally:
+            release.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(p.engine.stdin.getvalue(), b"")
+        self.assertFalse(p.pending or p.streams or p.reqs)
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(p.metrics["requests_resumed_total"], 0)
+        self.assertEqual(p.foreground_active(), 0)
+
+    def test_failed_resume_write(self):
+        p, rid, replies = self.held_request()
+        p.engine.stdin.close()
+        p._resume_pending()
+        self.assertEqual(replies, [{"error": "engine exited"}])
+        self.assertFalse(p.pending or p.streams or p.reqs)
+        self.assertEqual(p.metrics["requests_resumed_total"], 0)
+        self.assertEqual(p.foreground_active(), 0)
+
+    def test_cancel_during_resume_write(self):
+        p, rid, replies = self.held_request()
+        cancelling = threading.Event()
+        send_cancel = p._send_cancel
+
+        def cancel(rid):
+            cancelling.set()
+            send_cancel(rid)
+
+        p._send_cancel = cancel
+        worker = threading.Thread(target=p.cancel, args=(rid,))
+
+        class Pipe(io.BytesIO):
+            def write(self, data):
+                if data.startswith(b"OPUS"):
+                    worker.start()
+                    assert cancelling.wait(2)
+                return super().write(data)
+
+        p.engine.stdin = Pipe()
+        p._resume_pending()
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        packets = p.engine.stdin.getvalue()
+        self.assertEqual(packets[:8], struct.pack("<4sI", b"OPUS", rid))
+        self.assertEqual(packets[-8:], struct.pack("<4sI", b"OPCX", rid))
+        self.assertEqual(p.metrics["requests_resumed_total"], 1)
+        self.assertEqual(p.foreground_active(), 0)
+        self.assertFalse(replies)
+
     def test_replay_eligibility(self):
         p = stub()
         for opts in [{}, dict(strict=True), dict(penalties=(1,0,1,())), dict(constrained=True)]:

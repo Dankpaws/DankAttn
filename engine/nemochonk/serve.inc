@@ -32,7 +32,6 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   auto bad = proto::bad_token_ids(q, VOCAB);
   if (!bad.empty()) return error(bad);
   if (q.ids.empty() || q.ids.size() >= capacity) return error("prompt outside context capacity");
-  for (auto t : q.force) if (t >= VOCAB) return error("invalid forced token");
 
   bool constrained = q.flags & 64u, thinking = q.flags & 4u;
   bool spec = (q.flags & 1u) && (!constrained || nc_opt_in("DANKATTN_NC_CONSTRAINED"));

@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, field
 from contextlib import aclosing
 
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 import engine_frontend as ef
 from json_schema_dfa import parse_response_format, validate_json_schema
 
@@ -27,15 +27,22 @@ class Choice:
     schema: dict | None = None
     lps: list = field(default_factory=list)
     lp_starts: list = field(default_factory=list)
+    pending_lp: dict | None = None
+    reasoning_lps: list = field(default_factory=list)
+    sent_reasoning_lp: int = 0
     sent_lp: int = 0
     fenced: bool | None = None
 
     def add_logprob(self, item):
         if not self.stopped:
-            self.lp_starts.append(len(self.sp.content))
-            self.lps.append(ef.format_logprob_entry(self.sp.tok, *item[1:]))
+            # The decoder determines the channel when the paired token arrives.
+            self.pending_lp = ef.format_logprob_entry(self.sp.tok, *item[1:])
 
     def delta(self, **fields):
+        if "reasoning_content" in fields:
+            probs = self.reasoning_lps[self.sent_reasoning_lp:]
+            self.sent_reasoning_lp = len(self.reasoning_lps)
+            return fields, ({"reasoning_content": probs} if probs else None)
         # Keep records for buffered stop candidates until their text is visible.
         end = self.sent_lp
         visible = len(self.sp.content) - len(self.held)
@@ -51,7 +58,19 @@ class Choice:
     def token(self, item, stops, keep, marker, eng, schema=False):
         if self.stopped:
             return
-        reason, content = self.sp.push(item)
+        if self.pending_lp is None:
+            reason, content = self.sp.push(item)
+        else:
+            start, before = len(self.sp.content), self.sp.n_reasoning
+            reason, content = self.sp.push(item)
+            if self.sp.n_reasoning != before:
+                # Opening/closing controls have no visible text of their own.
+                if item not in (getattr(self.sp, "think_close_id", None), getattr(self.sp, "open_id", None)):
+                    self.reasoning_lps.append(self.pending_lp)
+            else:
+                self.lp_starts.append(start)
+                self.lps.append(self.pending_lp)
+            self.pending_lp = None
         if reason:
             yield self.delta(reasoning_content=reason)
         if not content:
@@ -132,6 +151,8 @@ class Choice:
                 calls = []
         if rf:
             content, self.schema = check_schema(content, rf)
+            if rf.get("strict") and not self.schema["valid"]:
+                raise ef.ModelOutputError("invalid_structured_output", "Output failed JSON Schema validation")
         msg = {"role": "assistant", "content": content or None}
         if self.sp.reasoning:
             msg["reasoning_content"] = self.sp.reasoning
@@ -141,6 +162,8 @@ class Choice:
         self.result = dict(index=self.index, message=msg, finish_reason=finish)
         if want_lp:
             self.result["logprobs"] = {"content": self.lps}
+            if self.reasoning_lps:
+                self.result["logprobs"]["reasoning_content"] = self.reasoning_lps
         if self.in_tool and self.parser:
             return
         rest = content if self.fenced else self.held
@@ -153,19 +176,20 @@ class Choice:
             yield self.delta(tool_calls=[dict(c, index=i) for i, c in enumerate(calls)])
 
 
+def _reject_constant(value):
+    raise ValueError(f"{value} is not a JSON number")
+
+
 def check_schema(content, rf):
     cleaned = content or ""
     lines = cleaned.strip().split("\n")
     if cleaned.lstrip().startswith("```") and len(lines) >= 3 and lines[-1].strip() == "```":
         cleaned = "\n".join(lines[1:-1]).strip()
     try:
-        value = json.loads(cleaned)
+        value = json.loads(cleaned, parse_constant=_reject_constant)
     except ValueError as exc:
         return content, {"valid": False, "error": f"invalid json: {exc}"}
-    try:
-        ok, err = validate_json_schema(value, rf.get("schema"))
-    except (TypeError, ValueError, RecursionError) as exc:
-        return content, {"valid": False, "error": f"schema evaluation failed: {exc}"}
+    ok, err = validate_json_schema(value, rf.get("schema"))
     return cleaned, {"valid": ok, **({"error": err} if err else {})}
 
 
@@ -227,6 +251,7 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
     stream = body.get("stream", False)
     mode = stream_usage_mode or ef.parse_stream_options(body)
     rf = parse_response_format(body)
+    strict = bool(rf and rf.get("strict"))
     want_lp = bool(body.get("logprobs"))
     keep = max((len(s) - 1 for s in stop_strs), default=0)
     marker = tool_start if use_tools else None
@@ -263,9 +288,17 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
                         for choice in choices:
                             yield ef.make_sse_chunk(*meta, {"role": "assistant", "content": ""}, index=choice.index)
                     for delta, lp in deltas:
-                        if stream:
+                        if stream and not strict:
                             yield ef.make_sse_chunk(*meta, delta, logprobs=lp, index=c.index)
                     if c.stats is not None:
+                        # Strict SSE must publish exactly the validated message,
+                        # including any fence removal, never speculative deltas.
+                        if stream and strict:
+                            delta = dict(c.result["message"])
+                            delta.pop("role")
+                            if "tool_calls" in delta:
+                                delta["tool_calls"] = [dict(call, index=i) for i, call in enumerate(delta["tool_calls"])]
+                            yield ef.make_sse_chunk(*meta, delta, logprobs=c.result.get("logprobs"), index=c.index)
                         finished += 1
                         if stream:
                             u = usage(choices) if finished == len(choices) and mode == "inline" else None
@@ -296,7 +329,7 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
         if stream:
             # Prime before committing HTTP 200, so a refused first event keeps its status.
             first = await anext(source)
-            return StreamingResponse(sse(source, first), media_type="text/event-stream")
+            return ef.OwnedEventStream(sse(source, first), source.aclose)
         async for _ in source:
             pass
         return dict(id=rid, object="chat.completion", created=created, model=model_id,
@@ -376,13 +409,14 @@ async def complete_text(request, body, eng, lanes, tok, rid, created, model_id,
             if not stream:
                 raise
             yield "data: " + json.dumps({"error": ef.api_error(str(exc))[1]}) + "\n\n"
-        finally:
-            for c in choices:
-                if c.stats is None and not c.stopped:
-                    eng.cancel(c.eid)
+
+    async def release():
+        for c in choices:
+            if c.stats is None and not c.stopped:
+                eng.cancel(c.eid)
 
     if stream:
-        return StreamingResponse(events(), media_type="text/event-stream")
+        return ef.OwnedEventStream(events(), release)
     try:
         async for _ in events():
             pass
@@ -390,4 +424,6 @@ async def complete_text(request, body, eng, lanes, tok, rid, created, model_id,
         return ef.error_response(str(exc))
     except ef.ClientGone:
         return Response(status_code=499)
+    finally:
+        await release()
     return dict(meta, choices=[c.result for c in choices], usage=usage(choices))

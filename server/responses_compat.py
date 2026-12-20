@@ -220,7 +220,7 @@ def chat_to_responses(resp: dict, model_id: str) -> dict:
             "summary": [{"type": "summary_text", "text": msg["reasoning_content"]}],
         })
     text = msg.get("content") or ""
-    if text or not msg.get("tool_calls"):
+    if text or (not output and not msg.get("tool_calls")):
         output.append({
             "id": "msg_" + uuid.uuid4().hex[:20],
             "type": "message",
@@ -239,6 +239,10 @@ def chat_to_responses(resp: dict, model_id: str) -> dict:
             "arguments": fn.get("arguments", "{}"),
         })
     status = "incomplete" if choice.get("finish_reason") == "length" else "completed"
+    if status == "incomplete":
+        for item in output:
+            if item is output[-1] or item["type"] == "function_call":
+                item["status"] = status
     return {
         "id": "resp_" + uuid.uuid4().hex[:20],
         "object": "response",
@@ -339,14 +343,14 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
             finish_reason = "stop"
             last_usage = None
 
-            def _close_reasoning():
+            def _close_reasoning(status="completed"):
                 nonlocal rs_idx
                 if rs_idx is None:
                     return []
                 item = {
                     "id": rs_id,
                     "type": "reasoning",
-                    "status": "completed",
+                    "status": status,
                     "summary": [{"type": "summary_text", "text": rs_text}],
                 }
                 output_items[rs_idx] = item
@@ -354,7 +358,7 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                 rs_idx = None
                 return [ev]
 
-            def _close_message():
+            def _close_message(status="completed"):
                 nonlocal msg_idx
                 if msg_idx is None:
                     return []
@@ -362,7 +366,7 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                 item = {
                     "id": msg_id,
                     "type": "message",
-                    "status": "completed",
+                    "status": status,
                     "role": "assistant",
                     "content": [part],
                 }
@@ -405,7 +409,10 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                     delta = ch.get("delta") or {}
 
                     if delta.get("reasoning_content"):
+                        for e_str in _close_message():
+                            yield e_str
                         if rs_idx is None:
+                            rs_text = ""
                             rs_idx = len(output_items)
                             rs_id = "rs_" + uuid.uuid4().hex[:20]
                             item = {"id": rs_id, "type": "reasoning", "status": "in_progress", "summary": []}
@@ -421,6 +428,7 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                         for e_str in _close_reasoning():
                             yield e_str
                         if msg_idx is None:
+                            msg_text = ""
                             msg_idx = len(output_items)
                             msg_id = "msg_" + uuid.uuid4().hex[:20]
                             item = {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}
@@ -470,9 +478,10 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                     if ch.get("finish_reason"):
                         finish_reason = ch["finish_reason"]
 
-            for e_str in _close_reasoning():
+            status = "incomplete" if finish_reason == "length" else "completed"
+            for e_str in _close_reasoning(status):
                 yield e_str
-            for e_str in _close_message():
+            for e_str in _close_message(status):
                 yield e_str
             for t_idx in sorted(fc_map):
                 rec = fc_map[t_idx]
@@ -488,12 +497,11 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                     })
                 yield emit("response.output_item.done", {"output_index": rec["out_idx"], "item": item})
 
-            status = "incomplete" if finish_reason == "length" else "completed"
             final_resp = dict(
                 base_resp,
                 status=status,
                 output=output_items,
-                output_text=msg_text,
+                output_text="".join(i["content"][0]["text"] for i in output_items if i["type"] == "message"),
                 usage=_make_usage(last_usage),
                 incomplete_details={"reason": "max_output_tokens"} if status == "incomplete" else None,
             )

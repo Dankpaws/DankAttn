@@ -2,7 +2,10 @@
 """dankattn-parallel: Write multiple files or infill multiple code holes in parallel via DankAttn.
 
 Talks to DankAttn's 4-lane Split-KV/GDN endpoints (/v1/parallel and /v1/infill) on the
-the local DankAttn server (default http://127.0.0.1:8344) and writes the results straight to disk.
+local DankAttn server (default http://127.0.0.1:8344). Both commands require
+non-empty text for every requested region and reject symlink paths. Each file
+is replaced atomically with rollback on publication errors. Run one writer at
+a time. A crash can interrupt a multi-file update.
 
 Examples:
   # 1) Write 4 files simultaneously from CLI flags:
@@ -30,18 +33,135 @@ Examples:
     --hole parse_args::"Parse --timeout and --json flags" \\
     --hole fetch::"Use timeout and retry once on 5xx"
 """
-import argparse, json, os, sys, time, urllib.error, urllib.request
+import argparse, json, os, re, secrets, stat, sys, time, urllib.error, urllib.request
+from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
 
 DEFAULT_URL = os.environ.get("DANKATTN_URL", "http://127.0.0.1:8344")
 MAX_LANES = 4
 
 
 def _safe_join(base_dir: str, rel_path: str) -> str:
-    base = os.path.abspath(base_dir)
-    dest = os.path.abspath(os.path.join(base, rel_path))
-    if dest != base and not dest.startswith(base + os.sep):
-        raise ValueError(f"refusing to write outside target dir: {rel_path!r}")
-    return dest
+    path = Path(rel_path)
+    if path.is_absolute() or not path.parts or ".." in path.parts:
+        raise ValueError(f"expected a relative file inside target dir: {rel_path!r}")
+    return os.path.join(os.path.abspath(base_dir), str(path))
+
+
+@contextmanager
+def _parent(path, create=False):
+    # Walk from the filesystem root. Keep the final directory pinned through
+    # staging, publication and rollback, even if a pathname changes meanwhile.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # macOS exposes its system temporary directories through root aliases.
+    if sys.platform == "darwin" and path.startswith(("/tmp/", "/var/")):
+        path = "/private" + path
+    fd = os.open("/", flags)
+    try:
+        for part in Path(path).parts[1:-1]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _regular(fd, name):
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"refusing symlink or non-regular file: {name!r}")
+    return info
+
+
+def _unlink(fd, name):
+    with suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=fd)
+
+
+def _publish(outputs, dry_run):
+    """Stage all outputs before replacing any file. Keep originals for rollback."""
+    retained = set()
+
+    def remove_backup(fd, backup):
+        if backup not in retained:
+            _unlink(fd, backup)
+
+    with ExitStack() as stack:
+        staged = []
+        for path, data in outputs:
+            try:
+                fd = stack.enter_context(_parent(path, create=not dry_run))
+            except FileNotFoundError:
+                if dry_run:
+                    continue
+                raise
+            name = os.path.basename(path)
+            old = _regular(fd, name)
+            if dry_run:
+                continue
+            tmp = ".dankattn-" + secrets.token_hex(16)
+            raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            stack.callback(_unlink, fd, tmp)
+            with os.fdopen(raw, "wb") as f:
+                f.write(data)
+                if old:
+                    os.fchmod(raw, old.st_mode & 0o777)
+            backup = None
+            if old:
+                backup = tmp + ".old"
+                os.link(name, backup, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                stack.callback(remove_backup, fd, backup)
+            staged.append((fd, name, tmp, backup, path))
+
+        committed = []
+        try:
+            for fd, name, tmp, backup, path in staged:
+                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+                committed.append((fd, name, backup, path))
+        except BaseException:
+            failures = []
+            for fd, name, backup, path in reversed(committed):
+                try:
+                    if backup:
+                        os.replace(backup, name, src_dir_fd=fd, dst_dir_fd=fd)
+                    else:
+                        _unlink(fd, name)
+                except OSError as exc:
+                    failures.append(f"{path}: {exc}")
+                    if backup:
+                        retained.add(backup)
+                        failures.append(f"original saved at {Path(path).with_name(backup)}")
+            if failures:
+                raise RuntimeError("rollback incomplete: " + "; ".join(failures))
+            raise
+
+
+def _content(value, label):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"missing or empty generated text for {label!r}")
+    return (value if value.endswith("\n") else value + "\n").encode("utf-8")
+
+
+def _validate(res, expected):
+    if not isinstance(res, dict) or "error" in res or res.get("ok") is False:
+        raise ValueError("invalid generation response")
+    regions = res.get("regions")
+    if not isinstance(regions, dict) or set(regions) != expected:
+        raise ValueError(f"expected generated regions for {sorted(expected)!r}")
+    stats = res.get("stats", {})
+    if not isinstance(stats, dict):
+        raise ValueError("invalid generation stats")
+    return {key: _content(value, key) for key, value in regions.items()}, stats
 
 
 def _post_json(url: str, payload: dict, timeout: float = 300.0) -> dict:
@@ -107,7 +227,9 @@ def cmd_write(args) -> int:
         dest = _safe_join(out_dir, path)
         norm_files.append({"id": path, "spec": fspec, "dest": dest})
 
-    os.makedirs(out_dir, exist_ok=True)
+    if len({f["dest"] for f in norm_files}) != len(norm_files):
+        raise ValueError("duplicate output path")
+    outputs = []
     t0 = time.monotonic()
     total_tokens = 0
     written = []
@@ -124,25 +246,19 @@ def cmd_write(args) -> int:
             "stream": False,
         }
         res = _post_json(f"{args.url.rstrip('/')}/v1/parallel", payload)
-        regions = res.get("regions") or {}
-        st = res.get("stats") or {}
+        regions, st = _validate(res, {f["id"] for f in batch})
         total_tokens += int(st.get("total_tokens", 0))
-
         for f in batch:
-            content = regions.get(f["id"], "")
-            if content and not content.endswith("\n"):
-                content += "\n"
-            if not args.dry_run:
-                os.makedirs(os.path.dirname(f["dest"]), exist_ok=True)
-                with open(f["dest"], "w", encoding="utf-8") as fh:
-                    fh.write(content)
+            data = regions[f["id"]]
+            outputs.append((f["dest"], data))
             written.append({
                 "path": f["id"],
                 "abs_path": f["dest"],
-                "bytes": len(content.encode("utf-8")),
-                "lines": content.count("\n"),
+                "bytes": len(data),
+                "lines": data.count(b"\n"),
             })
 
+    _publish(outputs, args.dry_run)
     wall_s = max(1e-6, time.monotonic() - t0)
     summary = {
         "ok": True,
@@ -160,8 +276,11 @@ def cmd_write(args) -> int:
 def cmd_infill(args) -> int:
     in_path = os.path.abspath(args.file)
     out_path = os.path.abspath(args.out) if args.out else in_path
-    with open(in_path, "r", encoding="utf-8") as f:
-        code = f.read()
+    with _parent(in_path) as fd:
+        name = os.path.basename(in_path)
+        _regular(fd, name)
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), encoding="utf-8") as f:
+            code = f.read()
 
     holes = None
     if args.hole:
@@ -184,19 +303,15 @@ def cmd_infill(args) -> int:
     t0 = time.monotonic()
     res = _post_json(f"{args.url.rstrip('/')}/v1/infill", payload)
     wall_s = max(1e-6, time.monotonic() - t0)
-    stitched = res.get("code", "")
-    if stitched and not stitched.endswith("\n"):
-        stitched += "\n"
-    if not args.dry_run:
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(stitched)
-
-    st = res.get("stats") or {}
+    expected = ({h["id"] for h in holes} if holes else
+                set(re.findall(r"\[\[(?:EDIT|MASK):([A-Za-z0-9_.\-]+)\]\]", code)))
+    regions, st = _validate(res, expected)
+    _publish([(out_path, _content(res.get("code"), "code"))], args.dry_run)
     summary = {
         "ok": True,
         "dry_run": bool(args.dry_run),
         "file": out_path,
-        "holes": list((res.get("regions") or {}).keys()),
+        "holes": list(regions),
         "total_tokens": st.get("total_tokens", 0),
         "wall_s": round(wall_s, 3),
         "aggregate_tok_s": st.get("aggregate_tok_s", 0.0),

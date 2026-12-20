@@ -11,7 +11,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format, schema_system_hint, validate_json_schema
+from json_schema_dfa import (JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format,
+                             schema_system_hint, schema_validator, validate_json_schema)
 from responses_compat import register_responses_routes
 
 # Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
@@ -31,6 +32,38 @@ def env_alias(canonical: str, legacy: str | None = None, default: str = "") -> s
         if v is not None:
             return v
     return default
+
+
+class OwnedEventStream(StreamingResponse):
+    """Release already acquired resources even if sending headers fails."""
+
+    def __init__(self, source, release):
+        self._source = source
+        self._release = release
+        super().__init__(self._events(), media_type="text/event-stream")
+
+    async def aclose(self):
+        release, self._release = self._release, None
+        if release is not None:
+            try:
+                await self._source.aclose()
+            finally:
+                await release()
+
+    async def _events(self):
+        # Some adapters consume body_iterator directly without calling ASGI.
+        try:
+            async for event in self._source:
+                yield event
+        finally:
+            await self.aclose()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # An unstarted async generator never enters its finally block.
+            await self.aclose()
 
 
 class Unavailable(Exception):
@@ -755,39 +788,48 @@ class EngineProc:
     def _resume_pending(self):
         """Resubmit the requests held when the engine exited, to the restarted engine."""
         while True:
-            with self.streams_lock:
-                if not self.pending:
-                    return
-                rid = self.pending.pop(0)
-                rec = self.reqs.get(rid)
-                cb = self.streams.get(rid)
-                if rec is None or cb is None:
-                    continue
-                rec["resumes"] += 1
-                gen = list(rec["gen"])
-                budget = 0
-                if rec["think_budget"] and rec["thinking"]:
-                    # the engine counts the budget per submission; 1 is the floor so the flag stays meaningful
-                    budget = max(1, rec["think_budget"] - rec["nthink"])
-                pkt = self._pack(
-                    rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
-                    rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
-                    rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
-                )
+            # Match _reply_frontier's lock order. Until we own the writer,
+            # cancel can remove the pending RID locally. After the pop its
+            # OPCX must wait for this OPUS, even if the pipe blocks.
+            with self.write_lock:
+                with self.streams_lock:
+                    if not self.pending:
+                        return
+                    rid = self.pending.pop(0)
+                    rec = self.reqs.get(rid)
+                    cb = self.streams.get(rid)
+                    if rec is None or cb is None:
+                        continue
+                    rec["resumes"] += 1
+                    gen = list(rec["gen"])
+                    budget = 0
+                    if rec["think_budget"] and rec["thinking"]:
+                        # the engine counts the budget per submission; 1 is the floor so the flag stays meaningful
+                        budget = max(1, rec["think_budget"] - rec["nthink"])
+                    pkt = self._pack(
+                        rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
+                        rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
+                        rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
+                    )
+                try:
+                    self.engine.stdin.write(pkt)
+                    self.engine.stdin.flush()
+                except Exception:
+                    with self.streams_lock:
+                        self._release_foreground_locked(rid)
+                        cb = self.streams.pop(rid, None)
+                        self.reqs.pop(rid, None)
+                    if cb is None:  # demux already delivered the terminal event
+                        continue
+                else:
+                    cb = None
+            if cb is not None:
+                cb({"error": "engine exited"})
+                continue
             with self.load_lock:
                 self.metrics["requests_resumed_total"] += 1
             print(f"dankattn: resuming rid {rid} after {len(gen)} streamed tokens "
                   f"(prompt {len(rec['ids'])}, remaining {rec['max_new'] - len(gen)})", file=sys.stderr, flush=True)
-            try:
-                with self.write_lock:
-                    self.engine.stdin.write(pkt)
-                    self.engine.stdin.flush()
-            except Exception:
-                with self.streams_lock:
-                    self._release_foreground_locked(rid)
-                    self.streams.pop(rid, None)
-                    self.reqs.pop(rid, None)
-                cb({"error": "engine exited"})
 
     def _idle_watchdog(self):
         poll = min(5.0, max(0.5, self.idle_unload_s / 4.0))
@@ -1812,29 +1854,25 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
 
-
-        def _submit_one(choice_idx: int):
-            q: asyncio.Queue = asyncio.Queue()
-            cb = eng.metered(queue_callback(loop, q))
-            c_seed = (seed + choice_idx) & ((1 << 64) - 1)
-            eid = eng.submit(
-                ids, max_new, True, temp, top_p, top_k, c_seed, cb,
-                min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
-            )
-            return eid, q
-
         lanes = []
         try:
             for i in range(n_choices):
-                lanes.append(await asyncio.to_thread(_submit_one, i))
-        except Unavailable as e:
+                q = asyncio.Queue()
+                cb = eng.metered(queue_callback(loop, q))
+                # submit_async owns a late result until we take the RID here.
+                eid = await eng.submit_async(
+                    ids, max_new, True, temp, top_p, top_k, (seed + i) & ((1 << 64) - 1), cb,
+                    min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
+                )
+                lanes.append((eid, q))
+        except BaseException as e:
             for eid, _ in lanes:
                 eng.cancel(eid)
-            return unavailable(str(e))
-        except struct.error as e:
-            for eid, _ in lanes:
-                eng.cancel(eid)
-            return bad_request(f"request does not fit the engine protocol: {e}")
+            if isinstance(e, Unavailable):
+                return unavailable(str(e))
+            if isinstance(e, struct.error):
+                return bad_request(f"request does not fit the engine protocol: {e}")
+            raise
 
         from completion import complete_text
         return await complete_text(request, body, eng, lanes, tok, rid, created, model_id,
@@ -1873,6 +1911,13 @@ def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_t
     logprobs = bool(body.get("logprobs"))
     top_logprobs = num(body, "top_logprobs", int, 0, 0, 20) if logprobs else None
     rf = parse_response_format(body)
+    if rf and rf["type"] == "json_schema":
+        if not isinstance(rf["strict"], bool):
+            raise BadRequest("response_format.json_schema.strict must be a boolean")
+        try:
+            schema_validator(rf["schema"])
+        except ValueError as exc:
+            raise BadRequest(f"invalid response_format schema: {exc}") from exc
     raw_format = body.get("response_format")
     if raw_format is not None and rf is None and not (
             isinstance(raw_format, dict) and raw_format.get("type") == "text"):

@@ -54,6 +54,10 @@ Omit the token limit to accept the server default. An explicit limit must be pos
 
 The server counts the prompt once, uses the smallest cached prefix across choices and sums generated tokens. Prefill time sums the work across choices. Wall time uses the longest choice. For structured output, check `usage.dankattn.schema.valid`. With multiple choices, `schema.choices` contains individual validation results in index order.
 
+Chat Completions validates the final JSON against Draft 2020-12. Use local references such as `#/$defs/item`. Unresolved or external references return a request error. The token mask guides generation using a subset of the schema.
+
+Set `response_format.json_schema.strict` to `true` to require a match. Streaming sends the role first, then releases each choice’s content only after validation. Invalid output returns `invalid_structured_output` in the JSON response or an SSE error without `[DONE]`. With strict mode off, clients can read incremental output and inspect the validation result in usage.
+
 Grouped, constrained, penalized and explicitly strict requests fail on engine loss because a partial replay could change their result. Other requests can resume by prefill. Set `DANKATTN_RESUME=0` to disable recovery.
 
 ## Qwen4 sampling

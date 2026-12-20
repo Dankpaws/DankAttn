@@ -11,6 +11,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import unittest
 import uuid
 
@@ -118,10 +119,11 @@ class FakeEngineProc:
             "last_decode_tps": 0.0, "last_prefill_tps": 0.0,
             "requests_resumed_total": 0,
         }
-        import threading
         self.load_lock = threading.Lock()
         self.submitted = []
         self._rid = 0
+
+    submit_async = ef.EngineProc.submit_async
 
     def ensure_awake(self, timeout=60.0):
         return
@@ -221,6 +223,40 @@ def _build_test_app(script_fn):
 # ── Tests ────────────────────────────────────────────────────────────────────
 
 class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_during_second_choice(self):
+        app, eng = _build_test_app(None)
+        loop = asyncio.get_running_loop()
+        entered, late_cancel = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        cancelled = []
+
+        def submit(*args, **kw):
+            eng._rid += 1
+            if eng._rid == 2:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+            return eng._rid
+
+        def cancel(rid):
+            cancelled.append(rid)
+            if rid == 2:
+                loop.call_soon_threadsafe(late_cancel.set)
+
+        eng.submit, eng.cancel = submit, cancel
+        req = TestClient(app)._call("POST", "/v1/completions", dict(prompt=[1], n=3))
+        task = asyncio.create_task(req)
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(cancelled, [1])
+        finally:
+            release.set()
+        await asyncio.wait_for(late_cancel.wait(), 3)
+        self.assertEqual(cancelled, [1, 2])
+        self.assertEqual(eng._rid, 2)
+
     async def test_burst_shares_wakeup_and_rearms(self):
         class Loop:
             def __init__(self):
@@ -560,6 +596,34 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
             with self.assertRaises(ef.BadRequest):
                 ef.parse_chat_params({"temperature": value})
 
+    def test_truncated_items_and_repeated_reasoning(self):
+        for msg, expected in [
+            (dict(reasoning_content="R"), ["incomplete"]),
+            (dict(reasoning_content="R", content="A"), ["completed", "incomplete"]),
+            (dict(content="A"), ["incomplete"]),
+        ]:
+            out = rc.chat_to_responses(dict(choices=[dict(message=msg, finish_reason="length")]), "m")
+            self.assertEqual([item["status"] for item in out["output"]], expected)
+
+        app = FastAPI()
+
+        @app.post("/v1/chat/completions")
+        async def chat(request: Request):
+            async def chunks():
+                for key, text in [("reasoning_content", "R1"), ("content", "A"), ("reasoning_content", "R2")]:
+                    yield "data: " + json.dumps(dict(choices=[dict(delta={key: text})])) + "\n\n"
+                yield 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+            return rc.StreamingResponse(chunks())
+
+        rc.register_responses_routes(app, "m", Request.json, None, ValueError)
+        res = TestClient(app).post("/v1/responses", json=dict(input="hi", stream=True))
+        events = TestCompletionEdges.events(res)
+        items = events[-1]["response"]["output"]
+        self.assertEqual(items, [e["item"] for e in events if e["type"] == "response.output_item.done"])
+        self.assertEqual([i["status"] for i in items], ["completed", "completed", "incomplete"])
+        self.assertEqual(items[-1]["summary"][0]["text"], "R2")
+        self.assertEqual(events[-1]["response"]["output_text"], "A")
+
     def test_responses_truncated_function(self):
         fragment = ("<tool_calls:opensource><tool_call:opensource>lookup\n"
                     "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Par")
@@ -697,6 +761,22 @@ class TestCompletionEdges(unittest.TestCase):
             res = asyncio.run(asyncio.wait_for(req, timeout=2))
             self.assertIn("error", res.text)
             self.assertEqual(eng.cancelled, [2])
+
+    def test_reasoning_logprobs(self):
+        from completion import Choice
+        sp = ef.Splitter(FakeTokenizer(), True, "!", think_close_id=33)
+        c = Choice(0, 1, None, sp, None)
+        chunks = []
+        for t in b"R!AB":
+            c.add_logprob(("logprob", t, -1., []))
+            chunks.extend(c.token(t, [], 0, None, None))
+        self.assertEqual(list(chunks[0][1]), ["reasoning_content"])
+        self.assertEqual(c.lp_starts, [0, 1])
+        c.stats = dict(length=False, generated=4)
+        list(c.finish(lambda s: (s.content, []), False, 10, None, None, True))
+        lp = c.result["logprobs"]
+        self.assertEqual([e["token"] for e in lp["content"]], ["A", "B"])
+        self.assertEqual(lp["reasoning_content"], chunks[0][1]["reasoning_content"])
 
     def test_offsets_stop_buffer_and_usage(self):
         for text in ("abc", "abcSTOPmore"):
