@@ -1,16 +1,18 @@
 """Offline converter transactions. Full fixtures require torch and safetensors."""
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.check_pack import check
-from tools.pack_install import conversion
+from tools.pack_install import conversion, replace_overlay
 
 try:
     import torch
@@ -30,6 +32,16 @@ class PackConversion(unittest.TestCase):
 
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.out.iterdir()}
+
+    def test_overlay_ownership(self):
+        man = dict(files=["base.bin", "pack-mtp-00.bin", "pack-dh-00.bin"],
+                   tensors={"MTP.old": dict(file=1), "MTP.lm_head_sub": dict(file=2, sfile=2)},
+                   rel_mse={"MTP.old": 1, "MTP.lm_head_sub": 2})
+        writer = SimpleNamespace(files=["pack-mtp-00.bin"], tensors={"MTP.new": dict(file=0, sfile=0)})
+        replace_overlay(man, "pack-mtp-", writer, {"MTP.new": 3})
+        self.assertEqual(man["tensors"], {"MTP.lm_head_sub": dict(file=1, sfile=1),
+                                          "MTP.new": dict(file=2, sfile=2)})
+        self.assertEqual(man["rel_mse"], {"MTP.lm_head_sub": 2, "MTP.new": 3})
 
     def test_commit_failures(self):
         self.manifest.write_text(json.dumps(dict(format="opus-pack-v0", files=["a"],
@@ -112,6 +124,31 @@ class PackConversion(unittest.TestCase):
         self.assertEqual(json.loads(self.manifest.read_text())["files"], ["base.bin", "pack-mtp-00.bin"])
         self.assertEqual((self.out / "pack-df2-00.bin").read_bytes(), overlay)
         check(self.out, "dflash2_manifest.json")
+
+        # Draft heads share the MTP namespace but own different shards.
+        from tokenizers import Tokenizer, models
+        from convert.pack import Writer
+        Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>")).save(str(self.root / "tokenizer.json"))
+        draft = ROOT / "convert/draft_head.py"
+        args = [str(draft), str(self.root), str(self.out), "32"]
+        for _ in range(2):
+            subprocess.run([sys.executable, *args], check=True, capture_output=True, timeout=60)
+        before = self.snapshot()
+        with patch.object(sys, "argv", args), patch.object(Writer, "raw", side_effect=OSError("ID write")):
+            with self.assertRaisesRegex(OSError, "ID write"):
+                runpy.run_path(str(draft))
+        self.assertEqual(before, self.snapshot())
+
+        subprocess.run([sys.executable, ROOT / "convert/pack_mtp.py", self.root, self.out],
+                       check=True, capture_output=True, timeout=60)
+        check(self.out)
+        man = json.loads(self.manifest.read_text())
+        self.assertEqual(man["files"], ["base.bin", "pack-dh-00.bin", "pack-mtp-00.bin"])
+        self.assertEqual((self.out / "pack-dh-00.bin").read_bytes(), before["pack-dh-00.bin"])
+        for key in ("MTP.lm_head_sub", "MTP.lm_head_sub_ids"):
+            self.assertEqual(man["tensors"][key]["file"], 1)
+        self.assertEqual(man["tensors"]["MTP.lm_head_sub"]["sfile"], 1)
+        self.assertIn("MTP.lm_head_sub", man["rel_mse"])
 
     @unittest.skipUnless(torch, "requires conversion dependencies")
     def test_nemochonk_rerun(self):

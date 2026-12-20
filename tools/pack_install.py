@@ -74,6 +74,34 @@ def conversion(output, validate):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def replace_overlay(man, prefix, writer, errors):
+    """Replace tensors owned by this shard family, remapping retained weights and scales."""
+    files = []
+    indices = {}
+    for i, name in enumerate(man["files"]):
+        if not name.startswith(prefix):
+            indices[i] = len(files)
+            files.append(name)
+    man["files"] = files
+    for key, tensor in list(man["tensors"].items()):
+        if tensor["file"] not in indices:
+            del man["tensors"][key]
+            man["rel_mse"].pop(key, None)
+            continue
+        for field in ("file", "sfile"):
+            if field in tensor:
+                tensor[field] = indices[tensor[field]]
+    base = len(man["files"])
+    for k, t in writer.tensors.items():
+        t = dict(t)
+        t["file"] += base
+        if "sfile" in t:
+            t["sfile"] += base
+        man["tensors"][k] = t
+    man["files"] += writer.files
+    man["rel_mse"].update(errors)
+
+
 def main(path, stage=None):
     dest = Path(path)
     guard(dest)  # Check again after a potentially long download.

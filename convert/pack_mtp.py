@@ -7,7 +7,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from tools.check_pack import check
-from tools.pack_install import conversion
+from tools.pack_install import conversion, replace_overlay
 from convert.pack import Writer, _env, gu_rows, hc_up_rows
 
 src, out = sys.argv[1], sys.argv[2]
@@ -90,32 +90,7 @@ with conversion(out, check) as stage:
         rel[d + ".lm_head_w4"] = W.linear(d + ".lm_head_w4", T("lm_head.weight"), 4, 128)
         W.raw(d + ".norm_hid", T("mtp.pre_fc_norm_hidden.weight").numpy())
 
-    # A rerun replaces the previous MTP records. Other tensor indices can
-    # point past those shards, so remap both weights and scales.
-    files = []
-    indices = {}
-    for i, name in enumerate(man["files"]):
-        if not name.startswith("pack-mtp-"):
-            indices[i] = len(files)
-            files.append(name)
-    man["files"] = files
-    for key, tensor in list(man["tensors"].items()):
-        if key.startswith("MTP."):
-            del man["tensors"][key]
-            man["rel_mse"].pop(key, None)
-            continue
-        for field in ("file", "sfile"):
-            if field in tensor:
-                tensor[field] = indices[tensor[field]]
-    base = len(man["files"])
-    for k, t in W.tensors.items():
-        t = dict(t)
-        t["file"] += base
-        if "sfile" in t:
-            t["sfile"] += base
-        man["tensors"][k] = t
-    man["files"] += W.files
-    man["rel_mse"].update(rel)
+    replace_overlay(man, "pack-mtp-", W, rel)
     man["mtp"] = True
     with (stage / "manifest.json").open("w") as f:
         json.dump(man, f, indent=1)
