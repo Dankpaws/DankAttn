@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import pack as P
+from tools import pack_install  # noqa: E402
 from layout import pack_codes, pack_scales
 import ernie55_golden as G
 import gptq_w2 as GQ2
@@ -107,6 +108,11 @@ def main():
     ap.add_argument("--max_layers", type=int, default=0, help="Debug: pack only first N layers")
     ap.add_argument("--layer_range", default="", help="Optional START:END layer slice (e.g. 0:22 or 22:43) for multi-GPU packing")
     args = ap.parse_args()
+    with pack_install.in_place(args.out):
+        _write(args)
+
+
+def _write(args):
 
     t0 = time.time()
     os.makedirs(args.out, exist_ok=True)

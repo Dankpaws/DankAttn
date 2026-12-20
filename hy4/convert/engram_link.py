@@ -13,8 +13,16 @@ import numpy as np
 sys.path.insert(0, "/mnt/lmcache-nvme/hy4/llama.cpp/gguf-py")
 from gguf import GGUFReader  # noqa: E402
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+from tools import pack_install  # noqa: E402
+
 
 def main(pack, gguf, gguf_engine_path, ckpt=None):
+    with pack_install.in_place(pack):
+        _write(pack, gguf, gguf_engine_path, ckpt)
+
+
+def _write(pack, gguf, gguf_engine_path, ckpt=None):
     man_p = os.path.join(pack, "manifest.json")
     man = json.load(open(man_p))
     r = GGUFReader(gguf)

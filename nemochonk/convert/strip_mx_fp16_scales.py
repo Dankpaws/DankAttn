@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.nemochonk_pack import check_pack
+from tools import pack_install
 
 HEADER = struct.Struct("<8sIIQQ")
 DESC = struct.Struct("<64sIIII4I6Q")
@@ -220,7 +221,10 @@ def convert(src: Path, dst: Path) -> int:
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix=f".{dst.name}.") as tmp:
         stage = Path(tmp)
         saved = write_pack(src, stage)
-        stage.rename(dst)
+        with pack_install.publication_lock(dst):
+            if dst.exists() or dst.is_symlink():
+                raise FileExistsError(f"destination already exists: {dst}")
+            stage.rename(dst)
     return saved
 
 

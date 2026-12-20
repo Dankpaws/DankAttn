@@ -20,6 +20,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "convert"))
 import pack as P  # noqa: E402
+from tools import pack_install  # noqa: E402
 
 torch.set_grad_enabled(False)
 
@@ -37,6 +38,11 @@ def main():
     ap.add_argument("out", help="DankAttn pack dir to write pack-mtp.bin + mtp_manifest.json into")
     ap.add_argument("--mlp-bits", type=int, default=6, choices=[6, 8])
     args = ap.parse_args()
+    with pack_install.in_place(args.out):
+        _write(args)
+
+
+def _write(args):
 
     t0 = time.time()
     cfg = json.load(open(os.path.join(args.src, "config.json")))

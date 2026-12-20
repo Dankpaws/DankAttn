@@ -19,6 +19,7 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "convert"))
 import pack as P  # noqa: E402
+from tools import pack_install  # noqa: E402
 
 torch.set_grad_enabled(False)
 
@@ -68,6 +69,11 @@ class DflyWriter(P.Writer):
 
 
 def main(src, base, out):
+    with pack_install.in_place(out):
+        _write(src, base, out)
+
+
+def _write(src, base, out):
     t0 = time.time()
     os.makedirs(out, exist_ok=True)
     cfg = json.load(open(os.path.join(src, "config.json")))
