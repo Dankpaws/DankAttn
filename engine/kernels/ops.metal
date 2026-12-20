@@ -1758,20 +1758,47 @@ kernel void gdn_scan(device const float* y [[buffer(0)]], device float* convh [[
 kernel void gdn_post(device const float* y [[buffer(0)]], device const float* oraw [[buffer(1)]],
                      device const float* nw [[buffer(2)]], device act_t* of [[buffer(3)]],
                      constant GdnArgs& a [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
-                     ushort t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float tmp[4];
   const uint r = g.x, hv = g.y;
   const uint C = 2 * a.nk * a.dk + a.nv * a.dv;
-  const float o = oraw[(size_t(r) * a.nv + hv) * a.dv + t];
-  const float p = simd_sum(o * o);
-  if (lane == 0) tmp[sg] = p;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const size_t base = (size_t(r) * a.nv + hv) * a.dv;
+  if (a.dv == 128) {
+    // Single simdgroup handles 4 chunks of 32 lanes, preserving the exact
+    // ((p0 + p1) + p2) + p3 reduction order of the 4-simdgroup kernel with no barrier.
+    float o[4];
+    float o2 = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < 4; i++) {
+      const float oi = oraw[base + i * 32 + lane];
+      o[i] = oi;
+      o2 += simd_sum(oi * oi);
+    }
+    const float inv = rsqrt(o2 / 128.0f + EPS);
+    #pragma unroll
+    for (uint i = 0; i < 4; i++) {
+      const uint t = i * 32 + lane;
+      const float z = psum(y, a.split, a.M, a.N, r, C + hv * 128 + t);
+      const float v = o[i] * inv * nw[t] * gdn_gate(z);
+      of[frag_off(r, hv * 128 + t, a.nv * 128)] = act_t(v);
+    }
+    return;
+  }
   float o2 = 0.0f;
-  for (ushort i = 0; i < 4; i++) o2 += tmp[i];
-  const float z = psum(y, a.split, a.M, a.N, r, C + hv * a.dv + t);
-  const float v = o * rsqrt(o2 / float(a.dv) + EPS) * nw[t] * gdn_gate(z);
-  of[frag_off(r, hv * a.dv + t, a.nv * a.dv)] = act_t(v);
+  for (uint s = 0; s < a.dv; s += 32) {
+    const uint t = s + lane;
+    const float o = t < a.dv ? oraw[base + t] : 0.0f;
+    o2 += simd_sum(o * o);
+  }
+  const float inv = rsqrt(o2 / float(a.dv) + EPS);
+  for (uint s = 0; s < a.dv; s += 32) {
+    const uint t = s + lane;
+    if (t < a.dv) {
+      const float o = oraw[base + t];
+      const float z = psum(y, a.split, a.M, a.N, r, C + hv * a.dv + t);
+      const float v = o * inv * nw[t] * gdn_gate(z);
+      of[frag_off(r, hv * a.dv + t, a.nv * a.dv)] = act_t(v);
+    }
+  }
 }
 
 // argmax / sample index -> token id for the restricted draft head

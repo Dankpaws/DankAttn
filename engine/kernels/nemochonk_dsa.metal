@@ -712,11 +712,18 @@ static inline void nc_dsa_prefill_row(device const float* q, device const uchar*
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const bfloat4 weights = sh.prob[2 * (i & 1) + (l >> 4)][(l & 15) + 16 * (i >> 1)];
-      const float rescale = sh.norm[m0 + 8 * (i & 1)].x;
-      for (int e = 0; e < 4; ++e) {
-        p[4*i+e] = weights[e];
-        o0[4*i+e] *= rescale;
-        o1[4*i+e] *= rescale;
+      for (int e = 0; e < 4; ++e) p[4*i+e] = weights[e];
+    }
+    const float rescale0 = sh.norm[m0].x;
+    const float rescale1 = sh.norm[m0 + 8].x;
+    if (simd_any(rescale0 != 1.0f || rescale1 != 1.0f)) {
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float rescale = (i & 1) ? rescale1 : rescale0;
+        for (int e = 0; e < 4; ++e) {
+          o0[4*i+e] *= rescale;
+          o1[4*i+e] *= rescale;
+        }
       }
     }
     #pragma unroll

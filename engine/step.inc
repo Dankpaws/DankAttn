@@ -728,7 +728,7 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
   [e setBuffer:l.gnorm.b offset:l.gnorm.off atIndex:2];
   [e setBuffer:of offset:0 atIndex:3];
   [e setBytes:&ga length:sizeof ga atIndex:4];
-  [e dispatchThreadgroups:MTLSizeMake(M, nv, 1) threadsPerThreadgroup:MTLSizeMake(dv, 1, 1)];
+  [e dispatchThreadgroups:MTLSizeMake(M, nv, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 // Sampled rows overwrite out[row] (the argmax). Two stages (sample_chunk on chunks x rows, then sample_merge)

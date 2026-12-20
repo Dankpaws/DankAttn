@@ -12,7 +12,9 @@ id-for-id against `Qwen4Tokenizer.tokenize_segment` on 3,003 fuzz strings, tests
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import threading
 
 from tokenizers import Tokenizer
 
@@ -33,15 +35,39 @@ EFFORT_ALIASES = {
 class SegmentTokenizer:
     """`tokenize_segment(text, allow_special)` over a tokenizer.json, as Qwen4ChatEncoder needs."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, cache_max_entries: int = 4096, cache_max_chars: int = 2_000_000):
         with open(path, encoding="utf-8") as f:
             spec = json.load(f)
         self.full = Tokenizer.from_str(json.dumps(spec))
         # without its added tokens the tokenizer reads control-token spellings as ordinary text
         self.plain = Tokenizer.from_str(json.dumps(dict(spec, added_tokens=[])))
+        self._cache: OrderedDict[tuple[bool, str], tuple[int, ...]] = OrderedDict()
+        self._cache_chars = 0
+        self._cache_max_entries = cache_max_entries
+        self._cache_max_chars = cache_max_chars
+        self._cache_lock = threading.Lock()
 
     def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]:
-        return (self.full if allow_special else self.plain).encode(text, add_special_tokens=False).ids
+        if not text:
+            return []
+        key = (allow_special, text)
+        with self._cache_lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                return list(hit)
+        ids = tuple((self.full if allow_special else self.plain).encode(text, add_special_tokens=False).ids)
+        if self._cache_max_entries > 0 and len(text) <= self._cache_max_chars:
+            with self._cache_lock:
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                else:
+                    self._cache[key] = ids
+                    self._cache_chars += len(text)
+                    while len(self._cache) > self._cache_max_entries or self._cache_chars > self._cache_max_chars:
+                        (_, old_text), _ = self._cache.popitem(last=False)
+                        self._cache_chars -= len(old_text)
+        return list(ids)
 
     def decode(self, token_ids, **kwargs) -> str:
         ids = [token_ids] if isinstance(token_ids, int) else list(token_ids)
