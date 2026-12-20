@@ -118,8 +118,14 @@ class PackConversion(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(bad, result.stderr)
             self.assertFalse(dest.exists())
-        assets = {"tokenizer.json": "{}", "chat_template.jinja": "template",
-                  "ngram.json": json.dumps(dict(bits=16, dim=2, group=2, shards=[dict(file="table.bin", rows=1, w=0)])), "table.bin": "data",
+        assets = {"tokenizer.json": json.dumps({"version": "1.0", "model": {"type": "WordLevel", "vocab": {"<unk>": 0}, "unk_token": "<unk>"}}),
+                  "chat_template.jinja": "template",
+                  "ngram.json": json.dumps(dict(
+                      ngram_size=2, heads_per_ngram=1, eos=0, mult=[1, 3],
+                      head_sizes=[1], head_offsets=[0],
+                      bits=16, dim=8, group=8,
+                      shards=[dict(file="table.bin", rows=1, w=0)])),
+                  "table.bin": "0" * 16,
                   "dflash2_manifest.json": json.dumps(dict(files=["draft.bin"], vocab_valid=32,
                       dflash2_config=dict(hidden_size=32), tensors={"draft": dict(file=0, off=0, bytes=5)})), "draft.bin": "draft"}
         for path, data in assets.items():
@@ -211,8 +217,13 @@ class PackConversion(unittest.TestCase):
         from tools.check_pack import check_launch
         cfg = dict(hidden_size=128, hc_count=1, hc_lowrank=128, vocab_size=32,
                    num_hidden_layers=1, hidden_act="silu", layer_types=["full_attention"],
+                   rope_parameters=dict(rope_theta=10000, partial_rotary_factor=0.5),
                    num_attention_heads=1, num_key_value_heads=1, head_dim=128,
-                   indexer_head_dim=32, indexer_n_heads=1)
+                   indexer_head_dim=32, indexer_n_heads=1,
+                   indexer_compress_ratio=2, indexer_budget=32,
+                   linear_num_key_heads=1, linear_num_value_heads=1,
+                   linear_key_head_dim=8, linear_value_head_dim=8,
+                   intermediate_size=128)
         (self.root / "config.json").write_text(json.dumps({"text_config": cfg}))
         pre = "model.language_model."
         mixer = pre + "hyper_connection_mixer."
@@ -246,7 +257,9 @@ class PackConversion(unittest.TestCase):
         pack.main(self.root, self.out)
         compat = self.root / "tokenizer-compat"
         compat.mkdir()
-        (compat / "tokenizer.json").write_text("{}")
+        (compat / "tokenizer.json").write_text(json.dumps({
+            "version": "1.0", "model": {"type": "WordLevel", "vocab": {"<unk>": 0}, "unk_token": "<unk>"}
+        }))
         (self.root / "chat_template.jinja").write_text("template")
         subprocess.run([sys.executable, "-P", ROOT / "convert/pack.py", self.root, self.out, "--finalize"],
                        check=True, capture_output=True)

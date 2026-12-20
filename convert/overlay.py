@@ -339,7 +339,7 @@ def main(args):
                         or draft["vocab_valid"] != man["config"]["vocab_size"]):
                     raise ValueError("incompatible DFlash2 sidecar")
         if (stage / "ngram.json").exists():
-            check_ngram(stage, man)
+            check_ngram(stage, man, local=True)
         W = Ovl(stage, stats=stats)
         rel = {}
         try:
