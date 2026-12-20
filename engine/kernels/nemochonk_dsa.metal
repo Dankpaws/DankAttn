@@ -845,6 +845,62 @@ kernel void nc_kv_store_bf16_lanes(device const float* k [[buffer(0)]], device c
     device const float* wi [[buffer(4)]], device uint* selected [[buffer(5)]], \
     device uint* scratch [[buffer(6)]], device const uint* pt [[buffer(7)]], constant NcDsaLanesArgs& a [[buffer(8)]]
 
+// Up to four consecutive rows sharing a page table form one 16x32
+// matrix product (four heads per row). Every SIMD group directly reads
+// a 32-key panel. Unrelated requests never share key addresses.
+kernel void nc_idx_scores_mpp_lanes(NC_IDX_LANES_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
+                                    ushort t [[thread_index_in_threadgroup]]) {
+  const uint r0 = g.y, id = a.lanes[r0].lane_id;
+  if (r0 % 4 && a.lanes[r0-1].lane_id == id) return;
+  uint end = r0 + 1, last = a.lanes[r0].pos;
+  while (end < a.B && end % 4 && a.lanes[end].lane_id == id) {
+    last = max(last, a.lanes[end].pos);
+    ++end;
+  }
+  const uint base = 128*g.x + 32*(t/32);
+  if (base > last || last < 2048) return;
+  const uint p = nc_phys(pt + size_t(id)*NC_MAX_PAGES, base);
+  const ushort l = t % 32, m0 = ((l >> 1) & 3) + 4 * (l >> 4);
+  const ushort n0 = 4 * (l & 1) + 8 * ((l >> 3) & 1);
+  constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = op.template get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  for (int i = 0; i < 16; ++i) acc[i] = 0;
+  #pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    for (int u = 0; u < 2; ++u) {
+      uint d = c * 8 + n0 / 4 + 4 * u;
+      for (int b = 0; b < 4; ++b) {
+        uint j = m0 + 8 * b;
+        float4 v = base+j <= last ? nc_expand(k[size_t(p+j)*32+d]) : float4(0);
+        for (int e = 0; e < 4; ++e) right[16*u + 4*b + e] = bfloat(v[e]);
+        if (b < 2) {
+          uint h = 4*r0+j;
+          float4 x = h < 4*end ? nc_expand(q[h*32+d]) : float4(0);
+          for (int e = 0; e < 4; ++e) left[8*u + 4*b + e] = bfloat(x[e]);
+        }
+      }
+    }
+    op.run(left, right, acc);
+  }
+  for (int i = 0; i < 4; ++i) {
+    uint h = 4*r0 + m0 + 8*(i&1), r = h/4;
+    uint j = n0 + 16*(i>>1);
+    float4 v = float4(acc[4*i],acc[4*i+1],acc[4*i+2],acc[4*i+3]), scale;
+    for (int e = 0; e < 4; ++e) scale[e] = base+j+e <= last ? ks[p+j+e] : 0;
+    float4 val = max(v*scale,float4(0)) * (r < end ? nc_idx_weight(wi[h],qs[h]) : 0);
+    float4 score = float4(0);
+    for (ushort b = 0; b < 4; ++b) score += simd_shuffle(val, ushort((l & ~6u) | (b << 1)));
+    uint s = base+j+(h&3);
+    if (r < end && a.lanes[r].pos >= max(2048u,s))
+      scratch[size_t(r)*a.stride+s] = nc_idx_bits(score[h&3]);
+  }
+}
+
+
+
 kernel void nc_idx_scores_small_lanes(NC_IDX_LANES_BUFFERS, uint2 g [[threadgroup_position_in_grid]],
                                       ushort t [[thread_index_in_threadgroup]]) {
   const uint b = g.y;

@@ -326,7 +326,7 @@ struct Model::Impl {
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_lanes) X(gdp_decode_step_ogate_lanes_v2) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) X(gdp_wave) \
   X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_fp8_quant_store_lanes) X(idx_key_store) X(idx_key_store_lanes) \
   X(idx_score_topk2048) X(idx_score_topk2048_lanes) X(idx_scores) \
-  X(idx_hist) X(idx_hist_lanes) X(idx_cut) X(idx_cut_lanes) X(idx_compact) X(idx_compact_lanes) X(idx_scores_small) X(idx_scores_small_lanes) X(idx_scores_four_lanes) X(idx_scores_pair_lanes) \
+  X(idx_hist) X(idx_hist_lanes) X(idx_cut) X(idx_cut_lanes) X(idx_compact) X(idx_compact_lanes) X(idx_scores_small) X(idx_scores_small_lanes) X(idx_scores_four_lanes) X(idx_scores_pair_lanes) X(idx_scores_mpp_lanes) \
   X(kv_store_bf16) X(kv_store_bf16_lanes) X(kv_store_fp8) X(kv_store_fp8_lanes) X(layernorm_f32) X(moe_combine_rmsnorm) \
   X(moe_plan_lists) X(moe_router_scores) X(moe_router_scores_multi) X(moe_router_scores_five) \
   X(moe_router_top10) X(moe_router_top10_plan) \
@@ -354,6 +354,7 @@ struct Model::Impl {
   dankattn::Rec rec;
   uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
   const bool gdp_wave = dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,false);
+  bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,false);
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
   const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
   bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
@@ -1137,7 +1138,15 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
     for (uint32_t i = 0; paired && i < da.B; i += 2)
       paired = da.lanes[i].lane_id == da.lanes[i+1].lane_id &&
                da.lanes[i].pos + 1 == da.lanes[i+1].pos;
-    if (paired) run(nc_idx_scores_pair_lanes,grid((max_keys+31)/32,da.B/2),256,args,da,8);
+    // MPP wins for long verification spans sharing a table. Keep independent
+    // decode rows and short or uneven batches on their original dispatch.
+    bool grouped = index_mpp && da.B >= 2 && da.B % 2 == 0;
+    for (uint32_t r = 0; grouped && r < da.B; r += 2) {
+      grouped = da.lanes[r].pos >= 131072 && da.lanes[r].lane_id == da.lanes[r+1].lane_id &&
+                da.lanes[r].pos + 1 == da.lanes[r+1].pos;
+    }
+    if (grouped) run(nc_idx_scores_mpp_lanes,grid((max_keys+127)/128,da.B),128,args,da,8);
+    else if (paired) run(nc_idx_scores_pair_lanes,grid((max_keys+31)/32,da.B/2),256,args,da,8);
     else if (four_keys) run(nc_idx_scores_four_lanes,grid((max_keys+31)/32,da.B),256,args,da,8);
     else run(nc_idx_scores_small_lanes,grid((max_keys+7)/8,da.B),256,args,da,8);
     run(nc_idx_hist_lanes,grid(da.parts,da.B),256,args,da,8);
@@ -2020,6 +2029,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   mm_src=mtl::slurp(root+"mm2.metal");
   for (size_t i=0;i<pso_count;++i) {
     std::string_view fn = names[i];
+    if (i==nc_idx_scores_mpp_lanes && !index_mpp) continue;
     if (i==nc_gdp_wave && !gdp_wave) continue;
     if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
     if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair) continue;
