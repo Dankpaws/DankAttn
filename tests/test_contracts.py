@@ -74,6 +74,24 @@ async def collect(response):
 
 
 class Contracts(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_primed_chat_before_first_body(self):
+        eng = Engine()
+        response = await complete(eng, [[ord("x")], []], True)
+        started = asyncio.Event()
+
+        async def send(message):
+            self.assertEqual(message["type"], "http.response.start")
+            started.set()
+            await asyncio.Event().wait()
+
+        async def receive():
+            await started.wait()
+            return {"type": "http.disconnect"}
+
+        await asyncio.wait_for(response({"type": "http", "asgi": {"spec_version": "2.3"}},
+                                        receive, send), 2)
+        self.assertEqual(eng.cancelled, [1, 2])
+
     async def test_answer_continuation(self):
         # A whole prompt isn't required to check ownership, room and exact ids.
         for closed in (False, True):

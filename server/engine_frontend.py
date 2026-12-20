@@ -34,6 +34,38 @@ def env_alias(canonical: str, legacy: str | None = None, default: str = "") -> s
     return default
 
 
+class OwnedEventStream(StreamingResponse):
+    """Release already acquired resources even if sending headers fails."""
+
+    def __init__(self, source, release):
+        self._source = source
+        self._release = release
+        super().__init__(self._events(), media_type="text/event-stream")
+
+    async def aclose(self):
+        release, self._release = self._release, None
+        if release is not None:
+            try:
+                await self._source.aclose()
+            finally:
+                await release()
+
+    async def _events(self):
+        # Some adapters consume body_iterator directly without calling ASGI.
+        try:
+            async for event in self._source:
+                yield event
+        finally:
+            await self.aclose()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # An unstarted async generator never enters its finally block.
+            await self.aclose()
+
+
 class Unavailable(Exception):
     pass
 

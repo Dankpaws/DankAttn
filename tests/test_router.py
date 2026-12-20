@@ -7,7 +7,8 @@ import sys
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from starlette.requests import ClientDisconnect
 import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
@@ -78,6 +79,48 @@ class Proxy(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_buffered_read(self):
         await self.cancel_worker(False)
+
+    async def test_disconnect_at_headers(self):
+        from completion import complete_text
+
+        async def disconnect(response, version):
+            started = asyncio.Event()
+
+            async def receive():
+                await started.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                self.assertEqual(message["type"], "http.response.start")
+                started.set()
+                if version == "2.4":
+                    raise OSError("client disconnected")
+                await asyncio.Event().wait()
+
+            scope = {"type": "http", "asgi": {"spec_version": version}}
+            call = asyncio.wait_for(response(scope, receive, send), 2)
+            if version == "2.4":
+                with self.assertRaises(ClientDisconnect):
+                    await call
+            else:
+                await call
+            await response.body_iterator.aclose()
+
+        for version in ("2.3", "2.4"):
+            with self.subTest(version=version):
+                backend = io.BytesIO(b"data: hi\n")
+                with patch("urllib.request.urlopen", return_value=backend):
+                    response = await self.request(True)
+                await disconnect(response, version)
+                self.assertTrue(backend.closed)
+                self.assertEqual(self.router.inflight, 0)
+
+                eng = Mock()
+                lanes = [(i, asyncio.Queue()) for i in (11, 12)]
+                response = await complete_text(None, {"stream": True}, eng, lanes, Mock(),
+                                               "id", 0, "model", 8, [], None, "", "inline")
+                await disconnect(response, version)
+                self.assertEqual([call.args[0] for call in eng.cancel.call_args_list], [11, 12])
 
     async def test_stream_handoff(self):
         resp = io.BytesIO(b"data: hi\n")

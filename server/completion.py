@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, field
 from contextlib import aclosing
 
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 import engine_frontend as ef
 from json_schema_dfa import parse_response_format, validate_json_schema
 
@@ -306,7 +306,7 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
         if stream:
             # Prime before committing HTTP 200, so a refused first event keeps its status.
             first = await anext(source)
-            return StreamingResponse(sse(source, first), media_type="text/event-stream")
+            return ef.OwnedEventStream(sse(source, first), source.aclose)
         async for _ in source:
             pass
         return dict(id=rid, object="chat.completion", created=created, model=model_id,
@@ -386,13 +386,14 @@ async def complete_text(request, body, eng, lanes, tok, rid, created, model_id,
             if not stream:
                 raise
             yield "data: " + json.dumps({"error": ef.api_error(str(exc))[1]}) + "\n\n"
-        finally:
-            for c in choices:
-                if c.stats is None and not c.stopped:
-                    eng.cancel(c.eid)
+
+    async def release():
+        for c in choices:
+            if c.stats is None and not c.stopped:
+                eng.cancel(c.eid)
 
     if stream:
-        return StreamingResponse(events(), media_type="text/event-stream")
+        return ef.OwnedEventStream(events(), release)
     try:
         async for _ in events():
             pass
@@ -400,4 +401,6 @@ async def complete_text(request, body, eng, lanes, tok, rid, created, model_id,
         return ef.error_response(str(exc))
     except ef.ClientGone:
         return Response(status_code=499)
+    finally:
+        await release()
     return dict(meta, choices=[c.result for c in choices], usage=usage(choices))

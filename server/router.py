@@ -25,14 +25,14 @@ import time
 import urllib.error
 import urllib.request
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 import uvicorn
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.abspath(os.path.join(_HERE, ".."))
 sys.path.insert(0, _HERE)
 
-from engine_frontend import add_security_args, install_security_middleware, json_body, payload_too_large, PayloadTooLarge
+from engine_frontend import OwnedEventStream, add_security_args, install_security_middleware, json_body, payload_too_large, PayloadTooLarge
 
 
 def _ram_gb() -> int:
@@ -297,16 +297,16 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
             return resp
 
         async def _stream():
-            try:
-                while True:
-                    line = await asyncio.to_thread(resp.readline)
-                    if not line:
-                        break
-                    yield line
-            finally:
-                finish(resp)
+            while True:
+                line = await asyncio.to_thread(resp.readline)
+                if not line:
+                    break
+                yield line
 
-        return StreamingResponse(_stream(), media_type="text/event-stream")
+        async def release():
+            finish(resp)
+
+        return OwnedEventStream(_stream(), release)
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
