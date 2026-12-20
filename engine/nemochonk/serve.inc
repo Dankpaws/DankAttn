@@ -254,6 +254,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       m.restore_lane_hidden(L.dec->pending);
   };
 
+  bool lane_released = false;
   auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
     if (!L.occupied) return;
     if (!err.empty()) {
@@ -281,6 +282,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     }
     m.release_lane_pages(L.lane);
     budget.release(L.lane);
+    lane_released = true;
     L.occupied = false;
     L.q.reset();
     L.dec.reset();
@@ -359,10 +361,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       sched::ReqP q;
       {
         std::lock_guard lock(in.mu);
-        if (scan_idx >= in.queue.size()) break;
+        if (scan_idx >= in.queue.size()) return scan_idx;
         q = in.queue[scan_idx];
       }
       if (q->cancel) {
+        if (validated_waiter.lock() == q) validated_waiter.reset();
         {
           std::lock_guard lock(in.mu);
           in.queue.erase(in.queue.begin() + ptrdiff_t(scan_idx));
@@ -416,7 +419,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // million-token prompt on every decode iteration can itself stall decode.
       if (!reserve(uint32_t(chosen), *q, 0, MAXM)) {
         validated_waiter = q;
-        break;
+        // The head cannot fit. Only a release or cancellation can unblock FIFO.
+        return SIZE_MAX;
       }
       {
         std::lock_guard lock(in.mu);
@@ -427,6 +431,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         }
         in.queue.erase(in.queue.begin() + ptrdiff_t(scan_idx));
       }
+      validated_waiter.reset();
       auto& L = lanes[uint32_t(chosen)];
       L.occupied = true;
       L.q = q;
@@ -483,10 +488,12 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         }
       }
     }
+    return SIZE_MAX; // All lanes occupied.
   };
 
   for (;;) @autoreleasepool {
-    admit();
+    lane_released = false;
+    const size_t scanned = admit();
 
     // Retire cancelled / finished / closed / invalid lanes.
     uint32_t active_count = 0, decoding_count = 0;
@@ -1030,10 +1037,13 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       did_work = true;
     }
 
-    if (!did_work) {
+    if (!did_work && !lane_released) {
       std::unique_lock lock(in.mu);
       in.cv.wait_for(lock, std::chrono::milliseconds(5), [&] {
-        if (in.closed || !in.queue.empty()) return true;
+        // Only newly arrived work can use a spare lane. An image waiting
+        // for lane zero or an unchanged full queue must not spin this loop.
+        if (in.closed || in.queue.size() > scanned) return true;
+        if (auto q = validated_waiter.lock(); q && q->cancel) return true;
         for (const auto& L : lanes) {
           if (!L.occupied) continue;
           if (L.q->cancel) return true;
