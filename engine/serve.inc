@@ -376,6 +376,14 @@ std::string vision_spans(const qwen::Model& m, const Req& q, std::vector<qwen::M
   return "";
 }
 
+static void yield_control(qwen::Model& m, const Req& q) {
+  inbox_state().yield_control(q, [&] {
+    if (!m.on_round_yield || (m.has_yield_work && !m.has_yield_work())) return false;
+    m.on_round_yield();
+    return true;
+  });
+}
+
 // ExactHook for a request with EXACT_FLAGS: generate() drafts with DFlash2, and every verify row is sampled
 // here by the shared exact sampler under the request's mask (as Hy4's step_constrained_lane), so the reply
 // equals exact_run's token for token, in fewer steps.
@@ -385,19 +393,33 @@ struct ServeHook : qwen::ExactHook {
   qwen::Model& m;
   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
   bool jumping = false, failed = false;
+  std::vector<std::vector<uint32_t>> masks;
   ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; observe = observe_only(q); }
   bool cancelled() const override { return failed || q.cancel.load(); }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
-    if (!in.pop_checked_ctrl(q, m.vocab, is_ff, ids)) return false;
+    int status;
+    while (!(status = q.control.poll(in.try_pop_ctrl(q.rid, q.cancel, is_ff, ids),
+                                     dankattn::sched::Wait::Anchor, in.control_timeout, &q.failure)))
+      yield_control(m, q);
+    if (status < 0 || (is_ff && !q.accept_jump(ids, m.vocab))) return false;
     jumping = is_ff;
     return true;
   }
   void probe(const std::vector<uint32_t>& d) override {
     dankattn::proto::send_spec_probe(q.rid, d);
-    fflush(stdout);
+    // The verifier's replay buffers are shared with the pool. Yield here,
+    // before generate writes them, never from the post-verify callback.
+    int status;
+    while (!(status = q.control.poll(in.try_pop_spec_masks(q.rid, q.cancel, masks),
+                                     dankattn::sched::Wait::Spec, in.control_timeout, &q.failure)))
+      yield_control(m, q);
+    failed = status < 0;
   }
-  bool probe_masks(std::vector<std::vector<uint32_t>>& pm) override { return in.pop_spec_masks(q.rid, q.cancel, pm, &q.failure); }
+  bool probe_masks(std::vector<std::vector<uint32_t>>& pm) override {
+    pm = std::move(masks);
+    return !cancelled();
+  }
   void accept(uint32_t n) override { dankattn::proto::send_spec_accept(q.rid, n); }
   uint32_t sample(id<MTLBuffer> lg, size_t off, const std::vector<uint32_t>* allow, uint32_t pos, uint32_t row) override {
     if (lps.size() <= row) lps.resize(row + 1);
@@ -447,7 +469,7 @@ template<class Emit>
 static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok, Emit emit, std::deque<uint32_t>& force, bool& length,
                         size_t pending_bytes = 0, uint32_t selected = UINT32_MAX, double* verify_ms = nullptr) {
   // Select the forced token on this row to retain logprobs and penalty counts.
-  if (!force.empty()) {
+  if (!q.control.parked() && !force.empty()) {
     selected = force.front();
     force.pop_front();
   } else if (observe_only(q)) {
@@ -504,6 +526,10 @@ uint32_t exact_run(qwen::Model& m, const Req& q, uint32_t max_new, qwen::SpecSta
   for (;;) {
     uint32_t tok = 0;
     if (!sample_full(m, q, off, tok, emit, force, length, 0, UINT32_MAX, &st.verify_ms)) break;
+    if (q.control.parked()) {
+      yield_control(m, q);
+      continue;
+    }
     const bool stop = emit(tok);
     flush();
     if (stop) break;
@@ -969,6 +995,7 @@ struct Server {
       flush();
       return false;
     }
+    if (r.q->control.parked()) return true;
     r.x = tok;
     const bool stop = emit_e(tok);
     if (!stop && r.th.spent(tok)) r.force.assign(r.q->force.begin(), r.q->force.end());
@@ -980,8 +1007,23 @@ struct Server {
   }
   // All one-row requests share a trunk. Dispatch a separate speculative round
   // only when all ordinary lanes can use it together.
-  void step_pool_lanes() {
+  void step_pool_lanes(bool allow_idle = true) {
     if (runs.empty()) return;
+    auto& in = inbox_state();
+    // Resolve saved rows before starting another joint forward. A resumed
+    // OPFF may overwrite the entire shared logits buffer and park again.
+    for (auto it = runs.begin(); it != runs.end();) {
+      Run& r = **it;
+      if (r.q->control.parked() && in.runnable(*r.q) && !exact_sample_and_emit(r, 0)) {
+        finish_run(r);
+        it = runs.erase(it);
+      } else ++it;
+    }
+    if (runs.empty()) return;
+    if (std::all_of(runs.begin(), runs.end(), [](const auto& r) { return r->q->control.parked(); })) {
+      if (allow_idle) in.idle_tick();
+      return;
+    }
     prefill_one_chunk();
     size_t ordinary = 0;
     bool speculate = lane_spec;
@@ -1125,7 +1167,7 @@ struct Server {
   void pool_step(bool exact_only) {
     std::vector<size_t> indices, done;
     for (size_t i = 0; i < runs.size(); ++i)
-      if (!runs[i]->prefilling() && (!exact_only || runs[i]->exact)) indices.push_back(i);
+      if (!runs[i]->prefilling() && !runs[i]->q->control.parked() && (!exact_only || runs[i]->exact)) indices.push_back(i);
     if (indices.empty()) return;
     const size_t limit = lanes[0]->fused_layout ? qwen::VMAX : 1;
     for (size_t start = 0; start < indices.size(); start += limit) {
@@ -1823,7 +1865,8 @@ struct Server {
           auto yield_step = [&]() {
             receive(false);
             admit_waiters(ready_group(pending));
-            step_pool_lanes();
+            // A ready slot must not sleep when all pool lanes are parked.
+            step_pool_lanes(q->control.parked());
             // lanes are running and one is idle: the slot request joins them at this round boundary
             if (slot_m && !runs.empty() && slot_m->pos + 9 + lane_min_out <= lanes[0]->cap)
               for (uint32_t k = 0; k < lanes.size(); k++)
