@@ -338,7 +338,7 @@ struct Model::Impl {
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_thirteen) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_batch_gather) X(w8_batch_head) X(w8_batch_final) \
   X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
-  X(w8_mm) X(w8_mm_1row) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) \
+  X(w8_mm) X(w8_mm_1row) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) X(q4a_mm_pair) X(q4a_mm_1row) X(q4a_verify) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
@@ -493,6 +493,9 @@ struct Model::Impl {
   const bool mx_lut_pipe = dankattn::env_u_alias("DANKATTN_NC_MX_LUT_PIPE",nullptr,0) == 1;
   const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,0) == 1;
   const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,0) == 1;
+  const bool gdp_q4a = dankattn::env_u_alias("DANKATTN_NC_GDP_Q4A",nullptr,0) == 1;
+  struct Q4aEntry { Raw data, meta; };
+  std::map<string, Q4aEntry> q4a_weights;
   const bool quant_solo = dankattn::env_u_alias("DANKATTN_NC_QUANT_SOLO",nullptr,0) == 1;
   const bool fuse_dense = dankattn::env_u_alias("DANKATTN_NC_PF_FUSE_DENSE",nullptr,0) == 1;
   const bool fuse_w1 = dankattn::env_b_alias("DANKATTN_NC_FUSE_W1",nullptr,true);
@@ -630,6 +633,15 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
       mtl::die("invalid W8 GDP layout");
     // Only these two consumers accept compact BF16 rows.
     if (packed && !fp32 && n != QKV && n != O_GATE) mtl::die("unexpected W8 prefill output");
+    if (!packed && gdp_q4a) {
+      if (auto it = q4a_weights.find(name); it != q4a_weights.end()) {
+        const bool use_1row = M == 1 && w8_1row_sm && n <= 3072;
+        const auto qk = M == 1 ? (use_1row ? nc_q4a_mm_1row : nc_q4a_mm_pair) : nc_q4a_verify;
+        const auto qg = M == 1 ? grid(use_1row ? (n+3)/4 : (n+7)/8) : grid((n+7)/8, (M+3)/4);
+        run(qk, qg, 128, {input, it->second.data, it->second.meta, y}, NcBf16Args{n, k, M, uint32_t(fp32)}, 4, order);
+        return;
+      }
+    }
     if (batch_decode && n % 8 == 0 && M <= 8 && (pair_mask & (1u << M))) {
       const auto pair = M == 2 ? nc_w8_pair_2 : M == 3 ? nc_w8_pair_3 :
                         M == 4 ? nc_w8_pair_4 : M == 6 ? nc_w8_pair_6 :
@@ -1858,6 +1870,59 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
   if (prime && standalone_count!=expected.size()) mtl::die("incomplete standalone W8 GDP");
   if (!shard) mtl::die("missing trunk");
   if (enable_gdp && !seen_gdp) mtl::die("missing GDP overlay");
+  if (gdp_q4a && gdp_bits == pack::W8) {
+    size_t total_q4a = 0;
+    for (const auto& [key, w] : weights) {
+      if (key.find(".gdp.wqkv") == string::npos &&
+          key.find(".gdp.wo_gate") == string::npos &&
+          key.find(".gdp.wo") == string::npos) continue;
+      if (w.bits != pack::W8 || (w.k % 512) != 0) mtl::die("unexpected GDP shape for Q4A");
+      const size_t elems = size_t(w.n) * w.k;
+      const size_t qbytes = elems / 2;
+      const size_t mbytes = (elems / 64) * 4;
+      Buffer qb = m.C.buf(qbytes);
+      Buffer mb = m.C.buf(mbytes);
+      auto* qdst = static_cast<uint8_t*>(qb.contents);
+      auto* mdst = static_cast<_Float16*>(mb.contents);
+      const auto* src = reinterpret_cast<const int8_t*>(static_cast<const uint8_t*>(w.data.b.contents) + w.data.off);
+      const auto* scs = reinterpret_cast<const _Float16*>(static_cast<const uint8_t*>(w.scales.b.contents) + w.scales.off);
+      const uint32_t groups = w.k / 64;
+      for (uint32_t r = 0; r < w.n; ++r) {
+        const size_t roff = size_t(r) * w.k;
+        const size_t goff = size_t(r) * groups;
+        for (uint32_t g = 0; g < groups; ++g) {
+          const float wsc = float(scs[goff + g]);
+          const int8_t* gp = src + roff + size_t(g) * 64;
+          int8_t imin = gp[0], imax = gp[0];
+          for (int i = 1; i < 64; ++i) {
+            if (gp[i] < imin) imin = gp[i];
+            if (gp[i] > imax) imax = gp[i];
+          }
+          const float lo = float(imin) * wsc;
+          const float hi = float(imax) * wsc;
+          const _Float16 hsc = static_cast<_Float16>((hi - lo) / 15.0f);
+          const _Float16 hzp = static_cast<_Float16>(lo);
+          const float fsc = float(hsc), fzp = float(hzp);
+          const float inv = fsc > 0.0f ? (1.0f / fsc) : 0.0f;
+          mdst[(goff + g) * 2] = hsc;
+          mdst[(goff + g) * 2 + 1] = hzp;
+          uint8_t* out = qdst + (roff + size_t(g) * 64) / 2;
+          for (int i = 0; i < 64; i += 2) {
+            int q0 = inv > 0.0f ? int(std::clamp(std::nearbyint((float(gp[i]) * wsc - fzp) * inv), 0.0f, 15.0f)) : 0;
+            int q1 = inv > 0.0f ? int(std::clamp(std::nearbyint((float(gp[i+1]) * wsc - fzp) * inv), 0.0f, 15.0f)) : 0;
+            out[i / 2] = uint8_t(q0 | (q1 << 4));
+          }
+        }
+      }
+      files.push_back(qb);
+      files.push_back(mb);
+      q4a_weights.emplace(key, Q4aEntry{Raw{qb, 0, qbytes}, Raw{mb, 0, mbytes}});
+      total_q4a += qbytes + mbytes;
+    }
+    bytes += total_q4a;
+    fprintf(stderr, "nemochonk GDP Q4A g64 enabled (%zu tensors, %.2f MiB)\n",
+            q4a_weights.size(), total_q4a / (1024.0 * 1024.0));
+  }
   vision=nc_vision_load(m.C,dir);
 }
 
@@ -2074,6 +2139,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";
     if (w8_pf_pipe) core+="\n#define NC_W8_PF_PIPE 1\n";
     core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
+    if (gdp_q4a) core+="\n"+mtl::slurp(root+"nemochonk_gdp_q4a.metal");
   }
   if (combine_stripe || quant_solo) core+="\n"+mtl::slurp(root+"nemochonk_solo.metal");
   gdp_src=mtl::slurp(root+(gdp_wave ? "nemochonk_gdp_wave.metal" : "nemochonk_gdp.metal"));
@@ -2088,6 +2154,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (i==nc_idx_scores_mpp_lanes && !index_mpp) continue;
     if (i==nc_gdp_wave && !gdp_wave) continue;
     if (fn.starts_with("nc_w8_batch_") && !batch_draft_head) continue;
+    if (fn.starts_with("nc_q4a_") && !gdp_q4a) continue;
     if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
     if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair) continue;
     bool dsa = fn.starts_with("nc_dsa") || fn.starts_with("nc_kv") ||
