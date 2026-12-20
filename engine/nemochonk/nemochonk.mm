@@ -338,7 +338,7 @@ struct Model::Impl {
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_thirteen) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_batch_gather) X(w8_batch_head) X(w8_batch_final) \
   X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
-  X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) \
+  X(w8_mm) X(w8_mm_1row) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
@@ -490,6 +490,9 @@ struct Model::Impl {
   }
   static constexpr size_t max_elems = size_t(PFM) * TOP_K * EXPERT_H;
   const bool combine_stripe = dankattn::env_u_alias("DANKATTN_NC_COMBINE_STRIPE",nullptr,0) == 1;
+  const bool mx_lut_pipe = dankattn::env_u_alias("DANKATTN_NC_MX_LUT_PIPE",nullptr,0) == 1;
+  const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,0) == 1;
+  const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,0) == 1;
   const bool quant_solo = dankattn::env_u_alias("DANKATTN_NC_QUANT_SOLO",nullptr,0) == 1;
   const bool fuse_dense = dankattn::env_u_alias("DANKATTN_NC_PF_FUSE_DENSE",nullptr,0) == 1;
   const bool fuse_w1 = dankattn::env_b_alias("DANKATTN_NC_FUSE_W1",nullptr,true);
@@ -636,10 +639,11 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
         return;
       }
     }
-    const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
+    const bool use_1row = M == 1 && w8_1row_sm && n <= 3072;
+    const auto kernel = packed ? nc_w8_prefill : M == 1 ? (use_1row ? nc_w8_mm_1row : nc_w8_mm) :
                         M == 13 ? nc_w8_verify_thirteen : tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
                         tile == 5 ? nc_w8_verify_five : nc_w8_verify;
-    const auto groups = packed ? grid(n/(w8_pf_opt ? 32 : 64),(M+127)/128) : M == 1 ? grid((n+7)/8) :
+    const auto groups = packed ? grid(n/(w8_pf_opt ? 32 : 64),(M+127)/128) : M == 1 ? grid(use_1row ? (n+3)/4 : (n+7)/8) :
                         grid(n/4,(M+tile-1)/tile);
     if (packed && pprof_detail && rec.prof) {
       op_label_override = (n == QKV) ? "nc_w8_pf_wqkv" :
@@ -670,7 +674,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (bits == 80 && M <= MAXM) {
     if (n%32 || k%32) mtl::die("invalid MXFP8 decode layout");
     if (M == 1)
-      run(nc_mxfp8_mm_m1,grid(n/8),64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
+      run(nc_mxfp8_mm_m1,grid(mx_lut_pipe ? n/16 : n/8),mx_lut_pipe ? 128 : 64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     else {
       const auto kernel = M == 13 ? nc_mxfp8_mm_thirteen : tile == 8 ? nc_mxfp8_mm_eight : tile == 6 ? nc_mxfp8_mm_six :
                           tile == 5 ? nc_mxfp8_mm_five : nc_mxfp8_mm;
@@ -2064,6 +2068,8 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
   string root=mtl::tree_root()+"/engine/kernels/";
   core=mtl::slurp(root+"nemochonk.metal");
+  if (mx_lut_pipe) core.insert(0, "#define NC_MX_LUT_PIPE 1\n");
+  if (mx4_tglut) core.insert(0, "#define NC_MX4_TGLUT 1\n");
   if (gdp_bits==pack::W8) {
     if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";
     if (w8_pf_pipe) core+="\n#define NC_W8_PF_PIPE 1\n";

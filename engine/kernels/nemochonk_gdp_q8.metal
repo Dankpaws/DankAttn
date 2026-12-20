@@ -99,6 +99,19 @@ static inline void nc_w8_rows(device const float4* x, device const char4* w,
   }
 }
 
+kernel void nc_w8_mm_1row(device const float4* x [[buffer(0)]],
+                          device const char4* w [[buffer(1)]],
+                          device const half* scales [[buffer(2)]],
+                          device float* y [[buffer(3)]],
+                          constant NcBf16Args& a [[buffer(4)]],
+                          uint2 tg [[threadgroup_position_in_grid]],
+                          ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+  const uint n = tg.x * 4 + sg;
+  if (n >= a.N) return;
+  nc_w8_tile<1>(x, w, scales, y, a, 0, n, lane);
+}
+
 kernel void nc_w8_mm(device const float4* x [[buffer(0)]],
                      device const char4* w [[buffer(1)]],
                      device const half* scales [[buffer(2)]],

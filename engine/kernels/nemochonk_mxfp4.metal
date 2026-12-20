@@ -29,6 +29,13 @@ static inline NcMx4Quartets nc_mx4_unpack(uint w) {
           nc_mx4_pairs[(w >> 16) & 255], nc_mx4_pairs[w >> 24]};
 }
 
+#ifdef NC_MX4_TGLUT
+static inline NcMx4Quartets nc_mx4_unpack_tg(uint w, threadgroup const NcMx4Pair* lut) {
+  return {lut[w & 255], lut[(w >> 8) & 255],
+          lut[(w >> 16) & 255], lut[w >> 24]};
+}
+#endif
+
 static inline float4 nc_mx4_quartet(NcMx4Quartets q, uint high) {
   return high ? float4(q.a.y, q.b.y, q.c.y, q.d.y)
               : float4(q.a.x, q.b.x, q.c.x, q.d.x);
@@ -201,12 +208,21 @@ static inline NcMx4Stage nc_mx4_load_stage(device const uint4* w,
 }
 
 static inline void nc_mx4_consume(NcMx4Stage cur, device const bfloat4* x,
-                                   thread float* acc) {
+                                   thread float* acc
+#ifdef NC_MX4_TGLUT
+                                   , threadgroup const NcMx4Pair* lut
+#endif
+                                   ) {
   const float4 lo = float4(x[0]), hi = float4(x[2]);
 #pragma clang loop unroll(full)
   for (uint p = 0; p < 2; ++p) {
+#ifdef NC_MX4_TGLUT
+    const NcMx4Quartets a0 = nc_mx4_unpack_tg(cur.weights[p], lut);
+    const NcMx4Quartets a1 = nc_mx4_unpack_tg(cur.weights[p + 2], lut);
+#else
     const NcMx4Quartets a0 = nc_mx4_unpack(cur.weights[p]);
     const NcMx4Quartets a1 = nc_mx4_unpack(cur.weights[p + 2]);
+#endif
 #pragma clang loop unroll(full)
     for (uint h = 0; h < 2; ++h) {
       const uint j = 2 * p + h;
@@ -221,13 +237,23 @@ template<bool Down, typename Out>
 static inline void nc_mx4_single_pipe(device const uint4* w, device const uchar* scales,
                                       device const bfloat4* x, device Out* y,
                                       device const uint* slots, constant NcMx4Args& a,
-                                      threadgroup float* part, uint2 tg, ushort sg, ushort lane) {
+                                      threadgroup float* part, uint2 tg, ushort sg, ushort lane
+#ifdef NC_MX4_TGLUT
+, threadgroup NcMx4Pair* lut
+#endif
+) {
   const uint offset = (slots[tg.y] * (a.N / 32) + tg.x) * a.K;
   const uint n = ((lane >> 1) & 3) + 4 * (lane >> 4);
   const uint k = 4 * (lane & 1) + (lane & 8);
   w += offset + lane;
   scales += offset + n;
   x += frag_off(Down ? tg.y : 0, k, a.K) / 4;
+#ifdef NC_MX4_TGLUT
+  const ushort tid = sg * 32 + lane;
+  lut[tid] = nc_mx4_pairs[tid];
+  lut[tid + 128] = nc_mx4_pairs[tid + 128];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
   float acc[4] = {};
   uint stripe = sg * 32;
   NcMx4Stage cur = nc_mx4_load_stage(w, scales, stripe);
@@ -236,10 +262,18 @@ static inline void nc_mx4_single_pipe(device const uint4* w, device const uchar*
 #pragma clang loop unroll(disable)
   for (; stripe + 128 < a.K; stripe += 128) {
     const NcMx4Stage next = nc_mx4_load_stage(w, scales, stripe + 128);
+#ifdef NC_MX4_TGLUT
+    nc_mx4_consume(cur, x + stripe * 4, acc, lut);
+#else
     nc_mx4_consume(cur, x + stripe * 4, acc);
+#endif
     cur = next;
   }
+#ifdef NC_MX4_TGLUT
+  nc_mx4_consume(cur, x + stripe * 4, acc, lut);
+#else
   nc_mx4_consume(cur, x + stripe * 4, acc);
+#endif
 
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 4; ++j) {
@@ -267,7 +301,12 @@ kernel void nc_mxfp4_moe_single_pipe(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[4 * 32];
+#ifdef NC_MX4_TGLUT
+  threadgroup NcMx4Pair lut[256];
+  nc_mx4_single_pipe<true>(w, scales, x, y, slots, a, part, tg, sg, lane, lut);
+#else
   nc_mx4_single_pipe<true>(w, scales, x, y, slots, a, part, tg, sg, lane);
+#endif
 }
 
 kernel void nc_mxfp4_moe_single_relu_frag_pipe(
@@ -281,7 +320,12 @@ kernel void nc_mxfp4_moe_single_relu_frag_pipe(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[4 * 32];
+#ifdef NC_MX4_TGLUT
+  threadgroup NcMx4Pair lut[256];
+  nc_mx4_single_pipe<false>(w, scales, x, y, slots, a, part, tg, sg, lane, lut);
+#else
   nc_mx4_single_pipe<false>(w, scales, x, y, slots, a, part, tg, sg, lane);
+#endif
 }
 
 template<bool Down, typename Out>
