@@ -257,6 +257,23 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
                 ef.parse_chat_params(dict(response_format=dict(type="json_schema", json_schema=dict(schema=schema))))
             self.assertFalse(ef.validate_json_schema("x", schema)[0])
 
+    def test_properties_do_not_force_object_type(self):
+        props = {"properties": {"name": {"type": "string"}}, "required": ["name"]}
+        for schema in (props, {"allOf": [props, {"type": ["object", "null"]}]},
+                       {"$defs": {"fields": props}, "$ref": "#/$defs/fields", "type": ["object", "null"]}):
+            dfa = ef.JsonSchemaDFA(schema)
+            self.assertEqual(dfa.forced_prefix(), "")
+            for value in (None, {"name": "ok"}):
+                self.assertTrue(ef.validate_json_schema(value, schema)[0])
+                candidate = dfa.clone()
+                self.assertTrue(candidate.feed(json.dumps(value)) and candidate.is_complete())
+            self.assertFalse(dfa.accepts_token("{}"))
+            self.assertFalse(dfa.accepts_token('{"name":1}'))
+        self.assertTrue(ef.JsonSchemaDFA(props).accepts_token("true"))
+        obj = ef.JsonSchemaDFA({"type": "object", **props})
+        self.assertFalse(obj.accepts_token("null"))
+        self.assertTrue(obj.forced_prefix().startswith("{"))
+
     def test_schema_mask_intersections(self):
         for schema in ({"anyOf": [{"type": "string"}], "oneOf": [{"type": "integer"}]},
                        {"const": "x", "type": "integer"}, {"enum": ["x"], "type": "integer"},

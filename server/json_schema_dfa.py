@@ -98,8 +98,7 @@ def _allowed_types(schema, root, refs=()):
     allowed = set(_JSON_TYPES)
     if "type" in sch:
         allowed &= _type_set(sch["type"])
-    elif "properties" in sch:
-        allowed &= {"object"}
+    # Object keywords such as properties constrain only values that are objects.
     if "const" in sch:
         allowed &= {_value_type(sch["const"])}
     if "enum" in sch:
