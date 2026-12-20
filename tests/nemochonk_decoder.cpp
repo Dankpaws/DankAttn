@@ -1140,6 +1140,7 @@ static void test_checkpoint_pages() {
         const bool shared = (i+1)*NC_PAGE_SIZE <= n-pending;
         assert((pages[i] == src[i]) == shared);
         assert(pool.phys_pages[src[i]].pin == uint32_t(shared));
+        assert(pool.phys_pages[src[i]].last_used);
         const auto& page = pool.phys_pages[pages[i]];
         assert(page.pin == 1 && page.last_used);
         assert(page.copied == (shared ? 0u : std::min<uint32_t>(n-i*NC_PAGE_SIZE, NC_PAGE_SIZE)));
@@ -1155,6 +1156,7 @@ static void test_checkpoint_pages() {
     const auto before = pool.phys_pages;
     Tokens pages;
     assert(!mount_checkpoint_pages(pool, pages, Tokens{0,1,2}, boundary+1, boundary-1));
+    assert(pool.page_clock == 0);
     assert(pages.empty());
     for (uint32_t i = 0; i < before.size(); ++i)
       assert(pool.phys_pages[i].pin == before[i].pin && !pool.phys_pages[i].copied);

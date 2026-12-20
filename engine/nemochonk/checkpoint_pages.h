@@ -30,6 +30,9 @@ bool mount_checkpoint_pages(Pool& pool, std::vector<uint32_t>& pages,
   }
   for (uint32_t i = shared; i < src.size(); ++i) {
     pool.copy_page_tokens(pages[i], src[i], std::min<uint32_t>(NC_PAGE_SIZE, n - i * NC_PAGE_SIZE));
+    // A successful hit also used the original tail. Keep it recent for siblings
+    // without pinning it for the lifetime of the private copy.
+    pool.phys_pages[src[i]].last_used = ++pool.page_clock;
     --pool.phys_pages[src[i]].pin;
   }
   for (auto pid : pages) pool.phys_pages[pid].last_used = ++pool.page_clock;
