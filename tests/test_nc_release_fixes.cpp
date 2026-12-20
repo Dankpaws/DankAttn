@@ -57,6 +57,29 @@ static void test_queue() {
   assert(queue.empty() && cancelled.size() == 4);
 }
 
+static void test_shared_prompt_boundary() {
+  using nemochonk::shared_prompt_boundary;
+  for (size_t n : {129, 2048, 2049}) {
+    std::vector<unsigned> ids(n, 1), peer(ids);
+    for (bool extend : {false, true}) {
+      if (extend) peer.push_back(2);
+      assert(shared_prompt_boundary(ids, peer, true) == n);
+      assert(shared_prompt_boundary(ids, peer, false) == n - 1);
+    }
+    peer[n - 1] = 2;
+    assert(shared_prompt_boundary(ids, peer, true) == n - 1);
+  }
+}
+
+static void test_finite_winner() {
+  using nemochonk::finite_winner;
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  const float row[] = {10, inf, -inf, std::numeric_limits<float>::quiet_NaN()};
+  assert(finite_winner(row, 0));
+  for (unsigned i = 1; i < 4; ++i) assert(!finite_winner(row, i));
+  assert(!finite_winner(row, UINT32_MAX));
+}
+
 static void test_shortlist() {
   struct Model {
     std::set<unsigned> ids{0, 1, 2, 3, 4};
@@ -91,6 +114,10 @@ static void test_paged_spec() {
 static void test_q4a_metadata() {
   using nemochonk::q4a_metadata_fits;
   assert(q4a_metadata_fits(0, 0));
+  assert(!q4a_metadata_fits(0, 0x1p-24f / 15));
+  assert(!q4a_metadata_fits(0, 0x1p-25f));
+  assert(q4a_metadata_fits(0, std::nextafter(0x1p-25f, 1.f)));
+  assert(q4a_metadata_fits(0, 0x1p-24f));
   assert(q4a_metadata_fits(-65504, 65504));
   assert(q4a_metadata_fits(65504, 0));
   assert(!q4a_metadata_fits(-127.f * 1024, 254.f * 1024 / 15));
@@ -109,6 +136,8 @@ int main() {
   test_paged_checkpoint_slots();
   test_mmpg_mode();
   test_queue();
+  test_shared_prompt_boundary();
+  test_finite_winner();
   test_shortlist();
   test_paged_spec();
   test_q4a_metadata();

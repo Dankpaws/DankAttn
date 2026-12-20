@@ -20,7 +20,8 @@ static MmpgMode mmpg_mode(const char* innov, const char* deep) {
 
 static bool q4a_metadata_fits(float minimum, float step) {
   auto fits = [](float x) { return std::isfinite(x) && std::abs(x) <= 65504.0f; };
-  return fits(minimum) && fits(step);
+  // Halfway to the smallest FP16 subnormal rounds to zero (ties to even).
+  return fits(minimum) && fits(step) && (step == 0 || step > 0x1p-25f);
 }
 
 struct GdpWavePlan {
@@ -414,7 +415,7 @@ struct Model::Impl {
     return plan;
   }();
   bool batch_draft_head = false;
-  bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,true);
+  bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,false);
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
   const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
   bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
@@ -2513,7 +2514,10 @@ void Model::save_assistant(Rows ids, uint32_t pending, bool spec) {
 }
 
 size_t Model::prompt_slots() const {
-  return impl->paged_mode ? impl->ckpts.size() : impl->prompts.size();
+#ifdef __OBJC__
+  if (impl->paged_mode) return impl->ckpts.size();
+#endif
+  return impl->prompts.size();
 }
 
 void Model::shortlist_reset() {

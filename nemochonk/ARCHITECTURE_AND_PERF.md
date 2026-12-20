@@ -401,7 +401,7 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
 | `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Radix checkpoint target. `0` disables the pool. Positive targets are clamped to 4–64, then reduced to fit available memory. |
 | `DANKATTN_NC_GDP_WAVE` | `1` | Default-on | Use the wave kernel for GDP prefill over 16 tokens. By default each SIMD group keeps one value row in registers. |
-| `DANKATTN_NC_INDEX_MPP` | `1` | Default-on | Use matrix scoring for even verification batches when each row pair covers consecutive positions in one lane starting at position 131072 or later. |
+| `DANKATTN_NC_INDEX_MPP` | `0` | Opt-in | Use matrix scoring for even verification batches when each row pair covers consecutive positions in one lane starting at position 131072 or later. |
 | `DANKATTN_NC_BOUNDARY_LOGITS` | `1` | Default-on | With branch cache, finalize shared and late boundaries with raw logits so exact repeats can mount them. Assistant snapshots still require a suffix. |
 | `DANKATTN_NC_CACHE_STATS` | `0` | Diagnostic | Print cumulative paged mount counters to stderr. Longer stale, draft-incomplete and logit-free candidates can accompany partial hits. Slot replacements count all capacity evictions and cannot identify the cause of an individual miss. |
 | `DANKATTN_NC_BRANCH_CACHE` | Automatic `1`, explicit lanes `0` | Paged | Save forkable speculative boundaries for shared and late prompts. |
@@ -427,9 +427,16 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_MTP_DEPTH` | unset | Optional (`1..4`) | Fix MTP draft depth; overrides both `DANKATTN_NC_ADAPTIVE` and `DANKATTN_NC_FOURTH_MARGIN`. |
 | `NEMOCHONK_CAP` / `DANKATTN_CAP` | `1048576` | Server/CLI | Context capacity (affects KV and checkpoint memory budget). |
 
-At positions ≥131072, MPP index scoring uses four K32 matrix accumulations.
+When enabled at positions ≥131072, MPP index scoring uses four K32 matrix accumulations.
 The floating-point reduction order differs from `simd_sum(dot(...))`.
 Qualify this path on Apple Silicon before claiming universal bit-exactness.
+
+For byte-exact prefill checks, run `pfcheck-large` with
+`DANKATTN_NC_PFCHECK_SAVE=baseline.bin` on the reference build. On the
+candidate build, set `DANKATTN_NC_PFCHECK_REF=baseline.bin` and
+`DANKATTN_NC_PFCHECK_STRICT=1`. Without strict mode, comparisons allow
+absolute differences below 0.05 with unchanged top tokens. Both modes
+reject nonfinite logits.
 
 ### Single-slot prompt reuse (experimental)
 

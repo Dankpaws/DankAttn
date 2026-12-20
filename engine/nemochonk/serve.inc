@@ -56,8 +56,11 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
   auto sample = [&](uint32_t r, uint32_t pos) {
     if (gpu_greedy) {
       const auto winner = dec.winners[r];
-      // nc_candidate ranks a leading NaN first, while sample_row_exact skips it.
-      if (winner != 0 || !std::isnan(m.row(r)[0])) return winner;
+#ifndef __OBJC__
+      // The CPU decoder can synthesize winners without allocating logits.
+      if (m.scores.empty()) return winner;
+#endif
+      if (finite_winner(m.row(r), winner)) return winner;
     }
     float lp;
     std::vector<std::pair<uint32_t, float>> tops;
@@ -255,7 +258,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       m.restore_lane_hidden(L.dec->pending);
   };
 
-  bool lane_released = false;
+  bool lane_released = false, shortlist_dirty = false;
+  // Only drafting reads the shortlist. Coalesce all retirements since the
+  // previous draft, including forced spans that finish before joint decode.
+  auto refresh_shortlist = [&] {
+    if (!shortlist_dirty) return;
+    rebuild_shortlist(m, lanes);
+    shortlist_dirty = false;
+  };
   auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
     if (!L.occupied) return;
     if (!err.empty()) {
@@ -287,7 +297,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     L.occupied = false;
     L.q.reset();
     L.dec.reset();
-    rebuild_shortlist(m, lanes);
+    shortlist_dirty = true;
     L.mask.clear();
     L.saved_logits.clear();
     L.has_saved_logits = false;
@@ -310,7 +320,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   auto sample_live_row = [&](ActiveLane& L, uint32_t r, uint32_t pos, bool use_winner, uint32_t winner) -> uint32_t {
     auto& q = *L.q;
     if (L.gpu_greedy && use_winner) {
-      if (winner != 0 || !std::isnan(m.row(r)[0])) return winner;
+      if (finite_winner(m.row(r), winner)) return winner;
     }
     if (!L.constrained && !(q.flags & (128u | 256u)) && q.temp > 0 && q.top_p == 1 &&
         !q.top_k && q.min_p > 0 && q.min_p <= 1) {
@@ -329,7 +339,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   auto sample_saved_logits = [&](ActiveLane& L, uint32_t pos) -> uint32_t {
     auto& q = *L.q;
     if (L.gpu_greedy && L.has_saved_greedy) {
-      if (L.saved_greedy != 0 || !std::isnan(L.saved_logits[0])) return L.saved_greedy;
+      if (finite_winner(L.saved_logits.data(), L.saved_greedy)) return L.saved_greedy;
     }
     memcpy(m.logits.contents, L.saved_logits.data(), size_t(VOCAB) * sizeof(float));
     float lp;
@@ -580,6 +590,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           auto emit_round = [&](uint32_t t) { return emit_tok(L, t, !batch); };
           auto flush = [&] { if (batch && L.count != prior) fflush(stdout); };
           const auto passes = L.dec->verify_passes;
+          refresh_shortlist();
           const bool round_done = L.dec->round(L.anchor, room, sample, emit_round, &L.q->cancel,
                                                Decoder::AlwaysSample{}, {}, flush);
           if (L.dec->verify_passes > passes) L.dec->verified_tokens += L.count - prior;
@@ -772,6 +783,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         for (uint32_t k = 1; k <= (adaptive ? lane_limit(B) : depth_limit); ++k)
           for (size_t i = 0; i < B && rows < MAXM; ++i)
             if (limits[i] >= k) { ++widths[i]; ++rows; }
+        refresh_shortlist();
         auto begin = Clock::now();
         auto pairs = m.draft_lanes(batch_lanes, shifted, batch_tokens, widths);
         auto winners = m.step_lanes_v2(batch_lanes, pairs, batch_gpu_greedy, widths);
@@ -965,11 +977,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       size_t shared_boundary = 0;
       if (checkpoints && L.q->imgs.empty()) {
         auto check_peer = [&](ActiveLane& other) {
-          const auto& peer = other.q->ids;
-          const size_t lim = std::min(L.q->ids.size(), peer.size());
-          size_t k = 0;
-          while (k < lim && L.q->ids[k] == peer[k]) ++k;
-          if (k == L.q->ids.size()) k = k > 0 ? k - 1 : 0; // strict prefix so at least 1 token remains
+          const size_t k = shared_prompt_boundary(L.q->ids, other.q->ids, boundary_logits);
           if (k >= 128 && k > L.prompt_off) {
             if (!shared_boundary || k < shared_boundary) shared_boundary = k;
             // Work toward this sibling's own fork counts as progress. Aging

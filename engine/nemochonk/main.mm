@@ -9,6 +9,7 @@
 #include "../lookup.h"
 #include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <sstream>
 
@@ -121,7 +122,7 @@ static int check(Model& m, Tokens ids, bool pf) {
 }
 
 // Exercise large-M prefill boundaries (M > MAXM) which vtest/pfcheck skip.
-// Optionally save/compare exact logits against a baseline build via
+// Optionally save/compare logits against a baseline build via
 // DANKATTN_NC_PFCHECK_SAVE or DANKATTN_NC_PFCHECK_REF.
 static int pfcheck_large(Model& m) {
   std::vector<size_t> sizes{17, 32, 128, 819, 820, 2048};
@@ -131,6 +132,11 @@ static int pfcheck_large(Model& m) {
   for (size_t i = 0; i < max_n; ++i) ids[i] = uint32_t(1000 + (i * 131 + 7) % 30000);
   const char* save_path = getenv("DANKATTN_NC_PFCHECK_SAVE");
   const char* ref_path = getenv("DANKATTN_NC_PFCHECK_REF");
+  const bool strict = dankattn::env_b_alias("DANKATTN_NC_PFCHECK_STRICT", nullptr, false);
+  if (strict && (!ref_path || !*ref_path)) mtl::die("strict pfcheck-large requires DANKATTN_NC_PFCHECK_REF");
+  const auto finite = [](const auto& row) {
+    return std::all_of(row.begin(), row.end(), [](float x) { return std::isfinite(x); });
+  };
   FILE* fsave = save_path && *save_path ? fopen(save_path, "wb") : nullptr;
   FILE* fref = ref_path && *ref_path ? fopen(ref_path, "rb") : nullptr;
   if (save_path && *save_path && !fsave) mtl::die("cannot open DANKATTN_NC_PFCHECK_SAVE");
@@ -142,14 +148,26 @@ static int pfcheck_large(Model& m) {
     Decoder trial(m, false, false);
     auto last = trial.feed(sub);
     std::vector<float> pf_logits(m.row(last), m.row(last + 1));
+    if (!finite(pf_logits)) {
+      fprintf(stderr, "pfcheck-large n=%zu nonfinite pf logits\n", n);
+      rc = 1;
+      break;
+    }
     uint32_t top_pf = uint32_t(std::max_element(pf_logits.begin(), pf_logits.end()) - pf_logits.begin());
     // Follow-up M=1 decode step verifies GDP + KV/index state continuity.
     m.step(Rows(&top_pf, 1));
     std::vector<float> next_logits(m.row(0), m.row(1));
+    if (!finite(next_logits)) {
+      fprintf(stderr, "pfcheck-large n=%zu nonfinite next logits\n", n);
+      rc = 1;
+      break;
+    }
     uint32_t top_next = uint32_t(std::max_element(next_logits.begin(), next_logits.end()) - next_logits.begin());
-    if (fsave) {
-      fwrite(pf_logits.data(), sizeof(float), VOCAB, fsave);
-      fwrite(next_logits.data(), sizeof(float), VOCAB, fsave);
+    if (fsave && (fwrite(pf_logits.data(), sizeof(float), VOCAB, fsave) != VOCAB ||
+                  fwrite(next_logits.data(), sizeof(float), VOCAB, fsave) != VOCAB)) {
+      perror("pfcheck-large write");
+      rc = 1;
+      break;
     }
     if (fref) {
       std::vector<float> r_pf(VOCAB), r_next(VOCAB);
@@ -159,14 +177,12 @@ static int pfcheck_large(Model& m) {
         auto d2 = dankattn::cli::compare_logits(r_next.data(), next_logits.data(), VOCAB);
         uint32_t r_top1 = uint32_t(std::max_element(r_pf.begin(), r_pf.end()) - r_pf.begin());
         uint32_t r_top2 = uint32_t(std::max_element(r_next.begin(), r_next.end()) - r_next.begin());
-        // fabs(NaN) never increases max_abs, even for an entirely invalid row.
-        const auto finite = [](const auto& row) {
-          return std::all_of(row.begin(),row.end(),[](float x){ return std::isfinite(x); });
-        };
-        const bool valid = finite(r_pf) && finite(r_next) && finite(pf_logits) && finite(next_logits);
-        if (!valid) fprintf(stderr,"pfcheck-large n=%zu nonfinite logits\n", n);
-        bool ok = valid && (top_pf == r_top1) && (top_next == r_top2) && d1.max_abs < 5e-2f && d2.max_abs < 5e-2f;
-        bool exact = valid && (d1.n_diff == 0 && d2.n_diff == 0);
+        const bool valid = finite(r_pf) && finite(r_next);
+        if (!valid) fprintf(stderr, "pfcheck-large n=%zu nonfinite reference logits\n", n);
+        const bool exact = valid && !std::memcmp(r_pf.data(), pf_logits.data(), VOCAB * sizeof(float)) &&
+                                    !std::memcmp(r_next.data(), next_logits.data(), VOCAB * sizeof(float));
+        const bool ok = strict ? exact : valid && top_pf == r_top1 && top_next == r_top2 &&
+                                         d1.max_abs < 5e-2f && d2.max_abs < 5e-2f;
         printf("pfcheck-large n=%4zu ref_max_abs=%.3e next_max_abs=%.3e top1=%u/%u next=%u/%u %s%s\n",
                n, d1.max_abs, d2.max_abs, top_pf, r_top1, top_next, r_top2,
                ok ? "PASS" : "FAIL", exact ? " (EXACT)" : "");
@@ -179,8 +195,18 @@ static int pfcheck_large(Model& m) {
       printf("pfcheck-large n=%4zu top1=%u next=%u (saved=%d)\n", n, top_pf, top_next, fsave ? 1 : 0);
     }
   }
-  if (fsave) fclose(fsave);
-  if (fref) fclose(fref);
+  if (fsave && fclose(fsave)) {
+    perror("pfcheck-large close baseline");
+    rc = 1;
+  }
+  if (strict && !rc && (fgetc(fref) != EOF || ferror(fref))) {
+    fprintf(stderr, "pfcheck-large unexpected data or error at end of reference\n");
+    rc = 1;
+  }
+  if (fref && fclose(fref)) {
+    perror("pfcheck-large close reference");
+    rc = 1;
+  }
   return rc;
 }
 
@@ -704,6 +730,7 @@ int main(int argc, char** argv) {
     if (mode == "resumecheck") {
       if (cap && cap < 8256) mtl::die("insufficient resumecheck CAP");
       Model m(argv[1],cap ? cap : 8256);
+      if (m.lane_count() != 1) mtl::die("resumecheck requires DANKATTN_NC_LANES=1");
       return resume_check(m);
     }
     if (mode == "pfcheck-large") {
