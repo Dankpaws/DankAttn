@@ -48,6 +48,7 @@ static inline void nc_w8_accumulate(device const float4* x, device const char4* 
   if (K % 256 == 0) {
     // Each aligned half4 covers two successive 128-element steps.
     // Lanes 0..15 consume x,z and lanes 16..31 consume y,w.
+#pragma clang loop unroll_count(2)
     for (uint b = 0; b < K / 256; ++b) {
       const half4 s0 = ((device const half4*)sc0)[b];
       half4 s1 = half4(0);
