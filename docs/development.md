@@ -135,7 +135,9 @@ Conversion scripts for `tencent/Hy4-flash` live in `hy4/convert/`:
 
 ## Verification & Tests
 
-Start with `sh tests/ci_cpu.sh` for the CPU suite. On the Studio the maintainer runs
+Install `requirements.lock` and `tests/requirements-ci.txt` in the same environment,
+then run `sh tests/ci_cpu.sh`. The OpenChamber unit tests use Playwright
+without downloading a browser. The browser smoke suite is separate. On the Studio the maintainer runs
 [the on-demand workflow](../.github/workflows/studio-gate.yml) on the merge commit.
 The build target determines which weights it exercises.
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Deterministic zero-GPU test suite for DankAttn (runs on Linux CI and macOS).
 # Checks shell syntax, Python syntax, FastAPI selfcheck, all Python unit tests, and C++ unit tests.
+# Install requirements.lock and tests/requirements-ci.txt first.
 # Usage:
 #   PYTHON=.venv/bin/python sh tests/ci_cpu.sh
 # Optional:
@@ -47,7 +48,7 @@ check_sh() {
            server/inkling2_serve.sh server/ernie55_serve.sh hy4/serve_hy4.sh \
            tests/gate.sh tests/gate_score_fixture.sh tests/ci_cpu.sh tests/gate_studio.sh tests/qwen4.sh \
            tests/fake/err_check.sh tools/setup_venv.sh tools/lock_deps.sh tools/deploy_studio.sh; do
-    [ -f "$s" ] && sh -n "$s"
+    sh -n "$s" || return 1
   done
 }
 run_step "shell syntax (sh -n)" check_sh
@@ -69,9 +70,11 @@ export QWEN4_SKIP_REF="${QWEN4_SKIP_REF:-1}"
 run_step "serve packet fixture" "$PY" tests/served_exact.py --fixture
 if [ -n "${INKLING_REPLAY_PACK:-}" ]; then
   run_step "Inkling SSE replay" "$PY" tests/inkling_replay.py "$INKLING_REPLAY_PACK"
+else
+  echo "SKIP Inkling SSE replay (INKLING_REPLAY_PACK unset)"
 fi
 for t in tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_pack_conversion.py tests/test_qwen4_chat.py \
-         tests/test_qwen4_grammar.py \
+         tests/test_nemochonk_edge.py tests/test_qwen4_grammar.py \
          tests/test_qwen4_tools.py \
          tests/test_tool_validity_harness.py \
          tests/test_qwen4_vision.py \
@@ -82,8 +85,10 @@ for t in tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.
          tests/test_metrics.py \
          tests/test_router.py tests/test_http_security.py \
          tests/test_w4_sweep.py; do
-  [ -f "$t" ] && run_step "$t" "$PY" "$t"
+  run_step "$t" "$PY" "$t"
 done
+
+run_step "OpenChamber" "$PY" -m unittest discover -s integrations/openchamber
 
 # 5. C++ unit tests (no Metal required)
 check_cpp() {
@@ -109,8 +114,10 @@ for t in tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand
 done
 
 # 6. Fake-engine HTTP/SSE error & crash-recovery suite (runs when a pack dir is provided)
-if [ -n "${DANKATTN_PACK:-}" ] && [ -f "$DANKATTN_PACK/tokenizer.json" ] && [ -f tests/fake/err_check.sh ]; then
+if [ -n "${DANKATTN_PACK:-}" ]; then
   run_step "tests/fake/err_check.sh" env PYTHON="$PY" sh tests/fake/err_check.sh server/dankattn_server.py "$DANKATTN_PACK"
+else
+  echo "SKIP fake-engine error suite (DANKATTN_PACK unset)"
 fi
 
 if [ "$fail" -eq 0 ]; then
