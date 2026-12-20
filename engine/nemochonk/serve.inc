@@ -168,6 +168,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   using Clock = std::chrono::steady_clock;
   const uint32_t nlanes = m.lane_count();
   const bool automatic = !std::getenv("DANKATTN_NC_LANES");
+  const bool boundary_logits = env_b_alias("DANKATTN_NC_BOUNDARY_LOGITS", nullptr, false);
   const bool branch_cache = env_b_alias("DANKATTN_NC_BRANCH_CACHE", nullptr, automatic);
   const unsigned decode_quanta = std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_DECODE_QUANTA", nullptr, automatic ? 3 : 1), 1, 16);
@@ -991,7 +992,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       Rows suffix = Rows(L.q->ids).subspan(L.prompt_off);
       // Normal MTP prefill consumes the next token as a shifted label.
       // Finish this chunk independently so either sibling can supply it.
-      if (publish && L.dec->speculate) suffix = suffix.first(slice);
+      if (publish && (L.dec->speculate || boundary_logits)) suffix = suffix.first(slice);
       auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel);
       L.prompt_off += res.consumed;
       if (L.q->cancel) {
@@ -1001,7 +1002,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
             L.prompt_off < L.q->ids.size()) {
           snapshot(L);
           const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
-          m.save_prompt(Rows(L.q->ids).first(L.prompt_off), save_pnd, L.dec->speculate, false);
+          // Only a completed, independently finalized slice has a valid output
+          // row. Otherwise radix_match falls back to the longest strict ancestor.
+          const bool finalized = publish && boundary_logits && res.consumed == suffix.size();
+          m.save_prompt(Rows(L.q->ids).first(L.prompt_off), save_pnd, L.dec->speculate, finalized);
         }
         if (L.prompt_off >= L.q->ids.size()) {
           L.prefilling = false;

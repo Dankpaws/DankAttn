@@ -95,12 +95,35 @@ struct Model::Impl {
     uint64_t parent_ckpt_id = 0;
     uint32_t active_refs = 0;
     uint32_t branch_count = 0;
-    bool shared_parent = false;
+    bool shared_parent = false, fork_seen = false;
     bool has_logits = true;
     double gd_base = 0;  // eviction inflation when last saved or resumed
     uint32_t gd_hits = 1; // saves and resumes since this slot was filled
   };
   std::vector<RadixCkpt> ckpts;
+  // Only the newest observed fork gets a grace period. Never pin pages or
+  // prevent eviction when this is the only eligible slot.
+  uint64_t fork_id = 0, fork_expiry = 0;
+  const int fork_grace = std::clamp(dankattn::env_i_alias("DANKATTN_NC_FORK_GRACE", nullptr, 0), 0, 4096);
+  const bool trace_cache = dankattn::env_i_alias("DANKATTN_NC_CACHE_STATS", nullptr, 0) == 1;
+  struct CacheStats {
+    uint64_t exact = 0, partial = 0, miss = 0, no_logits = 0, stale = 0,
+             draft = 0, mount_failed = 0, replaced = 0, invalidated = 0,
+             pinned = 0, grace = 0;
+  } stats;
+  void report_cache() const {
+    const auto& s = stats;
+    fprintf(stderr, "nc_cache exact=%llu partial=%llu miss=%llu no_logits=%llu stale=%llu "
+            "draft=%llu mount_failed=%llu replaced=%llu invalidated=%llu pinned=%llu grace=%llu\n",
+            s.exact, s.partial, s.miss, s.no_logits, s.stale, s.draft, s.mount_failed,
+            s.replaced, s.invalidated, s.pinned, s.grace);
+  }
+  void observe_fork(const RadixCkpt& c) {
+    if (fork_grace && c.ckpt_id != fork_id) {
+      fork_id = c.ckpt_id;
+      fork_expiry = next_ckpt_id + fork_grace;
+    }
+  }
   double gd_inflation = 0;
   bool ckpt_lru = [] {
     const char* v = std::getenv("DANKATTN_NC_CKPT_EVICT");
@@ -2261,6 +2284,15 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       for (const auto& child : impl->ckpts)
         if (auto* parent = impl->find_ckpt_by_id(child.parent_ckpt_id))
           ++parent->branch_count;
+      if (impl->fork_grace) {
+        // Only start a lease when a new fork appears, never on every scan.
+        for (auto& c : impl->ckpts) {
+          if (c.branch_count >= 2 && !c.fork_seen) {
+            c.fork_seen = true;
+            impl->observe_fork(c);
+          }
+        }
+      }
       // Rebuild cost in tokens: those past the nearest valid ancestor still in
       // the cache, plus a fixed prefill overhead (~40 ms, about 192 tokens of
       // Prime v2 prefill on the M5 Ultra), weighted by how often it was used.
@@ -2274,16 +2306,21 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         // A coalesced fanout has just one child here, the shared extension.
         // Protect the original return point while that child still exists.
         const bool fanout = c.branch_count >= 2 || (c.branch_count && c.shared_parent);
-        return std::pair{fanout ? 2 : c.ckpt_id == parent_id ? 1 : 0,
+        const bool grace = impl->fork_id == c.ckpt_id && impl->next_ckpt_id < impl->fork_expiry;
+        return std::pair{grace ? 3 : fanout ? 2 : c.ckpt_id == parent_id ? 1 : 0,
                          impl->ckpt_lru ? double(c.last_used) : c.gd_base + cost(c)};
       };
       for (auto& c : impl->ckpts) {
         if (c.active_refs) continue;
         if (!dst || rank(c) < rank(*dst)) dst = &c;
       }
-      if (!dst) return; // All slots pinned. Live lanes still own their pages.
+      if (!dst) { ++impl->stats.pinned; return; }
+      ++impl->stats.replaced;
+      if (impl->fork_id && impl->next_ckpt_id < impl->fork_expiry && impl->find_ckpt_by_id(impl->fork_id))
+        ++impl->stats.grace;
       if (!impl->ckpt_lru) impl->gd_inflation = std::max(impl->gd_inflation, rank(*dst).second);
     }
+    if (impl->trace_cache && dst->ckpt_id && !impl->ckpt_valid(*dst)) ++impl->stats.invalidated;
     dst->ckpt_id = ++impl->next_ckpt_id;
     dst->parent_ckpt_id = impl->find_ckpt_by_id(parent_id) ? parent_id : 0;
     dst->pending = pending ? pending : 1u;
@@ -2293,7 +2330,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     dst->last_used = ++clock_tick;
     dst->gd_base = impl->gd_inflation;
     dst->gd_hits = 1;
-    dst->shared_parent = false;
+    dst->shared_parent = dst->fork_seen = false;
     dst->pages.assign(L.pages.begin(), L.pages.begin() + npages);
     dst->page_gens.resize(npages);
     for (uint32_t i = 0; i < npages; ++i) {
@@ -2349,7 +2386,26 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     const auto previous = impl->lanes[impl->active_lane].pinned_ckpt_id;
     impl->release_lane_pages_impl(impl->active_lane);
     auto* best = impl->radix_match(ids, speculative);
-    if (!best) return 0;
+    // Count reasons only at actual mount attempts, never during scheduler probes.
+    // A reason can accompany a partial hit if a longer boundary was unusable.
+    if (impl->trace_cache && (!best || best->ids.size() < ids.size())) {
+      bool stale = false, draft = false, no_logits = false;
+      for (const auto& c : impl->ckpts) {
+        const auto n = c.ids.size();
+        if (!n || n > ids.size() || (best && n <= best->ids.size()) ||
+            !std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
+        if (!impl->ckpt_valid(c)) stale = true;
+        else if (n == ids.size() && !c.has_logits) no_logits = true;
+        else if (c.speculative && has_mtp && c.mtp_pos + c.pending != n) draft = true;
+      }
+      impl->stats.stale += stale;
+      impl->stats.draft += draft;
+      impl->stats.no_logits += no_logits;
+    }
+    if (!best) {
+      if (impl->trace_cache) { ++impl->stats.miss; impl->report_cache(); }
+      return 0;
+    }
     const uint32_t n = uint32_t(best->ids.size());
     auto& L = impl->lanes[impl->active_lane];
     auto* pt = static_cast<uint32_t*>(impl->page_table.contents) + size_t(impl->active_lane) * NC_MAX_PAGES;
@@ -2359,9 +2415,15 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     if (!mount_checkpoint_pages(*impl, L.pages, best->pages, n, writable_from)) {
       std::fill_n(pt, NC_MAX_PAGES, 0u);
       impl->last_resume_was_spec = false;
+      if (impl->trace_cache) { ++impl->stats.mount_failed; impl->report_cache(); }
       return 0;  // The caller resets and prefills cold.
     }
     std::copy(L.pages.begin(), L.pages.end(), pt);
+    if (impl->trace_cache) {
+      if (n == ids.size()) ++impl->stats.exact;
+      else ++impl->stats.partial;
+      impl->report_cache();
+    }
     impl->copy_prompt(*best, true, n == ids.size());
     impl->read_base = impl->write_base = L.gdp_base;
     impl->prefixes = 0;
@@ -2379,7 +2441,10 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     // a single continuation. This is an eviction preference, never a pin.
     if (previous && previous != best->ckpt_id) {
       auto* prior = impl->find_ckpt_by_id(previous);
-      if (prior && prior->ids.size() < n) prior->shared_parent = true;
+      if (prior && prior->ids.size() < n) {
+        prior->shared_parent = true;
+        impl->observe_fork(*prior);
+      }
     }
     impl->pin_lane_ckpt(impl->active_lane, *best);
     impl->sync_active_to_lane();
