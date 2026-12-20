@@ -392,6 +392,8 @@ async def serve(args):
                         job.cancel()
                 elif rid is None:
                     continue
+                elif rid in tasks and not tasks[rid].done():
+                    send(id=None, error={"code": -32600, "message": "Duplicate active request ID"})
                 elif method == "initialize":
                     send(
                         id=rid,

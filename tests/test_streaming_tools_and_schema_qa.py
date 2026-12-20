@@ -280,6 +280,104 @@ class TestJsonSchemaEdgeCasesAndFuzz(unittest.TestCase):
         ok2 = ok2 and d2.is_complete()
         self.assertEqual(ok2, want_complete, f"char feed mismatch on {text!r}")
 
+    def test_array_intersection_and_dead_ends(self):
+        schema = {"allOf": [{"prefixItems": [True]}, {"prefixItems": [True, True], "items": False}]}
+        self._assert_dfa_matches(schema, "[1,2]", True)
+        schema["allOf"][0]["items"] = False
+        self.assertFalse(JsonSchemaDFA(schema).feed("[1,"))
+        self.assertFalse(JsonSchemaDFA({"properties": {"x": False}, "additionalProperties": False}).feed('{"'))
+        self.assertFalse(JsonSchemaDFA({"properties": {"x": False}}).feed('{"x"'))
+        self.assertFalse(JsonSchemaDFA({"maxItems": 1}).feed("[1,"))
+        self.assertFalse(JsonSchemaDFA({"minItems": 1}).feed("[]"))
+
+    def test_nested_bounds_and_patterns(self):
+        for schema, invalid in [
+            ({"const": "a"}, '"bb'),
+            ({"enum": ["ab", "cd"]}, '"ac'),
+            ({"maxLength": 1}, '"ab'),
+            ({"items": {"minimum": 100}}, "[1]"),
+            ({"properties": {"x": {"type": "integer"}},
+              "patternProperties": {"^x": {"minimum": 100}, "x$": {"maximum": 120}}}, '{"x":99}'),
+            ({"allOf": [{"patternProperties": {"^x": {"minimum": 100}}},
+                        {"patternProperties": {"^x": {"maximum": 120}}}]}, '{"x":99}'),
+        ]:
+            with self.subTest(schema=schema):
+                self.assertFalse(JsonSchemaDFA(schema).feed(invalid))
+
+    def test_exact_nested_resource_and_linear_refs(self):
+        from decimal import Decimal
+        child = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "integer"}
+        schema = {"$defs": {"t": child}, "items": {"$ref": "#/$defs/t"}}
+        self.assertTrue(validate_json_schema([Decimal("1.0"), *range(4097)], schema)[0])
+        child["$schema"] = "http://json-schema.org/draft-07/schema#"
+        self.assertFalse(validate_json_schema([], schema)[0])
+
+    def test_pattern_timeouts(self):
+        pattern = "^(a+)+$"
+        text = "a" * 10000 + "!"
+        valid, reason = validate_json_schema(text, {"pattern": pattern})
+        self.assertFalse(valid)
+        self.assertIn("timed out", reason)
+        with self.assertRaisesRegex(ValueError, "timed out"):
+            JsonSchemaDFA({"patternProperties": {pattern: True}}).feed('{"' + text + '"')
+
+    def test_exact_tool_arguments_and_nullable_strings(self):
+        schema = {"properties": {"x": {"type": "integer"}, "y": {"type": "number", "multipleOf": 0.1}}}
+        tools = [{"name": "f", "strict": True, "parameters": schema}]
+        inner = "<function=f>\n<parameter=x>\n9007199254740993.0\n</parameter>\n<parameter=y>\n0.3\n</parameter>\n</function>"
+        call = q4t.parse_call(inner, tools, q4t.validators_for(tools))
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"x": 9007199254740993, "y": 0.3})
+        nullable = {"type": ["string", "null"]}
+        self.assertIsNone(q4t.decode_value("null", nullable))
+        self.assertEqual(q4t.decode_value('"null"', nullable), "null")
+        self.assertEqual(q4t.decode_value("null", {"type": "string"}), "null")
+
+    def test_qwen_mask_cache_and_immutable_probes(self):
+        from qwen4_grammar import Q4Masker
+        from unittest.mock import patch
+        cache = {}
+        with patch.object(ef.VocabMasker, "MAX_CACHED_IDS", 3), patch.object(ef.VocabMasker, "MAX_STATES", 2):
+            for i in range(5):
+                Q4Masker.remember(cache, i, [1] * i)
+                self.assertLessEqual(len(cache), 2)
+                self.assertLessEqual(sum(map(len, cache.values())), 3)
+        dfa = JsonSchemaDFA({"properties": {"a": {"type": "object"}}})
+        self.assertTrue(dfa.feed('{"a":{"b":0,'))
+        probe = dfa.clone()
+        self.assertIs(probe.stack[-1], dfa.stack[-1])
+        with patch("json_schema_dfa._fingerprint", side_effect=AssertionError):
+            self.assertEqual(probe.cache_key(), dfa.cache_key())
+        self.assertTrue(probe.feed('"c":1}}'))
+        self.assertTrue(dfa.feed('"c":2}}'))
+
+    def test_byte_masks_and_logprobs(self):
+        from qwen4_grammar import Q4Masker
+        from qwen4_chat import Qwen4Reply
+        from completion import Choice
+
+        class Bytes(_ByteTok):
+            def get_vocab(self):
+                return {bytes([i]): i for i in range(256)}
+
+        tok = Bytes()
+        for masker in (ef.VocabMasker(tok), Q4Masker(tok)):
+            dfa = JsonSchemaDFA({"properties": {"é": True}, "additionalProperties": False})
+            self.assertTrue(dfa.feed('{"'))
+            for tid in "é".encode():
+                self.assertIn(tid, masker.allowed_ids(dfa))
+                self.assertTrue(dfa.feed(masker.fragments[tid]))
+                self.assertEqual(dfa.cache_key(), dfa.clone().cache_key())
+            self.assertTrue(dfa.feed('":0}'))
+        sp = Qwen4Reply(tok, False, tok.THINK_CLOSE, [tok.IM_END], {tok.TOOL_OPEN: O, tok.TOOL_CLOSE: C})
+        c = Choice(0, 1, None, sp, None)
+        for t in [*"é�".encode(), tok.TOOL_OPEN, 88, tok.TOOL_CLOSE, tok.IM_END]:
+            c.add_logprob(("logprob", t, -1., [(195, -2.)]))
+            list(c.token(t, [], 0, O, None))
+        self.assertEqual(bytes(b for entry in c.lps for b in entry["bytes"]), "é�".encode())
+        self.assertEqual(c.lps[0]["top_logprobs"][0]["bytes"], [195])
+        self.assertEqual(c.lp_starts, [0, 0, 1, 1, 1])
+        self.assertTrue(sp.content.startswith("é�"))
+
     def test_allof_plain_types_and_object_merge(self):
         # allOf of plain types (llama.cpp v1.0.0 regression class)
         s_int = {"allOf": [{"type": "integer"}]}

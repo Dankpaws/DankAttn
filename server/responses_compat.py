@@ -7,6 +7,7 @@ Agents SDK, Codex CLI, OpenCode/OpenChamber Responses providers) without an exte
 from __future__ import annotations
 
 import json
+from json_schema_dfa import exact_dumps
 import time
 import uuid
 from fastapi import Request
@@ -131,7 +132,7 @@ def responses_to_chat(body: dict, default_model: str) -> dict:
         oai["max_tokens"] = body["max_tokens"]
 
     for k in (
-        "temperature", "top_p", "top_k", "min_p", "seed", "stop", "native",
+        "parallel_tool_calls", "temperature", "top_p", "top_k", "min_p", "seed", "stop", "native",
         "frequency_penalty", "presence_penalty", "repetition_penalty", "logit_bias",
     ):
         if k in body and body[k] is not None:
@@ -178,11 +179,13 @@ def responses_to_chat(body: dict, default_model: str) -> dict:
         if ftype == "json_object":
             oai["response_format"] = {"type": "json_object"}
         elif ftype == "json_schema":
+            if not isinstance(fmt.get("schema"), dict):
+                raise ValueError("text.format.schema must be a JSON schema object")
             oai["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": fmt.get("name", "response"),
-                    "schema": fmt.get("schema", {}),
+                    "schema": fmt["schema"],
                     "strict": fmt.get("strict", True),
                 },
             }
@@ -205,6 +208,11 @@ def _make_usage(oai_usage: dict | None) -> dict:
         "output_tokens_details": {"reasoning_tokens": reasoning_toks},
         "total_tokens": in_tok + out_tok,
     }
+
+
+def _call_status(finish_reason):
+    # Chat emits tool_calls only after the parser has closed the entire block.
+    return "completed" if finish_reason == "tool_calls" else "incomplete"
 
 
 def chat_to_responses(resp: dict, model_id: str) -> dict:
@@ -233,7 +241,7 @@ def chat_to_responses(resp: dict, model_id: str) -> dict:
         output.append({
             "id": "fc_" + uuid.uuid4().hex[:20],
             "type": "function_call",
-            "status": "completed",
+            "status": _call_status(choice.get("finish_reason")),
             "call_id": tc.get("id") or ("call_" + uuid.uuid4().hex[:12]),
             "name": fn.get("name", ""),
             "arguments": fn.get("arguments", "{}"),
@@ -287,7 +295,10 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
         if chat_endpoint is None:
             return _resp_err(500, "server_error", "chat completions endpoint not registered")
 
-        oai_bytes = json.dumps(oai_body, ensure_ascii=False).encode("utf-8")
+        try:
+            oai_bytes = exact_dumps(oai_body).encode("utf-8")
+        except (ValueError, RecursionError):
+            return _resp_err(400, "invalid_request_error", "invalid or deeply nested JSON")
         sent = [False]
 
         async def _recv():
@@ -489,11 +500,11 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                 rec = fc_map[t_idx]
                 item = {
                     "id": rec["item_id"], "type": "function_call",
-                    "status": "completed" if finish_reason == "tool_calls" else "incomplete",
+                    "status": _call_status(finish_reason),
                     "call_id": rec["call_id"], "name": rec["name"], "arguments": rec["args"],
                 }
                 output_items[rec["out_idx"]] = item
-                if finish_reason == "tool_calls":
+                if item["status"] == "completed":
                     yield emit("response.function_call_arguments.done", {
                         "item_id": rec["item_id"], "output_index": rec["out_idx"], "arguments": rec["args"],
                     })

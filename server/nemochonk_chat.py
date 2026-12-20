@@ -60,6 +60,10 @@ class Tekken:
     def get_vocab_size(self, **kwargs):
         return self.size
 
+    def byte_piece(self, tid):
+        if tid >= self.offset:
+            return self.native.id_to_byte_piece(tid) if self.native else self.bpe.decode_single_token_bytes(tid - self.offset)
+
     def get_vocab(self):
         # VocabMasker should only sample ordinary text. Byte keys keep distinct
         # UTF-8 fragments from collapsing to the same replacement character.
@@ -232,6 +236,7 @@ class Reply(Splitter):
         super().__init__(tok, False, "[/THINK]", think_close_id=tok.special("[/THINK]"), markers=markers)
 
     def push(self, token):
+        self.channel = None
         if token == self.eos:
             return "", ""
         if token == self.think_close_id and not self.think:

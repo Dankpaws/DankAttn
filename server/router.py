@@ -1,7 +1,7 @@
 """Single-port multi-model router for DankAttn.
 
 Exposes one OpenAI + Anthropic-compatible HTTP port (default :8340) over multiple DankAttn
-model servers (`qwen4-35b`, `qwen4-35b-w8`, `qwen4-35b-prime`, `hy4`, `ernie55`, `inkling2`). Because 80+ GB packs are RAM-exclusive on a
+model servers (`qwen4-35b`, `qwen4-35b-w8`, `qwen4-35b-prime`, `hy4`, `ernie55`, `inkling2`, `nemochonk`). Because 80+ GB packs are RAM-exclusive on a
 96 GB Mac Studio, the router keeps at most one backend process resident at a time: when a
 request arrives for a different `model`, it drains and stops the active backend, starts the
 requested backend (waking fast via MTLBinaryArchive + SSD prefix cache), and proxies the
@@ -16,16 +16,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+import http.client
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 import uvicorn
@@ -126,6 +129,15 @@ DEFAULT_SPECS = [
         "port": 18353,
         "cap": 131072,
     },
+    {
+        "id": "nemochonk",
+        "aliases": ["nemochonk-nano", "mistral-5-nano"],
+        "server": os.path.join(_HERE, "nemochonk_server.py"),
+        "engine": os.path.join(_ROOT, "build", "dankattn-nemochonk"),
+        "pack_candidates": ["nemochonk-pack"],
+        "port": 18357,
+        "cap": 1048576,
+    },
 ]
 
 
@@ -159,14 +171,19 @@ class ModelRouter:
     @staticmethod
     def _stop_active_sync(proc):
         try:
-            proc.send_signal(signal.SIGTERM)
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
             proc.wait(timeout=10)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except Exception:
-                pass
+        except subprocess.TimeoutExpired:
+            pass
+        # Stop any surviving engine if its HTTP parent exited first.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
 
     async def _stop_active(self):
         proc = self.proc
@@ -224,7 +241,10 @@ class ModelRouter:
         ]
         if self.idle_unload_s > 0:
             cmd += ["--idle-unload", str(self.idle_unload_s)]
-        self.proc = subprocess.Popen(cmd, env={**spec.get("env", {}), **os.environ})  # the caller's env wins
+        env = {**spec.get("env", {}), **os.environ}
+        for key in ("DANKATTN_API_KEY", "OPUS_API_KEY"):
+            env.pop(key, None)
+        self.proc = subprocess.Popen(cmd, env=env, start_new_session=True)
         try:
             if not await asyncio.to_thread(self._wait_ready_sync, spec["port"]):
                 raise RuntimeError(f"backend {spec['id']} failed to start")
@@ -254,9 +274,56 @@ def discover_models(models_dir: str, config_path: str | None) -> list[dict]:
     return out
 
 
+class _Backend(http.client.HTTPConnection):
+    """Publish the loopback socket before sending the body or waiting for headers."""
+
+    def __init__(self, port):
+        super().__init__("127.0.0.1", port, timeout=600)
+        self.aborted = threading.Event()
+        self.transport = None
+
+    def connect(self):
+        super().connect()
+        self.transport = self.sock
+        if self.aborted.is_set():
+            self.close()
+            raise ConnectionAbortedError
+
+    def interrupt(self):
+        self.aborted.set()
+        if self.transport is not None:
+            try:
+                self.transport.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def post(self, path, raw):
+        try:
+            self.request("POST", path, raw, {"Content-Type": "application/json", "Connection": "close"})
+            return self.getresponse()
+        finally:
+            # HTTPResponse owns a file reference even if the peer omitted Connection: close.
+            if self.sock is not None:
+                self.sock.close()
+                self.sock = None
+
+
 def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) -> FastAPI:
-    app = FastAPI()
     cleanups = set()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            async with router.switch_lock:
+                if router._switch_task is not None:
+                    await asyncio.wait({router._switch_task})
+                while cleanups:
+                    await asyncio.gather(*tuple(cleanups), return_exceptions=True)
+                await router._stop_active()
+
+    app = FastAPI(lifespan=lifespan)
     install_security_middleware(app, allow_hosts=allow_hosts, api_key=api_key, max_body_mb=max_body_mb)
 
     @app.get("/health")
@@ -275,7 +342,7 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
 
     async def _proxy(request: Request, path: str):
         try:
-            body = await json_body(request)
+            body, raw = await json_body(request, return_raw=True)
         except PayloadTooLarge as e:
             return payload_too_large(str(e))
         if not isinstance(body, dict):
@@ -292,18 +359,11 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
         except Exception as e:
             return JSONResponse({"error": {"message": str(e), "type": "server_error"}}, status_code=503)
 
-        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}{path}", data=raw,
-            headers={"Content-Type": "application/json"}, method="POST",
-        )
+        backend = _Backend(port)
+
         def open_backend():
-            try:
-                resp = urllib.request.urlopen(req, timeout=600.0)
-            except urllib.error.HTTPError as error:
-                with error:
-                    return Response(content=error.read(), status_code=error.code, media_type="application/json")
-            if body.get("stream"):
+            resp = backend.post(path, raw)
+            if body.get("stream") and resp.status < 400:
                 return resp
             with resp:
                 return Response(content=resp.read(), status_code=resp.status, media_type="application/json")
@@ -322,28 +382,44 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
             finally:
                 router.inflight -= 1
 
-        def start_cleanup(resp):
+        def start_cleanup(coro):
             # Keep cleanup alive even if the ASGI task is cancelled again.
-            task = asyncio.create_task(close_stream(resp))
+            task = asyncio.create_task(coro)
             cleanups.add(task)
             task.add_done_callback(cleanups.discard)
             return task
 
-        def abandoned(future):
-            # The worker may still be opening a stream or reading a buffered
-            # reply. Only its completion permits the next model switch.
-            result = None if future.cancelled() or future.exception() is not None else future.result()
-            if result is None or isinstance(result, Response):
+        async def abandon():
+            try:
+                await loop.run_in_executor(_interrupts, backend.interrupt)
+                result = await worker
+                if not isinstance(result, Response):
+                    await asyncio.to_thread(result.close)
+            except Exception:
+                pass  # The interrupted socket normally fails the worker.
+            finally:
                 router.inflight -= 1
-            else:
-                start_cleanup(result)
+
+        async def disconnected():
+            # A nonblocking is_disconnected() poll can miss the middleware's receive task.
+            while (await request.receive())["type"] != "http.disconnect":
+                await asyncio.sleep(0)
 
         worker = loop.run_in_executor(None, open_backend)
         router.inflight += 1
+        watcher = asyncio.create_task(disconnected())
         try:
-            resp = await asyncio.shield(worker)
+            try:
+                done, _ = await asyncio.wait({worker, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            if watcher in done:
+                start_cleanup(abandon())
+                return Response(status_code=499)
+            resp = worker.result()
         except asyncio.CancelledError:
-            worker.add_done_callback(abandoned)
+            start_cleanup(abandon())
             raise
         except Exception as e:
             router.inflight -= 1
@@ -364,7 +440,7 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
                 yield line
 
         async def release():
-            await asyncio.shield(start_cleanup(resp))
+            await asyncio.shield(start_cleanup(close_stream(resp)))
 
         return OwnedEventStream(_stream(), release)
 

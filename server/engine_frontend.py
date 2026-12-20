@@ -1,4 +1,5 @@
 """Shared engine supervision, binary framing, prefix splicing, and OpenAI HTTP helpers for DankAttn front ends."""
+import codecs
 import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, math, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
 from functools import lru_cache
@@ -11,7 +12,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import (JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format,
+from json_schema_dfa import (WireFloat, token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format,
                              schema_system_hint, schema_validator, validate_json_schema)
 from responses_compat import register_responses_routes
 
@@ -1191,7 +1192,18 @@ class EngineProc:
             cb({"error": "constrained decoding failed"})
 
     def cancel(self, rid):
-        with self.streams_lock:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop = False
+        else:
+            on_loop = True
+        # Update replay eligibility immediately when possible. If a resume is
+        # packing a large request under the lock, defer the whole operation.
+        if not self.streams_lock.acquire(blocking=not on_loop):
+            _CANCEL_WRITER.submit(self.cancel, rid)
+            return
+        try:
             if rid not in self.streams:
                 return
             # Permanently disable replay, keeping active stats and callback until END/ERR or EOF.
@@ -1206,11 +1218,18 @@ class EngineProc:
                 del self.reqs[rid]
             else:
                 cb = None
+        finally:
+            self.streams_lock.release()
         if cb is not None:
             cb(self._resumed_stats(rec, dict(reused=0, prompt=0, generated=0, rounds=0, accepted=0,
                                              length=False, prefill_ms=0.0, wall_ms=0.0)))
             return
-        self._send_cancel(rid)
+        # submit_async publishes the RID after the initial write. Resume
+        # takes write_lock before removing the RID from pending.
+        if on_loop:
+            _CANCEL_WRITER.submit(self._send_cancel, rid)
+        else:
+            self._send_cancel(rid)
 
     def _send_cancel(self, rid):
         try:
@@ -1221,13 +1240,14 @@ class EngineProc:
             pass
 
 
+_CANCEL_WRITER = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="engine-cancel")
+
+
 class Splitter:
     """Incremental detokeniser that routes text inside thinking tags to reasoning.
 
     With `think_close_id`, only that control token ends the reasoning: `</think>` spelled in ordinary
     tokens (the model quoting it) stays reasoning text. Without it the text `think_close` ends it."""
-
-    CTX = 6
 
     def __init__(self, tok, thinking, think_close, strip_tokens=(), think_close_id=None, markers=None):
         self.tok = tok
@@ -1237,19 +1257,28 @@ class Splitter:
         self.markers = markers or {}
         self.strip_tokens = strip_tokens
         self.ids, self.think = [], thinking
-        self.prefix, self.read = 0, 0
         self.reasoning, self.content = "", ""
         self.n_reasoning = 0
+        self.channel = None
+        self.decoder = codecs.getincrementaldecoder("utf8")("replace")
+
+    def flush_text(self):
+        text = self.decoder.decode(b"", final=True)
+        if self.think:
+            self.reasoning += text
+            return text, ""
+        self.content += text
+        return "", text
 
     def _flush_at(self, t):
         """Text still held before control token t (an incomplete UTF-8 tail); decoding restarts after t."""
-        before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
-        text = self.tok.decode(self.ids[self.prefix:], skip_special_tokens=False)
+        text = self.decoder.decode(b"", final=True)
+        self.decoder.reset()
         self.ids.append(t)
-        self.prefix = self.read = len(self.ids)
-        return text[len(before):] if len(text) > len(before) else ""
+        return text
 
     def push(self, t):
+        self.channel = None
         if self.think and self.think_close_id is not None and t == self.think_close_id:
             r = self._flush_at(t)
             self.n_reasoning += 1
@@ -1265,13 +1294,10 @@ class Splitter:
             return "", c
         self.ids.append(t)
         self.n_reasoning += self.think
-        before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
-        text = self.tok.decode(self.ids[self.prefix:], skip_special_tokens=False)
-        if text.endswith("\ufffd") or len(text) <= len(before):
-            return "", ""
-        new = text[len(before):]
-        self.read = len(self.ids)
-        self.prefix = max(0, self.read - self.CTX)
+        text = self.tok.decode([t], skip_special_tokens=False)
+        new = self.decoder.decode(token_bytes(self.tok, t, text))
+        if self.decoder.getstate()[0]:
+            self.channel = "reasoning" if self.think else "content"
         r = c = ""
         while new:
             if self.think and self.think_close_id is not None:
@@ -1290,6 +1316,10 @@ class Splitter:
                 break
         for s in self.strip_tokens:
             c = c.replace(s, "")
+        if r:
+            self.channel = "reasoning"
+        elif c:
+            self.channel = "content"
         self.reasoning += r
         self.content += c
         return r, c
@@ -1560,7 +1590,11 @@ def safe_template_kwargs(body):
     return {k: v for k, v in kw.items() if k not in _RESERVED_TEMPLATE_KWARGS}
 
 
-async def json_body(request: Request):
+def _invalid_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+async def json_body(request: Request, *, return_raw=False):
     max_bytes = getattr(getattr(request.app, "state", None), "max_body_bytes", DEFAULT_MAX_BODY_MB * 1024 * 1024)
     chunks = []
     total = 0
@@ -1569,10 +1603,12 @@ async def json_body(request: Request):
         if total > max_bytes:
             raise PayloadTooLarge(f"request body exceeds {max_bytes // (1024 * 1024)} MiB limit")
         chunks.append(chunk)
+    raw = b"".join(chunks)
     try:
-        return json.loads(b"".join(chunks))
-    except ValueError:
-        return None
+        body = json.loads(raw, parse_float=WireFloat, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
+        body = None
+    return (body, raw) if return_raw else body
 
 
 def payload_too_large(msg):
@@ -1921,6 +1957,7 @@ def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_t
             raise BadRequest("response_format.json_schema.strict must be a boolean")
         try:
             schema_validator(rf["schema"])
+            rf["schema"].template = JsonSchemaDFA(rf["schema"])
         except ValueError as exc:
             raise BadRequest(f"invalid response_format schema: {exc}") from exc
     raw_format = body.get("response_format")
@@ -2040,9 +2077,14 @@ class ConstrainedDriver:
         if self.ff_hold_last:
             ff_ids = ff_ids[:-1]
             fp = self.tok.decode(ff_ids, skip_special_tokens=False) if ff_ids else ""
-            if not ff_ids or not fp or not dfa.clone().feed(fp):
+            if not ff_ids or not fp or fp.endswith("\ufffd") or not dfa.clone().feed(fp):
                 return None
         return fp, ff_ids
+
+    def _piece(self, dfa, tid, piece):
+        if isinstance(dfa, JsonSchemaDFA) or getattr(dfa, "mode", None) == "vjson":
+            return getattr(self.masker, "fragments", {}).get(tid, piece)
+        return piece
 
     def _handle_token(self, tok_id: int):
         if self.rid is None or self._closed:
@@ -2070,7 +2112,7 @@ class ConstrainedDriver:
             elif not skip_send:
                 self.eng.send_mask(self.rid, ())
             return
-        self.dfa.feed(piece)
+        self.dfa.feed(self._piece(self.dfa, tok_id, piece))
         if not skip_send:
             self._send_next()
 
@@ -2102,7 +2144,7 @@ class ConstrainedDriver:
                     i += 1
                     continue
             else:
-                if not c_dfa.feed(piece):
+                if not c_dfa.feed(self._piece(c_dfa, tid, piece)):
                     break
             # If OPFF would fire here, match the full forced span in-place against upcoming drafts.
             ff_blocked = False
@@ -2192,9 +2234,9 @@ def format_logprob_entry(tok, tok_id: int, lp: float, tops) -> dict:
     top_list = []
     for tid, tlp in tops:
         ts = tok.decode([tid], skip_special_tokens=False)
-        top_list.append({"token": ts, "logprob": round(float(tlp), 6), "bytes": list(ts.encode("utf-8"))})
+        top_list.append({"token": ts, "logprob": round(float(tlp), 6), "bytes": list(token_bytes(tok, tid, ts))})
     return {
-        "token": s, "logprob": round(float(lp), 6), "bytes": list(s.encode("utf-8")),
+        "token": s, "logprob": round(float(lp), 6), "bytes": list(token_bytes(tok, tok_id, s)),
         "top_logprobs": top_list,
     }
 
@@ -2414,17 +2456,19 @@ def _text_envelope(rid, created, model_id, index, field):
     return prefix, suffix
 
 
-def make_sse_chunk(rid: str, created: int, model_id: str, delta: dict, finish=None, usage=None, logprobs=None, index: int = 0) -> str:
+def make_sse_chunk(rid: str, created: int, model_id: str, delta: dict, finish=None, usage=None, logprobs=None, index: int = 0, stop_sequence=None) -> str:
     if finish is None and usage is None and logprobs is None and len(delta) == 1:
         field, value = next(iter(delta.items()))
         if field in ("content", "reasoning_content") and isinstance(value, str):
             prefix, suffix = _text_envelope(rid, created, model_id, index, field)
             return prefix + json.encoder.encode_basestring(value) + suffix
-    return _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index)
+    return _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index, stop_sequence)
 
 
-def _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index):
+def _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index, stop_sequence=None):
     choice = {"index": index, "delta": delta, "finish_reason": finish}
+    if stop_sequence:
+        choice["stop_sequence"] = stop_sequence
     if logprobs is not None:
         choice["logprobs"] = logprobs
     d = {

@@ -14,16 +14,20 @@ Provides:
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import re
 import threading
 from collections import OrderedDict
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any
 
+import attrs
+import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validators
 from referencing import Registry
 from referencing.exceptions import Unresolvable
@@ -48,6 +52,7 @@ class _Budget:
 class _RequestSchema(dict):
     """Normalized request copy. Keep the admission check out of the JSON payload."""
     validator = None
+    template = None
 
 
 # jsonschema evolves validators while descending. Share results only within
@@ -92,6 +97,7 @@ def _validate_ref(validator, ref, instance, schema):
         # Direct calls to schema_validator(...).is_valid() also need a
         # bounded traversal. Reset the context before yielding to the caller.
         state = _Evaluation()
+        state.remaining += 16 * _instance_size(instance)
         token = _evaluation.set(state)
         try:
             message = _reference_error(validator, ref, instance, state)
@@ -124,9 +130,39 @@ def _reference_error(validator, ref, instance, state):
     return results[key]
 
 
+class WireFloat(float):
+    """Keep ordinary sampling options float-compatible and retain the JSON lexeme."""
+    def __new__(cls, text):
+        obj = super().__new__(cls, text)
+        obj.lexeme = str(text)
+        return obj
+
+
+def exact_dumps(value, *, sort_keys=False, ensure_ascii=False, separators=(",", ":")):
+    """Serialize JSON trees without converting Decimal or wire numbers to binary64."""
+    comma, colon = separators
+
+    def encode(v):
+        if isinstance(v, WireFloat):
+            return v.lexeme
+        if isinstance(v, Decimal):
+            if not v.is_finite():
+                raise ValueError("non-finite JSON number")
+            return str(v)
+        if isinstance(v, dict):
+            keys = sorted(v) if sort_keys else v
+            return "{" + comma.join(json.dumps(k, ensure_ascii=ensure_ascii) + colon + encode(v[k]) for k in keys) + "}"
+        if isinstance(v, (list, tuple)):
+            return "[" + comma.join(map(encode, v)) + "]"
+        return json.dumps(v, allow_nan=False, ensure_ascii=ensure_ascii)
+    return encode(value)
+
+
 def _exact_numbers(value):
     # Keep the wire schema and the caller's ordinary Python objects unchanged.
-    if isinstance(value, float):
+    if isinstance(value, WireFloat):
+        value = Decimal(value.lexeme)
+    elif isinstance(value, float):
         value = Decimal(str(value))
     if isinstance(value, Decimal) and not value.is_finite():
         raise ValueError("non-finite JSON number")
@@ -163,11 +199,55 @@ def _multiple_of(validator, divisor, instance, schema):
         yield ValidationError(f"{instance} is not a multiple of {divisor}")
 
 
+@lru_cache(maxsize=512)
+def _compile_pattern(pattern):
+    if len(pattern) > 2048 or any(int(n) > 10000 for n in re.findall(r"(?<=[{,])([0-9]+)", pattern)):
+        raise ValueError("schema pattern too complex")
+    try:
+        return regex.compile(pattern, regex.VERSION0)
+    except (regex.error, OverflowError, RecursionError) as exc:
+        raise ValueError("invalid schema pattern") from exc
+
+
+def _matches(pattern, text):
+    try:
+        return _compile_pattern(pattern).search(text, timeout=0.01) is not None
+    except TimeoutError as exc:
+        raise ValueError("schema pattern timed out") from exc
+
+
+def _pattern(validator, pattern, instance, schema):
+    if isinstance(instance, str) and not _matches(pattern, instance):
+        yield ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
+def _patterns(validator, patterns, instance, schema):
+    if isinstance(instance, dict):
+        for pattern, sub in patterns.items():
+            for name, value in instance.items():
+                if _matches(pattern, name):
+                    yield from validator.descend(value, sub, path=name, schema_path=pattern)
+
+
+def _additional(validator, sub, instance, schema):
+    if isinstance(instance, dict) and sub is not True:
+        for name, value in instance.items():
+            if name not in schema.get("properties", {}) and not any(
+                    _matches(p, name) for p in schema.get("patternProperties", {})):
+                yield from validator.descend(value, sub, path=name)
+
+
 _Validator = validators.extend(
     Draft202012Validator,
-    {"$ref": _validate_ref, "$dynamicRef": _validate_ref, "multipleOf": _multiple_of},
+    {"pattern": _pattern, "patternProperties": _patterns, "additionalProperties": _additional,
+     "$ref": _validate_ref, "$dynamicRef": _validate_ref, "multipleOf": _multiple_of},
     type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", _integer),
 )
+
+
+# Same-dialect resource changes must retain the extended keyword and type checks.
+# attrs.evolve preserves the resolver/registry without consulting validator_for.
+_Validator.evolve = attrs.evolve
 
 
 def _exact_validator(root, schema):
@@ -188,11 +268,23 @@ def schema_validator(schema):
         root = DRAFT202012.create_resource(schema)
         root_resolver = registry.resolver_with_root(root)
         pending = [(root, root_resolver)]
+        patterns = unevaluated = False
         while pending:
             resource, resolver = pending.pop()
             obj = resource.contents
             if isinstance(obj, bool):
                 continue
+            if "$schema" in obj and obj["$schema"].rstrip("#") != "https://json-schema.org/draft/2020-12/schema":
+                raise ValueError("only Draft 2020-12 schemas are supported")
+            if "pattern" in obj:
+                _compile_pattern(obj["pattern"])
+            for pattern in obj.get("patternProperties", {}):
+                _compile_pattern(pattern)
+                patterns = True
+            unevaluated |= "unevaluatedProperties" in obj
+            # jsonschema's evaluated-key walker calls unbounded re.search directly.
+            if patterns and unevaluated:
+                raise ValueError("unevaluatedProperties with patternProperties is unsupported")
             for key in ("$ref", "$dynamicRef"):
                 if key in obj:
                     ref = obj[key]
@@ -211,10 +303,18 @@ def schema_validator(schema):
         return validator
     except SchemaError as exc:
         raise ValueError(exc.message) from exc
-    except RecursionError as exc:
+    except (RecursionError, ArithmeticError) as exc:
         raise ValueError(_COMPLEXITY) from exc
     except (Unresolvable, TypeError, KeyError, IndexError, AttributeError) as exc:
         raise ValueError("invalid or unresolved schema reference") from exc
+
+
+def _instance_size(value):
+    if isinstance(value, dict):
+        return 1 + sum(map(_instance_size, value.values()))
+    if isinstance(value, list):
+        return 1 + sum(map(_instance_size, value))
+    return 1
 
 
 def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None) -> tuple[bool, str]:
@@ -230,9 +330,12 @@ def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None
             child = _exact_numbers(schema)
             resolver = validator._resolver.in_subresource(DRAFT202012.create_resource(child))
             validator = validator.evolve(schema=child, _resolver=resolver)
-        token = _evaluation.set(_Evaluation())
+        instance = _exact_numbers(val)
+        state = _Evaluation()
+        state.remaining += 16 * _instance_size(instance)
+        token = _evaluation.set(state)
         try:
-            error = next(validator.iter_errors(_exact_numbers(val)), None)
+            error = next(validator.iter_errors(instance), None)
         finally:
             _evaluation.reset(token)
     except RecursionError:
@@ -255,6 +358,8 @@ _VALUE_TYPES = {type(None): "null", bool: "boolean", int: "integer", float: "num
 
 
 def _value_type(value):
+    if isinstance(value, (Decimal, WireFloat)):
+        return "integer" if _integer(None, _exact_numbers(value)) else "number"
     if isinstance(value, float) and value.is_integer():
         return "integer"
     return _VALUE_TYPES[type(value)]
@@ -274,18 +379,33 @@ class _Expansion:
         self.scopes = {}
         self.node_bases = {}
         self.root = root
-        self.number_validator = None
+        self.number_validators = {}
+        self.keys = {}
+        self.sources = {}
+        self.property_rules = {}
+        self.intersection_lock = threading.RLock()
+        self.root_validator = getattr(root, "validator", None)
         self.combinations = {}
         self.members = {}
         self.impossible = {"type": []}
         self.empty = {}
+        self.schema_key(self.empty)
+        self.schema_key(self.impossible)
 
     def valid_number(self, value, schema):
-        if self.number_validator is None:
-            self.number_validator = getattr(schema, "validator", None) or _exact_validator(self.root, schema)
+        if id(schema) not in self.number_validators:
+            source = self.sources.get(id(schema), schema)
+            if self.root_validator is None:
+                self.root_validator = _exact_validator(self.root, self.root)
+            validator = self.root_validator
+            if source is not self.root:
+                child = _exact_numbers(source)
+                resolver = validator._resolver.in_subresource(DRAFT202012.create_resource(child))
+                validator = validator.evolve(schema=child, _resolver=resolver)
+            self.number_validators[id(schema)] = validator
         token = _evaluation.set(_Evaluation())
         try:
-            return self.number_validator.is_valid(value)
+            return self.number_validators[id(schema)].is_valid(value)
         except (Unresolvable, TypeError, ValueError, ArithmeticError, RecursionError):
             return False
         finally:
@@ -346,6 +466,7 @@ class _Expansion:
             seen.add(id(raw))
             node = self.resolve(raw)
             self.types(node)
+            self.schema_key(node)
             props = node.get("properties") or {}
             self.budget.spend(len(props) + len(node.get("patternProperties", {}))
                               + len(node.get("prefixItems", ())))
@@ -356,6 +477,12 @@ class _Expansion:
                 if key in node:
                     pending.append(node[key])
         return self.resolve(schema)
+
+    def schema_key(self, node):
+        key = id(node)
+        if key not in self.keys:
+            self.keys[key] = self.node_bases.get(key), _fingerprint(self.sources.get(key, node))
+        return self.keys[key]
 
     def resolve(self, schema):
         if schema is False:
@@ -375,6 +502,8 @@ class _Expansion:
             node = self.expand(schema)
             # Retain synthetic nodes as well so Python cannot recycle ids.
             self.nodes[key] = (schema, node)
+            if node is not self.impossible and node is not self.empty:
+                self.sources.setdefault(id(node), schema)
             self.node_bases.setdefault(id(node), self.scopes.get(key, self.resolver)._base_uri)
             return node
         finally:
@@ -406,13 +535,17 @@ class _Expansion:
     def combine(self, left, right):
         # Defer intersecting child properties until the next value. Intern
         # repeated intersections, including recursive pairs of properties.
-        if left is right:
+        if left is False or right is False:
+            return False
+        if left is True or left == {}:
+            return right
+        if right is True or right == {} or left is right:
             return left
         parts = (*self.members.get(id(left), (left,)), *self.members.get(id(right), (right,)))
-        self.budget.spend(len(parts))
         unique = {id(part): part for part in parts}
         key = tuple(unique)
         if key not in self.combinations:
+            self.budget.spend(len(parts))
             node = {"allOf": list(unique.values())}
             self.combinations[key] = node
             self.members[id(node)] = node["allOf"]
@@ -461,6 +594,11 @@ class _Expansion:
         merged: dict[str, Any] = {k: v for k, v in schema.items() if k != "allOf"}
         if "patternProperties" in merged:
             merged["patternProperties"] = dict(merged["patternProperties"])
+        # Keep branch-local fallbacks. A property matched in one branch may
+        # still be additional (even forbidden) in a different branch.
+        rules = {}
+        if schema.keys() & {"properties", "patternProperties", "additionalProperties"}:
+            rules[id(schema)] = schema
         allowed_types = self.infer_types(merged)
         props: dict[str, Any] = dict(merged.get("properties") or {})
         req: list[str] = list(merged.get("required") or [])
@@ -470,10 +608,12 @@ class _Expansion:
         for raw_sub in parts:
             sub = self.resolve(raw_sub)
             allowed_types &= self.types(sub)
+            if sub.keys() & {"properties", "patternProperties", "additionalProperties"}:
+                rules.update(self.property_rules.get(id(sub), {id(sub): sub}))
             self.budget.spend(len(sub.get("properties") or {}) + len(sub.get("required") or []))
             if "properties" in sub and isinstance(sub["properties"], dict):
                 for k, v in sub["properties"].items():
-                    if k in props and isinstance(props[k], dict) and isinstance(v, dict):
+                    if k in props:
                         props[k] = self.combine(props[k], v)
                     else:
                         props[k] = v
@@ -481,15 +621,26 @@ class _Expansion:
                 if r not in req_seen:
                     req.append(r)
                     req_seen.add(r)
-            if "additionalProperties" in sub:
-                if sub["additionalProperties"] is False:
-                    addl = False
-                elif addl is not False and isinstance(sub["additionalProperties"], dict):
-                    addl = sub["additionalProperties"]
+            addl = self.combine(addl, sub.get("additionalProperties", True))
             if "patternProperties" in sub:
                 self.budget.spend(len(sub["patternProperties"]))
-                merged.setdefault("patternProperties", {}).update(sub["patternProperties"])
-            for k in ("const", "enum", "prefixItems", "items", "minLength", "maxLength", "minItems", "maxItems", "anyOf", "oneOf"):
+                patterns = merged.setdefault("patternProperties", {})
+                for pattern, value in sub["patternProperties"].items():
+                    patterns[pattern] = self.combine(patterns.get(pattern, True), value)
+            if "items" in sub or "prefixItems" in sub:
+                left, right = merged.get("prefixItems", ()), sub.get("prefixItems", ())
+                lt, rt = merged.get("items", True), sub.get("items", True)
+                size = max(len(left), len(right))
+                self.budget.spend(size)
+                merged["prefixItems"] = [self.combine(left[i] if i < len(left) else lt,
+                                                       right[i] if i < len(right) else rt)
+                                         for i in range(size)]
+                merged["items"] = self.combine(lt, rt)
+            for k in ("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"):
+                if k in sub:
+                    choose = max if k.startswith("min") else min
+                    merged[k] = choose(merged.get(k, sub[k]), sub[k])
+            for k in ("const", "enum", "anyOf", "oneOf"):
                 if k in sub and k not in merged:
                     merged[k] = sub[k]
         if allowed_types != _JSON_TYPES:
@@ -503,6 +654,8 @@ class _Expansion:
             merged["required"] = req
         if addl is not True:
             merged["additionalProperties"] = addl
+        if rules:
+            self.property_rules[id(merged)] = rules
         self.allowed[id(merged)] = (merged, frozenset(allowed_types))
         return merged
 
@@ -529,37 +682,39 @@ _HEX = frozenset("0123456789abcdefABCDEF")
 _ESCAPES = frozenset('"\\/bfnrtu')
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Frame:
     kind: str  # "obj" | "arr"
     schema: dict
     expect: str  # obj: "key_or_end"|"key"|"colon"|"val"|"comma_or_end"; arr: "val_or_end"|"val"|"comma_or_end"
     cur_key: str = ""
-    seen_keys: set[str] = field(default_factory=set)
+    seen_keys: frozenset[str] = frozenset()
     index: int = 0
-
-    def clone(self) -> "_Frame":
-        return _Frame(self.kind, self.schema, self.expect, self.cur_key, set(self.seen_keys), self.index)
 
 
 def _fingerprint(schema: dict) -> bytes:
-    canonical = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+    canonical = exact_dumps(schema, sort_keys=True, ensure_ascii=True)
     return hashlib.sha256(canonical.encode("ascii")).digest()
 
 
 class JsonSchemaDFA:
     """Character-by-character incremental JSON + JSON-Schema state machine.
 
-    Tracks exact JSON syntax plus object property names / required keys / value types so any
-    candidate token string can be checked for prefix validity in microseconds without C deps.
+    Masks syntax, property and item constraints, string bounds and scalar values.
+    Full composition (including oneOf cardinality), patterns on string values and
+    whole-container constraints still require final Draft 2020-12 validation.
     """
 
     def __init__(self, schema: dict | None = None, root: dict | None = None):
+        template = getattr(schema, "template", None)
+        if template is not None and root is None:
+            self.__dict__.update(template.clone().__dict__)
+            return
         self.root = root or schema or {}
         self._graph = _Expansion(self.root)
         try:
             self.schema = self._graph.compile(schema)
-            self._root_key = _fingerprint(self.root)
+            self._root_key = self._graph.schema_key(self.root)[1]
         except RecursionError as exc:
             raise ValueError(_COMPLEXITY) from exc
         self.stack: list[_Frame] = []
@@ -575,63 +730,39 @@ class JsonSchemaDFA:
         self.number_schema = schema
         self.number_valid = None
         self.dead: bool = False
+        self.pending = b""
 
     def cache_key(self) -> tuple:
         """Include the reference namespace as well as resolved/merged frame schemas."""
         def schema_key(schema):
             if schema is self.root:
                 return self._root_key
-            return self._graph.node_bases.get(id(schema)), _fingerprint(schema)
+            return self._graph.schema_key(schema)
 
-        need_str_buf = False
-        if self.str_is_key and self.stack:
-            top_sch = self.stack[-1].schema
-            need_str_buf = (
-                top_sch.get("additionalProperties", True) is False
-                or bool(top_sch.get("patternProperties"))
-                or bool(top_sch.get("properties"))
-                or bool(top_sch.get("required"))
-            )
-        stack_key = []
-        for f in self.stack:
-            if f.kind == "obj":
-                fsch = f.schema
-                has_key_rules = (
-                    fsch.get("additionalProperties", True) is False
-                    or bool(fsch.get("required"))
-                    or bool(fsch.get("patternProperties"))
-                    or bool(fsch.get("properties"))
-                )
-                stack_key.append((
-                    f.kind,
-                    schema_key(f.schema),
-                    f.expect,
-                    frozenset(f.seen_keys) if has_key_rules else (),
-                    f.cur_key if has_key_rules else "",
-                ))
-            else:
-                stack_key.append((f.kind, schema_key(f.schema), f.expect, f.index, ""))
+        stack_key = tuple((f.kind, schema_key(f.schema), f.expect, f.seen_keys, f.cur_key, f.index)
+                          for f in self.stack)
         return (
-            self._root_key,
+            self._root_key, self.pending,
             self.dead,
             self.mode,
             schema_key(self.cur_schema),
             self.str_is_key,
-            self.str_buf if need_str_buf else "",
+            self.str_buf,
             self.hex_buf,
             self.lit_target,
             self.lit_pos,
             self.num_is_int, self.number,
-            tuple(stack_key),
+            stack_key,
         )
 
     def clone(self) -> "JsonSchemaDFA":
         c = JsonSchemaDFA.__new__(JsonSchemaDFA)
+        c.pending = self.pending
         c.root = self.root
         c._graph = self._graph
         c._root_key = self._root_key
         c.schema = self.schema
-        c.stack = [f.clone() for f in self.stack]
+        c.stack = self.stack.copy()  # Frames and their seen-key sets are immutable.
         c.mode = self.mode
         c.cur_schema = self.cur_schema
         c.str_buf = self.str_buf
@@ -654,25 +785,60 @@ class JsonSchemaDFA:
             self.mode = "done"
             return
         top = self.stack[-1]
-        if top.kind == "arr" and top.index < len(top.schema.get("prefixItems", ())):
-            top.index += 1
-        top.expect = "comma_or_end"
+        self.stack[-1] = replace(top, expect="comma_or_end", index=top.index + (top.kind == "arr"))
         self.mode = "container"
 
-    def _allowed_key_prefix(self, sch: dict, seen: set[str], prefix: str, closed: bool) -> bool:
-        addl = sch.get("additionalProperties", True)
-        if addl is not False:
-            return True
-        props = sch.get("properties") or {}
-        patterns = sch.get("patternProperties", {})
-        if closed:
-            return prefix not in seen and (prefix in props or any(re.search(p, prefix) for p in patterns))
-        if patterns or (prefix and 0xD800 <= ord(prefix[-1]) <= 0xDBFF):
-            return True
-        return any(k not in seen and k.startswith(prefix) for k in props)
+    def _property(self, sch, name):
+        rules = self._graph.property_rules.get(id(sch))
+        if rules is None and not sch.get("patternProperties"):
+            return self._graph.resolve(sch.get("properties", {}).get(name, sch.get("additionalProperties", True)))
+        # Intersections for arbitrary keys are interned lazily across choice workers.
+        with self._graph.intersection_lock:
+            result = True
+            for branch in rules.values() if rules else (sch,):
+                sub = branch.get("properties", {}).get(name)
+                for pattern, rule in branch.get("patternProperties", {}).items():
+                    if _matches(pattern, name):
+                        sub = rule if sub is None else self._graph.combine(sub, rule)
+                if sub is None:
+                    sub = branch.get("additionalProperties", True)
+                result = self._graph.combine(result, sub)
+            node = self._graph.resolve(result)
+            self._graph.types(node)
+            self._graph.schema_key(node)
+            return node
 
-    def _append_key(self, ch):
-        if not self.str_is_key:
+    def _allowed_key_prefix(self, sch, seen, prefix, closed):
+        if len(seen) >= sch.get("maxProperties", float("inf")):
+            return False
+        if closed:
+            return prefix not in seen and bool(self._allowed_types(self._property(sch, prefix)))
+        if self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True))):
+            return True
+        if any(self._allowed_types(self._graph.resolve(v)) for v in sch.get("patternProperties", {}).values()):
+            return True
+        if prefix and 0xD800 <= ord(prefix[-1]) <= 0xDBFF:
+            return True
+        return any(k not in seen and k.startswith(prefix) and self._allowed_types(self._property(sch, k))
+                   for k in sch.get("properties", {}))
+
+    def plain_string(self):
+        return (self.mode == "string" and not self.str_is_key and not self.pending
+                and not self.cur_schema.keys() & {"const", "enum", "maxLength", "minLength"})
+
+    def _valid_string(self, closed):
+        sch, text = self.cur_schema, self.str_buf
+        if len(text) > sch.get("maxLength", float("inf")) or (closed and len(text) < sch.get("minLength", 0)):
+            return False
+        if not closed and text and 0xD800 <= ord(text[-1]) <= 0xDBFF:
+            return True
+        def matches(s):
+            return isinstance(s, str) and (s == text if closed else s.startswith(text))
+        return (("const" not in sch or matches(sch["const"]))
+                and ("enum" not in sch or any(map(matches, sch["enum"]))))
+
+    def _append_string_char(self, ch):
+        if self.plain_string():
             return True
         if (0xDC00 <= ord(ch) <= 0xDFFF and self.str_buf
                 and 0xD800 <= ord(self.str_buf[-1]) <= 0xDBFF):
@@ -680,6 +846,9 @@ class JsonSchemaDFA:
             self.str_buf = self.str_buf[:-1]
             ch = chr(0x10000 + (high << 10) + ord(ch) - 0xDC00)
         self.str_buf += ch
+        if not self.str_is_key:
+            self.dead = not self._valid_string(False)
+            return not self.dead
         top = self.stack[-1]
         if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=False):
             self.dead = True
@@ -702,21 +871,27 @@ class JsonSchemaDFA:
                     if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=True):
                         self.dead = True
                         return False
-                    top.cur_key = self.str_buf
-                    top.seen_keys.add(self.str_buf)
-                    top.expect = "colon"
+                    self.stack[-1] = replace(top, cur_key=self.str_buf,
+                                             seen_keys=top.seen_keys | {self.str_buf}, expect="colon")
                     self.mode = "container"
                 else:
+                    if not self._valid_string(True):
+                        self.dead = True
+                        return False
                     self._finish_value()
                 self.str_buf = ""
                 return True
             if ch == "\\":
+                if not self.str_is_key and len(self.str_buf) >= self.cur_schema.get("maxLength", float("inf")):
+                    if not self.str_buf or not 0xD800 <= ord(self.str_buf[-1]) <= 0xDBFF:
+                        self.dead = True
+                        return False
                 self.mode = "str_esc"
                 return True
             if ord(ch) < 0x20 or (0xD800 <= ord(ch) <= 0xDFFF):
                 self.dead = True
                 return False
-            return self._append_key(ch)
+            return self._append_string_char(ch)
 
         if self.mode == "str_esc":
             if ch not in _ESCAPES:
@@ -726,7 +901,7 @@ class JsonSchemaDFA:
                 self.mode = "str_u1"
                 return True
             self.mode = "string"
-            return self._append_key(json.loads('"\\' + ch + '"'))
+            return self._append_string_char(json.loads('"\\' + ch + '"'))
 
         if self.mode.startswith("str_u"):
             if ch not in _HEX:
@@ -734,12 +909,12 @@ class JsonSchemaDFA:
                 return False
             step = int(self.mode[-1])
             self.mode = "string" if step == 4 else f"str_u{step + 1}"
-            if self.str_is_key:
+            if self.str_is_key or self.cur_schema.keys() & {"const", "enum", "maxLength", "minLength"}:
                 self.hex_buf += ch
                 if step == 4:
                     decoded = chr(int(self.hex_buf, 16))
                     self.hex_buf = ""
-                    return self._append_key(decoded)
+                    return self._append_string_char(decoded)
             return True
 
         if self.mode == "lit":
@@ -755,9 +930,8 @@ class JsonSchemaDFA:
             for chars, mode in _NUMBER_STEPS[self.mode]:
                 if ch in chars:
                     self.mode = mode
-                    if self.num_is_int or not self.stack:
-                        self.number += ch
-                        self.number_valid = None
+                    self.number += ch
+                    self.number_valid = None
                     return True
             if (self.mode in _NUMBER_END and (ch in _WS or ch in ",]}")
                     and self._number_can_end()):
@@ -775,35 +949,38 @@ class JsonSchemaDFA:
             if top.kind == "obj":
                 if top.expect in ("key_or_end", "comma_or_end") and ch == "}":
                     req = top.schema.get("required") or []
-                    if any(k not in top.seen_keys for k in req):
+                    if len(top.seen_keys) < top.schema.get("minProperties", 0) or any(k not in top.seen_keys for k in req):
                         self.dead = True
                         return False
                     self.stack.pop()
                     self._finish_value()
                     return True
                 if top.expect in ("key_or_end", "key") and ch == '"':
+                    if not self._allowed_key_prefix(top.schema, top.seen_keys, "", False):
+                        self.dead = True
+                        return False
                     self.mode = "string"
                     self.str_is_key = True
                     self.str_buf = ""
                     return True
                 if top.expect == "colon" and ch == ":":
-                    props = top.schema.get("properties") or {}
-                    addl = top.schema.get("additionalProperties", True)
-                    sub = props.get(top.cur_key)
-                    if sub is None:
-                        patterns = top.schema.get("patternProperties", {})
-                        sub = next((v for p, v in patterns.items() if re.search(p, top.cur_key)), addl)
-                    self.cur_schema = self._graph.resolve(sub)
-                    top.expect = "val"
+                    self.cur_schema = self._property(top.schema, top.cur_key)
+                    self.stack[-1] = replace(top, expect="val")
                     self.mode = "value"
                     return True
                 if top.expect == "comma_or_end" and ch == ",":
-                    top.expect = "key"
+                    if not self._allowed_key_prefix(top.schema, top.seen_keys, "", False):
+                        self.dead = True
+                        return False
+                    self.stack[-1] = replace(top, expect="key")
                     return True
                 self.dead = True
                 return False
             else:
                 if top.expect in ("val_or_end", "comma_or_end") and ch == "]":
+                    if top.index < top.schema.get("minItems", 0):
+                        self.dead = True
+                        return False
                     self.stack.pop()
                     self._finish_value()
                     return True
@@ -811,15 +988,21 @@ class JsonSchemaDFA:
                     prefix = top.schema.get("prefixItems", ())
                     item = prefix[top.index] if top.index < len(prefix) else top.schema.get("items", True)
                     self.cur_schema = self._graph.resolve(item)
+                    if top.index >= top.schema.get("maxItems", float("inf")) or not self._allowed_types(self.cur_schema):
+                        self.dead = True
+                        return False
                     self.mode = "value"
                     if top.expect == "val_or_end":
                         return self.feed_char(ch)
-                    top.expect = "val"
+                    self.stack[-1] = replace(top, expect="val")
                     return True
                 self.dead = True
                 return False
 
         # self.mode == "value"
+        if ch in "[{" and len(self.stack) >= _MAX_DEPTH:
+            self.dead = True
+            return False
         allowed = self._allowed_types(self.cur_schema)
         if ch == "{" and "object" in allowed:
             self.stack.append(_Frame("obj", self.cur_schema, "key_or_end"))
@@ -834,6 +1017,12 @@ class JsonSchemaDFA:
             self.str_is_key = False
             self.str_buf = ""
             return True
+        if ch in ("t", "f") and "boolean" in allowed:
+            value = ch == "t"
+            if (("const" in self.cur_schema and self.cur_schema["const"] is not value)
+                    or ("enum" in self.cur_schema and not any(v is value for v in self.cur_schema["enum"]))):
+                self.dead = True
+                return False
         if ch == "t" and "boolean" in allowed:
             self.mode, self.lit_target, self.lit_pos = "lit", "true", 1
             return True
@@ -846,7 +1035,8 @@ class JsonSchemaDFA:
         if (ch == "-" or ch in _DIGITS) and ("number" in allowed or "integer" in allowed):
             self.num_is_int = "number" not in allowed
             self.number_valid = None
-            self.number = ch if self.num_is_int or not self.stack else ""
+            self.number = ch
+            self.number_schema = self.cur_schema if self.stack else self.number_schema
             if ch == "-":
                 self.mode = "num_sign"
             elif ch == "0":
@@ -857,11 +1047,45 @@ class JsonSchemaDFA:
         self.dead = True
         return False
 
-    def feed(self, text: str) -> bool:
+    def feed(self, text: str | bytes) -> bool:
+        tail = b""
+        if self.pending or isinstance(text, bytes):
+            raw = text if isinstance(text, bytes) else text.encode("utf8", "surrogatepass")
+            raw = self.pending + raw
+            try:
+                text, used = codecs.utf_8_decode(raw, "strict", False)
+            except UnicodeDecodeError:
+                self.dead = True
+                return False
+            self.pending, tail = b"", raw[used:]
         for ch in text:
             if not self.feed_char(ch):
                 return False
-        return True
+        if tail:
+            self.pending = tail
+            self.dead = not self._pending_allowed()
+        return not self.dead
+
+    def _pending_allowed(self):
+        if self.mode != "string":
+            return False
+        if self.str_is_key:
+            top = self.stack[-1]
+            if top.schema.get("additionalProperties") is not False or top.schema.get("patternProperties"):
+                return True
+            candidates = (k for k in top.schema.get("properties", {})
+                          if k not in top.seen_keys and self._allowed_types(self._property(top.schema, k)))
+        else:
+            if len(self.str_buf) >= self.cur_schema.get("maxLength", float("inf")):
+                return False
+            if "const" in self.cur_schema:
+                candidates = [self.cur_schema["const"]]
+            elif "enum" in self.cur_schema:
+                candidates = self.cur_schema["enum"]
+            else:
+                return True
+        prefix = self.str_buf.encode("utf8", "surrogatepass") + self.pending
+        return any(isinstance(k, str) and k.encode("utf8", "surrogatepass").startswith(prefix) for k in candidates)
 
     def _number_can_end(self):
         if not self.number:
@@ -874,7 +1098,7 @@ class JsonSchemaDFA:
             return False
         if self.num_is_int and value != value.to_integral_value():
             return False
-        if self.stack or not self.number_schema:
+        if self.number_schema is None or self.number_schema is self._graph.empty:
             return True
         # Token probes clone this result until another digit changes it.
         self.number_valid = self._graph.valid_number(value, self.number_schema)
@@ -897,7 +1121,7 @@ class JsonSchemaDFA:
 
     def _next_forced_chunk(self) -> str:
         """Return the next uniquely-determined JSON syntax/key/const chunk, or '' if branching."""
-        if self.dead or self.mode == "done":
+        if self.dead or self.pending or self.mode == "done":
             return ""
         if self.mode == "lit":
             return self.lit_target[self.lit_pos:]
@@ -923,9 +1147,9 @@ class JsonSchemaDFA:
         if self.mode == "value":
             sch = self.cur_schema
             if "const" in sch:
-                return json.dumps(sch["const"], ensure_ascii=False, separators=(",", ":"))
+                return exact_dumps(sch["const"])
             if "enum" in sch and len(sch["enum"]) == 1:
-                return json.dumps(sch["enum"][0], ensure_ascii=False, separators=(",", ":"))
+                return exact_dumps(sch["enum"][0])
             allowed = self._allowed_types(sch)
             if allowed == {"object"}:
                 return "{"
@@ -968,7 +1192,7 @@ class JsonSchemaDFA:
 
     def forced_prefix(self, max_chars: int = 128) -> str:
         """Compute the maximal deterministic JSON prefix forced by the schema from the current state."""
-        if self.dead or self.mode == "done":
+        if self.dead or self.pending or self.mode == "done":
             return ""
         c = self.clone()
         out: list[str] = []
@@ -997,6 +1221,41 @@ class MaskIds(list):
 _STRING_SPECIAL = re.compile(r'["\\\x00-\x1f\ud800-\udfff]')
 
 
+# Invert the ByteLevel alphabet used by HuggingFace BPE tokenizers.
+_VISIBLE = [*range(33, 127), *range(161, 173), *range(174, 256)]
+_BYTE_MAP = {chr(b): b for b in _VISIBLE}
+_BYTE_MAP.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in _VISIBLE)})
+
+
+def token_bytes(tok, tid, text, piece=None):
+    """Recover split byte tokens. Complete Unicode tokens already round-trip."""
+    if "\ufffd" not in text:
+        return text.encode()
+    if piece is None:
+        source = getattr(tok, "full", tok)
+        if hasattr(source, "id_to_token"):
+            piece = source.id_to_token(tid)
+        elif hasattr(source, "byte_piece"):
+            piece = source.byte_piece(tid)
+    if isinstance(piece, bytes):
+        return piece
+    if isinstance(piece, str):
+        if re.fullmatch(r"<0x[0-9A-Fa-f]{2}>", piece):
+            return bytes([int(piece[3:5], 16)])
+        if all(c in _BYTE_MAP for c in piece):
+            raw = bytes(_BYTE_MAP[c] for c in piece)
+            if raw.decode("utf8", "replace") == text:
+                return raw
+    # Some byte tokenizers expose only decode() with identity byte IDs.
+    if piece is None and 128 <= tid < 256 and text == "\ufffd":
+        try:
+            if tok.decode([195, 169], skip_special_tokens=False) == "é":
+                return bytes([tid])
+        except (KeyError, IndexError):
+            pass
+    return text.encode()
+
+
 class VocabMasker:
     """Computes allowed token IDs for any JsonSchemaDFA state over a HuggingFace Tokenizer."""
 
@@ -1013,9 +1272,15 @@ class VocabMasker:
         self.size = max(vocab.values()) + 1 if vocab else 0
         self.id_to_str: list[str] = [""] * self.size
         self.by_first: dict[str, list[tuple[int, str]]] = {}
+        self.fragments = {}
         for s, tid in vocab.items():
             dec = tok.decode([tid], skip_special_tokens=False)
             self.id_to_str[tid] = dec
+            if "\ufffd" in dec:
+                raw = token_bytes(tok, tid, dec, s)
+                if raw != dec.encode():
+                    self.fragments[tid] = raw
+                    continue
             if dec:
                 self.by_first.setdefault(dec[0], []).append((tid, dec))
 
@@ -1045,7 +1310,11 @@ class VocabMasker:
         if not complete or (isinstance(dfa, JsonSchemaDFA) and dfa.can_extend()):
             # Ordinary string contents cannot change state. Quotes, escapes and
             # invalid code points still need the full token transition.
-            plain = shared and dfa.mode == "string" and not dfa.str_is_key
+            plain = shared and dfa.plain_string()
+            if shared:
+                out.extend(t for t, raw in self.fragments.items() if dfa.accepts_token(raw))
+            else:
+                out.extend(t for t in self.fragments if dfa.accepts_token(self.id_to_str[t]))
             for ch, items in self.by_first.items():
                 if not dfa.accepts_token(ch):
                     continue
@@ -1090,7 +1359,7 @@ def schema_system_hint(rf: dict) -> str:
     """Build a concise system instruction enforcing the requested JSON / JSON-Schema output."""
     if rf["type"] == "json_object":
         return "Respond ONLY with a valid JSON object. Do not include markdown fences or extra text."
-    schema_txt = json.dumps(rf["schema"], ensure_ascii=False, separators=(",", ":"))
+    schema_txt = exact_dumps(rf["schema"])
     return (
         f"Respond ONLY with valid JSON conforming strictly to this JSON Schema ({rf.get('name', 'response')}): "
         f"{schema_txt}\nDo not include markdown fences or any text outside the JSON."
