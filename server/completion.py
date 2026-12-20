@@ -27,15 +27,22 @@ class Choice:
     schema: dict | None = None
     lps: list = field(default_factory=list)
     lp_starts: list = field(default_factory=list)
+    pending_lp: dict | None = None
+    reasoning_lps: list = field(default_factory=list)
+    sent_reasoning_lp: int = 0
     sent_lp: int = 0
     fenced: bool | None = None
 
     def add_logprob(self, item):
         if not self.stopped:
-            self.lp_starts.append(len(self.sp.content))
-            self.lps.append(ef.format_logprob_entry(self.sp.tok, *item[1:]))
+            # The decoder determines the channel when the paired token arrives.
+            self.pending_lp = ef.format_logprob_entry(self.sp.tok, *item[1:])
 
     def delta(self, **fields):
+        if "reasoning_content" in fields:
+            probs = self.reasoning_lps[self.sent_reasoning_lp:]
+            self.sent_reasoning_lp = len(self.reasoning_lps)
+            return fields, ({"reasoning_content": probs} if probs else None)
         # Keep records for buffered stop candidates until their text is visible.
         end = self.sent_lp
         visible = len(self.sp.content) - len(self.held)
@@ -51,7 +58,19 @@ class Choice:
     def token(self, item, stops, keep, marker, eng, schema=False):
         if self.stopped:
             return
-        reason, content = self.sp.push(item)
+        if self.pending_lp is None:
+            reason, content = self.sp.push(item)
+        else:
+            start, before = len(self.sp.content), self.sp.n_reasoning
+            reason, content = self.sp.push(item)
+            if self.sp.n_reasoning != before:
+                # Opening/closing controls have no visible text of their own.
+                if item not in (getattr(self.sp, "think_close_id", None), getattr(self.sp, "open_id", None)):
+                    self.reasoning_lps.append(self.pending_lp)
+            else:
+                self.lp_starts.append(start)
+                self.lps.append(self.pending_lp)
+            self.pending_lp = None
         if reason:
             yield self.delta(reasoning_content=reason)
         if not content:
@@ -143,6 +162,8 @@ class Choice:
         self.result = dict(index=self.index, message=msg, finish_reason=finish)
         if want_lp:
             self.result["logprobs"] = {"content": self.lps}
+            if self.reasoning_lps:
+                self.result["logprobs"]["reasoning_content"] = self.reasoning_lps
         if self.in_tool and self.parser:
             return
         rest = content if self.fenced else self.held
