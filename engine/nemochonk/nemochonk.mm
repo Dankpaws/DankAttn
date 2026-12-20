@@ -95,34 +95,24 @@ struct Model::Impl {
     uint64_t parent_ckpt_id = 0;
     uint32_t active_refs = 0;
     uint32_t branch_count = 0;
-    bool shared_parent = false, fork_seen = false;
+    bool shared_parent = false;
     bool has_logits = true;
     double gd_base = 0;  // eviction inflation when last saved or resumed
     uint32_t gd_hits = 1; // saves and resumes since this slot was filled
   };
   std::vector<RadixCkpt> ckpts;
-  // Only the newest observed fork gets a grace period. Never pin pages or
-  // prevent eviction when this is the only eligible slot.
-  uint64_t fork_id = 0, fork_expiry = 0;
-  const int fork_grace = std::clamp(dankattn::env_i_alias("DANKATTN_NC_FORK_GRACE", nullptr, 0), 0, 4096);
   const bool trace_cache = dankattn::env_i_alias("DANKATTN_NC_CACHE_STATS", nullptr, 0) == 1;
   struct CacheStats {
     uint64_t exact = 0, partial = 0, miss = 0, no_logits = 0, stale = 0,
              draft = 0, mount_failed = 0, replaced = 0, invalidated = 0,
-             pinned = 0, grace = 0;
+             pinned = 0;
   } stats;
   void report_cache() const {
     const auto& s = stats;
     fprintf(stderr, "nc_cache exact=%llu partial=%llu miss=%llu no_logits=%llu stale=%llu "
-            "draft=%llu mount_failed=%llu replaced=%llu invalidated=%llu pinned=%llu grace=%llu\n",
+            "draft=%llu mount_failed=%llu replaced=%llu invalidated=%llu pinned=%llu\n",
             s.exact, s.partial, s.miss, s.no_logits, s.stale, s.draft, s.mount_failed,
-            s.replaced, s.invalidated, s.pinned, s.grace);
-  }
-  void observe_fork(const RadixCkpt& c) {
-    if (fork_grace && c.ckpt_id != fork_id) {
-      fork_id = c.ckpt_id;
-      fork_expiry = next_ckpt_id + fork_grace;
-    }
+            s.replaced, s.invalidated, s.pinned);
   }
   double gd_inflation = 0;
   bool ckpt_lru = [] {
@@ -333,7 +323,7 @@ struct Model::Impl {
   X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_decode_lanes) X(dsa_merge) \
   X(dsa_prefill) X(embed_repeat) X(fourth_gate) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_lanes) X(gdp_conv_silu_gates_lanes_v2) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
-  X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_lanes) X(gdp_decode_step_ogate_lanes_v2) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) \
+  X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_lanes) X(gdp_decode_step_ogate_lanes_v2) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) X(gdp_wave) \
   X(gdp_replay_tape) X(gdp_prep_gates) X(idx_fp8_quant_store) X(idx_fp8_quant_store_lanes) X(idx_key_store) X(idx_key_store_lanes) \
   X(idx_score_topk2048) X(idx_score_topk2048_lanes) X(idx_scores) \
   X(idx_hist) X(idx_hist_lanes) X(idx_cut) X(idx_cut_lanes) X(idx_compact) X(idx_compact_lanes) X(idx_scores_small) X(idx_scores_small_lanes) X(idx_scores_four_lanes) X(idx_scores_pair_lanes) \
@@ -363,6 +353,7 @@ struct Model::Impl {
   string core, gdp_src, dsa_src, mm_src;
   dankattn::Rec rec;
   uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
+  const bool gdp_wave = dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,false);
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
   const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
   bool overlap_enabled = dankattn::env_b_alias("DANKATTN_NC_OVERLAP",nullptr,false);
@@ -934,7 +925,9 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
       run(nc_gdp_conv_silu_gates_pf,conv_grid,32,
           {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
            raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},conv_args,9);
-      run(nc_gdp_prefill_chunk,grid(GDP_HEADS,8),128,{mixed,g,slot.state,o},a,4);
+      const bool wave = use_mmp && gdp_wave;
+      run(wave ? nc_gdp_wave : nc_gdp_prefill_chunk,grid(GDP_HEADS,wave ? 4 : 8),128,
+          {mixed,g,slot.state,o},a,4);
     } else {
       if (use_mmp && (compact || read_base == write_base)) {
         const auto conv_grid = grid(QKV/128,(M+NC_CONV_TILE-1)/NC_CONV_TILE);
@@ -2022,11 +2015,12 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   string root=mtl::tree_root()+"/engine/kernels/";
   core=mtl::slurp(root+"nemochonk.metal");
   if (gdp_bits==pack::W8) core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
-  gdp_src=mtl::slurp(root+"nemochonk_gdp.metal");
+  gdp_src=mtl::slurp(root+(gdp_wave ? "nemochonk_gdp_wave.metal" : "nemochonk_gdp.metal"));
   dsa_src=mtl::slurp(root+"nemochonk_dsa.metal");
   mm_src=mtl::slurp(root+"mm2.metal");
   for (size_t i=0;i<pso_count;++i) {
     std::string_view fn = names[i];
+    if (i==nc_gdp_wave && !gdp_wave) continue;
     if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
     if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair) continue;
     bool dsa = fn.starts_with("nc_dsa") || fn.starts_with("nc_kv") ||
@@ -2284,15 +2278,6 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       for (const auto& child : impl->ckpts)
         if (auto* parent = impl->find_ckpt_by_id(child.parent_ckpt_id))
           ++parent->branch_count;
-      if (impl->fork_grace) {
-        // Only start a lease when a new fork appears, never on every scan.
-        for (auto& c : impl->ckpts) {
-          if (c.branch_count >= 2 && !c.fork_seen) {
-            c.fork_seen = true;
-            impl->observe_fork(c);
-          }
-        }
-      }
       // Rebuild cost in tokens: those past the nearest valid ancestor still in
       // the cache, plus a fixed prefill overhead (~40 ms, about 192 tokens of
       // Prime v2 prefill on the M5 Ultra), weighted by how often it was used.
@@ -2306,18 +2291,15 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         // A coalesced fanout has just one child here, the shared extension.
         // Protect the original return point while that child still exists.
         const bool fanout = c.branch_count >= 2 || (c.branch_count && c.shared_parent);
-        const bool grace = impl->fork_id == c.ckpt_id && impl->next_ckpt_id < impl->fork_expiry;
-        return std::pair{grace ? 3 : fanout ? 2 : c.ckpt_id == parent_id ? 1 : 0,
+        return std::pair{fanout ? 2 : c.ckpt_id == parent_id ? 1 : 0,
                          impl->ckpt_lru ? double(c.last_used) : c.gd_base + cost(c)};
       };
       for (auto& c : impl->ckpts) {
         if (c.active_refs) continue;
         if (!dst || rank(c) < rank(*dst)) dst = &c;
       }
-      if (!dst) { ++impl->stats.pinned; return; }
-      ++impl->stats.replaced;
-      if (impl->fork_id && impl->next_ckpt_id < impl->fork_expiry && impl->find_ckpt_by_id(impl->fork_id))
-        ++impl->stats.grace;
+      if (!dst) { if (impl->trace_cache) ++impl->stats.pinned; return; }
+      if (impl->trace_cache) ++impl->stats.replaced;
       if (!impl->ckpt_lru) impl->gd_inflation = std::max(impl->gd_inflation, rank(*dst).second);
     }
     if (impl->trace_cache && dst->ckpt_id && !impl->ckpt_valid(*dst)) ++impl->stats.invalidated;
@@ -2330,7 +2312,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     dst->last_used = ++clock_tick;
     dst->gd_base = impl->gd_inflation;
     dst->gd_hits = 1;
-    dst->shared_parent = dst->fork_seen = false;
+    dst->shared_parent = false;
     dst->pages.assign(L.pages.begin(), L.pages.begin() + npages);
     dst->page_gens.resize(npages);
     for (uint32_t i = 0; i < npages; ++i) {
@@ -2443,7 +2425,6 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
       auto* prior = impl->find_ckpt_by_id(previous);
       if (prior && prior->ids.size() < n) {
         prior->shared_parent = true;
-        impl->observe_fork(*prior);
       }
     }
     impl->pin_lane_ckpt(impl->active_lane, *best);

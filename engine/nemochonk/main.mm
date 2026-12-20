@@ -159,13 +159,20 @@ static int pfcheck_large(Model& m) {
         auto d2 = dankattn::cli::compare_logits(r_next.data(), next_logits.data(), VOCAB);
         uint32_t r_top1 = uint32_t(std::max_element(r_pf.begin(), r_pf.end()) - r_pf.begin());
         uint32_t r_top2 = uint32_t(std::max_element(r_next.begin(), r_next.end()) - r_next.begin());
-        bool ok = (top_pf == r_top1) && (top_next == r_top2) && d1.max_abs < 5e-2f && d2.max_abs < 5e-2f;
-        bool exact = (d1.n_diff == 0 && d2.n_diff == 0);
+        // fabs(NaN) never increases max_abs, even for an entirely invalid row.
+        const auto finite = [](const auto& row) {
+          return std::all_of(row.begin(),row.end(),[](float x){ return std::isfinite(x); });
+        };
+        const bool valid = finite(r_pf) && finite(r_next) && finite(pf_logits) && finite(next_logits);
+        if (!valid) fprintf(stderr,"pfcheck-large n=%zu nonfinite logits\n", n);
+        bool ok = valid && (top_pf == r_top1) && (top_next == r_top2) && d1.max_abs < 5e-2f && d2.max_abs < 5e-2f;
+        bool exact = valid && (d1.n_diff == 0 && d2.n_diff == 0);
         printf("pfcheck-large n=%4zu ref_max_abs=%.3e next_max_abs=%.3e top1=%u/%u next=%u/%u %s%s\n",
                n, d1.max_abs, d2.max_abs, top_pf, r_top1, top_next, r_top2,
                ok ? "PASS" : "FAIL", exact ? " (EXACT)" : "");
         if (!ok) rc = 1;
       } else {
+        rc = 1;
         printf("pfcheck-large n=%4zu top1=%u next=%u (no ref entry)\n", n, top_pf, top_next);
       }
     } else {
