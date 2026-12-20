@@ -329,6 +329,27 @@ async def notify_recovery(client, endpoint):
         delay = min(60, delay * 2)
 
 
+async def frames(reader):
+    # Discard an entire oversized frame, even when it spans several reads.
+    dropping = False
+    while True:
+        try:
+            line = await reader.readuntil()
+        except asyncio.LimitOverrunError as exc:
+            if not dropping:
+                send(id=None, error={"code": -32600, "message": "Request line too long"})
+            dropping = True
+            await reader.readexactly(exc.consumed)
+            continue
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial and not dropping:
+                yield exc.partial
+            return
+        if not dropping:
+            yield line
+        dropping = False
+
+
 async def serve(args):
     reader = asyncio.StreamReader(limit=8 << 20)
     await asyncio.get_running_loop().connect_read_pipe(
@@ -338,15 +359,22 @@ async def serve(args):
     recovery = None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=args.timeout_s)) as client:
         try:
-            async for line in reader:
+            async for line in frames(reader):
                 try:
                     request = json.loads(line)
                 except ValueError:
                     send(id=None, error={"code": -32700, "message": "Parse error"})
                     continue
+                if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+                    send(id=None, error={"code": -32600, "message": "Invalid Request"})
+                    continue
                 method, rid, params = request.get("method"), request.get("id"), request.get("params", {})
+                if not isinstance(params, dict) or not isinstance(rid, (str, int, type(None))):
+                    send(id=None, error={"code": -32600, "message": "Invalid Request"})
+                    continue
                 if method == "notifications/cancelled":
-                    job = tasks.get(params["requestId"])
+                    key = params.get("requestId")
+                    job = tasks.get(key) if isinstance(key, (str, int)) else None
                     if job:
                         job.cancel()
                 elif rid is None:
