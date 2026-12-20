@@ -151,7 +151,7 @@ static std::vector<uint32_t>& slot_hist(ernie55::Model& m, int s) {
 
 // emit a token to the client; true when the request is finished
 static bool emit_tok(ernie55::Model& m, Active& a, uint32_t t) {
-  if (dankattn::sched::is_stop_token(m.eos, *a.q, t)) return true;
+  if (t == UINT32_MAX || dankattn::sched::is_stop_token(m.eos, *a.q, t)) return true;
   put(a.q->rid, t);
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
@@ -250,7 +250,12 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
       bool found = false;
       for (auto it = in.queue.begin(); it != in.queue.end();) {
         ReqP c = *it;
-        if (c->cancel.load()) { in.live.erase(c->rid); in.mask_q.erase(c->rid); it = in.queue.erase(it); continue; }
+        if (c->cancel.load()) {
+          dankattn::proto::send_result(*c, 0, 0, 0, 0, false, 0, 0);
+          in.forget_locked(c->rid);
+          it = in.queue.erase(it);
+          continue;
+        }
         if ((c->flags & 2u) != 0u && c->grp1 > m.slots_.size()) {
           drop_req(in, it, "ernie55: group size " + std::to_string(c->grp1) + " exceeds " +
                            std::to_string(m.slots_.size()) + " lanes");

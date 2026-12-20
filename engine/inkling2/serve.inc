@@ -178,7 +178,8 @@ static std::vector<Ckpt>& lane_ckpt() {
   return c;
 }
 
-static bool emit_tok(ink2::Model& m, Active& a, uint32_t t) {
+static bool emit_tok(ink2::Model& m, Active& a, uint32_t t, bool announced = false) {
+  if (!announced && a.q->cancel.load()) return true;
   put(a.q->rid, t);
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
@@ -727,11 +728,16 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
     if (q->cancel.load()) why = "";
     else if (q->flags & 32) why = "inkling2: image input is not supported by this engine";
     else if (q->ids.empty()) why = "empty prompt";
-    else if (std::string bad = dankattn::proto::bad_token_ids(*q, m.vocab); !bad.empty()) why = std::move(bad);
+    else if (std::string bad = dankattn::proto::bad_token_ids(*q, m.vocab_valid); !bad.empty()) why = std::move(bad);
     else if (q->ids.size() + ink2::MAXM + 1 >= m.cap)
       why = "prompt of " + std::to_string(q->ids.size()) + " tokens exceeds the context capacity of " + std::to_string(m.cap);
-    if (q->cancel.load() || !why.empty()) {
-      if (!why.empty()) error(q->rid, why);
+    if (q->cancel.load()) {
+      dankattn::proto::send_result(*q, 0, 0, 0, 0, false, 0, 0);
+      in.forget(q->rid);
+      continue;
+    }
+    if (!why.empty()) {
+      error(q->rid, why);
       in.forget(q->rid);
       continue;
     }
@@ -937,7 +943,8 @@ int main(ink2::Model& m) {
       }
 
       std::vector<size_t> dec;
-      for (size_t i = 0; i < active.size(); i++) if (!active[i].prefilling) dec.push_back(i);
+      for (size_t i = 0; i < active.size(); i++)
+        if (!active[i].prefilling && !active[i].q->cancel.load()) dec.push_back(i);
       if (dec.empty()) continue;
 
       // 2) Thinking-budget exhaustion: force the end-of-thinking span
@@ -1016,7 +1023,7 @@ int main(ink2::Model& m) {
 
         const auto res = dankattn::serve_loop::run_exact_spec_round(
             in, *a.q, m.vocab_valid, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
-            emit_ff,
+            [&](uint32_t t) { return emit_tok(m, a, t, true); },
             [&](uint32_t t) { return dankattn::sched::is_stop_token(m.eos, *a.q, t); },
             [&](const std::vector<uint32_t>& batch) -> bool {
               a.b = feed(m, a, batch, nullptr);

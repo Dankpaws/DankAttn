@@ -3265,6 +3265,8 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
 
 // Continue the conversation with `prompt`: reuses everything already fed when prompt
 // extends it, else starts over. Greedy; emits through cb (return false to stop).
+// The return count excludes the token that makes cb stop. Serving counts
+// delivered non-stop tokens separately, including a loop-guard trigger.
 // With spec, block-4 MTP speculation; the emitted tokens are identical either way.
 uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, bool spec,
                          const std::function<bool(uint32_t)>& cb, SpecStats* st, bool refill_df2) {
@@ -3337,6 +3339,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   if (xh && xh->observe) {
     // DFlash2 commits hidden states without touching the target logits.
     xh->sample(logits, size_t(last_feed_row) * vocab * sizeof(float), nullptr, pos, 0);
+    if (xh->cancelled()) return n;
     xh->lp(0, x);
   }
   if ((!xh || xh->observe) && (!cb(x) || ++n >= max_new)) return n;
@@ -3354,7 +3357,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // the current tail last occurred in the context (Lookup). Where both propose a token and
   // disagree, the source with the higher measured acceptance wins. The verify and commit are
   // unchanged, so the emitted tokens are identical to plain decoding whatever the chain holds.
-  bool first = true;
   uint32_t a_prev = 0, keep_prev = 0;
   std::vector<uint32_t> t_acc;
   double acc_rate = 0.7;  // EMA of per-draft acceptance
@@ -3400,7 +3402,9 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     lk.cursor_pos = Lookup::NONE;
     lk.cursor_age = 0;
   }
-  bool pending = false;  // a verify is waiting for its commit
+  // Only a completed, uncommitted verify owns rows. Clear ownership as
+  // soon as the commit is encoded, before any control read can fail.
+  bool pending = false;
   auto is_stop = [&](uint32_t t) { return t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
   auto settle = [&] {    // commit the last verify and feed its accept pairs to the drafter
     if (has_df2) {
@@ -3408,21 +3412,19 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       begin(rs, nullptr);
       encode_commit(rs, a_prev + 1);
       encode_df2_commit(rs, a_prev + 1, 0);
-      finish(rs, nullptr);
       pending = false;
-      first = true;
+      finish(rs, nullptr);
       return;
     }
     ensure_kv_cap(size_t(mtp_pos) + t_acc.size(), size_t(pos) + a_prev + 1);
     commit(a_prev + 1);
+    pending = false;
     Rec rs;
     begin(rs, nullptr);
     for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
     encode_mtp(rs, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
     finish(rs, nullptr);
     seed = ((const uint32_t*)draft_out.contents)[0];
-    pending = false;
-    first = true;
   };
   bool stopped = false;
   static const bool SINGLE_SYNC = !(getenv("DANKATTN_SINGLE_SYNC") && atoi(getenv("DANKATTN_SINGLE_SYNC")) == 0);
@@ -3432,6 +3434,9 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   uint32_t pre_K = 0, pre_Keff = 0;
   std::deque<uint32_t> forced_q;      // exact: forced tokens (OPFF) already emitted, not yet fed
   std::vector<uint32_t> after_mask;   // exact: the mask for the token after the forced span
+  // The last forced token can be the next anchor even with an empty queue.
+  // An unrestricted (empty) mask still belongs to that verify.
+  bool after_mask_pending = false;
   while (n < max_new) {
     if (!xh && LK_ON && (lk.has_prediction() || SMIN > 0) && max_new - n >= 16) {
       lk.sync_history(history);
@@ -3539,7 +3544,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
             st->streak_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
           }
           x = nt;
-          first = true;
           have_draft = false;
           width = Df2Width{width.mode};
           bool go = true;
@@ -3601,10 +3605,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         begin(rc, dprof_n ? &dprof : nullptr);
         // DANKATTN_COMMIT_OVL=0: the trunk replay layers, the drafter's context commit and its five K/V layers serialized again
         static const bool covl = !(getenv("DANKATTN_COMMIT_OVL") && atoi(getenv("DANKATTN_COMMIT_OVL")) == 0);
-        if (!first) {
+        if (pending) {
           commit_overlap = covl;
           encode_commit(rc, a_prev + 1);
           encode_df2_commit(rc, a_prev + 1, 0);
+          pending = false;
           commit_overlap = false;
         }
         encode_df2_draft(rc, x, K);
@@ -3618,7 +3623,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           for (auto& [ms, k] : v) fprintf(stderr, " %s %.3f", k.c_str(), ms);
           fprintf(stderr, "\n");
         }
-        first = false;
         const uint32_t* dd = (const uint32_t*)amax_i.contents;
         d.assign(dd, dd + K);
         Keff = K;
@@ -3669,19 +3673,20 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
     } else {
       K = std::min<uint32_t>(acc_rate > KTH ? MAXD : KLO, std::max<uint32_t>(1, EMAX));
-      m0ok = !first;  // draft 0's margin is known only when this round's accept call produced it
+      m0ok = pending;  // draft 0's margin is known only when this round's accept call produced it
       // only where the head is unsure (K = KLO): at high acceptance the fixed deep chain is already
       // right and the estimates only cost rows
       conf = CONF_ON && (CONF_ALL || K == KLO);
       // The previous verify wrote accepted rows ahead of pos. Preserve
       // them if the bundled MTP calls cross the allocation boundary.
-      const size_t accepted_end = size_t(pos) + (first ? 0 : a_prev + 1);
-      ensure_kv_cap(size_t(mtp_pos) + (first ? 0 : t_acc.size()) + (K ? K - 1 : 0), accepted_end);
+      const size_t accepted_end = size_t(pos) + (pending ? a_prev + 1 : 0);
+      ensure_kv_cap(size_t(mtp_pos) + (pending ? t_acc.size() : 0) + (K ? K - 1 : 0), accepted_end);
       Rec rc;
       begin(rc, nullptr);
       for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
-      if (!first) {
+      if (pending) {
         encode_commit(rc, a_prev + 1);
+        pending = false;
         encode_mtp(rc, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
       } else {
         ((uint32_t*)draft_out.contents)[0] = seed;
@@ -3689,7 +3694,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       }
       for (uint32_t k = 1; k < K; k++) encode_mtp(rc, 1, nullptr, seed_h, 0, int(k + 1), int(k));
       double dms = finish(rc, nullptr);
-      first = false;
       const uint32_t* dd = (const uint32_t*)draft_out.contents;
       auto pc = [&](uint32_t i) { return conf && (i > 0 || m0ok) ? conf_rate[conf_bin(dmg[i])] : acc_rate; };
       if (conf) {
@@ -3724,8 +3728,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     // exact speculation: the anchor's control message (after drafting, so the front end works meanwhile)
     std::vector<uint32_t> xmask;
-    bool forced_round = !forced_q.empty();
-    if (xh && !forced_round) {
+    if (xh && !after_mask_pending) {
       bool ff = false;
       if (!xh->ctrl(ff, xmask)) { stopped = true; break; }
       if (ff) {  // a forced span: emitted now, fed by this and the next verifies, then a mask follows
@@ -3737,10 +3740,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         if (!go) { stopped = true; break; }
         bool ff2 = false;
         if (!xh->ctrl(ff2, after_mask) || ff2) { stopped = true; break; }
-        forced_round = !forced_q.empty();
+        after_mask_pending = true;
         xmask.clear();
       }
     }
+    const bool forced_round = after_mask_pending;
     const bool sched = has_df2 && DF2_SCHED && df2_has_sel && !forced_round;
     auto pc = [&](uint32_t i) {
       if (sched) return df2_sched.q[std::min<uint32_t>(i, 3)][Df2Sched::bin(dprob[i])];
@@ -3940,7 +3944,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
       lk.on_verify_round(E, a, msrc.data(), mpos.data());
       pending = false;
-      first = false;
       a_prev = a;
       x = nt;
       bool go = true;
@@ -4037,6 +4040,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           nt_forced = true;
         } else {
           g[a] = xh->sample(logits, size_t(E) * row_b, &after_mask, p0 + 1 + E, E);
+          after_mask_pending = false;
         }
       } else {
         for (uint32_t r = 0;; r++) {
@@ -4048,6 +4052,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           break;
         }
       }
+      if (xh->cancelled()) { pending = true; a_prev = 0; stopped = true; break; }
     }
     // Tolerant acceptance (DANKATTN_TOL > 0, greedy only, off by default): a draft that is not the
     // target's top token is still accepted when the target scores it within TOL logits of the
@@ -4511,12 +4516,13 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       }
       break;
     }
-    if (cut && *cut) {  // accepted drafts are the verify's own tokens, so stopping early is plain decoding's stop
+    uint32_t nt = g[row0[k] + a];
+    if (cut && *cut) {
       std::vector<uint32_t> e(t.begin() + 1, t.begin() + 1 + a);
-      e.push_back(g[row0[k] + a]);
+      e.push_back(nt);
       a = std::max<uint32_t>(1, std::min<uint32_t>((*cut)(k, e), a + 1)) - 1;
+      nt = e[a];  // A tolerant draft at the cut can differ from the verify argmax.
     }
-    const uint32_t nt = g[row0[k] + a];
     // Only pay to maintain an idle drafter when it recently produced a draft.
     // Never charge a sustained wide batch that started on MTP.
     const bool track = !use2[k] && m.df2_lane_pos <= m.pos && m.pos - m.df2_lane_pos < lane_df2_keep &&

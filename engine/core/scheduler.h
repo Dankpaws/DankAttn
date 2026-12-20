@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -97,6 +98,10 @@ struct Inbox {
 
   void forget(uint32_t rid) {
     std::lock_guard<std::mutex> g(mu);
+    forget_locked(rid);
+  }
+
+  void forget_locked(uint32_t rid) {
     live.erase(rid);
     mask_q.erase(rid);
     spec_mask_q.erase(rid);
@@ -214,8 +219,9 @@ inline void apply_penalties(const Req& req, const float* src, uint32_t vocab, st
 }
 
 // Exact single-row sampler shared by both 1-row OPMK/logprobs/penalties and speculative verify rows.
+template <class Request>
 inline uint32_t sample_row_exact(
-    const Req& req, GpuSampler& gs, mtl::Ctx& C,
+    Request& req, GpuSampler& gs, mtl::Ctx& C,
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     const std::vector<uint32_t>* allowed, float default_min_p, uint32_t pos,
     float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops,
@@ -232,11 +238,18 @@ inline uint32_t sample_row_exact(
   const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
   // Only dispatch GPU sampler when an OPMK mask or logprobs are requested: plain unconstrained
   // decode (e.g. ERNIE-5.5) already has CPU-synced logits and avoids an extra GPU roundtrip/sync.
+  // Direct lane callers watch cancellation. Const callers handle the sentinel themselves.
+  auto checked = [&](uint32_t tok) {
+    if constexpr (!std::is_const_v<Request>) {
+      if (tok == UINT32_MAX) req.cancel = true;
+    }
+    return tok;
+  };
   if (use_gpu && !has_pen && (allowed != nullptr || want_lp)) {
-    return gs.sample(
+    return checked(gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
-        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, mtl4, selected, &req.packed_mask);
+        req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, mtl4, selected, &req.packed_mask));
   }
   const float* lg = (const float*)((const uint8_t*)logits_buf.contents + logits_byte_off);
   static thread_local std::vector<float> adj;
@@ -244,10 +257,10 @@ inline uint32_t sample_row_exact(
     apply_penalties(req, lg, vocab, adj);
     lg = adj.data();
   }
-  return sample::sample_and_logprobs(
+  return checked(sample::sample_and_logprobs(
       lg, vocab, allowed,
       eff_temp, eff_top_p, req.top_k, eff_min_p,
-      req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, selected);
+      req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, selected));
 }
 
 // Jump-forward + masked/logprobs/penalty sampler: handles any queued OPFF forced-token spans in a single
@@ -291,6 +304,7 @@ inline bool sample_or_jump_forward_gpu(
     out_tok = sample_row_exact(
         req, gs, C, logits_buf, logits_byte_off, vocab,
         constrained ? &ctrl_ids : nullptr, default_min_p, pos_ref, lp_val, tops, mtl4, selected);
+    if (out_tok == UINT32_MAX) return false;
     if (has_pen) req.seen_counts[out_tok]++;
     if (want_lp) proto::send_logprob(req.rid, out_tok, lp_val, tops);
     return true;

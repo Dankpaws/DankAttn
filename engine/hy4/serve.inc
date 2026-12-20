@@ -141,7 +141,8 @@ static std::vector<std::vector<std::pair<uint32_t, uint64_t>>>& slot_imgs() {
   return s;
 }
 
-static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
+static bool emit_tok(hy4::Model& m, Active& a, uint32_t t, bool announced = false) {
+  if (!announced && a.q->cancel.load()) return true;
   put(a.q->rid, t);
   a.n++;
   if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
@@ -212,8 +213,8 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
       for (auto it = in.queue.begin(); it != in.queue.end();) {
         ReqP cand = *it;
         if (cand->cancel.load()) {
-          in.live.erase(cand->rid);
-          in.mask_q.erase(cand->rid);
+          dankattn::proto::send_result(*cand, 0, 0, 0, 0, false, 0, 0);
+          in.forget_locked(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -375,7 +376,7 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
 
   const auto res = dankattn::serve_loop::run_exact_spec_round(
       in, *a.q, m.vocab, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
-      emit_ff,
+      [&](uint32_t t) { return emit_tok(m, a, t, true); },
       [&](uint32_t t) { return a.is_stop(m, t); },
       [&](const std::vector<uint32_t>& batch) -> bool {
         uint32_t sx = 0, ss = 0;
@@ -575,7 +576,7 @@ int main(hy4::Model& m) {
       // 3) Count ready-to-decode requests
       std::vector<size_t> dec_idx;
       for (size_t i = 0; i < active.size(); i++)
-        if (!active[i].prefilling) dec_idx.push_back(i);
+        if (!active[i].prefilling && !active[i].q->cancel.load()) dec_idx.push_back(i);
       if (dec_idx.empty()) continue;
 
       // Handle thinking-budget exhaustion on any decoding request first

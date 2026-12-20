@@ -72,6 +72,7 @@ inline ExactSpecResult run_exact_spec_round(
       batch.push_back(tok_in);
       bool stopped = false;
       for (uint32_t t : mask0) {
+        if (q.cancel) { stopped = true; break; }
         batch.push_back(t);
         if (has_pen) q.seen_counts[t]++;
         if (emit_tok(t)) { stopped = true; break; }
@@ -114,12 +115,20 @@ inline ExactSpecResult run_exact_spec_round(
   // 4) Bit-exact row-by-row verify over logits[0..mrows-1]
   std::vector<VerifiedTok> verified;
   verified.reserve(mrows);
+  auto undo_unemitted = [&] {
+    if (!has_pen) return;
+    for (size_t j = res.emitted; j < verified.size(); ++j) {
+      auto it = q.seen_counts.find(verified[j].tok);
+      if (--it->second == 0) q.seen_counts.erase(it);
+    }
+  };
   for (uint32_t r = 0; r < mrows; r++) {
     const std::vector<uint32_t>* allow = nullptr;
     if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
     VerifiedTok vt;
     vt.tok = sample_row(r, p0 + 1u + r, allow, vt.lp, vt.tops);
-    if (q.cancel) {
+    if (q.cancel || vt.tok >= vocab) {
+      undo_unemitted();
       rollback_cancel(p0, mrows);
       res.stopped = true;
       return res;
@@ -137,26 +146,28 @@ inline ExactSpecResult run_exact_spec_round(
     if (!can_cont) break;
   }
 
-  const uint32_t emitted = uint32_t(verified.size()) - 1u;
-  res.emitted = emitted;
-
-  // 5) Emit accepted drafts, logprobs, and next anchor's logprob (unless it is a stop token)
+  // SPEC_ACCEPT must precede its tokens. Announce one at a time because only
+  // the emission callback knows whether this token trips the loop guard.
   bool stop = false;
-  if (emitted > 0u) {
-    if (constrained) proto::send_spec_accept(q.rid, emitted);
-    for (uint32_t j = 0; j < emitted && !stop; j++) {
-      if (want_lp) proto::send_logprob(q.rid, verified[j].tok, verified[j].lp, verified[j].tops);
-      stop = emit_tok(verified[j].tok);
-    }
+  while (res.emitted + 1u < verified.size()) {
+    if (q.cancel) { stop = true; break; }
+    const auto& vt = verified[res.emitted];
+    if (constrained) proto::send_spec_accept(q.rid, 1u);
+    if (want_lp) proto::send_logprob(q.rid, vt.tok, vt.lp, vt.tops);
+    stop = emit_tok(vt.tok);
+    ++res.emitted;
+    if (stop) break;
   }
-  if (!stop && want_lp && !is_stop_tok(verified[emitted].tok)) {
-    proto::send_logprob(q.rid, verified[emitted].tok, verified[emitted].lp, verified[emitted].tops);
+  if (stop) undo_unemitted();
+  if (!stop) {
+    const auto& next = verified.back();
+    if (want_lp && !is_stop_tok(next.tok)) proto::send_logprob(q.rid, next.tok, next.lp, next.tops);
+    anchor = next.tok;
   }
-  anchor = verified[emitted].tok;
   fflush(stdout);
 
   // 6) Engine-specific state rollback / drafter commit / telemetry update
-  commit_round(p0, mrows, emitted, v, gms);
+  commit_round(p0, mrows, res.emitted, v, gms);
   res.stopped = stop;
   return res;
 }
