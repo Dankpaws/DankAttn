@@ -784,7 +784,7 @@ void Model::Impl::route_plan(const string& p, Order order) {
   if (M == 1) {
     run(nc_moe_router_top10_single,grid(1),32,{logits,bias,prob,tmp("slots")},0u,-1,order);
   } else {
-    const uint32_t tr = M == 5 ? 5u : 4u;
+    const uint32_t tr = (M == 5 || M == 6) ? M : 4u;
     run(nc_moe_router_top10_plan,grid(1),512,
         {logits,bias,prob,tmp("slots"),tmp("roff"),tmp("rcnt"),tmp("rlist"),cidx,tmp("wtile"),tmp("ind")},
         NcPlanArgs{M,TOP_K,EXPERTS,tr,EXPERT_H/32,LATENT/32},10,order);
