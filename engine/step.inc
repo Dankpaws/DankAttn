@@ -3227,8 +3227,8 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
 // (the K highest logits, ties to the lower index, then the top-p prefix at T): a wide window
 // (high T) or g near the support's edge would otherwise emit a token the request excludes.
 static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol, bool stop, float temp, float top_p,
-                   uint32_t top_k) {
-  if (tol <= 0.0f || c >= NV) return false;
+                   uint32_t top_k, float min_p) {
+  if (tol <= 0.0f || c >= NV || g >= NV || !std::isfinite(lg[c]) || !std::isfinite(lg[g])) return false;
   if (lg[g] - lg[c] > tol * (temp > 0.0f ? temp : 1.0f)) return false;
   // DANKATTN_TOL_TRACE=1: log each near-tie refused for a stop token or for falling outside the support
   static const bool trace = getenv("DANKATTN_TOL_TRACE") != nullptr;
@@ -3243,10 +3243,14 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
   auto ahead = [](float za, uint32_t ia, float zb, uint32_t ib) { return za > zb || (za == zb && ia < ib); };
   for (uint32_t v = 0; v < NV; v++) {
     const float z = lg[v];
-    if (z != z || (n == K && !ahead(z, v, tv[n - 1], ti[n - 1]))) continue;
+    if (!std::isfinite(z) || (n == K && !ahead(z, v, tv[n - 1], ti[n - 1]))) continue;
     uint32_t j = n < K ? n++ : K - 1;
     for (; j > 0 && ahead(z, v, tv[j - 1], ti[j - 1]); j--) { tv[j] = tv[j - 1]; ti[j] = ti[j - 1]; }
     tv[j] = z; ti[j] = v;
+  }
+  if (n && min_p > 0.0f) {
+    const float threshold = tv[0] / temp + std::log(min_p);
+    while (n > 1 && tv[n - 1] / temp < threshold) --n;
   }
   uint32_t at = n;
   for (uint32_t i = 0; i < n; i++)
@@ -3262,6 +3266,11 @@ static bool tol_ok(const float* lg, size_t NV, uint32_t g, uint32_t c, float tol
   if (!in && trace) fprintf(stderr, "dankattn: tol refused support (draft %u rank %u of K %u, T %.3g, top_p %.3g)\n", c, at, K, temp, top_p);
   return in;
 }
+
+// Slot serving installs its live guard for the duration of generate, including
+// continuations. Preview a copy so only the output callback advances it.
+thread_local const dankattn::sched::LoopGuard* burst_guard = nullptr;
+thread_local uint32_t burst_guard_limit = 0;
 
 // Continue the conversation with `prompt`: reuses everything already fed when prompt
 // extends it, else starts over. Greedy; emits through cb (return false to stop).
@@ -3405,6 +3414,15 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // Only a completed, uncommitted verify owns rows. Clear ownership as
   // soon as the commit is encoded, before any control read can fail.
   bool pending = false;
+  auto cut_round = [&](const uint32_t* tokens, uint32_t accepted) {
+    accepted = cut_accept(tokens, accepted, n, max_new);
+    if (burst_guard && burst_guard_limit) {
+      auto preview = *burst_guard;
+      for (uint32_t i = 0; i < accepted; ++i)
+        if (preview.push(tokens[i], burst_guard_limit)) return i;
+    }
+    return accepted;
+  };
   auto is_stop = [&](uint32_t t) { return t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end(); };
   auto settle = [&] {    // commit the last verify and feed its accept pairs to the drafter
     if (has_df2) {
@@ -3454,6 +3472,9 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
           v.push_back(tok_i);
           if (is_stop(tok_i)) break;
         }
+        // The boundary token must be predicted by the last committed input.
+        // Trim before dispatch so both wide commit and partial replay obey it.
+        v.resize(1u + cut_round(v.data() + 1, uint32_t(v.size() - 1)));
         const uint32_t nr = uint32_t(v.size());
         const uint32_t min_burst = lk.has_prediction() ? 16u : 24u;
         if (nr >= min_burst) {
@@ -4071,14 +4092,14 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         // or run past a natural stop (the top is one). eos alone is not enough: chat turns end on
         // <|im_end|>, a request stop, while the pack's eos is <|endoftext|>.
         const bool stop = is_stop(c[a]) || is_stop(g[a]);
-        if (TOL > 0.0f && tol_ok(lg + size_t(a) * NV, NV, g[a], c[a], TOL, stop, temp, top_p, top_k)) {
+        if (TOL > 0.0f && tol_ok(lg + size_t(a) * NV, NV, g[a], c[a], TOL, stop, temp, top_p, top_k, min_p)) {
           if (st) st->tol_accepted++;
           a++;
           continue;
         }
         break;
       }
-      a = cut_accept(c.data(), a, n, max_new);
+      a = cut_round(c.data(), a);
     }
     const uint32_t nt = g[a];
     if (st) st->accepted += a;
@@ -4510,7 +4531,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
         const uint32_t row = row0[k] + a, cand = t[a + 1];
         const float* lg = (const float*)drv.logits.contents + size_t(row) * NVL;
         const bool stop = lane_stop(cand) || lane_stop(g[row]);
-        if (tol_ok(lg, NVL, g[row], cand, TOL_L, stop, m.temp, m.top_p, m.top_k)) {
+        if (tol_ok(lg, NVL, g[row], cand, TOL_L, stop, m.temp, m.top_p, m.top_k, m.min_p)) {
           a++; if (st) st->tol_accepted++; continue;
         }
       }

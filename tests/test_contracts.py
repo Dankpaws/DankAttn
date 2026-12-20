@@ -5,7 +5,6 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from time import perf_counter
 from unittest.mock import patch
 
 SERVER = Path(__file__).resolve().parents[1] / "server"
@@ -327,13 +326,13 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
         for i in range(1, 15):
             defs[f"s{i}"] = {"allOf": [{"$ref": f"#/$defs/s{i-1}"} for _ in range(2)]}
         schema = {"$defs": defs, "$ref": "#/$defs/s14"}
-        start = perf_counter()
         dfa = ef.JsonSchemaDFA(schema)
-        built = perf_counter()
-        result = ef.validate_json_schema(1, schema)
-        validated = perf_counter()
-        self.assertLess(built - start, 0.05)
-        self.assertLess(validated - built, 0.05)
+        # Each level adds one target and two reference edges.
+        self.assertLessEqual(len(dfa._graph.nodes), 4 * len(defs))
+        with patch.object(js, "_reference_error", wraps=js._reference_error) as visits:
+            result = ef.validate_json_schema(1, schema)
+        self.assertGreater(visits.call_count, 0)
+        self.assertLessEqual(visits.call_count, 2 * len(defs))
         self.assertEqual(result, (True, ""))
         self.assertTrue(dfa.accepts_token("1"))
         self.assertFalse(dfa.accepts_token('"x"'))
