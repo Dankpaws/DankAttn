@@ -1,3 +1,4 @@
+#include "mx_pf_i8.h"
 #define DANKATTN_MTL4_IMPL
 #include "nemochonk.h"
 #include "checkpoint_pages.h"
@@ -27,6 +28,8 @@ static_assert(NC_ASPLIT == ASPLIT && NC_TOPK == INDEX_TOPK);
 struct Weight {
   Raw data, scales, aux;
   uint32_t bits, n, k, experts;
+  bool mx_matrix = false;
+  Buffer pf_codes = nil, pf_scales = nil;
 };
 struct KV {
   Buffer k, v, sk, sv, index, scale;
@@ -338,7 +341,7 @@ struct Model::Impl {
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_thirteen) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_batch_gather) X(w8_batch_head) X(w8_batch_final) \
   X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
-  X(w8_mm) X(w8_mm_1row) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) X(q4a_mm_pair) X(q4a_mm_1row) X(q4a_verify) \
+  X(w8_mm) X(w8_mm_1row) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) X(w8_pf_quant) X(w8_pf_i8) X(mx_pf_quant) X(pf_i8_float) X(pf_i8_relu) X(q4a_mm_pair) X(q4a_mm_1row) X(q4a_verify) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8)
@@ -497,6 +500,9 @@ struct Model::Impl {
   struct Q4aEntry { Raw data, meta; };
   std::map<string, Q4aEntry> q4a_weights;
   const bool quant_solo = dankattn::env_u_alias("DANKATTN_NC_QUANT_SOLO",nullptr,0) == 1;
+  const bool mx_i8 = dankattn::env_u_alias("DANKATTN_NC_MX_PF_I8",nullptr,0) == 1;
+  const bool dsa_i8 = dankattn::env_u_alias("DANKATTN_NC_DSA_PF_I8",nullptr,0) == 1;
+  const bool w8_i8 = dankattn::env_u_alias("DANKATTN_NC_W8_PF_I8",nullptr,0) == 1;
   const bool fuse_dense = dankattn::env_u_alias("DANKATTN_NC_PF_FUSE_DENSE",nullptr,0) == 1;
   const bool fuse_w1 = dankattn::env_b_alias("DANKATTN_NC_FUSE_W1",nullptr,true);
   Buffer relu_frag(Buffer x, uint32_t k, bool expert) {
@@ -527,8 +533,16 @@ struct Model::Impl {
     else run(nc_frag,grid((k/32+3)/4,M),128,{x,f},k,2);
     return f;
   }
+  Raw quant_mx_pf(Buffer x, uint32_t k) {
+    static_assert(DENSE_H + DENSE_H/64*4 <= QKV*4);
+    auto q = tmp("mixed",PFM*QKV*4);
+    Raw xs{q,size_t(PFM)*k,size_t(PFM)*(k/64)*4};
+    run(nc_mx_pf_quant,grid(k/64,(M+15)/16),32,{x,q,xs},std::array<uint32_t,2>{M,k},3);
+    return xs;
+  }
   void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
-          Buffer input, Buffer y, bool packed=false, bool down=false, Order order=Joined, bool dense_epi=false);
+          Buffer input, Buffer y, bool packed=false, bool down=false, Order order=Joined, bool dense_epi=false,
+          Raw prepared={});
   void dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order=Joined);
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
   void gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffer y, uint32_t cache, bool pf,
@@ -609,7 +623,7 @@ static constexpr uint32_t expert_chunks(uint32_t rows) {
 }
 
 void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
-                     Buffer input, Buffer y, bool packed, bool down, Order order, bool dense_epi) {
+                     Buffer input, Buffer y, bool packed, bool down, Order order, bool dense_epi, Raw prepared) {
   const bool grouped = bits == 41;
   // A sibling cannot implicitly pack into shared frag scratch. Only
   // direct BF16/W8 decode and prepacked single dispatches are eligible.
@@ -664,6 +678,17 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                           (n == LATENT) ? "nc_w8_pf_down" :
                           (k == LATENT) ? "nc_w8_pf_up" : "nc_w8_pf_other";
     }
+    const bool i8 = packed && w8_i8 && ((k == D && (n == QKV || n == O_GATE || n == LATENT)) ||
+                                        (n == D && (k == O_GATE || k == LATENT)));
+    if (i8) {
+      static_assert(PFM % 16 == 0 && LATENT <= D && O_GATE <= D && D + D/64*4 <= QKV*4);
+      auto q = tmp("mixed",PFM*QKV*4);
+      Raw xs{q,size_t(PFM)*k,size_t(PFM)*(k/64)*4};
+      run(nc_w8_pf_quant,grid(k/64,(M+15)/16),32,{input,q,xs},std::array<uint32_t,2>{M,k},3);
+      run(fp32 ? nc_pf_i8_float : nc_w8_pf_i8,grid(n/32,(M+127)/128),256,{xs.b,w.data,w.scales,y,xs},
+          NcBf16Args{n,k,M,uint32_t(fp32)},5);
+      return;
+    }
     run(kernel,groups,packed ? 256 : 128,
         {input,w.data,w.scales,y},NcBf16Args{n,k,M,uint32_t(fp32)},4,order);
     return;
@@ -683,6 +708,19 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
   Buffer x = packed ? input : frag(input,k,bits!=16,down ? TOP_K : 1);
+  if (M > MAXM && w.pf_codes) {
+    Raw xs = prepared.b ? prepared : quant_mx_pf(x,k);
+    if (pprof_detail && rec.prof) {
+      if (name.find(".mqa.") != string::npos) op_label_override = "mmp_dsa";
+      else if (name.find("shared_") != string::npos)
+        op_label_override = n == D ? "mmp_shared_w2" : "mmp_shared_w1";
+      else op_label_override = n == D ? "mmp_dense_w2" : "mmp_dense_w1";
+    }
+    run(dense_epi ? nc_pf_i8_relu : nc_pf_i8_float,grid(n/32,(M+127)/128),256,
+        {xs.b,w.pf_codes,w.pf_scales,y,xs},NcBf16Args{n,k,M,uint32_t(!dense_epi)},5,
+        prepared.b ? order : Joined);
+    return;
+  }
   if (bits == 80 && M <= MAXM) {
     if (n%32 || k%32) mtl::die("invalid MXFP8 decode layout");
     if (M == 1)
@@ -1031,11 +1069,16 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   }
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=mx ? mx : frag(x,D,true);
-  if (!cache_only) mm(p+"mqa.wq",80,4096,D,f,q,true,false,route.empty() ? Joined : Independent);
+  Raw qkv_i8;
+  if (dsa_i8 && M > MAXM && p != "mtp.") qkv_i8=quant_mx_pf(f,D);
+  auto project=[&](const char* suffix,uint32_t n,Buffer out,Order order) {
+    mm(p+suffix,80,n,D,f,out,true,false,order,false,qkv_i8);
+  };
+  if (!cache_only) project("mqa.wq",4096,q,(qkv_i8.b || route.empty()) ? Joined : Independent);
   const Order kv_order = overlap_enabled && M > MAXM && !rec.prof ? Independent : Joined;
-  mm(p+"mqa.wk",80,256,D,f,k,true,false,cache_only ? Joined : kv_order);
+  project("mqa.wk",256,k,cache_only ? Joined : kv_order);
   if (overlap) route_plan(route,Independent);
-  mm(p+"mqa.wv",80,256,D,f,v,true,false,kv_order);
+  project("mqa.wv",256,v,kv_order);
   NcDsaArgs a{pos,uint32_t(fp8)};
   if (fp8) run(nc_kv_store_fp8,grid(M,4),32,{k,v,kv_k,kv_v,kv_sk,kv_sv,pt_arg},a,7);
   else run(nc_kv_store_bf16,grid(M),256,{k,v,kv_k,kv_v,pt_arg},a,5);
@@ -1851,7 +1894,8 @@ void Model::Impl::load(const string& dir, size_t& bytes) {
       if (d.rank<1 || d.rank>4 || (d.bits==41 && (d.rank!=3 || d.shape[0]!=EXPERTS)))
         mtl::die("invalid tensor dimensions");
       Weight w{slice(d.off,d.bytes),slice(d.soff,d.sbytes),slice(d.aux_off,d.aux_bytes),d.bits,
-               d.rank>=2 ? d.shape[d.rank-2] : 1u,d.shape[d.rank-1],d.experts};
+               d.rank>=2 ? d.shape[d.rank-2] : 1u,d.shape[d.rank-1],d.experts,
+               d.rank==2 && d.bits==pack::MXFP8 && d.gs==32};
       if (overlay) {
         const auto& [target,n,k]=expected[i];
         auto& base=weight(target,size_t(n)*k,pack::BF16);
@@ -1956,6 +2000,38 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   if (!m.cap || m.cap>MAX_CTX) mtl::die("context out of range");
   size_t bytes=0;
   load(dir,bytes);
+  std::vector<Weight*> selected;
+  size_t cache_bytes=0;
+  auto select_mx=[&](const string& name,uint32_t n,uint32_t k) {
+    size_t count=size_t(n)*k;
+    auto& w=weight(name,count,pack::MXFP8);
+    if (!w.mx_matrix || w.n!=n || w.k!=k || w.experts!=1 || w.aux.bytes!=count/32 ||
+        n%32 || k%128 || k>DENSE_H)
+      mtl::die(("invalid MX prefill matrix "+name).c_str());
+    size_t charge=count+count/32;
+    if (charge>WIRED_LIMIT-bytes) mtl::die("MX prefill cache exceeds wired limit");
+    bytes+=charge;
+    cache_bytes+=charge;
+    selected.push_back(&w);
+  };
+  if (mx_i8 || dsa_i8) for (uint32_t b=0;b<layers;++b) {
+    string prefix=string(b<10?"b0":"b")+std::to_string(b)+".";
+    const auto& block=BLOCKS[b];
+    if (mx_i8 && (block.moe || block.dense)) {
+      auto base=prefix+(block.moe ? "moe.shared_" : "dense.");
+      uint32_t h=block.moe ? SHARED_H : DENSE_H;
+      select_mx(base+"w1",h,D);
+      select_mx(base+"w2",D,h);
+    }
+    if (dsa_i8 && !block.gdp) {
+      select_mx(prefix+"mqa.wq",4096,D);
+      select_mx(prefix+"mqa.wk",256,D);
+      select_mx(prefix+"mqa.wv",256,D);
+      select_mx(prefix+"mqa.wo",D,4096);
+    }
+  }
+  const bool cache_i8=!selected.empty();
+  const bool use_w8_i8=w8_i8 && gdp_bits==pack::W8;
   const size_t shortlist_bytes=shortlist_prefix ? VOCAB*sizeof(uint32_t) : 0;
   if (lmhead_bits == pack::W8 && !draft_head) {
     batch_draft_head = gdp_bits == pack::W8 &&
@@ -2135,7 +2211,8 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   core=mtl::slurp(root+"nemochonk.metal");
   if (mx_lut_pipe) core.insert(0, "#define NC_MX_LUT_PIPE 1\n");
   if (mx4_tglut) core.insert(0, "#define NC_MX4_TGLUT 1\n");
-  if (gdp_bits==pack::W8) {
+  if (gdp_bits==pack::W8 || cache_i8) {
+    if (use_w8_i8 || cache_i8) core+="\n#define NC_W8_PF_I8 1\n";
     if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";
     if (w8_pf_pipe) core+="\n#define NC_W8_PF_PIPE 1\n";
     core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
@@ -2153,6 +2230,14 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (i==nc_solo_quant && !quant_solo) continue;
     if (i==nc_idx_scores_mpp_lanes && !index_mpp) continue;
     if (i==nc_gdp_wave && !gdp_wave) continue;
+    if (i==nc_w8_pf_quant || i==nc_mx_pf_quant) {
+      if (i==nc_w8_pf_quant ? use_w8_i8 : cache_i8)
+        psos[i] = m.C.pipe(mm_src,"frag_q8",{{"GS","64"},{"XMASK","1"}});
+      continue;
+    }
+    if (i==nc_w8_pf_i8 && !use_w8_i8) continue;
+    if (i==nc_pf_i8_float && !use_w8_i8 && !cache_i8) continue;
+    if (i==nc_pf_i8_relu && !(cache_i8 && mx_i8 && fuse_dense)) continue;
     if (fn.starts_with("nc_w8_batch_") && !batch_draft_head) continue;
     if (fn.starts_with("nc_q4a_") && !gdp_q4a) continue;
     if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
@@ -2166,6 +2251,22 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   heap=m.C.heap(arena);
   m.logits=tmp("logits",MAXM*VOCAB*4);
   m.C.track=true;
+  if (cache_i8) {
+    for (auto* w : selected) {
+      w->pf_codes=m.C.buf(w->data.bytes);
+      w->pf_scales=m.C.buf(w->data.bytes/32);
+    }
+    auto jobs=selected.data();
+    dispatch_apply(selected.size(),DISPATCH_APPLY_AUTO,^(size_t i) {
+      auto& w=*jobs[i];
+      auto view=[](const Raw& r) { return static_cast<const uint8_t*>(r.b.contents)+r.off; };
+      if (!mx_pf::convert(view(w.data),view(w.aux),w.n,w.k,
+                          static_cast<int8_t*>(w.pf_codes.contents),
+                          static_cast<mx_pf::Half*>(w.pf_scales.contents)))
+        mtl::die("invalid MXFP8 or unrepresentable INT8 prefill scale");
+    });
+    fprintf(stderr,"MX prefill INT8 g64 %zu tensors %zu bytes\n",selected.size(),cache_bytes);
+  }
   if (shortlist_prefix) {
     shortlist_ids=m.C.buf(shortlist_bytes);
     auto* ids=static_cast<uint32_t*>(shortlist_ids.contents);

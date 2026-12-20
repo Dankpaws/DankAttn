@@ -587,3 +587,101 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
     }
   }
 }
+
+#ifdef NC_W8_PF_I8
+#include "nemochonk_relu_regs.metal"
+// Packed W8 and cached MX projections. frag_q8 packs a signed byte per BF16 and one float per 64.
+// Stage two groups at once using the same right-operand scatter as PF_OPT.
+template<typename Out, bool Fused>
+kernel void nc_pf_i8(device const char4* x [[buffer(0)]],
+                        device const uint4* w [[buffer(1)]],
+                        device const half* scales [[buffer(2)]],
+                        device Out* y [[buffer(3)]],
+                        device const float* xs [[buffer(4)]],
+                        constant NcBf16Args& a [[buffer(5)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup char4 wt[2][4][8][32];
+  threadgroup half st[2][2][32];
+  constexpr auto desc =
+      matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto xa = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto wb = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+  auto c = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), int32_t>();
+  float acc[16] = {};
+  const uint rb = tg.y * 8 + sg, col0 = tg.x * 32, groups = a.K / 64;
+  const uint row = rb * 16 + ((lane >> 1) & 3) + 4 * (lane >> 4);
+  const uint n0 = 4 * (lane & 1) + (lane & 8);
+  const uint col = (sg & 3) * 8 + (lane >> 2), side = sg >> 2;
+  const uint u0 = 2 * side + ((lane >> 1) & 1);
+  const uint q = (sg & 3) + 4 * (lane & 1);
+  const uint dst = ((lane >> 1) & 6) | (lane & 16);
+  const size_t base = size_t(col0 + col) * groups + side;
+  w += 4 * base + (lane & 3);
+  uint4 pending = w[0];
+  half scale = scales[base];
+  for (uint g = 0; g < groups; g += 2) {
+    const uint bank = (g >> 1) & 1;
+    if (!(lane & 3)) st[bank][side][col] = scale;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j)
+      wt[bank][u0][q][dst + (j & 1) + 4 * (j & 2)] = as_type<char4>(pending[j]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (g + 2 < groups) {
+      pending = w[4 * (g + 2)];
+      scale = scales[base + g + 2];
+    }
+    // Inactive SIMD groups still publish their portion of every tile.
+    if (rb * 16 >= a.M) continue;
+    #pragma unroll
+    for (uint b = 0; b < 2; ++b) {
+      for (int i = 0; i < 16; ++i) c[i] = 0;
+      #pragma unroll
+      for (uint u = 2 * b; u < 2 * b + 2; ++u) {
+        const size_t ks = size_t(rb) * (a.K / 32) + 2 * g + u;
+        for (uint j = 0; j < 4; ++j) {
+          const char4 v = x[(ks * 32 + lane) * 4 + j];
+          xa[4*j] = v.x; xa[4*j+1] = v.y; xa[4*j+2] = v.z; xa[4*j+3] = v.w;
+        }
+        for (uint j = 0; j < 8; ++j) {
+          const char4 v = wt[bank][u][j][lane];
+          wb[4*j] = v.x; wb[4*j+1] = v.y; wb[4*j+2] = v.z; wb[4*j+3] = v.w;
+        }
+        op.run(xa, wb, c);
+      }
+      const float s0 = row < a.M ? xs[row * groups + g + b] : 0.0f;
+      const float s1 = row + 8 < a.M ? xs[(row + 8) * groups + g + b] : 0.0f;
+      #pragma unroll
+      for (uint i = 0; i < 16; ++i) {
+        const uint n = n0 + (i & 3) + 16 * (i >> 3);
+        const float sw = float(st[bank][b][n]);
+        acc[i] = fma(float(c[i]), sw * ((i & 4) ? s1 : s0), acc[i]);
+      }
+    }
+  }
+  if constexpr (Fused) {
+    const uint row0 = rb * 16;
+    if (row0 < a.M)
+      nc_relu2_mxfp8_regs(acc, col0, a.M - row0, row0, n0, row - row0,
+                          (device bfloat4*)y, a.N);
+  } else {
+    for (uint i = 0; i < 16; ++i) {
+      const uint m = row + 8 * ((i >> 2) & 1);
+      const uint n = col0 + n0 + (i & 3) + 16 * (i >> 3);
+      if (m < a.M) y[size_t(m) * a.N + n] = Out(acc[i]);
+    }
+  }
+}
+
+// Keep the compact WQKV/ogate store statically typed as in Wave 2.
+#define NC_PF_ENTRY(NAME, TYPE, FUSED) \
+  template [[host_name(#NAME)]] kernel void nc_pf_i8<TYPE, FUSED>( \
+    device const char4*, device const uint4*, device const half*, device TYPE*, \
+    device const float*, constant NcBf16Args&, uint2, ushort, ushort);
+NC_PF_ENTRY(nc_w8_pf_i8, bfloat, false)
+NC_PF_ENTRY(nc_pf_i8_float, float, false)
+NC_PF_ENTRY(nc_pf_i8_relu, bfloat, true)
+#undef NC_PF_ENTRY
+#endif
