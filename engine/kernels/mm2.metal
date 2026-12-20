@@ -1531,7 +1531,11 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
     c[i] = 0.0f;
     for (uint t = 0; t < CH; ++t) acc[t][i] = 0.0f;
   }
-#ifdef NC_MMPG_INNOV
+#ifdef NC_MMPG_DEEP
+  // Carry only the next 32-wide step across the X publish barrier.
+  uint4 vp[1] = {Wp[0]};
+  uint2 sp = nc_load_scales(Sp + n0);
+#elif defined(NC_MMPG_INNOV)
   // NC MXFP4 prefill has whole 128-wide K tiles. Carry two packed
   // steps across the X gather instead of loading four at each tile.
   uint4 vp[2][1];
@@ -1543,7 +1547,9 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   }
 #endif
   for (uint kc = 0; kc < KS; kc += 4u) {
-#ifdef NC_MMPG_INNOV
+#ifdef NC_MMPG_DEEP
+    constexpr uint nch = 4;
+#elif defined(NC_MMPG_INNOV)
     constexpr uint nch = 4;
 #else
 #ifdef NC_PREFILL
@@ -1599,7 +1605,16 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #endif
       for (uint u = 0; u < nch; u++) {
         const uint ks = kc + u;
-#ifdef NC_MMPG_INNOV
+#ifdef NC_MMPG_DEEP
+        const uint2 packed = sp;
+        // Only the fourth unrolled step can cross the end of K.
+        const bool refill = u < 3u || kc + 4u < KS;
+        if (refill) sp = nc_load_scales(Sp + (ks + 1u) * 32 + n0);
+        unpack_w(vp, wb);
+        if (refill) vp[0] = Wp[(ks + 1u) * 32];
+        float s8[8];
+        nc_scales(packed, s8);
+#elif defined(NC_MMPG_INNOV)
         // Unrolling makes the slot static. Refill before op.run, with
         // the final two refills feeding the next tile's first two ops.
         const uint slot = u & 1u;

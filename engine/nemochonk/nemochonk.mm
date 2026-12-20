@@ -333,6 +333,7 @@ struct Model::Impl {
   X(moe_router_top10_single) \
   X(mtp_chain) X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
+  X(mxfp4_moe_single_pipe) X(mxfp4_moe_single_relu_frag_pipe) \
   X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
   X(w8_mm) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_prefill) \
@@ -392,7 +393,8 @@ struct Model::Impl {
     return b;
   }
   unsigned pair_mask = dankattn::env_u_alias("DANKATTN_NC_W8_PAIR_MASK",nullptr,0);
-  bool w8_pf_opt = dankattn::env_u_alias("DANKATTN_NC_W8_PF_OPT",nullptr,0) == 1;
+  bool w8_pf_pipe = dankattn::env_u_alias("DANKATTN_NC_W8_PF_PIPE",nullptr,0) == 1;
+  bool w8_pf_opt = w8_pf_pipe || dankattn::env_u_alias("DANKATTN_NC_W8_PF_OPT",nullptr,0) == 1;
   bool batch_decode = false;
   void begin(uint32_t rows) {
     batch_decode = false;
@@ -668,7 +670,11 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   }
   if (grouped && M == 1) {
     static_assert(LATENT % 256 == 0 && EXPERT_H % 256 == 0); // Two 128-wide K steps per loop.
-    run(down ? nc_mxfp4_moe_single : nc_mxfp4_moe_single_relu_frag,grid(n/32,TOP_K),128,
+    static const bool innov = dankattn::env_b_alias("DANKATTN_NC_MOE_DEC_INNOV","NC_MOE_DEC_INNOV",false);
+    const auto kernel = innov
+        ? (down ? nc_mxfp4_moe_single_pipe : nc_mxfp4_moe_single_relu_frag_pipe)
+        : (down ? nc_mxfp4_moe_single : nc_mxfp4_moe_single_relu_frag);
+    run(kernel,grid(n/32,TOP_K),128,
         {w.data,w.aux,x,y,tmp("slots")},NcMx4Args{n,k,down,M},5,order);
     return;
   }
@@ -691,14 +697,18 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   if (fused) pkey += "_relu2_mxfp8";
   const char* innov = grouped && M > MAXM && bits == 41 ? getenv("DANKATTN_NC_MMPG_INNOV") : nullptr;
   const bool mmpg_innov = innov && innov[0] == '1' && innov[1] == '\0';
-  if (mmpg_innov) pkey += "_innov";
+  const char* deep = grouped && M > MAXM && bits == 41 ? getenv("DANKATTN_NC_MMPG_DEEP") : nullptr;
+  const bool mmpg_deep = deep && deep[0] == '1' && deep[1] == '\0';
+  if (mmpg_deep) pkey += "_deep";
+  else if (mmpg_innov) pkey += "_innov";
   auto& p = prefill_pipes[pkey];
   if (!p) {
     std::map<string,string> defs{{"WBITS",std::to_string(bits)},{"GS","32"},{"EPI","0"}};
     if (grouped) {
       defs.insert({{"GROUPED","1"},{"MMP_CH",std::to_string(ch)},{"MMP_NF","4"},{"MMP_FAST","1"}});
       if (M > MAXM) defs.emplace("MMPG_DOUBLE_X","1");
-      if (mmpg_innov) defs.emplace("NC_MMPG_INNOV","1");
+      if (mmpg_deep) defs.emplace("NC_MMPG_DEEP","1");
+      else if (mmpg_innov) defs.emplace("NC_MMPG_INNOV","1");
       if (fused) defs.emplace("NC_RELU2_MXFP8_EPI","1");
     } else if (use_mmp) defs.insert({{"MMP_CH","8"},{"MMP_NF","2"},{"MMP_FAST","1"}});
     if (grouped || use_mmp) defs.emplace("NC_PREFILL","1");
@@ -2032,6 +2042,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   core=mtl::slurp(root+"nemochonk.metal");
   if (gdp_bits==pack::W8) {
     if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";
+    if (w8_pf_pipe) core+="\n#define NC_W8_PF_PIPE 1\n";
     core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
   }
   gdp_src=mtl::slurp(root+(gdp_wave ? "nemochonk_gdp_wave.metal" : "nemochonk_gdp.metal"));

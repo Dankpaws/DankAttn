@@ -353,6 +353,23 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
   for (int i = 0; i < 16; ++i) { c0[i] = 0.0f; c1[i] = 0.0f; }
 #endif
 
+#ifdef NC_W8_PF_PIPE
+  // Eight lanes per column, one char4 per lane per K=32 step.
+  // Reproduce OPT's scatter with the K step independent of the lane.
+  const uint col = sg * 4 + (lane >> 3);
+  const uint q = (col >> 3) + (lane & 4);
+  const uint dst = 2 * (col & 3) + 4 * (col & 4) + (lane & 1) + 4 * (lane & 2);
+  const size_t n = col0 + col;
+  device const uint* words = (device const uint*)w + n * (a.K / 4) + (lane & 7);
+  device const half* sc = (device const half*)scales + n * G * 2;
+  uint ring[2];
+  half scale;
+  if (G) {
+    ring[0] = words[0];
+    ring[1] = words[8];
+    scale = sc[0];
+  }
+#else
   // Four lanes cover one group of 64 signed bytes per uint4 load.
   // Each lane scatters its 16 bytes into four adjacent operand lanes.
 #ifdef NC_W8_PF_OPT
@@ -374,7 +391,27 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
   uint4 pending[2] = {w[0], w[4]};
   half2 scale = scales[0];
 #endif
+#endif
   for (uint g = 0; g < G; ++g) {
+#ifdef NC_W8_PF_PIPE
+    if (g) threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Refill each slot two steps ahead. Steps 2 and 3 prime the next
+    // tile before publishing this one, including for inactive row groups.
+    #pragma unroll
+    for (uint pair = 0; pair < 2; ++pair) {
+      const uint next = 2 * g + pair + 1;
+      const bool refill = next < 2 * G;
+      const float s = float(scale);
+      #pragma unroll
+      for (uint j = 0; j < 2; ++j) {
+        const float4 bytes = float4(as_type<char4>(ring[j]));
+        if (refill) ring[j] = words[16 * next + 8 * j];
+        Wt[0][2 * pair + j][q][dst] = bfloat4(bytes * s);
+      }
+      if (refill) scale = sc[next];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #ifdef NC_W8_PF_OPT
     #pragma unroll
@@ -406,6 +443,7 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
       scale = scales[g + 1];
 #endif
     }
+#endif
     if (!Mloc) continue;
     for (uint u = 0; u < KC; ++u) {
       const uint ks = g * KC + u;
