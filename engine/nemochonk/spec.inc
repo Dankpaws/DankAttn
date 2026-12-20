@@ -269,6 +269,19 @@ static void take_cancelled(auto& queue, auto& cancelled) {
   });
 }
 
+static bool finite_winner(const float* logits, uint32_t winner) {
+  return winner < VOCAB && std::isfinite(logits[winner]);
+}
+
+static size_t shared_prompt_boundary(const auto& ids, const auto& peer, bool boundary_logits) {
+  const size_t lim = std::min(ids.size(), peer.size());
+  size_t k = 0;
+  while (k < lim && ids[k] == peer[k]) ++k;
+  // With cached logits an exact hit needs no extra forward for the last token.
+  if (!boundary_logits && k && k == ids.size()) --k;
+  return k;
+}
+
 static void rebuild_shortlist(auto& model, const auto& lanes) {
   model.shortlist_reset();
   for (const auto& lane : lanes)
