@@ -1,8 +1,10 @@
 """Offline CLI regression tests for an interrupted download with its manifest already present."""
 
+import base64
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,10 @@ class PackCheck(unittest.TestCase):
                 }
             )
         )
+        (self.pack / "tokenizer.json").write_text(json.dumps({
+            "version": "1.0", "model": {"type": "WordLevel", "vocab": {"<unk>": 0}, "unk_token": "<unk>"}
+        }))
+        (self.pack / "chat_template.jinja").write_text("{{ messages[0].content }}")
         self.shard = self.pack / "shard.bin"
         self.scale = self.pack / "scale.bin"
         self.shard.write_bytes(b"abcd")
@@ -40,12 +46,17 @@ class PackCheck(unittest.TestCase):
             (self.root / "tools/check_pack.py").symlink_to(SRC / "tools/check_pack.py")
         (self.root / "tools/pack_install.py").symlink_to(SRC / "tools/pack_install.py")
         (self.root / "fixture.json").write_bytes(self.manifest.read_bytes())
+        assets = self.root / "assets"
+        assets.mkdir()
+        for name in ("tokenizer.json", "chat_template.jinja"):
+            (assets / name).write_bytes((self.pack / name).read_bytes())
         # The fake engine and downloader stay in this test's home and never make requests.
         for filename, code in [
             (
                 ".venv/bin/hf",
                 '#!/bin/sh\necho fetch >> "$HOME/calls"\n'
                 'cp "$HOME/fixture.json" "$4/manifest.json"\n'
+                'cp "$HOME/assets/"* "$4/"\n'
                 'printf wxyz > "$4/shard.bin"\n'
                 'if [ "$REPAIR" = fail ]; then exit 73; fi\n'
                 'if [ "$REPAIR" = 1 ]; then printf xy > "$4/scale.bin"; fi\n',
@@ -67,6 +78,102 @@ class PackCheck(unittest.TestCase):
             text=True,
             timeout=15,
         )
+
+    def test_bad_runtime_assets_preserve_install(self):
+        self.scale.write_bytes(b"ab")
+        assets = self.root / "assets"
+        for name in ("tokenizer.json", "chat_template.jinja", "dflash2_manifest.json"):
+            with self.subTest(name=name):
+                path = assets / name
+                if path.exists():
+                    path.unlink()
+                else:
+                    path.write_text("{")
+                result = self.cli("pull", "qwen4", repair="1")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+                self.assertEqual(self.shard.read_bytes(), b"abcd")
+                self.assertEqual(list(self.pack.parent.iterdir()), [self.pack])
+                if (self.pack / name).exists():
+                    path.write_bytes((self.pack / name).read_bytes())
+
+    def test_family_assets(self):
+        self.scale.write_bytes(b"ab")
+        manifest = json.loads(self.manifest.read_text())
+        (self.pack / "chat_template.jinja").unlink()
+        for fmt in ("opus-hy4-pack-v0", "dankattn-inkling2-v1", "dankattn-ernie55-v1"):
+            with self.subTest(fmt=fmt):
+                manifest["format"] = fmt
+                self.manifest.write_text(json.dumps(manifest))
+                result = subprocess.run([sys.executable, SRC / "tools/check_pack.py", self.pack],
+                                        capture_output=True, text=True)
+                if fmt == "dankattn-ernie55-v1":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("chat_template.jinja", result.stderr)
+
+    def test_flat_shards_only(self):
+        self.scale.write_bytes(b"ab")
+        base = self.pack.parent / "base"
+        base.mkdir()
+        (base / "pack-00.bin").write_bytes(b"abcd")
+        manifest = json.loads(self.manifest.read_text())
+        for name in ("../base/pack-00.bin", "nested/a", "a\\b", "a..b", "", ".", " x", "x ", "a\tb"):
+            with self.subTest(name=name):
+                manifest["files"][0] = name
+                self.manifest.write_text(json.dumps(manifest))
+                self.assertIn("invalid shard name", self.cli("doctor").stdout)
+
+    def test_dflash2_sidecar(self):
+        self.scale.write_bytes(b"ab")
+        side = self.pack / "dflash2_manifest.json"
+        data = dict(files=["draft.bin"], tensors={"draft": dict(file=0, off=0, bytes=2)})
+        side.write_text(json.dumps(data))
+        self.assertIn("dflash2_config", self.cli("doctor").stdout)
+        data["dflash2_config"] = {"block_size": 8, "num_hidden_layers": 1}
+        side.write_text(json.dumps(data))
+        self.assertIn("missing shard draft.bin", self.cli("doctor").stdout)
+        (self.pack / "draft.bin").write_bytes(b"x")
+        self.assertIn("short shard draft.bin", self.cli("doctor").stdout)
+        (self.pack / "draft.bin").write_bytes(b"xy")
+        self.assertEqual(self.cli("doctor").returncode, 0)
+
+    def test_ple_table(self):
+        self.scale.write_bytes(b"ab")
+        manifest = json.loads(self.manifest.read_text())
+        manifest["config"] = {"ple_layer_ids": [2]}
+        self.manifest.write_text(json.dumps(manifest))
+        self.assertIn("ngram.json", self.cli("doctor").stdout)
+        table = dict(dim=8, group=8, ngram_size=2, heads_per_ngram=1, head_sizes=[1],
+                     head_offsets=[0], mult=[1, 3], eos=0,
+                     shards=[dict(file="ngram.bin", rows=1, w=0, s=4, b=6)])
+        (self.pack / "ngram.json").write_text(json.dumps(table))
+        self.assertIn("missing ngram shard ngram.bin", self.cli("doctor").stdout)
+        (self.pack / "ngram.bin").write_bytes(bytes(7))
+        self.assertIn("invalid b range", self.cli("doctor").stdout)
+        (self.pack / "ngram.bin").write_bytes(bytes(8))
+        self.assertEqual(self.cli("doctor").returncode, 0)
+
+    def test_nemochonk_assets_and_overlay(self):
+        pack = self.pack.rename(self.pack.parent / "nemochonk-pack")
+        tensor = dict(name="final.norm", bits=16, gs=0, experts=1, shape=[8], file=0,
+                      off=32, bytes=16, soff=0, sbytes=0, aux_off=0, aux_bytes=0)
+        data = struct.pack("<8sIIQQ", b"NEMOPK01", 1, 1, 48, 192) + bytes(16)
+        data += struct.pack("<64sIIII4I6Q", b"final.norm", 16, 0, 1, 1, 8, 0, 0, 0, 32, 16, 0, 0, 0, 0)
+        (pack / "pack-00.bin").write_bytes(data)
+        m = dict(engine="nemochonk", format_version=1, n_blocks=40, n_layers_packed=40,
+                 files=["pack-00.bin"], tensors=[tensor], overlays={})
+        (pack / "manifest.json").write_text(json.dumps(m))
+        self.assertIn("tekken.json", self.cli("doctor").stdout)
+        (pack / "tekken.json").write_text(json.dumps(dict(
+            config=dict(version="v15", default_vocab_size=320, default_num_special_tokens=64, pattern="(?s).+"),
+            special_tokens=[dict(rank=0, token_str="<unk>")],
+            vocab=[dict(rank=i, token_bytes=base64.b64encode(bytes([i])).decode()) for i in range(256)])))
+        self.assertEqual(self.cli("doctor").returncode, 0)
+        m["overlays"]["mtp"] = "pack-mtp-00.bin"
+        (pack / "manifest.json").write_text(json.dumps(m))
+        self.assertIn("inconsistent mtp overlay", self.cli("doctor").stdout)
 
     def test_setup_failure_blocks_existing_binary(self):
         self.scale.write_bytes(b"ab")
@@ -198,6 +305,58 @@ class PackCheck(unittest.TestCase):
         self.assertFalse((self.root / "calls").exists())
         self.assertEqual((custom / "manifest.json").read_text(), "{}")
         self.assertTrue(link.is_symlink())
+
+    def test_managed_recovery_preserves_partial_pack(self):
+        for index, content in enumerate((None, b'{"format":', b"\xff"), 1):
+            if content is None:
+                self.manifest.unlink()
+            else:
+                self.manifest.write_bytes(content)
+            self.shard.write_text(str(index))
+            failed = self.cli("pull", "qwen4")
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(self.shard.read_text(), str(index))
+            result = self.cli("run", "qwen4", "--pull", repair="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            backups = list(self.pack.parent.glob(NAME + ".backup-*"))
+            self.assertEqual(len(backups), index)
+            backup, = [path for path in backups if path.name in result.stderr]
+            self.assertEqual((backup / "shard.bin").read_text(), str(index))
+            old = backup / "manifest.json"
+            self.assertEqual(old.read_bytes() if old.exists() else None, content)
+            self.assertEqual(self.shard.read_bytes(), b"wxyz")
+
+    def test_custom_partial_pack_refused(self):
+        custom = self.pack.rename(self.root / "custom")
+        manifest = custom / "manifest.json"
+        manifest.unlink()
+        for content in (None, "{"):
+            if content:
+                manifest.write_text(content)
+            result = self.cli("pull", "qwen4", "--dir", custom, repair="1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.root / "calls").exists())
+
+    def test_concurrent_publication_aborts_pull(self):
+        hf = self.root / ".venv/bin/hf"
+        original = hf.read_text()
+        self.env["DEST"] = str(self.pack)
+        for change in ('printf " " >> "$DEST/manifest.json"',
+                       'mv "$DEST" "$HOME/old" && cp -R "$HOME/old" "$DEST"',
+                       'mkdir "$DEST" && cp "$HOME/fixture.json" "$DEST/manifest.json"'):
+            if change.startswith("mkdir"):
+                self.pack.rename(self.root / "previous")
+            hf.write_text(original + change + '\nprintf newer > "$DEST/shard.bin"\n')
+            result = self.cli("pull", "qwen4", repair="1")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("changed during download", result.stderr)
+            self.assertEqual(self.shard.read_bytes(), b"newer")
+            self.assertEqual(list(self.pack.parent.iterdir()), [self.pack])
+
+    def test_nemochonk_prime_repository(self):
+        result = self.cli("pull", "nemochonk", repair="fail")
+        self.assertEqual(result.returncode, 73)
+        self.assertIn("Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime", result.stdout + result.stderr)
 
     def test_run_pull_repairs_once(self):
         p = self.cli("run", "qwen4")

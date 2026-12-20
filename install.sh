@@ -180,7 +180,26 @@ fi
 if [ -f "$HOME_DIR/engine/inkling2/inkling2.mm" ]; then
   say "Using existing DankAttn directory: $HOME_DIR"
   if [ -e "$HOME_DIR/.git" ] && { [ "$HOME_DIR" = "$HOME/.dankattn" ] || [ -n "${DANKATTN_HOME:-}" ]; }; then
-    sync_checkout "$HOME_DIR" "$REF"
+    # Keep errexit active inside sync_checkout, even on a late Git failure.
+    (
+      cd "$HOME_DIR"
+      old_head=$(git rev-parse --verify HEAD)
+      invalidate_changed_checkout() {
+        new_head=$(git rev-parse --verify HEAD)
+        [ "$old_head" != "$new_head" ] || return 0
+        mkdir -p build
+        : > build/.setup-incomplete
+        for exe in build/dankattn build/dankattn-inkling2 build/dankattn-hy4 build/dankattn-ernie55 build/dankattn-nemochonk; do
+          if [ -x "$exe" ]; then
+            : > "$exe.rebuild"
+            rm -f "$exe"
+          fi
+          rm -f "$exe.revision"
+        done
+      }
+      trap invalidate_changed_checkout EXIT
+      sync_checkout . "$REF"
+    )
   fi
 else
   if [ -e "$HOME_DIR" ] && [ ! -d "$HOME_DIR/.git" ]; then
@@ -196,21 +215,29 @@ fi
 
 # Python environment: the tested versions in requirements.lock, verified by server/selfcheck.py
 # (DANKATTN_DEPS=latest installs the newest versions requirements.txt allows, falling back to the lock)
+mkdir -p "$HOME_DIR/build"
+: > "$HOME_DIR/build/.setup-incomplete"
+revision=$(git -C "$HOME_DIR" rev-parse --verify HEAD 2>/dev/null || true)
 PYTHON="$PY" sh "$HOME_DIR/tools/setup_venv.sh" || die "Python environment setup failed (see above)."
 
-# Build Metal 4 engine binaries
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  say "Compiling Qwen4-35B-A3B engine..."
-  sh "$HOME_DIR/build.sh" qwen4
-  say "Compiling Inkling-2-Mini engine..."
-  sh "$HOME_DIR/inkling2/build_inkling2.sh"
-  say "Compiling Hy4-flash engine..."
-  sh "$HOME_DIR/hy4/build_hy4.sh"
-  say "Compiling ERNIE-5.5-Flash engine..."
-  sh "$HOME_DIR/ernie55/build_ernie55.sh"
+  for engine in qwen4 inkling2 hy4 ernie55 nemochonk; do
+    exe="$HOME_DIR/build/dankattn-$engine"
+    if [ "$engine" = qwen4 ]; then exe="$HOME_DIR/build/dankattn"; fi
+    say "Compiling $engine engine..."
+    rm -f "$exe.revision"
+    sh "$HOME_DIR/build.sh" "$engine"
+    [ -x "$exe" ] || die "Build did not produce $exe"
+    if [ -n "$revision" ]; then printf '%s\n' "$revision" > "$exe.revision"; fi
+    rm -f "$exe.rebuild"
+  done
 else
   say "Skipping engine compilation (--skip-build)"
 fi
+if [ -n "$revision" ]; then
+  [ "$(git -C "$HOME_DIR" rev-parse --verify HEAD)" = "$revision" ] || die "Checkout changed during installation. Retry install."
+fi
+rm -f "$HOME_DIR/build/.setup-incomplete"
 
 # Install `dankattn` CLI symlink
 chmod +x "$HOME_DIR/bin/dankattn"

@@ -41,12 +41,16 @@ main() {
 
   # A failed setup or build must never leave a previous revision executable.
   # Remember installed targets so an automatic retry still rebuilds them.
-  if [ "$old_head" != "$(git rev-parse HEAD)" ]; then
+  new_head="$(git rev-parse --verify HEAD)"
+  if [ "$old_head" != "$new_head" ]; then
+    mkdir -p build
+    : > build/.setup-incomplete
     for exe in build/dankattn build/dankattn-inkling2 build/dankattn-hy4 build/dankattn-ernie55 build/dankattn-nemochonk; do
       if [ -x "$exe" ]; then
         : > "$exe.rebuild"
         rm -f "$exe"
       fi
+      rm -f "$exe.revision"
     done
   fi
 
@@ -75,7 +79,10 @@ main() {
       auto) [ -x "$exe" ] || [ -f "$exe.rebuild" ] || return 0 ;;
       *) return 0 ;;
     esac
+    rm -f "$exe.revision"
     sh "$@"
+    [ -x "$exe" ] || { echo "Build did not produce $exe" >&2; exit 1; }
+    printf '%s\n' "$new_head" > "$exe.revision"
     rm -f "$exe.rebuild"
     built=1
   }

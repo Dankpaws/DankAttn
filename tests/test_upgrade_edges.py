@@ -17,7 +17,8 @@ class NemoChonkLaunch(unittest.TestCase):
             root = Path(tmp)
             server = root / "server"
             server.mkdir()
-            (server / "nemochonk_pack.py").touch()
+            (root / "tools").mkdir()
+            (root / "tools/check_pack.py").touch()
             (server / "nemochonk_server.py").write_text(
                 'import os\nprint("run", os.environ.get("DANKATTN_NC_LANES", "unset"))\n'
             )
@@ -72,7 +73,18 @@ class Updates(unittest.TestCase):
             ("engine/inkling2/inkling2.mm", ""),
             ("README.md", "old\n"),
             ("tools/setup_venv.sh", 'exit "$SETUP_RESULT"\n'),
-            ("build.sh", 'exit "$BUILD_RESULT"\n'),
+            ("tools/check_pack.py", ""),
+            ("server/dankattn_server.py", 'print("started")\n'),
+            ("build.sh", """set -e
+cd "$(dirname "$0")"
+echo "$1" >> "$HOME/builds"
+[ "$BUILD_RESULT" = 0 ] || exit "$BUILD_RESULT"
+mkdir -p build
+exe=build/dankattn
+if [ "$1" != qwen4 ]; then exe="$exe-$1"; fi
+echo rebuilt > "$exe"
+chmod +x "$exe"
+"""),
         ]:
             p = self.origin / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -224,9 +236,122 @@ class Updates(unittest.TestCase):
 
     def test_targeted_update_invalidates_other_engines(self):
         other = self.installed("dankattn-hy4")
+        stamp = other.with_name("dankattn-hy4.revision")
+        stamp.write_text(self.old)
         p = self.cmd("qwen4")
         self.assertEqual(p.returncode, 0, p.stdout)
         self.assertFalse(other.exists())
+        self.assertFalse(stamp.exists())
+        self.assertEqual((other.parent / "dankattn.revision").read_text().strip(), self.new)
+
+    def test_legacy_targeted_upgrade_rebuilds_on_launch(self):
+        # Run the tagged script when available, with the same targeted path in shallow CI clones.
+        tagged = subprocess.run(["git", "show", "v2026.12.18:update.sh"], cwd=SRC,
+                                text=True, capture_output=True)
+        legacy = tagged.stdout if tagged.returncode == 0 else """#!/bin/sh
+set -e
+cd "$(dirname "$0")"
+main() {
+    sh install.sh --sync-checkout "$2"
+    sh build.sh "$3"
+}
+main "$@"
+"""
+        self.git(self.origin, "checkout", "-q", "--detach", "v1")
+        (self.origin / "update.sh").write_text(legacy)
+        self.commit(self.origin, "legacy updater")
+        self.git(self.origin, "tag", "v2026.12.18")
+        self.git(self.root, "fetch", "origin", "tag", "v2026.12.18")
+        self.git(self.root, "checkout", "-q", "--detach", "v2026.12.18")
+        exe = self.installed()
+        stamp = exe.with_name("dankattn.revision")
+        result = self.cmd("--ref", "v2", "nemochonk")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.head(), self.new)
+        self.assertFalse(stamp.exists())
+        self.assertEqual(exe.read_text(), "old binary")
+        pack = self.root / "models/pack-qwen4-35b-w4g64-cal"
+        pack.mkdir(parents=True)
+        (pack / "manifest.json").touch()
+
+        def launch(status="0"):
+            return subprocess.run(["sh", self.root / "bin/dankattn", "run", "qwen4"], cwd=self.home,
+                                  env={**self.env, "BUILD_RESULT": status}, capture_output=True, text=True)
+
+        failed = launch("1")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn("started", failed.stdout)
+        self.assertFalse(stamp.exists())
+        for _ in range(2):
+            result = launch()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("started", result.stdout)
+            self.assertEqual(exe.read_text().strip(), "rebuilt")
+            self.assertEqual(stamp.read_text().strip(), self.new)
+        stamp.write_text(self.old)
+        self.assertEqual(launch().returncode, 0)
+        self.assertEqual(stamp.read_text().strip(), self.new)
+        self.assertEqual((self.home / "builds").read_text().splitlines(),
+                         ["nemochonk", "qwen4", "qwen4", "qwen4"])
+
+    def check_late_sync_failure(self, install):
+        exe = self.installed()
+        wrapper = self.home / "git"
+        wrapper.write_text(
+            '#!/bin/sh\nif [ "$1" = branch ]; then exit 77; fi\nexec "' + shutil.which("git") + '" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        failed = self.cmd("--main", install=install, PATH=str(self.home) + ":" + self.env["PATH"])
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertEqual(self.head(), self.new)
+        self.assertFalse(exe.exists())
+        marker = exe.parent / ".setup-incomplete"
+        self.assertTrue(marker.exists())
+        pack = self.root / "models/pack-qwen4-35b-w4g64-cal"
+        pack.mkdir(parents=True)
+        (pack / "manifest.json").touch()
+        result = subprocess.run(["sh", self.root / "bin/dankattn", "run", "qwen4"],
+                                env=self.env, cwd=self.home, capture_output=True, text=True)
+        self.assertIn("Rerun dankattn update", result.stderr)
+        self.assertFalse((self.home / "builds").exists())
+        retry = self.cmd("--main", install=install)
+        self.assertEqual(retry.returncode, 0, retry.stdout)
+        self.assertFalse(marker.exists())
+
+    def test_update_late_sync_failure(self):
+        self.check_late_sync_failure(False)
+
+    def test_install_late_sync_failure(self):
+        self.check_late_sync_failure(True)
+
+    def test_install_reconciles_all_engines(self):
+        engines = [self.installed("dankattn" + suffix)
+                   for suffix in ("", "-inkling2", "-hy4", "-ernie55", "-nemochonk")]
+        for exe in engines:
+            exe.with_suffix(".revision").write_text(self.old)
+        failed = self.cmd(install=True, SETUP_RESULT="1")
+        self.assertNotEqual(failed.returncode, 0)
+        marker = self.root / "build/.setup-incomplete"
+        self.assertTrue(marker.exists())
+        for exe in engines:
+            self.assertFalse(exe.exists())
+            self.assertFalse(exe.with_suffix(".revision").exists())
+            self.assertTrue(exe.with_suffix(".rebuild").exists())
+        for name, code in (("uname", 'case "$1" in -s) echo Darwin;; *) echo arm64;; esac'),
+                           ("sysctl", "echo 0"), ("xcode-select", "exit 0"), ("clang++", "exit 0")):
+            stub = self.home / name
+            stub.write_text("#!/bin/sh\n" + code + "\n")
+            stub.chmod(0o755)
+        for status in ("1", "0"):
+            result = subprocess.run(["sh", SRC / "install.sh"], cwd=self.home, capture_output=True,
+                                    env={**self.env, "PATH": str(self.home) + ":" + self.env["PATH"],
+                                         "BUILD_RESULT": status})
+            self.assertEqual(result.returncode, int(status), result.stderr)
+            self.assertEqual(marker.exists(), status == "1")
+        for exe in engines:
+            self.assertTrue(exe.exists())
+            self.assertEqual(exe.with_suffix(".revision").read_text().strip(), self.new)
+            self.assertFalse(exe.with_suffix(".rebuild").exists())
 
     def test_failed_setup_is_visible(self):
         exe = self.installed()
