@@ -378,9 +378,10 @@ def moe(W, p, x, cfg, route_log=None, key=None):
 
 
 # ---------------------------------------------------------------- model
-def forward(root, ids, capture=None, log=print):
+def forward(root, ids, capture=None, log=print, *, stats_only=False):
     """Teacher-forced forward over token ids [T]; returns f32 logits [T, V].
 
+    stats_only skips loading the vocabulary projection and returns None.
     capture: optional dict; filled with per-layer inputs for calibration
     ("L{i}.attn_in", "L{i}.mlp_in" -> [T, H] mixed inputs) and routing.
     """
@@ -417,6 +418,8 @@ def forward(root, ids, capture=None, log=print):
         capture["final"] = x.clone()
     if STATS is not None:
         STATS.add("lm_head", x)
+    if stats_only:
+        return None
     return x @ W.get("lm_head.weight").T
 
 

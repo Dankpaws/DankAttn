@@ -285,11 +285,22 @@ def new_manifest(source, layers):
 
 def save(out, manifest):
     tmp = out / "manifest.json.partial"
-    tmp.write_text(json.dumps(manifest, indent=2) + "\n")
+    tmp.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
     tmp.replace(out / "manifest.json")
 
 
-def retain_overlays(out, m):
+def validate_projector(manifest):
+    # engine/nemochonk/vision.mm consumes this fixed Pixtral interface.
+    shapes = {t["name"]: t["shape"] for t in manifest["tensors"] if t["bits"] == 16}
+    for key, expected in (("vit.merging_layer", [2048, 8192]), ("vit.w_in", [3072, 2048]),
+                          ("vit.w_out", [3072, 3072])):
+        if shapes.get(key) != expected:
+            raise ValueError(f"incompatible vision projector {key}, expected {expected}")
+    if manifest["n_layers_packed"] and shapes.get("embed.weight", [0])[-1] != 3072:
+        raise ValueError("vision requires text width 3072")
+
+
+def retain_overlays(out, m, allow_cross_checkpoint_vision=False):
     path = out / "manifest.json"
     if not path.exists():
         return
@@ -300,7 +311,10 @@ def retain_overlays(out, m):
     for kind, name in old["overlays"].items():
         if not name or m["overlays"].get(kind):
             continue
-        if kind != "vision" and prev["source_sha256"] != new["source_sha256"]:
+        origin = prev["source_sha256"]
+        if kind == "vision":
+            origin = prev.get("vision_source_sha256", origin)
+        if origin != new["source_sha256"] and not (kind == "vision" and allow_cross_checkpoint_vision):
             raise ValueError(f"Cannot reuse {kind} with a different checkpoint. Choose a new --out.")
         i, j = old["files"].index(name), len(m["files"])
         m["files"].append(name)
@@ -310,7 +324,8 @@ def retain_overlays(out, m):
         if kind in prev:
             new[kind] = prev[kind]
         if kind == "vision":
-            new["vision_source_sha256"] = prev.get("vision_source_sha256", prev["source_sha256"])
+            validate_projector(m)
+            new["vision_source_sha256"] = origin
 
 
 def validate_overlays(stage, manifest):
@@ -325,7 +340,7 @@ def validate_pack(stage):
     validate_overlays(stage, check_pack(stage))
 
 
-def pack(source, out, layers, with_mtp):
+def pack(source, out, layers, with_mtp, *, allow_cross_checkpoint_vision=False):
     if not 1 <= layers <= len(source.table):
         raise ValueError("--layers must be 1..40")
     with conversion(out, validate_pack) as stage:
@@ -337,7 +352,7 @@ def pack(source, out, layers, with_mtp):
         emit(source, stage, m, trunk(source.table[:layers]))
         if with_mtp:
             emit(source, stage, m, draft(), "mtp")
-        retain_overlays(out, m)
+        retain_overlays(out, m, allow_cross_checkpoint_vision)
         save(stage, m)
     return m
 
@@ -349,6 +364,7 @@ def parser():
     p = argparse.ArgumentParser()
     p.add_argument("--src", type=Path, default=Path.home() / "models" / MODEL)
     p.add_argument("--out", type=Path, default=Path("/mnt/lmcache-nvme/nemochonk-pack"))
+    p.add_argument("--allow-cross-checkpoint-vision", action="store_true")
     return p
 
 
@@ -357,4 +373,5 @@ if __name__ == "__main__":
     cli.add_argument("--layers", type=int, default=40)
     cli.add_argument("--with-mtp", action="store_true")
     args = cli.parse_args()
-    pack(Source(args.src), args.out, args.layers, args.with_mtp)
+    pack(Source(args.src), args.out, args.layers, args.with_mtp,
+         allow_cross_checkpoint_vision=args.allow_cross_checkpoint_vision)

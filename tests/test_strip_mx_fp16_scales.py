@@ -9,14 +9,14 @@ from nemochonk.convert import strip_mx_fp16_scales as strip
 
 
 TRUNK = "pack-00.bin"
-GDP = "pack-gdp-q8-00.bin"
+MTP = "pack-mtp-00.bin"
 RANGES = ("off", "bytes", "soff", "sbytes", "aux_off", "aux_bytes")
 EXACT = bytes(range(32))
 CODES = bytes(range(256)) * 4
 
 
 def mx_shard(path, index, key):
-    # One 32x32 tile, with the same contiguous scale layout as GDP MXFP8.
+    # One 32x32 tile, with the same contiguous scale layout as MTP MXFP8.
     scales = b"\x00\x3c" * len(EXACT)
     off = strip.HEADER.size
     soff = off + len(CODES)
@@ -40,12 +40,16 @@ class StripScalesTests(unittest.TestCase):
         self.src = self.root / "src"
         self.src.mkdir()
         self.dst = self.root / "dst"
+        for name in ("params.json", "tekken.json"):
+            (self.src / name).write_text("{}")
         self.manifest = dict(
-            files=[TRUNK, GDP],
-            overlays={"gdp_q8": GDP},
+            engine="nemochonk", format_version=1, n_blocks=40, n_layers_packed=1,
+            files=[TRUNK, MTP],
+            overlays={"mtp": MTP},
             tensors=[mx_shard(self.src / TRUNK, 0, "b00.dense.w1"),
-                     mx_shard(self.src / GDP, 1, "gdp_q8.b00.gdp.wqkv")],
-            provenance={"pack_sha256": {}},
+                     mx_shard(self.src / MTP, 1, "mtp.linear")],
+            provenance={"pack_sha256": {n: strip.sha256_file(self.src / n) for n in (TRUNK, MTP)},
+                        "source_sha256": {n: strip.sha256_file(self.src / n) for n in ("params.json", "tekken.json")}},
         )
         self.write_manifest()
 
@@ -67,23 +71,88 @@ class StripScalesTests(unittest.TestCase):
         self.assertEqual(raw[trunk["aux_off"]:table], EXACT)
         self.assertEqual(overlay, self.manifest["tensors"][1])
         self.assertEqual(overlay["sbytes"], 2 * (overlay["bytes"] // overlay["gs"]))
-        self.assertEqual((self.dst / GDP).read_bytes(), (self.src / GDP).read_bytes())
+        self.assertEqual((self.dst / MTP).read_bytes(), (self.src / MTP).read_bytes())
         for name in out["files"]:
             digest = hashlib.sha256((self.dst / name).read_bytes()).hexdigest()
             self.assertEqual(out["provenance"]["pack_sha256"][name], digest)
 
-    def test_unknown_and_declared_overlay_shards_are_opaque(self):
+    def test_native_gdp_round_trip(self):
+        from server import nemochonk_pack as native
+        # Keep the native GDP generator, metadata checks and standalone verifier,
+        # scaling only the projection sizes down to two tiles.
+        shard = "pack-01.bin"
+        source = self.src / shard
+        key = "b00.gdp.wqkv"
+        ranges = (32, 4096, 0, 0, 0, 0)
+        source.write_bytes(strip.HEADER.pack(b"NEMOPK01", 1, 1, 4128, 4128 + strip.DESC.size)
+                           + bytes(4096) + strip.DESC.pack(key.encode(), 16, 0, 2, 1, 32, 64, 0, 0, *ranges))
+        self.manifest["files"].append(shard)
+        self.manifest["tensors"].append(dict(name=key, bits=16, gs=0, file=2, experts=1, shape=[32, 64],
+                                             **dict(zip(RANGES, ranges))))
+        self.manifest["provenance"]["pack_sha256"][shard] = strip.sha256_file(source)
+        self.write_manifest()
+        with patch.object(native, "GDP_SHAPES", {"wqkv": [32, 64]}):
+            native.add_gdp_q8(self.src, "mxfp8")
+            strip.convert(self.src, self.dst)
+            native.verify_pack(self.dst)
+        self.assertEqual((self.src / native.GDP).read_bytes(), (self.dst / native.GDP).read_bytes())
+
+    def test_unrecognized_shard_rejected(self):
         self.manifest["files"].extend(["pack-future-00.bin", "pack-01.bin"])
         self.manifest["overlays"]["future"] = "pack-01.bin"
         for name in self.manifest["files"][2:]:
             (self.src / name).write_bytes(b"opaque")
         self.write_manifest()
-        strip.convert(self.src, self.dst)
-        for name in self.manifest["files"][2:]:
-            self.assertEqual((self.dst / name).read_bytes(), b"opaque")
+        with self.assertRaisesRegex(ValueError, "invalid trunk shards"):
+            strip.convert(self.src, self.dst)
+        self.assertFalse(self.dst.exists())
+
+    def test_required_provenance(self):
+        hashes = self.manifest["provenance"]["pack_sha256"]
+        digest = hashes.pop(TRUNK)
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "missing hash"):
+            strip.convert(self.src, self.dst)
+        hashes[TRUNK] = digest
+        self.write_manifest()
+        (self.src / "params.json").write_text("tampered")
+        with self.assertRaisesRegex(ValueError, "params.json"):
+            strip.convert(self.src, self.dst)
+        self.assertFalse(self.dst.exists())
+
+    def test_exponent_255_rejected_even_with_hash(self):
+        for index, name in enumerate((TRUNK, MTP)):
+            path = self.src / name
+            data = path.read_bytes()
+            with path.open("r+b") as f:
+                f.seek(self.manifest["tensors"][index]["aux_off"])
+                f.write(bytes([255]))
+            hashes = self.manifest["provenance"]["pack_sha256"]
+            hashes[name] = strip.sha256_file(path)
+            self.write_manifest()
+            with self.assertRaisesRegex(ValueError, "exponent 255"):
+                strip.convert(self.src, self.dst)
+            self.assertFalse(self.dst.exists())
+            path.write_bytes(data)
+            hashes[name] = strip.sha256_file(path)
+
+    def test_mxfp4_boundary_exponents(self):
+        t = self.manifest["tensors"][0]
+        t.update(bits=41, bytes=512, soff=544, aux_off=608)
+        exact = bytes([0, 101, 102, 103, 142, 143, 200, 254]) * 4
+        table = 640
+        path = self.src / TRUNK
+        path.write_bytes(strip.HEADER.pack(b"NEMOPK01", 1, 1, table, table + strip.DESC.size)
+                         + CODES[:512] + bytes([255]) * 64 + exact
+                         + strip.DESC.pack(t["name"].encode(), 41, 32, 2, 1, 32, 32, 0, 0,
+                                           *(t[k] for k in RANGES)))
+        self.manifest["provenance"]["pack_sha256"][TRUNK] = strip.sha256_file(path)
+        self.write_manifest()
+        self.assertEqual(strip.convert(self.src, self.dst), 64)
+        self.assertEqual((self.dst / TRUNK).read_bytes()[32:576], CODES[:512] + exact)
 
     def test_corrupt_source_rejected(self):
-        for name in (TRUNK, GDP):
+        for name in (TRUNK, MTP):
             path = self.src / name
             data = path.read_bytes()
             self.manifest["provenance"]["pack_sha256"][name] = hashlib.sha256(data).hexdigest()
@@ -99,7 +168,7 @@ class StripScalesTests(unittest.TestCase):
     def test_descriptor_and_scale_length(self):
         self.manifest["tensors"][0]["aux_bytes"] -= 1
         self.write_manifest()
-        with self.assertRaisesRegex(ValueError, "descriptor mismatch"):
+        with self.assertRaisesRegex(ValueError, "invalid tensor descriptor"):
             strip.convert(self.src, self.dst)
         path = self.src / TRUNK
         data = bytearray(path.read_bytes())
@@ -108,7 +177,7 @@ class StripScalesTests(unittest.TestCase):
         desc[-1] -= 1
         strip.DESC.pack_into(data, table, *desc)
         path.write_bytes(data)
-        with self.assertRaisesRegex(ValueError, "UE8M0"):
+        with self.assertRaisesRegex(ValueError, "invalid MX scale lengths"):
             strip.convert(self.src, self.dst)
         self.assertFalse(self.dst.exists())
 
@@ -122,7 +191,11 @@ class StripScalesTests(unittest.TestCase):
         self.assertEqual({p.name: p.read_bytes() for p in self.dst.iterdir()}, original)
 
     def test_second_shard_failure_removes_stage(self):
+        copy = strip.copy_synced
+
         def fail_copy(src, dst):
+            if src.name != MTP:
+                return copy(src, dst)
             self.assertTrue((dst.parent / TRUNK).is_file())
             self.assertFalse(self.dst.exists())
             dst.write_bytes(b"partial")

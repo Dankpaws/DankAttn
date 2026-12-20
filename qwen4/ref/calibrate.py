@@ -84,7 +84,7 @@ def main():
 
     golden.STATS = golden.Stats()
     for i, win in enumerate(windows(per_file, a.seq, a.nseq)):
-        golden.forward(a.ckpt, torch.tensor(win, dtype=torch.long), log=lambda s: None)
+        golden.forward(a.ckpt, torch.tensor(win, dtype=torch.long), log=lambda s: None, stats_only=True)
         print("seq", i, "done", flush=True)
     if not golden.STATS.s or not golden.STATS.n:
         sys.exit("no calibration statistics collected")
