@@ -320,7 +320,7 @@ kernel void nc_w8_lmhead_pair_indexed(device const float4* x [[buffer(0)]],
 using namespace mpp::tensor_ops;
 #endif
 
-// 128 rows x 64 columns. Each SIMD group computes two 16x32 fragments.
+// 128 rows x 64 columns (32 with NC_W8_PF_OPT). Each SG owns 16 rows.
 kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
                           device const uint4* w [[buffer(1)]],
                           device const half2* scales [[buffer(2)]],
@@ -330,8 +330,13 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
                           ushort sg [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
   constexpr uint CH = 8, KC = 4;
+#ifdef NC_W8_PF_OPT
+  threadgroup bfloat4 Wt[1][KC][8][32];
+  const uint rb = tg.y * CH + sg, row0 = rb * 16, col0 = tg.x * 32;
+#else
   threadgroup bfloat4 Wt[2][KC][8][32];
   const uint rb = tg.y * CH + sg, row0 = rb * 16, col0 = tg.x * 64;
+#endif
   const uint Mloc = row0 < a.M ? min(16u, a.M - row0) : 0;
   const uint G = a.K / 128;
 
@@ -341,11 +346,26 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
   auto xa = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto wb = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto c0 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
+#ifdef NC_W8_PF_OPT
+  for (int i = 0; i < 16; ++i) c0[i] = 0.0f;
+#else
   auto c1 = op.template get_destination_cooperative_tensor<decltype(xa), decltype(wb), float>();
   for (int i = 0; i < 16; ++i) { c0[i] = 0.0f; c1[i] = 0.0f; }
+#endif
 
   // Four lanes cover one group of 64 signed bytes per uint4 load.
   // Each lane scatters its 16 bytes into four adjacent operand lanes.
+#ifdef NC_W8_PF_OPT
+  // SGs 0..3 stage K[0..63], SGs 4..7 stage K[64..127] for the same columns.
+  const uint n = col0 + (sg & 3) * 8 + (lane >> 2);
+  const uint side = sg >> 2, u0 = 2 * side + ((lane >> 1) & 1);
+  const uint q = (sg & 3) + 4 * (lane & 1);
+  const uint dst = ((lane >> 1) & 6) | (lane & 16);
+  w += size_t(n) * (a.K / 16) + 4 * side + (lane & 3);
+  device const half* sc = (device const half*)scales + size_t(n) * G * 2 + side;
+  uint4 pending = w[0];
+  half scale = sc[0];
+#else
   const uint n = col0 + sg * 8 + (lane >> 2);
   const uint uf = sg >> 2, q = (sg & 3) + 4 * (lane & 1);
   const uint dst = ((lane >> 1) & 6) | (lane & 16);
@@ -353,8 +373,16 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
   scales += size_t(n) * G;
   uint4 pending[2] = {w[0], w[4]};
   half2 scale = scales[0];
+#endif
   for (uint g = 0; g < G; ++g) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef NC_W8_PF_OPT
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      const float4 bytes = float4(as_type<char4>(pending[j]));
+      Wt[0][u0][q][dst + (j & 1) + 4 * (j & 2)] = bfloat4(bytes * float(scale));
+    }
+#else
     #pragma unroll
     for (uint b = 0; b < 2; ++b) {
       const uint u = 2 * b + ((lane >> 1) & 1);
@@ -364,13 +392,19 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
         Wt[uf][u][q][dst + (j & 1) + 4 * (j & 2)] = bfloat4(bytes * float(scale[b]));
       }
     }
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Inactive row groups still stage weights and participate in both barriers.
     if (g + 1 < G) {
       w += 8;
+#ifdef NC_W8_PF_OPT
+      pending = w[0];
+      scale = sc[2 * (g + 1)];
+#else
       pending[0] = w[0];
       pending[1] = w[4];
       scale = scales[g + 1];
+#endif
     }
     if (!Mloc) continue;
     for (uint u = 0; u < KC; ++u) {
@@ -385,11 +419,13 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
         wb[4*j] = v.x; wb[4*j+1] = v.y; wb[4*j+2] = v.z; wb[4*j+3] = v.w;
       }
       op.run(xa, wb, c0);
+#ifndef NC_W8_PF_OPT
       for (int j = 0; j < 8; ++j) {
         const bfloat4 v = Wt[1][u][j][lane];
         wb[4*j] = v.x; wb[4*j+1] = v.y; wb[4*j+2] = v.z; wb[4*j+3] = v.w;
       }
       op.run(xa, wb, c1);
+#endif
     }
   }
   const uint m0 = ((lane >> 1) & 3) + 4 * (lane >> 4);
@@ -401,10 +437,14 @@ kernel void nc_w8_prefill(device const bfloat4* x [[buffer(0)]],
       const size_t off = size_t(row0 + m) * a.N + col;
       if (a.fp32) {
         y[off] = c0[i];
+#ifndef NC_W8_PF_OPT
         y[off + 32] = c1[i];
+#endif
       } else {
         ((device bfloat*)y)[off] = bfloat(c0[i]);
+#ifndef NC_W8_PF_OPT
         ((device bfloat*)y)[off + 32] = bfloat(c1[i]);
+#endif
       }
     }
   }

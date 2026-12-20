@@ -354,6 +354,8 @@ struct Model::Impl {
   dankattn::Rec rec;
   uint32_t gdp_bits = pack::BF16, lmhead_bits = pack::BF16;
   const bool gdp_wave = dankattn::env_b_alias("DANKATTN_NC_GDP_WAVE",nullptr,false);
+  const uint32_t gdp_wave_rows = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_ROWS",nullptr,4) : 4;
+  const uint32_t gdp_wave_sgs = gdp_wave ? dankattn::env_u_alias("DANKATTN_NC_GDP_SGS",nullptr,4) : 4;
   bool index_mpp = dankattn::env_b_alias("DANKATTN_NC_INDEX_MPP",nullptr,false);
   const bool pair_index = dankattn::env_b_alias("DANKATTN_NC_PAIR_INDEX",nullptr,false);
   const bool four_keys = dankattn::env_b_alias("DANKATTN_NC_FOUR_KEYS",nullptr,false);
@@ -390,6 +392,7 @@ struct Model::Impl {
     return b;
   }
   unsigned pair_mask = dankattn::env_u_alias("DANKATTN_NC_W8_PAIR_MASK",nullptr,0);
+  bool w8_pf_opt = dankattn::env_u_alias("DANKATTN_NC_W8_PF_OPT",nullptr,0) == 1;
   bool batch_decode = false;
   void begin(uint32_t rows) {
     batch_decode = false;
@@ -624,7 +627,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? nc_w8_mm :
                         tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
                         tile == 5 ? nc_w8_verify_five : nc_w8_verify;
-    const auto groups = packed ? grid(n/64,(M+127)/128) : M == 1 ? grid((n+7)/8) :
+    const auto groups = packed ? grid(n/(w8_pf_opt ? 32 : 64),(M+127)/128) : M == 1 ? grid((n+7)/8) :
                         grid(n/4,(M+tile-1)/tile);
     if (packed && pprof_detail && rec.prof) {
       op_label_override = (n == QKV) ? "nc_w8_pf_wqkv" :
@@ -927,7 +930,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
           {qkv,raw(p+"qkv_conv",QKV*CONV_K),slot.conv,mixed,decay,beta_l,
            raw(p+"a_log",GDP_HEADS,32),raw(p+"dt_bias",GDP_HEADS,32),g},conv_args,9);
       const bool wave = use_mmp && gdp_wave;
-      run(wave ? nc_gdp_wave : nc_gdp_prefill_chunk,grid(GDP_HEADS,wave ? 4 : 8),128,
+      run(wave ? nc_gdp_wave : nc_gdp_prefill_chunk,grid(GDP_HEADS,wave ? (64/(gdp_wave_rows*gdp_wave_sgs)) : 8),wave ? gdp_wave_sgs*32 : 128,
           {mixed,g,slot.state,o},a,4);
     } else {
       if (use_mmp && (compact || read_base == write_base)) {
@@ -2023,8 +2026,13 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
   string root=mtl::tree_root()+"/engine/kernels/";
   core=mtl::slurp(root+"nemochonk.metal");
-  if (gdp_bits==pack::W8) core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
+  if (gdp_bits==pack::W8) {
+    if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";
+    core+="\n"+mtl::slurp(root+"nemochonk_gdp_q8.metal");
+  }
   gdp_src=mtl::slurp(root+(gdp_wave ? "nemochonk_gdp_wave.metal" : "nemochonk_gdp.metal"));
+  if (gdp_wave && (gdp_wave_rows==1 || gdp_wave_rows==2)) gdp_src.insert(0, "#define NC_GDP_WAVE_ROWS " + std::to_string(gdp_wave_rows) + "\n");
+  if (gdp_wave && gdp_wave_sgs!=4) gdp_src.insert(0, "#define NC_GDP_WAVE_SGS " + std::to_string(gdp_wave_sgs) + "\n");
   dsa_src=mtl::slurp(root+"nemochonk_dsa.metal");
   mm_src=mtl::slurp(root+"mm2.metal");
   for (size_t i=0;i<pso_count;++i) {
