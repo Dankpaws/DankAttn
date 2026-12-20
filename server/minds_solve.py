@@ -432,8 +432,9 @@ def solve_options(body):
             raise ValueError("verify_code requires nonempty test_code")
     if strategy in ("verify_code", "code_vote", "code_judge"):
         timeout = options.setdefault("timeout_s", 2.0)
-        if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
+        if not isinstance(timeout, (int, float, Decimal)) or isinstance(timeout, bool) or not 0 < timeout < math.inf:
             raise ValueError("timeout_s must be a positive finite number")
+        options["timeout_s"] = float(timeout)
     if strategy in ("code_vote", "code_judge"):
         _validate_judge_top_k(options.setdefault("judge_top_k", 6))
     if strategy == "code_judge":
@@ -441,8 +442,9 @@ def solve_options(body):
         if type(n) is not int or not 1 <= n <= 1024:
             raise ValueError("judge_n must be an integer in 1..1024")
         temp = options.setdefault("judge_temperature", 0.6)
-        if type(temp) not in (int, float) or not 0 <= temp <= 100:
+        if not isinstance(temp, (int, float, Decimal)) or isinstance(temp, bool) or not 0 <= temp <= 100:
             raise ValueError("judge_temperature must be a number in 0..100")
+        options["judge_temperature"] = float(temp)
     if strategy == "constrained_search":
         if not isinstance(options.get("decision_spec"), dict):
             raise ValueError("constrained_search requires a decision_spec object")

@@ -88,9 +88,10 @@ inline uint32_t sample_and_logprobs(
         if (std::isfinite(ls) && ls >= min_floor) cands.emplace_back(ls, id);
       }
     } else {
+      const float cut = std::max(min_floor, max_s - 18.0f);
       for (uint32_t id = 0; id < V; id++) {
         const float ls = logits[id] * inv_t;
-        if (std::isfinite(ls) && ls >= min_floor) cands.emplace_back(ls, id);
+        if (std::isfinite(ls) && ls >= cut) cands.emplace_back(ls, id);
       }
     }
     if (!cands.empty()) {
@@ -121,8 +122,6 @@ inline uint32_t sample_and_logprobs(
         const float g = ls + gumbel_noise(seed, pos, id);
         if (g > best_g || (g == best_g && id < chosen)) { best_g = g; chosen = id; }
       }
-    } else {
-      return UINT32_MAX;
     }
   }
 
