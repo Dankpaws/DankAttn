@@ -88,6 +88,15 @@ def _unlink(fd, name):
         os.unlink(name, dir_fd=fd)
 
 
+def _case_insensitive(fd, tmp):
+    # Probe the actual destination directory using our exclusive staging file.
+    try:
+        other = os.stat(tmp.upper(), dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(os.stat(tmp, dir_fd=fd), other)
+
+
 def _publish(outputs, dry_run):
     """Stage all outputs before replacing any file. Keep originals for rollback."""
     retained = set()
@@ -98,6 +107,8 @@ def _publish(outputs, dry_run):
 
     with ExitStack() as stack:
         staged = []
+        destinations = set()
+        originals = {}
         for path, data in outputs:
             try:
                 fd = stack.enter_context(_parent(path, create=not dry_run))
@@ -107,12 +118,22 @@ def _publish(outputs, dry_run):
                 raise
             name = os.path.basename(path)
             old = _regular(fd, name)
+            if old:
+                identity = (old.st_dev, old.st_ino)
+                if identity in originals and os.path.samefile(originals[identity], path):
+                    raise ValueError(f"duplicate output path: {path}")
+                originals[identity] = path
             if dry_run:
                 continue
             tmp = ".dankattn-" + secrets.token_hex(16)
             raw = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             stack.callback(_unlink, fd, tmp)
             with os.fdopen(raw, "wb") as f:
+                parent = os.fstat(fd)
+                key = (parent.st_dev, parent.st_ino, name.casefold() if _case_insensitive(fd, tmp) else name)
+                if key in destinations:
+                    raise ValueError(f"duplicate output path: {path}")
+                destinations.add(key)
                 f.write(data)
                 if old:
                     os.fchmod(raw, old.st_mode & 0o777)

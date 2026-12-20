@@ -69,6 +69,13 @@ def write_overlay(args, cfg, dc, v_valid, W):
 
     st_path = os.path.join(args.src, "model.safetensors")
     with safe_open(st_path, framework="pt", device="cpu") as f:
+        if args.with_selector:
+            projection = "candidate_selector.hidden_projection.weight"
+            pred = "candidate_selector.predecessor_codebook"
+            succ = "candidate_selector.successor_codebook"
+            missing = {projection, pred, succ}.difference(f.keys())
+            if missing:
+                raise ValueError(f"--with-selector: missing required tensors: {', '.join(sorted(missing))}")
         W.linear("df2.fc", f.get_tensor("fc.weight").float(), args.bits, args.gs)
         raw_f32("df2.hidden_norm", f.get_tensor("hidden_norm.weight"))
         raw_f32("df2.norm", f.get_tensor("norm.weight"))
@@ -100,10 +107,10 @@ def write_overlay(args, cfg, dc, v_valid, W):
             raw_f32(f"{dp}.mlp_conv.base", f.get_tensor(f"{p}.mlp_conv.base_kernel"))
             W.linear(f"{dp}.mlp_conv.kproj", f.get_tensor(f"{p}.mlp_conv.kernel_projection.weight").float(), 8, 128)
 
-        if args.with_selector and "candidate_selector.hidden_projection.weight" in f.keys():
-            W.linear("df2.sel.hproj", f.get_tensor("candidate_selector.hidden_projection.weight").float(), 8, 128)
-            raw_bf16("df2.sel.pred_cb", f.get_tensor("candidate_selector.predecessor_codebook")[:v_valid])
-            raw_bf16("df2.sel.succ_cb", f.get_tensor("candidate_selector.successor_codebook")[:v_valid])
+        if args.with_selector:
+            W.linear("df2.sel.hproj", f.get_tensor(projection).float(), 8, 128)
+            raw_bf16("df2.sel.pred_cb", f.get_tensor(pred)[:v_valid])
+            raw_bf16("df2.sel.succ_cb", f.get_tensor(succ)[:v_valid])
 
     rp = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
     man = {
@@ -126,7 +133,7 @@ def write_overlay(args, cfg, dc, v_valid, W):
             "selector_top_k": dc.get("selector_top_k", 16),
             "final_logit_softcapping": dc.get("final_logit_softcapping"),
             "target_layer_ids": dc["target_layer_ids"],
-            "has_selector": bool(args.with_selector),
+            "has_selector": all(k in W.tensors for k in ("df2.sel.hproj", "df2.sel.pred_cb", "df2.sel.succ_cb")),
         },
         "vocab_valid": v_valid,
         "files": W.files,

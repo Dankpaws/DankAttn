@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Losslessly strip redundant FP16 scale slabs from NemoChonk MXFP4/MXFP8 shards.
 
-All NemoChonk MX kernels read exact UE8M0 bytes from `aux_off` (`aux_bytes == elems // 32`).
+Trunk MX kernels read exact UE8M0 bytes from `aux_off` (`aux_bytes == elems // 32`).
 The duplicate FP16 slab (`soff`, `sbytes == elems // 16`) underflows on small scales and is
-never bound by the engine for bits in (41, 80).
+redundant there. Overlay layouts can require both slabs and are copied verbatim.
 
-Writes a new pack directory; never mutates the source pack.
+The destination must not exist. The source pack is never modified.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
+import os
 import shutil
 import struct
+import tempfile
 from pathlib import Path
 
 HEADER = struct.Struct("<8sIIQQ")
@@ -46,6 +49,19 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def is_trunk_shard(name: str, index: int, overlays: set[str]) -> bool:
+    # v1 numbers trunk shards independently of overlays. Only opt in known
+    # trunk names. In particular GdpLayout.matches requires both MXFP8 slabs.
+    return name not in overlays and name == f"pack-{index:02}.bin"
+
+
+def copy_synced(src: Path, dst: Path) -> None:
+    with src.open("rb") as reader, dst.open("xb") as writer:
+        shutil.copyfileobj(reader, writer, CHUNK)
+        writer.flush()
+        os.fsync(writer.fileno())
+
+
 def strip_shard(src_path: Path, dst_path: Path, manifest_tensors: list[dict]) -> int:
     saved = 0
     by_name = {t["name"]: t for t in manifest_tensors}
@@ -53,12 +69,35 @@ def strip_shard(src_path: Path, dst_path: Path, manifest_tensors: list[dict]) ->
         magic, ver, count, table_off, file_bytes = HEADER.unpack(src.read(HEADER.size))
         if magic != b"NEMOPK01" or ver != 1:
             raise ValueError(f"{src_path}: unsupported header {magic!r} v{ver}")
+        if (file_bytes != os.fstat(src.fileno()).st_size or table_off < HEADER.size
+                or table_off + count * DESC.size != file_bytes
+                or count != len(manifest_tensors) or len(by_name) != count):
+            raise ValueError(f"{src_path}: invalid shard size or descriptor count")
         src.seek(table_off)
         descs = [list(DESC.unpack(src.read(DESC.size))) for _ in range(count)]
 
-        tmp_path = dst_path.with_suffix(".bin.partial")
+        pending = by_name.copy()
+        for d in descs:
+            name = d[0].rstrip(b"\0").decode("ascii")
+            t = pending.pop(name, None)
+            fields = ("off", "bytes", "soff", "sbytes", "aux_off", "aux_bytes")
+            if (not t or not 1 <= d[3] <= 4
+                    or d[1:5] != [t["bits"], t["gs"], len(t["shape"]), t["experts"]]
+                    or d[5:9] != t["shape"] + [0] * (4 - d[3])
+                    or d[9:] != [t[k] for k in fields] or t.get("sfile", t["file"]) != t["file"]):
+                raise ValueError(f"{src_path}: manifest descriptor mismatch for {name}")
+            for offset, length in zip(d[9::2], d[10::2]):
+                if length and (offset < HEADER.size or offset % 16 or offset + length > table_off):
+                    raise ValueError(f"{src_path}: invalid payload range for {name}")
+            if t["bits"] in (41, 80):
+                elems = math.prod(t["shape"])
+                if (elems <= 0 or elems % 32 or t["aux_bytes"] != elems // 32
+                        or t.get("aux_dtype", "ue8m0") != "ue8m0"
+                        or t["sbytes"] not in (0, elems // 16)):
+                    raise ValueError(f"{src_path}: invalid MX scales (UE8M0 aux_bytes) for {name}")
+
         out_descs = []
-        with tmp_path.open("wb") as dst:
+        with dst_path.open("xb") as dst:
             dst.write(b"\0" * HEADER.size)
             pos = HEADER.size
             for d in descs:
@@ -76,7 +115,7 @@ def strip_shard(src_path: Path, dst_path: Path, manifest_tensors: list[dict]) ->
                     pos = align16(pos + nbytes)
                     dst.write(b"\0" * (pos - (new_off + nbytes)))
 
-                if bits in (41, 80) and sbytes and aux_bytes:
+                if bits in (41, 80) and sbytes:
                     saved += sbytes
                     new_sbytes = 0
                 elif sbytes:
@@ -105,7 +144,67 @@ def strip_shard(src_path: Path, dst_path: Path, manifest_tensors: list[dict]) ->
             new_file_bytes = new_table_off + len(out_descs) * DESC.size
             dst.seek(0)
             dst.write(HEADER.pack(magic, ver, count, new_table_off, new_file_bytes))
-        tmp_path.replace(dst_path)
+            dst.flush()
+            os.fsync(dst.fileno())
+    return saved
+
+
+def write_pack(src: Path, dst: Path) -> int:
+    manifest = json.loads((src / "manifest.json").read_text())
+
+    overlays = {name for name in (manifest.get("overlays") or {}).values() if name}
+    # Manifest paths must stay inside the private staging directory.
+    for name in [*manifest["files"], *overlays]:
+        if not name or Path(name).name != name or name == "..":
+            raise ValueError(f"invalid shard basename: {name!r}")
+
+    hashes = manifest.setdefault("provenance", {}).setdefault("pack_sha256", {})
+
+    def verify_source(name):
+        if name in hashes and sha256_file(src / name) != hashes[name]:
+            raise ValueError(f"{name}: source SHA-256 mismatch")
+
+    for extra in ("params.json", "tekken.json"):
+        if (src / extra).exists():
+            copy_synced(src / extra, dst / extra)
+
+    total_saved = 0
+    trunk_index = 0
+    for idx, fname in enumerate(manifest["files"]):
+        verify_source(fname)
+        if is_trunk_shard(fname, trunk_index, overlays):
+            tensors = [t for t in manifest["tensors"] if t["file"] == idx]
+            saved = strip_shard(src / fname, dst / fname, tensors)
+            trunk_index += 1
+        else:
+            copy_synced(src / fname, dst / fname)
+            saved = 0
+        hashes[fname] = sha256_file(dst / fname)
+        total_saved += saved
+        print(f"{fname}: stripped {saved / (1024**3):.3f} GiB", flush=True)
+
+    for name in overlays.difference(manifest["files"]):
+        verify_source(name)
+        copy_synced(src / name, dst / name)
+
+    partial = dst / "manifest.json.partial"
+    with partial.open("x", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    partial.replace(dst / "manifest.json")
+    return total_saved
+
+
+def convert(src: Path, dst: Path) -> int:
+    if dst.exists() or dst.is_symlink():
+        raise FileExistsError(f"destination already exists: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=f".{dst.name}.") as tmp:
+        stage = Path(tmp)
+        saved = write_pack(src, stage)
+        stage.rename(dst)
     return saved
 
 
@@ -114,31 +213,7 @@ def main() -> None:
     p.add_argument("src", type=Path)
     p.add_argument("dst", type=Path)
     args = p.parse_args()
-
-    src, dst = args.src.resolve(), args.dst.resolve()
-    if src == dst:
-        raise ValueError("src and dst must differ")
-    dst.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads((src / "manifest.json").read_text())
-
-    for extra in ("params.json", "tekken.json"):
-        if (src / extra).exists():
-            shutil.copyfile(src / extra, dst / extra)
-
-    total_saved = 0
-    for idx, fname in enumerate(manifest["files"]):
-        tensors = [t for t in manifest["tensors"] if t["file"] == idx]
-        saved = strip_shard(src / fname, dst / fname, tensors)
-        manifest["provenance"]["pack_sha256"][fname] = sha256_file(dst / fname)
-        total_saved += saved
-        print(f"{fname}: stripped {saved / (1024**3):.3f} GiB", flush=True)
-
-    # Validate overlay shards referenced in manifest even if not in files[]
-    for ov_name in (manifest.get("overlays") or {}).values():
-        if ov_name and ov_name not in manifest["files"] and (src / ov_name).exists():
-            shutil.copyfile(src / ov_name, dst / ov_name)
-
-    (dst / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    total_saved = convert(args.src, args.dst)
     print(f"TOTAL stripped: {total_saved / (1024**3):.3f} GiB ({total_saved} bytes)")
 
 

@@ -73,6 +73,7 @@ class Cfg:
         c = json.load(open(os.path.join(root, "config.json")))
         t = c["text_config"]
         self.__dict__.update(t)
+        self.output_gate_type = t.get("output_gate_type") or t["hidden_act"]
         self.eos = t["eos_token_id"][0] if isinstance(t["eos_token_id"], list) else t["eos_token_id"]
         rp = t["rope_parameters"]
         self.rope_theta = rp["rope_theta"]
@@ -282,7 +283,7 @@ def gdn(W, p, x, cfg, key=None):
         out[t] = (S * q[t][:, :, None]).sum(1)
     nw = W.get(p + "norm.weight")
     o = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + cfg.rms_norm_eps)
-    o = nw * o * torch.sigmoid(z) if (cfg.output_gate_type or cfg.hidden_act) == "sigmoid" else nw * o * F.silu(z)
+    o = nw * o * torch.sigmoid(z) if cfg.output_gate_type == "sigmoid" else nw * o * F.silu(z)
     if STATS is not None and key:
         STATS.add(key + ".out", o.reshape(T, -1))
     return o.reshape(T, -1) @ W.get(p + "out_proj.weight").T

@@ -306,17 +306,29 @@ def retain_overlays(out, m):
         m["files"].append(name)
         m["overlays"][kind] = name
         m["tensors"].extend(dict(t, file=j, sfile=j) for t in old["tensors"] if t["file"] == i)
-        new["pack_sha256"][name] = prev["pack_sha256"][name]
+        new["pack_sha256"][name] = prev["pack_sha256"].get(name)
         if kind in prev:
             new[kind] = prev[kind]
         if kind == "vision":
             new["vision_source_sha256"] = prev.get("vision_source_sha256", prev["source_sha256"])
 
 
+def validate_overlays(stage, manifest):
+    hashes = manifest["provenance"]["pack_sha256"]
+    for name in manifest["overlays"].values():
+        if name and (Path(name).name != name or name not in manifest["files"]
+                     or sha256(stage / name) != hashes.get(name)):
+            raise ValueError(f"{name}: overlay SHA-256 mismatch")
+
+
+def validate_pack(stage):
+    validate_overlays(stage, check_pack(stage))
+
+
 def pack(source, out, layers, with_mtp):
     if not 1 <= layers <= len(source.table):
         raise ValueError("--layers must be 1..40")
-    with conversion(out, check_pack) as stage:
+    with conversion(out, validate_pack) as stage:
         m = new_manifest(source, layers)
         for name in ("params.json", "tekken.json"):
             shutil.copyfile(source.root / name, stage / name)

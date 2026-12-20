@@ -267,7 +267,10 @@ def main(src, out):
 
     if len(sys.argv) > 3:
         global IMP
-        IMP = torch.load(sys.argv[3], weights_only=True)
+        stats = torch.load(sys.argv[3], weights_only=True)
+        if not stats.get("s") or not stats.get("n"):
+            raise ValueError(f"empty calibration statistics in {sys.argv[3]}")
+        IMP = stats
         print("importance stats:", len(IMP["s"]), "sets", flush=True)
 
     E = T(pre + "embed_tokens.weight", torch.bfloat16)

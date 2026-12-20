@@ -1,5 +1,5 @@
 # Automatic zero-GPU test suite on every push to main and every pull request.
-# Runs on GitHub-hosted Linux runners (~30s), never touches the Mac Studio.
+# Runs on GitHub-hosted Linux runners, never touches the Mac Studio.
 name: ci-cpu
 on:
   pull_request:
@@ -23,5 +23,9 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install --quiet -r requirements.lock
           .venv/bin/python -m pip install --quiet -r tests/requirements-ci.txt
+      - name: Install CPU-only PyTorch
+        run: .venv/bin/python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
       - name: Run CPU CI suite
+        env:
+          DANKATTN_CI_REQUIRE_CONVERT: "1"
         run: sh tests/ci_cpu.sh

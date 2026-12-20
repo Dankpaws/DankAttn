@@ -1,5 +1,7 @@
 """Offline converter transactions. Full fixtures require torch and safetensors."""
+import errno
 import json
+import os
 import runpy
 from pathlib import Path
 import subprocess
@@ -11,6 +13,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from convert.overlay import layout, stage_base, validate_files, validate_weights
 from tools.check_pack import check
 from tools.pack_install import conversion, replace_overlay
 
@@ -18,6 +21,8 @@ try:
     import torch
     from safetensors.torch import save_file
 except ImportError:
+    if os.environ.get("DANKATTN_CI_REQUIRE_CONVERT") == "1":
+        raise
     torch = None
 
 
@@ -33,6 +38,66 @@ class PackConversion(unittest.TestCase):
     def snapshot(self):
         return {p.name: p.read_bytes() for p in self.out.iterdir()}
 
+    def test_flat_shards(self):
+        for name in ("", ".", "../base.bin", "a/b", r"a\b", "a..b", "a\n", "a\x7f", None):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "invalid manifest filename"):
+                validate_files([name])
+        stage = self.root / "stage"
+        stage.mkdir()
+        (self.out / "base.bin").write_bytes(b"weights")
+        with patch("os.link", side_effect=OSError(errno.EXDEV, "cross-device")):
+            stage_base(self.out, stage, ["base.bin"])
+        self.assertEqual((stage / "base.bin").read_bytes(), b"weights")
+        self.assertFalse((stage / "base.bin").samefile(self.out / "base.bin"))
+
+    def test_external_sidecar_assets(self):
+        stage = self.root / "stage"
+        stage.mkdir()
+        checkpoint = self.root / "weights.safetensors"
+        checkpoint.write_bytes(b"weights")
+        (self.out / "ngram.json").write_text(json.dumps({"shards": [{"file": str(checkpoint), "w": 2}]}))
+        (self.out / "overlays").mkdir()
+        sidecar = Path("overlays/old.manifest.json")
+        (self.out / sidecar).write_text(json.dumps({"files": ["../weights.safetensors"]}))
+        stage_base(self.out, stage, [])
+        shard = json.loads((stage / "ngram.json").read_text())["shards"][0]
+        self.assertEqual(shard["w"], 2)
+        validate_files([shard["file"]])
+        self.assertEqual(json.loads((stage / sidecar).read_text())["files"], [shard["file"]])
+        checkpoint.unlink()
+        self.assertEqual((stage / shard["file"]).read_bytes(), b"weights")
+
+    def test_qwen_layouts(self):
+        for role in ("dense", "expert"):
+            for bits in (4, 8):
+                for gs in (64, 128):
+                    self.assertEqual(layout("qwen", role, str(bits), str(gs), "test"), (bits, gs))
+        self.assertEqual(layout("qwen", "dense", 16, 32, "test"), (16, 32))
+        with self.assertRaisesRegex(SystemExit, "unsupported qwen expert"):
+            layout("qwen", "expert", 16, 32, "test")
+        with self.assertRaisesRegex(SystemExit, "L0.attn.o"):
+            validate_weights({"tensors": {"L0.attn.o": dict(kind="w", bits=4, gs=32)}})
+
+    def test_unsupported_overlay_layout(self):
+        for bits, gs in (("4", "32"), ("6", "128"), ("8", "bad")):
+            dest = self.root / "overlay"
+            result = subprocess.run([sys.executable, ROOT / "convert/overlay.py", self.root, self.out,
+                                     dest, "missing.pt", bits, gs, ".*"], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Supported: W4g64, W4g128, W8g64, W8g128", result.stderr)
+            self.assertFalse(dest.exists())
+
+    @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_unsupported_mtp_layout(self):
+        for bits, gs in (("4", "32"), ("6", "128"), ("16", "32")):
+            env = dict(os.environ, DANKATTN_MTP_EXPERT_BITS=bits, DANKATTN_EXPERT_GS=gs)
+            result = subprocess.run([sys.executable, ROOT / "convert/pack_mtp.py", self.root, self.out],
+                                    env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("MTP_EXPERT_BITS/EXPERT_GS", result.stderr)
+            self.assertIn("Supported: W4g64, W4g128, W8g64, W8g128", result.stderr)
+            self.assertEqual(self.snapshot(), {})
+
     @unittest.skipUnless(torch, "requires conversion dependencies")
     def test_overlay_cli(self):
         name = "L0.attn.o"
@@ -44,7 +109,7 @@ class PackConversion(unittest.TestCase):
         (self.out / "base.bin").write_bytes(b"base")
         dest = self.root / "overlay"
         cmd = [sys.executable, ROOT / "convert/overlay.py", self.root, self.out, dest,
-               self.root / "calib.pt", "4", "32"]
+               self.root / "calib.pt", "4", "64"]
         for bad in ("embed", "L0.unknown"):
             t = dict(file=0, off=0, bytes=4, N=32)
             self.manifest.write_text(json.dumps(dict(format="opus-pack-v0", files=["base.bin"], config={},
@@ -53,6 +118,11 @@ class PackConversion(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(bad, result.stderr)
             self.assertFalse(dest.exists())
+        assets = {"tokenizer.json": "{}", "chat_template.jinja": "template",
+                  "ngram.json": json.dumps({"shards": [{"file": "table.bin"}]}), "table.bin": "data",
+                  "dflash2_manifest.json": json.dumps({"files": ["draft.bin"]}), "draft.bin": "draft"}
+        for path, data in assets.items():
+            (self.out / path).write_text(data)
         before = self.manifest.read_bytes()
         result = subprocess.run([*cmd, name, "--sidecar", "test"], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -60,8 +130,44 @@ class PackConversion(unittest.TestCase):
         check(self.out, "overlays/test.manifest.json")
         self.assertEqual(self.manifest.read_bytes(), before)
         side = json.loads((self.out / "overlays/test.manifest.json").read_text())
+        man = json.loads((dest / "manifest.json").read_text())
+        for pack, doc in ((dest, man), (self.out, side)):
+            for shard in doc["files"]:
+                self.assertNotRegex(shard, r"[/\\]|\.\.")
+                self.assertTrue((pack / shard).is_file())
+        self.assertEqual(man["tensors"][name]["gs"], 64)
+        self.assertTrue((dest / "base.bin").samefile(self.out / "base.bin"))
+        for path, data in assets.items():
+            self.assertEqual((dest / path).read_text(), data)
         self.assertEqual(side["tensors"][name]["file"], 0)
         self.assertTrue((self.out / side["files"][0]).samefile(dest / "pack-ovl-00.bin"))
+
+        chained = self.root / "chained"
+        original = (dest / "pack-ovl-00.bin").read_bytes()
+        subprocess.run([*cmd[:3], dest, chained, cmd[5], "8", "128", name],
+                       check=True, capture_output=True)
+        check(chained)
+        self.assertEqual((dest / "pack-ovl-00.bin").read_bytes(), original)
+        self.assertTrue((chained / "pack-ovl-01.bin").is_file())
+
+        # A second conversion into the same directory must preserve the first sidecar.
+        from convert import overlay
+        args = [str(x) for x in [*cmd[2:6], "8", "128", name, "--sidecar", "second"]]
+        overlay.main(args.copy())
+        self.assertEqual((self.out / side["files"][0]).read_bytes(), original)
+        self.assertEqual((dest / "pack-ovl-00.bin").read_bytes(), original)
+        second = json.loads((self.out / "overlays/second.manifest.json").read_text())
+        self.assertNotEqual(side["files"], second["files"])
+        self.assertEqual(second["tensors"][name]["bits"], 8)
+
+        def snapshot():
+            return {p: p.read_bytes() for root in (self.out, dest) for p in root.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        for target in ("convert.overlay.write_overlay_manifest", "tools.pack_install.exchange"):
+            with patch(target, side_effect=OSError("publish failed")), self.assertRaisesRegex(OSError, "publish failed"):
+                overlay.main(args.copy())
+            self.assertEqual(snapshot(), before)
 
     def test_overlay_ownership(self):
         man = dict(files=["base.bin", "pack-mtp-00.bin", "pack-dh-00.bin"],
@@ -99,11 +205,12 @@ class PackConversion(unittest.TestCase):
 
     def test_concurrent_manifest_change(self):
         self.manifest.write_text(json.dumps(dict(format="opus-pack-v0")))
-        with self.assertRaisesRegex(RuntimeError, "Manifest changed"):
+        concurrent = json.dumps(dict(format="opus-pack-v0", generation=2)).encode()
+        with self.assertRaisesRegex(RuntimeError, "changed during conversion"):
             with conversion(self.out, lambda stage: None) as stage:
                 (stage / "manifest.json").write_bytes(b"staged")
-                self.manifest.write_bytes(b"concurrent")
-        self.assertEqual(self.manifest.read_bytes(), b"concurrent")
+                self.manifest.write_bytes(concurrent)
+        self.assertEqual(self.manifest.read_bytes(), concurrent)
 
     def qwen(self, script, keys, missing=None):
         tensors = {key: torch.randn((1, 32, 128) if ".experts." in key else (32, 128)) for key in keys}
@@ -181,6 +288,24 @@ class PackConversion(unittest.TestCase):
         self.assertIn("MTP.lm_head_sub", man["rel_mse"])
 
     @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_stripped_mx_half_loss(self):
+        import io
+        from nemochonk.convert import verify_pack as verify
+
+        source = SimpleNamespace(info={"weight": (None, None, [32, 32])})
+        scale = torch.full((32, 1), 2.0 ** -26)
+        ck = SimpleNamespace(get=lambda key, *_: scale if key == "qscale_weight" else torch.ones(32, 32))
+        ref = SimpleNamespace(mxfp8_weight=lambda x, s: x * s)
+        d = dict(bits=80, K=32, source="weight", experts=1, shape=[32, 32],
+                 off=0, aux_off=1024, soff=1056, sbytes=0)
+        raw = bytes([56]) * 1024 + bytes([101]) * 32
+        self.assertEqual(verify.check_tensor(io.BytesIO(raw), d, source, ref, ck), 1024)
+        d["sbytes"] = 64
+        self.assertEqual(verify.check_tensor(io.BytesIO(raw + bytes(64)), d, source, ref, ck), 1024)
+        with self.assertRaises(AssertionError):
+            verify.check_tensor(io.BytesIO(raw + bytes([1]) * 64), d, source, ref, ck)
+
+    @unittest.skipUnless(torch, "requires conversion dependencies")
     def test_nemochonk_rerun(self):
         from nemochonk.convert import pack_nemochonk as nc, pack_vision as vision
 
@@ -216,6 +341,27 @@ class PackConversion(unittest.TestCase):
             self.assertNotEqual(before["pack-00.bin"], (self.out / "pack-00.bin").read_bytes())
             self.assertEqual(m["overlays"]["vision"], "pack-vision-00.bin")
             self.assertEqual(before["pack-vision-00.bin"], (self.out / "pack-vision-00.bin").read_bytes())
+
+            shard = self.out / m["overlays"]["vision"]
+            with shard.open("r+b") as f:
+                f.seek(nc.HEADER.size)
+                f.write(b"X")
+            corrupted = self.snapshot()
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                nc.pack(source, self.out, 1, False)
+            self.assertEqual(self.snapshot(), corrupted)
+
+            # Replacing vision must also authenticate a retained MTP shard.
+            with patch.object(nc, "draft", return_value=[("mtp.w", "w", 32)]):
+                shard.write_bytes(before["pack-vision-00.bin"])
+                m = nc.pack(source, self.out, 1, True)
+            with (self.out / m["overlays"]["mtp"]).open("r+b") as f:
+                f.seek(nc.HEADER.size)
+                f.write(b"X")
+            corrupted = self.snapshot()
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                vision.pack_vision(source, self.out)
+            self.assertEqual(self.snapshot(), corrupted)
 
 
 if __name__ == "__main__":

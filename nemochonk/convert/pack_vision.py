@@ -34,10 +34,7 @@ def validate(stage):
     m = json.loads((stage / "manifest.json").read_text())
     if m["n_layers_packed"]:
         base.check_pack(stage)
-    else:
-        name = m["overlays"]["vision"]
-        if base.sha256(stage / name) != m["provenance"]["pack_sha256"][name]:
-            raise ValueError("vision shard SHA-256 mismatch")
+    base.validate_overlays(stage, m)
 
 
 def write_vision(source, out, stage, manifest):
