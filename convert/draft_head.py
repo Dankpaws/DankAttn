@@ -51,7 +51,7 @@ class App(Writer):
             self.cur.close()
         name = f"pack-dh-{len(self.files):02d}.bin"
         self.files.append(name)
-        self.cur = open(os.path.join(self.out, name), "wb")
+        self.cur = open(os.path.join(self.out, name), "xb")
         self.size = 0
 
 
@@ -61,5 +61,5 @@ with conversion(out, check) as stage:
         r = W.linear("MTP.lm_head_sub", w, 4, 128)
         W.raw("MTP.lm_head_sub_ids", np.array(ids, dtype=np.uint32), dtype="u32")
     replace_overlay(man, "pack-dh-", W, {"MTP.lm_head_sub": r})
-    (stage / "manifest.json").write_text(json.dumps(man, indent=1))
+    (stage / "manifest.json").write_text(json.dumps(man, indent=1, allow_nan=False))
 print("draft head:", K, "tokens,", W.files, f"rel {r:.2e}")

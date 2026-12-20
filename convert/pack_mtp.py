@@ -30,7 +30,7 @@ class Appender(Writer):
             self.cur.close()
         name = f"pack-mtp-{len(self.files):02d}.bin"
         self.files.append(name)
-        self.cur = open(os.path.join(self.out, name), "wb")
+        self.cur = open(os.path.join(self.out, name), "xb")
         self.size = 0
 
 
@@ -97,5 +97,5 @@ with conversion(out, check) as stage:
     validate_files(man["files"])
     man["mtp"] = True
     with (stage / "manifest.json").open("w") as f:
-        json.dump(man, f, indent=1)
+        json.dump(man, f, indent=1, allow_nan=False)
 print("mtp appended:", W.files, {k: f"{v:.2e}" for k, v in rel.items()})

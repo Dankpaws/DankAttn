@@ -105,22 +105,23 @@ class PackConversion(unittest.TestCase):
         save_file({weight: torch.ones(32, 128)}, self.root / "weights.safetensors")
         (self.root / "model.safetensors.index.json").write_text(json.dumps(
             {"weight_map": {weight: "weights.safetensors"}}))
-        torch.save({"s": {}}, self.root / "calib.pt")
+        torch.save({"s": {name: torch.ones(128)}, "n": {name: 1}}, self.root / "calib.pt")
         (self.out / "base.bin").write_bytes(b"base")
         dest = self.root / "overlay"
         cmd = [sys.executable, ROOT / "convert/overlay.py", self.root, self.out, dest,
                self.root / "calib.pt", "4", "64"]
         for bad in ("embed", "L0.unknown"):
-            t = dict(file=0, off=0, bytes=4, N=32)
-            self.manifest.write_text(json.dumps(dict(format="opus-pack-v0", files=["base.bin"], config={},
+            t = dict(file=0, off=0, bytes=4, N=32, K=128)
+            self.manifest.write_text(json.dumps(dict(format="opus-pack-v0", files=["base.bin"], config=dict(hidden_size=32, vocab_size=32),
                 tensors={name: t, bad: t}, rel_mse={}, precision="base")))
             result = subprocess.run([*cmd, ".*"], text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(bad, result.stderr)
             self.assertFalse(dest.exists())
         assets = {"tokenizer.json": "{}", "chat_template.jinja": "template",
-                  "ngram.json": json.dumps({"shards": [{"file": "table.bin"}]}), "table.bin": "data",
-                  "dflash2_manifest.json": json.dumps({"files": ["draft.bin"]}), "draft.bin": "draft"}
+                  "ngram.json": json.dumps(dict(bits=16, dim=2, group=2, shards=[dict(file="table.bin", rows=1, w=0)])), "table.bin": "data",
+                  "dflash2_manifest.json": json.dumps(dict(files=["draft.bin"], vocab_valid=32,
+                      dflash2_config=dict(hidden_size=32), tensors={"draft": dict(file=0, off=0, bytes=5)})), "draft.bin": "draft"}
         for path, data in assets.items():
             (self.out / path).write_text(data)
         before = self.manifest.read_bytes()
@@ -149,13 +150,14 @@ class PackConversion(unittest.TestCase):
         check(chained)
         self.assertEqual((dest / "pack-ovl-00.bin").read_bytes(), original)
         self.assertTrue((chained / "pack-ovl-01.bin").is_file())
+        self.assertFalse((chained / "pack-ovl-00.bin").exists())
 
         # A second conversion into the same directory must preserve the first sidecar.
         from convert import overlay
         args = [str(x) for x in [*cmd[2:6], "8", "128", name, "--sidecar", "second"]]
         overlay.main(args.copy())
         self.assertEqual((self.out / side["files"][0]).read_bytes(), original)
-        self.assertEqual((dest / "pack-ovl-00.bin").read_bytes(), original)
+        self.assertNotEqual((dest / "pack-ovl-00.bin").read_bytes(), original)
         second = json.loads((self.out / "overlays/second.manifest.json").read_text())
         self.assertNotEqual(side["files"], second["files"])
         self.assertEqual(second["tensors"][name]["bits"], 8)
@@ -168,6 +170,166 @@ class PackConversion(unittest.TestCase):
             with patch(target, side_effect=OSError("publish failed")), self.assertRaisesRegex(OSError, "publish failed"):
                 overlay.main(args.copy())
             self.assertEqual(snapshot(), before)
+
+        # Fail the second exchange after standalone publication.
+        from tools.pack_install import exchange
+
+        def fail_base(stage, dest):
+            if dest == self.out:
+                raise OSError("sidecar exchange")
+            exchange(stage, dest)
+
+        with patch("tools.pack_install.exchange", side_effect=fail_base), self.assertRaisesRegex(OSError, "sidecar exchange"):
+            overlay.main(args.copy())
+        self.assertEqual(snapshot(), before)
+
+        (self.out / "dflash2_manifest.json").unlink()
+        (self.out / "draft.bin").unlink()
+        overlay.main(args.copy())
+        self.assertFalse((dest / "draft.bin").exists())
+        self.assertFalse((dest / "dflash2_manifest.json").exists())
+        self.assertFalse((self.out / second["files"][0]).exists())
+
+    def test_overlay_shapes(self):
+        from convert.overlay import validate_shapes
+        rows = dict(qg=[0, 64], k=[64, 80], v=[80, 96], idx=[96, 112])
+        t = dict(K=128, N=128, rows=rows)
+        for sizes in ([64, 16, 16, 16], [63, 17, 16, 16], [64, 16, 16, 15]):
+            shapes = [[n, 128] for n in sizes]
+            if sizes[0] == 64 and sizes[-1] == 16:
+                validate_shapes("L1.attn.in", t, shapes, {})
+            else:
+                with self.assertRaisesRegex(ValueError, "boundaries"):
+                    validate_shapes("L1.attn.in", t, shapes, {})
+        for shape in ([96, 128], [160, 128], [128, 64]):
+            with self.assertRaises(ValueError):
+                validate_shapes("L1.attn.o", t, [shape], {})
+
+    @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_trunk_replacement(self):
+        from convert import pack, overlay
+        from tools.check_pack import check_launch
+        cfg = dict(hidden_size=128, hc_count=1, hc_lowrank=128, vocab_size=32,
+                   num_hidden_layers=1, hidden_act="silu", layer_types=["full_attention"],
+                   num_attention_heads=1, num_key_value_heads=1, head_dim=128,
+                   indexer_head_dim=32, indexer_n_heads=1)
+        (self.root / "config.json").write_text(json.dumps({"text_config": cfg}))
+        pre = "model.language_model."
+        mixer = pre + "hyper_connection_mixer."
+        weights = {pre + "embed_tokens.weight": torch.ones(32, 128),
+                   mixer + "input_mix_weight_down.weight": torch.ones(128, 128),
+                   mixer + "input_mix_weight_up.weight": torch.ones(128, 128),
+                   mixer + "hc_norm.weight": torch.ones(128),
+                   "lm_head.weight": torch.ones(32, 128),
+                   pre + "layers.0.self_attn.o_proj.weight": torch.ones(128, 128)}
+        layer = pre + "layers.0."
+        for role in ("attn", "mlp"):
+            for k, w in list(weights.items()):
+                if k.startswith(mixer):
+                    weights[layer + role + "_hyper_connection." + k[len(mixer):]] = w.clone()
+        for key, rows in (("q_proj", 256), ("k_proj", 128), ("v_proj", 128), ("indexer.index_qk_proj", 64)):
+            weights[layer + "self_attn." + key + ".weight"] = torch.ones(rows, 128)
+        for key in ("q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"):
+            weights[layer + "self_attn." + key + ".weight"] = torch.ones(128)
+        for key in ("gate", "up", "down"):
+            weights[layer + "mlp." + key + "_proj.weight"] = torch.ones(128, 128)
+        index = self.root / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {k: "w.safetensors" for k in weights}}))
+        save_file(weights, self.root / "w.safetensors")
+        for key, value in (("DENSE_BITS", "6"), ("EXPERT_BITS", "6"), ("DENSE_GS", "32"),
+                           ("EXPERT_GS", "32"), ("EXPERT_W8", "2gu"), ("LMHEAD_BITS", "6"),
+                           ("FFN_BITS", "6"), ("DENSE_BITS_MAP", "attn.in=6")):
+            with self.subTest(key=key), patch.dict(os.environ, {"DANKATTN_" + key: value}), \
+                    patch.object(pack.Writer, "_open") as opened, self.assertRaises((SystemExit, ValueError)):
+                pack.main(self.root, self.out)
+            opened.assert_not_called()
+        pack.main(self.root, self.out)
+        compat = self.root / "tokenizer-compat"
+        compat.mkdir()
+        (compat / "tokenizer.json").write_text("{}")
+        (self.root / "chat_template.jinja").write_text("template")
+        subprocess.run([sys.executable, "-P", ROOT / "convert/pack.py", self.root, self.out, "--finalize"],
+                       check=True, capture_output=True)
+        check_launch(self.out, "qwen")
+        name = "L0.attn.o"
+        calib = self.root / "stats.pt"
+        torch.save(dict(s={name: torch.ones(128)}, n={name: 1}), calib)
+        dest = self.root / "overlay"
+        overlay.main([self.root, self.out, dest, calib, "4", "64", name])
+        shard = dest / "pack-00.bin"
+        self.assertTrue(shard.samefile(self.out / shard.name))
+        before = self.snapshot()
+        weights["lm_head.weight"].fill_(float("inf"))
+        save_file(weights, self.root / "w.safetensors")
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            pack.main(self.root, self.out)
+        self.assertEqual(self.snapshot(), before)
+        weights["lm_head.weight"].fill_(2.)
+        save_file(weights, self.root / "w.safetensors")
+        pack.main(self.root, self.out)
+        self.assertNotEqual((self.out / shard.name).read_bytes(), before[shard.name])
+        self.assertEqual(shard.read_bytes(), before[shard.name])
+        self.assertFalse((self.out / "tokenizer.json").exists())
+
+    @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_precision_and_calibration(self):
+        from convert import pack
+        for bad in (float("inf"), float("nan"), 524288.):
+            with self.assertRaises(ValueError):
+                pack.tquant(torch.full((1, 64), bad), 4, 64)
+            with self.assertRaises(ValueError):
+                pack.Writer(self.out).linear("w", torch.full((32, 64), bad), 16, 32)
+        self.assertEqual(self.snapshot(), {})
+        q, s = pack.tquant(torch.full((1, 64), 3.515625 * 2**-24), 4, 64)
+        self.assertEqual(s.item(), 2**-24)
+        self.assertTrue((q == 4).all())
+        path = self.root / "calib.pt"
+        for moments, counts in (({}, {}), ({"w": torch.ones(64)}, {"x": 1}),
+                                ({"w": torch.ones(64)}, {"w": 0}),
+                                ({"w": torch.tensor([float("nan")])}, {"w": 1}),
+                                ({"w": torch.ones(2, 64)}, {"w": torch.tensor([1, -1])})):
+            torch.save(dict(s=moments, n=counts), path)
+            with self.assertRaises(ValueError):
+                pack.load_calibration(path)
+        torch.save(dict(s={"w": torch.ones(64)}, n={"w": 1}), path)
+        stats = pack.load_calibration(path)
+        with self.assertRaisesRegex(ValueError, "dimensions"):
+            pack.importance("w", 128, stats=stats)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            pack.importance("other", 64, stats=stats)
+        self.assertIsNone(pack.importance("other", 64, stats=pack.load_calibration(path, True)))
+
+    @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_selector_preflight(self):
+        from convert.pack_dflash2 import write_overlay
+        from convert.pack import Writer
+        args = SimpleNamespace(src=self.root, with_selector=True)
+        for rank, topk, rows, channels, width in ((128, 16, 32, 256, 128), (256, 8, 32, 256, 128),
+                                                 (256, 16, 31, 256, 128), (256, 16, 32, 255, 128),
+                                                 (256, 16, 32, 256, 64)):
+            save_file({"candidate_selector.hidden_projection.weight": torch.ones(256, width),
+                       "candidate_selector.predecessor_codebook": torch.ones(rows, channels),
+                       "candidate_selector.successor_codebook": torch.ones(32, 256)}, self.root / "model.safetensors")
+            with self.assertRaisesRegex(ValueError, "selector"):
+                write_overlay(args, {"hidden_size": 128}, dict(selector_rank=rank, selector_top_k=topk),
+                              32, Writer(self.out))
+        self.assertEqual(self.snapshot(), {})
+
+    def test_base_changed_during_overlay(self):
+        from convert.overlay import replacement
+        from tools.pack_install import guard
+        self.manifest.write_text(json.dumps(dict(format="opus-pack-v0", files=["a"],
+                                               tensors={"w": dict(file=0, off=0, bytes=1)})))
+        (self.out / "a").write_bytes(b"a")
+        dest = self.root / "dest"
+        with self.assertRaisesRegex(RuntimeError, "Base changed"):
+            with replacement(dest, self.out, guard(self.out), True) as (stage, _):
+                (stage / "manifest.json").write_bytes(self.manifest.read_bytes())
+                (stage / "a").write_bytes(b"a")
+                with conversion(self.out, check) as concurrent:
+                    (concurrent / "a").write_bytes(b"b")
+        self.assertFalse(dest.exists())
+        self.assertEqual((self.out / "a").read_bytes(), b"b")
 
     def test_overlay_ownership(self):
         man = dict(files=["base.bin", "pack-mtp-00.bin", "pack-dh-00.bin"],
@@ -300,10 +462,42 @@ class PackConversion(unittest.TestCase):
                  off=0, aux_off=1024, soff=1056, sbytes=0)
         raw = bytes([56]) * 1024 + bytes([101]) * 32
         self.assertEqual(verify.check_tensor(io.BytesIO(raw), d, source, ref, ck), 1024)
+        scale.fill_(2.0 ** 16)
+        overflow = bytes([56]) * 1024 + bytes([143]) * 32
+        self.assertEqual(verify.check_tensor(io.BytesIO(overflow), d, source, ref, ck), 1024)
+        scale.fill_(2.0 ** -26)
         d["sbytes"] = 64
         self.assertEqual(verify.check_tensor(io.BytesIO(raw + bytes(64)), d, source, ref, ck), 1024)
         with self.assertRaises(AssertionError):
             verify.check_tensor(io.BytesIO(raw + bytes([1]) * 64), d, source, ref, ck)
+
+    @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_stats_only(self):
+        from qwen4.ref import golden
+        stats = golden.Stats()
+        cfg = SimpleNamespace(rotary_dim=2, rope_theta=10000, hc_count=1, num_hidden_layers=0)
+        with patch.object(golden, "STATS", stats), patch.object(golden, "Cfg", return_value=cfg), \
+                patch.object(golden, "Weights") as weights, patch.object(golden, "gated_residual", return_value=torch.ones(2, 32)):
+            model = weights.return_value
+            model._h.return_value.get_slice.return_value = torch.ones(2, 32)
+            model.get.return_value = torch.ones(64, 32)
+            ids = torch.tensor([0, 1])
+            self.assertIsNone(golden.forward(self.root, ids, stats_only=True))
+            model.get.assert_not_called()
+            self.assertEqual(stats.n["lm_head"], 2)
+            self.assertEqual(golden.forward(self.root, ids).shape, (2, 64))
+
+    @unittest.skipUnless(torch, "requires conversion dependencies")
+    def test_projector_compatibility(self):
+        from nemochonk.convert.pack_nemochonk import validate_projector
+        tensors = [dict(name=name, bits=16, shape=shape) for name, shape in (
+            ("vit.merging_layer", [2048, 8192]), ("vit.w_in", [3072, 2048]),
+            ("vit.w_out", [3072, 3072]), ("embed.weight", [32, 3072]))]
+        m = dict(n_layers_packed=1, tensors=tensors)
+        validate_projector(m)
+        tensors[2]["shape"][0] = 2048
+        with self.assertRaisesRegex(ValueError, "projector"):
+            validate_projector(m)
 
     @unittest.skipUnless(torch, "requires conversion dependencies")
     def test_nemochonk_rerun(self):
@@ -322,16 +516,27 @@ class PackConversion(unittest.TestCase):
         source.root = self.root
         for name in (nc.INDEX, "params.json", "tekken.json"):
             (self.root / name).write_text("{}")
-        with patch.object(nc, "trunk", return_value=[("w", "w", 32)]), \
+        with patch.object(nc, "validate_projector"), patch.object(nc, "trunk", return_value=[("w", "w", 32)]), \
                 patch.object(vision, "vision", return_value=[("vit.w", "w", 32)]):
             nc.pack(source, self.out, 1, False)
             vision.pack_vision(source, self.out)
+            m = json.loads(self.manifest.read_text())
+            m["provenance"]["vision_source_sha256"] = {"stale": True}
+            self.manifest.write_text(json.dumps(m))
+            vision.pack_vision(source, self.out, m)
+            self.assertEqual(m["provenance"]["vision_source_sha256"], m["provenance"]["source_sha256"])
+            self.assertEqual(json.loads(self.manifest.read_text()), m)
             before = self.snapshot()
             source.value = 2.0
             (self.root / "params.json").write_text('{"changed":true}')
             with self.assertRaisesRegex(KeyError, "mtp_norm_e"):
                 nc.pack(source, self.out, 1, True)
             self.assertEqual(self.snapshot(), before)
+            with self.assertRaisesRegex(ValueError, "different checkpoint"):
+                nc.pack(source, self.out, 1, False)
+            with self.assertRaisesRegex(ValueError, "checkpoint differs"):
+                vision.pack_vision(source, self.out)
+            (self.root / "params.json").write_text("{}")
             with patch.object(nc, "save", side_effect=OSError("disk full")):
                 with self.assertRaisesRegex(OSError, "disk full"):
                     vision.pack_vision(source, self.out)

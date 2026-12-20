@@ -113,9 +113,27 @@ importance file for clip search; `DANKATTN_EXPERT_BITS=8` gives the W8 experts):
 DANKATTN_EXPERT_GS=64 python3 -P convert/pack.py <ckpt> <pack> [importance.pt]   # trunk
 DANKATTN_EXPERT_GS=64 python3 -P convert/pack_mtp.py <ckpt> <pack>               # native MTP head
 python3 -P tools/ngram_pack.py <ckpt> <pack>                                 # SSD PLE n-gram table
+python3 -P convert/pack.py <ckpt> <pack> --finalize                         # install chat assets and validate launch
 python3 -P convert/draft_head.py <ckpt> <pack> 32768 <corpus files...>       # restricted draft vocabulary head
 python3 -P convert/pack_dflash2.py <Qwen4-35B-A3B-Dflash2> <pack> --with-selector   # DFlash2 overlay
+python3 -P tools/check_pack.py <pack> qwen
 ```
+
+Trunk conversion replaces the entire destination atomically. Rebuild any sidecars and runtime assets after
+repacking. To keep a serving pack available throughout the sequence, use a new directory. Finalization prefers
+`tokenizer-compat/tokenizer.json` and `tokenizer-compat/chat_template.jinja`, falling back to each corresponding
+file at the checkpoint root. Use the same checkpoint as the trunk. Run finalization after installing any required
+PLE table and before building the draft vocabulary.
+
+When given a calibration file, the trunk and overlay converters require statistics for every selected quantized
+tensor. Use `--allow-missing-stats` to permit unweighted fallback for missing keys. Invalid counts, dimensions,
+or moments still fail conversion. Omit the optional trunk calibration argument for an uncalibrated pack.
+
+`convert/overlay.py` builds the standalone output from the selected base and replaces any previous output.
+With `--sidecar NAME` it publishes the standalone output first and then exchanges the base directory to install
+the sidecar. Each exchange is atomic. If interrupted between exchanges, rerun the same command to complete
+the sidecar update. A concurrent pack replacement causes conversion to abort. Retry against the new base after
+checking that the checkpoint still matches.
 
 `ngram_pack.py` writes the table as one file per shard (`ngram-000.bin` ...): macOS serializes page faults per file,
 and a cold prefill faults rows all over the table, so a single 12.8 GB file makes those faults queue in the kernel.
@@ -123,6 +141,16 @@ and a cold prefill faults rows all over the table, so a single 12.8 GB file make
 go). Table fetch settings: `DANKATTN_NG_THREADS` (cold prefill fetch threads; default 8 per table file),
 `DANKATTN_NG_MADV=0` (no `MADV_RANDOM`), `DANKATTN_NG_WILLNEED=0|1|2` (prefetch advice off / adaptive / always;
 default adaptive for decode-sized fetches only), `DANKATTN_NG_CACHE_MB` (RAM row cache, default 128).
+
+### NemoChonk
+
+`nemochonk/convert/strip_mx_fp16_scales.py SRC DST` requires an unused destination and recorded SHA-256
+hashes for every source shard, `params.json` and `tekken.json`. Rebuild from a trusted checkpoint if those
+hashes are missing. The stripper preserves overlay shards and removes only redundant trunk scale slabs.
+
+Vision retention and replacement require matching checkpoint hashes by default. For intentional reuse from a
+different checkpoint, pass `--allow-cross-checkpoint-vision` to `pack_nemochonk.py` or `pack_vision.py`.
+The projector and text dimensions must still match the engine.
 
 ### Hy4-flash
 

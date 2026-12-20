@@ -13,6 +13,10 @@ the engine issues one matmul per input. Precision plan v0 (pinned in the manifes
   small vectors       f32
 The PLE n-gram table is not packed here (v0 reads it from SSD; see manifest "ngram").
 """
+import argparse
+from contextlib import closing
+from pathlib import Path
+import shutil
 import json, math, os, re, sys, time
 import numpy as np
 import torch
@@ -21,6 +25,9 @@ from safetensors import safe_open
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from convert.layout import pack_codes, pack_scales
+from convert.overlay import layout as supported_layout, replacement
+from tools.check_pack import check_launch
+from tools.pack_install import conversion
 
 
 def _env(k, d=None):
@@ -37,25 +44,69 @@ CLIPS_V1_W8 = (1.0, 0.975, 0.95)
 IMP = None  # importance stats: {key: (sum x^2, count)} from ref/calibrate.py
 
 
-def importance(key, K, experts=1):
-    """Per-input-channel weights E[x^2] for a tensor (experts: [E, K]); None if unknown."""
-    if IMP is None or key not in IMP["s"]:
+def load_calibration(path, allow_missing=False):
+    if path is None:
         return None
-    s, n = IMP["s"][key], IMP["n"][key]
-    if experts > 1:
-        n = n.clamp_min(1).double()[:, None]
-        m = (s / n).float()
+    data = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), dict) for k in ("s", "n")):
+        raise ValueError("expected calibration dictionaries s and n")
+    if not data["s"] or data["s"].keys() != data["n"].keys():
+        raise ValueError("empty or mismatched calibration keys")
+    for key, s in data["s"].items():
+        n = data["n"][key]
+        if (not isinstance(key, str) or not key or not isinstance(s, torch.Tensor)
+                or not s.is_floating_point() or s.ndim not in (1, 2) or not s.numel()
+                or not torch.isfinite(s).all() or (s < 0).any()):
+            raise ValueError(f"{key}: invalid calibration moments")
+        if s.ndim == 1:
+            valid = type(n) is int and 0 < n <= 2**63 - 1
+        else:
+            valid = (isinstance(n, torch.Tensor) and n.shape == s.shape[:1]
+                     and n.dtype in (torch.int32, torch.int64) and (n >= 0).all()
+                     and (n > 0).any() and not s[n == 0].any())
+        if not valid:
+            raise ValueError(f"{key}: invalid calibration counts")
+    return dict(s=data["s"], n=data["n"], allow_missing=allow_missing, used=set(), missing=set())
+
+
+def importance(key, K, experts=None, stats=None):
+    if stats is None:
+        # Legacy Hy4 callers supply a partial global dictionary. Qwen passes
+        # only validated, writer-local calibration data.
+        if IMP is None or key not in IMP["s"]:
+            return None
+        stats = IMP
+    if key not in stats["s"]:
+        if not stats.get("allow_missing", False):
+            raise ValueError(f"{key}: missing calibration statistics (use --allow-missing-stats to skip)")
+        if "missing" in stats:
+            stats["missing"].add(key)
+            print(f"warning: uncalibrated {key}", file=sys.stderr)
+        return None
+    s, n = stats["s"][key], stats["n"][key]
+    per_expert = experts is not None and (experts > 1 or "used" in stats)
+    if s.shape != ((experts, K) if per_expert else (K,)):
+        raise ValueError(f"{key}: incompatible calibration dimensions {tuple(s.shape)}")
+    if "used" in stats:
+        stats["used"].add(key)
+    if per_expert:
+        m = (s / n.clamp_min(1).double()[:, None]).float()
         # experts with no calibration rows fall back to the layer's mean importance
-        empty = (IMP["n"][key] == 0)
-        layer = (s.sum(0) / IMP["n"][key].sum().clamp_min(1)).float()
+        empty = n == 0
+        layer = (s.sum(0) / n.double().sum().clamp_min(1)).float()
         if empty.any():
             m[empty] = layer
         # few calibration rows per expert: blend with the layer-wide moments by row count
-        wgt = (IMP["n"][key].float() / (IMP["n"][key].float() + 32.0))[:, None]
+        wgt = (n.float() / (n.float() + 32.0))[:, None]
         m = wgt * m + (1 - wgt) * layer[None, :]
     else:
         m = (s / max(int(n), 1)).float()
-    m = m / m.mean(-1, keepdim=True).clamp_min(1e-30)
+    mean = m.mean(-1, keepdim=True)
+    if not torch.isfinite(mean).all():
+        raise ValueError(f"{key}: calibration mean overflow")
+    m = m / mean.clamp_min(1e-30)
+    if not torch.isfinite(m).all():
+        raise ValueError(f"{key}: non-finite calibration weights")
     return m + 1e-3  # keep every channel slightly weighted
 
 
@@ -87,31 +138,40 @@ def tquant(w, bits, gs, clip=True, imp=None):
     qmax, qmin = (7, -8) if bits == 4 else ((31, -32) if bits == 6 else (127, -128))
     g = w.reshape(N, K // gs, gs)
     amax = g.abs().amax(-1).clamp_min(1e-12)
-    best = amax / qmax
+
+    def stored(scale):
+        result = scale.clamp_min(2**-24).half().float()
+        if not torch.isfinite(result).all():
+            raise ValueError("non-finite weight or FP16 scale overflow")
+        return result
+
+    best = stored(amax / qmax)
     wi = None
     if imp is not None:
         wi = (imp if imp.dim() == 2 else imp[None, :].expand(N, K)).reshape(N, K // gs, gs)
     if clip:
         berr = None
-        clips = (CLIPS_V1 if bits == 4 else CLIPS_V1_W8) if IMP is not None else (CLIPS_V0 if bits == 4 else (1.0,))
+        clips = (CLIPS_V1 if bits == 4 else CLIPS_V1_W8) if imp is not None else (CLIPS_V0 if bits == 4 else (1.0,))
         for r in clips:
-            s = (amax * r / qmax).half().float()
+            s = best if r == 1 else stored(amax * r / qmax)
             q = torch.clamp(torch.round(g / s[..., None]), qmin, qmax)
             d2 = (q * s[..., None] - g) ** 2
             err = (d2 * wi).sum(-1) if wi is not None else d2.sum(-1)
+            if not torch.isfinite(err).all():
+                raise ValueError("non-finite quantization error")
             if berr is None:
                 berr, best = err, s
             else:
                 m = err < berr
                 berr = torch.where(m, err, berr)
                 best = torch.where(m, s, best)
-    s16 = best.half().float().clamp_min(6e-8)
-    q = torch.clamp(torch.round(g / s16[..., None]), qmin, qmax).to(torch.int8)
-    return q.reshape(N, K), s16
+    q = torch.clamp(torch.round(g / best[..., None]), qmin, qmax).to(torch.int8)
+    return q.reshape(N, K), best
 
 
 class Writer:
-    def __init__(self, out, max_file=8 << 30):
+    def __init__(self, out, max_file=8 << 30, stats=None):
+        self.stats = stats
         self.out, self.max_file = out, max_file
         self.files, self.cur, self.size = [], None, 0
         self.tensors = {}
@@ -122,7 +182,7 @@ class Writer:
             self.cur.close()
         name = f"pack-{len(self.files):02d}.bin"
         self.files.append(name)
-        self.cur = open(os.path.join(self.out, name), "wb")
+        self.cur = open(os.path.join(self.out, name), "xb")
         self.size = 0
 
     def put(self, data: bytes):
@@ -139,6 +199,13 @@ class Writer:
 
     def raw(self, name, arr, dtype="f32"):
         a = np.ascontiguousarray(arr.astype(np.float32) if dtype == "f32" else arr)
+        if dtype == "bf16":
+            words = a.view(np.uint16).reshape(-1)
+            for start in range(0, words.size, 1 << 20):
+                if ((words[start:start + (1 << 20)] & 0x7f80) == 0x7f80).any():
+                    raise ValueError(f"{name}: non-finite BF16 weight")
+        elif not np.isfinite(a).all():
+            raise ValueError(f"{name}: non-finite raw weight")
         f, o = self.put(a.tobytes())
         self.tensors[name] = dict(kind="raw", dtype=dtype, shape=list(a.shape), file=f, off=o, bytes=a.nbytes)
 
@@ -151,14 +218,17 @@ class Writer:
             w = torch.cat([w, torch.zeros(n_pad - N, K)], 0)
             N = n_pad
         if bits == 16:
-            codes = pack_codes(w.half().numpy(), 16)
+            half = w.half()
+            if not torch.isfinite(half).all():
+                raise ValueError(f"{name}: non-finite FP16 weight")
+            codes = pack_codes(half.numpy(), 16)
             fc, oc = self.put(codes.tobytes())
             self.tensors[name] = dict(kind="w", N=N, K=K, bits=16, gs=32, experts=experts,
                                       file=fc, off=oc, bytes=codes.nbytes, sfile=fc, soff=0, sbytes=0,
                                       rows=rows or {})
-            err = w.half().float() - w
+            err = half.float() - w
             return float(err.pow(2).sum() / w.pow(2).sum().clamp_min(1e-30))
-        q, s = tquant(w, bits, gs, imp=importance(imp_key or name, K))
+        q, s = tquant(w, bits, gs, imp=importance(imp_key or name, K, stats=self.stats))
         codes = pack_codes(q.numpy(), bits)
         sc = pack_scales(s.numpy())
         fc, oc = self.put(codes.tobytes())
@@ -178,7 +248,7 @@ class Writer:
         if self.cur is None or self.size + E * cb + PAGE > self.max_file:
             self._open()
         scs, num, den, first = [], 0.0, 0.0, None
-        imp_all = importance(imp_key or name, K, experts=E)
+        imp_all = importance(imp_key or name, K, experts=E, stats=self.stats)
         for e0 in range(0, E, chunk):
             w = w3[e0:e0 + chunk].float().reshape(-1, K)
             imp = None
@@ -200,6 +270,9 @@ class Writer:
     def close(self):
         if self.cur:
             self.cur.close()
+        if self.stats is not None:
+            used, missing = len(self.stats["used"]), len(self.stats["missing"])
+            print(f"calibration coverage: {used}/{used + missing} quantized tensors", flush=True)
 
 
 def guess_repo(src):
@@ -214,10 +287,31 @@ def guess_rev(src):
     return m.group(1) if m else "unknown"
 
 
-def main(src, out):
+def finalize(src, out):
+    """Install assets from the same checkpoint, after optional PLE conversion."""
+    src = Path(src)
+    with conversion(out, lambda stage: check_launch(stage, "qwen")) as stage:
+        manifest = json.loads((Path(out) / "manifest.json").read_text())
+        config = json.loads((src / "config.json").read_text())["text_config"]
+        if any(manifest["config"].get(k) != config.get(k) for k in ("vocab_size", "hidden_size", "num_hidden_layers")):
+            raise ValueError("asset checkpoint does not match trunk configuration")
+        for name in ("tokenizer.json", "chat_template.jinja"):
+            asset = src / "tokenizer-compat" / name
+            shutil.copyfile(asset if asset.is_file() else src / name, stage / name)
+
+
+def main(src, out, calibration=None, allow_missing=False):
+    stats = load_calibration(calibration, allow_missing)
     t0 = time.time()
-    idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
-    cfg = json.load(open(os.path.join(src, "config.json")))
+    with replacement(out) as (stage, _), closing(Writer(stage, stats=stats)) as writer:
+        write_trunk(src, stage, writer)
+    print("done", time.time() - t0, "s")
+
+
+def write_trunk(src, out, W):
+    t0 = time.time()
+    idx = json.loads((Path(src) / "model.safetensors.index.json").read_text())["weight_map"]
+    cfg = json.loads((Path(src) / "config.json").read_text())
     tc = cfg["text_config"]
     handles = {}
 
@@ -227,7 +321,6 @@ def main(src, out):
             handles[f] = safe_open(os.path.join(src, f), framework="pt")
         return handles[f].get_tensor(name).to(dtype)
 
-    W = Writer(out)
     rel = {}
     H, HC, R = tc["hidden_size"], tc["hc_count"], tc["hc_lowrank"]
     pre = "model.language_model."
@@ -244,10 +337,25 @@ def main(src, out):
     bmap = {}
     for item in filter(None, (x.strip() for x in _env("DENSE_BITS_MAP", "").split(","))):
         g, _, b = item.partition("=")
-        assert g in groups and b in ("8", "16"), f"DENSE_BITS_MAP: bad entry {item!r} (groups {groups}, bits 8 or 16)"
+        if g not in groups or b not in ("8", "16"):
+            raise ValueError(f"DENSE_BITS_MAP: bad entry {item!r}")
         bmap[g] = int(b)
     gb = lambda g: bmap.get(g, dbits)
-    any16 = any(gb(g) == 16 for g in groups) or int(_env("LMHEAD_BITS", str(gb("lm_head")))) == 16
+    lm_bits = int(_env("LMHEAD_BITS", str(gb("lm_head"))))
+    # Writer.linear canonicalizes native half to gs=32. DENSE_GS itself
+    # always denotes the group size for quantized projections.
+    supported_layout("qwen", "dense", 8, dgs, "DENSE_GS")
+    settings = [("DENSE_BITS", dbits, dgs), ("FFN_BITS", ffn_bits, 128), ("LMHEAD_BITS", lm_bits, 128)]
+    settings.extend((g, gb(g), 64 if g == "hc.up" else dgs) for g in groups if g != "lm_head")
+    for group, bits, gs in settings:
+        supported_layout("qwen", "dense", bits, 32 if bits == 16 else gs, group)
+    eb, egs = supported_layout("qwen", "expert", _env("EXPERT_BITS", "4"), _env("EXPERT_GS", "128"),
+                               "EXPERT_BITS/EXPERT_GS")
+    w8 = {x.strip() for x in _env("EXPERT_W8", "").split(",") if x.strip()}
+    valid = {f"{i}{suffix}" for i in range(tc["num_hidden_layers"]) for suffix in ("", "gu", "dn")}
+    if w8 - valid or (dense and w8):
+        raise ValueError(f"invalid EXPERT_W8 layers: {sorted(w8)}")
+    any16 = any(gb(g) == 16 for g in groups) or lm_bits == 16 or (dense and ffn_bits == 16)
     act_dtype = _env("ACT_DTYPE", "fp16" if any16 else "bf16")
     # GDN output gate: transformers uses output_gate_type, else hidden_act. Written out so the
     # engine reads one key (Flash-Next sets sigmoid; Qwen4 configs may leave it unset = silu).
@@ -264,14 +372,6 @@ def main(src, out):
         rel[dst + ".dn"] = W.linear(dst + ".dn", dn, gb("hc.dn"), dgs, n_pad=32 * math.ceil(dn.shape[0] / 32), rows=rows)
         rel[dst + ".up"] = W.linear(dst + ".up", T(p + "input_mix_weight_up.weight")[hc_up_rows(H, HC)], gb("hc.up"), 64)
         W.raw(dst + ".norm", T(p + "hc_norm.weight").numpy())
-
-    if len(sys.argv) > 3:
-        global IMP
-        stats = torch.load(sys.argv[3], weights_only=True)
-        if not stats.get("s") or not stats.get("n"):
-            raise ValueError(f"empty calibration statistics in {sys.argv[3]}")
-        IMP = stats
-        print("importance stats:", len(IMP["s"]), "sets", flush=True)
 
     E = T(pre + "embed_tokens.weight", torch.bfloat16)
     W.raw("embed", E.view(torch.int16).numpy(), dtype="bf16")
@@ -320,11 +420,6 @@ def main(src, out):
         rows = {"router": [0, n[0]], "sgate_proj": [n[0], sum(n[:2])], "sup": [sum(n[:2]), sum(n[:3])], "sgate": [sum(n[:3]), sum(n)]}
         rel[d + ".moe.in"] = W.linear(d + ".moe.in", cat, gb("moe.in"), dgs, n_pad=32 * math.ceil(cat.shape[0] / 32), rows=rows)
         rel[d + ".moe.sdown"] = W.linear(d + ".moe.sdown", T(m + "shared_expert.down_proj.weight"), gb("moe.sdown"), dgs)
-        egs = int(_env("EXPERT_GS", "128"))
-        # per-layer expert precision: DANKATTN_EXPERT_BITS (default 4) for all layers, then
-        # DANKATTN_EXPERT_W8 = comma list of "<L>" (gate|up and down), "<L>gu" or "<L>dn" at 8 bits
-        eb = int(_env("EXPERT_BITS", "4"))
-        w8 = set(x.strip() for x in _env("EXPERT_W8", "").split(",") if x.strip())
         bgu = 8 if (str(L) in w8 or f"{L}gu" in w8) else eb
         bdn = 8 if (str(L) in w8 or f"{L}dn" in w8) else eb
         rel[d + ".moe.gu"] = W.linear_experts(d + ".moe.gu", T(m + "experts.gate_up_proj", torch.bfloat16)[:, gu_rows(tc["moe_intermediate_size"])], bgu, egs)
@@ -338,9 +433,7 @@ def main(src, out):
             W.raw(d + ".ple.conv", T(q + "conv1d.weight").reshape(-1, tc["ple_conv_kernel_size"]).numpy())
         print(f"layer {L:2d} done {time.time() - t0:6.0f}s  experts rel.err gu {rel[d + '.moe.gu']:.2e} dn {rel[d + '.moe.dn']:.2e}", flush=True)
     hc("mix", pre + "hyper_connection_mixer.")
-    lm_bits = int(_env("LMHEAD_BITS", str(gb("lm_head"))))
     rel["lm_head"] = W.linear("lm_head", T("lm_head.weight"), lm_bits, 128)
-    W.close()
     source = dict(repo=_env("SOURCE_REPO") or guess_repo(src), revision=_env("SOURCE_REV") or guess_rev(src))
     if "mini" in cfg:  # tools/mini_qwen4.py fixture
         source = dict(repo="mini_qwen4", revision=json.dumps(cfg["mini"], sort_keys=True))
@@ -362,9 +455,19 @@ def main(src, out):
     req = (["act_fp16"] if act_dtype == "fp16" else []) + (["w16"] if has_w16 else [])
     if req:
         man["requires"] = req
-    json.dump(man, open(os.path.join(out, "manifest.json"), "w"), indent=1)
-    print("done", time.time() - t0, "s")
+    with (out / "manifest.json").open("x") as f:
+        json.dump(man, f, indent=1, allow_nan=False)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("src")
+    parser.add_argument("out")
+    parser.add_argument("calibration", nargs="?")
+    parser.add_argument("--allow-missing-stats", action="store_true")
+    parser.add_argument("--finalize", action="store_true")
+    args = parser.parse_args()
+    if args.finalize:
+        finalize(args.src, args.out)
+    else:
+        main(args.src, args.out, args.calibration, args.allow_missing_stats)
