@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
         double s = 0.0;
         for (uint32_t k = 0; k < K; ++k) {
           float v = x[m*K + k];
-          if (relu2) { float rv = v > 0.0f ? std::min(v, 32.0f) : 0.0f; v = rv * rv; }
+          if (relu2) { float rv = v > 0.0f ? 16.0f * std::tanh(v / 16.0f) : 0.0f; v = rv * rv; }
           s += double(v) * double(A[r*K + k]);
         }
         t_ref[m*R + r] = float(s);

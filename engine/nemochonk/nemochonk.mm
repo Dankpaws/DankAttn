@@ -450,9 +450,10 @@ struct Model::Impl {
     if (lp.n != n || lp.k != k)
       mtl::die(("LoRA shape mismatch for " + name).c_str());
     NcLoraArgs la{n, k, M, lp.r};
-    run(relu2_x ? nc_lora_down_relu2 : nc_lora_down, grid(lp.r, M), 128, {raw_x, lp.A, lora_tmp}, la, 3, order);
+    (void)order; // Always serialize LoRA down->up because lora_tmp is shared across layers.
+    run(relu2_x ? nc_lora_down_relu2 : nc_lora_down, grid(lp.r, M), 128, {raw_x, lp.A, lora_tmp}, la, 3, Joined);
     run(bf16_out ? nc_lora_up_bf16_out : nc_lora_up_f32,
-        grid((n + 127) / 128, M), 128, {lora_tmp, lp.B, y}, la, 3, order);
+        grid((n + 127) / 128, M), 128, {lora_tmp, lp.B, y}, la, 3, Joined);
   }
   dankattn::ResidencyKeeper keeper;
 
@@ -941,7 +942,7 @@ void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer 
     }
   }
   // Fused W1 writes BF16 fragments into dense, leaving its input scratch intact.
-  const bool fused = M > MAXM && fuse_dense && !lora_gpu.count(p+"w1");
+  const bool fused = M > MAXM && fuse_dense && !lora_gpu.count(p+"w1") && !lora_gpu.count(p+"w2");
   mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil,false,w1_order,fused,{},x);
   mm(p+"w2",80,D,h,fused ? a : relu_frag(a,h,false),y,true);
   if (lora_enabled_here() && lora_gpu.count(p+"w2"))
@@ -1191,7 +1192,7 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
   Raw qkv_i8;
   if (dsa_i8 && M > MAXM && p != "mtp.") qkv_i8=quant_mx_pf(f,D);
   auto project=[&](const char* suffix,uint32_t n,Buffer out,Order order) {
-    mm(p+suffix,80,n,D,f,out,true,false,order,false,qkv_i8);
+    mm(p+suffix,80,n,D,f,out,true,false,order,false,qkv_i8,x);
   };
   if (!cache_only) project("mqa.wq",4096,q,(qkv_i8.b || route.empty()) ? Joined : Independent);
   const Order kv_order = overlap_enabled && M > MAXM && !rec.prof ? Independent : Joined;

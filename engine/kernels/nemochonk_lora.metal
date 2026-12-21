@@ -44,7 +44,7 @@ kernel void nc_lora_down_relu2(device const float* x [[buffer(0)]],
   for (uint k = tid; k < a.K; k += 128) {
     float v = xr[k];
     if (v > 0.0f) {
-      float rv = fmin(v, 32.0f);
+      float rv = 16.0f * tanh(v * (1.0f / 16.0f));
       v = rv * rv;
     } else {
       v = 0.0f;
