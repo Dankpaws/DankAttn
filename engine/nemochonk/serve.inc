@@ -789,8 +789,20 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           for (size_t i = 0; i < B && rows < MAXM; ++i)
             if (limits[i] >= k) { ++widths[i]; ++rows; }
         refresh_shortlist();
+        static const bool batch_draft_gumbel = dankattn::env_u_alias("DANKATTN_NC_DRAFT_GUMBEL", nullptr, 1) == 1;
+        std::vector<DraftRng> batch_rngs(B);
+        if (batch_draft_gumbel) {
+          for (size_t i = 0; i < B; ++i) {
+            auto& L = lanes[batch_lanes[i]];
+            if (widths[i] > 1 && !L.gpu_greedy && !L.constrained &&
+                !(L.q->flags & (128u | 256u)) && L.q->temp > 0 && L.q->top_p == 1 &&
+                !L.q->top_k && L.q->min_p > 0 && L.q->min_p <= 1) {
+              batch_rngs[i] = DraftRng{true, L.q->temp, L.q->min_p, L.q->seed, m.lane_pos(L.lane) + 1};
+            }
+          }
+        }
         auto begin = Clock::now();
-        auto pairs = m.draft_lanes(batch_lanes, shifted, batch_tokens, widths);
+        auto pairs = m.draft_lanes(batch_lanes, shifted, batch_tokens, widths, batch_rngs);
         auto winners = m.step_lanes_v2(batch_lanes, pairs, batch_gpu_greedy, widths);
         Tokens keeps(B, 0), done(B, 0);
         uint32_t offset = 0;

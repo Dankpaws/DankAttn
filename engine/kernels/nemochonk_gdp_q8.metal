@@ -523,6 +523,138 @@ kernel void nc_w8_batch_head(device const float4* x [[buffer(0)]],
   }
 }
 
+struct NcBatchDraftRng {
+  NcDraftRng lanes[4];
+  uint n_parts;
+  uint stride;
+  uint dst[4];
+};
+
+template<uint Rows>
+static inline void nc_w8_batch_logits_scan(device const float4* x, device const char4* w,
+                                           device const half* scales, device NcWinner* parts,
+                                           device const uint* ids, device float* logits_out,
+                                           constant NcDraftBatch& a, threadgroup NcWinner* tmp,
+                                           uint group, ushort sg, ushort lane) {
+  NcWinner best[Rows];
+  for (uint r = 0; r < Rows; ++r) best[r] = {0, 0xffffffffu};
+  const uint n_parts = (a.N + 15) / 16;
+  for (uint j = 0; j < 4; j += 2) {
+    const uint i = group * 16 + sg * 4 + j;
+    if (i >= a.N) break;
+    const uint n0 = a.indexed ? ids[i] : i;
+    const uint n1 = i + 1 < a.N ? (a.indexed ? ids[i+1] : i+1) : n0;
+    float4 acc[2*Rows] = {};
+    nc_w8_accumulate<Rows, true>(x, w, scales, a.K, n0, n1, lane, acc);
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r) {
+      const float s0 = nc_w8_reduce(acc[2*r]);
+      const float s1 = nc_w8_reduce(acc[2*r+1]);
+      if (!lane) {
+        logits_out[r * a.N + i] = s0;
+        best[r] = nc_best(best[r], nc_candidate(as_type<uint>(s0), n0));
+        if (i+1 < a.N) {
+          logits_out[r * a.N + i + 1] = s1;
+          best[r] = nc_best(best[r], nc_candidate(as_type<uint>(s1), n1));
+        }
+      }
+    }
+  }
+  if (!lane) for (uint r = 0; r < Rows; ++r) tmp[4*r+sg] = best[r];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane) for (uint r = 0; r < Rows; ++r) {
+    const uint t = 4*r;
+    parts[r * n_parts + group] = nc_best(nc_best(tmp[t], tmp[t+1]), nc_best(tmp[t+2], tmp[t+3]));
+  }
+}
+
+kernel void nc_w8_batch_logits(device const float4* x [[buffer(0)]],
+                               device const char4* w [[buffer(1)]],
+                               device const half* scales [[buffer(2)]],
+                               device NcWinner* parts [[buffer(3)]],
+                               device const uint* ids [[buffer(4)]],
+                               device float* logits_out [[buffer(5)]],
+                               constant NcDraftBatch& a [[buffer(6)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcWinner tmp[16];
+  switch (a.count) {
+    case 2: nc_w8_batch_logits_scan<2>(x,w,scales,parts,ids,logits_out,a,tmp,group,sg,lane); break;
+    case 3: nc_w8_batch_logits_scan<3>(x,w,scales,parts,ids,logits_out,a,tmp,group,sg,lane); break;
+    case 4: nc_w8_batch_logits_scan<4>(x,w,scales,parts,ids,logits_out,a,tmp,group,sg,lane); break;
+  }
+}
+
+kernel void nc_draft_batch_gumbel_max(device const NcWinner* parts [[buffer(0)]],
+                                      device NcWinner* peaks [[buffer(1)]],
+                                      constant NcBatchDraftRng& br [[buffer(2)]],
+                                      uint r [[threadgroup_position_in_grid]],
+                                      ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcWinner tmp_max[8];
+  device const NcWinner* row = parts + r * br.n_parts;
+  NcWinner mv{0, 0xffffffffu};
+  for (uint i = tid; i < br.n_parts; i += 256) mv = nc_best(mv, row[i]);
+  mv = nc_group_best(mv, tmp_max, tid);
+  if (!tid) peaks[r] = mv;
+}
+
+kernel void nc_draft_batch_gumbel_part(device const float* logits [[buffer(0)]],
+                                       device const uint* ids [[buffer(1)]],
+                                       device const NcWinner* peaks [[buffer(2)]],
+                                       device NcWinner* gparts [[buffer(3)]],
+                                       constant NcBatchDraftRng& br [[buffer(4)]],
+                                       uint2 tg [[threadgroup_position_in_grid]],
+                                       ushort tid [[thread_index_in_threadgroup]]) {
+  const uint group = tg.x, r = tg.y;
+  const NcDraftRng rng = br.lanes[r];
+  if (rng.inv_t <= 0.0f) {
+    if (!tid) gparts[r * 32 + group] = NcWinner{0, 0xffffffffu};
+    return;
+  }
+  threadgroup float tg_g[8];
+  threadgroup uint tg_id[8];
+  const NcWinner mv = peaks[r];
+  const uint k = mv.key;
+  const uint bits = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
+  const float max_s = as_type<float>(bits) * rng.inv_t;
+  const float cut = max(max_s + rng.min_p_log, max_s - 18.0f);
+  device const float* row = logits + r * br.stride;
+  float best_g = -INFINITY;
+  uint best_id = 0xffffffffu;
+  if (isfinite(max_s)) {
+    for (uint i = group * 256 + tid; i < rng.count; i += 32 * 256) {
+      const float s = row[i] * rng.inv_t;
+      if (s >= cut) {
+        const uint id = ids[i];
+        const float g = s + nc_gumbel(rng.s0, rng.s1, rng.pos, id);
+        if (g > best_g || (g == best_g && id < best_id)) { best_g = g; best_id = id; }
+      }
+    }
+  }
+  const float sm = simd_max(best_g);
+  const uint si = simd_min(best_g == sm ? best_id : 0xffffffffu);
+  if (!(tid & 31)) { tg_g[tid >> 5] = sm; tg_id[tid >> 5] = si; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32) {
+    const float g = tg_g[tid & 7];
+    const uint id = tg_id[tid & 7];
+    const float gm = simd_max(g);
+    const uint gi = simd_min(g == gm ? id : 0xffffffffu);
+    if (!tid) gparts[r * 32 + group] = (gi != 0xffffffffu) ? nc_candidate(as_type<uint>(gm), gi) : NcWinner{0, 0xffffffffu};
+  }
+}
+
+kernel void nc_draft_batch_gumbel_final(device const NcWinner* gparts [[buffer(0)]],
+                                        device const NcWinner* peaks [[buffer(1)]],
+                                        device uint* out_tokens [[buffer(2)]],
+                                        constant NcBatchDraftRng& br [[buffer(3)]],
+                                        uint r [[threadgroup_position_in_grid]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+  const NcWinner v = nc_simd_best(gparts[r * 32 + lane]);
+  if (!lane) out_tokens[br.dst[r]] = (v.token != 0xffffffffu) ? v.token : peaks[r].token;
+}
+
 kernel void nc_w8_batch_final(device const NcWinner* parts [[buffer(0)]],
                               device uint* tokens [[buffer(1)]],
                               constant NcDraftBatch& a [[buffer(2)]],

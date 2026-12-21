@@ -166,25 +166,72 @@ kernel void nc_gdp_conv_silu_gates(device const float4* raw [[buffer(0)]],
                                    uint block [[threadgroup_position_in_grid]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
   if (block >= NC_C4 / 32) {
-    if (a.M == 1) {
+    if (a.M == 1
+#ifdef NC_GDP_FUSE_M
+        || a.M == 2
+#endif
+    ) {
       // One SIMD group per gate. Match nc_bf16_tile in logical lane order,
       // including its BF16 rounding before the gate nonlinearity.
       const uint row = block - NC_C4 / 32;
       const uint n = row < 24 ? row : row - 24;
       device const bfloat4* w = (device const bfloat4*)(row < 24 ? decay : beta_logits);
-      float4 acc = {};
+      if (a.M == 1) {
+        float4 acc = {};
 #pragma clang loop unroll(full)
-      for (uint q = lane; q < 768; q += 32)
-        acc = fma(input[q], float4(w[n * 768 + q]), acc);
-      float v = (acc.x + acc.y) + (acc.z + acc.w);
+        for (uint q = lane; q < 768; q += 32)
+          acc = fma(input[q], float4(w[n * 768 + q]), acc);
+        float v = (acc.x + acc.y) + (acc.z + acc.w);
 #pragma clang loop unroll(full)
-      for (ushort mask = 16; mask; mask >>= 1) v += simd_shuffle_xor(v, mask);
-      if (!lane) {
-        v = float(bfloat(v));
-        if (row < 24) g[n] = -exp(a_log[n]) * nc_softplus(v + dt_bias[n]);
-        else beta[n] = sigm(v);
+        for (ushort mask = 16; mask; mask >>= 1) v += simd_shuffle_xor(v, mask);
+        if (!lane) {
+          v = float(bfloat(v));
+          if (row < 24) g[n] = -exp(a_log[n]) * nc_softplus(v + dt_bias[n]);
+          else beta[n] = sigm(v);
+        }
+        return;
+      }
+#ifdef NC_GDP_FUSE_M
+      // Load each BF16 weight float4 ONCE per 4-row chunk (covers M=2..4 in a single scan).
+      for (uint t0 = 0; t0 < a.M; t0 += 4) {
+        const uint tr = min(4u, a.M - t0);
+        float4 acc0 = {}, acc1 = {}, acc2 = {}, acc3 = {};
+#pragma clang loop unroll(full)
+        for (uint q = lane; q < 768; q += 32) {
+          const float4 wv = float4(w[n * 768 + q]);
+          acc0 = fma(input[(t0 + 0) * 768 + q], wv, acc0);
+          if (tr > 1) acc1 = fma(input[(t0 + 1) * 768 + q], wv, acc1);
+          if (tr > 2) acc2 = fma(input[(t0 + 2) * 768 + q], wv, acc2);
+          if (tr > 3) acc3 = fma(input[(t0 + 3) * 768 + q], wv, acc3);
+        }
+        float4 vs = float4((acc0.x + acc0.y) + (acc0.z + acc0.w),
+                           (acc1.x + acc1.y) + (acc1.z + acc1.w),
+                           (acc2.x + acc2.y) + (acc2.z + acc2.w),
+                           (acc3.x + acc3.y) + (acc3.z + acc3.w));
+#pragma clang loop unroll(full)
+        for (ushort mask = 16; mask; mask >>= 1) {
+          vs.x += simd_shuffle_xor(vs.x, mask);
+          vs.y += simd_shuffle_xor(vs.y, mask);
+          vs.z += simd_shuffle_xor(vs.z, mask);
+          vs.w += simd_shuffle_xor(vs.w, mask);
+        }
+        if (!lane) {
+          if (row < 24) {
+            const float ae = -exp(a_log[n]), dt = dt_bias[n];
+            g[(t0 + 0) * 24 + n] = ae * nc_softplus(float(bfloat(vs.x)) + dt);
+            if (tr > 1) g[(t0 + 1) * 24 + n] = ae * nc_softplus(float(bfloat(vs.y)) + dt);
+            if (tr > 2) g[(t0 + 2) * 24 + n] = ae * nc_softplus(float(bfloat(vs.z)) + dt);
+            if (tr > 3) g[(t0 + 3) * 24 + n] = ae * nc_softplus(float(bfloat(vs.w)) + dt);
+          } else {
+            beta[(t0 + 0) * 72 + n] = sigm(float(bfloat(vs.x)));
+            if (tr > 1) beta[(t0 + 1) * 72 + n] = sigm(float(bfloat(vs.y)));
+            if (tr > 2) beta[(t0 + 2) * 72 + n] = sigm(float(bfloat(vs.z)));
+            if (tr > 3) beta[(t0 + 3) * 72 + n] = sigm(float(bfloat(vs.w)));
+          }
+        }
       }
       return;
+#endif
     }
     if (lane < 24) {
       const uint i = (block - NC_C4 / 32) * 24 + lane;

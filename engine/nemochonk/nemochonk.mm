@@ -370,6 +370,7 @@ struct Model::Impl {
   X(bf16_lmhead_argmax_indexed) X(bf16_lmhead_pair_indexed) \
   X(w8_lmhead_argmax) X(w8_lmhead_pair) X(w8_lmhead_argmax_indexed) X(w8_lmhead_pair_indexed) \
   X(w8_lmhead_logits_indexed) X(draft_gumbel_max) X(draft_gumbel_part) X(draft_gumbel_final) \
+  X(w8_batch_logits) X(draft_batch_gumbel_max) X(draft_batch_gumbel_part) X(draft_batch_gumbel_final) \
   X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
   X(q4_lmhead_argmax) X(q4_lmhead_pair) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
@@ -550,6 +551,9 @@ struct Model::Impl {
   const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,1) == 1;
   const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,1) == 1;
   const bool mx4_grp_pipe = dankattn::env_u_alias("DANKATTN_NC_MX4_GRP_PIPE",nullptr,1) == 1;
+  const bool gdp_fuse_m = dankattn::env_u_alias("DANKATTN_NC_GDP_FUSE_M",nullptr,1) == 1;
+  const uint32_t solo_pair_mask = uint32_t(dankattn::env_u_alias("DANKATTN_NC_SOLO_PAIR_MASK",nullptr,12));
+  const bool solo_pair_vocab = dankattn::env_u_alias("DANKATTN_NC_SOLO_PAIR_VOCAB",nullptr,0) == 1;
   const bool gdp_q4a = dankattn::env_u_alias("DANKATTN_NC_GDP_Q4A",nullptr,0) == 1;
   bool use_q4a = false;
   struct Q4aEntry { Raw data, meta; };
@@ -718,7 +722,8 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
         return;
       }
     }
-    if (batch_decode && n % 8 == 0 && M <= 8 && (pair_mask & (1u << M))) {
+    if ((batch_decode ? (pair_mask & (1u << M)) : (solo_pair_mask & (1u << M) && (solo_pair_vocab || n != VOCAB))) &&
+        n % 8 == 0 && M <= 8) {
       const auto pair = M == 2 ? nc_w8_pair_2 : M == 3 ? nc_w8_pair_3 :
                         M == 4 ? nc_w8_pair_4 : M == 6 ? nc_w8_pair_6 :
                         M == 8 ? nc_w8_pair_8 : pso_count;
@@ -1043,7 +1048,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
     if (w.n != n || w.k != D || w.experts != 1) mtl::die("wrong GDP projection shape");
     return w.data;
   };
-  const bool fused = !pf && M == 1;
+  const bool fused = !pf && (M == 1 || (gdp_fuse_m && M == 2));
   if (use_mmp && packed) {
     static_assert(GDP_HEADS == 24 && K_HH == 3 && D == 3072);
     run(nc_raw_gdp_pf,grid(3,(M+63)/64),128,
@@ -2321,6 +2326,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   }
   if (combine_stripe || quant_solo) core+="\n"+mtl::slurp(root+"nemochonk_solo.metal");
   gdp_src=mtl::slurp(root+(gdp_wave ? "nemochonk_gdp_wave.metal" : "nemochonk_gdp.metal"));
+  if (gdp_fuse_m) gdp_src.insert(0, "#define NC_GDP_FUSE_M 1\n");
   if (gdp_wave)
     gdp_src.insert(0, "#define NC_GDP_WAVE_ROWS " + std::to_string(gdp_wave->rows) +
                       "\n#define NC_GDP_WAVE_SGS " + std::to_string(gdp_wave->sgs) + "\n");
@@ -3050,7 +3056,8 @@ void Model::capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count)
 
 // Submit all proposal depths together. Only shifted target rows advance the
 // persistent draft cursor. Speculative KV beyond it is overwritten on reentry.
-Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anchors, Rows widths) {
+Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anchors, Rows widths,
+                          std::span<const DraftRng> rngs) {
   const size_t B = ids.size();
   if (!has_mtp || !B || B != widths.size() || B != anchors.size() || B != shifted.size() || B > MAXM)
     mtl::die("invalid draft layout");
@@ -3125,10 +3132,15 @@ Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anc
       auto [routed, shared] = p.moe("mtp.moe.", shortcut, nil, nil, mx);
       p.run(Impl::nc_mtp_out_norm, grid(total_M), 256, {rr, p.raw("mtp.out_norm", D), routed, shared, out});
       NcDraftBatch batch{};
+      DraftRng batch_rngs[4]{};
+      bool any_batch_rng = false;
       auto score = [&] {
         if (!batch.count) return;
         if (batch.count == 1) {
-          p.nc_argmax_vocab(Raw{tok_buf, batch.dst[0]*sizeof(uint32_t), sizeof(uint32_t)}, nullptr, batch.src[0]);
+          DraftRng sr = batch_rngs[0];
+          if (sr.enabled) sr.pos += depth - 1;
+          p.nc_argmax_vocab(Raw{tok_buf, batch.dst[0]*sizeof(uint32_t), sizeof(uint32_t)}, nullptr, batch.src[0],
+                            sr.enabled ? &sr : nullptr);
         } else {
           auto& w = p.weight("output.weight", size_t(VOCAB)*D, pack::W8);
           if (w.n != VOCAB || w.k != D || w.experts != 1) mtl::die("wrong output shape");
@@ -3139,15 +3151,50 @@ Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anc
           // finish scattering tokens before either scratch region is reused.
           static_assert(4*NC_LM_PARTS*sizeof(NcWinner) <= PFM*D*sizeof(float));
           p.run(Impl::nc_w8_batch_gather, grid(batch.count), 256, {out, hid_buf}, batch, 2);
-          p.run(Impl::nc_w8_batch_head, grid((batch.N+15)/16), 128,
-                {hid_buf, w.data, w.scales, input, batch.indexed ? p.shortlist_ids : id_buf}, batch, 5);
-          p.run(Impl::nc_w8_batch_final, grid(batch.count), 256, {input, tok_buf}, batch, 2);
+          if (any_batch_rng && batch.indexed) {
+            struct NcDraftRngArgs { uint32_t s0, s1, pos; float inv_t, min_p_log; uint32_t count; };
+            struct NcBatchDraftRngArgs { NcDraftRngArgs lanes[4]; uint32_t n_parts, stride, dst[4]; };
+            const uint32_t n_parts = (batch.N + 15) / 16;
+            NcBatchDraftRngArgs br{};
+            br.n_parts = n_parts;
+            br.stride = batch.N;
+            for (uint32_t r = 0; r < batch.count; ++r) {
+              br.dst[r] = batch.dst[r];
+              if (batch_rngs[r].enabled && batch_rngs[r].temp > 0.0f) {
+                br.lanes[r] = {
+                    uint32_t(batch_rngs[r].seed & 0xffffffffu),
+                    uint32_t(batch_rngs[r].seed >> 32),
+                    batch_rngs[r].pos + depth - 1,
+                    1.0f / batch_rngs[r].temp,
+                    (batch_rngs[r].min_p > 0.0f && batch_rngs[r].min_p <= 1.0f) ? std::log(batch_rngs[r].min_p) : -1e30f,
+                    batch.N
+                };
+              }
+            }
+            auto gbuf = p.tmp("fourth_gate", 4 * (64 + 32 * sizeof(NcWinner)));
+            Raw peaks_r{gbuf, 0, 4 * sizeof(NcWinner)};
+            Raw gparts_r{gbuf, 64, 4 * 32 * sizeof(NcWinner)};
+            p.run(Impl::nc_w8_batch_logits, grid(n_parts), 128,
+                  {hid_buf, w.data, w.scales, input, p.shortlist_ids, logits}, batch, 6);
+            p.run(Impl::nc_draft_batch_gumbel_max, grid(batch.count), 256, {input, peaks_r}, br, 2);
+            p.run(Impl::nc_draft_batch_gumbel_part, grid(32, batch.count), 256,
+                  {logits, p.shortlist_ids, peaks_r, gparts_r}, br, 4);
+            p.run(Impl::nc_draft_batch_gumbel_final, grid(batch.count), 32,
+                  {gparts_r, peaks_r, tok_buf}, br, 3);
+          } else {
+            p.run(Impl::nc_w8_batch_head, grid((batch.N+15)/16), 128,
+                  {hid_buf, w.data, w.scales, input, batch.indexed ? p.shortlist_ids : id_buf}, batch, 5);
+            p.run(Impl::nc_w8_batch_final, grid(batch.count), 256, {input, tok_buf}, batch, 2);
+          }
         }
         batch.count = 0;
+        any_batch_rng = false;
       };
       for (size_t i = 0; i < B; ++i) {
         if (widths[i] <= depth) continue;
         batch.src[batch.count] = last_row[i];
+        batch_rngs[batch.count] = (i < rngs.size()) ? rngs[i] : DraftRng{};
+        if (batch_rngs[batch.count].enabled) any_batch_rng = true;
         batch.dst[batch.count++] = offsets[i]+depth;
         if (!p.batch_draft_head || batch.count == 4) score();
       }
