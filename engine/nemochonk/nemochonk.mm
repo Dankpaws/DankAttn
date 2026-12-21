@@ -3344,8 +3344,22 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin, DraftRn
     auto input=p.tmp("ids");
     memcpy(input.contents,ids.data(),ids.size_bytes());
     p.begin(uint32_t(ids.size()));
-    p.mtp(input,p.tmp("hidden"),mtp_pos,depth==0);
-    mtp_pos+=p.M;  // Only the shifted target prefix survives verification.
+    static const bool last_only = dankattn::env_u_alias("DANKATTN_NC_MTP_LAST_ONLY", nullptr, 0) == 1;
+    if (last_only && depth > 0 && ids.size() > 1) {
+      const uint32_t pref = uint32_t(ids.size() - 1);
+      Raw in_pref{input, 0, size_t(pref)*sizeof(uint32_t)};
+      Raw hid_pref{p.tmp("hidden"), 0, size_t(pref)*D*4};
+      p.M = pref;
+      p.mtp(in_pref, hid_pref, mtp_pos, true);
+      Raw in_last{input, size_t(pref)*sizeof(uint32_t), sizeof(uint32_t)};
+      Raw hid_last{p.tmp("hidden"), size_t(pref)*D*4, D*4};
+      p.M = 1;
+      p.mtp(in_last, hid_last, mtp_pos + pref, false);
+      mtp_pos += pref + 1;  // Only the shifted target prefix survives verification.
+    } else {
+      p.mtp(input,p.tmp("hidden"),mtp_pos,depth==0);
+      mtp_pos+=p.M;  // Only the shifted target prefix survives verification.
+    }
     static_assert(MAX_MTP_DEPTH == 4 && MTP_DEPTH == 3);
     const bool gated=depth==4 && fourth_margin>0;
     constexpr size_t offset=MAX_MTP_DEPTH*sizeof(uint32_t);
