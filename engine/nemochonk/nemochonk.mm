@@ -343,12 +343,13 @@ struct Model::Impl {
   // allocations lazy and checking each request against the original size.
   static constexpr std::string_view scratch_names[] = {
     "argmax_part", "attn_part", "beta", "beta_l", "cidx", "codes", "combined", "decay", "dense",
-    "draft_hidden", "draft_logits", "draft_tokens", "dummy", "expert_h", "expert_z", "fourth_gate", "frag", "g", "gate", "gdp_o", "greedy_tokens",
+    "draft_gumbel", "draft_hidden", "draft_logits", "draft_tokens", "dummy", "expert_h", "expert_z", "fourth_gate", "frag", "g", "gate", "gdp_o", "greedy_tokens",
     "hidden", "ids", "ind", "k", "ki", "latent", "logits", "mixed", "mtp_r", "mtp_x", "norm",
     "nslots", "o", "ogate", "partials", "prob", "q", "q8", "qi", "qkv", "qs", "rcnt", "rlist",
     "roff", "routed", "router", "scales", "scores", "selected", "shared", "short_frag", "shortcut",
     "slots", "streams", "top", "update", "v", "wi", "wide_frag", "wtile", "x"
   };
+  static constexpr size_t DRAFT_GUMBEL_BYTES = 4 * (64 + 32 * sizeof(NcWinner));
   struct ScratchId {
     size_t index = 0;
     consteval ScratchId(const char* name) {
@@ -1784,7 +1785,7 @@ void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx
     auto dlog = tmp("draft_logits", size_t(VOCAB)*sizeof(float));
     run(nc_w8_lmhead_logits_indexed, grid(n_parts), 128,
         {last, w.data, w.scales, part, shortlist_ids, dlog}, NcBf16Args{shortlist_count, D, 1, 1}, 6);
-    auto gbuf = tmp("fourth_gate", 64 + 32 * sizeof(NcWinner));
+    auto gbuf = tmp("draft_gumbel", DRAFT_GUMBEL_BYTES);
     Raw peak_r{gbuf, 0, sizeof(NcWinner)};
     Raw gparts_r{gbuf, 64, 32 * sizeof(NcWinner)};
     run(nc_draft_gumbel_max, grid(1), 256, {part, peak_r}, n_parts, 2);
@@ -3173,7 +3174,7 @@ Tokens Model::draft_lanes(Rows ids, const std::vector<Tokens>& shifted, Rows anc
                 };
               }
             }
-            auto gbuf = p.tmp("fourth_gate", 4 * (64 + 32 * sizeof(NcWinner)));
+            auto gbuf = p.tmp("draft_gumbel", Impl::DRAFT_GUMBEL_BYTES);
             Raw peaks_r{gbuf, 0, 4 * sizeof(NcWinner)};
             Raw gparts_r{gbuf, 64, 4 * 32 * sizeof(NcWinner)};
             p.run(Impl::nc_w8_batch_logits, grid(n_parts), 128,
