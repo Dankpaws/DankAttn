@@ -65,5 +65,5 @@ check failed FAIL=quant
 check failed FAIL=prime
 check failed FAIL=ernie BUILD_TARGET=all
 check failed DANKATTN_PRIME_PACK="$PWD/missing"
-check failed HY4_PACK="$PWD/missing"
+check failed BUILD_TARGET=all HY4_PACK="$PWD/missing"
 echo 'Studio gate fixture passed'

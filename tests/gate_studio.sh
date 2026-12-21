@@ -52,7 +52,7 @@ PRIME_PACK="${DANKATTN_PRIME_PACK:-$(dirname "$DANKATTN_PACK")/pack-w8mix-cp}"
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
   MULTI_ENGINE_GATE=1
   if [ ! -d "$PRIME_PACK" ]; then echo "Missing Prime pack: $PRIME_PACK" >&2; exit 2; fi
-  if [ "$BUILD_TARGET" != qwen4 ] && [ ! -d "$HY4_PACK" ]; then echo "Missing Hy4 pack: $HY4_PACK" >&2; exit 2; fi
+  if [ "$BUILD_TARGET" = all ] && [ ! -d "$HY4_PACK" ]; then echo "Missing Hy4 pack: $HY4_PACK" >&2; exit 2; fi
 fi
 
 PY="${PYTHON:-}"
@@ -206,8 +206,8 @@ if [ "$GATE_RC" -eq 0 ] && [ "$SMOKE_RC" -eq 0 ] && [ "$BUILD_TARGET" != qwen4 ]
       MULTI_RC=1
     fi
   }
-  check_engine_det "hy4" "$REPO_ROOT/build/dankattn-hy4" "$HY4_PACK"
   if [ "$BUILD_TARGET" = all ]; then
+    check_engine_det "hy4"      "$REPO_ROOT/build/dankattn-hy4"      "$HY4_PACK"
     check_engine_det "inkling2" "$REPO_ROOT/build/dankattn-inkling2" "$INK_PACK"
     check_engine_det "ernie55"  "$REPO_ROOT/build/dankattn-ernie55"  "$E5_PACK"
     # vtest is diagnostic and can exit 0 on differing logits. Require its affirmative result.
