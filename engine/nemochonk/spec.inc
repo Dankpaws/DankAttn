@@ -51,6 +51,8 @@ struct Decoder {
         mtp_depth = uint32_t(depth[0] - '0');
       else {
         policy.enabled = nc_opt_in("DANKATTN_NC_ADAPTIVE");
+        policy.v2 = policy.enabled && dankattn::env_u_alias("DANKATTN_NC_ADAPTIVE_V2", nullptr, 1) == 1;
+        if (policy.v2) policy.depth = 2;
         fourth_margin = nc_fourth_margin();
         policy.gate_enabled = fourth_margin > 0;
       }

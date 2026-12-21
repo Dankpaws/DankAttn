@@ -551,6 +551,7 @@ struct Model::Impl {
   const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,1) == 1;
   const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,1) == 1;
   const bool mx4_grp_pipe = dankattn::env_u_alias("DANKATTN_NC_MX4_GRP_PIPE",nullptr,1) == 1;
+  const bool mx4_grp_pipe_multi = dankattn::env_u_alias("DANKATTN_NC_MX4_GRP_PIPE_MULTI",nullptr,1) == 1;
   const bool gdp_fuse_m = dankattn::env_u_alias("DANKATTN_NC_GDP_FUSE_M",nullptr,1) == 1;
   const uint32_t solo_pair_mask = uint32_t(dankattn::env_u_alias("DANKATTN_NC_SOLO_PAIR_MASK",nullptr,12));
   const bool solo_pair_vocab = dankattn::env_u_alias("DANKATTN_NC_SOLO_PAIR_VOCAB",nullptr,0) == 1;
@@ -2317,6 +2318,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   if (mx_lut_pipe) core.insert(0, "#define NC_MX_LUT_PIPE 1\n");
   if (mx4_tglut) core.insert(0, "#define NC_MX4_TGLUT 1\n");
   if (mx4_grp_pipe) core.insert(0, "#define NC_MX4_GRP_PIPE 1\n");
+  if (mx4_grp_pipe_multi) core.insert(0, "#define NC_MX4_GRP_PIPE_MULTI 1\n");
   if (gdp_bits==pack::W8 || cache_i8) {
     if (use_w8_i8 || cache_i8) core+="\n#define NC_W8_PF_I8 1\n";
     if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";

@@ -24,6 +24,7 @@ inline float nc_fourth_margin() {
 // pass, so resuming after a cooldown never needs a target replay.
 struct DepthPolicy {
   bool enabled = false;
+  bool v2 = false;
   // Action 4 requests the GPU gate, including trials that stop at three.
   bool gate_enabled = false;
   uint32_t depth = MTP_DEPTH, cooldown = 0;
@@ -91,6 +92,22 @@ struct DepthPolicy {
     if (cooldown) { --cooldown; return 0; }
     if (pending > MAXM) return depth;
     ++turns;
+    if (v2) {
+      if (turns == 2) return 1;
+      if (gate_enabled && turns == 3) return MAX_MTP_DEPTH;
+      if (turns == 4 && conditional[0] >= 0.72 && conditional[1] >= 0.68) return MTP_DEPTH;
+      if (turns == 8 && conditional[0] < 0.30) return 0;
+      if (turns > 8 && turns % 16 == 0) {
+        if (depth == 1 && conditional[0] >= 0.55) return 2;
+        if (depth == 2 && conditional[0] >= 0.72 && conditional[1] >= 0.68) return MTP_DEPTH;
+        if (depth >= MTP_DEPTH) return 2;
+      }
+      if (turns > 8 && turns % 16 == 8) {
+        if (depth == 2 && conditional[1] < 0.60) return 1;
+        if (conditional[0] < 0.30) return 0;
+      }
+      return depth;
+    }
     // Compare against the fixed baseline first. Avoid AR and shallow
     // probes while the first two drafts are consistently surviving.
     if (turns == 2) return 2;
