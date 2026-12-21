@@ -548,6 +548,7 @@ struct Model::Impl {
   const bool mx_lut_pipe = dankattn::env_u_alias("DANKATTN_NC_MX_LUT_PIPE",nullptr,1) == 1;
   const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,1) == 1;
   const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,1) == 1;
+  const bool mx4_grp_pipe = dankattn::env_u_alias("DANKATTN_NC_MX4_GRP_PIPE",nullptr,0) == 1;
   const bool gdp_q4a = dankattn::env_u_alias("DANKATTN_NC_GDP_Q4A",nullptr,0) == 1;
   bool use_q4a = false;
   struct Q4aEntry { Raw data, meta; };
@@ -2285,6 +2286,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   core=mtl::slurp(root+"nemochonk.metal");
   if (mx_lut_pipe) core.insert(0, "#define NC_MX_LUT_PIPE 1\n");
   if (mx4_tglut) core.insert(0, "#define NC_MX4_TGLUT 1\n");
+  if (mx4_grp_pipe) core.insert(0, "#define NC_MX4_GRP_PIPE 1\n");
   if (gdp_bits==pack::W8 || cache_i8) {
     if (use_w8_i8 || cache_i8) core+="\n#define NC_W8_PF_I8 1\n";
     if (w8_pf_opt) core+="\n#define NC_W8_PF_OPT 1\n";
