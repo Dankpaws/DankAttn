@@ -22,9 +22,10 @@ Pre-packed weights for [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-
 
 Includes the main 42-layer model, the 5-layer DFly2 speculative drafter (`pack-11.bin`), the SigLIP2 vision encoder (`pack-12.bin`), the 4-bit `u4_g32` Engram n-gram table (`engram.bin`, **36.9 GiB** vs 59.0 GiB FP8 — saving ~22 GB on SSD), the pack index (`manifest.json`), `tokenizer.json`, and `chat_template.jinja`. The weights are re-quantized and re-packed into DankAttn's own format (`pack-*.bin`), so they do not load in Transformers, MLX, or llama.cpp.
 
-> This is the [actively maintained Hy4 pack](https://github.com/Dankpaws/DankAttn#models) selected by
-> `dankattn pull hy4`. The older [FP8-Engram v3 pack](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3)
-> is outside routine release testing.
+> **Retired as of DankAttn `v2026.12.20`:** Hy4-flash (`hy4` / `pack-v4-h128-w6` and `hy4-v3`)
+> is no longer actively maintained or supported going forward. It is replaced in the active lineup
+> by [NemoChonk Prime](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
+> Existing weights and historical benchmark results remain available for reference.
 
 ## Quantization & Pack Layout
 

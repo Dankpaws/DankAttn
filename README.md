@@ -26,11 +26,11 @@ DankAttn actively maintains three production packs. A correctness regression in 
 | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B Prime** | 64 GB+ | `qwen4-35b-prime` | Flagship precision: W8-g64 experts & input projections, FP16 dense weights, 8-bit PLE table, native 1M context on 96 GB. |
 | **Qwen4-35B-A3B W4** | 32 GB+ | `qwen4-35b` | Compact W4-g64 pack for 32–48 GB Macs and maximum single-stream decode throughput. |
-| **Hy4-flash** (220B MoE) | 96 GB+ | `hy4` | Large-model MoE option using the public v4 pack (`pack-v4-h128-w6`). |
+| **NemoChonk Prime** (95B-A7B) | 96 GB+ | `nemochonk` | Supported flagship large-model MoE (exited experimental status in `v2026.12.20`), port `:8345`, [`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime). |
 
 Memory recommendations reflect the [automatic profiles](docs/install.md). Check [hardware support](#hardware) before downloading (**Qwen4 is disabled by default on M4 Max** due to [Issue #11](https://github.com/Dankpaws/DankAttn/issues/11)).
 
-**Experimental NemoChonk Prime** (96 GB+, port `:8345`). On the release candidate, `dankattn pull nemochonk` downloads [`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime). Start it with `dankattn run nemochonk`. See [NemoChonk architecture, opt-in flags, and benchmarks](nemochonk/ARCHITECTURE_AND_PERF.md) and the [optional OpenCode plugin](integrations/opencode/README.md).
+**Retired / legacy packs:** **Hy4-flash** (`hy4`, `hy4-v3`) is retired as of `v2026.12.20` and is no longer supported going forward (alongside the original Qwen4 W8, Inkling-2-Mini, and ERNIE-5.5-Flash-Preview). Existing CLI names and historical results remain available for reference. See [NemoChonk architecture, opt-in flags, and benchmarks](nemochonk/ARCHITECTURE_AND_PERF.md) and the [optional OpenCode plugin](integrations/opencode/README.md).
 
 On NemoChonk, `dankattn run nemochonk` selects up to eight lanes from available memory
 and batches requests as they arrive. Lanes share a paged KV pool and reuse

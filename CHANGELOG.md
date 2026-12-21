@@ -6,6 +6,10 @@
 
 [Changes since `v2026.12.18` (`c2915c6`)](https://github.com/Dankpaws/DankAttn/compare/v2026.12.18...c9cf72a) cover PRs #116–#124 and #126.
 
+#### Lineup changes
+- **NemoChonk Prime (`nemochonk`) promoted to supported:** exits experimental status and replaces Hy4-flash in the active lineup (`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`).
+- **Hy4-flash (`hy4`, `hy4-v3`) retired:** will no longer be supported going forward. Existing CLI names and historical results remain for reference.
+
 #### NemoChonk Prime
 
 - `dankattn pull nemochonk` now selects [Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).

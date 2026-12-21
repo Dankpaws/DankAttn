@@ -39,9 +39,9 @@ Use the returned model ID in your [API client](api.md). Press Ctrl-C to stop the
 For background use, run `dankattn serve qwen4-35b-prime start`, then `dankattn serve qwen4-35b-prime smoke`.
 Use `stop` to shut it down.
 
-### Experimental NemoChonk Prime
+### NemoChonk Prime
 
-On `release/2026-12-20-rc` (`fb3e2ad`), `dankattn pull nemochonk` downloads
+As of `v2026.12.20`, `dankattn pull nemochonk` downloads
 [`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime)
 to `models/nemochonk-pack`. Use an explicit pull to replace an older pack at that path.
 Run `dankattn run nemochonk` on a 96 GB+ Mac and check `lanes_capacity` at

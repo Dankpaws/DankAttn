@@ -13,9 +13,9 @@ the change called out in the release notes. Quantization itself changes the weig
 comparing two packs is a separate question.
 
 I try most ideas on Qwen4 Prime first. W4 keeps Qwen4 within reach of a 32 GB Mac.
-Hy4-flash exercises a different architecture at 220B parameters. The active Hy4 pack is
-`pack-v4-h128-w6`, the one `dankattn pull hy4` downloads. Results for `pack-dfly2b6`
-belong to a different build of the model.
+**NemoChonk Prime** (`nemochonk`, `Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`)
+is now a supported active pack as of `v2026.12.20`, exiting experimental status and
+replacing **Hy4-flash** (`hy4`).
 
 The [Studio checks](development.md#verification--tests) catch regressions. I use short,
 paired benchmarks to decide whether to keep a change and run the full protocol when
@@ -37,10 +37,12 @@ test that configuration on future releases. When a new pack does a job better, m
 point is to replace the one I used for that job. Adding another active pack makes sense
 when it serves a different workload or reaches Macs the current ones can't.
 
-NemoChonk remains experimental. The RC lists `nemochonk` under “Active packs” in
-`models` and `doctor` and pulls [`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
-The default [Studio gate](development.md#verification--tests) still exercises Qwen4
-Prime, W4 and Hy4-flash v4. Hy4 remains active while NemoChonk is evaluated.
+**NemoChonk Prime** (`nemochonk`) exited experimental status in `v2026.12.20` and is listed
+under “Active packs” in `models` and `doctor`, pulling
+[`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
+**Hy4-flash** (`hy4`, `pack-v4-h128-w6`, and `hy4-v3`) is **retired** as of `v2026.12.20`
+and will no longer be supported going forward. (Note: the default `studio-gate` target still
+includes `hy4` until the follow-up CI update retires it from gate builds.)
 
 If you have a candidate, [open a proposal](https://github.com/Dankpaws/DankAttn/issues/new?template=new-model-or-feature.yml)
 before doing a port. Tell me what you'd use it for, which pack it could replace or what
