@@ -388,6 +388,130 @@ static inline void nc_mx4_pipe_one(device const uint4* w, device const uchar* sc
 }
 #endif
 
+#ifdef NC_MX4_GRP_PIPE_MULTI
+template<uint Rows>
+static inline void nc_mx4_consume_multi(NcMx4Stage cur, device const bfloat4* x,
+                                        thread const uint* base, uint stripe,
+                                        thread float (*acc)[4]
+#ifdef NC_MX4_TGLUT
+                                        , threadgroup const NcMx4Pair* lut
+#endif
+) {
+  float scale[4];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4; ++j)
+    scale[j] = as_type<float>(uint(cur.scale[j]) << 23);
+  if constexpr (Rows <= 2) {
+    float4 lo[Rows], hi[Rows];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r) {
+      lo[r] = float4(x[base[r] + stripe * 4]);
+      hi[r] = float4(x[base[r] + stripe * 4 + 2]);
+    }
+#pragma clang loop unroll(full)
+    for (uint p = 0; p < 2; ++p) {
+#ifdef NC_MX4_TGLUT
+      const NcMx4Quartets a0 = nc_mx4_unpack_tg(cur.weights[p], lut);
+      const NcMx4Quartets a1 = nc_mx4_unpack_tg(cur.weights[p + 2], lut);
+#else
+      const NcMx4Quartets a0 = nc_mx4_unpack(cur.weights[p]);
+      const NcMx4Quartets a1 = nc_mx4_unpack(cur.weights[p + 2]);
+#endif
+#pragma clang loop unroll(full)
+      for (uint h = 0; h < 2; ++h) {
+        const uint j = 2 * p + h;
+        const float4 u = nc_mx4_quartet(a0, h), t = nc_mx4_quartet(a1, h);
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < Rows; ++r)
+          acc[r][j] = fma(dot(u, lo[r]) + dot(t, hi[r]), scale[j], acc[r][j]);
+      }
+    }
+  } else {
+    NcMx4Quartets q[4];
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+#ifdef NC_MX4_TGLUT
+      q[j] = nc_mx4_unpack_tg(cur.weights[j], lut);
+#else
+      q[j] = nc_mx4_unpack(cur.weights[j]);
+#endif
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < Rows; ++r) {
+      const float4 lo = float4(x[base[r] + stripe * 4]);
+      const float4 hi = float4(x[base[r] + stripe * 4 + 2]);
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4; ++j) {
+        const float4 u = nc_mx4_quartet(q[j / 2], j & 1);
+        const float4 t = nc_mx4_quartet(q[2 + j / 2], j & 1);
+        acc[r][j] = fma(dot(u, lo) + dot(t, hi), scale[j], acc[r][j]);
+      }
+    }
+  }
+}
+
+template<uint Rows, bool Down, typename Out>
+static inline void nc_mx4_pipe_tile(device const uint4* w, device const uchar* scales,
+                                    device const bfloat4* x, device Out* y,
+                                    device const uint* rlist, constant NcMx4Args& a,
+                                    threadgroup float* part, uint row, uint col,
+                                    ushort sg, ushort lane
+#ifdef NC_MX4_TGLUT
+                                    , threadgroup NcMx4Pair* lut
+#endif
+) {
+  const uint n = ((lane >> 1) & 3) + 4 * (lane >> 4);
+  const uint k = 4 * (lane & 1) + (lane & 8);
+  uint base[Rows];
+  float acc[Rows][4] = {};
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < Rows; ++r)
+    base[r] = frag_off(Down ? row + r : rlist[row + r], k, a.K) / 4;
+  w += lane;
+  scales += n;
+#ifdef NC_MX4_TGLUT
+  const ushort tid = sg * 32 + lane;
+  lut[tid] = nc_mx4_pairs[tid];
+  lut[tid + 128] = nc_mx4_pairs[tid + 128];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+  uint stripe = sg * 32;
+  NcMx4Stage cur = nc_mx4_load_stage(w, scales, stripe);
+#pragma clang loop unroll(disable)
+  for (; stripe + 128 < a.K; stripe += 128) {
+    const NcMx4Stage next = nc_mx4_load_stage(w, scales, stripe + 128);
+#ifdef NC_MX4_TGLUT
+    nc_mx4_consume_multi<Rows>(cur, x, base, stripe, acc, lut);
+#else
+    nc_mx4_consume_multi<Rows>(cur, x, base, stripe, acc);
+#endif
+    cur = next;
+  }
+#ifdef NC_MX4_TGLUT
+  nc_mx4_consume_multi<Rows>(cur, x, base, stripe, acc, lut);
+#else
+  nc_mx4_consume_multi<Rows>(cur, x, base, stripe, acc);
+#endif
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < Rows; ++r) {
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+      float v = acc[r][j];
+      v += simd_shuffle_xor(v, 1);
+      v += simd_shuffle_xor(v, 8);
+      if (!k) part[(r * 4 + sg) * 32 + n + 8 * j] = v;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+  for (uint r = sg; r < Rows; r += 4) {
+    threadgroup const float* p = part + r * 128 + lane;
+    const float v = (p[0] + p[32]) + (p[64] + p[96]);
+    nc_mx4_store(y, row + r, col + lane, a.N, v);
+  }
+}
+#endif
+
 template<bool Down, typename Out>
 static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
                              device const bfloat4* x, device Out* y, device const uint* slots,
@@ -424,9 +548,39 @@ static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
       nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
 #endif
       break;
-    case 2: nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-    case 3: nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
-    case 4: nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 2:
+#if defined(NC_MX4_GRP_PIPE_MULTI) && defined(NC_MX4_GRP_PIPE)
+#ifdef NC_MX4_TGLUT
+      nc_mx4_pipe_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane, lut);
+#else
+      nc_mx4_pipe_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+#endif
+#else
+      nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+#endif
+      break;
+    case 3:
+#if defined(NC_MX4_GRP_PIPE_MULTI) && defined(NC_MX4_GRP_PIPE)
+#ifdef NC_MX4_TGLUT
+      nc_mx4_pipe_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane, lut);
+#else
+      nc_mx4_pipe_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+#endif
+#else
+      nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+#endif
+      break;
+    case 4:
+#if defined(NC_MX4_GRP_PIPE_MULTI) && defined(NC_MX4_GRP_PIPE)
+#ifdef NC_MX4_TGLUT
+      nc_mx4_pipe_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane, lut);
+#else
+      nc_mx4_pipe_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+#endif
+#else
+      nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+#endif
+      break;
     case 5: nc_mx4_tile<5, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
     case 6: nc_mx4_tile<6, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
   }

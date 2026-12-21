@@ -749,6 +749,11 @@ static void test_policy() {
   Decoder fixed(m,true);
   assert(!fixed.policy.enabled && fixed.mtp_depth==4);
   unsetenv("DANKATTN_MTP_DEPTH");
+  {
+    Decoder dec_v2(m,true);
+    assert(dec_v2.policy.enabled && dec_v2.policy.v2 && dec_v2.policy.depth==2);
+  }
+  setenv("DANKATTN_NC_ADAPTIVE_V2","0",1);
   Decoder dec(m,true);
   assert(dec.policy.enabled && dec.policy.depth==3);
   dec.feed(Tokens{60,61});
