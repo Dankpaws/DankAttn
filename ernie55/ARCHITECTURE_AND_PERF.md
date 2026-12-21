@@ -4,6 +4,11 @@
 
 This document covers the Metal 4 implementation, memory budget, measured M5 Ultra benchmarks, and key kernel/hardware lessons for `engine/ernie55/` (`ERNIE-5.5-Flash-Preview`, `ernie5_5_moe`).
 
+**Reproducibility at `fb3e2ad`.** Prefill chunks above 16 rows can
+produce different logits across runs, even with greedy decoding.
+`E5_EXACT=1` aligns decode and verification for 1–16 rows. It cannot
+make a longer prefill reproducible. See [determinism and exactness](#determinism-and-exactness).
+
 ## Architecture Overview
 
 - **43 layers** (`H=4096`, 4-stream Sinkhorn mHC residual mixing with 20 Sinkhorn-Knopp iterations per sublayer):
@@ -35,9 +40,9 @@ page boundary, so that shard maps as two pieces: the table as plain page-cached 
 each step, read by `e5_embed` through `iota_buf`) and the rest as the wired GPU buffer. Logits byte-identical
 (`score eval_144` sha1 `2254030f…` before and after).
 
-## Measured Performance (M5 Ultra, 96 GB)
+## Historical performance (recorded in `486cf99`, M5 Ultra, 96 GB)
 
-| Benchmark | Pre-Opt | Current | Notes |
+| Benchmark | Pre-Opt | Optimized | Notes |
 | :--- | :---: | :---: | :--- |
 | 4k prefill (`p5_needle4k`, 3,866 tok) | 1,603 tok/s GPU | **1,797–1,804 tok/s GPU** | `PREFILL_M=1024` (1,776 tok/s wall) |
 | 16k prefill (`p6_needle16k`, 15,864 tok) | 1,517 tok/s GPU (705 wall) | **1,682–1,687 tok/s GPU** (**1,677 wall**) | 2.38x wall prefill speedup |
@@ -63,7 +68,9 @@ each step, read by `e5_embed` through `iota_buf`) and the rest as the wired GPU 
    - `mm1` split-K (both atomic `seq_cst` and non-atomic `mm1_red`) and atomic single-kernel `e5_mhc_m1_fused` all regressed vs Metal's near-free in-encoder `MTLBarrierScopeBuffers`.
    - `W2_BIT` bitwise decode in `mm1` regressed vs `W2_LUT256` constant-memory lookup.
 
-## Serving (since `feat/ernie55-parity`)
+## Serving
+
+At `fb3e2ad`, constrained lanes wait independently for mask and forced-token controls with a five-second deadline. Other ready lanes can continue.
 
 Ported from Hy4 / Inkling2 (`engine/ernie55/serve.inc`):
 
@@ -89,19 +96,21 @@ Ported from Hy4 / Inkling2 (`engine/ernie55/serve.inc`):
 
 ## Determinism and exactness
 
+The historical checks below were documented in `2a84757`.
+
 - `e5_dsa_idx_topk` placed its 2,048 picks in atomic-arrival order, so DSA attention summed in a varying order and
   decode past 2,176 positions was not reproducible. The picks are now bitonic-sorted (decode +1.2%, prefill −1.1% at 16k;
-  `E5_UNSORTED_TOPK=1` restores the old order). `ctest`/`ptest` restore bit-exact at 2,500 positions after that.
+  `E5_UNSORTED_TOPK=1` restores the old order). `ctest`/`ptest` restored bit-exactly at 2,500 positions after that.
 - **Open:** prefill chunks of > 16 rows are not reproducible run to run (pre-existing; old binary, Metal 3 too; a
   1,000-token prompt flips a near-tie at greedy token 9 in ~1 of 4 runs). Commit+wait after every op makes it
   deterministic; syncing after the MoE plan or any one group of ops does not; `E5_OLD_HCA=1` "fixes" it only because
   that path writes f32 where the next kernel reads bf16. Not located yet.
 - **`E5_EXACT=1`** routes every 1..16-row step through one kernel path (mm2, batched MoE, split attention with S=8,
-  one mHC path): `vtest` 16 rows and `ltest` joint lanes then match single-row decode bit for bit (default: max |diff| up
+  one mHC path): `vtest` 16 rows and `ltest` joint lanes then matched single-row decode bit for bit (default: max |diff| up
   to 3.7, argmax flips). Cost: decode 15.4 → 20.5 ms (−33%), mostly the batched MoE path at one row and mm2 vs mm1.
   Off by default.
 
-## Long-context prefill (M=1024 chunk, `E5_PROF=1 E5_PROF_FROM=<pos>`)
+## Long-context prefill (recorded in `2a84757`, M=1024 chunk, `E5_PROF=1 E5_PROF_FROM=<pos>`)
 
 | Chunk at | Total | DSA indexer | HCA attn | MoE |
 | :--- | ---: | ---: | ---: | ---: |

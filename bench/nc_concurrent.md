@@ -7,10 +7,27 @@ the server cache. Save stdout as JSON Lines. There is one object per trial.
 
 ## Quick check
 
-Start `dankattn run nemochonk` and set `--port` to its loopback serving port
-(the script defaults to 8345). On builds supporting detailed timings, set
-`DANKATTN_NC_TIMINGS=1` **on the server** before launching it. Use the same
-setting on each side of a performance comparison.
+Start a dedicated loopback server in another terminal. The client defaults to
+port 8345 and sends no bearer header. Use an isolated instance with authentication
+off. Detailed timing defaults off, so enable it on both servers for a paired run.
+
+```sh
+DANKATTN_NC_TIMINGS=1 dankattn run nemochonk --port 8345
+```
+
+At `fb3e2ad`, `run` inherits the engine default `DANKATTN_NC_MTP_LMHEAD=0`.
+The background `serve` launcher defaults to `32k`. Both default to
+`DANKATTN_NC_FOURTH_MARGIN=0`. Record the launcher and any overrides.
+
+Leave `DANKATTN_NC_LANES` unset and omit `--lanes` for automatic sizing (1–8).
+Record the actual `lanes_capacity` after startup. Client `--streams 1` measures
+one request on that server. Server `--lanes 1` selects single-slot mode, where
+`DANKATTN_NC_RESUME` defaults to 0 instead of paged mode’s 1. Explicit paged
+lanes change `DANKATTN_NC_PF_SLICE` from 1024 to 256 and change speculation,
+branch caching and W8 dispatch defaults. `DANKATTN_NC_MASK_WAIT_US` and
+`DANKATTN_NC_INDEX_MPP` both default to 0. See [all scheduling defaults](../docs/hardware.md#nemochonk-serving-defaults).
+
+Run the client checks from the repository root.
 
 ```sh
 python3 tests/test_nc_concurrent_bench.py
@@ -45,7 +62,7 @@ python3 bench/nc_concurrent.py --contexts 8192 32768 98304 262144 \
 Use `--cases` followed by one or more names to select a subset. The default
 suite excludes session. Requests use low reasoning effort, seed 1 and
 `--temperature 0` (greedy). Supply a positive temperature to sample with the
-server's default min-p. Keep sampling settings identical in paired runs.
+server's default min-p of 0.005. `--sample` collects system metrics. Keep sampling settings identical in paired runs.
 Odd-numbered workers receive half of `--tokens` (default 256) to exercise uneven completion,
 except in reserve and session. `--timeout` sets the socket timeout in
 seconds (default 900).
@@ -147,3 +164,16 @@ reference, invalid stream, or empty run exits nonzero.
 
 Older releases can omit detailed timing and verification fields. Keep those
 nulls when comparing versions.
+
+
+## NC1 result for `6e7abb5` (PR `#126`, merged at `c9cf72a`)
+
+Single-lane NC1 overnight run on Apple M5 Ultra (96 GB, `iogpu.wired_limit_mb=90112`, AC power, `nemochonk-pack-prime-v2`, `LANES=1`, `MTP_LMHEAD=32k`, `FOURTH_MARGIN=0`):
+
+- **Exactness & checks:** 2,305 requests, 0 errors, 0 retries, `power_valid: true`, **220/220** identical at `T=0` and **220/220** identical at `T=1` (`review_required: false`).
+- **Decode medians:** `spec-on` **168.53 tok/s** (launches `[168.40, 168.65]`, `1.97` tok/round; vs `164.76` on `c2915c6`, **+2.3%**); `spec-off` **129.72 tok/s** (launches `[129.79, 129.66]`; vs `124.36` on `c2915c6`, **+4.3%**).
+- **Prefill ladder:** 1K **5,195.28**, 8K **5,906.33**, 32K **5,719.68**, 100K **5,199.97** tok/s (**+10.1% to +13.4%** vs `c2915c6`).
+- **Decode ladder:** 1K **128.13**, 8K **118.39**, 32K **116.25**, 100K **110.98** tok/s (**+3.4% to +4.2%** vs `c2915c6`).
+- **Turns:** 10 pairs, 290/302 (96%) reused, turn-2 prefill **24.1 ms**.
+- **Streams (`LANES=1`):** 1: 154.01 (TTFT 0.07 s), 2: 165.49 (0.75 s), 4: 168.02 (2.40 s), 8: 168.73 (5.63 s) tok/s per-user decode median.
+- **Peak wired:** 79.11–79.51 GB.

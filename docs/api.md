@@ -12,11 +12,29 @@ your client. Both [active Qwen4 packs](../README.md#models) report the same ID.
 | `dankattn run qwen4-35b-prime` | `http://127.0.0.1:8344/v1` | `qwen4-35b-a3b` |
 | `dankattn run qwen4-35b` | `http://127.0.0.1:8344/v1` | `qwen4-35b-a3b` |
 | `dankattn run hy4` | `http://127.0.0.1:8341/v1` | `hy4-flash` |
+| `dankattn run nemochonk` | `http://127.0.0.1:8345/v1` | `nemochonk` |
 
 For [legacy packs](support.md#legacy-packs), the original `qwen4-35b-w8` also uses port 8344,
-`inkling2` uses 8342 and `ernie55` uses 8343. The endpoint descriptions below cover Prime, W4 and Hy4.
+`inkling2` uses 8342 and `ernie55` uses 8343. The table below covers Qwen4 and Hy4.
+NemoChonk also registers chat and text completions, Responses, Messages,
+model discovery, tokenization, health, load and metrics. Its advertised
+`max_group` is 1. Use independent requests for [concurrent serving](../bench/nc_concurrent.md).
 
-If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Bearer <key>` on every request except `/health`.
+## Authentication and disconnects
+
+Authentication defaults off. With a nonempty `DANKATTN_API_KEY` or `--api-key <key>`, send
+`Authorization: Bearer <key>` on every path except exactly `/health`, including models,
+metrics, tokenization and compatibility routes. A missing or incorrect bearer returns
+HTTP 401 (`invalid_api_key`). Host and Origin checks still apply to health probes.
+
+With `server/router.py`, clients authenticate to the router. It removes
+`DANKATTN_API_KEY` and `OPUS_API_KEY` from the backend environment and connects over
+loopback. Keep those backend ports private. A directly launched server checks its own key.
+
+Disconnecting cancels unfinished completion choices, including submissions that finish
+admission late. Stream cleanup also runs if sending the HTTP headers fails before the
+first body chunk. The router interrupts abandoned backend I/O and keeps the model
+in use until the worker or stream reader finishes cleanup.
 
 ## Endpoints
 
@@ -31,6 +49,7 @@ If you set `--api-key <key>` (or `DANKATTN_API_KEY`), pass `Authorization: Beare
 | `GET /v1/models` | Qwen4 and Hy4 | Loaded model metadata and capabilities (`vision`, `parallel_2d`) |
 | `POST /tokenize` | Qwen4 and Hy4 | Token count / IDs (includes expanded image token count on Qwen4) |
 | `GET /health` | Qwen4 and Hy4 | Server and engine readiness |
+| `GET /v1/load` | Qwen4 and Hy4 | Lane count, running and waiting requests, decode and prefill counters |
 | `GET /metrics` | Qwen4 and Hy4 | Prometheus metrics (`GET /v1/metrics` returns JSON) |
 
 ## Prompt reuse in `usage`
@@ -54,11 +73,33 @@ Omit the token limit to accept the server default. An explicit limit must be pos
 
 The server counts the prompt once, uses the smallest cached prefix across choices and sums generated tokens. Prefill time sums the work across choices. Wall time uses the longest choice. For structured output, check `usage.dankattn.schema.valid`. With multiple choices, `schema.choices` contains individual validation results in index order.
 
-Chat Completions validates the final JSON against Draft 2020-12. Use local references such as `#/$defs/item`. Unresolved or external references return a request error. The token mask guides generation using a subset of the schema.
+When requesting logprobs, read answer tokens from `logprobs.content` and reasoning
+tokens from `logprobs.reasoning_content` when present. Responses clients should track
+each output item separately, including successive reasoning, message and function-call items.
 
-Set `response_format.json_schema.strict` to `true` to require a match. Streaming sends the role first, then releases each choice’s content only after validation. Invalid output returns `invalid_structured_output` in the JSON response or an SSE error without `[DONE]`. With strict mode off, clients can read incremental output and inspect the validation result in usage.
+### Structured output
 
-Grouped, constrained, penalized and explicitly strict requests fail on engine loss because a partial replay could change their result. Other requests can resume by prefill. Set `DANKATTN_RESUME=0` to disable recovery.
+Chat Completions checks the original JSON Schema against Draft 2020-12 and resolves
+local `$ref` and `$dynamicRef` fragments such as `#/$defs/item`. Invalid schemas and
+external or unresolved references return HTTP 400, even in unused alternatives.
+The token mask guides generation with a subset of the schema. Final validation
+checks the original constraints, including composition and nullable alternatives.
+
+Send numbers as JSON numbers. The HTTP parser uses `WireFloat` to retain the spelling
+of fractional and exponent values while supporting float sampling options. Schema
+checks use `Decimal` for those values and for decimals parsed from generated JSON.
+This preserves distinctions that binary floats can lose in bounds, `enum` and
+`multipleOf`. Nonstandard constants such as `NaN` and `Infinity` are rejected.
+
+Set `response_format.json_schema.strict=true` to require a match. After the initial
+role announcement, SSE holds each choice until it can send the validated message
+with any enclosing Markdown fence removed. A tool-only turn uses tool validation
+instead. A mismatch returns HTTP 500 with `invalid_structured_output` or, after
+streaming starts, a terminal SSE error without `[DONE]`. Earlier valid choices
+may already have arrived. With strict omitted or false, deltas stream as generated.
+Inspect the final validation result in usage.
+
+Grouped, constrained, penalized and explicitly strict requests fail on engine loss because a partial replay could change their result. Other requests can resume by prefill. Cancellation removes a pending resume or follows the resubmission on the engine pipe if writing has begun. Set `DANKATTN_RESUME=0` to disable recovery.
 
 ## Qwen4 sampling
 
@@ -230,7 +271,11 @@ A local demo is available at `/minds-ui`.
 
 The server rejects `verify_code`, `code_vote` and `code_judge` unless the operator
 sets `DANKATTN_MINDS_ALLOW_CODE=1`. These strategies execute generated Python in a
-restricted subprocess with a per-program timeout of at most 10 seconds. Only enable
+restricted subprocess. For all three, `timeout_s` defaults to 2 and must be finite,
+greater than 0 and at most 10 seconds. For `code_judge`, `judge_temperature` defaults
+to 0.6 and accepts 0 through 100 inclusive. Both options accept integers and
+fractional numbers (including `WireFloat` and Python `Decimal`), reject booleans
+and strings, and convert accepted values to floats. Only enable
 them in an isolated, trusted environment. Treat programs and test results as untrusted.
 Keep execution disabled on shared or public servers.
 

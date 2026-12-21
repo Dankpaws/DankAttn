@@ -1,8 +1,29 @@
 # DankAttn (Hy4) Architecture, Benchmarks & Optimization Log
 
-> Last updated: 2026-11-20 (HEAD after Wave 1–3 latency/multi-lane/indexer wins, M5 Ultra, `pack-g64-gptq-v3`, live on `:8341`).
+## Serving at `fb3e2ad`
 
-## 1. Current Architecture & Live Defaults (`hy4/serve_hy4.sh`)
+`dankattn pull hy4` selects the active `pack-v4-h128-w6`. The v3 pack
+is legacy. The CLI profile uses a 524,288-token main slot and three
+32,768-token side lanes. Launching `hy4/serve_hy4.sh` directly defaults
+to 262,144 plus three 16,384-token lanes and prefers a local
+`models/pack-dfly2b6` if present. Set `HY4_PACK` to pin a pack.
+
+Native Metal sampling now shares the masked sampler's finite-peak
+checks and tie-aware `TopKCut`. Equal logits favor lower token IDs at
+the cutoff. Top-p keeps the shortest eligible prefix reaching the
+requested mass.
+
+Each lane can wait independently in `Row`, `Anchor` or `Spec` for a
+mask (`OPMK`), forced span (`OPFF`) or speculative masks (`OPSM`).
+The five-second control deadline applies to the waiting lane. Ready
+siblings continue decoding. Queued cancellations return a terminal
+result with zero generated tokens. The scheduler excludes cancelled
+requests from decode after prefill.
+
+The following tuning log describes historical builds. Its original
+v3 configuration and timings are separate from the active v4 pack.
+
+## 1. Historical v3 architecture and configuration (`069fc37`)
 
 - **Model / Pack**: `pack-g64-gptq-v3` (42 layers: 30 sliding-window MLA with `nh=64, window=512` in bf16; 12 sparse DSA with `nh=32, selmax=2048` in `kv8`; 4 Engram layers; 5-layer DFly2 drafter).
 - **Serving Topology (`:8341`)**: Continuous multi-lane batching (`engine/hy4/serve.inc`):
@@ -23,9 +44,9 @@
 
 ---
 
-## 2. Verified Benchmarks (M5 Ultra, `pack-g64-gptq-v3`, 12,272-token context)
+## 2. Historical benchmarks (M5 Ultra, `pack-g64-gptq-v3`, 12,272-token context)
 
-| Metric | Baseline (`af65b1e`) | Current (`069fc37`) | Delta |
+| Metric | Baseline (`af65b1e`) | Optimized (`069fc37`) | Delta |
 | :--- | ---: | ---: | ---: |
 | **Prefill 12,272 tok (GPU)** | 9,192 ms (**1,335 tok/s**) | 7,273 ms (**1,687 tok/s**) | **+26.4%** |
 | **Prefill 12,272 tok (wall)** | 9,244 ms (**1,328 tok/s**) | 7,303 ms (**1,680 tok/s**) | **+26.5%** |

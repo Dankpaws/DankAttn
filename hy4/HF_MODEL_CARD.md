@@ -39,13 +39,27 @@ Includes the main 42-layer model, the 5-layer DFly2 speculative drafter (`pack-1
 - **Norms, biases, hyper-connection weights, sinks**: f32
 - **Engram table (`engram.bin`)**: affine **`u4_g32`** (660,006,416 rows × 96 dims, 60 B/row, **36.9 GiB**, streamed from SSD on demand with a 128 MB lock-free userspace row cache)
 
-### Quality vs bf16 Reference
+### Serving at `fb3e2ad`
+
+Native Metal sampling now shares the masked sampler's finite-peak
+checks and tie-aware `TopKCut`. Equal logits favor lower token IDs at
+the cutoff. Top-p keeps the shortest eligible prefix reaching the
+requested mass.
+
+Each lane can wait independently in `Row`, `Anchor` or `Spec` for a
+mask (`OPMK`), forced span (`OPFF`) or speculative masks (`OPSM`).
+The five-second control deadline applies to the waiting lane. Ready
+siblings continue decoding. Queued cancellations return a terminal
+result with zero generated tokens. The scheduler excludes cancelled
+requests from decode after prefill.
+
+### Historical quality vs bf16 (recorded in `c27d0ed`)
 
 Evaluated end-to-end against the unquantized bf16 `tencent/Hy4-flash` checkpoint:
 
 - **`wikitext-2` (24 × 512-token cold-start chunks, 12,288 positions)**: mean KL **`0.293`** (median `0.071`), top-1 agreement **`81.9%`** (parity with `pack-g64-gptq-v3`'s `0.287` / `81.9%`).
 - **`ids96` / `calib2048`**: KL **`0.0481`** (`92.7%` top-1) on `ids96`; KL **`0.0730`** (`89.9%` top-1, max KL `13.03`) on `calib2048`.
-- **Engine bit-exactness**: `vtest` (16-row verify vs 1-row decode), `ntest 4` (4-lane batch vs single-lane), and `jtest 4` (4-lane joint speculation) all pass with **0 differing logits / tokens**.
+- **Engine bit-exactness**: `vtest` (16-row verify vs 1-row decode), `ntest 4` (4-lane batch vs single-lane), and `jtest 4` (4-lane joint speculation) passed with **0 differing logits / tokens**.
 
 ## Hardware & Memory Requirements
 
@@ -73,7 +87,7 @@ dankattn pull hy4
 dankattn run hy4 --cap 32768 --lanes 0
 ```
 
-## Benchmarks (M5 Ultra, `pack-v4-h128-w6`)
+## Historical benchmarks (recorded in `c27d0ed`, M5 Ultra, `pack-v4-h128-w6`)
 
 | Workload | Throughput / Latency | Notes |
 | :--- | ---: | :--- |

@@ -37,6 +37,10 @@ format, checkpoint weights and reference fixtures are unchanged.
 
 ## Standalone Prime packs
 
+At `fb3e2ad`, `dankattn pull nemochonk` selects
+[`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
+To convert an existing native pack instead, use the following procedure.
+
 Run these commands from the repository root with the server environment installed.
 The destination must be new and have space for a complete pack.
 
@@ -75,11 +79,46 @@ an installed GDP overlay, and `w8` or `mxfp8` requires that overlay format.
 Prime accepts `1`, `auto` and `w8`. It rejects `0`, `bf16` and `mxfp8` because
 those weights are absent.
 
-The server launcher defaults to `DANKATTN_NC_MTP_LMHEAD=32k`. This scores
+The `server/nemochonk_serve.sh` launcher defaults to `DANKATTN_NC_MTP_LMHEAD=32k`. This scores
 the first 32,768 vocabulary IDs plus prompt and committed IDs. Prime v2
 shares the W8A16 target head. Day-0 uses BF16. Target verification always
 uses the full vocabulary. Set the variable to `0` for full-vocabulary
 drafting, the standalone engine default.
+
+### Removing redundant scales
+
+For an existing unstripped pack, choose a new destination on disk.
+
+```sh
+python3 nemochonk/convert/strip_mx_fp16_scales.py "$SOURCE_PACK" "$STRIPPED_PACK"
+python3 nemochonk/convert/verify_pack.py --pack "$STRIPPED_PACK"
+```
+
+The converter checks source hashes and tensor descriptors, stages a complete
+pack and publishes it atomically. It removes duplicate FP16 scale slabs from
+trunk MXFP4/MXFP8 tensors and keeps the UE8M0 bytes used by the kernels
+(one per 32 weights). GDP, MTP and vision overlays retain their original
+layout. This step is lossless. The separate two-block reference check
+still reports hypothetical FP16 loss for stripped tensors. The size comparison above predates stripping.
+
+### Decode and prefill defaults at `fb3e2ad`
+
+The bit-exact optimizations enabled in `0cd167e` include pipelined MXFP8
+lookups, small-output single-row W8 dispatch, threadgroup MXFP4 tables,
+pipelined single-token MoE and batched W8 draft-head scoring. The routed
+MXFP4 dispatch clamps each tile to the remaining rows, including partial
+six-row tiles. W8 and MXFP8 handle 13 rows as disjoint 8 + 5 tiles.
+
+Prefill uses the GDP wave kernel, pipelined W8 and grouped MXFP4 kernels
+and fused dense operations by default. Set `DANKATTN_NC_PFM` at build time
+to a multiple of 16 from 2048 through 8192. The build selects 4096 on
+Macs with at least 64 GiB and 2048 otherwise.
+
+The exactness comparison assumes the same weights and arithmetic.
+`DANKATTN_NC_GDP_Q4A` (W8 GDP with representable FP16 metadata) and
+`DANKATTN_NC_W8_PF_I8`, `DANKATTN_NC_MX_PF_I8` and
+`DANKATTN_NC_DSA_PF_I8` are separate opt-in precision experiments.
+`fb3e2ad` leaves `DANKATTN_NC_INDEX_MPP=0` pending Metal qualification.
 
 ### Prime v2 speculation sweep
 
@@ -179,7 +218,9 @@ actual depth histogram, lookup acceptance, prefix selections and replays.
 
 **Experimental batched MTP.** Automatic serving enables batched speculation.
 Set `DANKATTN_NC_LANE_SPEC_MAX_B` below 2 to disable batched drafts.
-This controls how many lanes may draft together. The solo path on lane 0
+The default ceiling is four drafting lanes in automatic serving and two
+with an explicit lane count. If verification cannot run, ready lanes join
+plain decode so that other traffic cannot starve them. The solo path on lane 0
 has its own policy. Constrained requests do not draft in batches; they ride
 along at width 1 (see below).
 
@@ -207,9 +248,7 @@ share one GPU submission. Only committed labels advance the persistent
 draft cursor.
 
 Deeper proposals are only probed by a lane drafting alone. Batches of two
-or more draft one token per lane (`DANKATTN_NC_LANE_GROUP_DEPTH`, default 1):
-in the 2026-12-19 Studio study, depth-2 probes in batches rarely held and
-their windows cost 2–5% against fixed depth 1.
+or more draft one token per lane (`DANKATTN_NC_LANE_GROUP_DEPTH`, default 1).
 
 In sampled batches, lanes that cannot draft, such as constrained requests,
 lanes without draft state or lanes near a token limit, ride in the
@@ -223,10 +262,7 @@ A constrained lane needs the server's next mask before each step. The
 server usually answers within a few hundred microseconds, but the
 scheduler does not wait, so the lane often misses every other step while
 its siblings run. `DANKATTN_NC_MASK_WAIT_US=3000` (opt-in, default 0) waits
-up to that long for the mask when another lane could run. In the study it
-cut time to the last token of mixed schema batches by 13–25% and removed a
-bimodal 3.4 s / 5.0 s split, but its siblings slowed by up to 20% because
-they no longer get the constrained lane's turns.
+up to that long for the mask when another lane could run. This can improve latency for the constrained lane at the expense of its siblings.
 
 The earlier group fallback is off by default
 (`DANKATTN_NC_LANE_GROUP_PAUSE=1` restores it). It measured progress of the
@@ -239,7 +275,7 @@ triggered it often enough that it lost to always drafting. Setting
 
 The W8 and MXFP8 paths use six- or eight-row tiles when the entire batch
 divides evenly into those tiles. In particular, three lanes with one draft
-each need one six-row tile. Other batches use exact five-row tiles when
+each need one six-row tile. Thirteen rows use 8 + 5. Other batches use exact five-row tiles when
 possible, or four-row tiles with a partial last tile.
 
 For unmasked min-p sampling without top-k, nucleus filtering, penalties or
@@ -256,14 +292,10 @@ Within those classes, eviction weighs rebuild cost and reuse
 (GreedyDual-Size-Frequency). A checkpoint's priority is the eviction
 inflation at its last save or resume, plus its hit count times its rebuild
 cost. The cost is the tokens past its nearest valid ancestor plus 192 for
-the fixed prefill overhead (about 40 ms on the M5 Ultra). Each eviction
+the fixed prefill overhead (in token units). Each eviction
 raises the inflation to the victim's priority. Long prompts outlive many
 short requests, often-reused short prompts outlive single-use answers, and
-unused entries still age out. Without the hit count, short shared prompts
-were evicted ahead of answers nobody resumed, costing 42–180 ms of prefill
-per lane. Every request saves up to two
-checkpoints, so with 32 slots plain least-recently-used order dropped a
-28.8K prompt after about 16 short requests; re-prefilling it took 17.7 s.
+unused entries still age out. The hit count helps protect short shared prompts against one-off answers.
 `DANKATTN_NC_CKPT_EVICT=lru` restores the previous order.
 
 To exercise each commit length deterministically, set
@@ -335,11 +367,44 @@ stay under `build/nemochonk-gate.*`. The token-only fixture command cannot
 evaluate vision embeddings. Score vision separately from the final image-end
 token onward when image fixture input is available.
 
+## Release checks
+
+Run the checks separately against the same Prime pack with MTP.
+
+```sh
+engine=build/dankattn-nemochonk
+"$engine" "$NEMOCHONK_PACK" pfcheck-large
+DANKATTN_NC_LANES=8 "$engine" "$NEMOCHONK_PACK" lanecheck
+DANKATTN_NC_LANES=1 DANKATTN_NC_RESUME=1 "$engine" "$NEMOCHONK_PACK" resumecheck
+```
+
+The #124 verification record (`b9a4e4d`, M5 Ultra, stripped Prime v2)
+reports seven prefill lengths passing (17, 32, 128, 819, 820, 2048, 4096),
+zero maximum absolute difference against isolated decode in six lane cases,
+and 14 single-slot resume cases passing (five lengths with speculation off
+and on, plus four assistant cases). Set the lane count in the environment.
+A bare `pfcheck-large` checks finite final prefill and next-step logits.
+Use the reference flags below to test byte equality across builds.
+
 ## Benchmarks and provenance
 
-Verified on **Apple M5 Ultra (96 GiB, 64-core GPU, macOS 27.3, `iogpu.wired_limit_mb=90112`)**, `CAP=1048576`, `v2026.12.17.1` (`eb2d924`), native v1 pack (`nemochonk-pack`, 40 blocks + MTP + vision), median of 3 CLI runs:
+### Prime NC1 overnight (`6e7abb5` / PR `#126`, merged at `c9cf72a`)
 
-| Workload | Serial (`OVERLAP=0`) | Overlap (`OVERLAP=1`) | Day-0 (`v2026.12.17`) |
+Verified on **Apple M5 Ultra (96 GiB, 64-core GPU, macOS 27.3, `iogpu.wired_limit_mb=90112`)**, `nemochonk-pack-prime-v2`, `CAP=1048576`, `LANES=1`, `MTP_LMHEAD=32k`, `FOURTH_MARGIN=0` (2,305 requests, 0 errors, 0 retries, **440/440** identical across `T=0` and `T=1`):
+
+| Metric | `c2915c6` (`v2026.12.18`) | `6e7abb5` (`#126`) | Delta |
+| --- | ---: | ---: | ---: |
+| `spec-on` decode median (tok/s) | 164.76 | **168.53** | +2.3% |
+| `spec-off` decode median (tok/s) | 124.36 | **129.72** | +4.3% |
+| 1K / 8K / 32K / 100K prefill (tok/s) | 4,580 / 5,268 / 5,134 / 4,724 | **5,195 / 5,906 / 5,720 / 5,200** | +10.1% to +13.4% |
+| 1K / 8K / 32K / 100K decode (tok/s) | 123.02 / 113.86 / 112.06 / 107.34 | **128.13 / 118.39 / 116.25 / 110.98** | +3.4% to +4.2% |
+| Peak wired (GB) | 78.95–79.33 | 79.11–79.51 | — |
+
+### Historical native pack
+
+Verified on **Apple M5 Ultra (96 GiB, 64-core GPU, macOS 27.3, `iogpu.wired_limit_mb=90112`)**, `CAP=1048576`, reported test build `eb2d924` (recorded in `v2026.12.17.1`, tag commit `90fb7c5`), native v1 pack (`nemochonk-pack`, 40 blocks + MTP + vision), median of 3 CLI runs:
+
+| Workload | Serial (`OVERLAP=0`) | Overlap (`OVERLAP=1`) | Day-0 (`fa9e3a0`) |
 | --- | ---: | ---: | ---: |
 | `long_3k` prefill (3,072 tok) | 4,592.2 tok/s | **4,652.2 tok/s** | 2,555.9 tok/s (1.82×) |
 | `raw_code` 128-tok AR decode | 87.06 tok/s | **95.43 tok/s** | 53.0 tok/s (1.80×) |
@@ -361,6 +426,15 @@ the lane count. A pack that already exceeds the allowance retains the old
 single-slot warning. The engine never edits the system limit. CLI numerical
 checks and throughput modes retain their explicit lane configuration.
 
+The shared KV pool uses 256-token pages. Per-lane prompt and assistant
+Radix checkpoints track parent IDs. The engine deduplicates matching token
+sequences with compatible speculation state, pins active references and
+keeps possible fork points while space permits. Readers share immutable
+pages without copying and copy writable tails on restore.
+
+The scheduler drains queued cancellations even when every lane is busy.
+When retiring lanes it rebuilds the draft shortlist from active histories.
+
 The engine allocates Metal buffers once. A request takes physical KV pages
 as it advances. Every lane has the same logical context limit. The scheduler
 charges each full prompt, including queued prefill slices, plus enough output
@@ -376,8 +450,8 @@ A running request can wait at a page boundary with its state intact. This
 assumes clients eventually send required grammar masks or cancel. Images
 require lane zero. Cancelling or finishing returns a lane's grant.
 
-Decode work alternates with prefill slices. After four missed slices an
-unrelated prefill gets priority over shorter arrivals. Work toward a shared
+The scheduler alternates decode with shortest remaining prefill (SRPF)
+slices. After four missed slices an unrelated prefill gets priority over shorter arrivals. Work toward a shared
 fork also advances its waiters. Before doing local work, a waiting request can
 switch from a warm ancestor to a newer matching checkpoint. While the
 shared extension remains in the cache, eviction treats that ancestor as a
@@ -399,7 +473,7 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | --- | --- | --- | --- |
 | `DANKATTN_NC_LANES` | Automatic for serving | `1..16` | Explicit lane count subject to the engine budget. `1` selects the single-slot path. |
 | `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
-| `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Radix checkpoint target. `0` disables the pool. Positive targets are clamped to 4–64, then reduced to fit available memory. |
+| `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Radix checkpoint target. `0` disables checkpoints while retaining paged KV. Positive targets are clamped to 4–64, then reduced to fit available memory. |
 | `DANKATTN_NC_GDP_WAVE` | `1` | Default-on | Use the wave kernel for GDP prefill over 16 tokens. By default each SIMD group keeps one value row in registers. |
 | `DANKATTN_NC_INDEX_MPP` | `0` | Opt-in | Use matrix scoring for even verification batches when each row pair covers consecutive positions in one lane starting at position 131072 or later. |
 | `DANKATTN_NC_BOUNDARY_LOGITS` | `1` | Default-on | With branch cache, finalize shared and late boundaries with raw logits so exact repeats can mount them. Assistant snapshots still require a suffix. |
@@ -413,7 +487,7 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_NC_W8_PAIR_MASK` | Automatic W8 GDP `92`, otherwise `0` | Paged | Pair output columns for batched W8 matrix row counts selected by the bit mask (92 selects 2, 3, 4 and 6). |
 | `DANKATTN_NC_OVERLAP` | Automatic paged W8 GDP `1`, otherwise `0` | `0`, `1` | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
 | `DANKATTN_NC_PREFIX` | `1` | Default-on (`0` disables) | GDP prefix banks (`keep=1..4`) + compact update tape (`keep=5..15`) for partial-commit rollback. |
-| `DANKATTN_NC_MTP_LMHEAD` | `32k` launcher, `0` engine | Configurable | Draft shortlist or full vocabulary (`0`). |
+| `DANKATTN_NC_MTP_LMHEAD` | `32k` shell launcher, `0` engine | Configurable | Draft shortlist or full vocabulary (`0`). |
 | `DANKATTN_NC_FOURTH_MARGIN` | `0` | Opt-in (positive) | GPU confidence margin threshold for attempting a 4th MTP draft. |
 | `DANKATTN_NC_ADAPTIVE` | `0` | Opt-in (`1`) | Request-local adaptive MTP depth (1–3 + AR cooldown) and lookup profitability tracking. |
 | `DANKATTN_NC_CONSTRAINED` | `0` | Opt-in (`1`) | Enable speculative decoding on grammar-constrained (`json_object` / `json_schema`) requests. |
@@ -423,7 +497,7 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_NC_MASK_WAIT_US` | `0` | Opt-in (`0..50000`) | Wait this long for a constrained lane's next mask before stepping its siblings. |
 | `DANKATTN_NC_CKPT_EVICT` | `cost` | `lru` restores LRU | Radix checkpoint eviction order within protection classes. |
 | `DANKATTN_NC_RESUME` | Paged `1`, single-slot `0` | `0`, `1` | Enable text-prompt checkpoints. Explicit `0` disables the paged Radix pool even in automatic serving. |
-| `DANKATTN_NC_RESUME_SLOTS` | `3` | With `RESUME=1` (`1..4`) | Number of retained prompt checkpoint boundaries along the active lineage. |
+| `DANKATTN_NC_RESUME_SLOTS` | `3` | Single-slot with `RESUME=1` (`1..4`) | Number of retained prompt checkpoint boundaries along the active lineage. |
 | `DANKATTN_MTP_DEPTH` | unset | Optional (`1..4`) | Fix MTP draft depth; overrides both `DANKATTN_NC_ADAPTIVE` and `DANKATTN_NC_FOURTH_MARGIN`. |
 | `NEMOCHONK_CAP` / `DANKATTN_CAP` | `1048576` | Server/CLI | Context capacity (affects KV and checkpoint memory budget). |
 
@@ -443,13 +517,12 @@ reject nonfinite logits.
 Set `DANKATTN_NC_RESUME=1` on the worker to retain multiple text-prompt
 checkpoints in memory along the active conversation lineage (`3` boundaries by
 default, configurable from `1` to `4` with `DANKATTN_NC_RESUME_SLOTS`). A
-follow-up request with matching speculation mode restores the longest strict
+follow-up request with matching speculation mode restores the longest compatible
 token prefix and invalidates any skipped descendants because KV/index storage
 is shared. When full, the cache preserves the root boundary (when 2+ slots are
-configured) and recycles the oldest intermediate boundary. Equal-length retries
-cannot reuse their own boundary (logits must be recomputed), but can still
-reuse a shorter matching ancestor. Images, mode changes, cancellation, or
-errors discard checkpoints.
+configured) and recycles the oldest intermediate boundary. Equal-length
+retries can restore saved raw logits. Images, mode changes, cancellation
+or errors can invalidate a lineage.
 
 Use only within one trust domain since the cache is shared across requests on
 that worker. The default is off. Each checkpoint uses about 30.375 MiB plus
@@ -458,6 +531,11 @@ default 3 slots). If all requested slots do not fit within the engine's
 86.5 GiB wired-memory budget (after GDP prefix banks), resume is disabled with
 a warning. The worker reports reused tokens through OPUS. Prefill chunk
 boundaries can affect floating-point reductions.
+
+A single decoding slot can retain multiple lineages. `DANKATTN_NC_LINEAGES`
+requests two by default (1–8), with `DANKATTN_NC_SIDE_CAP=16384` for side
+lineages, capped at the main capacity. Extra lineages and assistant snapshots
+require sufficient wired headroom.
 
 Run `DANKATTN_NC_RESUME=1 build/dankattn-nemochonk PACK resumecheck` for
 uninterrupted versus restored logits and drafts. Run
@@ -468,7 +546,7 @@ for the protocol test.
 Check `usage.prompt_tokens_details.cached_tokens` on chat responses. A tool
 result can reuse the prompt before the last assistant reply even when the
 client reformats that reply. Keep tool schemas, settings and prior history
-stable. An unrelated request can still invalidate the shared lineage, including
+stable. An unrelated request can still displace a lineage, including
 an automatic chat title. See the [optional OpenCode plugin](../integrations/opencode/README.md).
 
 ### Documented dead ends

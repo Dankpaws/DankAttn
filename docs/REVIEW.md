@@ -37,7 +37,12 @@ The PR keeps every rule in [CONTRIBUTING → Non-negotiables](../CONTRIBUTING.md
 
 ## 5. Correctness on the gated machine
 
-- `ci-cpu` is green.
+- Check the [CPU runner](../tests/ci_cpu.sh) and its log for failures and skips.
+  It runs the OpenChamber, Native and Minds suites, NemoChonk decoder and pack
+  checks, and the #124 additions `test_strip_mx_fp16_scales.py` and
+  `test_nc_release_fixes.cpp`. Shell syntax checks include `sync.sh` and
+  `bin/dankattn`. For affected changes, check `test_nonblocking_ctrl.cpp` and
+  `test_publication_locks.py` separately. Neither runs in `ci-cpu`.
 - The Studio gate passed on the PR's merge commit, linked in the PR. The maintainer runs it after
   step 1: **Actions → studio-gate → Run workflow**, with the PR number and the "read the full diff" box
   ticked. Select `active` for shared changes or `qwen4` for Qwen-only work. Use `all` to

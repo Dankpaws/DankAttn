@@ -15,6 +15,12 @@ Engram table and drafting implementation. The two engines share the Metal runtim
 - **SSD prefix cache**: Slot 0 saves and restores long-context KV/indexer state asynchronously to local SSD (`HY4_PCACHE`, `F_NOCACHE`) so side lanes do not stall on disk I/O.
 - **Interleaved chunked prefill**: Prefill yields between chunks and drops chunk size (`HY4_PF_DEC_CHUNK`, default 256) whenever decode lanes are active to bound inter-token latency.
 
+[NemoChonk concurrent serving](../nemochonk/ARCHITECTURE_AND_PERF.md#concurrent-serving)
+shares a pool of 256-token KV pages. Radix checkpoints share immutable pages and copy
+writable tails. Successive turns on one lineage replace redundant ancestors while
+branches can retain a shared parent. The scheduler alternates decode with shortest
+remaining prefill first (SRPF) slices and prioritizes prompts after four missed slices.
+
 ## Repository Layout
 
 ```
@@ -56,7 +62,12 @@ engine/
     spec.inc            Single-lane and joint multi-lane speculation
     serve.inc           Binary protocol ('OPUS'/'OPCX' frames) + continuous multi-lane scheduler
     main.mm             CLI driver (bench, spec, vtest, ntest, ctest, jtest, pprof, dprof, serve)
+  nemochonk/
+    nemochonk.mm        Metal dispatch, KV pool and checkpoint storage
+    checkpoint_pages.h  Copy-on-write page sharing and tail copies
+    serve.inc           Lane admission, prefill scheduling and batched decode
 server/
+  nemochonk_server.py   NemoChonk HTTP front end on :8345
   completion.py         Per-choice chat state, streaming and JSON results, usage and cancellation
   engine_frontend.py    Shared subprocess supervisor, binary framing, prefix splicer, HTTP helpers
   inkling2_server.py    OpenAI-compatible FastAPI server for Inkling-2-Mini (tools, reasoning, :Nx-fast / :Nx-select)
@@ -76,6 +87,8 @@ convert/
   draft_head.py         Appends a vocabulary-restricted draft head
   pack_dflash2.py       Packs the RadixArk DFlash2 drafter as an overlay
 tools/
+  check_pack.py         Per-family launch checks for local and downloaded packs
+  pack_install.py       Staged publication, destination checks and writer locks
   ngram_pack.py         Packs the PLE n-gram table for SSD
   mini_qwen4.py, golden_hf.py, compare.py  Synthetic fixtures, transformers reference logits, logit comparison
 tests/
@@ -101,6 +114,19 @@ hy4/
   convert/              Checkpoint conversion, GPTQ calibration, Engram & DFly2 packing
   ref/                  Reference comparison scripts
 ```
+
+## Build and pack updates
+
+`build.sh` locks each output separately, compiles to a temporary file and checks that
+the source revision stayed fixed before replacing the executable. It records the
+revision in `<exe>.revision` and the binary digest and build configuration in
+`<exe>.build-info`. The CLI checks the revision and digest on launch. Rebuild explicitly
+after editing uncommitted sources because Git HEAD stays the same.
+
+Pack writers share `publication_lock()` in `tools/pack_install.py`. It locks the parent
+directory so the lock survives a directory exchange. Staged writers recheck the
+destination fingerprint under the lock before publication. Direct writers use
+`in_place()` from the first pack read through the final write.
 
 ## Converting a Checkpoint
 
@@ -184,6 +210,25 @@ as skipped. The runner can stop a local server, so use the individual tests belo
 A short check covers only the operation it runs. For example, if a change affects Hy4 batching,
 compare batched and solo results with `ntest`. Run `sh build.sh all` to check compilation of
 the whole distribution, including legacy engines.
+
+### NemoChonk verification
+
+For the Prime pack installed by `dankattn pull nemochonk`, run these checks from the
+repository root on Apple Silicon with sufficient memory. Numerical checks use explicit
+lane settings even when serving would select them automatically.
+
+```sh
+sh build.sh nemochonk
+pack=models/nemochonk-pack
+.venv/bin/python tools/check_pack.py "$pack" nemochonk
+DANKATTN_NC_LANES=2 build/dankattn-nemochonk "$pack" lanecheck
+DANKATTN_NC_LANES=1 DANKATTN_NC_RESUME=1 build/dankattn-nemochonk "$pack" resumecheck
+```
+
+For `pfcheck-large`, save a baseline with `DANKATTN_NC_PFCHECK_SAVE=<file>`.
+On the candidate build set `DANKATTN_NC_PFCHECK_REF=<file>` and
+`DANKATTN_NC_PFCHECK_STRICT=1` to require a reference comparison. Keep the pack
+and test settings fixed.
 
 ### Qwen4
 

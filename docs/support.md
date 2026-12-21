@@ -22,6 +22,14 @@ paired benchmarks to decide whether to keep a change and run the full protocol w
 there's a meaningful performance or quality claim to publish. [Published runs](https://bench.dankpaws.com/)
 stay tied to their build, pack and machine. A new release doesn't refresh them automatically.
 
+## Known hardware issue
+
+[Open issue #11](https://github.com/Dankpaws/DankAttn/issues/11) tracks nondeterministic
+Qwen4 routed-MoE prefill on M4 Max. Identical prompts can produce different greedy
+output. Qwen4 serving remains disabled by default there. The override in the
+[hardware table](../README.md#hardware) is for validation only. A memory profile
+doesn't establish correctness on a particular chip.
+
 ## When the list changes
 
 I can try a model, publish an experiment or accept a contribution without committing to
@@ -29,9 +37,10 @@ test that configuration on future releases. When a new pack does a job better, m
 point is to replace the one I used for that job. Adding another active pack makes sense
 when it serves a different workload or reaches Macs the current ones can't.
 
-**Experimental Day-0 candidate (`v2026.12.17`):** `nemochonk` (`NemoChonk-Nano-95B-A7B-Preview`)
-has experimental Day-0 support and is being evaluated as a potential replacement for `hy4`
-(Hy4-flash). If promoted, Hy4-flash will move to the legacy list below.
+NemoChonk remains experimental. The RC lists `nemochonk` under “Active packs” in
+`models` and `doctor` and pulls [`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
+The default [Studio gate](development.md#verification--tests) still exercises Qwen4
+Prime, W4 and Hy4-flash v4. Hy4 remains active while NemoChonk is evaluated.
 
 If you have a candidate, [open a proposal](https://github.com/Dankpaws/DankAttn/issues/new?template=new-model-or-feature.yml)
 before doing a port. Tell me what you'd use it for, which pack it could replace or what

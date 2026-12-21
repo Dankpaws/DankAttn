@@ -42,6 +42,11 @@ Build and test engine changes on Apple Silicon before requesting a merge. For do
 check the examples and links. For CPU-only changes, run the relevant tests and explain what
 they cover. Mark inapplicable checks as such.
 
+Run `sh tests/ci_cpu.sh` for the [CPU workflow](.github/workflows/ci-cpu.yml).
+CI uses Python 3.12, `requirements.lock`, `tests/requirements-ci.txt`, CPU
+PyTorch 2.10.0 and `DANKATTN_CI_REQUIRE_CONVERT=1`. Use a checkout with tags
+for the upgrade tests. Register new standalone tests in the runner.
+
 Document the test setup and results in your PR.
 
 - Tested commit SHA, model and pack revision, and any known limitations

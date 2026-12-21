@@ -8,7 +8,10 @@ There are no client source patches.
 ## Connect
 
 Use Python 3.11+ on Linux or macOS with `aiohttp`. Point the endpoint at a
-loopback DankAttn server or local tunnel with native tools enabled. For an
+loopback DankAttn server or local tunnel with native tools enabled.
+The adapter accepts `http://127.0.0.1:<port>/v1` only, without credentials,
+query or fragment. The example uses a tunnel on port 1234. Qwen4 defaults
+to 8344. The adapter sends no bearer token and does not follow redirects. For an
 interactive session, merge this fragment into a **disposable** OpenCode profile,
 replacing the example paths and port. Use the same server for the
 OpenAI-compatible chat provider with tool support enabled.
@@ -38,6 +41,23 @@ requires review. Stop interrupts the session and the adapter drops the HTTP
 connection on MCP cancellation. Backend work can continue until it detects
 the disconnect. Stock UI shows running state. Adapter progress notifications
 carry elapsed time when the client supplies an MCP progress token.
+
+### Request IDs, streaming and Stop at `fb3e2ad`
+
+Give each outstanding MCP call a distinct JSON-RPC ID. Reusing an active
+tool call's ID returns `-32600` with `id: null`. The original call remains
+registered, so `notifications/cancelled` with its `params.requestId` still
+targets it. A non-null `params._meta` must be an object (`-32602`).
+Unexpected task failures return `-32603` against the original ID.
+The adapter reports JSON decoding and recursion errors as `-32700`.
+If the parser accepts a nested array, the adapter rejects it as an invalid
+request (`-32600`). In both cases it continues reading the next line.
+
+Native calls return a complete JSON result. Progress notifications are
+separate from chat streaming. The chat frontend schedules cancellation
+without blocking the event loop and excludes cancelled streams from
+replay if the engine exits. Responses and Anthropic event streams also
+release their resources on disconnect, including failures sending headers.
 
 For standalone per-call use, ask for more alternatives with `mode=max`, a shorter attempt with
 `mode=direct`, or specify `budget_ms` in the request. Check the resulting
@@ -90,7 +110,9 @@ The cases file is an array. For example,
 The runner posts prompts unchanged through OpenChamber's session API and
 observes the matching stock UI in Chromium. The driver waits for a stored first token or tool before cancelling so Stop does not discard a pending prompt. Stop uses the browser when
 available and records an API fallback separately. Cancellation targets the
-first turn. Consecutive cases with the same overlap string run concurrently
+first turn. If a turn fails, the runner also attempts a session interrupt
+with a five-second timeout. A failed interrupt is recorded as `interrupt_error`
+alongside the original failure. Consecutive cases with the same overlap string run concurrently
 against the same inference endpoint, each with its own OpenChamber process
 to keep the active project independent. Check timestamps for actual overlap.
 Use `--arm direct` or `--arm native` for independent runs against different
@@ -116,7 +138,10 @@ An example config for a paired comparison on the same native-capable server is
 }
 ```
 
-Without a config the direct arm omits the native field. Explicitly disable
+The runner sets both `model` and `small_model` to the selected provider
+model. Its text-only provider reads `reasoning_content` and sets header
+and chunk timeouts to 900,000 ms. Without a config the direct arm omits
+the native field. Explicitly disable
 native routing as above if the server defaults to automatic routing. The
 native arm overrides the field with auto and adds the MCP tools. The driver
 does not force tool calls or grade answers. `turn_budget_ms` optionally

@@ -2,9 +2,28 @@
 
 ## Unreleased
 
-- NemoChonk serving selects up to eight lanes based on memory headroom. Concurrent requests can reuse work beyond a cached parent. Admission reserves prompt and verification space as requests progress. Explicit lane settings still take precedence.
+### Upcoming release — `release/2026-12-20-rc` (`c9cf72a`)
+
+[Changes since `v2026.12.18` (`c2915c6`)](https://github.com/Dankpaws/DankAttn/compare/v2026.12.18...c9cf72a) cover PRs #116–#124 and #126.
+
+#### NemoChonk Prime
+
+- `dankattn pull nemochonk` now selects [Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
+- Lanes draw from a shared KV pool in 256-token pages. Radix checkpoints share pages by copy-on-write, deduplicate successive checkpoints within each conversation lineage and retain useful branch points for sibling requests.
+- The server selects up to eight lanes based on memory headroom and reserves space for prompts and verification as requests progress. Explicit lane settings still take precedence. The scheduler interleaves decode with shortest remaining prefill first (SRPF) slices and gives waiting prompts priority after four missed slices.
+- Enabled bit-exact decode and prefill optimizations including pipelined MXFP8 lookups, single-row W8 projections, pipelined W8 prefill and fused dense prefill. MPP index scoring remains opt-in (`DANKATTN_NC_INDEX_MPP=0` by default).
 - Added a [streaming benchmark](bench/nc_concurrent.md) for concurrent agents, with optional queue, token and speculative verification timings.
+
+#### Tooling and correctness
+
 - `qwen4/ref/calibrate.py` and the text-only f32 reference `qwen4/ref/golden.py` it runs are now public, so the importance statistics (`calib-2048.pt`) that `convert/pack.py` reads can be regenerated for a new checkpoint. The script's docstring gives the exact file list and settings behind the shipped Qwen4 statistics. `golden.py` is also the text oracle `golden_vl.py` already expected beside it. Validated on Qwen4-35B-A3B only.
+- [Deep Audit, passes 1 and 2 (#124)](https://github.com/Dankpaws/DankAttn/pull/124) added revision and digest checks, automatic rebuilds, incomplete-setup recovery and a failing `doctor` exit status for unhealthy setups. Pulls validate staged packs before atomic installation. Publication locks coordinate pack and sidecar writers.
+- Fixed sampler parity for duplicate allowed IDs in Thousand Minds, masked top-k ties, top-p histogram carries and speculative stop and penalty accounting. Stalled control messages no longer block sibling lanes.
+- Kept unmasked CPU logit scans branch-light on finite rows ([#126](https://github.com/Dankpaws/DankAttn/pull/126)), restoring `T=1` decode throughput without weakening `NaN`/`±inf` handling. NC1 overnight on M5 Ultra (`6e7abb5`, 2,305 requests, 440/440 exact): `spec-on` **168.53 tok/s** (+2.3% vs `v2026.12.18`), `spec-off` **129.72 tok/s** (+4.3%), prefill **+10.1% to +13.4%**.
+- Fixed cancellation and disconnect cleanup, strict schema enforcement, reasoning logprobs and Responses item boundaries. OpenChamber recovers stdio framing and interrupts cancelled turns.
+- Hardened conversion and overlay validation, preserved GDP overlays during MX scale stripping and expanded CPU regression coverage.
+
+**Known issue.** Qwen4 serving remains disabled by default on M4 Max due to [routed-MoE prefill nondeterminism (#11)](https://github.com/Dankpaws/DankAttn/issues/11).
 
 ## v2026.12.17.1
 
@@ -27,7 +46,7 @@
 ## v2026.12.17
 
 - **Experimental Day-0 support for NemoChonk-Nano-95B-A7B-Preview (`nemochonk`):** Native Metal 4 engine (`build/dankattn-nemochonk`, port `:8345`) for `mistralai/NemoChonk-Nano-95B-A7B-Preview` (95B total / 7B active, 40 blocks: 32 Gated DeltaProduct + 8 DSA sparse-MQA with per-layer FP8 top-2048 indexers, 3-stream wide residuals, 512-expert top-10 latent MoE, depth-3 MTP speculative drafter, and Pixtral ViT vision overlay).
-- **Day-0 Hugging Face pack:** `dankattn pull nemochonk` / `dankattn run nemochonk --pull` downloads `Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn` (native MXFP4 routed experts, MXFP8 projections, BF16 recurrent/vision weights; Day-0 layout with potential pack refinements and full protocol v0.4 benchmarks to follow).
+- **Day-0 Hugging Face pack:** In `v2026.12.17`, `dankattn pull nemochonk` downloaded `Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn` (native MXFP4 routed experts, MXFP8 projections, BF16 recurrent/vision weights; Day-0 layout with potential pack refinements and full protocol v0.4 benchmarks to follow).
 - **Lineup note:** NemoChonk is being evaluated as a potential replacement for Hy4-Flash; if promoted, Hy4-Flash will move to legacy mode.
 - **Verified M5 Ultra (96 GB) Day-0 numbers:** 3K prefill **2,555.9 tok/s**, plain AR decode **53.0 tok/s**, MTP depth-3 speculative decode **90.5 tok/s** (79.5% acceptance), `vtest`/`pfcheck` **`0.000e+00`**, and `raw_code` / `chat_primes` / `long_3k` KL **3.25e-3 / 5.33e-3 / 2.54e-2** (100% top-1 on scored rows vs FP32 golden).
 - **Updater & Python environment:** `update.sh` and `dankattn update` now recognize and rebuild `nemochonk`; `tiktoken` (and `regex`) are added to `requirements.txt` and `requirements.lock` so Tekken v15 works out of the box after updating.
