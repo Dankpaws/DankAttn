@@ -352,7 +352,7 @@ struct Model::Impl {
   // All scratch keys are literals. Resolve them at compile time while keeping
   // allocations lazy and checking each request against the original size.
   static constexpr std::string_view scratch_names[] = {
-    "argmax_part", "attn_part", "beta", "beta_l", "cidx", "codes", "combined", "decay", "dense",
+    "argmax_part", "lora_tmp", "attn_part", "beta", "beta_l", "cidx", "codes", "combined", "decay", "dense",
     "draft_gumbel", "draft_hidden", "draft_logits", "draft_tokens", "dummy", "expert_h", "expert_z", "fourth_gate", "frag", "g", "gate", "gdp_o", "greedy_tokens",
     "hidden", "ids", "ind", "k", "ki", "latent", "logits", "mixed", "mtp_r", "mtp_x", "norm",
     "nslots", "o", "ogate", "partials", "prob", "q", "q8", "qi", "qkv", "qs", "rcnt", "rlist",
@@ -451,6 +451,7 @@ struct Model::Impl {
       mtl::die(("LoRA shape mismatch for " + name).c_str());
     NcLoraArgs la{n, k, M, lp.r};
     (void)order; // Always serialize LoRA down->up because lora_tmp is shared across layers.
+    lora_tmp = tmp("lora_tmp", size_t(PFM) * lora_max_r * sizeof(float));
     run(relu2_x ? nc_lora_down_relu2 : nc_lora_down, grid(lp.r, M), 128, {raw_x, lp.A, lora_tmp}, la, 3, Joined);
     run(bf16_out ? nc_lora_up_bf16_out : nc_lora_up_f32,
         grid((n + 127) / 128, M), 128, {lora_tmp, lp.B, y}, la, 3, Joined);
@@ -2379,7 +2380,6 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (host.active()) {
       lora_max_r = host.max_r;
       size_t tmp_bytes = size_t(PFM) * lora_max_r * sizeof(float);
-      lora_tmp = m.C.buf(tmp_bytes);
       for (const auto& [name, ph] : host.pairs) {
         LoraGpuPair gp;
         gp.n = ph.n; gp.k = ph.k; gp.r = ph.r;
@@ -2502,6 +2502,12 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   m.gpu.add_heap(heap);
   m.gpu.add_buffers(files);
   m.gpu.add_buffers(m.C.made);
+  if (lora_active()) {
+    std::vector<Buffer> lbufs;
+    lbufs.reserve(lora_gpu.size() * 2);
+    for (const auto& [_, gp] : lora_gpu) { lbufs.push_back(gp.A); lbufs.push_back(gp.B); }
+    m.gpu.add_buffers(lbufs);
+  }
   keeper.start({m.gpu.own_rs},1000);
 }
 Model::Model(const string& pack,uint32_t capacity,bool serving) : cap(capacity) {
