@@ -80,6 +80,11 @@ struct NcQuantArgs {
 // nc_argmax_logits(logits, partials) (256,M) groups of 256.
 // nc_argmax_logits_final(partials, tokens) M groups of 256.
 enum : NcUint { NC_LM_PARTS = 262144 / 16, NC_LOGIT_PARTS = 256 };
+// Compact active draft rows, then scatter their winners into packed lane spans.
+struct NcDraftBatch {
+  NcUint count, indexed, N, K;
+  NcUint src[4], dst[4];
+};
 struct NcWinner { NcUint key, token; };
 
 // Order IEEE float bits as unsigned integers, including subnormals. Both
@@ -135,7 +140,8 @@ struct NcPlanArgs {
 
 // One contiguous sequence per dispatch. Zero both histories on slot reset.
 // nc_gdp_conv_silu_gates(raw, conv:bf16, ring, mixed, decay, beta_logits,
-//   A_log, dt_bias, g, beta, args)  16896/128 + M groups of 32.
+//   A_log, dt_bias, g, beta, input, args)  16896/128 + M groups of 32.
+//   For M=1 pass BF16 decay/beta weights instead of logits and launch 96 gate groups.
 // nc_gdp_decode_step_ogate(mixed, g, beta, state, gate, norm:bf16, out, args)
 //   24 groups of 1024. M <= NC_GDP_MAXM, out[M,1536] rounded to BF16 in FP32.
 // nc_gdp_conv_silu(raw, conv:bf16, ring[slots,3,16896], mixed, args)
@@ -192,17 +198,18 @@ struct NcGdpNormArgs {
   NcUint packed, readout_bf16, gate_bf16;
 };
 
-// Per-lane descriptor for batched AR GDP decode (1 row per lane, B <= NC_GDP_MAXM).
+// Per-lane GDP descriptor. Verification packs 1..5 rows per lane.
 struct NcLaneGdp {
   NcUint read_slot;   // base GDP bank offset (multiple of ng)
   NcUint write_slot;  // dst GDP bank offset (multiple of ng)
   NcUint pos;         // absolute token position for this lane
-  NcUint pad;
+  NcUint row, width;
+  NcUint extra[3]; // GDP destinations for prefixes 3..5
 };
 struct NcGdpLanesArgs {
   NcUint B;           // active lanes (1..NC_GDP_MAXM)
   NcUint cache;       // GDP layer index within bank (0..ng-1)
-  NcUint pad0, pad1;
+  NcUint max_width, pad;
   NcLaneGdp lanes[NC_GDP_MAXM];
 };
 
@@ -223,7 +230,7 @@ static_assert(sizeof(NcPlanArgs) == 24);
 static_assert(sizeof(NcGdpArgs) == 20);
 static_assert(sizeof(NcGdpConvArgs) == 24);
 static_assert(sizeof(NcGdpNormArgs) == 12);
-static_assert(sizeof(NcLaneGdp) == 16);
-static_assert(sizeof(NcGdpLanesArgs) == 16 + NC_GDP_MAXM * 16);
+static_assert(sizeof(NcLaneGdp) == 32);
+static_assert(sizeof(NcGdpLanesArgs) == 16 + NC_GDP_MAXM * 32);
 #endif
 #endif

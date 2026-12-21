@@ -24,6 +24,22 @@ These settings affect simultaneous requests. Automatic grouping uses the M5 Ultr
 
 The zero overrides are for comparison and rollback. Once other chips are qualified, expand startup detection by shape and retire the temporary performance toggles. Remove the legacy slice path after validating more workloads. Keep the explicit memory budget and the opt-in diagnostics independent of any throughput policy.
 
+### Waiting for decoding controls
+
+The shared scheduler tracks each request in one of four internal states.
+`None` means there is no pending control wait. `Row` saves the logits and selected
+token for a row awaiting a mask or jump-forward packet. `Anchor` waits for the
+control before a speculative step. `Spec` waits for masks for the proposed tokens.
+Qwen4 yields before verification writes shared replay buffers, so other ready
+work can run. The default control deadline is five seconds from the first
+pending poll. Repeated polls do not extend it.
+
+A nonblocking inbox poll returns `1` for a packet, `0` while pending and `-1`
+on cancellation or a drained, closed inbox. Cancellation takes precedence over
+queued masks. The engine validates jump-forward token IDs across the whole span
+before emitting any of it. A speculative lane previews the loop guard before
+committing rows so a stop can cut the batch short.
+
 ## Long conversations
 
 A client asking for 32,768 output tokens cannot use a 32,768-token lane. The prompt, the requested reply and eight reserved tokens all need to fit. A group of such requests used to queue on the main slot, each evicting the previous conversation.

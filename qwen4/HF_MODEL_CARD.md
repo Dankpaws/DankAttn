@@ -30,7 +30,7 @@ Includes the full 40-layer hybrid text decoder (30 Gated DeltaNet linear-attenti
 
 ## Quantization & Pack Layout
 
-Mixed-precision quantization calibrated with importance-weighted clip search (`calib-2048.pt`) so the full model + DFlash2/MTP speculation fits inside **32 GB Apple Silicon unified memory**:
+Mixed-precision quantization calibrated with importance-weighted clip search (`calib-2048.pt`) for the **32 GB Apple Silicon** profile:
 
 - **Routed MoE experts (40 layers + MTP, 256 experts, top-8, `moe_inter=512`)**: DankAttn **W4-g64** (4-bit symmetric int4, group size 64, importance-calibrated clip-searched RTN)
 - **Dense projections (GDN, QSA, routers, shared experts, Hyper-Connections, `lm_head`)**: DankAttn **W8-g128** (`hc.up` at `g64`)
@@ -38,22 +38,23 @@ Mixed-precision quantization calibrated with importance-weighted clip search (`c
 - **Token embeddings (`embed_tokens`) & norms/vectors**: BF16 / f32
 - **PLE n-gram embedding table (~20.5B params, layer 2)**: **4-bit g32 affine** (`11.9 GiB` on SSD, mmapped with a 128 MB lock-free RAM row cache — **0 GiB wired GPU RAM**)
 - **KV caches**: runtime `kv8` on the 10 QSA layers (`10.75 KB/tok`)
-- **Burst Speculative Editing**: enabled by default (`DANKATTN_BURST_EDIT=1`, `DANKATTN_LK=1`). Spots verbatim spans from conversation history, `<think>` blocks, or explicit OpenAI `prediction` / `speculate_buffers` inputs and verifies 32–256 rows at once through the prefill path while preserving exact output. Set `DANKATTN_BURST_EDIT=0` to restore legacy streak thresholds or `DANKATTN_LK=0` to disable lookup/burst completely.
+- **Burst Speculative Editing**: enabled by default (`DANKATTN_BURST_EDIT=1`, `DANKATTN_LK=1`). Spots verbatim spans from conversation history, `<think>` blocks, or explicit OpenAI `prediction` / `speculate_buffers` inputs and verifies 32–256 rows at once through the prefill path. Set `DANKATTN_BURST_EDIT=0` to restore legacy streak thresholds or `DANKATTN_LK=0` to disable lookup/burst completely.
 - **Vision tower**: **included** as a standalone W8-g64 sub-pack (`vision/`, 471 MB, 27 blocks, out 2048). DankAttn `v2026.12.06+` loads it automatically when present (`DANKATTN_VISION=0` skips it); older builds ignore `vision/` and run text-only.
 
 ### Quality & Determinism (vs BF16 Reference)
 
-Measured on 5 × 512-token held-out docs + code sequences against the PyTorch f32/BF16 reference:
+Historical results first recorded in `a33fd57` unless otherwise specified. Measured on 5 × 512-token held-out docs + code sequences against the PyTorch f32/BF16 reference:
 
 - **5 × 512 docs + code, mean KL**: **`0.065`** (`0.054 / 0.075 / 0.092 / 0.041 / 0.063`) — worst-case KL `2.3–2.9` (vs `8.3` uncalibrated)
 - **Top-1 agreement**: **`90.7%`**
-- **Full wikitext-2 test set, 24 × 512, decode path (against an f32 reference of the BF16 weights, `v2026.12.05`)**: mean KL **`0.0986`**, top-1 **`87.4%`** (the docs + code set above is an easier, shorter sample)
-- **Bit-exactness**: `vtest` (4 / 16 rows) `64/64` `0.000e+00` max logit diff; `spec` greedy and sampled token-for-token exact vs plain decode; `ctest` checkpoint resume identical with DFlash2; protocol v0.3 spec on vs off identical on 110/110 replies at `T=0` and `T=1.0`
+- **Full wikitext-2 test set, 24 × 512, decode path (against an f32 reference of the BF16 weights, `v2026.12.05`, `b3ed4e5`)**: mean KL **`0.0986`**, top-1 **`87.4%`** (the docs + code set above is an easier, shorter sample)
+- **Same-build checks** on M5 Ultra (`b3ed4e5`) matched 110/110 replies with speculation on versus off at both `T=0` and `T=1.0`. Fast prefill can differ from decode. The engine uses different split-K tables for Ultra/Max and smaller GPUs, so score hashes can differ. Compare against a trusted baseline for the same GPU, build, settings and pack.
 
 ## Hardware & Memory Requirements
 
 - **Apple Silicon with Metal 4 / `MetalPerformancePrimitives`** (M5 MacBook Pro 32 GB, M5 Ultra Mac Studio 96 GB).
-- **Unified Memory**: **~21.7 GB** mapped weights + ~2 GB GPU state at 64k–128k context (**fits stock 32 GB MacBook Pro** with `wired_limit_mb=0`), or **48.3 GiB total system wired** at native **1M (`1,048,576`) context + 4×32K lanes** on 96 GB Mac Studio.
+- **Unified memory** at `fb3e2ad` starts with about 21.7 GB of mapped weights. The CLI selects 65,536 tokens on a 32 GB Mac, 262,144 on 64 GB and 1,048,576 on 96 GB or more. Extra lanes are opt-in. Available wired memory determines what fits.
+- **32 GB Macs** may need smaller prefill buffers at 64K–128K. The build defaults to 2,048 rows on these machines. From the source tree, use `DANKATTN_MP=512 sh build.sh qwen4` (legacy compiler flag `-DOPUS_MP=512`) or reduce `--cap`. A 128K context is an override with no guaranteed fit.
 - **Storage**: **~33.0 GB** on local SSD (`~20.6 GB` trunk + MTP + draft head + DFlash2 + `471 MB` `vision/` + `11.9 GiB` `ngram.bin`).
 
 ## Quickstart
@@ -73,7 +74,7 @@ dankattn pull qwen4-35b
 dankattn run qwen4-35b
 ```
 
-## Benchmarks (`v2026.12.05`, M5 Ultra 96 GB, protocol v0.3)
+## Historical benchmarks (`v2026.12.05`, `b3ed4e5`, M5 Ultra 96 GB, protocol v0.3)
 
 Medians over 110 SPEED-Bench prompts at `T=1.0`, one request at a time; full runs with raw logs at [bench.dankpaws.com](https://bench.dankpaws.com/).
 

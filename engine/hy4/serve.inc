@@ -111,6 +111,7 @@ static PrefixCache& pcache() { static PrefixCache p; return p; }
 static hy4spec::Spec& spec_state() { static hy4spec::Spec s; return s; }
 
 struct Active {
+  hy4spec::Prop proposal;
   ReqP q;
   int slot = -1;
   std::chrono::steady_clock::time_point t0;
@@ -129,6 +130,9 @@ struct Active {
   hy4spec::Stats st;
   dankattn::sched::LoopGuard guard;
   dankattn::BurstEdit burst;
+  // Native joint verification commits internally with a scalar cutoff.
+  // Use full logits for stochastic draws and while a budget can cut a round.
+  bool needs_exact() const { return q->exact_lane() || thinking || q->temp > 0; }
   bool is_stop(const hy4::Model& m, uint32_t t) const {
     return dankattn::sched::is_stop_token(m.eos, *q, t);
   }
@@ -141,10 +145,11 @@ static std::vector<std::vector<std::pair<uint32_t, uint64_t>>>& slot_imgs() {
   return s;
 }
 
-static bool emit_tok(hy4::Model& m, Active& a, uint32_t t) {
+static bool emit_tok(hy4::Model& m, Active& a, uint32_t t, bool announced = false) {
+  if (!announced && a.q->cancel.load()) return true;
   put(a.q->rid, t);
   a.n++;
-  if (a.thinking) { if (t == a.q->think_end) a.thinking = false; else a.nthink++; }
+  a.q->account_thinking(t, a.thinking, a.nthink);
   if (a.is_stop(m, t)) return true;
   if (a.guard.push(t, hy4::cfg().loop_guard)) { a.looped = true; a.length = true; return true; }
   const uint32_t spos = (a.slot == m.cur_slot) ? m.pos : m.slots_[a.slot].pos;
@@ -212,8 +217,8 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
       for (auto it = in.queue.begin(); it != in.queue.end();) {
         ReqP cand = *it;
         if (cand->cancel.load()) {
-          in.live.erase(cand->rid);
-          in.mask_q.erase(cand->rid);
+          dankattn::proto::send_result(*cand, 0, 0, 0, 0, false, 0, 0);
+          in.forget_locked(cand->rid);
           it = in.queue.erase(it);
           continue;
         }
@@ -305,6 +310,7 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
     if (slot_imgs().size() < m.slots_.size()) slot_imgs().resize(m.slots_.size());
     Active a;
     a.q = q;
+    q->input_row_rng = true;
     a.slot = sl;
     a.t0 = std::chrono::steady_clock::now();
     if (!q->prediction.empty()) a.burst.set_prediction(q->prediction, (q->flags & 1024u) == 0u);
@@ -334,14 +340,14 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
     a.rest.assign(q->ids.begin() + a.reused, q->ids.end());
     const bool spec_constrained = hy4::cfg().spec_constrained;
     a.spec = (q->flags & 1) && m.has_dfly && (spec_constrained || !(q->flags & (64u | 128u | 256u)));
-    a.thinking = (q->flags & 4) != 0;
+    a.thinking = q->start_thinking();
     slot_busy[sl] = true;
     active.push_back(std::move(a));
   }
 }
 
 // Bit-exact step for a request with constrained decoding (OPMK/OPFF), logprobs, or penalties (flags & (64|128|256)):
-// uses DFly2 + context-lookup speculation with overlapped SPEC_PROBE/OPSM when a.spec is on, else 1-row.
+// uses DFly2 + context-lookup speculation with resumable SPEC_PROBE/OPSM when a.spec is on, else 1-row.
 // Caller has already emitted anchor a.b (and flushed stdout). Returns true if the request finished.
 static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Active& a) {
   m.use_slot(a.slot);
@@ -351,43 +357,52 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
   const uint32_t room = (m.pos + 2u < m.cap) ? (m.cap - m.pos - 2u) : 0u;
   const uint32_t cmax = std::min(sp.emax, room);
   auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
+  bool fed = false;
   auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
-    uint32_t sx = 0, ss = 0;
-    a.b = feed(m, ftoks, sx, ss, nullptr, &a.q->cancel);
-    const size_t r = (ftoks.size() > hy4::MAXM) ? 0u : (ftoks.size() - 1u);
-    return r * size_t(m.lm_head.N) * 4u;
+    a.b = feed(m, ftoks, a.sx, a.ss, nullptr, &a.q->cancel);
+    fed = true;
+    return size_t(a.sx) * size_t(m.lm_head.N) * 4u;
   };
 
-  if (!a.spec || !m.slots_[a.slot].has_df_src || cmax == 0u || m.pos + sp.max_rows(m) + 1u >= m.cap) {
-    a.b = m.step({tok_in}).back();
+  // A parked row already has its DFly source in the slot. Refresh it
+  // only when this turn actually wrote a new source into shared scratch.
+  const bool resume_row = a.q->control.wait == dankattn::sched::Wait::Row;
+  if (resume_row || a.q->forced_token() != UINT32_MAX || !a.spec || !m.slots_[a.slot].has_df_src ||
+      cmax == 0u || m.pos + sp.max_rows(m) + 1u >= m.cap) {
+    if (!resume_row) {
+      a.sx = 0;
+      a.b = m.step({tok_in}).back();
+    }
     bool stop = !dankattn::sched::sample_or_jump_forward_gpu(
         in, *a.q, gpu_sampler(), m.C, m.logits, 0u, m.vocab, m.default_min_p, m.pos, a.b,
-        emit_ff, feed_ff, &m.mtl4);
-    if (!stop) m.save_dfly_src(a.slot, 0);
+        emit_ff, feed_ff, m.cap, a.length, &m.mtl4);
+    if (!stop && (!resume_row || fed)) m.save_dfly_src(a.slot, a.sx);
     return stop;
   }
 
   // 1) Draft from anchor (overlaps with frontend computing OPFF/OPMK_0 for tok_in)
   if (!a.lk_synced) { sp.begin(m); a.lk_synced = true; }
   sp.st = a.st;
-  const hy4spec::Prop pr = sp.propose(m, tok_in, ~0u, ~0u, true, cmax, true, [&](uint32_t t) { return a.is_stop(m, t); });
-  std::vector<uint32_t> drafts = pr.c;
+  auto& pr = a.proposal;
+  if (!a.q->control.parked()) {
+    pr = sp.propose(m, tok_in, ~0u, ~0u, true, cmax, true, [&](uint32_t t) { return a.is_stop(m, t); });
+    a.st = sp.st;
+  }
+  auto& drafts = pr.c;
 
   const auto res = dankattn::serve_loop::run_exact_spec_round(
-      in, *a.q, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
-      emit_ff,
+      in, *a.q, m.vocab, a.b, m.pos, m.cap, a.n, a.thinking, a.nthink, drafts,
+      [&](uint32_t t) { return emit_tok(m, a, t, true); },
       [&](uint32_t t) { return a.is_stop(m, t); },
       [&](const std::vector<uint32_t>& batch) -> bool {
-        uint32_t sx = 0, ss = 0;
-        a.b = feed(m, batch, sx, ss, nullptr, &a.q->cancel);
+        const size_t off = feed_ff(batch);
         if (a.q->cancel.load()) return true;
-        const size_t r = (batch.size() > hy4::MAXM) ? 0u : (batch.size() - 1u);
         if (!dankattn::sched::sample_or_jump_forward_gpu(
-                in, *a.q, gpu_sampler(), m.C, m.logits, r * size_t(m.lm_head.N) * 4u,
-                m.vocab, m.default_min_p, m.pos, a.b, emit_ff, feed_ff, &m.mtl4)) {
+                in, *a.q, gpu_sampler(), m.C, m.logits, off,
+                m.vocab, m.default_min_p, m.pos, a.b, emit_ff, feed_ff, m.cap, a.length, &m.mtl4)) {
           return true;
         }
-        m.save_dfly_src(a.slot, sx);
+        m.save_dfly_src(a.slot, a.sx);
         a.st = sp.st;
         return false;
       },
@@ -415,7 +430,7 @@ static bool step_constrained_lane(hy4::Model& m, dankattn::sched::Inbox& in, Act
         sp.st.draft_ms += pr.draft_ms;
         sp.st.verify_ms += g2;
         a.st = sp.st;
-      });
+      }, &a.length);
   return res.stopped;
 }
 
@@ -517,7 +532,7 @@ int main(hy4::Model& m) {
           }
           a.vis_ready = true;
         }
-        const bool need_logits = (a.q->flags & (64u | 128u | 256u)) != 0u;
+        const bool need_logits = a.needs_exact();
         const size_t end = std::min(a.rest.size(), a.pref_off + pf_chunk);
         const bool last_chunk = (end >= a.rest.size());
         std::vector<uint32_t> c(a.rest.begin() + long(a.pref_off), a.rest.begin() + long(end));
@@ -541,19 +556,17 @@ int main(hy4::Model& m) {
                             /*need_head=*/last_chunk, /*async_ok=*/false);
           if (last_chunk) a.b = res.back();
         }
+        a.sx = c.size() > hy4::MAXM ? 0u : uint32_t(c.size()) - 1u;
         if (need_logits && end >= a.rest.size()) {
-          const size_t row_i = (c.size() > hy4::MAXM) ? 0u : (c.size() - 1u);
-          const size_t lg_off = row_i * size_t(m.lm_head.N) * 4u;
+          const size_t lg_off = size_t(a.sx) * size_t(m.lm_head.N) * 4u;
           auto emit_ff = [&](uint32_t t) { return emit_tok(m, a, t); };
           auto feed_ff = [&](const std::vector<uint32_t>& ftoks) -> size_t {
-            uint32_t sx = 0, ss = 0;
-            a.b = feed(m, ftoks, sx, ss, nullptr, &a.q->cancel);
-            const size_t r = (ftoks.size() > hy4::MAXM) ? 0u : (ftoks.size() - 1u);
-            return r * size_t(m.lm_head.N) * 4u;
+            a.b = feed(m, ftoks, a.sx, a.ss, nullptr, &a.q->cancel);
+            return size_t(a.sx) * size_t(m.lm_head.N) * 4u;
           };
           if (!dankattn::sched::sample_or_jump_forward_gpu(
                   in, *a.q, gpu_sampler(), m.C, m.logits, lg_off, m.vocab, m.default_min_p, m.pos, a.b,
-                  emit_ff, feed_ff, &m.mtl4)) {
+                  emit_ff, feed_ff, m.cap, a.length, &m.mtl4)) {
             a.q->cancel = true;
           }
         }
@@ -565,7 +578,7 @@ int main(hy4::Model& m) {
           a.vis_embeds.clear();
           a.vis_idx.clear();
           a.req_pos3d.clear();
-          m.save_dfly_src(a.slot, c.size() > hy4::MAXM ? 0 : uint32_t(c.size()) - 1);
+          m.save_dfly_src(a.slot, a.sx);
           m.save_ckpt();
           if (m.paged_kv) m.commit_kv_blocks(a.slot);
         }
@@ -573,32 +586,8 @@ int main(hy4::Model& m) {
       }
 
       // 3) Count ready-to-decode requests
-      std::vector<size_t> dec_idx;
-      for (size_t i = 0; i < active.size(); i++)
-        if (!active[i].prefilling) dec_idx.push_back(i);
+      const auto dec_idx = in.decoding_lanes(active);
       if (dec_idx.empty()) continue;
-
-      // Handle thinking-budget exhaustion on any decoding request first
-      bool did_force = false;
-      for (size_t idx : dec_idx) {
-        Active& a = active[idx];
-        if (a.thinking && a.nthink >= a.q->budget && !a.q->force.empty()) {
-          a.thinking = false;
-          bool stop = false;
-          for (auto t : a.q->force) if ((stop = emit_tok(m, a, t))) break;
-          fflush(stdout);
-          if (stop) {
-            a.q->cancel = true;
-          } else {
-            m.use_slot(a.slot);
-            apply_sampling(m, *a.q);
-            a.b = feed(m, a.q->force, a.sx, a.ss, nullptr, &a.q->cancel);
-            if (!a.q->cancel.load()) m.save_dfly_src(a.slot, a.sx);
-          }
-          did_force = true;
-        }
-      }
-      if (did_force) continue;
 
       // 4a) Single-request fast path: full DFly2 + context-lookup speculation (identical to single-slot mode)
       if (dec_idx.size() == 1) {
@@ -606,10 +595,10 @@ int main(hy4::Model& m) {
         m.use_slot(a.slot);
         apply_sampling(m, *a.q);
         hy4spec::Spec& sp = spec_state();
-        const bool need_lg = (a.q->flags & (64u | 128u | 256u)) != 0u;
+        const bool need_lg = a.needs_exact();
         bool stop = false;
         if (need_lg) {
-          stop = emit_tok(m, a, a.b);
+          stop = !a.q->control.parked() && emit_tok(m, a, a.b);
           fflush(stdout);
           if (!stop) stop = step_constrained_lane(m, in, a);
         } else if (!a.spec || !m.slots_[a.slot].has_df_src || m.pos + sp.max_rows(m) + 1 >= m.cap) {
@@ -654,9 +643,9 @@ int main(hy4::Model& m) {
       std::vector<bool> done(active.size(), false);
       for (size_t idx : dec_idx) {
         Active& a = active[idx];
-        if (emit_tok(m, a, a.b)) {
+        if (!a.q->control.parked() && emit_tok(m, a, a.b)) {
           done[idx] = true;
-        } else if ((a.q->flags & (64u | 128u | 256u)) != 0u) {
+        } else if (a.needs_exact()) {
           lg_idx.push_back(idx);
         } else {
           step_idx.push_back(idx);

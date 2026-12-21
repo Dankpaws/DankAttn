@@ -2,9 +2,10 @@
 
 A Qwen4 decode step on an M5 Ultra moves 4.27 GB of weights (Prime pack, one row) in ~9 ms, while the memory system could
 stream them in ~3.6 ms. This page records where the rest goes, measured bottom-up on the hardware, so that a change can be
-judged against the machine and not only against the previous build. Everything here was measured on a Mac Studio M5 Ultra
-(64-core GPU, 96 GB, macOS 27.0.1) on 2026-12-10, with the GPU at its top P-state (1,620 MHz). Re-measure on other chips
-with the tools below.
+judged against the machine and not only against the previous build. The Qwen4 probes ran on a Mac Studio M5 Ultra
+(64-core GPU, 96 GB, macOS 27.0.1) on 2026-12-10 unless dated separately, with the GPU at its top P-state (1,620 MHz). Re-measure on other chips
+with the tools below. See [NemoChonk serving defaults](#nemochonk-serving-defaults)
+for configuration at `fb3e2ad`. The original probe report appeared in `d671c80`. The Qwen4 measurements predate `fb3e2ad`.
 
 ## Tools
 
@@ -53,7 +54,7 @@ this machine: lab chains miss the in-engine neighbourhood (see "What's not expla
 
 ## Weight formats on the matrix unit (`fmtpeak`, 2026-12-11)
 
-`bench/fmtpeak.mm`: 16×32×32 `matmul2d` with the right (weight) operand read as a device tensor of each format the
+The report landed in `5db1f8b`. The probe (`bench/fmtpeak.mm`) uses 16×32×32 `matmul2d` with the right (weight) operand read as a device tensor of each format the
 macOS 27.0.1 SDK lists, 4 accumulators, 1,024 threadgroups × 4 simdgroups; two runs agree within 1%. The M5 Ultra
 reports GPU family **Apple10** (not Apple11) and Metal4.
 
@@ -85,7 +86,7 @@ reports GPU family **Apple10** (not Apple11) and Metal4.
 - **The CPU is ~95% idle-waiting** during decode and prefill. CPU work that touches memory slows the GPU in proportion to
   its bandwidth.
 
-## The step, by mechanism (Prime, M=1, ctx 1K, v2026.12.10)
+## The step, by mechanism (Prime, M=1, ctx 1K, v2026.12.10, `f337e81`)
 
 `tools/stage_model.py` on an `sdump` of the step: 563 barrier stages, 4.27 GB of weights.
 
@@ -123,8 +124,8 @@ With these as a measured term, the model on `sdump`s of main `d671c80` (ctx 1K):
 
 ## What's not explained yet
 
-The model on main's stage graphs (`tools/stage_model.py`, with the per-call costs of the non-matmul ops refreshed on main,
-the fused epilogues and ride-along) leaves **0.67 ms at M=1, 0.45 at M=4 and M=8, 0.33 at M=16, and 0.69 on W4**. Comparing
+The residual analysis recorded in `e6932fc` uses main's stage graphs (`tools/stage_model.py`, with the per-call costs of the non-matmul ops refreshed on main,
+the fused epilogues and ride-along). The model leaves **0.67 ms at M=1, 0.45 at M=4 and M=8, 0.33 at M=16, and 0.69 on W4**. Comparing
 each matmul class's in-engine cost per call (`prof`, minus the 2.45 µs one-pass-per-op profiling adds) with its model cost
 puts it in two places:
 
@@ -147,3 +148,70 @@ Ruled out, each by a direct test:
 Every engine-only effect a lab chain can reproduce has been tried. Two candidates are left: the pack's file-backed (mmapped)
 memory, which the lab's fresh buffers don't reproduce, and the per-class split itself, which leans on `prof` attribution
 (the step-level residual is the robust number).
+
+## NemoChonk serving defaults
+
+At `fb3e2ad`, leave `DANKATTN_NC_LANES` unset for automatic sizing. The engine
+budgets for up to seven additional lanes with 256 MiB of headroom and falls
+back to one slot when needed. Both `dankattn run nemochonk` and
+`dankattn serve nemochonk` accept `--lanes`, overriding the environment.
+An explicit count is clamped to 1–16 and subject to memory limits. One selects
+single-slot serving. Check the startup log and `lanes_capacity` in `/v1/metrics`
+after engine startup for actual capacity.
+
+### Paged scheduling
+
+| Setting | Automatic lanes | Explicit lanes > 1 | Effect |
+| --- | ---: | ---: | --- |
+| `DANKATTN_NC_PF_SLICE` | 1024 | 256 | Prefill tokens while peers decode, clamped to 64–PFM |
+| `DANKATTN_NC_DECODE_QUANTA` | 3 | 1 | Decode rounds between long slices, 1–16 |
+| `DANKATTN_NC_BRANCH_CACHE` | 1 | 0 | Retain branch boundaries when checkpoints are available |
+| `DANKATTN_NC_LANE_SPEC_MAX_B` | 4 | 2 | Maximum drafting batch, capped by available speculative lanes |
+| `DANKATTN_NC_LANE_ADAPTIVE` | 1 | 0 | Adjust proposals using lane readiness and cost |
+| `DANKATTN_NC_OVERLAP` | 1 for W8 GDP, else 0 | 0 | Overlap independent work |
+| `DANKATTN_NC_W8_PAIR_MASK` | 92 for W8 GDP, else 0 | 0 | 92 pairs W8 columns at 2, 3, 4 and 6 rows |
+
+Without decoding peers, prefill can use a full tile. The compile-time
+`DANKATTN_NC_PFM` defaults to 2048 rows and accepts multiples of 16 through
+8192. With both lanes and slice unset, a slice can absorb up to 256 trailing
+tokens within the current full tile.
+
+- `DANKATTN_NC_RESUME` defaults to **1 paged, 0 single-slot**. Zero disables
+  paged Radix checkpoints. `DANKATTN_NC_CKPT_SLOTS` targets 32 (0 disables,
+  otherwise clamped to 4–64 before memory limits). `DANKATTN_NC_BOUNDARY_LOGITS=1`
+  saves logits for exact branch hits. Single-slot resume uses
+  `DANKATTN_NC_RESUME_SLOTS=3` (1–4).
+- `DANKATTN_NC_POOL_TOKENS` targets 2,097,152 tokens at context caps of 65,536
+  or more, otherwise cap × lanes. The shared pool uses 256-token pages, with
+  at least one aligned context and at most 4,194,304 tokens, subject to memory.
+- `DANKATTN_NC_MASK_WAIT_US=0` lets ready siblings proceed immediately. A positive
+  value allows up to 50,000 µs for pending controls before stepping peers.
+  Paged constrained lanes use ordinary decoding even with `DANKATTN_NC_CONSTRAINED=1`.
+- `DANKATTN_NC_LANE_DEPTH=1` allows 1–4 proposals. `DANKATTN_NC_LANE_GROUP_DEPTH=1`
+  caps grouped proposals at the lane depth or lower. `DANKATTN_NC_LANE_RIDERS=1`
+  allows non-drafting rows to join sampled verification. Group pause
+  (`DANKATTN_NC_LANE_GROUP_PAUSE`) and lookup-only speculation
+  (`DANKATTN_NC_LOOKUP_ONLY`) default off.
+
+### Kernel selection
+
+`DANKATTN_NC_INDEX_MPP=0` by default. Enabling it selects matrix index scoring
+only for even paged batches where every pair covers consecutive positions in
+one lane starting at position 131,072 or later. `DANKATTN_NC_PAIR_INDEX` and
+`DANKATTN_NC_FOUR_KEYS` also default off.
+
+The following names omit the common `DANKATTN_NC_` prefix. Dispatch still
+depends on the pack and row shape.
+
+| Default | Settings |
+| --- | --- |
+| Enabled | `GDP_WAVE` (initial `GDP_ROWS=1`, `GDP_SGS=4`), `PREFIX`, `FUSE_W1`, `PF_FUSE_DENSE`, `PF_OVERLAP` (requires overlap), `W8_PF_PIPE`, `MX_LUT_PIPE`, `W8_1ROW_SM`, `MX4_TGLUT`, `COMBINE_STRIPE`, `QUANT_SOLO`, `BATCH_DRAFT_HEAD`, `MOE_DEC_INNOV` |
+| Disabled | `GDP_Q4A` (requires W8 GDP), `W8_PF_I8`, `MX_PF_I8`, `DSA_PF_I8`, `CACHE_STATS`, `TIMINGS` |
+
+`MMPG_DEEP` is the default MXFP4 pipeline. Setting `MMPG_INNOV=1` selects the
+alternative unless deep mode is explicitly enabled. `W8_PF_PIPE=1` also enables
+the optimized W8 prefill path. Disable the pipeline to compare `W8_PF_OPT` alone.
+
+See the [concurrent benchmark](../bench/nc_concurrent.md) for launch settings
+and the [scheduler](../engine/nemochonk/serve.inc) and
+[allocator](../engine/nemochonk/nemochonk.mm) for selection logic.

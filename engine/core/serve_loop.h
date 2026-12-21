@@ -19,6 +19,7 @@ struct VerifiedTok {
 };
 
 struct ExactSpecResult {
+  bool parked = false;
   bool stopped = false;   // true if request finished (stop token, max_new, cancel, EOF)
   bool did_ff = false;    // true if handled via OPFF jump-forward
   uint32_t emitted = 0;   // number of accepted draft tokens emitted (0..drafts.size())
@@ -43,45 +44,45 @@ struct ExactSpecResult {
 //              float& out_lp, std::vector<std::pair<uint32_t, float>>& out_tops) -> uint32_t
 //   commit_round(uint32_t p0, uint32_t mrows, uint32_t emitted,
 //                const std::vector<uint32_t>& v, double verify_ms) -> void
-template <typename EmitFn, typename IsStopFn, typename FeedFFBatchFn, typename VerifyStepFn,
+template <typename Request, typename EmitFn, typename IsStopFn, typename FeedFFBatchFn, typename VerifyStepFn,
           typename RollbackCancelFn, typename SampleRowFn, typename CommitRoundFn>
 inline ExactSpecResult run_exact_spec_round(
-    sched::Inbox& in, sched::Req& q, uint32_t& anchor, uint32_t p0, uint32_t cap,
+    sched::Inbox& in, Request& q, uint32_t vocab, uint32_t& anchor, uint32_t p0, uint32_t cap,
     uint32_t gen_n, bool thinking, uint32_t nthink, std::vector<uint32_t>& drafts,
     EmitFn&& emit_tok, IsStopFn&& is_stop_tok, FeedFFBatchFn&& feed_ff_batch,
     VerifyStepFn&& verify_step, RollbackCancelFn&& rollback_cancel,
-    SampleRowFn&& sample_row, CommitRoundFn&& commit_round) {
+    SampleRowFn&& sample_row, CommitRoundFn&& commit_round, bool* length = nullptr) {
   ExactSpecResult res;
   const bool constrained = (q.flags & 64u) != 0u;
   const bool want_lp = (q.flags & 128u) != 0u;
   const bool has_pen = (q.flags & 256u) != 0u;
   const uint32_t tok_in = anchor;
+  const char** error = nullptr;
+  if constexpr (requires { q.failure; }) error = &q.failure;
 
   // 1) Consume anchor's control message (OPFF jump-forward or OPMK_0 mask)
-  std::vector<uint32_t> mask0;
-  if (constrained) {
+  sched::Control local;
+  auto& control = [&]() -> sched::Control& {
+    if constexpr (requires { q.control; }) return q.control;
+    else return local;  // protocol-only callers
+  }();
+  auto& mask0 = control.mask0;
+  const bool probed = control.wait == sched::Wait::Spec;
+  if (constrained && !probed) {
     bool is_ff = false;
-    if (!in.pop_ctrl(q.rid, q.cancel, is_ff, mask0)) {
+    const int status = control.poll(in.try_pop_ctrl(q.rid, q.cancel, is_ff, mask0),
+                                    sched::Wait::Anchor, in.control_timeout, error);
+    if (!status) { res.parked = true; return res; }
+    if (status < 0 || (is_ff && !q.accept_jump(mask0, vocab))) {
       res.stopped = true;
       return res;
     }
     if (is_ff) {
       res.did_ff = true;
-      std::vector<uint32_t> batch;
-      batch.reserve(1u + mask0.size());
-      batch.push_back(tok_in);
-      bool stopped = false;
-      for (uint32_t t : mask0) {
-        batch.push_back(t);
-        if (has_pen) q.seen_counts[t]++;
-        if (emit_tok(t)) { stopped = true; break; }
-      }
-      fflush(stdout);
-      if (stopped) {
-        res.stopped = true;
-        return res;
-      }
-      res.stopped = feed_ff_batch(batch);
+      std::vector<uint32_t> batch{tok_in};
+      const size_t room = cap > p0 ? cap - p0 : 0u;
+      res.stopped = !sched::emit_jump(q, mask0, batch, room, length, emit_tok) || feed_ff_batch(batch);
+      res.parked = control.parked();
       return res;
     }
     // Early reject: if drafts[0] is disallowed by mask0, skip speculative rows
@@ -91,36 +92,54 @@ inline ExactSpecResult run_exact_spec_round(
     }
   }
 
-  // 2) Send SPEC_PROBE so frontend computes masks[1..k] while GPU executes verify_step(v)
+  // Park before verify so no shared logits, rollback or drafter source
+  // buffers are live across a yield. The lane retains its proposal and anchor.
+  std::vector<std::vector<uint32_t>> spec_masks;
+  if (constrained && !drafts.empty()) {
+    if (!probed) proto::send_spec_probe(q.rid, drafts);
+    const int status = control.poll(in.try_pop_spec_masks(q.rid, q.cancel, spec_masks),
+                                    sched::Wait::Spec, in.control_timeout, error);
+    if (!status) { res.parked = true; return res; }
+    if (status < 0) { res.stopped = true; return res; }
+  }
+  if (q.cancel) { res.stopped = true; return res; }
   std::vector<uint32_t> v;
   v.reserve(1u + drafts.size());
   v.push_back(tok_in);
   v.insert(v.end(), drafts.begin(), drafts.end());
   const uint32_t mrows = uint32_t(v.size());
   res.mrows = mrows;
-  if (constrained && !drafts.empty()) proto::send_spec_probe(q.rid, drafts);
   double gms = 0.0;
   verify_step(v, &gms);
   res.verify_ms = gms;
 
-  // 3) Collect speculative masks (already computed during GPU step)
-  std::vector<std::vector<uint32_t>> spec_masks;
-  if (constrained && !drafts.empty()) {
-    if (!in.pop_spec_masks(q.rid, q.cancel, spec_masks)) {
-      rollback_cancel(p0, mrows);
-      res.stopped = true;
-      return res;
-    }
+  if (q.cancel) {
+    rollback_cancel(p0, mrows);
+    res.stopped = true;
+    return res;
   }
 
   // 4) Bit-exact row-by-row verify over logits[0..mrows-1]
   std::vector<VerifiedTok> verified;
   verified.reserve(mrows);
+  auto undo_unemitted = [&] {
+    if (!has_pen) return;
+    for (size_t j = res.emitted; j < verified.size(); ++j) {
+      auto it = q.seen_counts.find(verified[j].tok);
+      if (--it->second == 0) q.seen_counts.erase(it);
+    }
+  };
   for (uint32_t r = 0; r < mrows; r++) {
     const std::vector<uint32_t>* allow = nullptr;
     if (constrained) allow = (r == 0u) ? &mask0 : &spec_masks[r - 1u];
     VerifiedTok vt;
     vt.tok = sample_row(r, p0 + 1u + r, allow, vt.lp, vt.tops);
+    if (q.cancel || vt.tok >= vocab) {
+      undo_unemitted();
+      rollback_cancel(p0, mrows);
+      res.stopped = true;
+      return res;
+    }
     if (has_pen) q.seen_counts[vt.tok]++;
     const bool can_cont =
         (r + 1u < mrows) &&
@@ -134,26 +153,28 @@ inline ExactSpecResult run_exact_spec_round(
     if (!can_cont) break;
   }
 
-  const uint32_t emitted = uint32_t(verified.size()) - 1u;
-  res.emitted = emitted;
-
-  // 5) Emit accepted drafts, logprobs, and next anchor's logprob (unless it is a stop token)
+  // SPEC_ACCEPT must precede its tokens. Announce one at a time because only
+  // the emission callback knows whether this token trips the loop guard.
   bool stop = false;
-  if (emitted > 0u) {
-    if (constrained) proto::send_spec_accept(q.rid, emitted);
-    for (uint32_t j = 0; j < emitted && !stop; j++) {
-      if (want_lp) proto::send_logprob(q.rid, verified[j].tok, verified[j].lp, verified[j].tops);
-      stop = emit_tok(verified[j].tok);
-    }
+  while (res.emitted + 1u < verified.size()) {
+    if (q.cancel) { stop = true; break; }
+    const auto& vt = verified[res.emitted];
+    if (constrained) proto::send_spec_accept(q.rid, 1u);
+    if (want_lp) proto::send_logprob(q.rid, vt.tok, vt.lp, vt.tops);
+    stop = emit_tok(vt.tok);
+    ++res.emitted;
+    if (stop) break;
   }
-  if (!stop && want_lp && !is_stop_tok(verified[emitted].tok)) {
-    proto::send_logprob(q.rid, verified[emitted].tok, verified[emitted].lp, verified[emitted].tops);
+  if (stop) undo_unemitted();
+  if (!stop) {
+    const auto& next = verified.back();
+    if (want_lp && !is_stop_tok(next.tok)) proto::send_logprob(q.rid, next.tok, next.lp, next.tops);
+    anchor = next.tok;
   }
-  anchor = verified[emitted].tok;
   fflush(stdout);
 
   // 6) Engine-specific state rollback / drafter commit / telemetry update
-  commit_round(p0, mrows, emitted, v, gms);
+  commit_round(p0, mrows, res.emitted, v, gms);
   res.stopped = stop;
   return res;
 }

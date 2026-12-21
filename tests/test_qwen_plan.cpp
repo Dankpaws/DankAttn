@@ -4,7 +4,51 @@
 #include <memory>
 #include <cstdio>
 using namespace dankattn;
+
+using Tokens = std::vector<uint32_t>;
+
+static void check_guard(const Tokens& prior, const Tokens& round, uint32_t limit, uint32_t expected) {
+  sched::LoopGuard guard;
+  for (auto t : prior) assert(!guard.push(t, limit));
+  const auto before = guard.n;
+  const auto keep = plan::speculative_prefix(round, guard, limit, [](uint32_t) { return false; });
+  assert(keep == expected);
+  assert(guard.n == before);
+
+  // The lane already emitted its anchor. Verification commits that anchor
+  // and keep - 1 drafts before the host sends this round's tokens.
+  Tokens history(prior.begin(), prior.end() - 1);
+  history.push_back(prior.back());
+  history.insert(history.end(), round.begin(), round.begin() + keep - 1);
+  Tokens visible = prior;
+  bool looped = false;
+  for (uint32_t i = 0; i < keep; ++i) {
+    visible.push_back(round[i]);
+    looped = guard.push(round[i], limit);
+    if (looped) break;
+  }
+  assert(looped == (limit != 0));
+  assert(visible.size() == history.size() + 1);
+  // A follow-up based on the visible reply must reuse the entire lane,
+  // then feed just the last visible token and the new user input.
+  visible.push_back(99);
+  auto reused = proto::common_prefix(history, visible, visible.size());
+  assert(reused == history.size());
+  history.insert(history.end(), visible.begin() + reused, visible.end());
+  assert(history == visible);
+}
+
 int main() {
+  check_guard(Tokens(1024, 7), {7, 8, 9, 10, 11}, 1024, 1);
+  check_guard({1, 2, 1}, {2, 1, 2, 9, 10}, 4, 3);
+  check_guard({7}, {7, 7, 7, 7, 7}, 5, 5);
+  check_guard({7}, {7, 7, 7, 7, 7}, 0, 5);
+  // An earlier stop still wins, even when the guard would fire later.
+  sched::LoopGuard guard;
+  assert(plan::speculative_prefix({7, 7, 7, 7}, guard, 3, [n = 0](uint32_t) mutable {
+    return ++n == 2;
+  }) == 2);
+
   static_assert(plan::warm_turn(54978, 45056, false, 2048));
   static_assert(!plan::warm_turn(54978, 45056, true, 2048));
   static_assert(!plan::warm_turn(19366, 4096, false, 2048));

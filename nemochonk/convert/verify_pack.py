@@ -113,26 +113,26 @@ def check_tensor(f, d, source, ref, ck):
                     values = lut[codes.long()].view(-1, 32)
                     exp = read(f, d["aux_off"] + offset // 32, count // 32, torch.uint8)
                     sc = (exp.int() << 23).view(torch.float32)
-                    h = read(f, d["soff"] + offset // 16, count // 32, torch.float16)
-                    assert torch.equal(sc.half(), h), w
 
                     def apply(scale):
                         slab = scale.view(-1, k // 32, 32).transpose(1, 2)
                         return (values * slab.reshape(-1, 1)).view(-1, k)
 
                     actual = apply(sc)
-                    stock = apply(h.float())
-                    lost += (stock.view(torch.int32) != expected.view(torch.int32)).sum().item()
-                    # The only permitted difference is scale underflow. Derive
-                    # the mask from the checkpoint, independently of pack data.
+                    # Exact exponents are authoritative. The optional half view
+                    # can underflow or overflow, even for an exact payload.
+                    assert not (exp == 255).any(), w
                     if bits == 41:
                         original = (s.int() << 23).view(torch.float32)
                     else:
                         original = s
                     assert torch.equal(sc.view(-1, k // 32, 32).transpose(1, 2).reshape_as(s), original), w
-                    mask = (original >= 2.0 ** -24).float()
-                    rounded = expected.view(*s.shape, 32) * mask[..., None]
-                    assert torch.equal(stock.view(torch.int32), rounded.view_as(stock).view(torch.int32)), w
+                    half = sc.half()
+                    if d["sbytes"]:
+                        h = read(f, d["soff"] + offset // 16, count // 32, torch.float16)
+                        assert torch.equal(half, h), w
+                    stock = apply(half.float())
+                    lost += (stock.view(torch.int32) != expected.view(torch.int32)).sum().item()
                 assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), (w, start)
                 offset += actual.numel()
     assert offset == np.prod(d["shape"])

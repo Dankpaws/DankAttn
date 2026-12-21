@@ -1,7 +1,9 @@
 # Build ngram.json: where each PLE n-gram shard of an MLX 4-bit g32 pack lives on disk,
 # plus the hash constants (prime head sizes, offsets, multipliers) from the HF rule.
 import json, os, struct, sys
+from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from tools import pack_install
 src, out, cfgp = sys.argv[1], sys.argv[2], sys.argv[3]
 idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
 hdrs = {}
@@ -35,6 +37,7 @@ g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)
 tc = json.load(open(cfgp))["text_config"]
 sizes, offs, mult = g.ngram_meta(tc, 0)
 eos = tc["eos_token_id"][0] if isinstance(tc["eos_token_id"], list) else tc["eos_token_id"]
-json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=160, group=32, eos=eos,
-               head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards), open(out, "w"))
+with pack_install.in_place(Path(out).absolute().parent), open(out, "w") as stream:
+    json.dump(dict(ngram_size=tc["ngram_size"], heads_per_ngram=tc["heads_per_ngram"], dim=160, group=32, eos=eos,
+                   head_sizes=sizes, head_offsets=offs, mult=mult, shards=shards), stream)
 print(nsh, "shards,", shards[0]["rows"], "rows each; head sizes", sizes[:3], "...")

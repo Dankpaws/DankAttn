@@ -1,10 +1,21 @@
 #pragma once
+#include "loop_guard.h"
 #include "proto.h"
 
 // Scheduling can change cost, never the requested sampling rule or the output limit.
 // Pure host policy, also exercised without Metal by tests/test_qwen_plan.cpp.
 namespace dankattn::plan {
 constexpr uint32_t reserve = 8;
+
+// Include the token that ends the round. The verifier commits the previous
+// anchor and all but that last token. Only emission advances the real guard.
+template<class EndsRound>
+inline uint32_t speculative_prefix(const std::vector<uint32_t>& tokens, sched::LoopGuard guard,
+                                   uint32_t limit, EndsRound ends_round) {
+  for (uint32_t i = 0; i < tokens.size(); ++i)
+    if (ends_round(tokens[i]) || guard.push(tokens[i], limit)) return i + 1;
+  return uint32_t(tokens.size());
+}
 
 struct Plan {
   uint32_t output;

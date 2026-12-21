@@ -1460,7 +1460,7 @@ kernel void h4_add_frag(device const float* x [[buffer(0)]], device const float*
 // Gumbel-max: token = argmax_t(logit_t / T + G(seed, pos, t)), G from a counter hash, so a position's
 // draw is fixed by (seed, position) alone: exact categorical sampling at temperature T, deterministic per
 // seed, and speculation stays exact (a draft is accepted iff it equals the token drawn here).
-// (hmix, gumbel, fkey_inv, trunc_floor live in sampling.metal included above.)
+// (hmix, gumbel, fkey_inv, trunc_cut live in sampling.metal included above.)
 
 struct SampArgs { uint M, N, p0, s0, s1; float inv_t; float lmin; float top_p; uint top_k; };  // lmin: log(min_p), -inf off
 kernel void h4_sample(device const float* y [[buffer(0)]], device uint* out [[buffer(1)]],
@@ -1468,22 +1468,16 @@ kernel void h4_sample(device const float* y [[buffer(0)]], device uint* out [[bu
                       ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
   threadgroup float bv[32], bm[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.N;
   const uint pos = a.p0 + m;
-  float mx = -INFINITY;
-  for (uint i = tid; i < a.N; i += ntg) mx = max(mx, r[i] * a.inv_t);
-  mx = simd_max(mx);
-  if ((tid & 31) == 0) bm[tid / 32] = mx;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float M_ = bm[0];
-  for (uint s = 1; s < ntg / 32; s++) M_ = max(M_, bm[s]);
-  const float floor_ = trunc_floor(r, a.N, a.inv_t, M_, a.lmin, a.top_p, a.top_k, bm, hist, pn, tid, ntg);
+  const float M_ = sampling_peak(r, a.N, a.inv_t, bm, tid, ntg);
+  const TopKCut cut = trunc_cut(r, nullptr, 0u, a.N, a.inv_t, M_, a.lmin, a.top_p, a.top_k, hist, pn, tid, ntg);
   float v = -INFINITY;
   uint idx = 0;
   for (uint i = tid; i < a.N; i += ntg) {
     const float l = r[i] * a.inv_t;
-    if (l < floor_) continue;
+    if (!in_top_k(l, i, cut)) continue;
     const float s = l + gumbel(a.s0, a.s1, pos, i);
     if (s > v) { v = s; idx = i; }
   }
@@ -1513,23 +1507,19 @@ kernel void h4_sample_tol(device const float* y [[buffer(0)]], device uint* out 
                           ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
   threadgroup float bv[32], bm[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.N;
   const uint pos = a.p0 + m;
   const float it = a.samp ? a.inv_t : 1.0f;
-  float mx = -INFINITY;
-  for (uint i = tid; i < a.N; i += ntg) mx = max(mx, r[i] * it);
-  mx = simd_max(mx);
-  if ((tid & 31) == 0) bm[tid / 32] = mx;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float M_ = bm[0];
-  for (uint s = 1; s < ntg / 32; s++) M_ = max(M_, bm[s]);
-  const float floor_ = a.samp ? trunc_floor(r, a.N, it, M_, a.lmin, a.top_p, a.top_k, bm, hist, pn, tid, ntg) : -INFINITY;
+  const float M_ = sampling_peak(r, a.N, it, bm, tid, ntg);
+  const TopKCut cut = a.samp ? trunc_cut(r, nullptr, 0u, a.N, it, M_, a.lmin, a.top_p, a.top_k,
+                                       hist, pn, tid, ntg)
+                           : TopKCut{-INFINITY, 0xFFFFFFFFu};
   float v = -INFINITY;
   uint idx = 0;
   for (uint i = tid; i < a.N; i += ntg) {
     const float l = r[i] * it;
-    if (l < floor_) continue;
+    if (!in_top_k(l, i, cut)) continue;
     const float s = a.samp ? l + gumbel(a.s0, a.s1, pos, i) : l;
     if (s > v) { v = s; idx = i; }
   }
@@ -1547,8 +1537,10 @@ kernel void h4_sample_tol(device const float* y [[buffer(0)]], device uint* out 
       const uint c = ids[m + 1];
       if (c < a.N && c != bix) {
         const float lc = r[c] * it;
-        const float sc = a.samp ? lc + gumbel(a.s0, a.s1, pos, c) : lc;
-        if (lc >= floor_ && b - sc <= a.tol) { bix = c; atomic_fetch_add_explicit((device atomic_uint*)nsub, 1u, memory_order_relaxed); }
+        if (in_top_k(lc, c, cut)) {
+          const float sc = a.samp ? lc + gumbel(a.s0, a.s1, pos, c) : lc;
+          if (b - sc <= a.tol) { bix = c; atomic_fetch_add_explicit((device atomic_uint*)nsub, 1u, memory_order_relaxed); }
+        }
       }
     }
     out[m] = bix;
@@ -1566,25 +1558,21 @@ kernel void h4_pick_p(device const float* y [[buffer(0)]], device uint* out [[bu
   if (gate[0] == 0) return;  // a dead draft (h4_dgate): nothing reads its token
   threadgroup float bv[32], bm[32], bs[32], bv2[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   device const float* r = y + size_t(m) * a.N;
   const bool samp = a.inv_t > 0.0f;  // greedy callers pass inv_t < 0
   const float it = samp ? a.inv_t : 1.0f;
-  float mx = -INFINITY;
-  for (uint i = tid; i < a.N; i += ntg) mx = max(mx, r[i] * it);
-  mx = simd_max(mx);
-  if ((tid & 31) == 0) bm[tid / 32] = mx;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float M_ = bm[0];
-  for (uint s = 1; s < ntg / 32; s++) M_ = max(M_, bm[s]);
-  const float floor_ = samp ? trunc_floor(r, a.N, it, M_, a.lmin, a.top_p, a.top_k, bm, hist, pn, tid, ntg) : -INFINITY;
+  const float M_ = sampling_peak(r, a.N, it, bm, tid, ntg);
+  const TopKCut cut = samp ? trunc_cut(r, nullptr, 0u, a.N, it, M_, a.lmin, a.top_p, a.top_k,
+                                       hist, pn, tid, ntg)
+                           : TopKCut{-INFINITY, 0xFFFFFFFFu};
   // v2: the runner-up's (perturbed) score, for the margin; top-1 selection and its tie-break are unchanged
   float v = -INFINITY, v2 = -INFINITY, se = 0.0f;
   uint idx = 0;
   for (uint i = tid; i < a.N; i += ntg) {
     const float l = r[i] * it;
-    se += exp(l - M_);
-    if (l < floor_) continue;
+    if (isfinite(l)) se += exp(l - M_);
+    if (!in_top_k(l, i, cut)) continue;
     const float s = samp ? l + gumbel(a.s0, a.s1, a.p0 + m, i) : l;
     if (s > v) { v2 = v; v = s; idx = i; } else if (s > v2) v2 = s;
   }
@@ -1604,9 +1592,9 @@ kernel void h4_pick_p(device const float* y [[buffer(0)]], device uint* out [[bu
     }
     for (uint s = 0; s < ntg / 32; s++) S += bs[s];
     out[m] = bix;
-    marg[m] = b - b2;  // +inf when nothing else survived truncation
-    prob[m] = exp(r[bix] * it - M_) / S;
-    pmax[m] = 1.0f / S;  // the distribution's top probability: a confidence that does not depend on the draw
+    marg[m] = S > 0.0f ? b - b2 : 0.0f;  // +inf when nothing else survived truncation
+    prob[m] = S > 0.0f ? exp(r[bix] * it - M_) / S : 0.0f;
+    pmax[m] = S > 0.0f ? 1.0f / S : 0.0f;  // the distribution's top probability: a confidence that does not depend on the draw
   }
 }
 
@@ -1733,26 +1721,22 @@ kernel void h4_pick_p_lanes(device const float* y [[buffer(0)]], device uint* ou
   if (gate[0] == 0 || s2 >= max_d[m]) return;
   threadgroup float bv[32], bm[32], bs[32], bv2[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   const SampRow a = sr[m];
   device const float* r = y + size_t(m) * a.N;
   const bool samp = a.inv_t > 0.0f;
   const float it = samp ? a.inv_t : 1.0f;
-  float mx = -INFINITY;
-  for (uint i = tid; i < a.N; i += ntg) mx = max(mx, r[i] * it);
-  mx = simd_max(mx);
-  if ((tid & 31) == 0) bm[tid / 32] = mx;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float M_ = bm[0];
-  for (uint s = 1; s < ntg / 32; s++) M_ = max(M_, bm[s]);
-  const float floor_ = samp ? trunc_floor(r, a.N, it, M_, a.lmin, a.top_p, a.top_k, bm, hist, pn, tid, ntg) : -INFINITY;
+  const float M_ = sampling_peak(r, a.N, it, bm, tid, ntg);
+  const TopKCut cut = samp ? trunc_cut(r, nullptr, 0u, a.N, it, M_, a.lmin, a.top_p, a.top_k,
+                                       hist, pn, tid, ntg)
+                           : TopKCut{-INFINITY, 0xFFFFFFFFu};
   // v2: the runner-up's (perturbed) score, for the margin; top-1 selection and its tie-break are unchanged
   float v = -INFINITY, v2 = -INFINITY, se = 0.0f;
   uint idx = 0;
   for (uint i = tid; i < a.N; i += ntg) {
     const float l = r[i] * it;
-    se += exp(l - M_);
-    if (l < floor_) continue;
+    if (isfinite(l)) se += exp(l - M_);
+    if (!in_top_k(l, i, cut)) continue;
     const float s = samp ? l + gumbel(a.s0, a.s1, a.pos, i) : l;
     if (s > v) { v2 = v; v = s; idx = i; } else if (s > v2) v2 = s;
   }
@@ -1772,9 +1756,9 @@ kernel void h4_pick_p_lanes(device const float* y [[buffer(0)]], device uint* ou
     }
     for (uint s = 0; s < ntg / 32; s++) S += bs[s];
     out[m] = bix;
-    marg[m] = b - b2;  // +inf when nothing else survived truncation
-    prob[m] = exp(r[bix] * it - M_) / S;
-    pmax[m] = 1.0f / S;
+    marg[m] = S > 0.0f ? b - b2 : 0.0f;  // +inf when nothing else survived truncation
+    prob[m] = S > 0.0f ? exp(r[bix] * it - M_) / S : 0.0f;
+    pmax[m] = S > 0.0f ? 1.0f / S : 0.0f;
   }
 }
 
@@ -1798,7 +1782,7 @@ kernel void h4_sample_lanes(device const float* y [[buffer(0)]], device uint* ou
                             ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
   threadgroup float bv[32], bm[32];
   threadgroup uint bi[32], pn[2];
-  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint hist[TOP_P_WORDS];
   const SampRow a = sr[m];
   device const float* r = y + size_t(m) * a.N;
   float v = -INFINITY;
@@ -1806,17 +1790,11 @@ kernel void h4_sample_lanes(device const float* y [[buffer(0)]], device uint* ou
   if (a.inv_t <= 0.0f) {
     for (uint i = tid; i < a.N; i += ntg) if (r[i] > v) { v = r[i]; idx = i; }
   } else {
-    float mx = -INFINITY;
-    for (uint i = tid; i < a.N; i += ntg) mx = max(mx, r[i] * a.inv_t);
-    mx = simd_max(mx);
-    if ((tid & 31) == 0) bm[tid / 32] = mx;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float M_ = bm[0];
-    for (uint s = 1; s < ntg / 32; s++) M_ = max(M_, bm[s]);
-    const float floor_ = trunc_floor(r, a.N, a.inv_t, M_, a.lmin, a.top_p, a.top_k, bm, hist, pn, tid, ntg);
+    const float M_ = sampling_peak(r, a.N, a.inv_t, bm, tid, ntg);
+    const TopKCut cut = trunc_cut(r, nullptr, 0u, a.N, a.inv_t, M_, a.lmin, a.top_p, a.top_k, hist, pn, tid, ntg);
     for (uint i = tid; i < a.N; i += ntg) {
       const float l = r[i] * a.inv_t;
-      if (l < floor_) continue;
+      if (!in_top_k(l, i, cut)) continue;
       const float s = l + gumbel(a.s0, a.s1, a.pos, i);
       if (s > v) { v = s; idx = i; }
     }

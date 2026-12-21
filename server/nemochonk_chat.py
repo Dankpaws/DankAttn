@@ -1,9 +1,11 @@
 """Tekken v15 prompts and reply controls. Only the formatter can insert special IDs."""
 import base64
+from collections import OrderedDict
 import hashlib
 import io
 import json
 import re
+import threading
 import uuid
 from types import SimpleNamespace
 
@@ -18,7 +20,12 @@ MIN_P = 0.005
 
 
 class Tekken:
-    def __init__(self, path, *, fallback=False):
+    def __init__(self, path, *, fallback=False, cache_max_entries=4096, cache_max_chars=2_000_000):
+        self._cache = OrderedDict()
+        self._cache_chars = 0
+        self._cache_max_entries = cache_max_entries
+        self._cache_max_chars = cache_max_chars
+        self._cache_lock = threading.Lock()
         self.native = None
         if not fallback:
             try:
@@ -53,6 +60,10 @@ class Tekken:
     def get_vocab_size(self, **kwargs):
         return self.size
 
+    def byte_piece(self, tid):
+        if tid >= self.offset:
+            return self.native.id_to_byte_piece(tid) if self.native else self.bpe.decode_single_token_bytes(tid - self.offset)
+
     def get_vocab(self):
         # VocabMasker should only sample ordinary text. Byte keys keep distinct
         # UTF-8 fragments from collapsing to the same replacement character.
@@ -62,13 +73,33 @@ class Tekken:
                 for i in range(self.size - self.offset)}
 
     def encode(self, text, add_special_tokens=False):
+        if not text:
+            ids = [self.special("<s>")] if add_special_tokens else []
+            return SimpleNamespace(ids=ids)
+        key = (bool(add_special_tokens), text)
+        with self._cache_lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                self._cache.move_to_end(key)
+                return SimpleNamespace(ids=list(hit))
         if self.native:
             ids = self.native.encode(text, bos=add_special_tokens, eos=False)
         else:
             ids = [i + self.offset for i in self.bpe.encode_ordinary(text)]
             if add_special_tokens:
                 ids.insert(0, self.special("<s>"))
-        return SimpleNamespace(ids=ids)
+        ids_t = tuple(ids)
+        if self._cache_max_entries > 0 and len(text) <= self._cache_max_chars:
+            with self._cache_lock:
+                if key in self._cache:
+                    self._cache.move_to_end(key)
+                else:
+                    self._cache[key] = ids_t
+                    self._cache_chars += len(text)
+                    while len(self._cache) > self._cache_max_entries or self._cache_chars > self._cache_max_chars:
+                        (_, old_text), _ = self._cache.popitem(last=False)
+                        self._cache_chars -= len(old_text)
+        return SimpleNamespace(ids=list(ids_t))
 
     def decode(self, ids, skip_special_tokens=False):
         if self.native:
@@ -205,6 +236,7 @@ class Reply(Splitter):
         super().__init__(tok, False, "[/THINK]", think_close_id=tok.special("[/THINK]"), markers=markers)
 
     def push(self, token):
+        self.channel = None
         if token == self.eos:
             return "", ""
         if token == self.think_close_id and not self.think:

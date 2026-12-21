@@ -18,6 +18,7 @@ from engine_frontend import (
     effective_tools, get_vocab_masker_async, install_security_middleware, json_body, parse_chat_params, payload_too_large,
     queue_callback, register_common_routes, run_chat_completion_n, unavailable,
 )
+from json_schema_dfa import JsonSchemaDFA
 from nemochonk_pack import check_pack
 from nemochonk_chat import MIN_P, Reply, Tekken, TekkenStreamToolParser, encode_chat
 
@@ -30,6 +31,28 @@ class NemoEngine(EngineProc):
     def _submit(self, ids, max_new, spec, *args, **kwargs):
         # The shared legacy completions route requests speculation by default.
         return super()._submit(ids, max_new, spec and not self.no_spec, *args, **kwargs)
+
+    def metered(self, cb):
+        deliver = super().metered(cb)
+        if self.env.get("DANKATTN_NC_TIMINGS") != "1":
+            return deliver
+        # Timestamp raw committed token IDs before detokenization, including
+        # hidden reasoning and tokens coalesced into a single SSE chunk.
+        start = time.monotonic()
+        stamps = []
+
+        def timed(item):
+            if isinstance(item, int):
+                stamps.append(time.monotonic())
+            elif isinstance(item, dict) and stamps and len(stamps) == item.get("generated"):
+                item.setdefault("timings", {}).update(
+                    first_token_ms=1000 * (stamps[0] - start),
+                    first_token_monotonic_ms=1000 * stamps[0],
+                    token_gaps_ms=[round(1000 * (b-a), 4) for a, b in zip(stamps, stamps[1:])])
+            deliver(item)
+
+        timed.reject = deliver.reject
+        return timed
 
     def _spawn(self):
         reader, writer = os.pipe()
@@ -104,7 +127,7 @@ def create_app(args):
     vision = bool(check_pack(pack, verify_gdp=quant in ("1", "auto", "w8", "mxfp8"))["overlays"].get("vision"))
     end = tok.special("[/THINK]")
     eng = NemoEngine([args.engine, args.pack, "serve"],
-                     env=dict(os.environ, NEMOCHONK_CAP=str(args.cap), DANKATTN_CAP=str(args.cap)),
+                     env=dict(os.environ, _DANKATTN_NC_REPORT="1", NEMOCHONK_CAP=str(args.cap), DANKATTN_CAP=str(args.cap)),
                      default_stops=[tok.special("</s>")], think_end=end, think_force=[end],
                      idle_unload_s=args.idle_unload)
 
@@ -116,7 +139,11 @@ def create_app(args):
     app = FastAPI()
     install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key,
                                 max_body_mb=args.max_body_mb)
-    register_common_routes(app, eng, args.model_id, args.cap, lambda: 1, None, tok,
+    try:
+        lanes_cap = max(1, min(16, int(os.environ.get("DANKATTN_NC_LANES", "1"))))
+    except ValueError:
+        lanes_cap = 1
+    register_common_routes(app, eng, args.model_id, args.cap, lambda: getattr(eng, "reported_lanes", lanes_cap), None, tok,
                            encode_fn=lambda body: encode(body)[0],
                            extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}})
 
@@ -133,6 +160,11 @@ def create_app(args):
                 return bad_request("prompt exceeds context capacity")
             tools = effective_tools(body)[1]
             rf = p["response_format"]
+            if rf:
+                try:
+                    template = JsonSchemaDFA(rf["schema"])
+                except (TypeError, ValueError, KeyError) as exc:
+                    raise BadRequest(f"invalid response_format schema: {exc}") from exc
             masker = await get_vocab_masker_async(tok) if rf else None
             # The prompt ends outside [THINK]. JSON starts immediately, so a
             # forced [/THINK] at the budget boundary would corrupt the grammar.
@@ -145,7 +177,7 @@ def create_app(args):
                 if rf:
                     try:
                         driver = ConstrainedDriver(eng, tok, rf, tuple(eng.default_stops),
-                                                   allow_ff=p["top_logprobs"] is None, masker=masker)
+                                                   allow_ff=p["top_logprobs"] is None, masker=masker, dfa=template)
                     except (TypeError, ValueError, KeyError) as exc:
                         raise BadRequest(f"invalid response_format schema: {exc}") from exc
                     drivers.append(driver)
@@ -174,7 +206,7 @@ def create_app(args):
             parse_tools_for_sp=Reply.parse, tools_take_truncated=True, use_tools=tools,
             tool_stream_parser_factory=TekkenStreamToolParser if body.get("stream") and tools else None,
             tool_start=Reply.START, tool_strip_re=re.compile(Reply.START + ".*", re.S),
-            stream_usage_mode=p["stream_usage_mode"])
+            stream_usage_mode=p["stream_usage_mode"], response_format=rf)
 
     return app
 

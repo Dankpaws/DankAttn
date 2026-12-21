@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from tools import pack_install
+
 PACK_FORMAT_V2 = "dankattn-pack-v2"
 OVERLAY_FORMAT_V1 = "dankattn-overlay-v1"
 
@@ -104,7 +106,6 @@ def write_overlay_manifest(
 ) -> Path:
     """Write a non-mutating sidecar overlay manifest at `<pack_dir>/overlays/<name>.manifest.json`."""
     ovl_dir = Path(pack_dir) / "overlays"
-    ovl_dir.mkdir(parents=True, exist_ok=True)
     doc: dict[str, Any] = {
         "format": OVERLAY_FORMAT_V1,
         "name": name,
@@ -117,8 +118,10 @@ def write_overlay_manifest(
         doc["meta"] = meta
     out = ovl_dir / f"{name}.manifest.json"
     tmp = ovl_dir / f".{name}.manifest.json.tmp"
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, out)
+    with pack_install.in_place(pack_dir):
+        ovl_dir.mkdir(parents=True, exist_ok=True)
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, out)
     return out

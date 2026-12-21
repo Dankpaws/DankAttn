@@ -27,6 +27,21 @@ def check_decoder(work):
     subprocess.run([exe], check=True, stdout=subprocess.DEVNULL, cwd=work)
 
 
+def check_batch_head(work):
+    shader = (ROOT/"engine/kernels/nemochonk_gdp_q8.metal").read_text()
+    shader = shader.replace("threadgroup Partial* tmp", "Partial* tmp").replace("threadgroup NcWinner* tmp", "NcWinner* tmp")
+    # Exclude unrelated matmul kernels and the Metal tensor headers.
+    (work/"w8_head.inc").write_text(
+        shader[:shader.index("template<uint Rows>")] +
+        shader[shader.index("template<bool Indexed, typename Partial>"):shader.index("kernel void nc_w8_lmhead_argmax")] +
+        shader[shader.index("kernel void nc_w8_batch_gather"):shader.index("#ifdef __METAL_VERSION__")])
+    exe = work/"batch_head"
+    subprocess.run([os.environ.get("CXX") or "c++", "-std=c++20", "-O2", "-Wno-attributes",
+                    "-I", ROOT, "-I", work, ROOT/"tests/nemochonk_batch_head.cpp", "-o", exe], check=True)
+    subprocess.run([exe], check=True, cwd=work)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check_decoder(Path(tmp))
+        check_batch_head(Path(tmp))

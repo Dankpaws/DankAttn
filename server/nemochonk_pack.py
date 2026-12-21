@@ -191,7 +191,7 @@ def check_pack(path, *, verify_gdp=True):
                         or (key == KEY) != (name == HEAD)
                         or key.startswith("mtp.") != (name in ("pack-mtp-00.bin", HEAD))):
                     raise ValueError(f"invalid tensor layout for {key}")
-                if bits in (41, 80) and (t["sbytes"] * 16 != n or t["aux_bytes"] * 32 != n):
+                if bits in (41, 80) and (t["sbytes"] not in (0, n // 16) or t["aux_bytes"] * 32 != n):
                     raise ValueError(f"invalid MX scale lengths for {key}")
                 seen.add(key)
                 for off, length in zip(ranges[::2], ranges[1::2]):

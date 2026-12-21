@@ -204,7 +204,13 @@ async def call(args, client, rid, params):
     tool = params.get("name")
     payload = normalized_arguments(params.get("arguments", {}))
     started = time.monotonic()
-    token = params.get("_meta", {}).get("progressToken")
+    meta = params.get("_meta")
+    if meta is None:
+        meta = {}
+    elif not isinstance(meta, dict):
+        send(id=rid, error={"code": -32602, "message": "Invalid params._meta"})
+        return
+    token = meta.get("progressToken")
 
     def record(status, **extra):
         elapsed = round((time.monotonic() - started) * 1000)
@@ -256,7 +262,7 @@ async def call(args, client, rid, params):
         timeout = args.timeout_s
         session = None
         if args.opencode_db:
-            sid = params.get("_meta", {}).get("ai.opencode/sessionID")
+            sid = meta.get("ai.opencode/sessionID")
             session = await asyncio.to_thread(session_limits, args.opencode_db, sid, args.turn_budget_ms)
         if args.turn_state:
             timeout = min(timeout, limit_turn(args.turn_state, payload, session) / 1000)
@@ -329,28 +335,65 @@ async def notify_recovery(client, endpoint):
         delay = min(60, delay * 2)
 
 
+async def frames(reader):
+    # Discard an entire oversized frame, even when it spans several reads.
+    dropping = False
+    while True:
+        try:
+            line = await reader.readuntil()
+        except asyncio.LimitOverrunError as exc:
+            if not dropping:
+                send(id=None, error={"code": -32600, "message": "Request line too long"})
+            dropping = True
+            await reader.readexactly(exc.consumed)
+            continue
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial and not dropping:
+                yield exc.partial
+            return
+        if not dropping:
+            yield line
+        dropping = False
+
+
 async def serve(args):
     reader = asyncio.StreamReader(limit=8 << 20)
     await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin
     )
     tasks = {}
+
+    def call_done(task, key):
+        if tasks.get(key) is task:
+            tasks.pop(key)
+        if not task.cancelled() and task.exception() is not None:
+            send(id=key, error={"code": -32603, "message": "Internal error"})
+
     recovery = None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=args.timeout_s)) as client:
         try:
-            async for line in reader:
+            async for line in frames(reader):
                 try:
                     request = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     send(id=None, error={"code": -32700, "message": "Parse error"})
                     continue
+                if not isinstance(request, dict) or not isinstance(request.get("method"), str):
+                    send(id=None, error={"code": -32600, "message": "Invalid Request"})
+                    continue
                 method, rid, params = request.get("method"), request.get("id"), request.get("params", {})
+                if not isinstance(params, dict) or not isinstance(rid, (str, int, type(None))):
+                    send(id=None, error={"code": -32600, "message": "Invalid Request"})
+                    continue
                 if method == "notifications/cancelled":
-                    job = tasks.get(params["requestId"])
+                    key = params.get("requestId")
+                    job = tasks.get(key) if isinstance(key, (str, int)) else None
                     if job:
                         job.cancel()
                 elif rid is None:
                     continue
+                elif rid in tasks and not tasks[rid].done():
+                    send(id=None, error={"code": -32600, "message": "Duplicate active request ID"})
                 elif method == "initialize":
                     send(
                         id=rid,
@@ -371,7 +414,7 @@ async def serve(args):
                         recovery = asyncio.create_task(notify_recovery(client, args.endpoint))
                 elif method == "tools/call":
                     tasks[rid] = asyncio.create_task(call(args, client, rid, params))
-                    tasks[rid].add_done_callback(lambda _, key=rid: tasks.pop(key, None))
+                    tasks[rid].add_done_callback(lambda task, key=rid: call_done(task, key))
                 elif method == "ping":
                     send(id=rid, result={})
                 else:

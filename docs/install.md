@@ -5,7 +5,7 @@
 You need macOS with Metal 4, Xcode Command Line Tools and Python 3.11 or newer. Check the
 [hardware table](../README.md#hardware) before downloading a pack. Qwen4 can return incorrect
 output on M4 Max ([#11](https://github.com/Dankpaws/DankAttn/issues/11)). Serving is disabled
-by default there on `main`. The `v2026.12.10` release lacks that check.
+by default there since `v2026.12.13`.
 
 For a fresh install, run this outside an existing checkout. The installer selects the latest
 release tag by default, builds locally and links `dankattn` into `~/.local/bin`. Add that directory
@@ -39,6 +39,17 @@ Use the returned model ID in your [API client](api.md). Press Ctrl-C to stop the
 For background use, run `dankattn serve qwen4-35b-prime start`, then `dankattn serve qwen4-35b-prime smoke`.
 Use `stop` to shut it down.
 
+### NemoChonk Prime
+
+As of `v2026.12.20`, `dankattn pull nemochonk` downloads
+[`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime)
+to `models/nemochonk-pack`. Use an explicit pull to replace an older pack at that path.
+Run `dankattn run nemochonk` on a 96 GB+ Mac and check `lanes_capacity` at
+`http://127.0.0.1:8345/v1/metrics`. The engine budgets up to eight lanes at startup.
+Set `DANKATTN_NC_LANES=1` for single-slot serving. An explicit `--lanes` on
+`run` or `serve nemochonk start` takes precedence. Clients share cached prefixes
+within the process. Use separate workers for separate trust domains.
+
 ## Context and concurrency
 
 The CLI sizes context by unified memory and prints the selected profile at launch.
@@ -52,7 +63,7 @@ These are configuration defaults. Prime's 64 GB profile still needs verification
 
 Both Qwen4 packs use DFlash2 with MTP available (`DANKATTN_DRAFTER=auto|dflash2|mtp|none`)
 and an int8 K/V cache (`DANKATTN_KV8=1`). Use `--cap` or `DANKATTN_CAP` to change the main
-context. The CLI starts with one slot. `--lanes 4` adds four concurrent lanes, each with
+context. Qwen4 starts with one slot. `--lanes 4` adds four concurrent lanes, each with
 `--side-cap` tokens of context (default 32K). Older `OPUS_*` settings still work.
 
 - `dankattn models` lists packs, installation status and profiles. `dankattn doctor` checks the toolchain, RAM and wired memory limit.
@@ -115,11 +126,27 @@ sh update.sh
 
 On a release install, `dankattn update` selects the latest release tag. On a branch it
 fast-forwards that branch. The updater refreshes the locked Python environment if needed
-and rebuilds your installed binaries. Check the [release notes](https://github.com/Dankpaws/DankAttn/releases)
+and rebuilds installed engines as needed. Check the [release notes](https://github.com/Dankpaws/DankAttn/releases)
 for pack changes, then restart your server. [Legacy packs](support.md#legacy-packs) can lose compatibility.
 
-Pass `--main` to switch to development or choose a build target with `qwen4`, `hy4`, `inkling2`,
-`ernie55` or `all`. If you're running an older installer, read the recovery steps first.
+Pass `--main` to switch to development or `--ref <tag|branch>` to select a specific release or branch.
+Build targets are `qwen4`, `hy4`, `inkling2`, `ernie55`, `nemochonk` and `all`. If you're running an older installer, read the recovery steps first.
+
+### Checking an update
+
+When the checkout changes, the installer and updater invalidate old executables and mark
+setup incomplete in `build/.setup-incomplete`. While that file exists, the CLI blocks
+server startup. Fix the reported error and rerun `dankattn update`. A version change
+alone doesn't confirm that setup finished.
+
+In a Git checkout, the CLI compares each engine's `.revision` stamp with the checkout
+revision and checks its SHA-256 digest against `.build-info`. Launch automatically
+rebuilds a missing, unstamped or stale engine. A failed build remains eligible for retry.
+
+`dankattn doctor` exits with status **1** if setup is marked incomplete, the virtual
+environment's Python is missing, the front-end self-check fails or a pack is listed
+as incomplete. Otherwise it exits **0**. Stale or unbuilt engines, a missing compiler
+and packs listed as “not downloaded” are informational on their own.
 
 ### Recovering an older release install
 
@@ -139,11 +166,18 @@ Fix the reported problem and rerun the installer before restarting the server.
 
 ### If a model download stops early
 
-Run `dankattn doctor` to identify missing or short shards declared by the main manifest.
-For a named model, retry `dankattn pull <model>` or use `dankattn run <model> --pull`.
-For a custom pack, restore the missing files from its original source. Stop any server
-using that pack before replacing mapped files. These checks read file sizes and tensor
-ranges. They cannot detect corruption that preserves file sizes or verify every optional asset.
+Repeat the same `dankattn pull <model>` command, including any `--revision` and
+`--dir` options, to reuse the hidden staging directory. Allow space for both the installed
+pack and the download. The CLI validates the staged pack's manifest, shards and required
+runtime assets before atomically installing it. Publication locks serialize the final
+swap with other pack writers. If the destination changed during download, inspect it
+before retrying. Stop servers using the old pack before replacing it.
+
+For a managed directory with a missing or malformed manifest, a successful replacement
+keeps the old files in a hidden backup and prints its path. For a custom `--dir` pointing
+to a nonempty directory without a recognized pack manifest, choose a fresh directory.
+`dankattn doctor` checks installed packs, so a failed staged download may leave a healthy
+report. Launch checks do not verify every byte of the weights.
 
 ### If the server answers HTTP 500 or fails to start
 

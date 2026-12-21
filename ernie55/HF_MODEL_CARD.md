@@ -40,9 +40,17 @@ Mixed-precision quantization tailored to fit the full 43-layer 512-expert MoE + 
 - **mHC Sinkhorn mixing & MultiMax head**: f32
 - **KV caches**: runtime `bf16` HCA SWA-1024 + C128 compressed KV (37 layers) and `kv8` (int8 symmetric per-64-dim latent + bf16 RoPE) on the 6 DSA layers
 
-> **Why hybrid W2-g32 / W2-g64 NF2?** Only the routed MoE experts on layers 2–42 are 2-bit; every attention projection, dense L0 MLP, router, shared expert path, and `lm_head` stays at **W8-g128** (and L1 MoE experts stay at **W4-g64**). Layers 2–21 use group size 32 (aligned 1:1 with upstream MXFP4 blocks) and layers 22–42 use group size 64, both quantized with a 13-clip NF2 RTN codebook (empirical sweeps showed clipped NF2 RTN outperformed 2-bit MoE GPTQ on held-out PPL) so the full 512-expert model + **256k context** fits cleanly inside **96 GB unified memory**. Users on 192–512 GB Macs can also pack higher-bit experts (W4-g64) with `ernie55/convert/pack_ernie55.py`.
+> **Why hybrid W2-g32 / W2-g64 NF2?** Only the routed MoE experts on layers 2–42 are 2-bit; every attention projection, dense L0 MLP, router, shared expert path, and `lm_head` stays at **W8-g128** (and L1 MoE experts stay at **W4-g64**). Layers 2–21 use group size 32 (aligned 1:1 with upstream MXFP4 blocks) and layers 22–42 use group size 64, both quantized with a 13-clip NF2 RTN codebook (empirical sweeps showed clipped NF2 RTN outperformed 2-bit MoE GPTQ on held-out PPL) so the full 512-expert model + **256k context** targets **96 GB unified memory**. Users on 192–512 GB Macs can also pack higher-bit experts (W4-g64) with `ernie55/convert/pack_ernie55.py`.
 
-### Quality & Determinism
+### Reproducibility at `fb3e2ad`
+
+Prefill chunks above 16 rows can produce different logits on repeated runs.
+A near tie can change even greedy output. Fast decode and verification use
+different kernel paths by default, so speculative and plain decoding can
+also disagree. `E5_EXACT=1` selects a common path for 1–16-row decode and
+verification steps. Longer prefill remains subject to run-to-run variation.
+
+### Historical quality (recorded in `486cf99`)
 
 - **`eval_144` held-out NLL / PPL**: **1.4795 / 4.3907**
 - The repeated evaluation above showed `0.000000` maximum absolute difference. Speculation with 3-gram prompt lookup (`k_draft = 7`) can still change generated tokens relative to plain decode.
@@ -50,7 +58,7 @@ Mixed-precision quantization tailored to fit the full 43-layer 512-expert MoE + 
 ## Hardware & Memory Requirements
 
 - **Apple Silicon with Metal 4 / `MetalPerformancePrimitives`** (benchmarked on **M5 Ultra Mac Studio, 96 GB**).
-- **Unified Memory**: **85.51 GiB** mapped weights + **2.03 GiB** wired GPU state at `cap=262144` (**87.54 GiB** total — fits cleanly in **96 GB unified memory**).
+- **Unified Memory**: **85.51 GiB** mapped weights + **2.03 GiB** wired GPU state at `cap=262144` (**87.54 GiB** subtotal). System and Metal allocations also count toward the wired limit. The engine defaults to page-cached embeddings (`E5_EMBED_SSD=1`). Reduce `E5_CAP` if memory is tight.
 - **Wired memory limit**: Raise macOS's wired GPU limit to 88 GiB (`90112 MB`) before launching:
   ```sh
   sudo sysctl iogpu.wired_limit_mb=90112
@@ -68,7 +76,7 @@ dankattn serve ernie55 start
 dankattn serve ernie55 smoke
 ```
 
-## Benchmarks (M5 Ultra Mac Studio, 96 GB)
+## Historical benchmarks (recorded in `486cf99`, M5 Ultra Mac Studio, 96 GB)
 
 Measured on `pack-ernie55-w2-g32-w8attn` (`cap=262144`, `85.51 GiB` mapped weights + `2.03 GiB` GPU state):
 

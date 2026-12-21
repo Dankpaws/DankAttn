@@ -90,6 +90,7 @@ struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of C
 struct ExactHook {
   bool observe = false;  // report logprobs without changing the native sample
   bool constrained = false;  // masks come from the front end (OPMK / OPFF / OPSM)
+  virtual bool cancelled() const = 0;
   virtual ~ExactHook() = default;
   // the control message for the token after the current anchor: a mask (empty: any token) or, is_ff,
   // a forced span. false: cancelled / closed.
@@ -649,14 +650,21 @@ struct Model {
   // accepted drafts c[0..a) of a round, n tokens emitted before it: how many of them to accept
   uint32_t cut_accept(const uint32_t* c, uint32_t a, uint32_t n, uint32_t max_new) const {
     const uint32_t tl0 = think_left ? think_left() : 0xFFFFFFFFu;
+    return cut_drafts(c, a, max_new - n, eos, stop_ids, tl0, think_end_id);
+  }
+  struct Df2AccArgs {
+    uint32_t E, B, df2_ctx_pos, df2_mask_id, left, think_left, think_end, eos, nstop, stops[8];
+  };
+  static uint32_t cut_drafts(const uint32_t* c, uint32_t a, uint32_t left, uint32_t eos,
+                             std::span<const uint32_t> stop_ids, uint32_t tl0, uint32_t think_end_id) {
     bool on = tl0 != 0xFFFFFFFFu;
     uint32_t tl = tl0;
     for (uint32_t k = 0; k < a; k++) {
       const uint32_t t = c[k];
-      if (n + k + 1 >= max_new || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end()) return k;
+      if (k + 1 >= left || t == eos || std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end()) return k;
       if (on) {
         if (t == think_end_id) on = false;
-        else if (--tl == 0) return k;
+        else if (tl == 0 || --tl == 0) return k;
       }
     }
     return a;

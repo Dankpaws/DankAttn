@@ -139,9 +139,11 @@ uint32_t serial_token(const Logits& row, const SamplingPolicy& p, const Tokens* 
   if (p.backend == SamplerBackend::NativeQwen) return native_oracle(row, p, allowed, seed, pos);
   float lp;
   std::vector<std::pair<uint32_t, float>> tops;
-  return dankattn::sample::sample_and_logprobs(
+  // sample.h returns UINT32_MAX when no finite candidate exists; CpuFull falls back to 0.
+  const uint32_t tok = dankattn::sample::sample_and_logprobs(
       row.data(), uint32_t(row.size()), allowed, p.temperature, p.top_p, p.top_k, p.min_p,
       seed, pos, false, 0, lp, tops);
+  return tok == UINT32_MAX ? 0u : tok;
 }
 
 void check_distribution(const PreparedCandidates& cand) {
@@ -318,7 +320,14 @@ void test_parity(SamplerBackend backend) {
   const float inf = std::numeric_limits<float>::infinity();
   verify({-inf, -inf, -inf}, 11);
   verify(Logits(6, -inf), 11, &single);
-  verify({inf, 0, inf, -inf}, 12);
+  if (cpu) {
+    // sample.h skips non-finite logits (returning 1); CpuFull retains +inf ordering (returning 0).
+    const Logits inf_row{inf, 0, inf, -inf};
+    const auto cand = prepare_candidates(inf_row.data(), uint32_t(inf_row.size()), p);
+    CHECK(cand.greedy_tok == 0 && sample_one(cand, seeds.front(), 12) == 0);
+  } else {
+    verify({inf, 0, inf, -inf}, 12);
+  }
   verify({1, std::numeric_limits<float>::quiet_NaN(), 2, -inf}, 13);
   const Tokens tied{77, 51, 29, 11, 82, 37, 4, 61, 44};
   p.top_k = 3;

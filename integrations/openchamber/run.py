@@ -247,6 +247,27 @@ def transcript(db, sid):
         ]
 
 
+@asynccontextmanager
+async def generation(api, sid, row=None):
+    try:
+        yield
+    except BaseException as failure:
+        try:
+            await asyncio.wait_for(api(f"/api/session/{sid}/interrupt", {}), timeout=5)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            failure.add_note(f"Session interrupt failed: {error}")
+            if row is not None:
+                row["interrupt_error"] = error
+        raise
+
+
+async def run_peers(peers):
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(peer) for peer in peers]
+    return [task.result() for task in tasks]
+
+
 async def session(runtime, args, root, config, index, case, arm):
     ctx, api, db, model, origin = runtime
     label = f"{index:03d}-{arm}"
@@ -327,45 +348,45 @@ async def session(runtime, args, root, config, index, case, arm):
             if config.get("turn_budget_ms") and not config.get("session_controls"):
                 save(root / "turn-state" / label, {"turn_budget_ms": config["turn_budget_ms"]})
             begin = time.monotonic()
-            await api(f"/api/session/{sid}/prompt", {"text": prompt})
-            cancel = case.get("cancel_after_ms") if turn == 0 else None
-            stop = page.get_by_role("button", name="Stop generating")
-            inactive = 0
-            seen = set()
-            interrupted = False
-            while inactive < 4:
-                elapsed = round((time.monotonic() - begin) * 1000)
-                if elapsed > config["timeout_s"] * 1000:
-                    await api(f"/api/session/{sid}/interrupt", {})
-                    raise TimeoutError("Trial exceeded timeout")
-                active = sid in (await api("/api/session/active"))["data"]
-                inactive = 0 if active else inactive + 1
-                if active and cancel and elapsed >= cancel and not interrupted:
-                    # During startup the UI can offer Stop before OpenCode
-                    # persists the turn. Interrupt only observable generation.
-                    current = transcript(db, sid)
-                    if not any(m["role"] == "assistant" and (
-                            m["info"]["time"].get("firstToken") or
-                            any(p["type"] == "tool" for p in m["parts"])
-                    ) for m in current):
-                        await asyncio.sleep(0.1)
-                        continue
-                    if await stop.is_visible():
-                        await stop.click()
-                        row["cancel"] = "browser"
-                    else:
-                        await api(f"/api/session/{sid}/interrupt", {})
-                        row["cancel"] = "api"
-                    interrupted = True
-                if active:
-                    for message in transcript(db, sid):
-                        for p in message["parts"]:
-                            if p["type"] == "tool" and p["data"].get("state", {}).get("status") == "running":
-                                tool = p["data"].get("name")
-                                if tool not in seen:
-                                    seen.add(tool)
-                                    await capture(f"turn-{turn}-running-{len(seen)}")
-                await asyncio.sleep(0.2)
+            async with generation(api, sid, row):
+                await api(f"/api/session/{sid}/prompt", {"text": prompt})
+                cancel = case.get("cancel_after_ms") if turn == 0 else None
+                stop = page.get_by_role("button", name="Stop generating")
+                inactive = 0
+                seen = set()
+                interrupted = False
+                while inactive < 4:
+                    elapsed = round((time.monotonic() - begin) * 1000)
+                    if elapsed > config["timeout_s"] * 1000:
+                        raise TimeoutError("Trial exceeded timeout")
+                    active = sid in (await api("/api/session/active"))["data"]
+                    inactive = 0 if active else inactive + 1
+                    if active and cancel and elapsed >= cancel and not interrupted:
+                        # During startup the UI can offer Stop before OpenCode
+                        # persists the turn. Interrupt only observable generation.
+                        current = transcript(db, sid)
+                        if not any(m["role"] == "assistant" and (
+                                m["info"]["time"].get("firstToken") or
+                                any(p["type"] == "tool" for p in m["parts"])
+                        ) for m in current):
+                            await asyncio.sleep(0.1)
+                            continue
+                        if await stop.is_visible():
+                            await stop.click()
+                            row["cancel"] = "browser"
+                        else:
+                            await api(f"/api/session/{sid}/interrupt", {})
+                            row["cancel"] = "api"
+                        interrupted = True
+                    if active:
+                        for message in transcript(db, sid):
+                            for p in message["parts"]:
+                                if p["type"] == "tool" and p["data"].get("state", {}).get("status") == "running":
+                                    tool = p["data"].get("name")
+                                    if tool not in seen:
+                                        seen.add(tool)
+                                        await capture(f"turn-{turn}-running-{len(seen)}")
+                    await asyncio.sleep(0.2)
             history = transcript(db, sid)
             users = [i for i, m in enumerate(history) if m["role"] == "user"]
             if len(users) <= turn:
@@ -511,11 +532,8 @@ async def run(args):
                             i, c = batch[0]
                             rows.append(await session(runtime, args, root, config, i, c, arm))
                         else:
-                            rows.extend(
-                                await asyncio.gather(
-                                    *(isolated_peer(args, config, i, c, arm) for i, c in batch)
-                                )
-                            )
+                            peers = (isolated_peer(args, config, i, c, arm) for i, c in batch)
+                            rows.extend(await run_peers(peers))
                         save(args.out / "sessions.json", rows)
     finally:
         if args.fixture:

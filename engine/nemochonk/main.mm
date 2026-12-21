@@ -1,3 +1,6 @@
+#include "admission.h"
+#include "min_p.h"
+#include "lane_policy.h"
 #include "nemochonk.h"
 #include "policy.h"
 #include "../core/cli.h"
@@ -6,6 +9,7 @@
 #include "../lookup.h"
 #include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <sstream>
 
@@ -118,7 +122,7 @@ static int check(Model& m, Tokens ids, bool pf) {
 }
 
 // Exercise large-M prefill boundaries (M > MAXM) which vtest/pfcheck skip.
-// Optionally save/compare exact logits against a baseline build via
+// Optionally save/compare logits against a baseline build via
 // DANKATTN_NC_PFCHECK_SAVE or DANKATTN_NC_PFCHECK_REF.
 static int pfcheck_large(Model& m) {
   std::vector<size_t> sizes{17, 32, 128, 819, 820, 2048};
@@ -128,6 +132,11 @@ static int pfcheck_large(Model& m) {
   for (size_t i = 0; i < max_n; ++i) ids[i] = uint32_t(1000 + (i * 131 + 7) % 30000);
   const char* save_path = getenv("DANKATTN_NC_PFCHECK_SAVE");
   const char* ref_path = getenv("DANKATTN_NC_PFCHECK_REF");
+  const bool strict = dankattn::env_b_alias("DANKATTN_NC_PFCHECK_STRICT", nullptr, false);
+  if (strict && (!ref_path || !*ref_path)) mtl::die("strict pfcheck-large requires DANKATTN_NC_PFCHECK_REF");
+  const auto finite = [](const auto& row) {
+    return std::all_of(row.begin(), row.end(), [](float x) { return std::isfinite(x); });
+  };
   FILE* fsave = save_path && *save_path ? fopen(save_path, "wb") : nullptr;
   FILE* fref = ref_path && *ref_path ? fopen(ref_path, "rb") : nullptr;
   if (save_path && *save_path && !fsave) mtl::die("cannot open DANKATTN_NC_PFCHECK_SAVE");
@@ -139,14 +148,26 @@ static int pfcheck_large(Model& m) {
     Decoder trial(m, false, false);
     auto last = trial.feed(sub);
     std::vector<float> pf_logits(m.row(last), m.row(last + 1));
+    if (!finite(pf_logits)) {
+      fprintf(stderr, "pfcheck-large n=%zu nonfinite pf logits\n", n);
+      rc = 1;
+      break;
+    }
     uint32_t top_pf = uint32_t(std::max_element(pf_logits.begin(), pf_logits.end()) - pf_logits.begin());
     // Follow-up M=1 decode step verifies GDP + KV/index state continuity.
     m.step(Rows(&top_pf, 1));
     std::vector<float> next_logits(m.row(0), m.row(1));
+    if (!finite(next_logits)) {
+      fprintf(stderr, "pfcheck-large n=%zu nonfinite next logits\n", n);
+      rc = 1;
+      break;
+    }
     uint32_t top_next = uint32_t(std::max_element(next_logits.begin(), next_logits.end()) - next_logits.begin());
-    if (fsave) {
-      fwrite(pf_logits.data(), sizeof(float), VOCAB, fsave);
-      fwrite(next_logits.data(), sizeof(float), VOCAB, fsave);
+    if (fsave && (fwrite(pf_logits.data(), sizeof(float), VOCAB, fsave) != VOCAB ||
+                  fwrite(next_logits.data(), sizeof(float), VOCAB, fsave) != VOCAB)) {
+      perror("pfcheck-large write");
+      rc = 1;
+      break;
     }
     if (fref) {
       std::vector<float> r_pf(VOCAB), r_next(VOCAB);
@@ -156,21 +177,36 @@ static int pfcheck_large(Model& m) {
         auto d2 = dankattn::cli::compare_logits(r_next.data(), next_logits.data(), VOCAB);
         uint32_t r_top1 = uint32_t(std::max_element(r_pf.begin(), r_pf.end()) - r_pf.begin());
         uint32_t r_top2 = uint32_t(std::max_element(r_next.begin(), r_next.end()) - r_next.begin());
-        bool ok = (top_pf == r_top1) && (top_next == r_top2) && d1.max_abs < 5e-2f && d2.max_abs < 5e-2f;
-        bool exact = (d1.n_diff == 0 && d2.n_diff == 0);
+        const bool valid = finite(r_pf) && finite(r_next);
+        if (!valid) fprintf(stderr, "pfcheck-large n=%zu nonfinite reference logits\n", n);
+        const bool exact = valid && !std::memcmp(r_pf.data(), pf_logits.data(), VOCAB * sizeof(float)) &&
+                                    !std::memcmp(r_next.data(), next_logits.data(), VOCAB * sizeof(float));
+        const bool ok = strict ? exact : valid && top_pf == r_top1 && top_next == r_top2 &&
+                                         d1.max_abs < 5e-2f && d2.max_abs < 5e-2f;
         printf("pfcheck-large n=%4zu ref_max_abs=%.3e next_max_abs=%.3e top1=%u/%u next=%u/%u %s%s\n",
                n, d1.max_abs, d2.max_abs, top_pf, r_top1, top_next, r_top2,
                ok ? "PASS" : "FAIL", exact ? " (EXACT)" : "");
         if (!ok) rc = 1;
       } else {
+        rc = 1;
         printf("pfcheck-large n=%4zu top1=%u next=%u (no ref entry)\n", n, top_pf, top_next);
       }
     } else {
       printf("pfcheck-large n=%4zu top1=%u next=%u (saved=%d)\n", n, top_pf, top_next, fsave ? 1 : 0);
     }
   }
-  if (fsave) fclose(fsave);
-  if (fref) fclose(fref);
+  if (fsave && fclose(fsave)) {
+    perror("pfcheck-large close baseline");
+    rc = 1;
+  }
+  if (strict && !rc && (fgetc(fref) != EOF || ferror(fref))) {
+    fprintf(stderr, "pfcheck-large unexpected data or error at end of reference\n");
+    rc = 1;
+  }
+  if (fref && fclose(fref)) {
+    perror("pfcheck-large close reference");
+    rc = 1;
+  }
   return rc;
 }
 
@@ -371,11 +407,11 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   m.profile = mode == "dprof";
   auto emit = [&](uint32_t t) {
     if (t == EOS && mode != "bench" && mode != "dprof") return true;
-    if (mode == "gen" || dec.speculate) printf("%s%u", count ? " " : "", t);
+    if (mode == "gen" || dec.verifying()) printf("%s%u", count ? " " : "", t);
     return ++count >= n;
   };
   if (mode != "pprof" && n && !emit(anchor)) {
-    if (dec.speculate) {
+    if (dec.verifying()) {
       while (!dec.round(anchor, n-count-1, greedy, emit)) {}
     } else {
       // AR needs neither proposal allocation nor a growing lookup history.
@@ -384,17 +420,17 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
       } while (!emit(anchor));
     }
   }
-  if (mode == "gen" || dec.speculate) puts("");
+  if (mode == "gen" || dec.verifying()) puts("");
   double dt = dankattn::host_now() - mid;
   fprintf(stderr, "prefill %zu %.2f tok/s decode %u %.2f tok/s gpu %.2f ms\n",
           ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
   if (count > 1)
     fprintf(stderr, "decode tokens %u wall %.2f ms gpu %.2f ms\n", count-1, dt*1000, m.gpu_ms-prefill_gpu_ms);
-  if (dec.speculate) {
+  if (dec.verifying()) {
     fprintf(stderr, "spec %s rounds %u accepted %u/%u (%.2f%%) depth %u lookup rounds %u proposed %u\n",
-            m.has_mtp?"mtp":"lookup",
+            m.has_mtp && dec.speculate?"mtp":"lookup",
             dec.rounds, dec.accepted, dec.proposed, 100.*dec.accepted/std::max(1u,dec.proposed),
-            m.has_mtp ? dec.mtp_depth : 0, dec.lookup_rounds, dec.lookup_tokens);
+            m.has_mtp && dec.speculate ? dec.mtp_depth : 0, dec.lookup_rounds, dec.lookup_tokens);
     fprintf(stderr, "policy %s AR %u MTP depths 1..4 %u %u %u %u lookup accepted %u "
                     "prefix selections %u replays %u draft %.2f verify %.2f recovery %.2f ms\n",
             dec.policy.enabled ? "adaptive" : "fixed", dec.by_depth[0], dec.by_depth[1],
@@ -466,6 +502,7 @@ static int lane_check(Model& m) {
   rc |= run_case("short-2", {16, 24}, 4);
   if (L >= 4) rc |= run_case("short-4", {8, 17, 33, 64}, 4);
   if (L >= 8) rc |= run_case("short-8", {8, 12, 16, 20, 24, 28, 32, 40}, 3);
+  if (L >= 13) rc |= run_case("short-13", std::vector<uint32_t>(13, 32), 3);
   if (m.lane_capacity(0) >= 2100 && m.lane_capacity(1) >= 2100)
     rc |= run_case("mixed-sparse", {2052, 64}, 3);
   if (L >= 4 && m.lane_capacity(1) >= 2100)
@@ -561,7 +598,7 @@ static int swarm_check(Model& m, uint32_t B, uint32_t prefix_len, uint32_t suffi
   return diff_any ? 1 : 0;
 }
 
-// Verify batched K=1 MTP speculation (draft_lanes_k1 + step_lanes_v2 + commit_lanes_v2)
+// Verify batched speculation with optional oracle proposals to exercise every prefix.
 // produces bit-identical greedy tokens to isolated M=1 AR runs across B lanes.
 static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) {
   if (!m.has_mtp) mtl::die("lanespeccheck requires MTP pack");
@@ -572,7 +609,21 @@ static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) 
     for (uint32_t i = 0; i < ctx; ++i)
       prompts[b][i] = uint32_t(1000 + ((b + 1) * 997 + i * 131) % 30000);
   }
-  // Batched K=1 MTP run.
+  const bool trace_drafts = nc_opt_in("DANKATTN_NC_TRACE_DRAFTS");
+  const bool oracle = nc_opt_in("DANKATTN_NC_CHECK_PREFIXES");
+  for (uint32_t b = 0; b < B; ++b) {
+    m.reset_lane(0);
+    Decoder d(m, false, true);
+    uint32_t row = d.feed(prompts[b]);
+    uint32_t tok = d.winners[row];
+    ref_out[b].push_back(tok);
+    for (uint32_t i = 0; i < rounds * 5; ++i) {
+      tok = m.step_greedy(Rows(&tok, 1), false)[0];
+      ref_out[b].push_back(tok);
+    }
+  }
+  const auto depth = uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_LANE_DEPTH",nullptr,1),1,4));
+  if (B * 2 > MAXM || !ctx || !rounds) mtl::die("invalid lanespeccheck size");
   std::vector<uint32_t> lane_ids(B);
   std::vector<Tokens> hist(B);
   std::vector<uint32_t> anchors(B), pending(B);
@@ -587,6 +638,16 @@ static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) 
     anchors[b] = d.winners[row];
     spec_out[b].push_back(anchors[b]);
   }
+  // Short prompts can leave up to MAXM pending rows per lane. Subsequent
+  // rounds keep at most the verification batch width across all lanes.
+  if (std::accumulate(pending.begin(), pending.end(), 0u) > MAXM) {
+    for (uint32_t b = 0; b < B; ++b) {
+      if (pending[b] <= 1) continue;
+      m.set_active_lane(b);
+      m.compact_lane_hidden(hist[b], pending[b]);
+      pending[b] = 1;
+    }
+  }
   uint32_t tot_proposed = 0, tot_accepted = 0;
   double draft_ms = 0, verify_ms = 0;
   const auto t_start = std::chrono::steady_clock::now();
@@ -597,56 +658,55 @@ static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) 
       shifted[b].push_back(anchors[b]);
     }
     const auto td0 = std::chrono::steady_clock::now();
-    auto drafts = m.draft_lanes_k1(lane_ids, shifted);
+    Tokens widths(B, 2);
+    uint32_t rows = 2*B;
+    for (uint32_t k=2; k<=depth; ++k)
+      for (uint32_t b=0; b<B && rows<MAXM; ++b) { ++widths[(b+r)%B]; ++rows; }
+    auto pairs = m.draft_lanes(lane_ids, shifted, anchors, widths);
+    if (trace_drafts) {
+      fprintf(stderr, "draft %u", r);
+      for (auto t : pairs) fprintf(stderr, " %u", t);
+      fprintf(stderr, "\n");
+    }
+    if (oracle) {
+      uint32_t base = 0;
+      for (uint32_t b = 0; b < B; ++b) {
+        const auto accept = (r+b) % widths[b];
+        for (uint32_t j = 1; j < widths[b]; ++j) {
+          const auto truth = ref_out[b][spec_out[b].size()+j-1];
+          pairs[base+j] = j <= accept ? truth : (truth+1) % VOCAB;
+        }
+        base += widths[b];
+      }
+    }
     const auto td1 = std::chrono::steady_clock::now();
     draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
-    Tokens pairs;
-    pairs.reserve(B * 2);
-    for (uint32_t b = 0; b < B; ++b) {
-      pairs.push_back(anchors[b]);
-      pairs.push_back(drafts[b]);
-    }
-    auto winners = m.step_lanes_v2(lane_ids, pairs, true);
+    auto winners = m.step_lanes_v2(lane_ids, pairs, true, widths);
     const auto tv1 = std::chrono::steady_clock::now();
     verify_ms += std::chrono::duration<double, std::milli>(tv1 - td1).count();
-    std::vector<uint32_t> keeps(B, 1u);
+    Tokens keeps(B, 0);
+    uint32_t offset = 0;
     for (uint32_t b = 0; b < B; ++b) {
-      uint32_t t0 = winners[b * 2];
-      hist[b].push_back(anchors[b]);
-      spec_out[b].push_back(t0);
-      ++tot_proposed;
-      if (t0 == drafts[b]) {
-        uint32_t t1 = winners[b * 2 + 1];
-        hist[b].push_back(drafts[b]);
-        spec_out[b].push_back(t1);
-        anchors[b] = t1;
-        keeps[b] = 2u;
+      tot_proposed += widths[b]-1;
+      for (uint32_t j=0; j<widths[b]; ++j) {
+        const auto t = winners[offset+j];
+        hist[b].push_back(pairs[offset+j]);
+        spec_out[b].push_back(t);
+        ++keeps[b];
+        anchors[b] = t;
+        if (j+1 == widths[b] || t != pairs[offset+j+1]) break;
         ++tot_accepted;
-      } else {
-        anchors[b] = t0;
-        keeps[b] = 1u;
       }
       pending[b] = keeps[b];
+      offset += widths[b];
     }
-    m.commit_lanes_v2(lane_ids, keeps);
+    m.commit_lanes_v2(lane_ids, keeps, widths);
   }
   const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
-  // Reference: isolated M=1 AR runs for each lane.
   bool ok = true;
-  for (uint32_t b = 0; b < B; ++b) {
-    m.reset_lane(0);
-    Decoder d(m, false, true);
-    uint32_t row = d.feed(prompts[b]);
-    uint32_t tok = d.winners[row];
-    ref_out[b].push_back(tok);
-    for (size_t i = 1; i < spec_out[b].size(); ++i) {
-      auto w = m.step_greedy(Rows(&tok, 1), false);
-      tok = w[0];
-      ref_out[b].push_back(tok);
-    }
-    if (ref_out[b] != spec_out[b]) ok = false;
-  }
-  const uint32_t tot_committed = tot_proposed + tot_accepted;
+  for (uint32_t b = 0; b < B; ++b)
+    if (!std::equal(spec_out[b].begin(), spec_out[b].end(), ref_out[b].begin())) ok = false;
+  const uint32_t tot_committed = rounds * B + tot_accepted;
   const double agg_tps = (double(tot_committed) * 1000.0) / wall_ms;
   printf("lanespeccheck B=%u ctx=%u rounds=%u committed=%u acc=%u/%u (%.1f%%) agg=%.2f tok/s per_lane=%.2f tok/s draft=%.2fms/r verify=%.2fms/r %s\n",
          B, ctx, rounds, tot_committed, tot_accepted, tot_proposed,
@@ -664,12 +724,13 @@ int main(int argc, char** argv) {
     std::string mode = argv[2];
     uint32_t cap = dankattn::env_u_alias("DANKATTN_CAP","NEMOCHONK_CAP",0);
     if (mode == "serve") {
-      Model m(argv[1], cap ? cap : MAX_CTX);
+      Model m(argv[1], cap ? cap : MAX_CTX, true);
       return serve(m);
     }
     if (mode == "resumecheck") {
       if (cap && cap < 8256) mtl::die("insufficient resumecheck CAP");
       Model m(argv[1],cap ? cap : 8256);
+      if (m.lane_count() != 1) mtl::die("resumecheck requires DANKATTN_NC_LANES=1");
       return resume_check(m);
     }
     if (mode == "pfcheck-large") {
@@ -702,7 +763,7 @@ int main(int argc, char** argv) {
       uint32_t B = argc > 3 ? uint32_t(atoi(argv[3])) : 2;
       uint32_t ctx = argc > 4 ? uint32_t(atoi(argv[4])) : 1024;
       uint32_t rounds = argc > 5 ? uint32_t(atoi(argv[5])) : 16;
-      uint32_t req = std::max<uint32_t>(ctx + rounds * 2 + 64, 2048);
+      uint32_t req = std::max<uint32_t>(ctx + rounds * 5 + 64, 2048);
       Model m(argv[1], cap ? cap : req);
       return lane_spec_check(m, B, ctx, rounds);
     }

@@ -26,7 +26,7 @@ struct Model {
   double gpu_ms = 0;
   std::map<std::string, double> timings;
 
-  Model(const std::string& pack, uint32_t capacity);
+  Model(const std::string& pack, uint32_t capacity, bool serving = false);
   ~Model();
   void reset();
   void shortlist_reset();
@@ -44,7 +44,7 @@ struct Model {
   size_t prompt_slots() const;
   uint32_t resume_prompt(Rows ids, bool speculative);
   Rows restored_greedy();
-  void save_prompt(Rows ids, uint32_t pending, bool speculative);
+  void save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_logits = true);
   void discard_prompt();
   void save();
   // After save and one verification step, commit a nonempty proper
@@ -62,18 +62,30 @@ struct Model {
   uint32_t lane_count() const;
   uint32_t lane_capacity(uint32_t lane) const;
   uint32_t lane_pos(uint32_t lane) const;
+  size_t lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const;
+  size_t radix_match_len(Rows ids, bool speculative) const;
+  uint64_t radix_revision() const;
+  bool last_resumed_spec() const;
+  uint32_t pool_available_pages() const;
+  uint32_t pool_total_pages() const;
+  void release_lane_pages(uint32_t lane);
+  uint64_t lane_last_used(uint32_t lane) const;
   void set_active_lane(uint32_t lane);
   void reset_lane(uint32_t lane);
   // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
   // Leaves logits in row(0..B-1); returns greedy winners when greedy=true.
   Rows step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy = false);
-  // Batched K=1 MTP speculative decode across 1..4 independent lanes (2 rows per lane).
+  // Batched speculation. Widths include the anchor and must sum to at most MAXM.
   uint32_t spec_lane_limit() const;
+  void clear_lane_hidden(uint32_t lane);
+  void defer_lane_hidden(uint32_t lane, uint32_t row);
+  void compact_lane_hidden(Rows history, uint32_t pending);
   void restore_lane_hidden(uint32_t count);
+  bool has_lane_hidden(uint32_t lane, uint32_t count) const;
   void capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count);
-  Tokens draft_lanes_k1(std::span<const uint32_t> lanes, const std::vector<Tokens>& shifted);
-  Rows step_lanes_v2(std::span<const uint32_t> lanes, Rows pairs, bool greedy = false);
-  void commit_lanes_v2(std::span<const uint32_t> lanes, std::span<const uint32_t> keeps);
+  Tokens draft_lanes(Rows lanes, const std::vector<Tokens>& shifted, Rows anchors, Rows widths);
+  Rows step_lanes_v2(std::span<const uint32_t> lanes, Rows pairs, bool greedy = false, Rows widths = {});
+  void commit_lanes_v2(std::span<const uint32_t> lanes, std::span<const uint32_t> keeps, Rows widths = {});
   // Shared-prefix checkpoint cache across concurrent lanes (zero redundant prefill).
   // Saves the active lane's GDP bank + trunk KV [0..pos) for tokens[0..pos).
   void save_shared_prefix(uint32_t lane, Rows tokens);

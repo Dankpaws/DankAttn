@@ -32,6 +32,7 @@ from safetensors import safe_open
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "convert"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pack as P  # noqa: E402  (Writer, tquant, importance, gu_rows)
+from tools import pack_install  # noqa: E402
 from layout import pack_codes, pack_scales  # noqa: E402
 import gptq as GQ  # noqa: E402
 
@@ -52,6 +53,11 @@ if DEV != "cpu":
 
 
 def main(src, out, stats=None):
+    with pack_install.in_place(out):
+        _write(src, out, stats)
+
+
+def _write(src, out, stats=None):
     t0 = time.time()
     idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))["weight_map"]
     cfg = json.load(open(os.path.join(src, "config.json")))

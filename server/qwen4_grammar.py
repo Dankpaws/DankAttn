@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from json_schema_dfa import JsonSchemaDFA, _resolve_ref
+from json_schema_dfa import JsonSchemaDFA, VocabMasker, token_bytes, _resolve_ref
 from qwen4_tools import CALL_CLOSE, CALL_OPEN, _schema_type
 
 THINK_END = "\ufdd2"
@@ -122,9 +122,14 @@ class Q4Masker:
         self.text_ids, self.safe_ids, self.unsafe = [], [], []
         self.jsafe_ids, self.junsafe = [], []  # inside a JSON string: always fine / needs the state
         self.marker_ids = {}
+        self.fragments = {}
         for s, tid in vocab.items():
             d = view.decode([tid])
             self.id_to_str[tid] = d
+            if "\ufffd" in d:
+                raw = token_bytes(view, tid, d, s)
+                if raw != d.encode():
+                    self.fragments[tid] = raw
             if not d or REJECT in d:
                 continue
             if d in MARKERS:
@@ -212,14 +217,31 @@ class Q4Masker:
     def json_allowed(self, dfa, outer=None) -> list[int]:
         """A JSON state (outer: the grammar holding it, which decides acceptance of whole tokens)."""
         top = outer if outer is not None else dfa
-        if dfa.mode == "string" and not dfa.str_is_key:
-            return self.jsafe_ids + [t for t, s in self.junsafe if top.accepts_token(s)]
-        if dfa.mode == "string" or dfa.mode.startswith("str_"):
-            return [t for t in self.scan(top) if self.id_to_str[t] not in MARKERS]
-        return self.scan(top, JSON_CHARS)
+        if dfa.pending:
+            candidates = []
+        elif dfa.plain_string():
+            candidates = self.jsafe_ids + [t for t, s in self.junsafe if top.accepts_token(s)]
+        elif dfa.mode.startswith("str"):
+            candidates = [t for t in self.scan(top) if self.id_to_str[t] not in MARKERS]
+        else:
+            candidates = self.scan(top, JSON_CHARS)
+        if not self.fragments:
+            return candidates
+        # Fragment tokens must never be tested as literal replacement characters.
+        return ([t for t in candidates if t not in self.fragments]
+                + [t for t, raw in self.fragments.items() if top.accepts_token(raw)])
+
+    @staticmethod
+    def remember(cache, key, out):
+        if len(out) > VocabMasker.MAX_CACHED_IDS:
+            return
+        if len(cache) >= VocabMasker.MAX_STATES or sum(map(len, cache.values())) + len(out) > VocabMasker.MAX_CACHED_IDS:
+            cache.clear()
+        cache[key] = out
 
     def allowed_ids(self, dfa, eos_ids=(), cache=None) -> list[int]:
-        if dfa.is_complete():
+        complete = dfa.is_complete()
+        if complete and not (isinstance(dfa, JsonSchemaDFA) and dfa.can_extend()):
             return list(eos_ids)
         if hasattr(dfa, "allowed"):
             out = dfa.allowed(self, cache)
@@ -229,8 +251,8 @@ class Q4Masker:
             if out is None:
                 out = self.json_allowed(dfa)
                 if cache is not None:
-                    cache[key] = out
-        if getattr(dfa, "accepts_eos", None) and dfa.accepts_eos():
+                    self.remember(cache, key, out)
+        if complete or (getattr(dfa, "accepts_eos", None) and dfa.accepts_eos()):
             out = out + [e for e in eos_ids if e not in out]
         return out
 
@@ -315,7 +337,9 @@ class ToolGrammar:
             elif sch is None or kind in (None, "string"):
                 self.mode, self.j = "vstr", 0
             else:
-                self.mode, self.sub = "vjson", JsonSchemaDFA(sch, root=self._params())
+                root = self._params()
+                original = root.get("properties", {}).get(self.key, sch)
+                self.mode, self.sub = "vjson", JsonSchemaDFA(original, root=root)
 
     def _end_value(self):
         self.seen = self.seen + (self.key,)
@@ -438,7 +462,9 @@ class ToolGrammar:
             return self.sub.feed_char(ch)
         return False
 
-    def feed(self, text: str) -> bool:
+    def feed(self, text: str | bytes) -> bool:
+        if self.mode == "vjson" and (self.sub.pending or isinstance(text, bytes)):
+            return self.sub.feed(text)
         for ch in text:
             if not self.feed_char(ch):
                 return False
@@ -525,9 +551,7 @@ class ToolGrammar:
         else:
             out = [t for t in m.scan(self) if m.id_to_str[t] not in MARKERS]
         if cache is not None:
-            if len(cache) >= 512:
-                cache.clear()
-            cache[key] = out
+            m.remember(cache, key, out)
         return out
 
 

@@ -11,6 +11,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import unittest
 import uuid
 
@@ -118,10 +119,11 @@ class FakeEngineProc:
             "last_decode_tps": 0.0, "last_prefill_tps": 0.0,
             "requests_resumed_total": 0,
         }
-        import threading
         self.load_lock = threading.Lock()
         self.submitted = []
         self._rid = 0
+
+    submit_async = ef.EngineProc.submit_async
 
     def ensure_awake(self, timeout=60.0):
         return
@@ -221,6 +223,124 @@ def _build_test_app(script_fn):
 # ── Tests ────────────────────────────────────────────────────────────────────
 
 class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_busy_lanes_still_poll_disconnect(self):
+        from completion import Choice, records
+        from unittest.mock import AsyncMock, patch
+        from types import SimpleNamespace
+        lanes = [Choice(i, i, asyncio.Queue(), None, None) for i in range(2)]
+        for lane in lanes:
+            lane.queue.put_nowait(1)
+        request = SimpleNamespace(is_disconnected=AsyncMock(return_value=True))
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "time", side_effect=iter(range(1000)).__next__):
+            with self.assertRaises(ef.ClientGone):
+                await anext(records(request, lanes))
+        request.is_disconnected.assert_awaited_once()
+
+    def test_stop_lookback_channel_boundaries_and_eof(self):
+        from completion import Choice
+        from nemochonk_chat import Reply
+
+        class Tok(FakeTokenizer):
+            def special(self, name):
+                return {"[THINK]": 256, "[/THINK]": 257, "</s>": 258, "[TOOL_CALLS]": 259, "[ARGS]": 260}[name]
+
+        sp = Reply(Tok())
+        c = Choice(0, 1, None, sp, None)
+        deltas = []
+        for token in [65, 256, 82, 257, 66, 195]:
+            deltas.extend(c.token(token, ["END"], 2, None, None))
+        c.stats = dict(generated=6)
+        deltas.extend(c.finish(lambda s: (s.content, []), False, 10, None, None, False))
+        self.assertEqual([d for d, lp in deltas], [{"content": "A"}, {"reasoning_content": "R"}, {"content": "B�"}])
+
+    async def test_blocked_cancel_writer_leaves_loop_free(self):
+        from unittest.mock import Mock
+        eng = ef.EngineProc.__new__(ef.EngineProc)
+        eng.streams_lock, eng.write_lock = threading.Lock(), threading.Lock()
+        eng.streams, eng.reqs, eng.pending = {1: Mock()}, {1: {}}, []
+        eng._foreground_rids = None
+        eng.engine = Mock()
+        flushed = threading.Event()
+        eng.engine.stdin.flush.side_effect = flushed.set
+        eng.write_lock.acquire()
+        watchdog = threading.Timer(2, eng.write_lock.release)
+        watchdog.start()
+        try:
+            eng.cancel(1)
+            await asyncio.sleep(0)
+            self.assertTrue(eng.reqs[1]["cancelled"])
+            eng.engine.stdin.write.assert_not_called()
+        finally:
+            watchdog.cancel()
+            if eng.write_lock.locked():
+                eng.write_lock.release()
+        self.assertTrue(await asyncio.to_thread(flushed.wait, 1))
+        eng.engine.stdin.write.assert_called_once_with(struct.pack("<II", 0x5843504F, 1))
+
+    async def test_wire_schema_precision_and_deep_input(self):
+        from json_schema_dfa import exact_dumps
+        from completion import check_schema
+
+        async def parse(raw):
+            async def stream():
+                yield raw
+            req = type("Request", (), {"app": FastAPI(), "stream": staticmethod(stream)})
+            return await ef.json_body(req)
+
+        body = await parse(b'{"input":"test","text":{"format":{"type":"json_schema",'
+                           b'"schema":{"minimum":1.00000000000000001}}},"parallel_tool_calls":false}')
+        chat = rc.responses_to_chat(body, "test")
+        self.assertIs(chat["parallel_tool_calls"], False)
+        rf = ef.parse_chat_params(await parse(exact_dumps(chat).encode()))["response_format"]
+        self.assertFalse(check_schema("1", rf)[1]["valid"])
+        self.assertTrue(check_schema("1.00000000000000001", rf)[1]["valid"])
+        del body["text"]["format"]["schema"]
+        with self.assertRaises(ValueError):
+            rc.responses_to_chat(body, "test")
+        deep = "[" * 10000 + "]" * 10000
+        self.assertIsNone(await parse(deep.encode()))
+        self.assertFalse(check_schema(deep, rf)[1]["valid"])
+
+    def test_complex_schema_rejected_at_admission(self):
+        schema = {"allOf": [{"type": "integer"} for _ in range(2100)]}
+        with self.assertRaisesRegex(ef.BadRequest, "schema too complex"):
+            ef.parse_chat_params({"response_format": {"type": "json_schema", "json_schema": {"schema": schema}}})
+
+    async def test_cancel_during_second_choice(self):
+        app, eng = _build_test_app(None)
+        loop = asyncio.get_running_loop()
+        entered, late_cancel = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        cancelled = []
+
+        def submit(*args, **kw):
+            eng._rid += 1
+            if eng._rid == 2:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(5)
+            return eng._rid
+
+        def cancel(rid):
+            cancelled.append(rid)
+            if rid == 2:
+                loop.call_soon_threadsafe(late_cancel.set)
+
+        eng.submit, eng.cancel = submit, cancel
+        req = TestClient(app)._call("POST", "/v1/completions", dict(prompt=[1], n=3))
+        task = asyncio.create_task(req)
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(cancelled, [1])
+        finally:
+            release.set()
+        await asyncio.wait_for(late_cancel.wait(), 3)
+        self.assertEqual(cancelled, [1, 2])
+        self.assertEqual(eng._rid, 2)
+
     async def test_burst_shares_wakeup_and_rearms(self):
         class Loop:
             def __init__(self):
@@ -560,6 +680,34 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
             with self.assertRaises(ef.BadRequest):
                 ef.parse_chat_params({"temperature": value})
 
+    def test_truncated_items_and_repeated_reasoning(self):
+        for msg, expected in [
+            (dict(reasoning_content="R"), ["incomplete"]),
+            (dict(reasoning_content="R", content="A"), ["completed", "incomplete"]),
+            (dict(content="A"), ["incomplete"]),
+        ]:
+            out = rc.chat_to_responses(dict(choices=[dict(message=msg, finish_reason="length")]), "m")
+            self.assertEqual([item["status"] for item in out["output"]], expected)
+
+        app = FastAPI()
+
+        @app.post("/v1/chat/completions")
+        async def chat(request: Request):
+            async def chunks():
+                for key, text in [("reasoning_content", "R1"), ("content", "A"), ("reasoning_content", "R2")]:
+                    yield "data: " + json.dumps(dict(choices=[dict(delta={key: text})])) + "\n\n"
+                yield 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+            return rc.StreamingResponse(chunks())
+
+        rc.register_responses_routes(app, "m", Request.json, None, ValueError)
+        res = TestClient(app).post("/v1/responses", json=dict(input="hi", stream=True))
+        events = TestCompletionEdges.events(res)
+        items = events[-1]["response"]["output"]
+        self.assertEqual(items, [e["item"] for e in events if e["type"] == "response.output_item.done"])
+        self.assertEqual([i["status"] for i in items], ["completed", "completed", "incomplete"])
+        self.assertEqual(items[-1]["summary"][0]["text"], "R2")
+        self.assertEqual(events[-1]["response"]["output_text"], "A")
+
     def test_responses_truncated_function(self):
         fragment = ("<tool_calls:opensource><tool_call:opensource>lookup\n"
                     "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Par")
@@ -626,6 +774,34 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         # without it the same request still goes through
         r2 = client.post("/v1/responses", json={"model": "hy4-flash", "input": "and then?"})
         self.assertEqual(r2.status_code, 200)
+
+    def test_completed_tool_with_custom_stop(self):
+        xml = "<tool_calls:opensource><tool_call:opensource>f\n</tool_call:opensource></tool_calls:opensource>END"
+        app, _ = _build_test_app(lambda *args: (xml, 0))
+        client = TestClient(app)
+        tools = [dict(type="function", function=dict(name="f", parameters={"type": "object"}))]
+        body = dict(messages=[dict(role="user", content="test")], stop="END", tools=tools)
+        chat = client.post("/v1/chat/completions", json=body).json()
+        self.assertEqual(chat["choices"][0]["finish_reason"], "tool_calls")
+        body = dict(input="test", stop="END", tools=tools)
+        response = client.post("/v1/responses", json=body).json()
+        self.assertEqual(response["output"][-1]["status"], "completed")
+        stream = client.post("/v1/responses", json=dict(body, stream=True))
+        self.assertIn("response.function_call_arguments.done", stream.text)
+
+    def test_anthropic_stop_and_cache(self):
+        app, _ = _build_test_app(lambda *args: ("helloEND", 3))
+        client = TestClient(app)
+        body = dict(messages=[dict(role="user", content="test")], stop_sequences=["END"], max_tokens=16)
+        msg = client.post("/v1/messages", json=body).json()
+        stream = client.post("/v1/messages", json=dict(body, stream=True))
+        delta = next(json.loads(line[6:]) for line in stream.text.splitlines()
+                     if line.startswith("data: ") and '"message_delta"' in line)
+        for info in (msg, delta["delta"]):
+            self.assertEqual((info["stop_reason"], info["stop_sequence"]), ("stop_sequence", "END"))
+        for usage in (msg["usage"], delta["usage"]):
+            self.assertEqual(usage["cache_read_input_tokens"], 3)
+            self.assertEqual(usage["input_tokens"], len("[user]test") - 3)
 
     def test_anthropic_cached_tokens_and_streaming_tools(self):
         xml = (
@@ -697,6 +873,27 @@ class TestCompletionEdges(unittest.TestCase):
             res = asyncio.run(asyncio.wait_for(req, timeout=2))
             self.assertIn("error", res.text)
             self.assertEqual(eng.cancelled, [2])
+
+    def test_reasoning_logprobs(self):
+        for close_id in (33, None):
+            with self.subTest(close_id=close_id):
+                self.check_reasoning_logprobs(close_id)
+
+    def check_reasoning_logprobs(self, close_id):
+        from completion import Choice
+        sp = ef.Splitter(FakeTokenizer(), True, "!", think_close_id=close_id)
+        c = Choice(0, 1, None, sp, None)
+        chunks = []
+        for t in b"R!AB":
+            c.add_logprob(("logprob", t, -1., []))
+            chunks.extend(c.token(t, [], 0, None, None))
+        self.assertEqual(list(chunks[0][1]), ["reasoning_content"])
+        self.assertEqual(c.lp_starts, [0, 1])
+        c.stats = dict(length=False, generated=4)
+        list(c.finish(lambda s: (s.content, []), False, 10, None, None, True))
+        lp = c.result["logprobs"]
+        self.assertEqual([e["token"] for e in lp["content"]], ["A", "B"])
+        self.assertEqual(lp["reasoning_content"], chunks[0][1]["reasoning_content"])
 
     def test_offsets_stop_buffer_and_usage(self):
         for text in ("abc", "abcSTOPmore"):

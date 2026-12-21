@@ -29,12 +29,12 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import uuid
+from decimal import Decimal
 from typing import Any
 
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError
-from referencing import Registry
+from json_schema_dfa import exact_dumps, schema_validator
 from referencing.exceptions import Unresolvable
 
 from engine_frontend import BadRequest, ToolCallError
@@ -86,11 +86,17 @@ def _schema_type(schema: Any) -> str | None:
 def decode_value(raw: str, schema: Any = None) -> Any:
     kind = _schema_type(schema)
     if kind == "string":
+        # Nullable raw strings reserve bare null for absence and "null" for literal text.
+        if raw.strip() in ("null", '"null"') and (
+                (isinstance(schema.get("type"), list) and "null" in schema["type"])
+                or None in schema.get("enum", ())
+                or any(_schema_type(v) == "null" for k in ("anyOf", "oneOf") for v in schema.get(k, ()))):
+            return None if raw.strip() == "null" else "null"
         return raw
     if kind == "boolean" and raw.strip() in ("True", "False"):  # Python spelling, which Qwen4 often writes
         return raw.strip() == "True"
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, parse_float=Decimal)
     except (json.JSONDecodeError, TypeError, ValueError):
         return raw
     if value is None and isinstance(schema, dict):
@@ -103,11 +109,13 @@ def decode_value(raw: str, schema: Any = None) -> Any:
     if kind == "integer":
         if isinstance(value, int) and not isinstance(value, bool):
             return value
-        if isinstance(value, float) and value.is_integer():
-            return int(value)
+        if isinstance(value, Decimal) and value == value.to_integral_value():
+            # Never expand a compact exponent beyond the JSON encoder's integer limit.
+            limit = sys.get_int_max_str_digits() or sys.int_info.default_max_str_digits
+            return int(value) if value.adjusted() < limit else value
         return raw
     if kind == "number":
-        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else raw
+        return value if isinstance(value, (int, Decimal)) and not isinstance(value, bool) else raw
     if kind == "boolean":
         return value if isinstance(value, bool) else raw
     if kind == "object":
@@ -138,13 +146,13 @@ def validators_for(tools, *, strict_only: bool = False):
         if not isinstance(schema, dict):
             raise BadRequest("function parameters must be a JSON schema object")
         try:
-            Draft202012Validator.check_schema(schema)
-        except (ValueError, TypeError, RecursionError, SchemaError) as exc:
+            validator = schema_validator(schema)
+        except (ValueError, TypeError, RecursionError) as exc:
             raise BadRequest(f"invalid parameters schema for {fn['name']!r}") from exc
         if strict_only and fn.get("strict") is not True:
             validators[fn["name"]] = None
         else:
-            validators[fn["name"]] = Draft202012Validator(schema, registry=Registry())
+            validators[fn["name"]] = validator
     return validators
 
 
@@ -204,7 +212,7 @@ def parse_call(inner: str, tools, validators=None) -> dict:
         raise ToolCallError("malformed_tool_call", "empty or duplicate parameter name")
     try:
         args = {k: decode_value(v, schemas.get(k)) for k, v in params}
-        arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+        arguments = exact_dumps(args, separators=(", ", ": "))
         arguments.encode("utf-8")  # reject lone surrogates from nested JSON
         if validators is not None:
             if name not in validators:
@@ -212,7 +220,7 @@ def parse_call(inner: str, tools, validators=None) -> dict:
             validator = validators[name]
             if validator is not None and not validator.is_valid(args):
                 raise ToolCallError("invalid_tool_arguments", f"arguments do not match the schema for {name!r}")
-    except (ValueError, RecursionError, Unresolvable) as exc:
+    except (ValueError, ArithmeticError, RecursionError, Unresolvable) as exc:
         raise ToolCallError("invalid_tool_arguments", f"invalid arguments for {name!r}") from exc
     return {"id": "call_" + uuid.uuid4().hex[:12], "type": "function",
             "function": {"name": name, "arguments": arguments}}

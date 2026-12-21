@@ -22,9 +22,10 @@ Pre-packed weights for [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-
 
 Includes the main 42-layer model, the 5-layer DFly2 speculative drafter (`pack-11.bin`), the SigLIP2 vision encoder (`pack-12.bin`), the 4-bit `u4_g32` Engram n-gram table (`engram.bin`, **36.9 GiB** vs 59.0 GiB FP8 — saving ~22 GB on SSD), the pack index (`manifest.json`), `tokenizer.json`, and `chat_template.jinja`. The weights are re-quantized and re-packed into DankAttn's own format (`pack-*.bin`), so they do not load in Transformers, MLX, or llama.cpp.
 
-> This is the [actively maintained Hy4 pack](https://github.com/Dankpaws/DankAttn#models) selected by
-> `dankattn pull hy4`. The older [FP8-Engram v3 pack](https://huggingface.co/Dankpaws/Hy4-flash-DankAttn-g64-gptq-v3)
-> is outside routine release testing.
+> **Retired as of DankAttn `v2026.12.20`:** Hy4-flash (`hy4` / `pack-v4-h128-w6` and `hy4-v3`)
+> is no longer actively maintained or supported going forward. It is replaced in the active lineup
+> by [NemoChonk Prime](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
+> Existing weights and historical benchmark results remain available for reference.
 
 ## Quantization & Pack Layout
 
@@ -39,13 +40,27 @@ Includes the main 42-layer model, the 5-layer DFly2 speculative drafter (`pack-1
 - **Norms, biases, hyper-connection weights, sinks**: f32
 - **Engram table (`engram.bin`)**: affine **`u4_g32`** (660,006,416 rows × 96 dims, 60 B/row, **36.9 GiB**, streamed from SSD on demand with a 128 MB lock-free userspace row cache)
 
-### Quality vs bf16 Reference
+### Serving at `fb3e2ad`
+
+Native Metal sampling now shares the masked sampler's finite-peak
+checks and tie-aware `TopKCut`. Equal logits favor lower token IDs at
+the cutoff. Top-p keeps the shortest eligible prefix reaching the
+requested mass.
+
+Each lane can wait independently in `Row`, `Anchor` or `Spec` for a
+mask (`OPMK`), forced span (`OPFF`) or speculative masks (`OPSM`).
+The five-second control deadline applies to the waiting lane. Ready
+siblings continue decoding. Queued cancellations return a terminal
+result with zero generated tokens. The scheduler excludes cancelled
+requests from decode after prefill.
+
+### Historical quality vs bf16 (recorded in `c27d0ed`)
 
 Evaluated end-to-end against the unquantized bf16 `tencent/Hy4-flash` checkpoint:
 
 - **`wikitext-2` (24 × 512-token cold-start chunks, 12,288 positions)**: mean KL **`0.293`** (median `0.071`), top-1 agreement **`81.9%`** (parity with `pack-g64-gptq-v3`'s `0.287` / `81.9%`).
 - **`ids96` / `calib2048`**: KL **`0.0481`** (`92.7%` top-1) on `ids96`; KL **`0.0730`** (`89.9%` top-1, max KL `13.03`) on `calib2048`.
-- **Engine bit-exactness**: `vtest` (16-row verify vs 1-row decode), `ntest 4` (4-lane batch vs single-lane), and `jtest 4` (4-lane joint speculation) all pass with **0 differing logits / tokens**.
+- **Engine bit-exactness**: `vtest` (16-row verify vs 1-row decode), `ntest 4` (4-lane batch vs single-lane), and `jtest 4` (4-lane joint speculation) passed with **0 differing logits / tokens**.
 
 ## Hardware & Memory Requirements
 
@@ -73,7 +88,7 @@ dankattn pull hy4
 dankattn run hy4 --cap 32768 --lanes 0
 ```
 
-## Benchmarks (M5 Ultra, `pack-v4-h128-w6`)
+## Historical benchmarks (recorded in `c27d0ed`, M5 Ultra, `pack-v4-h128-w6`)
 
 | Workload | Throughput / Latency | Notes |
 | :--- | ---: | :--- |

@@ -13,14 +13,22 @@ the change called out in the release notes. Quantization itself changes the weig
 comparing two packs is a separate question.
 
 I try most ideas on Qwen4 Prime first. W4 keeps Qwen4 within reach of a 32 GB Mac.
-Hy4-flash exercises a different architecture at 220B parameters. The active Hy4 pack is
-`pack-v4-h128-w6`, the one `dankattn pull hy4` downloads. Results for `pack-dfly2b6`
-belong to a different build of the model.
+**NemoChonk Prime** (`nemochonk`, `Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`)
+is now a supported active pack as of `v2026.12.20`, exiting experimental status and
+replacing **Hy4-flash** (`hy4`).
 
 The [Studio checks](development.md#verification--tests) catch regressions. I use short,
 paired benchmarks to decide whether to keep a change and run the full protocol when
 there's a meaningful performance or quality claim to publish. [Published runs](https://bench.dankpaws.com/)
 stay tied to their build, pack and machine. A new release doesn't refresh them automatically.
+
+## Known hardware issue
+
+[Open issue #11](https://github.com/Dankpaws/DankAttn/issues/11) tracks nondeterministic
+Qwen4 routed-MoE prefill on M4 Max. Identical prompts can produce different greedy
+output. Qwen4 serving remains disabled by default there. The override in the
+[hardware table](../README.md#hardware) is for validation only. A memory profile
+doesn't establish correctness on a particular chip.
 
 ## When the list changes
 
@@ -29,9 +37,12 @@ test that configuration on future releases. When a new pack does a job better, m
 point is to replace the one I used for that job. Adding another active pack makes sense
 when it serves a different workload or reaches Macs the current ones can't.
 
-**Experimental Day-0 candidate (`v2026.12.17`):** `nemochonk` (`NemoChonk-Nano-95B-A7B-Preview`)
-has experimental Day-0 support and is being evaluated as a potential replacement for `hy4`
-(Hy4-flash). If promoted, Hy4-flash will move to the legacy list below.
+**NemoChonk Prime** (`nemochonk`) exited experimental status in `v2026.12.20` and is listed
+under “Active packs” in `models` and `doctor`, pulling
+[`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime).
+**Hy4-flash** (`hy4`, `pack-v4-h128-w6`, and `hy4-v3`) is **retired** as of `v2026.12.20`
+and will no longer be supported going forward. (Note: the default `studio-gate` target still
+includes `hy4` until the follow-up CI update retires it from gate builds.)
 
 If you have a candidate, [open a proposal](https://github.com/Dankpaws/DankAttn/issues/new?template=new-model-or-feature.yml)
 before doing a port. Tell me what you'd use it for, which pack it could replace or what

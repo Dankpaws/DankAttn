@@ -189,7 +189,22 @@ struct Request {
   std::chrono::steady_clock::time_point arrived = std::chrono::steady_clock::now();
   MindsExt minds;
   PackedMask packed_mask;
+
+  // Only the consuming lane touches this flag. Report the failure at the
+  // normal terminal write so the request never gets both ERR and END.
+  mutable bool invalid_jump = false;
+  bool accept_jump(const std::vector<uint32_t>& span, uint32_t vocab) const {
+    if (std::any_of(span.begin(), span.end(), [vocab](uint32_t t) { return t >= vocab; }))
+      invalid_jump = true;
+    return !invalid_jump;
+  }
 };
+
+inline void send_result(const Request& q, uint32_t reused, uint32_t n_gen, uint32_t rounds,
+                        uint32_t accepted, bool length, float prefill_ms, float wall_ms) {
+  if (q.invalid_jump) return send_err(q.rid, "jump-forward token outside the vocabulary");
+  send_end(q.rid, reused, uint32_t(q.ids.size()), n_gen, rounds, accepted, length ? 1u : 0u, prefill_ms, wall_ms);
+}
 
 enum class PacketKind { Eof, Cancel, Request, Mask, FastForward, SpecMasks, Opbm };
 
@@ -446,7 +461,7 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
   return PacketKind::Request;
 }
 
-// Empty if every token the request feeds the model (prompt ids, fanout suffixes) is below `vocab`, else why not.
+// Empty if every token the request feeds the model (prompt, force, suffixes) is below `vocab`, else why not.
 // The embedding kernels (h4_embed, ink_embed, e5_embed, embed) index their tables with these ids unbounded, and
 // /v1/completions passes client token IDs through, so every engine checks this before admitting a request.
 inline std::string bad_token_ids(const Request& q, uint32_t vocab) {
@@ -456,6 +471,8 @@ inline std::string bad_token_ids(const Request& q, uint32_t vocab) {
   };
   for (size_t i = 0; i < q.ids.size(); i++)
     if (q.ids[i] >= vocab) return why("prompt", i, q.ids[i]);
+  for (size_t i = 0; i < q.force.size(); i++)
+    if (q.force[i] >= vocab) return why("forced", i, q.force[i]);
   for (const auto& s : q.fpr_suffixes)
     for (size_t i = 0; i < s.size(); i++)
       if (s[i] >= vocab) return why("suffix", i, s[i]);

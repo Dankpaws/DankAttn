@@ -1,3 +1,4 @@
+#ifndef NC_SERVE_LOGIC_TEST
 #ifdef __OBJC__
 Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy);
 #endif
@@ -8,6 +9,10 @@ Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy);
 struct Decoder {
   Model& m;
   bool speculate, greedy;
+  // Only speculate owns shifted draft state and speculative checkpoints.
+  bool lookup_only;
+  bool verifying() const { return speculate || lookup_only; }
+  uint32_t lookup_span = MAXM - 1;
   Rows winners;
   uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
   DepthPolicy policy;
@@ -20,8 +25,18 @@ struct Decoder {
   Tokens history;
   SuffixLookup lookup;
   uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
+  uint32_t verify_passes = 0, verified_tokens = 0;
 
-  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode) {
+  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {},
+          bool target_only = false) : m(model), speculate(spec), greedy(greedy_mode),
+      lookup_only(target_only || (spec && nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"))) {
+    if (lookup_only) {
+      speculate = false;
+      if (const char* s = std::getenv("DANKATTN_NC_LOOKUP_SPAN")) {
+        if (std::string_view(s) == "4") lookup_span = 4;
+        else if (std::string_view(s) == "8") lookup_span = 8;
+      }
+    }
     if (speculate && m.has_mtp) {
       const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
       if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
@@ -110,7 +125,7 @@ struct Decoder {
     match = 0;
     clipped = gated = false;
     Tokens v{anchor};
-    if (!speculate) return v;
+    if (!verifying()) return v;
     const uint32_t room = std::min({limit, MAXM - 1, m.cap - m.pos - 1});
     // A singleton mask supplies a legal proposal without running any
     // draft heads. Still sample both target rows under their own controls.
@@ -122,13 +137,14 @@ struct Decoder {
     if (policy.enabled) policy.prepare(m.pos);
     if (room && history.size() > lookup.N) {
       lookup.sync(history);
-      std::array<uint32_t, SuffixLookup::MAXLEN> tail;
-      auto n = std::min(history.size(), tail.size()-1);
+      std::array<uint32_t, SuffixLookup::LONG_MATCH> tail;
+      const auto cap = lookup_only ? SuffixLookup::LONG_MATCH : SuffixLookup::MAXLEN;
+      auto n = std::min<size_t>(history.size(), cap-1);
       std::copy_n(history.end()-n, n, tail.begin());
       tail[n] = anchor;
-      auto hit = lookup.find(history, Rows(tail).first(n+1), room);
+      auto hit = lookup.find(history, Rows(tail).first(n+1), std::min(room, lookup_span), cap);
       // With MTP, require a full draft before the current trigram.
-      if (hit.prop_len && (!m.has_mtp || history.size()-hit.p >= mtp_depth + lookup.N - 1) &&
+      if (hit.prop_len && (lookup_only || !m.has_mtp || history.size()-hit.p >= mtp_depth + lookup.N - 1) &&
           policy.use_lookup(hit.match_len, hit.prop_len, pending)) {
         match = hit.match_len;
         clipped = hit.clipped;
@@ -137,10 +153,11 @@ struct Decoder {
         ++lookup_rounds;
         lookup_tokens += hit.prop_len;
         // Advance only committed MTP keys/values before step overwrites hidden.
-        catch_up(anchor, 0);
+        if (!lookup_only) catch_up(anchor, 0);
         return v;
       }
     }
+    if (lookup_only) return v; // A miss consumes only the anchor.
     auto depth = policy.enabled && room ? policy.choose(m.pos, pending) : mtp_depth;
     clipped = room < depth;
     // Never extend a clipped round, a lookup, an AR probe or an explicit depth.
@@ -182,6 +199,7 @@ struct Decoder {
     else m.step(v);
     const auto verified = Clock::now();
     ++rounds;
+    verify_passes += v.size() > 1;
     proposed += span;
     if (!match && !singleton) {
       ++by_depth[span];
@@ -235,3 +253,47 @@ struct Decoder {
     return stop;
   }
 };
+#endif
+
+// Paged scheduling helpers shared with the CPU regression tests.
+// Call both queue helpers under the inbox lock. Send terminal packets after unlocking.
+static bool queued_cancelled(const auto& queue) {
+  return std::any_of(queue.begin(), queue.end(), [](const auto& q) { return q->cancel.load(); });
+}
+
+static void take_cancelled(auto& queue, auto& cancelled) {
+  std::erase_if(queue, [&](const auto& q) {
+    if (!q->cancel) return false;
+    cancelled.push_back(q);
+    return true;
+  });
+}
+
+static bool finite_winner(const float* logits, uint32_t winner) {
+  return winner < VOCAB && std::isfinite(logits[winner]);
+}
+
+static size_t shared_prompt_boundary(const auto& ids, const auto& peer, bool boundary_logits) {
+  const size_t lim = std::min(ids.size(), peer.size());
+  size_t k = 0;
+  while (k < lim && ids[k] == peer[k]) ++k;
+  // With cached logits an exact hit needs no extra forward for the last token.
+  if (!boundary_logits && k && k == ids.size()) --k;
+  return k;
+}
+
+static void rebuild_shortlist(auto& model, const auto& lanes) {
+  model.shortlist_reset();
+  for (const auto& lane : lanes)
+    if (lane.occupied) model.shortlist_add(lane.dec->history);
+}
+
+enum class PagedSpec { Off, Lookup, Mtp };
+
+static PagedSpec paged_spec(bool requested, bool constrained, bool lookup_only,
+                            uint32_t lane, uint32_t draft_lanes, bool batch, bool busy) {
+  if (!requested || constrained) return PagedSpec::Off;
+  if (lookup_only || !draft_lanes) return lane == 0 ? PagedSpec::Lookup : PagedSpec::Off;
+  if (lane >= draft_lanes || (!batch && (busy || lane != 0))) return PagedSpec::Off;
+  return PagedSpec::Mtp;
+}

@@ -2,7 +2,27 @@
 
 > **Legacy pack.** These measurements describe the builds tested here. Inkling is outside routine release testing. See [legacy packs](../docs/support.md#legacy-packs) for version guidance.
 
-> Last updated: 2026-11-26 (DFlash2 drafter overlay + Metal 4 engine support on top of `inkling2-decode-fusion` and `inkling2-lanes-fpr`; benchmarked on Apple M5 Ultra Mac Studio 96 GB and Base M5 MacBook Pro 32 GB).
+## Serving changes at `fb3e2ad`
+
+Native Metal sampling now shares the masked sampler's finite-peak
+checks and tie-aware `TopKCut`. Equal logits favor lower token IDs at
+the cutoff. Top-p keeps the shortest eligible prefix reaching the
+requested mass. Inkling checks sampled IDs against `vocab_valid` so padded
+rows cannot become output tokens.
+
+Each lane can wait independently in `Row`, `Anchor` or `Spec` for a
+mask (`OPMK`), forced span (`OPFF`) or speculative masks (`OPSM`).
+The five-second control deadline applies to the waiting lane. Ready
+siblings continue decoding. Queued cancellations return a terminal
+result with zero generated tokens. The scheduler excludes cancelled
+requests from decode after prefill.
+
+If a stop or cancellation interrupts speculative emission, the lane
+keeps the anchor and only the drafts actually emitted. The engine uses
+that same count for model rollback, history and MTP commit.
+
+The architecture notes and benchmarks below describe earlier builds.
+The latest entries in the tuning log date from 2026-11-26.
 
 ## 1. Model & Pack Architecture (`pack-inkling2-mini-w8`)
 
@@ -46,7 +66,7 @@
 
 ---
 
-## 3. Verified Benchmarks: M5 Ultra Mac Studio (96 GB) vs. Base M5 MacBook Pro (32 GB)
+## 3. Historical benchmarks on M5 Ultra Mac Studio (96 GB) vs. Base M5 MacBook Pro (32 GB)
 
 All runs use `pack-inkling2-mini-w8` (`19.91 GB` mapped + `1.33 GB` GPU state, `cap=32768`, `kv8=1`, `dspark=1`, 3 passes). Measured 2026-11-21 at `cf05d1f` (Studio macOS 27.0.1, MBP macOS 27.0); the `7ba4268` column is the pre-optimization baseline.
 
@@ -75,11 +95,11 @@ Lanes are independent sequences with their own logical-layer KV rings, `sconv` s
 | Studio `jspec` (wall) | 158 | 244 | 324 | — | — |
 | MBP `jspec` (wall, `INK_CAP=8192`) | 45 | 57.5 | 65.8 | — | — |
 
-Every `ltest` / `jspec` run is bit-exact per lane vs. the same sequence alone. At 16 lanes (Studio) the step is 32.2 ms vs. 22.6 ms for 16 rows of one sequence; ~8 ms of the gap is MoE fan-out (16 unrelated contexts route to more experts), per-lane dispatch ≤ ~1.7 ms. Per-lane state is 0.83 GB at `cap=32768` and 0.42 GB at 8,192 (MBP fits ~8 lanes at 8k). `jspec` prompts are doc/source slices (they draft worse than `code_prompt.bin`); per-lane DSpark drafting is sequential (4.5 ms/round at 4 lanes on the Studio, 18 ms on the MBP) and is the next thing to batch.
+Each reported `ltest` / `jspec` run was bit-exact per lane vs. the same sequence alone. At 16 lanes (Studio) the step is 32.2 ms vs. 22.6 ms for 16 rows of one sequence; ~8 ms of the gap is MoE fan-out (16 unrelated contexts route to more experts), per-lane dispatch ≤ ~1.7 ms. Per-lane state is 0.83 GB at `cap=32768` and 0.42 GB at 8,192 (MBP fits ~8 lanes at 8k). `jspec` prompts are doc/source slices (they draft worse than `code_prompt.bin`); per-lane DSpark drafting is sequential (4.5 ms/round at 4 lanes on the Studio, 18 ms on the MBP) and is the next thing to batch.
 
 ### Sampling & Serving (`c570a20`, `45031b4`, `ac82145`)
 
-- **Sampling** (`ink_sample_rows`, ported from Hy4): Gumbel-max keyed by `(seed, input position)` after `min_p` / `top_k` / `top_p` truncation, over the softcapped logits. DSpark picks draw with the same keys and report the drawn token's probability for the `p_max` cut, so speculation stays exact at any temperature (`spec` at T=1.0: 199.5 tok/s, 4.06 tok/round, 256/256 equal to plain sampled decode). Greedy rows keep the argmax bits.
+- **Sampling** (`ink_sample_rows`, ported from Hy4): Gumbel-max keyed by `(seed, input position)` after `min_p` / `top_k` / `top_p` truncation, over the softcapped logits. DSpark picks draw with the same keys and report the drawn token's probability for the `p_max` cut, with matching outputs in the reported sampled test (`spec` at T=1.0: 199.5 tok/s, 4.06 tok/round, 256/256 equal to plain sampled decode). Greedy rows keep the argmax bits.
 - **`serve`** (`engine/inkling2/serve.inc`): Hy4's OPUS/OPCX binary protocol, so `server/engine_frontend.py` drives it unchanged. Each loop prefills one chunk of one waiting request (256 rows while others decode), then one round over every decoding lane (lookup / DSpark drafts, one `step_lanes` verify, per-lane accept + rollback + DSpark commit right after the verify). A stop inside accepted drafts rolls the lane back to what was emitted. Prompt reuse: exact extension of a lane's history, or **rewind** to its last prefill end from saved `sconv` states (`save_conv` / `rewind`) when ≤ `MP + INK_RING_SLACK` tokens followed; clients that drop reasoning land there.
 - **Front end** (`server/inkling2_server.py`, `server/inkling2_serve.sh`): parses message tokens by id (`<|content_thinking|>` → `reasoning_content`, `<|content_text|>` → `content`, `<|content_invoke_tool_json|>` → `tool_calls`); strips the transformers `{% generation %}` tag and honours `tojson(sort_keys, separators)`; temperature 1.0 and `min_p` 0.02 by default.
 

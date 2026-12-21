@@ -804,10 +804,12 @@ kernel void attn_rows_mma(device const float* q [[buffer(0)]], device const floa
       lsum[r] = lsum[r] * c[r] + bs;
       m[r] = mn;
     }
-    for (int i = 0; i < 16; i++) {
-      const float cc = c[(i >> 2) & 1];
-      o0[i] *= cc;
-      o1[i] *= cc;
+    if (simd_any(c[0] != 1.0f || c[1] != 1.0f)) {
+      for (int i = 0; i < 16; i++) {
+        const float cc = c[(i >> 2) & 1];
+        o0[i] *= cc;
+        o1[i] *= cc;
+      }
     }
     // O += P V for dims sg*64 + nc*32: right operand V (k = key, n = dim), V stored vperm'd
     if (a.kv8) {
@@ -927,7 +929,8 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
                              ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   constexpr uint TT = 32, HD = 256;
   threadgroup float Sp[4][16][32];
-  const uint q0 = g.x * 16, h = g.y, G = a.nh / a.nkv, kvh = h / G;
+  const uint ntiles = (a.M + 15) / 16;
+  const uint q0 = (ntiles - 1 - g.x) * 16, h = g.y, G = a.nh / a.nkv, kvh = h / G;
   if (q0 >= a.M) return;
   const uint q_end = min(q0 + 16, a.M);
   const uint j_end = a.p0 + q_end;
@@ -1019,10 +1022,12 @@ kernel void attn_prefill_mma(device const float* q [[buffer(0)]], device const f
       lsum[r] = lsum[r] * c[r] + bs;
       m[r] = mn;
     }
-    for (int i = 0; i < 16; i++) {
-      const float cc = c[(i >> 2) & 1];
-      o0[i] *= cc;
-      o1[i] *= cc;
+    if (simd_any(c[0] != 1.0f || c[1] != 1.0f)) {
+      for (int i = 0; i < 16; i++) {
+        const float cc = c[(i >> 2) & 1];
+        o0[i] *= cc;
+        o1[i] *= cc;
+      }
     }
     if (a.kv8) {
       for (int nc = 0; nc < 2; nc++) {
@@ -1208,10 +1213,12 @@ kernel void attn_rows_pf_mma(device const float* q [[buffer(0)]], device const f
       lsum[r] = lsum[r] * c[r] + bs;
       m[r] = mn;
     }
-    for (int i = 0; i < 16; i++) {
-      const float cc = c[(i >> 2) & 1];
-      o0[i] *= cc;
-      o1[i] *= cc;
+    if (simd_any(c[0] != 1.0f || c[1] != 1.0f)) {
+      for (int i = 0; i < 16; i++) {
+        const float cc = c[(i >> 2) & 1];
+        o0[i] *= cc;
+        o1[i] *= cc;
+      }
     }
     if (a.kv8) {
       for (int nc = 0; nc < 2; nc++) {
@@ -1504,10 +1511,12 @@ kernel void attn_rows_pf2_mma(device const float* q [[buffer(0)]], device const 
       lsum[r] = lsum[r] * c[r] + bs;
       m[r] = mn;
     }
-    for (int i = 0; i < 16; i++) {
-      const float cc = c[(i >> 2) & 1];
-      o0[i] *= cc;
-      o1[i] *= cc;
+    if (simd_any(c[0] != 1.0f || c[1] != 1.0f)) {
+      for (int i = 0; i < 16; i++) {
+        const float cc = c[(i >> 2) & 1];
+        o0[i] *= cc;
+        o1[i] *= cc;
+      }
     }
     if (a.kv8) {
       for (int nc = 0; nc < 2; nc++) {
@@ -1802,10 +1811,12 @@ kernel void attn_rows_pf4_tg_mma(device const float* q [[buffer(0)]], device con
       lsum[r] = lsum[r] * c[r] + bs;
       m[r] = mn;
     }
-    for (int i = 0; i < 16; i++) {
-      const float cc = c[(i >> 2) & 1];
-      o0[i] *= cc;
-      o1[i] *= cc;
+    if (simd_any(c[0] != 1.0f || c[1] != 1.0f)) {
+      for (int i = 0; i < 16; i++) {
+        const float cc = c[(i >> 2) & 1];
+        o0[i] *= cc;
+        o1[i] *= cc;
+      }
     }
     // P * V from shared KV_tg
     for (int nc = 0; nc < 2; nc++) {

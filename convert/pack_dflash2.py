@@ -14,6 +14,8 @@ from safetensors import safe_open
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pack as P  # noqa: E402
+from tools.check_pack import check
+from tools.pack_install import conversion
 
 torch.set_grad_enabled(False)
 
@@ -28,19 +30,39 @@ def main():
     args = ap.parse_args()
 
     t0 = time.time()
-    cfg = json.load(open(os.path.join(args.src, "config.json")))
+    with open(os.path.join(args.src, "config.json")) as config:
+        cfg = json.load(config)
     dc = cfg["dflash_config"]
-    main_man = json.load(open(os.path.join(args.out, "manifest.json")))
-    v_valid = int(main_man["config"]["vocab_size"])
 
-    W = P.Writer(args.out, max_file=8 << 30)
+    def validate(stage):
+        check(stage)
+        check(stage, "dflash2_manifest.json")
+
+    with conversion(args.out, validate) as stage:
+        with open(os.path.join(args.out, "manifest.json")) as f:
+            target = json.load(f)
+            v_valid = int(target["config"]["vocab_size"])
+            if (target.get("format") != "opus-pack-v0" or v_valid <= 0
+                    or cfg["hidden_size"] != target["config"]["hidden_size"]
+                    or cfg.get("vocab_size", v_valid) < v_valid):
+                raise ValueError("DFlash2 incompatible with target trunk")
+        W = P.Writer(stage, max_file=8 << 30)
+        try:
+            write_overlay(args, cfg, dc, v_valid, W)
+        finally:
+            W.close()
+        mb = sum((stage / name).stat().st_size for name in W.files) / 1e6
+    print(f"Packed Qwen4 DFlash2 overlay: {mb:.1f} MB ({W.files}) in {time.time() - t0:.1f}s", flush=True)
+
+
+def write_overlay(args, cfg, dc, v_valid, W):
 
     def _open_df2():
         if W.cur:
             W.cur.close()
         name = f"pack-df2-{len(W.files):02d}.bin"
         W.files.append(name)
-        W.cur = open(os.path.join(W.out, name), "wb")
+        W.cur = open(os.path.join(W.out, name), "xb")
         W.size = 0
 
     W._open = _open_df2
@@ -53,6 +75,21 @@ def main():
 
     st_path = os.path.join(args.src, "model.safetensors")
     with safe_open(st_path, framework="pt", device="cpu") as f:
+        if args.with_selector:
+            projection = "candidate_selector.hidden_projection.weight"
+            pred = "candidate_selector.predecessor_codebook"
+            succ = "candidate_selector.successor_codebook"
+            missing = {projection, pred, succ}.difference(f.keys())
+            if missing:
+                raise ValueError(f"--with-selector: missing required tensors: {', '.join(sorted(missing))}")
+            if dc.get("selector_rank", 256) != 256 or dc.get("selector_top_k", 16) != 16:
+                raise ValueError("selector requires rank 256 and top-k 16")
+            if f.get_slice(projection).get_shape() != [256, cfg["hidden_size"]]:
+                raise ValueError(f"invalid selector projection: {projection}")
+            for key in (pred, succ):
+                shape = f.get_slice(key).get_shape()
+                if len(shape) != 2 or shape[0] < v_valid or shape[1] != 256:
+                    raise ValueError(f"{key}: expected at least {v_valid} rows and 256 channels")
         W.linear("df2.fc", f.get_tensor("fc.weight").float(), args.bits, args.gs)
         raw_f32("df2.hidden_norm", f.get_tensor("hidden_norm.weight"))
         raw_f32("df2.norm", f.get_tensor("norm.weight"))
@@ -84,13 +121,10 @@ def main():
             raw_f32(f"{dp}.mlp_conv.base", f.get_tensor(f"{p}.mlp_conv.base_kernel"))
             W.linear(f"{dp}.mlp_conv.kproj", f.get_tensor(f"{p}.mlp_conv.kernel_projection.weight").float(), 8, 128)
 
-        if args.with_selector and "candidate_selector.hidden_projection.weight" in f.keys():
-            W.linear("df2.sel.hproj", f.get_tensor("candidate_selector.hidden_projection.weight").float(), 8, 128)
-            raw_bf16("df2.sel.pred_cb", f.get_tensor("candidate_selector.predecessor_codebook")[:v_valid])
-            raw_bf16("df2.sel.succ_cb", f.get_tensor("candidate_selector.successor_codebook")[:v_valid])
-
-    if W.cur:
-        W.cur.close()
+        if args.with_selector:
+            W.linear("df2.sel.hproj", f.get_tensor(projection).float(), 8, 128)
+            raw_bf16("df2.sel.pred_cb", f.get_tensor(pred)[:v_valid])
+            raw_bf16("df2.sel.succ_cb", f.get_tensor(succ)[:v_valid])
 
     rp = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
     man = {
@@ -113,17 +147,14 @@ def main():
             "selector_top_k": dc.get("selector_top_k", 16),
             "final_logit_softcapping": dc.get("final_logit_softcapping"),
             "target_layer_ids": dc["target_layer_ids"],
-            "has_selector": bool(args.with_selector),
+            "has_selector": all(k in W.tensors for k in ("df2.sel.hproj", "df2.sel.pred_cb", "df2.sel.succ_cb")),
         },
         "vocab_valid": v_valid,
         "files": W.files,
         "tensors": W.tensors,
     }
-    with open(os.path.join(args.out, "dflash2_manifest.json"), "w") as f:
-        json.dump(man, f, indent=2)
-
-    mb = sum(os.path.getsize(os.path.join(args.out, s)) for s in W.files) / 1e6
-    print(f"Packed Qwen4 DFlash2 overlay: {mb:.1f} MB ({W.files}) in {time.time() - t0:.1f}s", flush=True)
+    with open(W.out / "dflash2_manifest.json", "w") as f:
+        json.dump(man, f, indent=2, allow_nan=False)
 
 
 if __name__ == "__main__":

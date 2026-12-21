@@ -1,3 +1,5 @@
+#include "engine/nemochonk/min_p.h"
+#include "engine/nemochonk/checkpoint_pages.h"
 // CPU harness. The Python test supplies the production request, draft and image functions.
 #include "engine/core/proto.h"
 #include "engine/lookup.h"
@@ -6,6 +8,7 @@
 #include "engine/nemochonk/kernel_args.h"
 #include "engine/nemochonk/vision.h"
 #include "engine/nemochonk/policy.h"
+#include "engine/nemochonk/lane_policy.h"
 #include <bit>
 #include <cassert>
 #include <cstdlib>
@@ -95,7 +98,15 @@ struct Model {
   std::vector<Prompt> prompts;
   size_t prompt_slots() const;
   void discard_prompt();
-  void save_prompt(Rows, uint32_t, bool);
+  // Single-lane CPU model. The Metal checks exercise paged resume and lane state.
+  struct Lane { uint32_t gdp_base = 0; uint64_t last_used = 0; };
+  std::array<Lane,1> lanes{};
+  uint32_t active_lane = 0;
+  uint64_t clock_tick = 0;
+  std::vector<Prompt>& lane_prompts(uint32_t lane) { assert(!lane); return prompts; }
+  void sync_active_to_lane() {}
+  void ensure_lane_pages(uint32_t lane, uint32_t end) { assert(!lane && end <= cap); }
+  void save_prompt(Rows, uint32_t, bool, bool = true);
   uint32_t resume_prompt(Rows, bool);
   Rows restored_greedy();
   void copy_prompt(Prompt& prompt, bool restore, bool with_logits) {
@@ -181,7 +192,7 @@ struct Model {
   void shortlist_reset();
   void shortlist_add(Rows);
   struct Raw { Buffer b; size_t off=0, bytes=0; };
-  uint32_t input[PFM], output[MAX_MTP_DEPTH+MTP_DEPTH], hidden, draft_hidden;
+  uint32_t input[PFM], output[MAXM], hidden, draft_hidden;
   uint32_t M=0, waits=0, predictions=0, last_rows=0, next=0;
   bool chain=false, cache_pass=false;
   Buffer tmp(std::string_view key, size_t bytes=0) {
@@ -406,6 +417,50 @@ static void test_suffix_greedy() {
   }
 }
 
+static void test_lookup_only() {
+  setenv("DANKATTN_NC_LOOKUP_ONLY","1",1);
+  for (uint32_t span : {4u,8u,15u}) for (bool reject : {false,true}) {
+    setenv("DANKATTN_NC_LOOKUP_SPAN",std::to_string(span).c_str(),1);
+    Model m;
+    m.prompts.resize(1);
+    Tokens prompt(PFM,42);
+    for (uint32_t t=100;t<180;++t) prompt.push_back(t);
+    // Recent 32-token match has a different continuation.
+    for (uint32_t t=132;t<164;++t) prompt.push_back(t);
+    prompt.push_back(900);
+    for (uint32_t t=100;t<163;++t) prompt.push_back(t);
+    Decoder initial(m,true);
+    initial.feed(prompt);
+    assert(!initial.speculate && initial.lookup_only && !m.mtp_pos && !m.waits);
+    m.save_prompt(prompt,initial.pending,initial.speculate);
+    Decoder d(m,true,false,prompt);
+    assert(m.pos==prompt.size() && d.history==prompt);
+    uint32_t anchor=163, calls=0;
+    auto sample=[&](uint32_t row,uint32_t pos) {
+      assert(pos==prompt.size()+calls+1 && row==calls);
+      ++calls;
+      return reject && calls==3 ? 999u : 163+calls;
+    };
+    auto emit=[&](uint32_t) { return !reject && calls==4; };
+    assert(d.round(anchor,15,sample,emit)==!reject);
+    assert(d.match==64 && d.lookup_tokens==span && calls==(reject ? 3u : 4u));
+    for (uint32_t t=163;t<163+calls;++t) prompt.push_back(t);
+    assert(d.history==prompt && m.pos==prompt.size());
+    if (reject) {
+      assert(d.propose(anchor,15)==Tokens{999});
+      assert(d.propose(anchor,15,Tokens{77})==Tokens({999,77}));
+      assert(!d.round(anchor,15,[&](uint32_t r,uint32_t pos) {
+        assert(!r && pos==prompt.size()+1);
+        return 55u;
+      },emit));
+      assert(d.history.back()==999 && anchor==55 && m.pos==prompt.size()+1);
+    }
+    assert(!m.mtp_pos && !m.waits && !m.predictions && m.shifted.empty());
+  }
+  unsetenv("DANKATTN_NC_LOOKUP_ONLY");
+  unsetenv("DANKATTN_NC_LOOKUP_SPAN");
+}
+
 static void test_margin() {
   unsetenv("DANKATTN_MTP_DEPTH");
   for (auto value : {"","0","-1","nan","inf","2oops"}) {
@@ -541,6 +596,74 @@ static void test_prefix() {
     assert(m.shifted==Tokens(expected.begin()+1,expected.end()));
   }
   unsetenv("DANKATTN_MTP_DEPTH");
+}
+
+static void test_min_p() {
+  constexpr unsigned V = 4096;
+  std::vector<float> scores(V+1);
+  auto* x = scores.data()+1; // no alignment assumption
+  for (unsigned n = 0; n < 80; ++n) {
+    for (unsigned i = 0; i < V; ++i)
+      x[i] = n < 4 ? 1.f : float(dankattn::sample::hmix(i+n) % 1000) / 24.f;
+    x[n] = std::numeric_limits<float>::quiet_NaN();
+    x[V-1] = x[V-2] = n % 2 ? 44.f : 0.f;
+    const float temp = n % 3 ? 1.f : 0.7f;
+    const float min_p = n % 4 ? 0.005f : 1.f;
+    const uint64_t seed = 0xabcd123400000000ull + n;
+    float lp;
+    std::vector<std::pair<uint32_t,float>> tops;
+    const auto ref = dankattn::sample::sample_and_logprobs(
+        x,V,nullptr,temp,1,0,min_p,seed,n,false,0,lp,tops);
+    assert(sample_min_p<V>(x,temp,min_p,seed,n) == ref);
+  }
+  x[0] = std::numeric_limits<float>::infinity();
+  assert(sample_min_p<V>(x,1,0.005f,42,0) == UINT32_MAX);
+}
+
+static void test_lane_policy() {
+  BatchProgress group;
+  uint64_t ids[] = {1, 2, 3};
+  for (unsigned t = 0; t < 24; ++t) {
+    assert(group.allow(ids, 3, 400-t));
+    group.observe(399-t, 15, 12);
+  }
+  for (unsigned t = 0; t < 96; ++t) assert(!group.allow(ids, 3, 376-t));
+  assert(group.allow(ids, 3, 280));
+  for (unsigned t = 0; t < 24; ++t) {
+    assert(group.allow(ids, 3, 280-2*t));
+    group.observe(278-2*t, 15, 12);
+  }
+  assert(group.allow(ids, 3, 232));
+  group.pause = 32;
+  ids[1] = 4;
+  assert(group.allow(ids, 3, 240));
+  assert(!group.allow(ids, 5, 240));
+  LaneCosts cost;
+  cost.observe(3, 0, 100);
+  assert(cost.baseline(3, 0)>11.4 && cost.baseline(3, 65536)==11.9);
+  assert(!LanePolicy::batch_allowed(4,4,false));
+  assert(LanePolicy::batch_allowed(3,3,false));
+  assert(!LanePolicy::batch_allowed(3,2,true));
+  assert(LanePolicy::batch_allowed(4,4,true));
+  LanePolicy fast, slow;
+  for (unsigned depth = 1; depth <= 4; ++depth) {
+    for (int i = 0; i < 12; ++i) {
+      fast.observe(depth, depth + 1, 14, 10, 4);
+      slow.observe(1, 1, 14, 10, 4);
+    }
+    assert(fast.depth == std::min(depth + 1, 4u));
+    assert(slow.depth == 0);
+  }
+  // Even a high acceptance rate must pay for the additional verification.
+  for (int i = 0; i < 12; ++i) fast.observe(4, 5, 60, 10, 4);
+  for (int i = 0; i < 12; ++i) fast.observe(3, 4, 15, 10, 3);
+  for (int i=0; i<47; ++i) slow.plain_step();
+  assert(!slow.depth);
+  slow.plain_step();
+  assert(slow.depth==1);
+  assert(fast.depth==3);
+  fast.resize(2);
+  assert(fast.depth==1 && !fast.samples);
 }
 
 static void test_policy() {
@@ -1029,18 +1152,77 @@ static void test_controls() {
   }
   unsetenv("DANKATTN_NC_CONSTRAINED");
 }
+
+static void test_checkpoint_pages() {
+  struct Pool {
+    struct Page { uint32_t pin = 0, copied = 0; uint64_t last_used = 0; };
+    std::array<Page,5> phys_pages{};
+    uint64_t page_clock = 0;
+    uint32_t alloc_page() {
+      // Prefer evicting the source if the mount failed to protect it.
+      for (uint32_t i = 0; i < phys_pages.size(); ++i)
+        if (!phys_pages[i].pin) return i;
+      return UINT32_MAX;
+    }
+    void copy_page_tokens(uint32_t dst, uint32_t src, uint32_t count) {
+      assert(dst != src && phys_pages[src].pin && phys_pages[dst].pin == 1);
+      assert(src * NC_PAGE_SIZE + count <= 2 * NC_PAGE_SIZE + MAXM);
+      phys_pages[dst].copied = count;
+    }
+  };
+  // An AR reader (pending=0) can share every complete target page. An
+  // MTP reader must privatize even a full page containing pending rows.
+  constexpr uint32_t boundary = 2 * NC_PAGE_SIZE;
+  for (uint32_t n = boundary - MAXM; n <= boundary + MAXM; ++n) {
+    const Tokens src = n <= boundary ? Tokens{0,1} : Tokens{0,1,2};
+    for (uint32_t pending = 0; pending <= MAXM; ++pending) {
+      Pool pool;
+      Tokens pages;
+      assert(mount_checkpoint_pages(pool, pages, src, n, n - pending));
+      assert(pages.size() == src.size());
+      for (uint32_t i = 0; i < pages.size(); ++i) {
+        const bool shared = (i+1)*NC_PAGE_SIZE <= n-pending;
+        assert((pages[i] == src[i]) == shared);
+        assert(pool.phys_pages[src[i]].pin == uint32_t(shared));
+        assert(pool.phys_pages[src[i]].last_used);
+        const auto& page = pool.phys_pages[pages[i]];
+        assert(page.pin == 1 && page.last_used);
+        assert(page.copied == (shared ? 0u : std::min<uint32_t>(n-i*NC_PAGE_SIZE, NC_PAGE_SIZE)));
+      }
+    }
+  }
+  // Fail either allocation of a two-page writable tail. Keep the other
+  // reader's pins intact and leave no partial mount or speculative writes.
+  for (uint32_t free : {0u,1u}) {
+    Pool pool;
+    pool.phys_pages[0].pin = pool.phys_pages[4].pin = 1;
+    pool.phys_pages[3].pin = 1-free;
+    const auto before = pool.phys_pages;
+    Tokens pages;
+    assert(!mount_checkpoint_pages(pool, pages, Tokens{0,1,2}, boundary+1, boundary-1));
+    assert(pool.page_clock == 0);
+    assert(pages.empty());
+    for (uint32_t i = 0; i < before.size(); ++i)
+      assert(pool.phys_pages[i].pin == before[i].pin && !pool.phys_pages[i].copied);
+  }
+}
 } // namespace nemochonk
 
 int main() {
+  unsetenv("DANKATTN_NC_LOOKUP_ONLY");
   unsetenv("DANKATTN_NC_ADAPTIVE");
   unsetenv("DANKATTN_NC_CONSTRAINED");
   unsetenv("DANKATTN_NC_FOURTH_MARGIN");
+  nemochonk::test_checkpoint_pages();
   nemochonk::test_suffix_lookup();
   nemochonk::test_suffix_resume();
   nemochonk::test_suffix_greedy();
+  nemochonk::test_lookup_only();
   nemochonk::test_margin();
   nemochonk::test_gate_drift();
   nemochonk::test_prefix();
+  nemochonk::test_min_p();
+  nemochonk::test_lane_policy();
   nemochonk::test_policy();
   nemochonk::test_prefill_mtp();
   nemochonk::test_round_flush();

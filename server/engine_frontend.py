@@ -1,4 +1,5 @@
 """Shared engine supervision, binary framing, prefix splicing, and OpenAI HTTP helpers for DankAttn front ends."""
+import codecs
 import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, math, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
 from functools import lru_cache
@@ -11,7 +12,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format, schema_system_hint, validate_json_schema
+from json_schema_dfa import (WireFloat, token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, parse_response_format,
+                             schema_system_hint, schema_validator, validate_json_schema)
 from responses_compat import register_responses_routes
 
 # Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
@@ -31,6 +33,38 @@ def env_alias(canonical: str, legacy: str | None = None, default: str = "") -> s
         if v is not None:
             return v
     return default
+
+
+class OwnedEventStream(StreamingResponse):
+    """Release already acquired resources even if sending headers fails."""
+
+    def __init__(self, source, release):
+        self._source = source
+        self._release = release
+        super().__init__(self._events(), media_type="text/event-stream")
+
+    async def aclose(self):
+        release, self._release = self._release, None
+        if release is not None:
+            try:
+                await self._source.aclose()
+            finally:
+                await release()
+
+    async def _events(self):
+        # Some adapters consume body_iterator directly without calling ASGI.
+        try:
+            async for event in self._source:
+                yield event
+        finally:
+            await self.aclose()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # An unstarted async generator never enters its finally block.
+            await self.aclose()
 
 
 class Unavailable(Exception):
@@ -628,10 +662,13 @@ class EngineProc:
 
     def _demux(self, proc):
         out = proc.stdout
+        timings = {}
         try:
             while True:
                 rid, w = struct.unpack("<II", read_exact(out, 8))
                 if w == 0xFFFFFFFD:
+                    if rid:
+                        self.reported_lanes = rid
                     with self.state_cv:
                         self.state.update(state="up", since=time.time())
                         self.last_active = time.monotonic()
@@ -642,6 +679,11 @@ class EngineProc:
                     if resume:
                         threading.Thread(target=self._resume_pending, daemon=True).start()
                     continue
+                if w == 0xFFFFFFF3:  # optional per-request verification and queue counters
+                    drafts, passes, emitted, wait = struct.unpack("<3If", read_exact(out, 16))
+                    timings[rid] = dict(draft_tokens=drafts, verify_passes=passes,
+                                        verified_tokens=emitted, queue_ms=wait)
+                    continue
                 final = w >= 0xFFFFFFFE
                 if w == 0xFFFFFFFF:
                     s = struct.unpack("<6I2f", read_exact(out, 32))
@@ -649,12 +691,15 @@ class EngineProc:
                         reused=s[0], prompt=s[1], generated=s[2], rounds=s[3], accepted=s[4],
                         length=bool(s[5] & 1), prefill_ms=s[6], wall_ms=s[7],
                     )
+                    if rid in timings:
+                        item["timings"] = timings.pop(rid)
                     bs = self._burst_stats.pop(rid, None)
                     if bs is not None:
                         item["burst_tokens"], item["burst_chunks"], item["burst_rollbacks"] = bs
                 elif w == 0xFFFFFFFE:
                     (n,) = struct.unpack("<I", read_exact(out, 4))
                     self._burst_stats.pop(rid, None)
+                    timings.pop(rid, None)
                     item = {"error": read_exact(out, n).decode("utf-8", "replace")}
                 elif w in (RESP_TREE_FRONTIER, RESP_TREE_LEAF, RESP_TREE_STATS):
                     (n,) = struct.unpack("<I", read_exact(out, 4))
@@ -714,7 +759,8 @@ class EngineProc:
         with self.streams_lock:
             for rid, cb in list(self.streams.items()):
                 rec = self.reqs.get(rid)
-                if (rec is not None and not self._sleep_req and rec["resumes"] < self.RESUME_MAX
+                if (rec is not None and not rec["cancelled"] and not self._sleep_req
+                        and rec["resumes"] < self.RESUME_MAX
                         and len(rec["gen"]) < rec["max_new"]):
                     if rid not in self.pending:
                         self.pending.append(rid)
@@ -744,39 +790,48 @@ class EngineProc:
     def _resume_pending(self):
         """Resubmit the requests held when the engine exited, to the restarted engine."""
         while True:
-            with self.streams_lock:
-                if not self.pending:
-                    return
-                rid = self.pending.pop(0)
-                rec = self.reqs.get(rid)
-                cb = self.streams.get(rid)
-                if rec is None or cb is None:
-                    continue
-                rec["resumes"] += 1
-                gen = list(rec["gen"])
-                budget = 0
-                if rec["think_budget"] and rec["thinking"]:
-                    # the engine counts the budget per submission; 1 is the floor so the flag stays meaningful
-                    budget = max(1, rec["think_budget"] - rec["nthink"])
-                pkt = self._pack(
-                    rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
-                    rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
-                    rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
-                )
+            # Match _reply_frontier's lock order. Until we own the writer,
+            # cancel can remove the pending RID locally. After the pop its
+            # OPCX must wait for this OPUS, even if the pipe blocks.
+            with self.write_lock:
+                with self.streams_lock:
+                    if not self.pending:
+                        return
+                    rid = self.pending.pop(0)
+                    rec = self.reqs.get(rid)
+                    cb = self.streams.get(rid)
+                    if rec is None or rec["cancelled"] or cb is None:
+                        continue
+                    rec["resumes"] += 1
+                    gen = list(rec["gen"])
+                    budget = 0
+                    if rec["think_budget"] and rec["thinking"]:
+                        # the engine counts the budget per submission; 1 is the floor so the flag stays meaningful
+                        budget = max(1, rec["think_budget"] - rec["nthink"])
+                    pkt = self._pack(
+                        rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
+                        rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
+                        rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
+                    )
+                try:
+                    self.engine.stdin.write(pkt)
+                    self.engine.stdin.flush()
+                except Exception:
+                    with self.streams_lock:
+                        self._release_foreground_locked(rid)
+                        cb = self.streams.pop(rid, None)
+                        self.reqs.pop(rid, None)
+                    if cb is None:  # demux already delivered the terminal event
+                        continue
+                else:
+                    cb = None
+            if cb is not None:
+                cb({"error": "engine exited"})
+                continue
             with self.load_lock:
                 self.metrics["requests_resumed_total"] += 1
             print(f"dankattn: resuming rid {rid} after {len(gen)} streamed tokens "
                   f"(prompt {len(rec['ids'])}, remaining {rec['max_new'] - len(gen)})", file=sys.stderr, flush=True)
-            try:
-                with self.write_lock:
-                    self.engine.stdin.write(pkt)
-                    self.engine.stdin.flush()
-            except Exception:
-                with self.streams_lock:
-                    self._release_foreground_locked(rid)
-                    self.streams.pop(rid, None)
-                    self.reqs.pop(rid, None)
-                cb({"error": "engine exited"})
 
     def _idle_watchdog(self):
         poll = min(5.0, max(0.5, self.idle_unload_s / 4.0))
@@ -906,7 +961,7 @@ class EngineProc:
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
                     top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
                     top_logprobs=top_logprobs, penalties=pen_arg, prediction=pred_arg, gen=[], thinking=bool(think_budget),
-                    nthink=0, resumes=0, t0=time.monotonic(),
+                    nthink=0, resumes=0, cancelled=False, t0=time.monotonic(),
                 )
             self.streams[rid] = cb
             if foreground and minds is None:
@@ -1137,22 +1192,44 @@ class EngineProc:
             cb({"error": "constrained decoding failed"})
 
     def cancel(self, rid):
-        with self.streams_lock:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop = False
+        else:
+            on_loop = True
+        # Update replay eligibility immediately when possible. If a resume is
+        # packing a large request under the lock, defer the whole operation.
+        if not self.streams_lock.acquire(blocking=not on_loop):
+            _CANCEL_WRITER.submit(self.cancel, rid)
+            return
+        try:
             if rid not in self.streams:
                 return
+            # Permanently disable replay, keeping active stats and callback until END/ERR or EOF.
+            rec = self.reqs.get(rid)
+            if rec is not None:
+                rec["cancelled"] = True
             self._release_foreground_locked(rid)
             if rid in self.pending:
                 # held for resume: nothing in the engine to cancel; end the request here
                 self.pending.remove(rid)
                 cb = self.streams.pop(rid)
-                rec = self.reqs.pop(rid)
+                del self.reqs[rid]
             else:
                 cb = None
+        finally:
+            self.streams_lock.release()
         if cb is not None:
             cb(self._resumed_stats(rec, dict(reused=0, prompt=0, generated=0, rounds=0, accepted=0,
                                              length=False, prefill_ms=0.0, wall_ms=0.0)))
             return
-        self._send_cancel(rid)
+        # submit_async publishes the RID after the initial write. Resume
+        # takes write_lock before removing the RID from pending.
+        if on_loop:
+            _CANCEL_WRITER.submit(self._send_cancel, rid)
+        else:
+            self._send_cancel(rid)
 
     def _send_cancel(self, rid):
         try:
@@ -1163,13 +1240,14 @@ class EngineProc:
             pass
 
 
+_CANCEL_WRITER = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="engine-cancel")
+
+
 class Splitter:
     """Incremental detokeniser that routes text inside thinking tags to reasoning.
 
     With `think_close_id`, only that control token ends the reasoning: `</think>` spelled in ordinary
     tokens (the model quoting it) stays reasoning text. Without it the text `think_close` ends it."""
-
-    CTX = 6
 
     def __init__(self, tok, thinking, think_close, strip_tokens=(), think_close_id=None, markers=None):
         self.tok = tok
@@ -1179,19 +1257,28 @@ class Splitter:
         self.markers = markers or {}
         self.strip_tokens = strip_tokens
         self.ids, self.think = [], thinking
-        self.prefix, self.read = 0, 0
         self.reasoning, self.content = "", ""
         self.n_reasoning = 0
+        self.channel = None
+        self.decoder = codecs.getincrementaldecoder("utf8")("replace")
+
+    def flush_text(self):
+        text = self.decoder.decode(b"", final=True)
+        if self.think:
+            self.reasoning += text
+            return text, ""
+        self.content += text
+        return "", text
 
     def _flush_at(self, t):
         """Text still held before control token t (an incomplete UTF-8 tail); decoding restarts after t."""
-        before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
-        text = self.tok.decode(self.ids[self.prefix:], skip_special_tokens=False)
+        text = self.decoder.decode(b"", final=True)
+        self.decoder.reset()
         self.ids.append(t)
-        self.prefix = self.read = len(self.ids)
-        return text[len(before):] if len(text) > len(before) else ""
+        return text
 
     def push(self, t):
+        self.channel = None
         if self.think and self.think_close_id is not None and t == self.think_close_id:
             r = self._flush_at(t)
             self.n_reasoning += 1
@@ -1207,13 +1294,10 @@ class Splitter:
             return "", c
         self.ids.append(t)
         self.n_reasoning += self.think
-        before = self.tok.decode(self.ids[self.prefix:self.read], skip_special_tokens=False)
-        text = self.tok.decode(self.ids[self.prefix:], skip_special_tokens=False)
-        if text.endswith("\ufffd") or len(text) <= len(before):
-            return "", ""
-        new = text[len(before):]
-        self.read = len(self.ids)
-        self.prefix = max(0, self.read - self.CTX)
+        text = self.tok.decode([t], skip_special_tokens=False)
+        new = self.decoder.decode(token_bytes(self.tok, t, text))
+        if self.decoder.getstate()[0]:
+            self.channel = "reasoning" if self.think else "content"
         r = c = ""
         while new:
             if self.think and self.think_close_id is not None:
@@ -1232,6 +1316,10 @@ class Splitter:
                 break
         for s in self.strip_tokens:
             c = c.replace(s, "")
+        if r:
+            self.channel = "reasoning"
+        elif c:
+            self.channel = "content"
         self.reasoning += r
         self.content += c
         return r, c
@@ -1502,7 +1590,11 @@ def safe_template_kwargs(body):
     return {k: v for k, v in kw.items() if k not in _RESERVED_TEMPLATE_KWARGS}
 
 
-async def json_body(request: Request):
+def _invalid_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+async def json_body(request: Request, *, return_raw=False):
     max_bytes = getattr(getattr(request.app, "state", None), "max_body_bytes", DEFAULT_MAX_BODY_MB * 1024 * 1024)
     chunks = []
     total = 0
@@ -1511,10 +1603,12 @@ async def json_body(request: Request):
         if total > max_bytes:
             raise PayloadTooLarge(f"request body exceeds {max_bytes // (1024 * 1024)} MiB limit")
         chunks.append(chunk)
+    raw = b"".join(chunks)
     try:
-        return json.loads(b"".join(chunks))
-    except ValueError:
-        return None
+        body = json.loads(raw, parse_float=WireFloat, parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
+        body = None
+    return (body, raw) if return_raw else body
 
 
 def payload_too_large(msg):
@@ -1801,29 +1895,25 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
 
-
-        def _submit_one(choice_idx: int):
-            q: asyncio.Queue = asyncio.Queue()
-            cb = eng.metered(queue_callback(loop, q))
-            c_seed = (seed + choice_idx) & ((1 << 64) - 1)
-            eid = eng.submit(
-                ids, max_new, True, temp, top_p, top_k, c_seed, cb,
-                min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
-            )
-            return eid, q
-
         lanes = []
         try:
             for i in range(n_choices):
-                lanes.append(await asyncio.to_thread(_submit_one, i))
-        except Unavailable as e:
+                q = asyncio.Queue()
+                cb = eng.metered(queue_callback(loop, q))
+                # submit_async owns a late result until we take the RID here.
+                eid = await eng.submit_async(
+                    ids, max_new, True, temp, top_p, top_k, (seed + i) & ((1 << 64) - 1), cb,
+                    min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
+                )
+                lanes.append((eid, q))
+        except BaseException as e:
             for eid, _ in lanes:
                 eng.cancel(eid)
-            return unavailable(str(e))
-        except struct.error as e:
-            for eid, _ in lanes:
-                eng.cancel(eid)
-            return bad_request(f"request does not fit the engine protocol: {e}")
+            if isinstance(e, Unavailable):
+                return unavailable(str(e))
+            if isinstance(e, struct.error):
+                return bad_request(f"request does not fit the engine protocol: {e}")
+            raise
 
         from completion import complete_text
         return await complete_text(request, body, eng, lanes, tok, rid, created, model_id,
@@ -1862,6 +1952,14 @@ def parse_chat_params(body, *, default_max_new=4096, default_temp=1.0, default_t
     logprobs = bool(body.get("logprobs"))
     top_logprobs = num(body, "top_logprobs", int, 0, 0, 20) if logprobs else None
     rf = parse_response_format(body)
+    if rf and rf["type"] == "json_schema":
+        if not isinstance(rf["strict"], bool):
+            raise BadRequest("response_format.json_schema.strict must be a boolean")
+        try:
+            schema_validator(rf["schema"])
+            rf["schema"].template = JsonSchemaDFA(rf["schema"])
+        except ValueError as exc:
+            raise BadRequest(f"invalid response_format schema: {exc}") from exc
     raw_format = body.get("response_format")
     if raw_format is not None and rf is None and not (
             isinstance(raw_format, dict) and raw_format.get("type") == "text"):
@@ -1979,9 +2077,14 @@ class ConstrainedDriver:
         if self.ff_hold_last:
             ff_ids = ff_ids[:-1]
             fp = self.tok.decode(ff_ids, skip_special_tokens=False) if ff_ids else ""
-            if not ff_ids or not fp or not dfa.clone().feed(fp):
+            if not ff_ids or not fp or fp.endswith("\ufffd") or not dfa.clone().feed(fp):
                 return None
         return fp, ff_ids
+
+    def _piece(self, dfa, tid, piece):
+        if isinstance(dfa, JsonSchemaDFA) or getattr(dfa, "mode", None) == "vjson":
+            return getattr(self.masker, "fragments", {}).get(tid, piece)
+        return piece
 
     def _handle_token(self, tok_id: int):
         if self.rid is None or self._closed:
@@ -2009,7 +2112,7 @@ class ConstrainedDriver:
             elif not skip_send:
                 self.eng.send_mask(self.rid, ())
             return
-        self.dfa.feed(piece)
+        self.dfa.feed(self._piece(self.dfa, tok_id, piece))
         if not skip_send:
             self._send_next()
 
@@ -2041,7 +2144,7 @@ class ConstrainedDriver:
                     i += 1
                     continue
             else:
-                if not c_dfa.feed(piece):
+                if not c_dfa.feed(self._piece(c_dfa, tid, piece)):
                     break
             # If OPFF would fire here, match the full forced span in-place against upcoming drafts.
             ff_blocked = False
@@ -2131,9 +2234,9 @@ def format_logprob_entry(tok, tok_id: int, lp: float, tops) -> dict:
     top_list = []
     for tid, tlp in tops:
         ts = tok.decode([tid], skip_special_tokens=False)
-        top_list.append({"token": ts, "logprob": round(float(tlp), 6), "bytes": list(ts.encode("utf-8"))})
+        top_list.append({"token": ts, "logprob": round(float(tlp), 6), "bytes": list(token_bytes(tok, tid, ts))})
     return {
-        "token": s, "logprob": round(float(lp), 6), "bytes": list(s.encode("utf-8")),
+        "token": s, "logprob": round(float(lp), 6), "bytes": list(token_bytes(tok, tok_id, s)),
         "top_logprobs": top_list,
     }
 
@@ -2353,17 +2456,19 @@ def _text_envelope(rid, created, model_id, index, field):
     return prefix, suffix
 
 
-def make_sse_chunk(rid: str, created: int, model_id: str, delta: dict, finish=None, usage=None, logprobs=None, index: int = 0) -> str:
+def make_sse_chunk(rid: str, created: int, model_id: str, delta: dict, finish=None, usage=None, logprobs=None, index: int = 0, stop_sequence=None) -> str:
     if finish is None and usage is None and logprobs is None and len(delta) == 1:
         field, value = next(iter(delta.items()))
         if field in ("content", "reasoning_content") and isinstance(value, str):
             prefix, suffix = _text_envelope(rid, created, model_id, index, field)
             return prefix + json.encoder.encode_basestring(value) + suffix
-    return _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index)
+    return _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index, stop_sequence)
 
 
-def _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index):
+def _encode_chunk(rid, created, model_id, delta, finish, usage, logprobs, index, stop_sequence=None):
     choice = {"index": index, "delta": delta, "finish_reason": finish}
+    if stop_sequence:
+        choice["stop_sequence"] = stop_sequence
     if logprobs is not None:
         choice["logprobs"] = logprobs
     d = {

@@ -15,7 +15,7 @@ DankAttn is a Metal 4 inference engine written in Objective-C++ and Metal, with 
 - **Exact speculation:** Draft tokens (DFlash2, MTP, PLE n-gram, burst edit) are verified against the target model with per-position seeded sampling. Turning speculation on produces the same tokens as turning it off, at any temperature.
 - **Exact batching:** Concurrent requests sharing the GPU produce the same tokens each request would produce alone, including grammar-constrained tool calls and logprobs.
 - **Measured quantization:** Pre-packed models are measured against full-precision references (KL divergence, top-1 agreement, and expected acceptance rate) with raw logs published on [bench.dankpaws.com](https://bench.dankpaws.com/).
-- **Strict Metal arithmetic:** Kernels compile with strict floating-point modes and automated regression gates on Apple Silicon before merge.
+- **Strict Metal arithmetic:** Kernels compile with strict floating-point modes and an on-demand regression gate on Apple Silicon.
 - **Documented dead ends:** Rejected kernels and precision-degrading experiments are kept out of releases and written down alongside the wins.
 
 ## Models
@@ -26,15 +26,41 @@ DankAttn actively maintains three production packs. A correctness regression in 
 | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B Prime** | 64 GB+ | `qwen4-35b-prime` | Flagship precision: W8-g64 experts & input projections, FP16 dense weights, 8-bit PLE table, native 1M context on 96 GB. |
 | **Qwen4-35B-A3B W4** | 32 GB+ | `qwen4-35b` | Compact W4-g64 pack for 32–48 GB Macs and maximum single-stream decode throughput. |
-| **Hy4-flash** (220B MoE) | 96 GB+ | `hy4` | Large-model MoE option using the public v4 pack (`pack-v4-h128-w6`). |
+| **NemoChonk Prime** (95B-A7B) | 96 GB+ | `nemochonk` | Supported flagship large-model MoE (exited experimental status in `v2026.12.20`), port `:8345`, [`Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Prime). |
 
 Memory recommendations reflect the [automatic profiles](docs/install.md). Check [hardware support](#hardware) before downloading (**Qwen4 is disabled by default on M4 Max** due to [Issue #11](https://github.com/Dankpaws/DankAttn/issues/11)).
 
-**Experimental packs:** `nemochonk` (Mistral 5 Nano Preview / NemoChonk 95B-A7B, 96 GB+, port `:8345`) is available via `dankattn pull nemochonk` / `dankattn run nemochonk`. See [NemoChonk architecture, opt-in flags, and benchmarks](nemochonk/ARCHITECTURE_AND_PERF.md) and the [optional OpenCode plugin](integrations/opencode/README.md).
+**Retired / legacy packs:** **Hy4-flash** (`hy4`, `hy4-v3`) is retired as of `v2026.12.20` and is no longer supported going forward (alongside the original Qwen4 W8, Inkling-2-Mini, and ERNIE-5.5-Flash-Preview). Existing CLI names and historical results remain available for reference. See [NemoChonk architecture, opt-in flags, and benchmarks](nemochonk/ARCHITECTURE_AND_PERF.md) and the [optional OpenCode plugin](integrations/opencode/README.md).
+
+On NemoChonk, `dankattn run nemochonk` selects up to eight lanes from available memory
+and batches requests as they arrive. Lanes share a paged KV pool and reuse
+common prefixes through copy-on-write Radix checkpoints. Check `lanes_capacity` at `/v1/metrics`.
+The in-memory prefix cache is shared by clients of that process. Use separate
+workers for separate trust domains. Set `DANKATTN_NC_LANES=1` to restore the
+single-slot server. An explicit `--lanes` on `run` or `serve start` overrides
+the environment. See [memory and scheduling](nemochonk/ARCHITECTURE_AND_PERF.md#concurrent-serving)
+and the [synthetic agent benchmark](bench/nc_concurrent.md). Set
+`DANKATTN_NC_TIMINGS=1` on a test server to include per-token delivery times
+and verification counters in streaming chat usage.
 
 **Legacy packs:** `qwen4-35b-w8`, `inkling2` (Inkling-2-Mini), and `ernie55` (ERNIE-5.5-Flash-Preview) remain available in the CLI and source tree for existing installs, but are no longer routinely tested or updated. See [docs/support.md](docs/support.md#legacy-packs).
 
 ## Benchmarks
+
+### NemoChonk Prime
+
+The [`v2026.12.18` report](https://github.com/Dankpaws/DankAttn/commit/c2915c6) (`c2915c6`, M5 Ultra, 96 GB) recorded **199.4 tok/s** without speculation and **248.5 tok/s** with one MTP draft token per lane. These are aggregate HTTP rates for two concurrent requests with a 32K shortlist.
+
+On December 20, 2026, NemoChonk Prime build `6e7abb5` (PR `#126`, merged into `release/2026-12-20-rc` at `c9cf72a`) ran the full NC1 overnight suite on a 96 GB M5 Ultra Mac Studio (`nemochonk-pack-prime-v2`, `LANES=1`, `MTP_LMHEAD=32k`, `FOURTH_MARGIN=0`, 110 SPEED-Bench prompts, 2,305 requests, 0 errors, **440/440** exact across `T=0` and `T=1`):
+
+| Metric | `c2915c6` (`v2026.12.18`) | `6e7abb5` (`#126`) | Change |
+|---|---:|---:|---:|
+| `spec-on` decode median (tok/s) | 164.76 | **168.53** | +2.3% |
+| `spec-off` decode median (tok/s) | 124.36 | **129.72** | +4.3% |
+| Prefill ladder 1K / 8K / 32K / 100K (tok/s) | 4,580 / 5,268 / 5,134 / 4,724 | **5,195 / 5,906 / 5,720 / 5,200** | +10.1% to +13.4% |
+| Decode ladder 1K / 8K / 32K / 100K (tok/s) | 123.02 / 113.86 / 112.06 / 107.34 | **128.13 / 118.39 / 116.25 / 110.98** | +3.4% to +4.2% |
+
+### Qwen4
 
 On December 16, 2026, [Qwen4 build b827413](docs/benchmarks/qwen4-rc1.md) ran the 110 SPEED-Bench prompts on a 96 GB M5 Ultra Mac Studio with a 64-core GPU. Each figure averages the two launch orders. Plain and speculative text matched on every prompt at both tested temperatures in both orders.
 
@@ -59,14 +85,14 @@ All three runs completed with zero errors. The Dec 13 Qwen4 runs measured pre-re
 
 ## Built for coding agents and long sessions
 
-- **Sub-second long-context resume:** SSD prefix caching saves both the main model and DFlash2 drafter state, resuming a 227K-token conversation in **0.6 s** (down from 35.7 s cold).
+- **Sub-second long-context resume:** SSD prefix caching saves both the main model and DFlash2 drafter state, resuming a 227K-token conversation in **0.6 s** in [PR #37](https://github.com/Dankpaws/DankAttn/pull/37) (35.7 s without caching on `e6932fc`).
 - **Multi-agent pools on one Mac:** On a 96 GB M5 Ultra, a 1M Qwen4 Prime pool shares cache space across a lead chat, up to three 250K-token worker conversations, and five short lanes ([prefill & lane controls](docs/qwen4-prefill-lanes.md#long-conversations)).
-- **Burst speculative editing:** Pass the original file via the standard OpenAI `prediction` field (or multi-file `speculate_buffers`) to verify unchanged spans in parallel — reaching **719–1,055 tok/s** on copy-heavy Qwen4 edits while staying bit-exact ([edit benchmarks](https://bench.dankpaws.com/edits.html), [API docs](docs/api.md#predicted-outputs--burst-speculative-editing)).
+- **Burst speculative editing:** Pass the original file via the standard OpenAI `prediction` field (or multi-file `speculate_buffers`) to verify unchanged spans in parallel — historical [edit benchmarks](https://bench.dankpaws.com/edits.html) recorded **719–1,055 tok/s** on copy-heavy Qwen4 edits while staying bit-exact ([API docs](docs/api.md#predicted-outputs--burst-speculative-editing)).
 - **Batched tool calling & structured output:** Grammar masks, penalties, logprobs, multi-hole `/v1/infill`, and `/v1/parallel` share a forward pass while preserving per-request sampling rules.
 
 ## Get started
 
-Requires an Apple Silicon Mac with Metal 4, Xcode Command Line Tools, and **Python 3.11+**. The installer tracks the latest tagged release by default; this README follows `main` ([CHANGELOG.md](CHANGELOG.md)).
+Requires an Apple Silicon Mac with Metal 4, Xcode Command Line Tools, and **Python 3.11+**. The installer tracks the latest tagged release by default; this README describes `release/2026-12-20-rc` at `fb3e2ad` ([CHANGELOG.md](CHANGELOG.md)).
 
 On Qwen4 root-model startup, the engine checks the GPU's BF16 and INT8 cooperative matrix layouts and stops if either is incompatible. The probe does not validate the FP16 layout used by W16 dense kernels, and the standalone `vtower` command bypasses it. This guard is not an M4 port.
 
@@ -94,9 +120,9 @@ Hardware status applies to the tested chip, model, and code path. Experimental p
 
 | Mac | Status | Evidence |
 | :--- | :--- | :--- |
-| **M5 Ultra (96 GB)** | Gated on every merge | [Studio gate runs](https://github.com/Dankpaws/DankAttn/actions/workflows/studio-gate.yml) |
+| **M5 Ultra (96 GB)** | On-demand Studio gate for selected packs | [Studio gate runs](https://github.com/Dankpaws/DankAttn/actions/workflows/studio-gate.yml) |
 | **M5** | Qwen4 sparse-attention selector verified (both paths vs. CPU and real Prime block IDs) | `8cdd998`, Dec 12, 2026 |
-| **M4 Max** | **Qwen4 serving disabled by default** since `v2026.12.13` (older releases lack this guard). For validation only, set `DANKATTN_ALLOW_UNVERIFIED_M4_MAX=1`. See [#11](https://github.com/Dankpaws/DankAttn/issues/11), [#12](https://github.com/Dankpaws/DankAttn/pull/12), [#13](https://github.com/Dankpaws/DankAttn/pull/13). | M4 Max, Dec 9, 2026 ([#11](https://github.com/Dankpaws/DankAttn/issues/11)) |
+| **M4 Max** | **Qwen4 serving disabled by default** since `v2026.12.13`. Routed-MoE prefill can change greedy output across identical prompts. For validation only, set `DANKATTN_ALLOW_UNVERIFIED_M4_MAX=1`. See [#11](https://github.com/Dankpaws/DankAttn/issues/11), [#12](https://github.com/Dankpaws/DankAttn/pull/12), [#13](https://github.com/Dankpaws/DankAttn/pull/13). | M4 Max, Dec 9, 2026 ([#11](https://github.com/Dankpaws/DankAttn/issues/11)) |
 | **Other Apple Silicon** | Unverified — [reports](https://github.com/Dankpaws/DankAttn/issues/new/choose) welcome | — |
 
 The CLI sizes Prime to 128K context on 64 GB Macs (not yet hardware-verified on a 64 GB machine).
@@ -107,7 +133,7 @@ The CLI sizes Prime to 128K context on 64 GB Macs (not yet hardware-verified on 
 - [Qwen4-35B-A3B Prime vs. oMLX & mlx-serve](docs/benchmarks/qwen4-8bit-comparison.md) — 8-bit quality and throughput comparison
 - [Qwen4 engine measurements](docs/benchmarks/qwen4-engine.md) & [prefill / lane controls](docs/qwen4-prefill-lanes.md) — decode, multi-stream, and 1M pool behavior
 - [Hy4-flash](hy4/HF_MODEL_CARD.md) & [architecture notes](hy4/ARCHITECTURE_AND_PERF.md) — 220B MoE pack, per-op profiles, and rejected experiments
-- [NemoChonk 95B-A7B](nemochonk/ARCHITECTURE_AND_PERF.md) & [HF model card](nemochonk/HF_MODEL_CARD.md) — hybrid GDP + DSA engine, Wave 3 optimizations, opt-in `DANKATTN_NC_*` flags, and [OpenCode title plugin](integrations/opencode/README.md)
+- [NemoChonk 95B-A7B](nemochonk/ARCHITECTURE_AND_PERF.md) & [HF model card](nemochonk/HF_MODEL_CARD.md) — hybrid GDP + DSA engine, paged serving, opt-in `DANKATTN_NC_*` flags, and [OpenCode title plugin](integrations/opencode/README.md)
 - [API reference](docs/api.md) — OpenAI & Anthropic endpoints, `prediction` / `speculate_buffers`, `/v1/infill`, `/v1/parallel`
 - [Install and tuning](docs/install.md) — memory profiles, wired-memory limits, SSD prefix cache storage
 - [Support policy](docs/support.md) — active vs. legacy packs and how new packs are evaluated

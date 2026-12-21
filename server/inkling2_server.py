@@ -158,6 +158,7 @@ class InkParser:
 
     def push(self, t):
         """Returns [(kind, value)] with kind in reasoning / content / tool."""
+        self.channel = None
         if t == MSG_MODEL:
             ev = self._close()
             self.state = "header"
@@ -175,6 +176,7 @@ class InkParser:
         if self.state == "header":
             self.header.append(t)
             return []
+        self.channel = {"think": "reasoning", "text": "content"}.get(self.chan, "tool")
         self.body.append(t)
         if self.chan == "think":
             self.n_reasoning += 1
@@ -224,6 +226,7 @@ class InkSplitter:
                 r_parts.append(val)
             elif kind == "content":
                 c_parts.append(val)
+        self.channel = getattr(self.ps, "channel", None)
         return "".join(r_parts), "".join(c_parts)
 
     def flush(self):
@@ -854,7 +857,7 @@ async def chat(request: Request):
         request, body, eng, lanes,
         rid=rid, created=created, model_id=resp_model, max_new=max_new,
         stop_strs=stop_strs, parse_tools_for_sp=lambda sp_i: (sp_i.content.strip(), sp_i.calls if use_tools else []),
-        use_tools=use_tools, stream_usage_mode=p["stream_usage_mode"],
+        use_tools=use_tools, stream_usage_mode=p["stream_usage_mode"], response_format=rf,
     )
 
 

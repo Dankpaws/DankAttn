@@ -8,7 +8,7 @@ using namespace metal;
 // left: tokens the reply may still emit; think_left: thinking tokens until the budget is spent (0xFFFFFFFF: none);
 // stops: the request's stop ids. Acceptance ends at the accepted token that ends the reply (it becomes nt, unfed),
 // as Model::cut_accept does on the host.
-struct Df2AccArgs { uint E, B, df2_ctx_pos, df2_mask_id, left, think_left, think_end, nstop; uint stops[8]; };
+struct Df2AccArgs { uint E, B, df2_ctx_pos, df2_mask_id, left, think_left, think_end, eos, nstop; uint stops[8]; };
 kernel void df2_gpu_accept(device const uint* v_ids [[buffer(0)]],
                            device const uint* amax_i [[buffer(1)]],
                            device uint* gpu_acc [[buffer(2)]],
@@ -23,11 +23,11 @@ kernel void df2_gpu_accept(device const uint* v_ids [[buffer(0)]],
     uint tl = a.think_left;
     while (acc < a.E && v_ids[acc + 1u] == amax_i[acc]) {
       const uint t = amax_i[acc];
-      bool end = acc + 1u >= a.left;
+      bool end = acc + 1u >= a.left || t == a.eos;
       for (uint s = 0u; s < a.nstop; s++) end = end || t == a.stops[s];
       if (!end && on) {
         if (t == a.think_end) on = false;
-        else if (--tl == 0u) end = true;
+        else if (tl == 0u || --tl == 0u) end = true;
       }
       if (end) break;
       acc++;
