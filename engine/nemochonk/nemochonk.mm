@@ -549,7 +549,7 @@ struct Model::Impl {
   const bool mx_lut_pipe = dankattn::env_u_alias("DANKATTN_NC_MX_LUT_PIPE",nullptr,1) == 1;
   const bool w8_1row_sm = dankattn::env_u_alias("DANKATTN_NC_W8_1ROW_SM",nullptr,1) == 1;
   const bool mx4_tglut = dankattn::env_u_alias("DANKATTN_NC_MX4_TGLUT",nullptr,1) == 1;
-  const bool mx4_grp_pipe = dankattn::env_u_alias("DANKATTN_NC_MX4_GRP_PIPE",nullptr,0) == 1;
+  const bool mx4_grp_pipe = dankattn::env_u_alias("DANKATTN_NC_MX4_GRP_PIPE",nullptr,1) == 1;
   const bool gdp_q4a = dankattn::env_u_alias("DANKATTN_NC_GDP_Q4A",nullptr,0) == 1;
   bool use_q4a = false;
   struct Q4aEntry { Raw data, meta; };
@@ -3344,7 +3344,7 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin, DraftRn
     auto input=p.tmp("ids");
     memcpy(input.contents,ids.data(),ids.size_bytes());
     p.begin(uint32_t(ids.size()));
-    static const bool last_only = dankattn::env_u_alias("DANKATTN_NC_MTP_LAST_ONLY", nullptr, 0) == 1;
+    static const bool last_only = dankattn::env_u_alias("DANKATTN_NC_MTP_LAST_ONLY", nullptr, 1) == 1;
     if (last_only && depth > 0 && ids.size() > 1) {
       const uint32_t pref = uint32_t(ids.size() - 1);
       Raw in_pref{input, 0, size_t(pref)*sizeof(uint32_t)};
