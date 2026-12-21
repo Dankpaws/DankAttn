@@ -396,15 +396,16 @@ static int prefix_check(Model& m, Tokens ids) {
 static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
   const bool t1 = mode == "spec_t1" || mode == "bench_t1";
   const bool spec_mode = mode == "spec" || mode == "spec_t1";
+  const uint64_t t1_seed = getenv("DANKATTN_NC_T1_SEED") ? strtoull(getenv("DANKATTN_NC_T1_SEED"), nullptr, 10) : 42ull;
   Decoder dec(m, spec_mode, !t1);
   if (t1 && spec_mode && nc_opt_in("DANKATTN_NC_DRAFT_GUMBEL"))
-    dec.draft_rng = DraftRng{true, 1.0f, 0.005f, 42ull, 0};
+    dec.draft_rng = DraftRng{true, 1.0f, 0.005f, t1_seed, 0};
   m.profile = mode == "pprof";
   auto start = dankattn::host_now();
   auto r = dec.feed(ids);
   auto sampler = [&](uint32_t i, uint32_t pos) {
     if (!t1) return dec.winners[i];
-    const auto tok = nemochonk::sample_min_p<VOCAB>(m.row(i), 1.0f, 0.005f, 42ull, pos);
+    const auto tok = nemochonk::sample_min_p<VOCAB>(m.row(i), 1.0f, 0.005f, t1_seed, pos);
     return tok == UINT32_MAX ? 0u : tok;
   };
   uint32_t anchor = sampler(r, m.pos), count = 0;

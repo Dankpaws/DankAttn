@@ -404,34 +404,35 @@ kernel void nc_w8_lmhead_logits_indexed(device const float4* x [[buffer(0)]],
     partials[group] = nc_head_merge(nc_head_merge(tmp[0], tmp[1]), nc_head_merge(tmp[2], tmp[3]));
 }
 
-kernel void nc_draft_gumbel_minp(device const float* logits [[buffer(0)]],
-                                 device const uint* ids [[buffer(1)]],
-                                 device const NcWinner* max_partials [[buffer(2)]],
-                                 device uint* out_token [[buffer(3)]],
-                                 constant NcDraftRng& rng [[buffer(4)]],
-                                 ushort tid [[thread_index_in_threadgroup]]) {
+kernel void nc_draft_gumbel_max(device const NcWinner* max_partials [[buffer(0)]],
+                                device NcWinner* out_peak [[buffer(1)]],
+                                constant uint& n_parts [[buffer(2)]],
+                                ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup NcWinner tmp_max[8];
+  NcWinner mv{0, 0xffffffffu};
+  for (uint i = tid; i < n_parts; i += 256) mv = nc_best(mv, max_partials[i]);
+  mv = nc_group_best(mv, tmp_max, tid);
+  if (!tid) *out_peak = mv;
+}
+
+kernel void nc_draft_gumbel_part(device const float* logits [[buffer(0)]],
+                                 device const uint* ids [[buffer(1)]],
+                                 device const NcWinner* peak_buf [[buffer(2)]],
+                                 device NcWinner* gparts [[buffer(3)]],
+                                 constant NcDraftRng& rng [[buffer(4)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]]) {
   threadgroup float tg_g[8];
   threadgroup uint tg_id[8];
-  NcWinner mv = max_partials[tid];
-  for (uint i = tid + 256; i < NC_LM_PARTS; i += 256) mv = nc_best(mv, max_partials[i]);
-  mv = nc_group_best(mv, tmp_max, tid);
-  threadgroup float tg_peak;
-  threadgroup uint tg_fallback;
-  if (!tid) {
-    // Invert nc_candidate's sign-magnitude ordering back to IEEE float bits.
-    const uint k = mv.key;
-    const uint bits = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
-    tg_peak = as_type<float>(bits);
-    tg_fallback = mv.token;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float max_s = tg_peak * rng.inv_t;
+  const NcWinner mv = *peak_buf;
+  const uint k = mv.key;
+  const uint bits = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
+  const float max_s = as_type<float>(bits) * rng.inv_t;
   const float cut = max(max_s + rng.min_p_log, max_s - 18.0f);
   float best_g = -INFINITY;
   uint best_id = 0xffffffffu;
   if (isfinite(max_s)) {
-    for (uint i = tid; i < rng.count; i += 256) {
+    for (uint i = group * 256 + tid; i < rng.count; i += 32 * 256) {
       const float s = logits[i] * rng.inv_t;
       if (s >= cut) {
         const uint id = ids[i];
@@ -440,7 +441,6 @@ kernel void nc_draft_gumbel_minp(device const float* logits [[buffer(0)]],
       }
     }
   }
-  // SIMD reduction
   const float sm = simd_max(best_g);
   const uint si = simd_min(best_g == sm ? best_id : 0xffffffffu);
   if (!(tid & 31)) { tg_g[tid >> 5] = sm; tg_id[tid >> 5] = si; }
@@ -450,8 +450,16 @@ kernel void nc_draft_gumbel_minp(device const float* logits [[buffer(0)]],
     const uint id = tg_id[tid & 7];
     const float gm = simd_max(g);
     const uint gi = simd_min(g == gm ? id : 0xffffffffu);
-    if (!tid) *out_token = (gi != 0xffffffffu) ? gi : tg_fallback;
+    if (!tid) gparts[group] = (gi != 0xffffffffu) ? nc_candidate(as_type<uint>(gm), gi) : NcWinner{0, 0xffffffffu};
   }
+}
+
+kernel void nc_draft_gumbel_final(device const NcWinner* gparts [[buffer(0)]],
+                                  device const NcWinner* peak_buf [[buffer(1)]],
+                                  device uint* out_token [[buffer(2)]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+  const NcWinner v = nc_simd_best(gparts[lane]);
+  if (!lane) *out_token = (v.token != 0xffffffffu) ? v.token : peak_buf->token;
 }
 
 // Pending counts differ on the first depth. Compact only the final hidden

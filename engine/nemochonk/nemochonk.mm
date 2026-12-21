@@ -369,7 +369,7 @@ struct Model::Impl {
   X(stripe_combine) X(solo_quant) \
   X(bf16_lmhead_argmax_indexed) X(bf16_lmhead_pair_indexed) \
   X(w8_lmhead_argmax) X(w8_lmhead_pair) X(w8_lmhead_argmax_indexed) X(w8_lmhead_pair_indexed) \
-  X(w8_lmhead_logits_indexed) X(draft_gumbel_minp) \
+  X(w8_lmhead_logits_indexed) X(draft_gumbel_max) X(draft_gumbel_part) X(draft_gumbel_final) \
   X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
   X(q4_lmhead_argmax) X(q4_lmhead_pair) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
@@ -1774,9 +1774,14 @@ void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx
       lmhead_bits == pack::W8 && !draft_head && shortlist_prefix && rng->temp > 0.0f;
   if (use_gumbel) {
     struct NcDraftRngArgs { uint32_t s0, s1, pos; float inv_t, min_p_log; uint32_t count; };
+    const uint32_t n_parts = (shortlist_count + 15) / 16;
     auto dlog = tmp("draft_logits", size_t(VOCAB)*sizeof(float));
-    run(nc_w8_lmhead_logits_indexed, grid((shortlist_count+15)/16), 128,
+    run(nc_w8_lmhead_logits_indexed, grid(n_parts), 128,
         {last, w.data, w.scales, part, shortlist_ids, dlog}, NcBf16Args{shortlist_count, D, 1, 1}, 6);
+    auto gbuf = tmp("fourth_gate", 64 + 32 * sizeof(NcWinner));
+    Raw peak_r{gbuf, 0, sizeof(NcWinner)};
+    Raw gparts_r{gbuf, 64, 32 * sizeof(NcWinner)};
+    run(nc_draft_gumbel_max, grid(1), 256, {part, peak_r}, n_parts, 2);
     const NcDraftRngArgs ra{
         uint32_t(rng->seed & 0xffffffffu),
         uint32_t(rng->seed >> 32),
@@ -1785,7 +1790,8 @@ void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx
         (rng->min_p > 0.0f && rng->min_p <= 1.0f) ? std::log(rng->min_p) : -1e30f,
         shortlist_count
     };
-    run(nc_draft_gumbel_minp, grid(1), 256, {dlog, shortlist_ids, part, token}, ra, 4);
+    run(nc_draft_gumbel_part, grid(32), 256, {dlog, shortlist_ids, peak_r, gparts_r}, ra, 4);
+    run(nc_draft_gumbel_final, grid(1), 32, {gparts_r, peak_r, token});
     return;
   }
   const auto kernel = margin ? draft_pair : draft_argmax;
