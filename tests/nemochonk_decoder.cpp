@@ -73,6 +73,13 @@ struct NcVision {};
 std::vector<float> nc_vision_encode_images(const NcVision&, const std::vector<NcImage>& images, string*) {
   return std::vector<float>(images[0].height/28 * (images[0].width/28) * D);
 }
+struct DraftRng {
+  bool enabled = false;
+  float temp = 0.0f;
+  float min_p = 0.005f;
+  uint64_t seed = 0;
+  uint32_t pos = 0;
+};
 struct Model {
   int C=0, logits=0, gpu=0;
   uint32_t cap=MAX_CTX, pos=0, mtp_pos=0, saved_pos=0, saved_mtp=0, replays=0, draft_token=100;
@@ -172,7 +179,7 @@ struct Model {
     std::copy(ids.begin()+1,ids.end(),input);
     input[ids.size()-1]=lookahead;
     begin(ids.size());
-    mtp({input},{&hidden},mtp_pos,true);
+    mtp(Buffer{input},Buffer{&hidden},mtp_pos,true);
     mtp_pos+=M;
     M=0; // Shares the target completion, no standalone draft wait.
   }
@@ -182,7 +189,7 @@ struct Model {
     for (size_t i=0; i<ids.size(); ++i) winners[i]=(ids[i]+1)%VOCAB;
     return Rows(winners,ids.size());
   }
-  Tokens draft_multi(Rows ids, uint32_t depth, float margin=0);
+  Tokens draft_multi(Rows ids, uint32_t depth, float margin=0, DraftRng rng={});
 
   // Stand in for the encoder while running the production draft_multi loop.
   struct Buffer { uint32_t* contents; };
@@ -229,14 +236,29 @@ struct Model {
       for (auto t : shifted) next=(next*31+t)%(VOCAB-MAX_MTP_DEPTH);
     last_rows=M;
   }
-  void mtp(Raw ids, Raw h, uint32_t start) {
+  void mtp(Raw ids, Raw h, uint32_t start, bool cache_only=false) {
+    if (ids.b.contents==input && h.b.contents==&hidden) {
+      cache_pass=cache_only;
+      assert(shifted.size()==start);
+      const uint32_t off = uint32_t(ids.off / sizeof(uint32_t));
+      assert(off + M <= hidden_ids.size());
+      for (uint32_t i=0;i<M;++i) {
+        if (!shifted.empty()) assert(shifted.back()==hidden_ids[off+i]);
+        shifted.push_back(input[off+i]);
+      }
+      next=input[off+M-1]+1;
+      if (!hashes.empty() && !cache_only)
+        for (auto t : shifted) next=(next*31+t)%(VOCAB-MAX_MTP_DEPTH);
+      last_rows=M;
+      return;
+    }
     assert(M==1 && predictions && start==pos+predictions-1 && start<cap);
     assert(ids.b.contents==output && ids.off==(predictions-1)*4);
     assert(h.b.contents==&draft_hidden && h.off==(last_rows-1)*D*4);
     next=output[predictions-1]+1;
     last_rows=M;
   }
-  void nc_argmax_vocab(Raw token, const Raw* margin) {
+  void nc_argmax_vocab(Raw token, const Raw* margin, uint32_t=UINT32_MAX, const DraftRng* =nullptr) {
     if (margin) {
       assert(predictions<3 && margin->off==(MAX_MTP_DEPTH+predictions)*4);
       memcpy((char*)margin->b.contents+margin->off,&gaps[predictions],4);
