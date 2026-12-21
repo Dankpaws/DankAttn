@@ -591,6 +591,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           auto flush = [&] { if (batch && L.count != prior) fflush(stdout); };
           const auto passes = L.dec->verify_passes;
           refresh_shortlist();
+          static const bool draft_gumbel = nc_opt_in("DANKATTN_NC_DRAFT_GUMBEL");
+          const bool use_dg = draft_gumbel && !L.gpu_greedy && !L.constrained &&
+              !(L.q->flags & (128u | 256u)) && L.q->temp > 0 && L.q->top_p == 1 &&
+              !L.q->top_k && L.q->min_p > 0 && L.q->min_p <= 1;
+          L.dec->draft_rng = use_dg ? DraftRng{true, L.q->temp, L.q->min_p, L.q->seed, 0} : DraftRng{};
           const bool round_done = L.dec->round(L.anchor, room, sample, emit_round, &L.q->cancel,
                                                Decoder::AlwaysSample{}, {}, flush);
           if (L.dec->verify_passes > passes) L.dec->verified_tokens += L.count - prior;

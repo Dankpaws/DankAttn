@@ -394,25 +394,36 @@ static int prefix_check(Model& m, Tokens ids) {
 }
 
 static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
-  Decoder dec(m, mode == "spec", true);
+  const bool t1 = mode == "spec_t1" || mode == "bench_t1";
+  const bool spec_mode = mode == "spec" || mode == "spec_t1";
+  Decoder dec(m, spec_mode, !t1);
+  if (t1 && spec_mode && nc_opt_in("DANKATTN_NC_DRAFT_GUMBEL"))
+    dec.draft_rng = DraftRng{true, 1.0f, 0.005f, 42ull, 0};
   m.profile = mode == "pprof";
   auto start = dankattn::host_now();
   auto r = dec.feed(ids);
-  auto greedy = [&](uint32_t i, uint32_t) {
-    return dec.winners[i];
+  auto sampler = [&](uint32_t i, uint32_t pos) {
+    if (!t1) return dec.winners[i];
+    const auto tok = nemochonk::sample_min_p<VOCAB>(m.row(i), 1.0f, 0.005f, 42ull, pos);
+    return tok == UINT32_MAX ? 0u : tok;
   };
-  uint32_t anchor = greedy(r,m.pos), count = 0;
+  uint32_t anchor = sampler(r, m.pos), count = 0;
   double prefill_gpu_ms = m.gpu_ms;
   auto mid = dankattn::host_now();
   m.profile = mode == "dprof";
   auto emit = [&](uint32_t t) {
-    if (t == EOS && mode != "bench" && mode != "dprof") return true;
-    if (mode == "gen" || dec.verifying()) printf("%s%u", count ? " " : "", t);
+    if (t == EOS && mode != "bench" && mode != "dprof" && !t1) return true;
+    if (mode == "gen" || dec.verifying() || t1) printf("%s%u", count ? " " : "", t);
     return ++count >= n;
   };
   if (mode != "pprof" && n && !emit(anchor)) {
     if (dec.verifying()) {
-      while (!dec.round(anchor, n-count-1, greedy, emit)) {}
+      while (!dec.round(anchor, n-count-1, sampler, emit)) {}
+    } else if (t1) {
+      do {
+        m.step(Rows(&anchor,1), true);
+        anchor = sampler(0, m.pos);
+      } while (!emit(anchor));
     } else {
       // AR needs neither proposal allocation nor a growing lookup history.
       do {
@@ -420,7 +431,7 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
       } while (!emit(anchor));
     }
   }
-  if (mode == "gen" || dec.verifying()) puts("");
+  if (mode == "gen" || dec.verifying() || t1) puts("");
   double dt = dankattn::host_now() - mid;
   fprintf(stderr, "prefill %zu %.2f tok/s decode %u %.2f tok/s gpu %.2f ms\n",
           ids.size(), ids.size()/(mid-start), count, dt && count ? (count-1)/dt : 0, m.gpu_ms);
@@ -789,6 +800,7 @@ int main(int argc, char** argv) {
     bool fixture = mode == "dump-fixtures";
     bool mtpaudit = mode == "mtpaudit";
     if (!fixture && !test && !mtpaudit && mode != "gen" && mode != "spec" && mode != "bench" &&
+        mode != "spec_t1" && mode != "bench_t1" &&
         mode != "dprof" && mode != "pprof") mtl::die("unknown mode");
     if (fixture && argc < 5) mtl::die("dump-fixtures requires tokens.json and output path");
     Tokens ids = argc >= 4 ? read_tokens(argv[3]) : Tokens{1,1000,1001};

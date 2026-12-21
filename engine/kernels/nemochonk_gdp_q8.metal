@@ -340,6 +340,120 @@ kernel void nc_w8_lmhead_pair_indexed(device const float4* x [[buffer(0)]],
   nc_w8_head<true>(x, w, scales, partials, a, ids, tmp, NcPair{{0, 0xffffffffu}, 0}, group, sg, lane);
 }
 
+// Shared-RNG Gumbel-max + min_p draft sampling for W8 shortlist head.
+// Pass 1 computes shortlist logits once (writing ~128 KiB to L2) and partial maxes.
+// Pass 2 applies exact target Gumbel noise + min_p cut using global max logit.
+struct NcDraftRng {
+  uint s0, s1;
+  uint pos;
+  float inv_t;
+  float min_p_log;
+  uint count;
+};
+
+static inline uint nc_hmix(uint x) {
+  x ^= x >> 16; x *= 0x7feb352du;
+  x ^= x >> 15; x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
+static inline float nc_gumbel(uint s0, uint s1, uint pos, uint tok) {
+  const uint h = nc_hmix(nc_hmix(nc_hmix(s0 ^ 0x9E3779B9u) ^ s1)
+                         ^ nc_hmix(pos * 0x85EBCA6Bu + 0x27d4eb2fu)
+                         ^ (tok * 0xC2B2AE35u));
+  const float u = (float(h >> 9) + 0.5f) * (1.0f / 8388608.0f);
+  return -log(-log(u));
+}
+
+kernel void nc_w8_lmhead_logits_indexed(device const float4* x [[buffer(0)]],
+                                        device const char4* w [[buffer(1)]],
+                                        device const half* scales [[buffer(2)]],
+                                        device NcWinner* partials [[buffer(3)]],
+                                        device const uint* ids [[buffer(4)]],
+                                        device float* logits_out [[buffer(5)]],
+                                        constant NcBf16Args& a [[buffer(6)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        ushort sg [[simdgroup_index_in_threadgroup]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup NcWinner tmp[4];
+  const NcWinner empty{0, 0xffffffffu};
+  const uint count = (a.N + 15) / 16;
+  for (uint i = count + group * 128 + sg * 32 + lane; i < NC_LM_PARTS; i += count * 128)
+    partials[i] = empty;
+  NcWinner best = empty;
+  for (uint j = 0; j < 4; j += 2) {
+    const uint i = group * 16 + sg * 4 + j;
+    if (i >= a.N) break;
+    const bool paired = i + 1 < a.N;
+    const uint n0 = ids[i];
+    const uint n1 = paired ? ids[i + 1] : n0;
+    const float2 s = nc_w8_pair(x, w, scales, a.K, n0, n1, lane);
+    if (!lane) {
+      logits_out[i] = s.x;
+      best = nc_head_merge(best, nc_candidate(as_type<uint>(s.x), n0));
+      if (paired) {
+        logits_out[i + 1] = s.y;
+        best = nc_head_merge(best, nc_candidate(as_type<uint>(s.y), n1));
+      }
+    }
+  }
+  if (!lane) tmp[sg] = best;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane)
+    partials[group] = nc_head_merge(nc_head_merge(tmp[0], tmp[1]), nc_head_merge(tmp[2], tmp[3]));
+}
+
+kernel void nc_draft_gumbel_minp(device const float* logits [[buffer(0)]],
+                                 device const uint* ids [[buffer(1)]],
+                                 device const NcWinner* max_partials [[buffer(2)]],
+                                 device uint* out_token [[buffer(3)]],
+                                 constant NcDraftRng& rng [[buffer(4)]],
+                                 ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup NcWinner tmp_max[8];
+  threadgroup float tg_g[8];
+  threadgroup uint tg_id[8];
+  NcWinner mv = max_partials[tid];
+  for (uint i = tid + 256; i < NC_LM_PARTS; i += 256) mv = nc_best(mv, max_partials[i]);
+  mv = nc_group_best(mv, tmp_max, tid);
+  threadgroup float tg_peak;
+  threadgroup uint tg_fallback;
+  if (!tid) {
+    // Invert nc_candidate's sign-magnitude ordering back to IEEE float bits.
+    const uint k = mv.key;
+    const uint bits = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
+    tg_peak = as_type<float>(bits);
+    tg_fallback = mv.token;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float max_s = tg_peak * rng.inv_t;
+  const float cut = max(max_s + rng.min_p_log, max_s - 18.0f);
+  float best_g = -INFINITY;
+  uint best_id = 0xffffffffu;
+  if (isfinite(max_s)) {
+    for (uint i = tid; i < rng.count; i += 256) {
+      const float s = logits[i] * rng.inv_t;
+      if (s >= cut) {
+        const uint id = ids[i];
+        const float g = s + nc_gumbel(rng.s0, rng.s1, rng.pos, id);
+        if (g > best_g || (g == best_g && id < best_id)) { best_g = g; best_id = id; }
+      }
+    }
+  }
+  // SIMD reduction
+  const float sm = simd_max(best_g);
+  const uint si = simd_min(best_g == sm ? best_id : 0xffffffffu);
+  if (!(tid & 31)) { tg_g[tid >> 5] = sm; tg_id[tid >> 5] = si; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32) {
+    const float g = tg_g[tid & 7];
+    const uint id = tg_id[tid & 7];
+    const float gm = simd_max(g);
+    const uint gi = simd_min(g == gm ? id : 0xffffffffu);
+    if (!tid) *out_token = (gi != 0xffffffffu) ? gi : tg_fallback;
+  }
+}
+
 // Pending counts differ on the first depth. Compact only the final hidden
 // row of each active lane, leaving the original rows intact for nc_mtp_chain.
 kernel void nc_w8_batch_gather(device const float4* src [[buffer(0)]],

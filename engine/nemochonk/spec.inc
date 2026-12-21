@@ -16,6 +16,7 @@ struct Decoder {
   Rows winners;
   uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
   DepthPolicy policy;
+  DraftRng draft_rng;
   float fourth_margin = 0;
   uint32_t gate_trials = 0, gate_drafts = 0, gate_accepted = 0;
   uint32_t by_depth[MAX_MTP_DEPTH+1]{}, prefix_selections = 0, replays = 0;
@@ -65,7 +66,9 @@ struct Decoder {
     Tokens shifted(history.end() - pending + 1, history.end());
     shifted.push_back(anchor);
     pending = 0;
-    return m.draft_multi(shifted, depth, margin);
+    DraftRng rng = draft_rng;
+    if (rng.enabled) rng.pos = m.pos + 1;
+    return m.draft_multi(shifted, depth, margin, rng);
   }
 
   struct SliceResult {

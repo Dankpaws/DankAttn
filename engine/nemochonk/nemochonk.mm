@@ -343,7 +343,7 @@ struct Model::Impl {
   // allocations lazy and checking each request against the original size.
   static constexpr std::string_view scratch_names[] = {
     "argmax_part", "attn_part", "beta", "beta_l", "cidx", "codes", "combined", "decay", "dense",
-    "draft_hidden", "draft_tokens", "dummy", "expert_h", "expert_z", "fourth_gate", "frag", "g", "gate", "gdp_o", "greedy_tokens",
+    "draft_hidden", "draft_logits", "draft_tokens", "dummy", "expert_h", "expert_z", "fourth_gate", "frag", "g", "gate", "gdp_o", "greedy_tokens",
     "hidden", "ids", "ind", "k", "ki", "latent", "logits", "mixed", "mtp_r", "mtp_x", "norm",
     "nslots", "o", "ogate", "partials", "prob", "q", "q8", "qi", "qkv", "qs", "rcnt", "rlist",
     "roff", "routed", "router", "scales", "scores", "selected", "shared", "short_frag", "shortcut",
@@ -369,6 +369,7 @@ struct Model::Impl {
   X(stripe_combine) X(solo_quant) \
   X(bf16_lmhead_argmax_indexed) X(bf16_lmhead_pair_indexed) \
   X(w8_lmhead_argmax) X(w8_lmhead_pair) X(w8_lmhead_argmax_indexed) X(w8_lmhead_pair_indexed) \
+  X(w8_lmhead_logits_indexed) X(draft_gumbel_minp) \
   X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
   X(q4_lmhead_argmax) X(q4_lmhead_pair) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
@@ -621,7 +622,7 @@ struct Model::Impl {
   void forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Buffer greedy=nil);
   void forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, Rows widths, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
-  void nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx=UINT32_MAX);
+  void nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx=UINT32_MAX, const DraftRng* rng=nullptr);
 };
 
 // The stock WBITS=16 unpack reads half fragments. Load two BF16 quartets
@@ -1759,7 +1760,7 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
   run(nc_mtp_out_norm,grid(M),256,{r,raw("mtp.out_norm",D),routed,shared,out});
 }
 
-void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx) {
+void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx, const DraftRng* rng) {
   static_assert(D % 256 == 0);
   static_assert(VOCAB == NC_LM_PARTS*16 && sizeof(NcWinner) == 8);
   // Keep M intact for the next depth's hidden-row offset.
@@ -1769,6 +1770,24 @@ void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx
   if (w.n!=VOCAB || w.k!=D || w.experts!=1) mtl::die("wrong output shape");
   auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
   const NcBf16Args args{VOCAB,D,1,1};
+  const bool use_gumbel = rng && rng->enabled && !margin &&
+      lmhead_bits == pack::W8 && !draft_head && shortlist_prefix && rng->temp > 0.0f;
+  if (use_gumbel) {
+    struct NcDraftRngArgs { uint32_t s0, s1, pos; float inv_t, min_p_log; uint32_t count; };
+    auto dlog = tmp("draft_logits", size_t(VOCAB)*sizeof(float));
+    run(nc_w8_lmhead_logits_indexed, grid((shortlist_count+15)/16), 128,
+        {last, w.data, w.scales, part, shortlist_ids, dlog}, NcBf16Args{shortlist_count, D, 1, 1}, 6);
+    const NcDraftRngArgs ra{
+        uint32_t(rng->seed & 0xffffffffu),
+        uint32_t(rng->seed >> 32),
+        rng->pos,
+        1.0f / rng->temp,
+        (rng->min_p > 0.0f && rng->min_p <= 1.0f) ? std::log(rng->min_p) : -1e30f,
+        shortlist_count
+    };
+    run(nc_draft_gumbel_minp, grid(1), 256, {dlog, shortlist_ids, part, token}, ra, 4);
+    return;
+  }
   const auto kernel = margin ? draft_pair : draft_argmax;
   if (lmhead_bits == pack::W8 && !draft_head) {
     if (shortlist_prefix) {
@@ -2318,7 +2337,8 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (fn.starts_with("nc_w8_batch_") && !batch_draft_head) continue;
     if (fn.starts_with("nc_q4a_") && !use_q4a) continue;
     if (fn.starts_with("nc_w8_") && gdp_bits!=pack::W8) continue;
-    if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair) continue;
+    if (fn.find("_lmhead_")!=std::string_view::npos && i!=draft_argmax && i!=draft_pair &&
+        !(i==nc_w8_lmhead_logits_indexed && lmhead_bits==pack::W8 && shortlist_prefix && !draft_head)) continue;
     bool dsa = fn.starts_with("nc_dsa") || fn.starts_with("nc_kv") ||
                fn.starts_with("nc_idx") || fn == "nc_layernorm_f32";
     psos[i] = m.C.pipe(dsa ? dsa_src : fn.starts_with("nc_gdp") ? gdp_src : core,names[i]);
@@ -3308,7 +3328,7 @@ Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy) {
     return Rows((const uint32_t*)tokens.contents,1);
   }
 }
-Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
+Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin, DraftRng rng) {
   validate(ids,cap-mtp_pos,depth ? MAXM : PFM);
   if (!has_mtp || depth > MAX_MTP_DEPTH || (depth && depth-1 > cap-mtp_pos-ids.size()))
     mtl::die("invalid MTP step");
@@ -3331,7 +3351,9 @@ Tokens Model::draft_multi(Rows ids, uint32_t depth, float fourth_margin) {
       Raw token{tokens,i*sizeof(uint32_t),sizeof(uint32_t)};
       const bool measure=gated && i<MTP_DEPTH;
       Raw gap{tokens,offset+i*sizeof(float),sizeof(float)};
-      p.nc_argmax_vocab(token,measure ? &gap : nullptr);
+      DraftRng step_rng = rng;
+      step_rng.pos = rng.pos + i;
+      p.nc_argmax_vocab(token,measure ? &gap : nullptr, UINT32_MAX, rng.enabled ? &step_rng : nullptr);
       if (measure && i+1==MTP_DEPTH) {
 #ifdef __OBJC__
         // Gate both the speculative cache writes and the fourth LM head.
