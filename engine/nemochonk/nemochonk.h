@@ -15,6 +15,14 @@ namespace nemochonk {
 using Tokens = std::vector<uint32_t>;
 using Rows = std::span<const uint32_t>;
 
+struct DraftRng {
+  bool enabled = false;
+  float temp = 0.0f;
+  float min_p = 0.005f;
+  uint64_t seed = 0;
+  uint32_t pos = 0;
+};
+
 struct Model {
   struct Impl;
   mtl::Ctx C;
@@ -93,7 +101,7 @@ struct Model {
   // Returns matched token count (0 on miss). Copies GDP + trunk KV [0..matched) into `lane`.
   uint32_t fork_shared_prefix(uint32_t lane, Rows ids);
   // Depth zero advances the shifted prefix without projecting logits.
-  Tokens draft_multi(Rows shifted, uint32_t depth, float fourth_margin = 0);
+  Tokens draft_multi(Rows shifted, uint32_t depth, float fourth_margin = 0, DraftRng rng = {});
   const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }
 };
 } // namespace nemochonk

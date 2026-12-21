@@ -333,13 +333,72 @@ static inline uint nc_mx4_tile_rows(uint M) {
   return (M == 5 || M == 6) ? M : 4u;
 }
 
+#ifdef NC_MX4_GRP_PIPE
+template<bool Down, typename Out>
+static inline void nc_mx4_pipe_one(device const uint4* w, device const uchar* scales,
+                                   device const bfloat4* x, device Out* y,
+                                   uint in_row, uint out_row, uint col, constant NcMx4Args& a,
+                                   threadgroup float* part, ushort sg, ushort lane
+#ifdef NC_MX4_TGLUT
+                                   , threadgroup NcMx4Pair* lut
+#endif
+) {
+  const uint n = ((lane >> 1) & 3) + 4 * (lane >> 4);
+  const uint k = 4 * (lane & 1) + (lane & 8);
+  w += lane;
+  scales += n;
+  x += frag_off(in_row, k, a.K) / 4;
+#ifdef NC_MX4_TGLUT
+  const ushort tid = sg * 32 + lane;
+  lut[tid] = nc_mx4_pairs[tid];
+  lut[tid + 128] = nc_mx4_pairs[tid + 128];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
+  float acc[4] = {};
+  uint stripe = sg * 32;
+  NcMx4Stage cur = nc_mx4_load_stage(w, scales, stripe);
+#pragma clang loop unroll(disable)
+  for (; stripe + 128 < a.K; stripe += 128) {
+    const NcMx4Stage next = nc_mx4_load_stage(w, scales, stripe + 128);
+#ifdef NC_MX4_TGLUT
+    nc_mx4_consume(cur, x + stripe * 4, acc, lut);
+#else
+    nc_mx4_consume(cur, x + stripe * 4, acc);
+#endif
+    cur = next;
+  }
+#ifdef NC_MX4_TGLUT
+  nc_mx4_consume(cur, x + stripe * 4, acc, lut);
+#else
+  nc_mx4_consume(cur, x + stripe * 4, acc);
+#endif
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4; ++j) {
+    float v = acc[j];
+    v += simd_shuffle_xor(v, 1);
+    v += simd_shuffle_xor(v, 8);
+    if (!k) part[sg * 32 + n + 8 * j] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    threadgroup const float* p = part + lane;
+    const float v = (p[0] + p[32]) + (p[64] + p[96]);
+    nc_mx4_store(y, out_row, col + lane, a.N, v);
+  }
+}
+#endif
+
 template<bool Down, typename Out>
 static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
                              device const bfloat4* x, device Out* y, device const uint* slots,
                              device const uint* roff, device const uint* rcnt,
                              device const uint* rlist, device const uint* wtile,
                              constant NcMx4Args& a, threadgroup float* part,
-                             uint2 tg, ushort sg, ushort lane) {
+                             uint2 tg, ushort sg, ushort lane
+#if defined(NC_MX4_GRP_PIPE) && defined(NC_MX4_TGLUT)
+                             , threadgroup NcMx4Pair* lut
+#endif
+) {
   // Each token visits an expert at most once. For M <= 6 every active
   // expert has exactly one tile, so tile and slot prefixes coincide.
   const uint tr = nc_mx4_tile_rows(a.M);
@@ -354,7 +413,17 @@ static inline void nc_mx4_mm(device const uint4* w, device const uchar* scales,
   // Remaining expert rows may span several tiles. Only write this slice.
   const uint rem = rcnt[z] - start;
   switch (rem < tr ? rem : tr) {
-    case 1: nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
+    case 1:
+#ifdef NC_MX4_GRP_PIPE
+#ifdef NC_MX4_TGLUT
+      nc_mx4_pipe_one<Down>(w, scales, x, y, Down ? row : rlist[row], row, col, a, part, sg, lane, lut);
+#else
+      nc_mx4_pipe_one<Down>(w, scales, x, y, Down ? row : rlist[row], row, col, a, part, sg, lane);
+#endif
+#else
+      nc_mx4_tile<1, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane);
+#endif
+      break;
     case 2: nc_mx4_tile<2, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
     case 3: nc_mx4_tile<3, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
     case 4: nc_mx4_tile<4, Down>(w, scales, x, y, rlist, a, part, row, col, sg, lane); break;
@@ -377,7 +446,12 @@ kernel void nc_mxfp4_moe_mm(device const uint4* w [[buffer(0)]],
                             ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[6 * 4 * 32];
+#if defined(NC_MX4_GRP_PIPE) && defined(NC_MX4_TGLUT)
+  threadgroup NcMx4Pair lut[256];
+  nc_mx4_mm<true>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane, lut);
+#else
   nc_mx4_mm<true>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane);
+#endif
 }
 
 kernel void nc_mxfp4_moe_mm_relu_frag(
@@ -395,5 +469,10 @@ kernel void nc_mxfp4_moe_mm_relu_frag(
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float part[6 * 4 * 32];
+#if defined(NC_MX4_GRP_PIPE) && defined(NC_MX4_TGLUT)
+  threadgroup NcMx4Pair lut[256];
+  nc_mx4_mm<false>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane, lut);
+#else
   nc_mx4_mm<false>(w, scales, x, y, slots, roff, rcnt, rlist, wtile, a, part, tg, sg, lane);
+#endif
 }
