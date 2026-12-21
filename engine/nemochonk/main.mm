@@ -436,6 +436,24 @@ static int generate(Model& m, Rows ids, uint32_t n, const std::string& mode) {
             dec.policy.enabled ? "adaptive" : "fixed", dec.by_depth[0], dec.by_depth[1],
             dec.by_depth[2], dec.by_depth[3], dec.by_depth[4], dec.policy.lookup_accepted,
             dec.prefix_selections, dec.replays, dec.draft_ms, dec.verify_ms, dec.replay_ms);
+    fprintf(stderr, "mtp_detail prop %u %u %u %u reach %u %u %u %u acc %u %u %u %u "
+                    "lookup prop %u reach %u acc %u singleton %u blocked %u\n",
+            dec.mtp_prop[1], dec.mtp_prop[2], dec.mtp_prop[3], dec.mtp_prop[4],
+            dec.mtp_reach[1], dec.mtp_reach[2], dec.mtp_reach[3], dec.mtp_reach[4],
+            dec.mtp_acc[1], dec.mtp_acc[2], dec.mtp_acc[3], dec.mtp_acc[4],
+            dec.lookup_proposed, dec.lookup_reached, dec.lookup_acc,
+            dec.singleton_rounds, dec.blocked_rounds);
+    fprintf(stderr, "verify_m");
+    for (uint32_t mm = 1; mm <= MAXM; ++mm)
+      if (dec.verify_cnt_by_m[mm])
+        fprintf(stderr, " %u:%u:%.3f", mm, dec.verify_cnt_by_m[mm],
+                dec.verify_ms_by_m[mm] / dec.verify_cnt_by_m[mm]);
+    fprintf(stderr, "\ndraft_k");
+    for (uint32_t kk = 0; kk <= MAX_MTP_DEPTH; ++kk)
+      if (dec.draft_cnt_by_k[kk])
+        fprintf(stderr, " %u:%u:%.3f", kk, dec.draft_cnt_by_k[kk],
+                dec.draft_ms_by_k[kk] / dec.draft_cnt_by_k[kk]);
+    fprintf(stderr, "\n");
   }
   if (dec.fourth_margin > 0)
     fprintf(stderr,"fourth margin %.4g eligible %u drafted %u accepted %u\n",
@@ -769,14 +787,15 @@ int main(int argc, char** argv) {
     }
     bool test = mode == "prefixcheck" || mode == "vtest" || mode == "pfcheck";
     bool fixture = mode == "dump-fixtures";
-    if (!fixture && !test && mode != "gen" && mode != "spec" && mode != "bench" &&
+    bool mtpaudit = mode == "mtpaudit";
+    if (!fixture && !test && !mtpaudit && mode != "gen" && mode != "spec" && mode != "bench" &&
         mode != "dprof" && mode != "pprof") mtl::die("unknown mode");
     if (fixture && argc < 5) mtl::die("dump-fixtures requires tokens.json and output path");
     Tokens ids = argc >= 4 ? read_tokens(argv[3]) : Tokens{1,1000,1001};
     if (ids.empty() || ids.size() > MAX_CTX || *std::max_element(ids.begin(),ids.end()) >= VOCAB)
       mtl::die("bad prompt");
     uint64_t n = 0;
-    if (!test && !fixture && mode != "pprof") {
+    if (!test && !fixture && !mtpaudit && mode != "pprof") {
       n = 32;
       if (argc > 4) {
         const char* end = argv[4] + strlen(argv[4]);
@@ -791,11 +810,21 @@ int main(int argc, char** argv) {
       Model m(argv[1],cap ? cap : required);
       return prefix_check(m,ids);
     }
-    if (!cap) cap = std::max<uint32_t>(MAXM, uint32_t(ids.size()+n));
+    if (!cap) cap = std::max<uint32_t>(MAXM, uint32_t(ids.size()+n+(mtpaudit ? MAX_MTP_DEPTH+1 : 0)));
     if (cap < ids.size()+n || (test && cap < MAXM)) mtl::die("insufficient CAP");
     Model m(argv[1],cap);
     if (test) return check(m,ids,mode=="pfcheck");
     if (fixture) return dump(m,ids,argv[4]);
+    if (mtpaudit) {
+      Decoder dec(m, true, true);
+      auto r = dec.feed(ids);
+      uint32_t anchor = dec.winners[r];
+      auto drafts = dec.catch_up(anchor, MTP_DEPTH);
+      printf("sampled %u drafts", anchor);
+      for (uint32_t d : drafts) printf(" %u", d);
+      puts("");
+      return 0;
+    }
     return generate(m,ids,uint32_t(n),mode);
   }
 }

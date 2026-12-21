@@ -19,6 +19,13 @@ struct Decoder {
   float fourth_margin = 0;
   uint32_t gate_trials = 0, gate_drafts = 0, gate_accepted = 0;
   uint32_t by_depth[MAX_MTP_DEPTH+1]{}, prefix_selections = 0, replays = 0;
+  uint32_t mtp_prop[MAX_MTP_DEPTH+1]{}, mtp_reach[MAX_MTP_DEPTH+1]{}, mtp_acc[MAX_MTP_DEPTH+1]{};
+  uint32_t lookup_proposed = 0, lookup_reached = 0, lookup_acc = 0;
+  uint32_t singleton_rounds = 0, blocked_rounds = 0;
+  double verify_ms_by_m[MAXM+1]{};
+  uint32_t verify_cnt_by_m[MAXM+1]{};
+  double draft_ms_by_k[MAX_MTP_DEPTH+1]{};
+  uint32_t draft_cnt_by_k[MAX_MTP_DEPTH+1]{};
   double draft_ms = 0, verify_ms = 0, replay_ms = 0;
   uint32_t match = 0;
   bool clipped = false, gated = false;
@@ -192,7 +199,9 @@ struct Decoder {
     // A known impossible first draft cannot yield a second target sample.
     bool blocked = span && !allowed.empty() &&
                    std::find(allowed.begin(), allowed.end(), v[1]) == allowed.end();
-    if (blocked) v.resize(1);
+    if (blocked) { v.resize(1); ++blocked_rounds; }
+    if (singleton) ++singleton_rounds;
+    const uint32_t verify_m = uint32_t(v.size());
     const auto drafted = Clock::now();
     if (v.size() > 1) m.save();
     if (greedy) winners = m.step_greedy(v);
@@ -223,6 +232,17 @@ struct Decoder {
       if (stop || keep == v.size() || anchor != v[keep]) break;
       ++accepted;
     } while (true);
+    const uint32_t acc_this = keep - 1;
+    const uint32_t reached_this = (stop || interrupted) ? acc_this : std::min<uint32_t>(uint32_t(v.size() - 1), keep);
+    if (match) {
+      lookup_proposed += span;
+      lookup_reached += reached_this;
+      lookup_acc += acc_this;
+    } else if (!singleton && !blocked) {
+      for (uint32_t d = 1; d <= span && d <= MAX_MTP_DEPTH; ++d) ++mtp_prop[d];
+      for (uint32_t d = 1; d <= reached_this && d <= MAX_MTP_DEPTH; ++d) ++mtp_reach[d];
+      for (uint32_t d = 1; d <= acc_this && d <= MAX_MTP_DEPTH; ++d) ++mtp_acc[d];
+    }
     flush(); // Deliver accepted tokens before any rollback replay.
     auto committed = Rows(v).first(keep);
     const auto sampled = Clock::now();
@@ -239,6 +259,11 @@ struct Decoder {
     const double recovery = Ms(recovered-sampled).count();
     draft_ms += draft;
     verify_ms += verify;
+    if (verify_m <= MAXM) { verify_ms_by_m[verify_m] += verify; ++verify_cnt_by_m[verify_m]; }
+    if (!match && !singleton && span <= MAX_MTP_DEPTH) {
+      draft_ms_by_k[span] += draft;
+      ++draft_cnt_by_k[span];
+    }
     if (keep < v.size()) replay_ms += recovery;
     if (match) policy.lookup_accepted += keep-1;
     else if (gated && keep == MAX_MTP_DEPTH+1) ++gate_accepted;
