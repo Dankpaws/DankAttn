@@ -1,0 +1,319 @@
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+// Zero-dependency PEFT LoRA loader (adapter_config.json + adapter_model.safetensors).
+// Converts F16/BF16/F32 tensors to FP32 and pre-folds (alpha / r) * scale_override into B.
+// Pure C++ so it unit-tests directly on Linux as well as macOS.
+namespace nemochonk::lora {
+
+struct PairHost {
+  uint32_t n = 0, k = 0, r = 0;
+  std::vector<float> A; // [r, k] row-major
+  std::vector<float> B; // [n, r] row-major, pre-scaled
+};
+
+struct AdapterHost {
+  std::unordered_map<std::string, PairHost> pairs;
+  uint32_t max_r = 0;
+  float scale_factor = 1.0f;
+  size_t total_bytes = 0;
+  bool active() const { return !pairs.empty(); }
+};
+
+inline float bf16_to_f32(uint16_t v) {
+  uint32_t bits = uint32_t(v) << 16;
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+inline float fp16_to_f32(uint16_t h) {
+  uint32_t sign = (h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t mant = h & 0x03ffu;
+  uint32_t bits;
+  if (exp == 0) {
+    if (mant == 0) bits = sign;
+    else {
+      exp = 1;
+      while (!(mant & 0x0400u)) { mant <<= 1; --exp; }
+      mant &= 0x03ffu;
+      bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7f800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+inline std::string read_file_bytes(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary | std::ios::ate);
+  if (!in) throw std::runtime_error("cannot open " + p.string());
+  auto sz = in.tellg();
+  if (sz < 0) throw std::runtime_error("cannot stat " + p.string());
+  std::string out(size_t(sz), '\0');
+  in.seekg(0);
+  if (sz > 0 && !in.read(out.data(), sz)) throw std::runtime_error("failed reading " + p.string());
+  return out;
+}
+
+inline bool extract_json_number(std::string_view json, std::string_view key, double& out) {
+  std::string needle = "\"" + std::string(key) + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string_view::npos) return false;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string_view::npos) return false;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) ++pos;
+  std::string num;
+  while (pos < json.size() && (std::isdigit(static_cast<unsigned char>(json[pos])) ||
+         json[pos] == '-' || json[pos] == '+' || json[pos] == '.' || json[pos] == 'e' || json[pos] == 'E')) {
+    num.push_back(json[pos++]);
+  }
+  if (num.empty()) return false;
+  out = std::stod(num);
+  return true;
+}
+
+inline std::string normalize_key(std::string name, bool& is_a, bool& is_b) {
+  is_a = false;
+  is_b = false;
+  auto strip_suffix = [&](std::string_view suf, bool a) {
+    if (name.size() > suf.size() && name.compare(name.size() - suf.size(), suf.size(), suf) == 0) {
+      name.resize(name.size() - suf.size());
+      if (a) is_a = true; else is_b = true;
+      return true;
+    }
+    return false;
+  };
+  if (!strip_suffix(".lora_A.weight", true) &&
+      !strip_suffix(".lora_A.default.weight", true) &&
+      !strip_suffix(".lora_B.weight", false) &&
+      !strip_suffix(".lora_B.default.weight", false)) {
+    return {};
+  }
+  for (std::string_view pfx : {"base_model.model.", "model."}) {
+    if (name.rfind(pfx, 0) == 0) name.erase(0, pfx.size());
+  }
+  return name;
+}
+
+struct TensorMeta {
+  std::string dtype;
+  std::vector<uint64_t> shape;
+  uint64_t begin = 0, end = 0;
+};
+
+inline void skip_ws(std::string_view s, size_t& i) {
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+}
+
+inline std::string parse_json_str(std::string_view s, size_t& i) {
+  skip_ws(s, i);
+  if (i >= s.size() || s[i] != '"') throw std::runtime_error("expected '\"' in safetensors header");
+  ++i;
+  std::string out;
+  while (i < s.size() && s[i] != '"') {
+    if (s[i] == '\\' && i + 1 < s.size()) { ++i; out.push_back(s[i++]); }
+    else out.push_back(s[i++]);
+  }
+  if (i >= s.size()) throw std::runtime_error("unterminated string in safetensors header");
+  ++i;
+  return out;
+}
+
+inline uint64_t parse_json_u64(std::string_view s, size_t& i) {
+  skip_ws(s, i);
+  size_t start = i;
+  while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+  if (i == start) throw std::runtime_error("expected integer in safetensors header");
+  return std::stoull(std::string(s.substr(start, i - start)));
+}
+
+inline void skip_json_val(std::string_view s, size_t& i) {
+  skip_ws(s, i);
+  if (i >= s.size()) return;
+  if (s[i] == '"') { (void)parse_json_str(s, i); return; }
+  if (s[i] == '{' || s[i] == '[') {
+    int depth = 1;
+    ++i;
+    while (i < s.size() && depth > 0) {
+      if (s[i] == '"') { (void)parse_json_str(s, i); continue; }
+      if (s[i] == '{' || s[i] == '[') ++depth;
+      else if (s[i] == '}' || s[i] == ']') --depth;
+      ++i;
+    }
+    return;
+  }
+  while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;
+}
+
+inline std::unordered_map<std::string, TensorMeta> parse_safetensors_header(std::string_view hdr) {
+  std::unordered_map<std::string, TensorMeta> out;
+  size_t i = 0;
+  skip_ws(hdr, i);
+  if (i >= hdr.size() || hdr[i] != '{') throw std::runtime_error("invalid safetensors header");
+  ++i;
+  while (true) {
+    skip_ws(hdr, i);
+    if (i < hdr.size() && hdr[i] == '}') break;
+    std::string key = parse_json_str(hdr, i);
+    skip_ws(hdr, i);
+    if (i >= hdr.size() || hdr[i] != ':') throw std::runtime_error("expected ':' in safetensors header");
+    ++i;
+    if (key == "__metadata__") {
+      skip_json_val(hdr, i);
+    } else {
+      skip_ws(hdr, i);
+      if (i >= hdr.size() || hdr[i] != '{') throw std::runtime_error("expected tensor object");
+      ++i;
+      TensorMeta tm;
+      while (true) {
+        skip_ws(hdr, i);
+        if (i < hdr.size() && hdr[i] == '}') { ++i; break; }
+        std::string fk = parse_json_str(hdr, i);
+        skip_ws(hdr, i);
+        if (i >= hdr.size() || hdr[i] != ':') throw std::runtime_error("expected ':' in tensor object");
+        ++i;
+        if (fk == "dtype") {
+          tm.dtype = parse_json_str(hdr, i);
+        } else if (fk == "shape") {
+          skip_ws(hdr, i);
+          if (i >= hdr.size() || hdr[i] != '[') throw std::runtime_error("expected '[' for shape");
+          ++i;
+          while (true) {
+            skip_ws(hdr, i);
+            if (i < hdr.size() && hdr[i] == ']') { ++i; break; }
+            tm.shape.push_back(parse_json_u64(hdr, i));
+            skip_ws(hdr, i);
+            if (i < hdr.size() && hdr[i] == ',') ++i;
+          }
+        } else if (fk == "data_offsets") {
+          skip_ws(hdr, i);
+          if (i >= hdr.size() || hdr[i] != '[') throw std::runtime_error("expected '[' for data_offsets");
+          ++i;
+          tm.begin = parse_json_u64(hdr, i);
+          skip_ws(hdr, i);
+          if (i >= hdr.size() || hdr[i] != ',') throw std::runtime_error("expected ',' in data_offsets");
+          ++i;
+          tm.end = parse_json_u64(hdr, i);
+          skip_ws(hdr, i);
+          if (i >= hdr.size() || hdr[i] != ']') throw std::runtime_error("expected ']' in data_offsets");
+          ++i;
+        } else {
+          skip_json_val(hdr, i);
+        }
+        skip_ws(hdr, i);
+        if (i < hdr.size() && hdr[i] == ',') ++i;
+      }
+      out.emplace(std::move(key), std::move(tm));
+    }
+    skip_ws(hdr, i);
+    if (i < hdr.size() && hdr[i] == ',') ++i;
+  }
+  return out;
+}
+
+inline std::vector<float> decode_tensor_f32(const char* base, size_t payload_len, const TensorMeta& tm) {
+  if (tm.shape.size() != 2) throw std::runtime_error("LoRA tensor must be 2D");
+  size_t count = size_t(tm.shape[0]) * size_t(tm.shape[1]);
+  size_t elem_bytes = tm.dtype == "F32" ? 4 : (tm.dtype == "F16" || tm.dtype == "BF16") ? 2 : 0;
+  if (!elem_bytes) throw std::runtime_error("unsupported LoRA dtype: " + tm.dtype);
+  if (tm.end < tm.begin || tm.end > payload_len || tm.end - tm.begin != count * elem_bytes)
+    throw std::runtime_error("LoRA tensor byte range mismatch");
+  std::vector<float> out(count);
+  const char* src = base + tm.begin;
+  if (tm.dtype == "F32") {
+    std::memcpy(out.data(), src, count * 4);
+  } else if (tm.dtype == "BF16") {
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t u; std::memcpy(&u, src + i * 2, 2);
+      out[i] = bf16_to_f32(u);
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t u; std::memcpy(&u, src + i * 2, 2);
+      out[i] = fp16_to_f32(u);
+    }
+  }
+  return out;
+}
+
+inline AdapterHost load_adapter(const std::string& path_str, float scale_override = 1.0f) {
+  namespace fs = std::filesystem;
+  fs::path p(path_str);
+  fs::path st_path = fs::is_directory(p) ? (p / "adapter_model.safetensors") : p;
+  fs::path cfg_path = fs::is_directory(p) ? (p / "adapter_config.json") : (p.parent_path() / "adapter_config.json");
+
+  double cfg_r = 0, cfg_alpha = 0;
+  if (fs::exists(cfg_path)) {
+    std::string cfg = read_file_bytes(cfg_path);
+    extract_json_number(cfg, "r", cfg_r);
+    extract_json_number(cfg, "lora_alpha", cfg_alpha);
+  }
+
+  std::string raw = read_file_bytes(st_path);
+  if (raw.size() < 8) throw std::runtime_error("safetensors file too small");
+  uint64_t hdr_len = 0;
+  std::memcpy(&hdr_len, raw.data(), 8);
+  if (8 + hdr_len > raw.size()) throw std::runtime_error("safetensors header truncated");
+  auto metas = parse_safetensors_header(std::string_view(raw.data() + 8, hdr_len));
+  const char* payload = raw.data() + 8 + hdr_len;
+  size_t payload_len = raw.size() - 8 - hdr_len;
+
+  struct Pending {
+    const TensorMeta* a = nullptr;
+    const TensorMeta* b = nullptr;
+  };
+  std::unordered_map<std::string, Pending> pend;
+  for (const auto& [k, tm] : metas) {
+    bool is_a = false, is_b = false;
+    std::string base = normalize_key(k, is_a, is_b);
+    if (base.empty()) continue;
+    if (is_a) pend[base].a = &tm;
+    if (is_b) pend[base].b = &tm;
+  }
+
+  AdapterHost res;
+  res.scale_factor = scale_override;
+  for (const auto& [name, pb] : pend) {
+    if (!pb.a || !pb.b) throw std::runtime_error("incomplete LoRA A/B pair for " + name);
+    if (pb.a->shape.size() != 2 || pb.b->shape.size() != 2)
+      throw std::runtime_error("LoRA tensor must be 2D for " + name);
+    uint64_t r = pb.a->shape[0];
+    uint64_t k = pb.a->shape[1];
+    uint64_t n = pb.b->shape[0];
+    if (pb.b->shape[1] != r || r == 0)
+      throw std::runtime_error("LoRA rank mismatch for " + name);
+    float alpha = (cfg_alpha > 0 && cfg_r > 0) ? float(cfg_alpha / cfg_r) : 1.0f;
+    float s = alpha * scale_override;
+    PairHost ph;
+    ph.n = uint32_t(n);
+    ph.k = uint32_t(k);
+    ph.r = uint32_t(r);
+    ph.A = decode_tensor_f32(payload, payload_len, *pb.a);
+    ph.B = decode_tensor_f32(payload, payload_len, *pb.b);
+    for (float& v : ph.B) v *= s;
+    res.max_r = std::max(res.max_r, ph.r);
+    res.total_bytes += (ph.A.size() + ph.B.size()) * sizeof(float);
+    res.pairs.emplace(name, std::move(ph));
+  }
+  return res;
+}
+
+} // namespace nemochonk::lora
