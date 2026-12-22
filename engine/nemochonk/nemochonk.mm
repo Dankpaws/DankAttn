@@ -1,10 +1,28 @@
 #include "config.h"
 #include "lora.h"
 #include <optional>
+#include <span>
 #include <cmath>
 #include <unordered_set>
 
 namespace nemochonk {
+// Tekken delimiters take effect after their own target row.
+static bool think_after(bool in_think, uint32_t token) {
+  return token == 34 ? true : token == 35 ? false : in_think;
+}
+
+static bool think_prefix(std::span<const uint32_t> ids) {
+  bool in_think = false;
+  for (auto token : ids) in_think = think_after(in_think, token);
+  return in_think;
+}
+
+static size_t think_chunk(std::span<const uint32_t> ids) {
+  for (size_t i = 0; i < ids.size(); ++i)
+    if (ids[i] == 34 || ids[i] == 35) return i + 1;
+  return ids.size();
+}
+
 static size_t paged_checkpoint_slots(bool resume, int requested, uint64_t available, size_t bytes) {
   if (!resume || requested == 0 || available < bytes) return 0;
   // Spend up to one fifth of free memory, retaining one slot when it fits.
@@ -339,8 +357,10 @@ struct Model::Impl {
   Buffer lora_tmp = nil;
   uint32_t lora_max_r = 0;
   bool lora_decode_only = false;
+  bool lora_think_only = false, lora_think_gate = true;
+  bool in_think = false, saved_in_think = false;
   bool lora_active() const { return !lora_gpu.empty(); }
-  bool lora_enabled_here() const { return lora_active() && (!lora_decode_only || M <= MAXM); }
+  bool lora_enabled_here() const { return lora_active() && lora_think_gate && (!lora_decode_only || M <= MAXM); }
   std::vector<Buffer> files;
   const Weight* draft_head = nullptr;
   Buffer shortlist_ids = nil;
@@ -655,6 +675,7 @@ struct Model::Impl {
                  bool cache_only=false, const string& route={}, uint32_t kv_base=0);
   void attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, Buffer mx, const string& route,
                        const NcDsaLanesArgs& da, bool any_select, uint32_t max_keys);
+  void forward_chunk(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next, bool folded);
   void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil, uint32_t next=VOCAB);
   void forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Buffer greedy=nil);
   void forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, Rows widths, Buffer greedy=nil);
@@ -1387,6 +1408,46 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
 }
 
 void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next) {
+  const bool folded = want_logits && ids.size() > MAXM;
+  if (!lora_think_only || think_chunk(ids) == ids.size())
+    return forward_chunk(ids, want_logits, pf, greedy, next, folded);
+
+  // Each forward reuses row zero. Keep all verify rows for sampling and
+  // shifted MTP catch-up, but only the final output of a folded prefill.
+  const bool keep_rows = ids.size() <= MAXM && next == VOCAB;
+  std::vector<float> hidden, logits;
+  Tokens winners;
+  if (keep_rows) {
+    hidden.resize(ids.size() * D);
+    if (want_logits) logits.resize(ids.size() * VOCAB);
+    if (greedy) winners.resize(ids.size());
+  }
+  for (size_t i = 0; i < ids.size();) {
+    const size_t n = think_chunk(ids.subspan(i));
+    const bool last = i + n == ids.size();
+    const uint32_t label = !last && next != VOCAB ? ids[i+n] : next;
+    forward_chunk(ids.subspan(i, n), want_logits && (!folded || last), pf,
+                  folded && !last ? nil : greedy, label, folded && last);
+    if (keep_rows) {
+      memcpy(hidden.data()+i*D, tmp("hidden").contents, n*D*sizeof(float));
+      if (want_logits) memcpy(logits.data()+i*VOCAB, m.logits.contents, n*VOCAB*sizeof(float));
+      if (greedy) memcpy(winners.data()+i, greedy.contents, n*sizeof(uint32_t));
+    }
+    i += n;
+  }
+  if (keep_rows) {
+    memcpy(tmp("hidden").contents, hidden.data(), hidden.size()*sizeof(float));
+    if (want_logits) {
+      memcpy(m.logits.contents, logits.data(), logits.size()*sizeof(float));
+      last_logit_row = uint32_t(ids.size()-1);
+    }
+    if (greedy) memcpy(greedy.contents, winners.data(), winners.size()*sizeof(uint32_t));
+  }
+  prefixes = 0;  // A partial commit across dispatches must restore and replay.
+}
+
+void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next, bool folded) {
+  if (lora_think_only) lora_think_gate = in_think;
   uint32_t n=uint32_t(ids.size());
   ensure_lane_pages(active_lane, m.pos + n);
   // Only the first forward after save reads and writes different banks.
@@ -1510,7 +1571,6 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
   read("final.",h);
   if (lora_enabled_here() && lora_gpu.count("final.readout"))
     apply_lora("final.readout", D, D, h, h, false, Joined);
-  const bool folded = want_logits && n > MAXM;
   const uint32_t logit_rows = folded ? 1 : n;
   constexpr size_t row_bytes = D*sizeof(float);
   if (folded) {
@@ -1536,7 +1596,9 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
     run(nc_argmax_logits,grid(NC_LOGIT_PARTS,logit_rows),256,{m.logits,part});
     run(nc_argmax_logits_final,grid(logit_rows),256,{part,greedy});
   }
-  if (next != VOCAB) {
+  // Leave the gate closed for both shifted prefill and standalone drafts.
+  if (lora_think_only) lora_think_gate = false;
+  if (next != VOCAB && (!folded || n > 1)) {
     // A folded final chunk only has labels ids[1..n). The anchor is unknown.
     M = folded ? n-1 : n;
     mtp(Raw{tokens,sizeof(uint32_t),M*sizeof(uint32_t)},h,m.mtp_pos,true);
@@ -1545,9 +1607,11 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
   }
   end();
   // draft_multi and prompt snapshots consume pending hidden rows from row zero.
-  if (folded && next != VOCAB)
+  if (folded && next != VOCAB && n > 1)
     memcpy(h.contents,static_cast<const char*>(h.contents)+(n-1)*row_bytes,row_bytes);
   read_base=write_base;
+  // Advance CPU state with the target cursor. Rollback restores both.
+  if (lora_think_only) in_think = think_after(in_think, ids.back());
   m.pos+=n;
   sync_active_to_lane();
 }
@@ -2285,7 +2349,13 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   total += size_t(cap0_aligned - m.cap) * (na * 660 + (m.has_mtp ? 1156 : 0));
   total += size_t(MAXM) * NC_MAX_PAGES * sizeof(uint32_t);
   const size_t per_lane_gdp = side_banks * (state_bytes + conv_bytes);
-  const uint32_t req_lanes = automatic
+  // A single dispatch gate cannot represent unrelated lanes in a batch.
+  if (const char* flag = std::getenv("DANKATTN_NC_LORA_THINK_ONLY"); flag && std::string_view(flag) == "1") {
+    const char* adapter = std::getenv("DANKATTN_NC_LORA");
+    lora_think_only = adapter && *adapter;
+    lora_think_gate = !lora_think_only;
+  }
+  const uint32_t req_lanes = lora_think_only ? 1u : automatic
       ? (banks >= side_banks ? automatic_lanes(budget, total, per_lane_gdp) : 1u)
       : uint32_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_LANES",nullptr,1),1,int(MAXM)));
   if (req_lanes > 1 && total + per_lane_gdp <= budget) {
@@ -2852,6 +2922,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     impl->read_base = impl->write_base = L.gdp_base;
     impl->prefixes = 0;
     pos = n;
+    if (impl->lora_think_only) impl->in_think = think_prefix(ids.first(pos));
     mtp_pos = best->mtp_pos;
     shortlist_add(ids.first(pos));
     best->last_used = ++clock_tick;
@@ -2881,6 +2952,9 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     impl->read_base=impl->write_base=lane_base;
     impl->prefixes=0;
     pos = uint32_t(p.ids.size());
+#ifdef __OBJC__
+    if (impl->lora_think_only) impl->in_think = think_prefix(ids.first(pos));
+#endif
     mtp_pos = p.mtp_pos;
     if (impl->lanes.size() <= 1) shortlist_reset();
     shortlist_add(ids.first(pos));
@@ -2927,6 +3001,7 @@ void Model::reset() {
   discard_prompt();
   gpu.wait_copies();
   pos=mtp_pos=0;
+  if (impl->lora_think_only) impl->in_think = false;
   auto& s=impl->slot;
   const uint32_t base = impl->lanes.empty() ? 0u : impl->lanes[impl->active_lane].gdp_base;
   impl->read_base=impl->write_base=base;
@@ -2945,6 +3020,9 @@ void Model::reset() {
 void Model::save() {
   // Preserve the current bank. The first step writes the next bank,
   // and subsequent steps can update that bank in place (including vtest).
+#ifdef __OBJC__
+  if (impl->lora_think_only) impl->saved_in_think = impl->in_think;
+#endif
   impl->saved_pos=pos;
   impl->saved_mtp=mtp_pos;
   impl->saved_base=impl->read_base;
@@ -2977,6 +3055,9 @@ bool Model::select_prefix(uint32_t keep) {
   // still ends at the pre-verify position and catches up on the next draft.
   pos=impl->saved_pos+keep;
 #ifdef __OBJC__
+  // Only an unsplit verify has prefix banks. Its sole possible delimiter
+  // is the final row, which a proper prefix necessarily rejects.
+  if (impl->lora_think_only) impl->in_think = impl->saved_in_think;
   impl->sync_active_to_lane();
 #endif
   return true;
@@ -2988,6 +3069,7 @@ void Model::restore() {
   mtp_pos=impl->saved_mtp;
   impl->read_base=impl->write_base=impl->saved_base;
 #ifdef __OBJC__
+  if (impl->lora_think_only) impl->in_think = impl->saved_in_think;
   impl->sync_active_to_lane();
 #endif
 }
@@ -3452,6 +3534,7 @@ uint32_t Model::fork_shared_prefix(uint32_t lane, Rows ids) {
     copy_in(kv.scale, 4);
   }
   pos = n;
+  if (impl->lora_think_only) impl->in_think = think_prefix(ids.first(pos));
   mtp_pos = 0;
   impl->read_base = impl->write_base = L.gdp_base;
   impl->prefixes = 0;
