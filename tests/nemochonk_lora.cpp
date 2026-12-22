@@ -1,0 +1,85 @@
+#include "../engine/nemochonk/lora.h"
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+static uint16_t f32_to_bf16(float f) {
+  uint32_t u; std::memcpy(&u, &f, 4);
+  return uint16_t(u >> 16);
+}
+
+static void write_synthetic_adapter(const std::filesystem::path& dir) {
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream cfg(dir / "adapter_config.json");
+    cfg << R"({"r": 2, "lora_alpha": 4})";
+  }
+  // A: [2, 3] in F32, B: [4, 2] in BF16
+  std::vector<float> A = {1.0f, -0.5f, 2.0f, 0.25f, 1.5f, -1.0f};
+  std::vector<uint16_t> B_bf16;
+  std::vector<float> B = {0.5f, 1.0f, -1.0f, 0.25f, 2.0f, -0.5f, 0.0f, 1.5f};
+  for (float v : B) B_bf16.push_back(f32_to_bf16(v));
+
+  size_t a_bytes = A.size() * 4;
+  size_t b_bytes = B_bf16.size() * 2;
+  std::string hdr =
+      "{\"base_model.model.b05.mqa.wq.lora_A.default.weight\":{"
+      "\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0," + std::to_string(a_bytes) + "]},"
+      "\"base_model.model.b05.mqa.wq.lora_B.default.weight\":{"
+      "\"dtype\":\"BF16\",\"shape\":[4,2],\"data_offsets\":[" + std::to_string(a_bytes) + "," +
+      std::to_string(a_bytes + b_bytes) + "]}}";
+  uint64_t hdr_len = hdr.size();
+  std::ofstream st(dir / "adapter_model.safetensors", std::ios::binary);
+  st.write(reinterpret_cast<const char*>(&hdr_len), 8);
+  st.write(hdr.data(), hdr.size());
+  st.write(reinterpret_cast<const char*>(A.data()), a_bytes);
+  st.write(reinterpret_cast<const char*>(B_bf16.data()), b_bytes);
+}
+
+int main() {
+  auto tmp = std::filesystem::temp_directory_path() / "dankattn_lora_test";
+  std::filesystem::remove_all(tmp);
+  write_synthetic_adapter(tmp);
+
+  auto ad = nemochonk::lora::load_adapter(tmp.string(), 0.5f); // alpha/r = 2.0, * 0.5 = 1.0
+  assert(ad.active());
+  assert(ad.max_r == 2);
+  auto it = ad.pairs.find("b05.mqa.wq");
+  assert(it != ad.pairs.end());
+  const auto& p = it->second;
+  assert(p.n == 4 && p.k == 3 && p.r == 2);
+
+  // Check x @ A^T @ B^T for x = [1, 2, -1]
+  float x[3] = {1.0f, 2.0f, -1.0f};
+  float t[2] = {0, 0};
+  for (uint32_t r = 0; r < p.r; ++r)
+    for (uint32_t k = 0; k < p.k; ++k) t[r] += x[k] * p.A[r * p.k + k];
+  float y[4] = {0, 0, 0, 0};
+  for (uint32_t n = 0; n < p.n; ++n)
+    for (uint32_t r = 0; r < p.r; ++r) y[n] += t[r] * p.B[n * p.r + r];
+  // Expected:
+  // t0 = 1*1 + 2*(-0.5) + (-1)*2 = -2.0
+  // t1 = 1*0.25 + 2*1.5 + (-1)*(-1) = 4.25
+  // y0 = -2*0.5 + 4.25*1 = 3.25
+  // y1 = -2*(-1) + 4.25*0.25 = 3.0625
+  // y2 = -2*2 + 4.25*(-0.5) = -6.125
+  // y3 = -2*0 + 4.25*1.5 = 6.375
+  const float exp[4] = {3.25f, 3.0625f, -6.125f, 6.375f};
+  for (int i = 0; i < 4; ++i) {
+    assert(std::fabs(y[i] - exp[i]) < 1e-5f);
+  }
+
+  // Check scale=2.0 doubles B
+  auto ad2 = nemochonk::lora::load_adapter(tmp.string(), 1.0f);
+  assert(std::fabs(ad2.pairs.at("b05.mqa.wq").B[0] - 1.0f) < 1e-5f);
+
+  std::filesystem::remove_all(tmp);
+  std::puts("nemochonk_lora PASS");
+  return 0;
+}

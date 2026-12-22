@@ -221,6 +221,10 @@ static inline NcUint nc_gdp_prefix_slot(NcUint dst, NcUint stride, NcUint keep) 
   return slot < end ? slot : slot - end;
 }
 
+struct NcLoraArgs {
+  NcUint N, K, M, R;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(NcBf16Args) == 16);
 static_assert(sizeof(NcMxArgs) == 12);
@@ -232,5 +236,6 @@ static_assert(sizeof(NcGdpConvArgs) == 24);
 static_assert(sizeof(NcGdpNormArgs) == 12);
 static_assert(sizeof(NcLaneGdp) == 32);
 static_assert(sizeof(NcGdpLanesArgs) == 16 + NC_GDP_MAXM * 32);
+static_assert(sizeof(NcLoraArgs) == 16);
 #endif
 #endif

@@ -15,6 +15,25 @@ namespace nemochonk {
 #include "../engine/nemochonk/spec.inc"
 }
 
+static void test_think_chunks() {
+  using namespace nemochonk;
+  constexpr uint32_t tokens[] = {7, 34, 8, 34, 35, 35, 34, 9};
+  constexpr bool gates[] = {false, false, true, true, true, false, false, true};
+  const std::span<const uint32_t> ids(tokens);
+  // Resume at every possible prefix, including immediately after a delimiter.
+  for (size_t start = 0; start <= ids.size(); ++start) {
+    bool state = think_prefix(ids.first(start));
+    for (size_t i = start; i < ids.size();) {
+      const auto n = think_chunk(ids.subspan(i));
+      assert(n && n <= ids.size() - i);
+      for (size_t j = i; j < i+n; ++j) assert(state == gates[j]);
+      i += n;
+      state = think_after(state, ids[i-1]);
+    }
+    assert(state);
+  }
+}
+
 static void test_paged_checkpoint_slots() {
   using nemochonk::paged_checkpoint_slots;
   for (auto available : {0, 99, 100, 499, 500, 100000}) {
@@ -133,6 +152,7 @@ static void test_q4a_metadata() {
 using nemochonk::gdp_wave_plan;
 
 int main() {
+  test_think_chunks();
   test_paged_checkpoint_slots();
   test_mmpg_mode();
   test_queue();
