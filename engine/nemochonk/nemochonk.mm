@@ -176,14 +176,17 @@ struct Model::Impl {
   struct CacheStats {
     uint64_t exact = 0, partial = 0, miss = 0, no_logits = 0, stale = 0,
              draft = 0, mount_failed = 0, replaced = 0, invalidated = 0,
-             pinned = 0;
+             pinned = 0, resumes = 0, absent = 0, matched_tokens = 0,
+             reused_tokens = 0;
   } stats;
   void report_cache() const {
     const auto& s = stats;
     fprintf(stderr, "nc_cache exact=%llu partial=%llu miss=%llu no_logits=%llu stale=%llu "
-            "draft=%llu mount_failed=%llu replaced=%llu invalidated=%llu pinned=%llu\n",
+            "draft=%llu mount_failed=%llu replaced=%llu invalidated=%llu pinned=%llu "
+            "resumes=%llu absent=%llu matched_tokens=%llu reused_tokens=%llu\n",
             s.exact, s.partial, s.miss, s.no_logits, s.stale, s.draft, s.mount_failed,
-            s.replaced, s.invalidated, s.pinned);
+            s.replaced, s.invalidated, s.pinned, s.resumes, s.absent,
+            s.matched_tokens, s.reused_tokens);
   }
   double gd_inflation = 0;
   bool ckpt_lru = [] {
@@ -419,10 +422,10 @@ struct Model::Impl {
   X(mtp_chain) X(mtp_attn_norm) X(mtp_concat_norm_mxfp8) X(mtp_ffn_norm) X(mtp_out_norm) X(mtp_short_norm) \
   X(mxfp4_moe_mm) X(mxfp4_moe_mm_relu_frag) X(mxfp4_moe_single) X(mxfp4_moe_single_relu_frag) \
   X(mxfp4_moe_single_pipe) X(mxfp4_moe_single_relu_frag_pipe) \
-  X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_thirteen) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
+  X(mxfp8_mm) X(mxfp8_mm_five) X(mxfp8_mm_six) X(mxfp8_mm_eight) X(mxfp8_mm_thirteen) X(mxfp8_mm_rows8) X(mxfp8_mm_m1) X(mxfp8_quant_act) X(mxfp8_quant_act_pf) X(raw_gdp_pf) X(raw_pf) \
   X(w8_batch_gather) X(w8_batch_head) X(w8_batch_final) \
   X(w8_pair_2) X(w8_pair_3) X(w8_pair_4) X(w8_pair_6) X(w8_pair_8) \
-  X(w8_mm) X(w8_mm_1row) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_thirteen) X(w8_prefill) X(w8_pf_quant) X(w8_pf_i8) X(mx_pf_quant) X(pf_i8_float) X(pf_i8_relu) X(q4a_mm_pair) X(q4a_mm_1row) X(q4a_verify) \
+  X(w8_mm) X(w8_mm_1row) X(w8_verify) X(w8_verify_five) X(w8_verify_six) X(w8_verify_eight) X(w8_verify_rows8) X(w8_verify_thirteen) X(w8_prefill) X(w8_pf_quant) X(w8_pf_i8) X(mx_pf_quant) X(pf_i8_float) X(pf_i8_relu) X(q4a_mm_pair) X(q4a_mm_1row) X(q4a_verify) \
   X(relu2_mxfp8_frag) X(relu2_mxfp8_frag_pf) X(wide_read_rmsnorm) X(wide_read_rmsnorm_frag) \
   X(wide_read_rmsnorm_mxfp8) X(wide_write_read_moe) X(wide_write_read_moe_pf) X(wide_write_read_rmsnorm) X(wide_write_read_rmsnorm_frag) \
   X(wide_write_read_rmsnorm_mxfp8) \
@@ -676,7 +679,7 @@ struct Model::Impl {
   void attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, Buffer mx, const string& route,
                        const NcDsaLanesArgs& da, bool any_select, uint32_t max_keys);
   void forward_chunk(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next, bool folded);
-  void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil, uint32_t next=VOCAB);
+  void forward(Rows ids, bool want_logits, bool pf, Buffer greedy=nil, uint32_t next=VOCAB, bool fold=false);
   void forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Buffer greedy=nil);
   void forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pairs, Rows widths, Buffer greedy=nil);
   void mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only=false);
@@ -764,6 +767,11 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   // Thirteen rows use an eight-row tile and a five-row tail, avoiding
   // four scans of each projection while keeping the other grids intact.
   const uint32_t tile = (M == 13 || M % 8 == 0) ? 8 : M % 6 == 0 ? 6 : M % 5 == 0 ? 5 : 4;
+  // The 14-row verify width otherwise falls back to four-row tiles and four
+  // weight scans. An eight-slot grid cuts that to two scans; other widths
+  // measured neutral or slower on the Studio, so keep the existing tiles.
+  const uint32_t rows8_tiles = (M + 7) / 8;
+  const bool use_rows8 = M == 14;
   if (bits == pack::W8) {
     if (packed != (M > MAXM) || (packed ? n%64 : M != 1 && n%4) || k%128 || w.scales.bytes != elems/32)
       mtl::die("invalid W8 GDP layout");
@@ -792,10 +800,11 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     }
     const bool use_1row = M == 1 && w8_1row_sm && n <= 3072;
     const auto kernel = packed ? nc_w8_prefill : M == 1 ? (use_1row ? nc_w8_mm_1row : nc_w8_mm) :
+                        use_rows8 ? nc_w8_verify_rows8 :
                         M == 13 ? nc_w8_verify_thirteen : tile == 8 ? nc_w8_verify_eight : tile == 6 ? nc_w8_verify_six :
                         tile == 5 ? nc_w8_verify_five : nc_w8_verify;
     const auto groups = packed ? grid(n/(w8_pf_opt ? 32 : 64),(M+127)/128) : M == 1 ? grid(use_1row ? (n+3)/4 : (n+7)/8) :
-                        grid(n/4,(M+tile-1)/tile);
+                        grid(n/4, use_rows8 ? rows8_tiles : (M+tile-1)/tile);
     if (packed && pprof_detail && rec.prof) {
       op_label_override = (n == QKV) ? "nc_w8_pf_wqkv" :
                           (n == O_GATE) ? "nc_w8_pf_wogate" :
@@ -853,9 +862,9 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     if (M == 1)
       run(nc_mxfp8_mm_m1,grid(mx_lut_pipe ? n/16 : n/8),mx_lut_pipe ? 128 : 64,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     else {
-      const auto kernel = M == 13 ? nc_mxfp8_mm_thirteen : tile == 8 ? nc_mxfp8_mm_eight : tile == 6 ? nc_mxfp8_mm_six :
+      const auto kernel = M == 13 ? nc_mxfp8_mm_thirteen : use_rows8 ? nc_mxfp8_mm_rows8 : tile == 8 ? nc_mxfp8_mm_eight : tile == 6 ? nc_mxfp8_mm_six :
                           tile == 5 ? nc_mxfp8_mm_five : nc_mxfp8_mm;
-      run(kernel,grid(n/16,(M+tile-1)/tile),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
+      run(kernel,grid(n/16, use_rows8 ? rows8_tiles : (M+tile-1)/tile),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     }
     if (lora_active()) apply_lora(name, n, k, raw_lora_x, y, false, order);
     return;
@@ -1407,8 +1416,8 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
   if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
-void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next) {
-  const bool folded = want_logits && ids.size() > MAXM;
+void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next, bool fold) {
+  const bool folded = (want_logits || fold) && ids.size() > MAXM;
   if (!lora_think_only || think_chunk(ids) == ids.size())
     return forward_chunk(ids, want_logits, pf, greedy, next, folded);
 
@@ -1573,7 +1582,7 @@ void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer gree
     apply_lora("final.readout", D, D, h, h, false, Joined);
   const uint32_t logit_rows = folded ? 1 : n;
   constexpr size_t row_bytes = D*sizeof(float);
-  if (folded) {
+  if (folded && want_logits) {
     // Match the M=1 decode kernels without packing or projecting earlier rows.
     Raw last{h,(n-1)*row_bytes,row_bytes};
     auto& w=weight("output.weight",size_t(VOCAB)*D,lmhead_bits);
@@ -1585,11 +1594,11 @@ void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer gree
     } else {
       run(nc_bf16_mm,grid(VOCAB/4),128,{last,w.data,m.logits},args,3);
     }
-  } else if (want_logits) {
+  } else if (!folded && want_logits) {
     mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
   }
   if (want_logits) last_logit_row = logit_rows-1;
-  if (greedy) {
+  if (want_logits && greedy) {
     static_assert(VOCAB == NC_LOGIT_PARTS*1024 && NC_LOGIT_PARTS == 256);
     static_assert(MAXM*NC_LOGIT_PARTS <= NC_LM_PARTS);
     auto part=tmp("argmax_part",NC_LM_PARTS*sizeof(NcPair));
@@ -2882,16 +2891,23 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     auto* best = impl->radix_match(ids, speculative);
     // Count reasons only at actual mount attempts, never during scheduler probes.
     // A reason can accompany a partial hit if a longer boundary was unusable.
-    if (impl->trace_cache && (!best || best->ids.size() < ids.size())) {
-      bool stale = false, draft = false, no_logits = false;
+    if (impl->trace_cache) {
+      ++impl->stats.resumes;
+      bool stale = false, draft = false, no_logits = false, any = false;
+      size_t matched = 0;
       for (const auto& c : impl->ckpts) {
         const auto n = c.ids.size();
-        if (!n || n > ids.size() || (best && n <= best->ids.size()) ||
+        if (!n || n > ids.size() ||
             !std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
+        any = true;
+        matched = std::max(matched, n);
+        if (best && n <= best->ids.size()) continue;
         if (!impl->ckpt_valid(c)) stale = true;
         else if (n == ids.size() && !c.has_logits) no_logits = true;
         else if (c.speculative && has_mtp && c.mtp_pos + c.pending != n) draft = true;
       }
+      impl->stats.matched_tokens += matched;
+      if (!any) ++impl->stats.absent;
       impl->stats.stale += stale;
       impl->stats.draft += draft;
       impl->stats.no_logits += no_logits;
@@ -2916,6 +2932,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     if (impl->trace_cache) {
       if (n == ids.size()) ++impl->stats.exact;
       else ++impl->stats.partial;
+      impl->stats.reused_tokens += n;
       impl->report_cache();
     }
     impl->copy_prompt(*best, true, n == ids.size());
@@ -3544,13 +3561,13 @@ uint32_t Model::fork_shared_prefix(uint32_t lane, Rows ids) {
 
 // Like step_prefill_with_mtp, but the last label is already inside ids.
 // Requesting logits tells forward to exclude the staged lookahead from MTP.
-Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy) {
+Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy, bool want_logits) {
   validate(ids,m.cap-m.pos,PFM);
   if (ids.size()<=MAXM || !m.has_mtp || m.mtp_pos!=m.pos) mtl::die("invalid MTP tail");
   @autoreleasepool {
-    Buffer tokens=greedy ? m.impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t)) : nil;
-    m.impl->forward(ids,true,true,tokens,ids.back());
-    if (!greedy) return {};
+    Buffer tokens=(greedy && want_logits) ? m.impl->tmp("greedy_tokens",MAXM*sizeof(uint32_t)) : nil;
+    m.impl->forward(ids,want_logits,true,tokens,ids.back(),true);
+    if (!greedy || !want_logits) return {};
     return Rows((const uint32_t*)tokens.contents,1);
   }
 }

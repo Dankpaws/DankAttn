@@ -531,8 +531,13 @@ static int lane_check(Model& m) {
   int rc = 0;
   rc |= run_case("short-2", {16, 24}, 4);
   if (L >= 4) rc |= run_case("short-4", {8, 17, 33, 64}, 4);
+  if (L >= 7) rc |= run_case("short-7", std::vector<uint32_t>(7, 32), 2);
   if (L >= 8) rc |= run_case("short-8", {8, 12, 16, 20, 24, 28, 32, 40}, 3);
+  if (L >= 9) rc |= run_case("short-9", std::vector<uint32_t>(9, 32), 2);
+  if (L >= 11) rc |= run_case("short-11", std::vector<uint32_t>(11, 32), 2);
   if (L >= 13) rc |= run_case("short-13", std::vector<uint32_t>(13, 32), 3);
+  if (L >= 14) rc |= run_case("short-14", std::vector<uint32_t>(14, 32), 2);
+  if (L >= 15) rc |= run_case("short-15", std::vector<uint32_t>(15, 32), 2);
   if (m.lane_capacity(0) >= 2100 && m.lane_capacity(1) >= 2100)
     rc |= run_case("mixed-sparse", {2052, 64}, 3);
   if (L >= 4 && m.lane_capacity(1) >= 2100)

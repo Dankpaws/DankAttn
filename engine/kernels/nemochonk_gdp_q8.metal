@@ -244,6 +244,34 @@ kernel void nc_w8_verify_eight(device const float4* x [[buffer(0)]],
   nc_w8_tile<8>(x, w, scales, y, a, tg.y * 8, tg.x * 4 + sg, lane);
 }
 
+// Eight-row grids: each group covers up to eight rows with a compile-time
+// tile for the exact remaining row count. Currently selected for M=14.
+static inline void nc_w8_rows8(device const float4* x, device const char4* w,
+                               device const half* scales, device float* y,
+                               constant NcBf16Args& a, uint m, uint n, ushort lane) {
+  switch (a.M - m) {
+    case 1: nc_w8_tile<1>(x, w, scales, y, a, m, n, lane); break;
+    case 2: nc_w8_tile<2>(x, w, scales, y, a, m, n, lane); break;
+    case 3: nc_w8_tile<3>(x, w, scales, y, a, m, n, lane); break;
+    case 4: nc_w8_tile<4>(x, w, scales, y, a, m, n, lane); break;
+    case 5: nc_w8_tile<5>(x, w, scales, y, a, m, n, lane); break;
+    case 6: nc_w8_tile<6>(x, w, scales, y, a, m, n, lane); break;
+    case 7: nc_w8_tile<7>(x, w, scales, y, a, m, n, lane); break;
+    default: nc_w8_tile<8>(x, w, scales, y, a, m, n, lane); break;
+  }
+}
+
+kernel void nc_w8_verify_rows8(device const float4* x [[buffer(0)]],
+                               device const char4* w [[buffer(1)]],
+                               device const half* scales [[buffer(2)]],
+                               device float* y [[buffer(3)]],
+                               constant NcBf16Args& a [[buffer(4)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+  nc_w8_rows8(x, w, scales, y, a, tg.y * 8, tg.x * 4 + sg, lane);
+}
+
 kernel void nc_w8_verify_thirteen(device const float4* x [[buffer(0)]],
                               device const char4* w [[buffer(1)]],
                               device const half* scales [[buffer(2)]],

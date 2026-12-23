@@ -181,6 +181,36 @@ kernel void nc_mxfp8_mm_thirteen(device const bfloat4* x [[buffer(0)]],
   if (tg.y == 0) nc_mx_tile_lut<8>(x, w, scales, y, a, 0, tg.x * 4 + sg, lane, lut);
   else nc_mx_tile_lut<5>(x, w, scales, y, a, 8, tg.x * 4 + sg, lane, lut);
 }
+
+static inline void nc_mx_rows8_lut(device const bfloat4* x, device const uint4* w,
+                                   device const uchar* scales, device float* y,
+                                   constant NcMxArgs& a, uint m, uint group, ushort lane,
+                                   threadgroup const half* lut) {
+  switch (a.M - m) {
+    case 1: nc_mx_tile_lut<1>(x, w, scales, y, a, m, group, lane, lut); break;
+    case 2: nc_mx_tile_lut<2>(x, w, scales, y, a, m, group, lane, lut); break;
+    case 3: nc_mx_tile_lut<3>(x, w, scales, y, a, m, group, lane, lut); break;
+    case 4: nc_mx_tile_lut<4>(x, w, scales, y, a, m, group, lane, lut); break;
+    case 5: nc_mx_tile_lut<5>(x, w, scales, y, a, m, group, lane, lut); break;
+    case 6: nc_mx_tile_lut<6>(x, w, scales, y, a, m, group, lane, lut); break;
+    case 7: nc_mx_tile_lut<7>(x, w, scales, y, a, m, group, lane, lut); break;
+    default: nc_mx_tile_lut<8>(x, w, scales, y, a, m, group, lane, lut); break;
+  }
+}
+
+kernel void nc_mxfp8_mm_rows8(device const bfloat4* x [[buffer(0)]],
+                              device const uint4* w [[buffer(1)]],
+                              device const uchar* scales [[buffer(2)]],
+                              device float* y [[buffer(3)]],
+                              constant NcMxArgs& a [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]],
+                              ushort tid [[thread_index_in_threadgroup]]) {
+  threadgroup half lut[256];
+  nc_mx_fill_lut128(lut, tid);
+  nc_mx_rows8_lut(x, w, scales, y, a, tg.y * 8, tg.x * 4 + sg, lane, lut);
+}
 #else
 // One SIMD group owns n + {0,8,16,24}. Each quartet of threads reads
 // one K step, in two adjacent-lane pairs (64 bytes per pair). The four
@@ -301,6 +331,32 @@ kernel void nc_mxfp8_mm_thirteen(device const bfloat4* x [[buffer(0)]],
                         ushort lane [[thread_index_in_simdgroup]]) {
   if (tg.y == 0) nc_mx_tile<8>(x, w, scales, y, a, 0, tg.x * 4 + sg, lane);
   else nc_mx_tile<5>(x, w, scales, y, a, 8, tg.x * 4 + sg, lane);
+}
+
+static inline void nc_mx_rows8(device const bfloat4* x, device const uint4* w,
+                               device const uchar* scales, device float* y,
+                               constant NcMxArgs& a, uint m, uint group, ushort lane) {
+  switch (a.M - m) {
+    case 1: nc_mx_tile<1>(x, w, scales, y, a, m, group, lane); break;
+    case 2: nc_mx_tile<2>(x, w, scales, y, a, m, group, lane); break;
+    case 3: nc_mx_tile<3>(x, w, scales, y, a, m, group, lane); break;
+    case 4: nc_mx_tile<4>(x, w, scales, y, a, m, group, lane); break;
+    case 5: nc_mx_tile<5>(x, w, scales, y, a, m, group, lane); break;
+    case 6: nc_mx_tile<6>(x, w, scales, y, a, m, group, lane); break;
+    case 7: nc_mx_tile<7>(x, w, scales, y, a, m, group, lane); break;
+    default: nc_mx_tile<8>(x, w, scales, y, a, m, group, lane); break;
+  }
+}
+
+kernel void nc_mxfp8_mm_rows8(device const bfloat4* x [[buffer(0)]],
+                              device const uint4* w [[buffer(1)]],
+                              device const uchar* scales [[buffer(2)]],
+                              device float* y [[buffer(3)]],
+                              constant NcMxArgs& a [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              ushort sg [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+  nc_mx_rows8(x, w, scales, y, a, tg.y * 8, tg.x * 4 + sg, lane);
 }
 
 #endif

@@ -147,6 +147,15 @@ try:
         pair = group([root + [1011] + base["raw_code"], root + [1022] + base["raw_code"]], [32, 32], True)
         assert max(j["reused"] for j in pair) == len(root)
         assert all(j["rounds"] for j in pair)
+        # Sequential forks below 16K still retain one late boundary.
+        short_root = tok.encode(" garden" * 12288).ids
+        assert len(short_root) == 12288
+        short_left = short_root + [1011] + base["raw_code"]
+        short_right = short_root + [1022] + base["raw_code"]
+        group([short_left], [8], True)
+        short_fork = group([short_right], [16], True)[0]
+        assert short_fork["reused"] == len(short_root), (short_fork["reused"], len(short_root))
+        assert short_fork["rounds"]
         # All three mount the same warm ancestor before the first finishes
         # the common extension. The final twin should also mount exact logits.
         warm = tok.encode(" meadow" * 2049).ids
