@@ -1269,7 +1269,8 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
       if (keys > INDEX_TOPK) {
         // A short final slab of a prefill must use the same MPP reduction.
         if (M <= MAXM)
-          run(nc_idx_scores_small,grid((keys+7)/8),256,args,ia,8);
+          run(nc_idx_scores_small,grid((keys + (count == 1 ? 127u : 31u)) /
+                                       (count == 1 ? 128u : 32u)),256,args,ia,8);
         else {
           static_assert(NC_IDX_SG == 4 && NC_IDX_BQ == 16 && NC_IDX_BK == 32);
           run(nc_idx_scores,grid((keys+NC_IDX_TILE_K-1)/NC_IDX_TILE_K,(count+NC_IDX_BQ-1)/NC_IDX_BQ),

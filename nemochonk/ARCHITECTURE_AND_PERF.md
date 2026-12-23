@@ -119,7 +119,9 @@ checkpoints from 32 to 20; it stays opt-in for that reason.
 
 Fourteen-row verification uses an eight-slot W8/MXFP8 grid (8 + 6 rows),
 cutting four weight scans to two. Other awkward widths measured neutral or
-slower on the Studio and keep their existing tiles.
+slower on the Studio and keep their existing tiles. Single-row sparse index
+scoring scans sixteen aligned keys per warp with the four head queries and
+weights resident; multi-row verification keeps four keys per warp.
 
 The exactness comparison assumes the same weights and arithmetic.
 `DANKATTN_NC_GDP_Q4A` (W8 GDP with representable FP16 metadata) and

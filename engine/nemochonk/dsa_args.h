@@ -47,7 +47,7 @@ constexpr unsigned NC_PART_FLOATS = 16 * NC_ASPLIT * 258; // per query
 // Index bindings: qi8,ki8,qs,ks,wi,selected,scratch,NcIndexArgs
 //   selected uint32[M,2048], scratch uint32[R,stride], width >= p0+first+R.
 //   stride = 2*width + 3 + 257*parts (scores, half-width scores and IDs, metadata).
-//   nc_idx_scores (ceil(width/128),ceil(R/16))/128 or nc_idx_scores_small ceil(width/8)/256
+//   nc_idx_scores (ceil(width/128),ceil(R/16))/128 or nc_idx_scores_small (ceil(width/128) for one row, ceil(width/32) otherwise)/256
 //   nc_idx_hist (parts,R)/256, nc_idx_cut R/256, nc_idx_compact (parts,R)/256
 //   nc_idx_score_topk2048 R/(1024 or 256)
 // nc_dsa_decode (M,8,16)/256 or nc_dsa_prefill M/128:
