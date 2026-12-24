@@ -1268,9 +1268,11 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
       const uint32_t keys = pos+first+count;
       if (keys > INDEX_TOPK) {
         // A short final slab of a prefill must use the same MPP reduction.
-        if (M <= MAXM)
+        if (M <= MAXM) {
+          static_assert(NC_PAGE_SIZE % 16 == 0);
           run(nc_idx_scores_small,grid((keys + (count == 1 ? 127u : 31u)) /
                                        (count == 1 ? 128u : 32u)),256,args,ia,8);
+        }
         else {
           static_assert(NC_IDX_SG == 4 && NC_IDX_BQ == 16 && NC_IDX_BK == 32);
           run(nc_idx_scores,grid((keys+NC_IDX_TILE_K-1)/NC_IDX_TILE_K,(count+NC_IDX_BQ-1)/NC_IDX_BQ),
@@ -1890,8 +1892,8 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
       raw("mtp.norm_h",D),concat,ids});
   mm("mtp.linear",80,D,2*D,concat,x,true);
   run(nc_mtp_attn_norm,grid(M),256,{x,raw("mtp.attn_norm",D),input,mx});
-  const bool mtp_overlap = !cache_only && M <= MAXM &&
-      dankattn::env_u_alias("DANKATTN_NC_MTP_OVERLAP", nullptr, 1) == 1;
+  static const bool mtp_overlap_env = dankattn::env_u_alias("DANKATTN_NC_MTP_OVERLAP", nullptr, 1) == 1;
+  const bool mtp_overlap = !cache_only && M <= MAXM && mtp_overlap_env;
   const string route = mtp_overlap ? "mtp.moe." : string{};
   if (mtp_overlap)
     run(nc_mtp_short_norm,grid(M),256,{x,raw("mtp.short_norm",D),shortcut});
