@@ -1890,13 +1890,25 @@ void Model::Impl::mtp(Arg ids, Arg hidden, uint32_t pos, bool cache_only) {
       raw("mtp.norm_h",D),concat,ids});
   mm("mtp.linear",80,D,2*D,concat,x,true);
   run(nc_mtp_attn_norm,grid(M),256,{x,raw("mtp.attn_norm",D),input,mx});
+  const bool mtp_overlap = !cache_only && M <= MAXM &&
+      dankattn::env_u_alias("DANKATTN_NC_MTP_OVERLAP", nullptr, 1) == 1;
+  const string route = mtp_overlap ? "mtp.moe." : string{};
+  if (mtp_overlap)
+    run(nc_mtp_short_norm,grid(M),256,{x,raw("mtp.short_norm",D),shortcut});
   const uint32_t d_kv_base = (!lanes.empty() && active_lane < spec_lanes) ? lanes[active_lane].kv_base : 0u;
-  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM,nil,mx,cache_only,{},d_kv_base);
+  attention("mtp.",input,z,slot.draft,pos,MTP_FP8_KV,M>MAXM,nil,mx,cache_only,route,d_kv_base);
   if (cache_only) return;
-  run(nc_mtp_short_norm,grid(M),256,{x,raw("mtp.short_norm",D),shortcut});
+  if (!mtp_overlap)
+    run(nc_mtp_short_norm,grid(M),256,{x,raw("mtp.short_norm",D),shortcut});
   run(nc_mtp_ffn_norm,grid(M),256,{x,raw("mtp.ffn_norm",D),z,r,mx});
-  auto [routed,shared] = moe("mtp.moe.",shortcut,nil,nil,mx);
-  run(nc_mtp_out_norm,grid(M),256,{r,raw("mtp.out_norm",D),routed,shared,out});
+  if (mtp_overlap) {
+    auto routed=tmp("routed"), shared=tmp("shared");
+    dense("mtp.moe.shared_", nil, shared, SHARED_H, mx, Joined);
+    run(nc_mtp_out_norm,grid(M),256,{r,raw("mtp.out_norm",D),routed,shared,out});
+  } else {
+    auto [routed,shared] = moe("mtp.moe.",shortcut,nil,nil,mx);
+    run(nc_mtp_out_norm,grid(M),256,{r,raw("mtp.out_norm",D),routed,shared,out});
+  }
 }
 
 void Model::Impl::nc_argmax_vocab(Arg token, const Raw* margin, uint32_t row_idx, const DraftRng* rng) {
