@@ -79,17 +79,31 @@ Verified on Mac Studio M5 Ultra (`DANKATTN_MTL4=1 DANKATTN_LAZY_KV=0 DANKATTN_DR
 
 Receipts: [spec-64k-prime-bf16.jsonl](studio-results/expC/spec-64k-prime-bf16.jsonl), [spec-64k-prime-kv8.jsonl](studio-results/expC/spec-64k-prime-kv8.jsonl), [spec-64k-w4-kv8.jsonl](studio-results/expC/spec-64k-w4-kv8.jsonl).
 
+### Experiment D · Persistent Prefix Capsules + RAM-Tiered Pager
+
+On the Mac Studio M5 Ultra, `capsule-build` saved a 64K prefix in **759.55 MiB** total, including **680.00 MiB** of KV8+noIdx payload and **76.47 MiB** of recurrent + DF2 state. The arm64 pager microbenchmark averaged **0.365 µs** per warm RAM resolve (64 × 4 KiB).
+
+In fresh processes, `capsule-query` executed **zero prefix tokens** and matched [reference A](studio-results/capsules/ref-A.jsonl) on all 68 queries across the three runs. Median TTFT includes state restore through the first generated token and excludes index setup and preload.
+
+| Pager configuration | Median TTFT | Median resolve | `exact_vs_ref` |
+|---|---:|---:|---|
+| [`--ram-mb 0`](studio-results/capsules/query-ram0.jsonl) | 40.97 ms | 8.899 ms | yes |
+| [`--ram-mb 64`](studio-results/capsules/query-ram64.jsonl), warm pass 2 | 30.56 ms | 0.001 ms | yes |
+| [`--ram-mb 1024 --preload`](studio-results/capsules/query-ram1024.jsonl) | 31.14 ms | 0.002 ms | yes |
+
+[Alternating A↔B](studio-results/capsules/query-multi-AB.jsonl) across two preloaded 64K capsules (128K combined) took about **1.66 ms** of switch overhead (1.11 ms restore + 0.55 ms gather). Median TTFT was **31.13 ms** for A and **31.23 ms** for B. All 34 queries skipped prefill. This run did not check reference parity.
+
 ### Scope
 
 The workloads plant facts, operators, misleading identifiers and dependency chains in source text. They test targeted retrieval. They do not establish open-ended whole-repository synthesis, long-generation quality or production concurrency. Only full-budget identity establishes exactness. Post-prefill preserves full-prefix GDN state but still requires full initial KV and linear backing storage. Neither method bounds future generation memory. Keep the benchmark opt-in via `DANKATTN_RETENTION_BENCH`. Serving remains unchanged.
 
 ## File inventory and proposed merge order
 
-Snapshot from `git status -uall` and `git diff --stat`. The engine diff has five tracked files, 267 insertions and no deletions. The new benchmark tree is untracked in this checkout, so the diff stat excludes it. Paths below are relative to `bench/retention/` except `engine/...` at the repository root. Brace lists enumerate files.
+Paths below are relative to `bench/retention/` except `engine/...` at the repository root. Brace lists enumerate files.
 
-**Macro-off invariant.** Removing the benchmark guards and selecting their original branches must recover the base source bytes. This passes against `c2915c6` for `engine/main.mm` (+12 CLI), `engine/model.h` (+25 state and declarations), `engine/model.mm` (+65 allocation and pipelines), `engine/step.inc` (+101 attention, lane and speculative offsets) and `engine/kernels/attn.metal` (+64 dense preparation). This is a source check, with binary reproducibility untested.
+**Macro-off invariant.** Removing the benchmark guards and selecting their original branches must recover the base source bytes. PR 7 passes against `603973a` for `engine/main.mm` (+16 CLI). Earlier checks against `c2915c6` covered `engine/model.h` (+25 state and declarations), `engine/model.mm` (+65 allocation and pipelines), `engine/step.inc` (+101 attention, lane and speculative offsets) and `engine/kernels/attn.metal` (+64 dense preparation). This is a source check, with binary reproducibility untested.
 
-Submit six sequential PRs to `Dankpaws/DankAttn` `main`, rebasing each after its predecessor lands. Each PR builds on merged dependencies. Split shared files by the functionality below, adding each CLI declaration and dispatch only with its implementation. Keep code and matching tests together, then commit receipts separately within each PR.
+Submit seven sequential PRs to `Dankpaws/DankAttn` `main`, rebasing each after its predecessor lands. Each PR builds on merged dependencies. Split shared files by the functionality below, adding each CLI declaration and dispatch only with its implementation. Keep code and matching tests together, then commit receipts separately within each PR.
 
 | PR | Exact files or hunks | Required Studio gate |
 |---|---|---|
@@ -99,6 +113,7 @@ Submit six sequential PRs to `Dankpaws/DankAttn` `main`, rebasing each after its
 | 4 · Query-first | `engine/main.mm` (`retain-qf`), `query_first.mm`, `run_studio.sh` link update, four A files below | Build 4. Repeat identity. Run all four A configurations on Prime. Require 17/17 and zero losses at 64K/1,024 for `clean_graph`. Report cold times and separate index cost. |
 | 5 · Shared-prefix lanes | `engine/main.mm` (`retain-swarm`), `engine/step.inc` lane hunks, `swarm_bench.mm`, `run_studio.sh` link update, two B files below, `STUDIO_REPORT.md` through B | Build 5. Repeat identity. Both packs must pass page hashes at 1/4/8/16 lanes. Compare batch-on/off first-six IDs, union accounting, KV bytes, accuracy and decode rates. |
 | 6 · Dense retained attention and speculation | `engine/{main.mm,model.h,model.mm,step.inc,kernels/attn.metal}` dense and speculative hunks including `retain-spec`, `spec_bench.mm`, `run_studio.sh` link update, `STUDIO_REPORT.md` C update | Build 6. Repeat identity and B regression. With KV8 off/on and a compatible DFlash2 overlay, require speculative IDs equal corresponding greedy IDs, dense/indexed parity within the dense budget, fixed KV capacity and no dense `rawk` or `bk`. Hold for Studio evidence. |
+| 7 · Persistent prefix capsules and RAM-tiered pager | `engine/main.mm` (`capsule-build`, `capsule-query`), `capsule.mm`, `ram_tiered_pager.{h,cpp}`, `test_ram_pager.cpp`, `run_studio.sh`, `STUDIO_REPORT.md` D update and capsule receipts | Build 7 and run pager tests. Require zero prefix execution, reference parity at all three RAM budgets and A↔B switching without prefill. |
 
 Receipt inventory under `studio-results/` (all names end in `.jsonl`).
 
@@ -107,10 +122,11 @@ Receipt inventory under `studio-results/` (all names end in `.jsonl`).
 - PR 4 `expAB/` — `qf-hard-16k-b512`, `qf-reuse-32k-b1024`, `qf-reuse-64k-b{1024,2048}`.
 - PR 5 `expAB/` — `swarm-64k-{prime,w4}`.
 - PR 6 `expC/` — `spec-64k-prime-bf16`, `spec-64k-prime-kv8`, `spec-64k-w4-kv8`.
+- PR 7 `capsules/` — `ref-A`, `query-{ram0,ram64,ram1024,multi-AB}`.
 
 ## Build and gate commands
 
-Run from the repository root in Bash on the Studio. Set `PRIME` and `W4` to pack directories. Use Python with `tokenizers` and `jinja2`. For every engine PR build the ordinary target too and check macro-off bytes against its base. The current `run_studio.sh` links only PR 3 sources. Until its planned updates land, use build 6 for the complete working tree.
+Run from the repository root in Bash on the Studio. Set `PRIME` and `W4` to pack directories. Use Python with `tokenizers` and `jinja2`. For every engine PR build the ordinary target too and check macro-off bytes against its base. Use build 7 for the complete working tree.
 
 ```bash
 set -euo pipefail
@@ -124,12 +140,13 @@ python3 "$r/check.py" "$r"/{identity,short,long,heldout,wider}.json
 xcrun clang++ -std=c++20 -O2 -c "$r/pager.cpp" -o build/retention-pager.o
 xcrun clang++ -std=c++20 -fobjc-arc -O2 bench/kv_pager_test.mm -framework Metal -framework Foundation -o build/kv_pager_test
 build/kv_pager_test "$PWD"
-# PRs 3–6, set pr to the PR being tested
-pr=6
+# PRs 3–7, set pr to the PR being tested
+pr=7
 src=("$r"/{native.mm,pager.cpp,select_v2.cpp})
 if ((pr >= 4)); then src+=("$r/query_first.mm"); fi
 if ((pr >= 5)); then src+=("$r/swarm_bench.mm"); fi
 if ((pr >= 6)); then src+=("$r/spec_bench.mm"); fi
+if ((pr >= 7)); then src+=("$r/capsule.mm" "$r/ram_tiered_pager.cpp"); fi
 bin=build/dankattn-retention
 sh build.sh qwen4 build/dankattn-standard
 sh build.sh qwen4 "$bin" -DDANKATTN_RETENTION_BENCH "${src[@]}"

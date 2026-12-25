@@ -31,7 +31,8 @@ run=$(mktemp -d "$PWD/build/retention.XXXXXXXX")
 echo "Run directory: $run"
 "$python" "$bench/studio_gen.py" --self-test
 
-xcrun clang++ -std=c++20 -O2 -DRETAIN_TEST_SCORES "$bench/select.cpp" "$bench/test_select_v2.cpp" "$bench/select_v2.cpp" \
+xcrun clang++ -std=c++20 -O2 -DRETAIN_TEST_SCORES "$bench/select.cpp" "$bench/test_select_v2.cpp" "$bench/select_v2.cpp" \ \
+    "$bench/capsule.mm" "$bench/ram_tiered_pager.cpp"
     -o "$run/test_select_v2"
 "$run/test_select_v2"
 xcrun clang++ -std=c++20 -fobjc-arc -O2 bench/kv_pager_test.mm \
