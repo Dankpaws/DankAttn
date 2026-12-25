@@ -194,6 +194,16 @@ inline bool kv8_default() {
   return e && atoi(e) != 0;
 }
 
+#ifdef DANKATTN_RETENTION_BENCH
+struct RetentionState {
+  bool active = false;
+  uint32_t prefix_len = 0;
+  uint32_t kept = 0;
+  uint32_t physical(uint32_t logical) const {
+    return active ? kept + (logical - prefix_len) : logical;
+  }
+};
+#endif
 struct Model {
   dankattn::PackIdentity pack_identity;
   mtl::Ctx C;
@@ -508,6 +518,12 @@ struct Model {
   dankattn::ResidencyKeeper residency;  // residency refresh (DANKATTN_RESIDENCY_MS)
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
   uint32_t cap = 0;        // logical context limit
+#ifdef DANKATTN_RETENTION_BENCH
+  RetentionState retention;
+  void prepare_trunk_kv(uint32_t rows);
+  bool replace_retained_kv(uint32_t new_kv_cap);
+  size_t kv_allocated_bytes() const;
+#endif
   uint32_t kv_cap = 0;     // allocated rows and K/V scale stride
   bool lazy_kv = false;
   void ensure_kv_cap(size_t needed_end, size_t live_hint = 0);

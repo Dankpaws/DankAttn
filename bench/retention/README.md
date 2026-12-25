@@ -99,3 +99,28 @@ backing store, CPU arena, temporary gather buffers, metadata and GPU KV.
 GPU numbers describe allocated tensors, not total system memory or CUDA
 reserved memory. The control preserved outputs. Both compressed policies lost
 two correct alias answers at 16K. Keep this opt-in and outside production.
+
+## Native DankAttn Metal 4 Port & Iteration on Mac Studio (2026-12-25)
+
+Ported to native DankAttn (`Qwen4-35B-A3B`) on Apple M5 Ultra (macOS 27.3, Metal 4, 96 GiB unified memory) strictly behind `-DDANKATTN_RETENTION_BENCH` (macro-off engine sources are byte-for-byte identical to `c2915c6`):
+
+- **Engine hooks (`engine/model.h`, `engine/model.mm`, `engine/step.inc`, `engine/main.mm`, `bench/retention/native.mm`)**: Keeps logical RoPE `pos` and GDN recurrent state (`snapshot()`/`rollback()`) decoupled from physical compacted KV rows (`RetentionState::physical`), reallocates compact Metal KV buffers via `replace_retained_kv()`, packs all attention layers (`Kc`, `Vc`, KV8 scales, `rawk`, complete `bk` blocks) into `KvPager` with SHA-256 verification on every restored page.
+- **Fast selector (`bench/retention/select_v2.{h,cpp}`, `test_select_v2.cpp`)**: 100% page-for-page legacy parity on modes 0–3 (suffix automaton `O(n+m)` for `longest`), plus sub-millisecond `idf`, `symbol` (scope-aware `namespace`/`struct`/`class` + conflicting-decoy suppression), `graph` (bounded 3-hop BFS dependency resolution), and `clean_graph` ablation. Warm median on M5 Ultra at 128K tokens: `10.1 µs` (`graph`) and `3.7 µs` (`clean_graph`) vs `892.4 µs` (`longest`).
+- **Parallel NVMe I/O (`bench/retention/pager.cpp`)**: Upgraded `KvPager` resolve callback to `dispatch_apply_f` (up to 8 concurrent workers on macOS, reusable thread pool on Linux).
+- **Workload generator & checker (`bench/retention/studio_gen.py`, `check_native.py`, `run_studio.sh`)**: Native Qwen4 tokenization, `identity` / `probe` / `reuse` (direct + 2-hop alias + 3-hop chain + post-eviction repeats) / `hard` (32-token decoy stride, cross-page definitions, namespace collisions).
+
+### Verified Mac Studio Receipts (`studio-results/round1` & `round2`)
+
+All runs passed mandatory SHA-256 page integrity and `identity` (`1K/1K` on both Prime `pack-w8mix-cp` and W4 `pack-w4g64-cal-dh`: `0.0` KL, `0.0` max abs logit diff, `4/4` exact).
+
+- **Iteration 1 → Iteration 2 (`hard-16k`, `N=16384, B=512`, `25.18×` Metal KV reduction `428.5 → 17.0 MiB`)**:
+  - Round 1 exposed a namespace-scoping bug where `symbol`/`graph`/`clean_graph` scored `0/6` on `regionXXXX::ledger_quota`.
+  - Round 2 (scope tracking + `dispatch_apply_f`): `symbol`/`graph`/`clean_graph` jumped to **`6/6` (`lost 0, won 2`)** on Prime (beating `full` `4/6`) and **`6/6` (`lost 0, won 1`)** on W4 (beating `full` `5/6`), while `resolve_ms` dropped from `2.80 ms → 0.34–1.22 ms` and total latency beat `full` by `6.4–8.0 ms`.
+- **`reuse-32k` (`N=32768, B=1024`, `28.14×` Metal KV reduction `846.5 → 30.1 MiB`)**:
+  - Prime: `graph` hit **`17/17` (`lost 0, won 1`, `direct 7/7, alias 7/7, chain3 3/3`)** vs `full` `16/17` and `longest` `8/17`; `resolve_ms` dropped `3.72 → 1.63 ms`, `total 65.73 ms` (vs `full` `68.74 ms`), `decode 144.79 tok/s` (+6.2%).
+  - W4: `graph` hit **`16/17` (`lost 0, same_top1 17/17`)**, `total 63.39 ms` (vs `full` `66.65 ms`), `decode 148.40 tok/s` (+7.0%).
+- **`reuse-64k` (`N=65536`, Prime)**:
+  - `B=1024` (**`55.94×` Metal KV reduction `1,682.5 → 30.1 MiB`, -98.21%**): `graph` & `clean_graph` hit **`15/17` (`lost 0, won 6`)** vs `full` `9/17` and `longest` `7/17`, `total 66.16 ms` (vs `full` `71.09 ms`), `decode 143.90 tok/s` (+10.0%).
+  - `B=2048` (**`29.94×` Metal KV reduction `1,682.5 → 56.2 MiB`, -96.66%**): `clean_graph` hit **`16/17` (`lost 0, won 7`)**, `resolve 1.70 ms`, `total 69.56 ms` (vs `full` `71.00 ms`).
+
+Keep this feature opt-in (`-DDANKATTN_RETENTION_BENCH`); production serving (`:8345`) remains unchanged.
