@@ -136,6 +136,70 @@ kernel void attn_prep(device const float* y [[buffer(0)]], device const float* r
   }
 }
 
+#ifdef DANKATTN_RETENTION_BENCH
+// Single-lane retained KV. RoPE rows are logical, a.p0 is the compact write offset.
+kernel void attn_prep_dense(device const float* y [[buffer(0)]], device const float* rope [[buffer(1)]],
+                            device const float* qn_w [[buffer(2)]], device const float* kn_w [[buffer(3)]],
+                            device float* q [[buffer(4)]], device float* gate [[buffer(5)]],
+                            device bfloat* Kc [[buffer(6)]], device bfloat* Vc [[buffer(7)]],
+                            constant AttnArgs& a [[buffer(8)]],
+                            uint2 gp [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+  threadgroup float buf[256];
+  threadgroup float tmp[8];
+  const uint row = gp.x, unit = gp.y;
+  const uint pos = a.p0 + row;
+  device const float* cs = rope + row * a.rot;
+  device const float* sn = rope + (a.M + row) * a.rot;
+  const uint half_r = a.rot / 2;
+  // one vector (len D <= 256) normalised + roped; result in buf
+  auto norm_rope = [&](float v, uint D, device const float* w) {
+    float ss = simd_sum(t < D ? v * v : 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) tmp[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; i++) tot += tmp[i];
+    float nv = t < D ? v * rsqrt(tot / float(D) + EPS) * (1.0f + w[t]) : 0.0f;
+    if (t < D) buf[t] = nv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r = nv;
+    if (t < a.rot) {
+      const float other = t < half_r ? -buf[t + half_r] : buf[t - half_r];
+      r = nv * cs[t] + other * sn[t];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+  };
+  const uint ko = a.nh * 2 * a.hd, vo = ko + a.nkv * a.hd;
+  if (unit < a.nh) {
+    const uint h = unit, base = h * 2 * a.hd;
+    float v = psum(y, a.split, a.M, a.N, row, base + t);
+    float r = norm_rope(v, a.hd, qn_w);
+    q[(row * a.nh + h) * a.hd + t] = r;
+    gate[row * a.nh * a.hd + h * a.hd + t] = psum(y, a.split, a.M, a.N, row, base + a.hd + t);
+  } else if (unit < a.nh + a.nkv) {
+    const uint h = unit - a.nh;
+    float v = psum(y, a.split, a.M, a.N, row, ko + h * a.hd + t);
+    float r = norm_rope(v, a.hd, kn_w);
+    const float vv = psum(y, a.split, a.M, a.N, row, vo + h * a.hd + t);
+    if (a.kv8) {  // simdgroup sg = dims sg*32..+32 = one group (vperm stays inside its 32-dim chunk)
+      const half ks = half(min(simd_max(fabs(r)) / 127.0f, 65504.0f)), vs = half(min(simd_max(fabs(vv)) / 127.0f, 65504.0f));
+      const float kd = float(ks), vd = float(vs);
+      const size_t base = (size_t(pos) * a.nkv + h) * a.hd;
+      ((device char*)Kc)[base + t] = char(kd > 0.0f ? clamp(rint(r / kd), -127.0f, 127.0f) : 0.0f);
+      ((device char*)Vc)[base + vperm(t)] = char(vd > 0.0f ? clamp(rint(vv / vd), -127.0f, 127.0f) : 0.0f);
+      if (lane == 0) {
+        kv8_scales(Kc, a)[(size_t(pos) * a.nkv + h) * (a.hd / 32) + sg] = ks;
+        kv8_scales(Vc, a)[(size_t(pos) * a.nkv + h) * (a.hd / 32) + sg] = vs;
+      }
+    } else {
+      Kc[(size_t(pos) * a.nkv + h) * a.hd + t] = bfloat(r);
+      Vc[(size_t(pos) * a.nkv + h) * a.hd + vperm(t)] = bfloat(vv);
+    }
+  }
+}
+#endif
 // Block keys for blocks completed by this step's rows. Separate dispatch so every row's
 // raw key is in the cache first. Threadgroup per row, 128 threads.
 kernel void attn_blocks(device const bfloat* rawk [[buffer(0)]], device const float* ikn_w [[buffer(1)]],

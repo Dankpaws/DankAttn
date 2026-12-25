@@ -251,6 +251,7 @@ static int run(int argc, char** argv) {
 int run_retention_bench(int argc, char** argv);
 int run_query_first_bench(int argc, char** argv);
 int run_swarm_bench(int argc, char** argv);
+int run_spec_bench(int argc, char** argv);
 #endif
 int main(int argc, char** argv) {
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
@@ -261,6 +262,7 @@ int main(int argc, char** argv) {
     if (mode == "retain") return run_retention_bench(argc, argv);
     if (mode == "retain-qf") return run_query_first_bench(argc, argv);
     if (mode == "retain-swarm") return run_swarm_bench(argc, argv);
+    if (mode == "retain-spec") return run_spec_bench(argc, argv);
 #endif
     if (mode == "minds") {
       try { return minds_cli::run(argc, argv); }

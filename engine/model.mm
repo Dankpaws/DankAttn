@@ -326,7 +326,11 @@ void Model::detach_kv() {
   kv_rs = nil;
 }
 
+#ifdef DANKATTN_RETENTION_BENCH
+void Model::allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live, bool omit_index) {
+#else
 void Model::allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live) {
+#endif
   auto buffer = [&](size_t bytes) -> id<MTLBuffer> {
     const auto options = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeTracked;
     if (heap_kv) {
@@ -346,6 +350,17 @@ void Model::allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t 
   };
   auto Kc = buffer(kv_bytes(rows));
   auto Vc = buffer(kv_bytes(rows));
+#ifdef DANKATTN_RETENTION_BENCH
+  if (omit_index) {
+    // Replacement starts empty. The pager restores only the two KV planes.
+    C.allocated -= l.Kc.length + l.Vc.length + l.rawk.length + l.bk.length;
+    l.Kc = Kc;
+    l.Vc = Vc;
+    l.rawk = nil;
+    l.bk = nil;
+    return;
+  }
+#endif
   auto rawk = buffer(size_t(rows) * ihd * 2);
   auto bk = buffer(size_t(rows / ratio + 128) * ihd * 4);  // score tiles read whole groups
   if (live) {
@@ -388,7 +403,16 @@ bool Model::replace_retained_kv(uint32_t new_kv_cap) {
   auto rs = make_kv_set(C.dev);
   auto replace = [&](Layer& l) {
     if (l.attn) {
-      @autoreleasepool { allocate_kv(l, new_kv_cap, rs); }
+      // pack.py concatenates Q/gate, K, V, indexer. Codes and scales both
+      // start with N/32 in layout.py. Preserve mm's up-to-four-tile groups.
+      l.dense_in = l.in;
+      const uint32_t n = 2 * (nh + nkv) * hd;
+      const auto idx = l.in.rows.find("idx");
+      if (n >= 2048 && n % 128 == 0 && l.in.N % 128 == 0 && l.in.experts == 1 &&
+          l.in.N == n + (inh + 1) * ihd && idx != l.in.rows.end() &&
+          idx->second.first == n && idx->second.second == l.in.N)
+        l.dense_in.N = n;
+      @autoreleasepool { allocate_kv(l, new_kv_cap, rs, 0, retention.dense_no_idx); }
     }
   };
   for (auto& l : L) replace(l);
@@ -971,6 +995,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   k_ple_conv = C.pipe(ops, "ple_conv");
   k_ple_conv_acc = C.pipe(ops, "ple_conv_acc");
   k_attn_prep = C.pipe(at, "attn_prep");
+#ifdef DANKATTN_RETENTION_BENCH
+  k_attn_prep_dense = C.pipe(at, "attn_prep_dense", {{"DANKATTN_RETENTION_BENCH", "1"}});
+#endif
   k_attn_blocks = C.pipe(at, "attn_blocks");
   k_qsa = C.pipe(at, "qsa_select");
   k_qsa_scores = C.pipe(at, "qsa_scores");
