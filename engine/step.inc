@@ -1762,14 +1762,30 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes_impl(const std::vector<L
   for (size_t k = 0; k < lanes.size(); k++) {
     Lane* m = lanes[k];
     const uint32_t Ml = uint32_t(tokens(k).size());
+#ifdef DANKATTN_RETENTION_BENCH
+    if (Ml == 0 || size_t(m->pos) + Ml > m->cap)
+#else
     if (Ml == 0 || m->pos + Ml > m->cap || size_t(VMAX) * (m->cap / ratio) * 4 > scores.length)
+#endif
       mtl::die("forward_lanes: empty lane, insufficient scratch or full");
     if constexpr (branches)
       jl.push_back({this, M, Ml, m->pos, int(k), m->L.data(), m->cap, m->conv_par, m->ple_par});
     else {
+#ifdef DANKATTN_RETENTION_BENCH
+      const auto& r = m->retention;
+      if (!r.active) m->ensure_kv_cap(size_t(m->pos) + Ml);
+      if ((r.active && (m->pos < r.prefix_len || r.kept > r.prefix_len)) ||
+          size_t(r.physical(m->pos)) + Ml > m->kv_cap)
+        mtl::die("forward_lanes: physical KV capacity exceeded");
+#else
       m->ensure_kv_cap(size_t(m->pos) + Ml);
+#endif
       jl.push_back({m, M, Ml, m->pos, int(k)});
     }
+#ifdef DANKATTN_RETENTION_BENCH
+    if (size_t(VMAX) * (jl.back().cap / ratio) * 4 > scores.length)
+      mtl::die("forward_lanes: insufficient score scratch");
+#endif
     M += Ml;
   }
   if (M > VMAX) mtl::die("forward_lanes: more than VMAX rows");
@@ -1810,7 +1826,17 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes_impl(const std::vector<L
   lane_rows = true;
   const bool lp_full0 = lp_full;
   if (logits_out) lp_full = true;  // ordinary lanes requesting both tokens and full logits
+#ifdef DANKATTN_RETENTION_BENCH
+  // RoPE and sampling above consume logical positions. Both attention paths
+  // now read physical offsets from the transient lane descriptors, including
+  // the batched GPU table, block completion, QSA and the split grid bound.
+  const uint32_t logical_start = jl[0].p0;
+  if constexpr (!branches)
+    for (auto& ln : jl) ln.p0 = ln.m->retention.physical(ln.p0);
+  encode_trunk(rc, M, mode, logical_start);
+#else
   encode_trunk(rc, M, mode, jl[0].p0);
+#endif
   if constexpr (branches) {
     // One fence for the final mixer, then independent copies to each branch's private state.
     for (const auto& ln : jl) copy(rc, h, ln.row0, lanes[ln.slot]->h_last_row, 0, 1, H * HC, ln.row0 == 0);
