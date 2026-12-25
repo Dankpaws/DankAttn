@@ -55,3 +55,47 @@ totals match. Before a native port, test multi-file references without direct
 identifier overlap and repeated questions. Keep logical RoPE positions and
 the hybrid model's recurrent state separate from any compacted attention rows.
 Leave the existing exact pager and prefix cache unchanged.
+
+## Repeated queries through the native pager (2026-12-25)
+
+`pager.cpp` links the existing `engine/core/kv_pager.h` directly. `reuse.py`
+prefills once, packs all layers into token rows, and writes 128-token blocks
+to two independent stores for a fair cold start. Each store uses 16-token
+pages, no overflow and an unlinked backing file in the worktree. Linux may
+cache that file. The original GPU cache is released after reference scoring.
+The benchmark checks every restored page against its original SHA-256, then
+checks replay of the first two questions after eviction. Hash verification
+is outside query timing. A mismatch aborts the run. Full answers are used only
+for evaluation. There is no fallback.
+
+`longest` uses the standalone C++ selector. `linked` also searches the first
+selection for an identifier assignment and includes its right-hand identifier
+in a second selection. Both feed the original question to the model. Each
+prefix has six numeric declarations and six aliases interspersed in benchmark
+source tokens. The same immutable prefix serves 12 independent questions plus
+two repeats per arm. This tests shared-prefix reuse, not conversation growth.
+The old `reuse-*.json` development runs had numeric identifiers and shared
+pager state; only `native-*.json` is used by `check_reuse.py`.
+
+From this directory with the same environment as above, use a fresh output
+directory (the runner refuses to overwrite files):
+
+```sh
+mkdir -p rerun
+python3 reuse.py
+CUDA_VISIBLE_DEVICES=0 python3 reuse.py --length 1024 --budget 1024 --output rerun/native-control.json
+CUDA_VISIBLE_DEVICES=1 python3 reuse.py --seed 257 --output rerun/native-8k.json
+CUDA_VISIBLE_DEVICES=1 python3 reuse.py --length 16384 --seed 349 --output rerun/native-16k.json
+CUDA_VISIBLE_DEVICES=0 python3 reuse.py --length 16384 --budget 2048 --seed 349 --output rerun/native-wide.json
+python3 check_reuse.py rerun
+```
+
+With no argument the checker reads the original receipts beside the script. Each pair of GPU
+runs ran concurrently. The 16K budget comparison used different cards of the
+same model; compare latency within an arm against its own full baseline.
+Query time includes selection, pager reads, copies and five greedy tokens.
+Prefill and initial backing writes are separate. Each arm uses a full linear
+backing store, CPU arena, temporary gather buffers, metadata and GPU KV.
+GPU numbers describe allocated tensors, not total system memory or CUDA
+reserved memory. The control preserved outputs. Both compressed policies lost
+two correct alias answers at 16K. Keep this opt-in and outside production.
