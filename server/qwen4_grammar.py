@@ -592,11 +592,15 @@ class ToolGrammar:
         return self.mode == "vjson" or self.next_chars() is not None
 
     def feed(self, text: str | bytes) -> bool:
-        if self.mode == "vjson" and (self.sub.pending or isinstance(text, bytes)):
-            return self.sub.feed(text)
+        if self.dead:
+            return False
+        # The JSON cursor owns pending bytes inside a value, but a single
+        # piece can finish a code point, close JSON and enter the delimiter.
+        # Route decoded text through the enclosing grammar in every mode.
+        owner = self.sub if self.mode == "vjson" else self
         tail = b""
-        if self.pending or isinstance(text, bytes):
-            raw = self.pending + (text if isinstance(text, bytes) else text.encode("utf-8", "surrogatepass"))
+        if owner.pending or isinstance(text, bytes):
+            raw = owner.pending + (text if isinstance(text, bytes) else text.encode("utf-8", "surrogatepass"))
             try:
                 text, used = codecs.utf_8_decode(raw, "strict", False)
             except UnicodeDecodeError:
@@ -606,13 +610,14 @@ class ToolGrammar:
             if any(ch in MARKERS for ch in text):
                 self.dead = True
                 return False
-            self.pending, tail = b"", raw[used:]
+            owner.pending, tail = b"", raw[used:]
         for ch in text:
             if not self.feed_char(ch):
                 return False
         if tail:
             if self.mode == "vjson":
-                return self.sub.feed(tail)
+                self.dead = not self.sub._feed_tail(tail)
+                return not self.dead
             if not any(ch not in MARKERS and ch.encode("utf-8", "surrogatepass").startswith(tail)
                        for ch in self.next_chars() or ()):
                 self.dead = True

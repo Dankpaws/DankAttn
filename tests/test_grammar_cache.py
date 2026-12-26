@@ -398,6 +398,34 @@ class TestGrammarCache(unittest.TestCase):
                         self.assertTrue(dead.dead)
                         self.assertEqual(masker.allowed_ids(dead), [])
 
+    def test_qwen_embedded_json_bytes_cross_the_parameter_delimiter(self):
+        tools = [{"name": "choose", "strict": True, "parameters": {
+            "properties": {"obj": {"type": "object"}}, "required": ["obj"]}}]
+        raw = '{"é":"🚲"}\n</parameter>\n</function>\n'.encode()
+        for cache in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=cache):
+                start = ToolGrammar(tools, required=True, parallel=False)
+                self.assertTrue(start.feed(CALL_OPEN + "\n<function=choose>\n<parameter=obj>\n"))
+                target = start.clone()
+                self.assertTrue(target.feed(raw.decode()) and target.feed(CALL_CLOSE) and target.is_complete())
+                for i in range(len(raw) + 1):
+                    state = start.clone()
+                    self.assertTrue(state.feed(raw[:i]) and state.feed(raw[i:]) and state.feed(CALL_CLOSE), i)
+                    self.assertEqual(state.cache_key(), target.cache_key())
+                # Split inside the first key, then consume the rest in one token.
+                masker = Q4Masker(_ByteTok([raw[:3], raw[3:], b'\xff', CALL_CLOSE.encode()]))
+                split = start.clone()
+                self.assertEqual(masker.allowed_ids(split), [0])
+                self.assertTrue(split.feed(masker.fragments[0]))
+                self.assertEqual(masker.allowed_ids(split), [1])
+                self.assertTrue(split.feed(masker.fragments[1]))
+                self.assertEqual(masker.allowed_ids(split), [3])
+                for raw_bad in (b'{"\xff', ('{"' + CALL_OPEN + '":0}').encode(), b'{"x":\xc3'):
+                    state = start.clone()
+                    self.assertFalse(state.feed(raw_bad))
+                    self.assertTrue(state.dead)
+                    self.assertFalse(state.feed("{}"))
+
     def test_qwen_enum_split_across_byte_tokens(self):
         tok = _ByteTok([bytes([i]) for i in range(256)] + [CALL_OPEN.encode(), CALL_CLOSE.encode()])
         masker = Q4Masker(tok)
