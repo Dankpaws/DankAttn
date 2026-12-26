@@ -2899,7 +2899,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
       // The same manifest can serve different GDP overlays and quantized
       // prefill paths. Their hidden state, KV and saved logits may differ.
       const uint64_t cfg_sig[] = {
-          N_GDP, N_DSA, NC_PAGE_SIZE, TRUNK_FP8_KV, m.has_mtp, PFM,
+          N_GDP, N_DSA, NC_PAGE_SIZE, TRUNK_FP8_KV, m.has_mtp, PFM, MAXM, tail_fold_enabled(),
           gdp_bits, lmhead_bits, use_q4a, mx_i8, dsa_i8, use_w8_i8,
       };
       fp = nemochonk::kvstore::fnv1a_64(cfg_sig, sizeof(cfg_sig), fp);

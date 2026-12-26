@@ -8,6 +8,7 @@ Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/
 
 - Added multi-adapter serving, shared prefill, prefix-aware admission and optional SSD checkpoints. See the [serving settings](nemochonk/ARCHITECTURE_AND_PERF.md#adapter-routing-and-persistent-prefixes) for defaults and opt-ins.
 - Preserved request masks when a warm prompt cannot fit. Kept the next draft token specific to each branch at coalesced forks. Long requests now grow the suffix lookup index as they generate.
+- Preserved prefill kernel selection when other lanes start or finish decoding. Interleaving a long prompt could previously change its greedy output.
 - Routed model aliases consistently across API formats and validated adapter slots at startup. Batched verification and large prefills apply the same supported projection adapters as single-row decoding.
 - Isolated prompt state by adapter and prefill mode. Version 2 SSD checkpoints validate metadata and page contents, track reads for eviction and recover after incomplete reads. Older files stay on disk. The first use after upgrading starts cold.
 

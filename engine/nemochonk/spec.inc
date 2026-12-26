@@ -81,21 +81,22 @@ struct Decoder {
   // Advance at most one chunk of up to max_rows tokens from ids (the full remaining suffix).
   // Preserves exact finality, tail folding, and shifted MTP state across scheduler yields.
   SliceResult feed_slice(Rows ids, size_t max_rows, const std::atomic<bool>* cancel = nullptr,
-                         bool final_logits = true) {
+                         bool final_logits = true, bool terminal = true) {
     if (ids.empty()) {
       if (greedy && pending) winners = m.restored_greedy();
       return {0, 0};
     }
     if (cancel && cancel->load()) return {0, pending ? pending - 1 : 0};
 #ifdef __OBJC__
-    const char* fold = std::getenv("DANKATTN_NC_TAIL_FOLD");
-    const bool fold_tail = !fold || std::string_view(fold) != "0";
+    const bool fold_tail = tail_fold_enabled();
 #else
     // The synchronous decoder harness only implements full-row logits.
     constexpr bool fold_tail = false;
 #endif
     const size_t cap_rows = std::max<size_t>(1, std::min<size_t>(PFM, max_rows));
-    const size_t reserve = !fold_tail && ids.size() > MAXM ? 1 : 0;
+    // An interim checkpoint withholds the next label. Only the real end
+    // of a prompt can require a separate last-token forward.
+    const size_t reserve = !fold_tail && terminal && ids.size() > MAXM ? 1 : 0;
     const size_t lim = std::min<size_t>(cap_rows, ids.size() - reserve);
     auto chunk = ids.first(lim);
     // A resumed prompt or a previous feed can still own pending hidden rows.

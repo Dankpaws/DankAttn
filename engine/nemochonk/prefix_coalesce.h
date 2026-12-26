@@ -17,15 +17,15 @@ inline size_t exact_lcp(std::span<const uint32_t> a, std::span<const uint32_t> b
 
 // Canonical chunk-aligned boundary for exact solo-equivalent prefix coalescing.
 // Identical complete prompts share their exact length; divergent prompts cut on
-// a multiple of chunk_size (e.g. PFM=2048) so both leader and follower preserve
-// the same matmul batching partition as an uninterrupted solo prefill.
+// a multiple of chunk_size from the start of the uncached suffix. A mounted
+// prefix can put that origin partway through a physical page.
 inline size_t canonical_shared_boundary(std::span<const uint32_t> a, std::span<const uint32_t> b,
-                                        size_t chunk_size, size_t min_share = 128) {
+                                        size_t chunk_size, size_t min_share = 128, size_t origin = 0) {
   const size_t lcp = exact_lcp(a, b);
   if (lcp < min_share) return 0;
   if (lcp == a.size() && lcp == b.size()) return lcp;
-  if (!chunk_size) return 0;
-  const size_t aligned = (lcp / chunk_size) * chunk_size;
+  if (!chunk_size || lcp <= origin || lcp - origin < chunk_size) return 0;
+  const size_t aligned = lcp - (lcp - origin) % chunk_size;
   return aligned >= min_share ? aligned : 0;
 }
 

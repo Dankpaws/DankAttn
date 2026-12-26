@@ -17,6 +17,10 @@ constexpr uint32_t PORT = 8345, D = 3072, VOCAB = 262144, MAX_CTX = 1 << 20, MAX
 constexpr uint32_t PFM = DANKATTN_NC_PFM;
 static_assert(PFM >= 2048 && PFM <= 8192 && PFM % 16 == 0,
               "NemoChonk prefill capacity must be 2048..8192 in whole 16-row fragments");
+inline bool tail_fold_enabled() {
+  const char* value = std::getenv("DANKATTN_NC_TAIL_FOLD");
+  return !value || std::string_view(value) != "0";
+}
 constexpr float NORM_EPS = 1e-5f, MAX_FORGET = .1f, INDEX_EPS = 1e-6f;
 constexpr uint32_t N_STREAMS = 3, N_SUBLAYERS = 72, N_BLOCKS = 40, N_GDP = 32, N_DSA = 8;
 constexpr uint32_t N_MOE = 28, N_DENSE = 4, N_NO_FFN = 8; // 40 mixers minus 32 FFNs in the checkpoint pattern

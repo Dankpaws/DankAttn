@@ -1,4 +1,5 @@
 #pragma once
+#include "config.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -90,13 +91,18 @@ struct AdmissionCap {
   }
 };
 
-// Avoid a second launch for a short suffix. In particular, a verifier-sized
-// suffix can select different kernels and change an otherwise greedy result.
-// Preserve the same final partial batch as an uninterrupted PFM prefill.
-inline size_t prefill_slice(size_t remaining, size_t target, size_t tail, size_t maximum,
-                            size_t consumed) {
-  if (remaining > target && remaining <= maximum - consumed % maximum && remaining - target <= tail)
-    return remaining;
+// Interleaving can split a solo prefill tile, but must keep its arithmetic.
+// Rows in a wide tile use prefill kernels. A real final 1..MAXM rows use
+// verification kernels, whose accumulation and rounding differ. Preserve
+// that boundary even if the last decoding peer leaves during prefill.
+inline constexpr size_t prefill_slice(size_t remaining, size_t target, size_t tail,
+                                      size_t maximum, size_t consumed) {
+  const size_t window = std::min(remaining, maximum - consumed % maximum);
+  if (window <= target || window - target <= tail) return window;
+  // A hard slice limit cannot absorb the tail. Leave both pieces wide
+  // even if the decoder reserves a final token (TAIL_FOLD=0). The serving
+  // target is at least 64. Moving two fragments preserves its alignment.
+  if (window - target <= MAXM + 1 && target >= 4 * MAXM) return target - 2 * MAXM;
   return target;
 }
 

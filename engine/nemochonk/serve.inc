@@ -181,7 +181,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       dankattn::env_i_alias("DANKATTN_NC_DECODE_QUANTA", nullptr, automatic ? 3 : 1), 1, 16);
   unsigned decode_credit = 0;
   const size_t pf_slice = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_PF_SLICE", nullptr, automatic ? 1024 : 256), 64, int(PFM)));
-  const size_t pf_tail = automatic && !std::getenv("DANKATTN_NC_PF_SLICE") ? NC_PAGE_SIZE : 0;
+  const size_t pf_tail = std::getenv("DANKATTN_NC_PF_SLICE") ? 0 : (automatic ? NC_PAGE_SIZE : MAXM + 1);
   const uint32_t lane_spec_max_b = uint32_t(std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_LANE_SPEC_MAX_B", nullptr, automatic ? 4 : 2), 0, int(m.spec_lane_limit())));
   const uint32_t depth_limit = uint32_t(std::clamp(
@@ -432,7 +432,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           for (const auto& L : lanes) {
             if (!L.occupied || !L.prefilling || L.q->cancel || !L.q->imgs.empty()) continue;
             if (L.adapter == m.prompt_adapter(q->lora_id) &&
-                canonical_shared_boundary(L.q->ids, q->ids, PFM, 128) > L.prompt_off) {
+                canonical_shared_boundary(L.q->ids, q->ids, PFM, 128, L.reused) > L.prompt_off) {
               allow_follower = true;
               break;
             }
@@ -1048,10 +1048,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       coalesce.reconcile(std::span<const PrefixCoalesce<MAXM>::Candidate>(cc.data(), nc),
           [&](const PrefixCoalesce<MAXM>::Candidate& a, const PrefixCoalesce<MAXM>::Candidate& b) -> size_t {
             if (a.key.speculative != b.key.speculative) return 0;
-            // Cut divergent shared prefixes on a canonical PFM chunk boundary (e.g. 2048)
-            // so both leader and follower preserve the exact same matmul batching as solo.
-            // Identical complete prompts share their full length directly.
-            return canonical_shared_boundary(a.ids, b.ids, PFM, 128);
+            const size_t origin = lanes[a.ticket.lane].reused;
+            if (origin != lanes[b.ticket.lane].reused) return 0;
+            return canonical_shared_boundary(a.ids, b.ids, PFM, 128, origin);
           });
     }
 
@@ -1110,7 +1109,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     // Allow a bounded decode burst between long prefill slices. Never delay
     // a short continuation, an exact mount, or a prefill with no ready peers.
     const size_t consumed = pf_lane ? pf_lane->prompt_off - pf_lane->reused : 0;
-    const size_t pf_limit = prefill_slice(pf_rem, pf_slice, pf_tail, PFM, consumed);
+    const size_t target = decoding_count ? pf_slice : PFM;
+    const size_t pf_limit = prefill_slice(pf_rem, target, pf_tail, PFM, consumed);
     if (pf_lane && did_work && decoding_count && pf_rem != SIZE_MAX &&
         pf_rem > pf_limit && decode_credit) {
       --decode_credit;
@@ -1125,14 +1125,12 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           ++peer.skipped;
       L.skipped = 0;
       if (decoding_count && pf_rem != SIZE_MAX && pf_rem > pf_limit) decode_credit = decode_quanta - 1;
-      size_t slice = decoding_count > 0 ? pf_limit : PFM;
+      size_t slice = pf_limit;
       // Single-flight swarm prefix detection: use PrefixCoalesce target when enabled,
       // otherwise keep existing pairwise boundary detection.
       size_t shared_boundary = 0;
       if (coalesce_on) {
         shared_boundary = coalesce.stop_at({L.lane, L.generation});
-        if (shared_boundary && shared_boundary > L.prompt_off && shared_boundary - L.prompt_off < slice)
-          slice = shared_boundary - L.prompt_off;
       } else if (checkpoints && L.q->imgs.empty()) {
         const uint32_t li = uint32_t(&L - lanes.data());
         for (uint32_t oi = 0; oi < nlanes; ++oi) {
@@ -1148,9 +1146,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
               other.skipped = 0;
           }
         }
-        if (shared_boundary && shared_boundary - L.prompt_off < slice)
-          slice = shared_boundary - L.prompt_off;
       }
+      // Plan toward the fork before splitting. Clipping only the very last
+      // launch can strand a verifier-sized fragment immediately before it.
+      if (shared_boundary > L.prompt_off)
+        slice = prefill_slice(shared_boundary - L.prompt_off, target, pf_tail, PFM, consumed);
       // A late sibling cannot use a full prompt checkpoint if its tail differs.
       // Keep one natural chunk boundary near the end of a cold suffix.
       const size_t end = L.prompt_off + slice;
@@ -1168,7 +1168,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // Normal MTP prefill consumes the next token as a shifted label.
       // Finish this chunk independently so either sibling can supply it.
       if (publish) suffix = suffix.first(slice);
-      auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel, !publish || save_logits);
+      auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel, !publish || save_logits, !publish);
       L.prompt_off += res.consumed;
       if (L.q->cancel) {
         finish_lane(L);
