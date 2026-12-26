@@ -228,6 +228,33 @@ int main() {
   assert(st_wrong.init(dir.string(), 0xDEADBEEF00000000ull, 1, 256, true));
   assert(st_wrong.ckpts.empty());
 
+  // A target-only capture in a draft-capable pool can keep deduplicating
+  // immutable trunk pages while another lane changes the final draft row.
+  {
+    CheckpointStore ar;
+    assert(ar.init((dir / "trunk").string(), 32, 1, 1, false));
+    auto trunk = src.view();
+    trunk.has_mtp = false;
+    const uint64_t generations[] = {11, 12, 13};
+    auto save = [&](const auto& tokens) {
+      return ar.save_checkpoint(tokens.data(), tokens.size(), src_pids, 3, trunk, gdp.data(), gdp.size(),
+                                0, 1, false, true, false, 0, generations);
+    };
+    assert(save(ids));
+    src.dk[511 * DRAFT_K_STRIDE] ^= 1;
+    assert(save(ids2));
+    assert(ar.stats.pages_written == 2 && ar.stats.pages_deduped == 2);
+    ar.scan_disk();
+    auto hit = ar.match(ids.data(), ids.size(), true, true);
+    assert(hit && !hit->has_mtp && !hit->speculative);
+    auto out = dst.view();
+    out.has_mtp = hit->has_mtp;
+    const auto draft = dst.dk;
+    assert(ar.load_checkpoint(*hit, dst_pids, 3, out, gdp_out));
+    assert(gdp_out == gdp && dst.dk == draft);
+    assert(!st2.match(ids.data(), ids.size(), true, false));
+  }
+
   // A single pack can serve multiple adapters. Reopening the store must
   // distinguish both the lookup key and every deduplicated page.
   {

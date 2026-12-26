@@ -526,8 +526,12 @@ Full-prefill adapter weights and their slot order also affect that selection.
 The disk budget applies separately to each subdirectory. Account for retained
 files when switching packs or settings.
 
-Only complete immutable pages are shared. Speculative pages include the
-successor needed by the last draft row. Failed reads invalidate the affected
+Only complete immutable pages are shared. Their identity covers the token
+prefix and the saved page contents. A warm continuation can compute different
+KV for the same tokens as a single wide prefill. Speculative pages also
+include the successor needed by the last draft row. Target-only checkpoints
+omit draft data and resume without speculation, even in a draft-capable
+worker. Failed reads invalidate the affected
 entries so that a subsequent prefill can repair them. Successful reads update
 eviction order across restarts.
 

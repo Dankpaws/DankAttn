@@ -177,14 +177,16 @@ struct Model::Impl {
   };
   std::vector<RadixCkpt> ckpts;
   nemochonk::kvstore::CheckpointStore kv_store;
-  nemochonk::kvstore::KvBuffers kv_buffers_view() {
+  nemochonk::kvstore::KvBuffers kv_buffers_view(bool draft = true) {
     nemochonk::kvstore::KvBuffers b{};
-    b.has_mtp = m.has_mtp;
+    // AR captures own only the trunk. Other lanes can still write shifted
+    // draft labels on a borrowed page, and those bytes have no AR meaning.
+    b.has_mtp = m.has_mtp && draft;
     for (uint32_t l = 0; l < N_DSA && l < slot.trunk.size(); ++l) {
       auto& tk = slot.trunk[l];
       b.trunk[l] = {tk.k.contents, tk.v.contents, tk.sk.contents, tk.sv.contents, tk.index.contents, tk.scale.contents};
     }
-    if (m.has_mtp) {
+    if (b.has_mtp) {
       auto& dk = slot.draft;
       b.draft = {dk.k.contents, dk.v.contents, nullptr, nullptr, dk.index.contents, dk.scale.contents};
     }
@@ -232,7 +234,8 @@ struct Model::Impl {
     }
     m.gpu.wait_copies();
     std::vector<uint8_t> gdp_bytes;
-    if (!kv_store.load_checkpoint(meta, pids.data(), need_pages, kv_buffers_view(), gdp_bytes, snapshot_bytes(meta))) {
+    if (!kv_store.load_checkpoint(meta, pids.data(), need_pages, kv_buffers_view(meta.has_mtp),
+                                  gdp_bytes, snapshot_bytes(meta))) {
       rollback();
       return nullptr;
     }
@@ -3154,7 +3157,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         if (impl->kv_store.enabled) {
           gpu.wait_copies();
           impl->kv_store.save_checkpoint(c.ids.data(), c.ids.size(), c.pages.data(), uint32_t(c.pages.size()),
-                                         impl->kv_buffers_view(), c.data.data(), impl->snapshot_bytes(c),
+                                         impl->kv_buffers_view(c.speculative), c.data.data(), impl->snapshot_bytes(c),
                                          c.mtp_pos, c.pending, c.speculative, c.has_logits, false, c.adapter,
                                          c.page_gens, c.ckpt_id);
         }
@@ -3199,7 +3202,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     dst->parent_ckpt_id = impl->find_ckpt_by_id(parent_id) ? parent_id : 0;
     dst->adapter = adapter;
     dst->pending = pending ? pending : 1u;
-    dst->mtp_pos = mtp_pos;
+    dst->mtp_pos = speculative ? mtp_pos : 0;
     dst->speculative = speculative;
     dst->has_logits = with_logits;
     dst->last_used = ++clock_tick;
@@ -3228,7 +3231,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     if (impl->kv_store.enabled) {
       gpu.wait_copies();
       impl->kv_store.save_checkpoint(dst->ids.data(), dst->ids.size(), dst->pages.data(), uint32_t(dst->pages.size()),
-                                     impl->kv_buffers_view(), dst->data.data(), impl->snapshot_bytes(*dst),
+                                     impl->kv_buffers_view(dst->speculative), dst->data.data(), impl->snapshot_bytes(*dst),
                                      dst->mtp_pos, dst->pending, dst->speculative, dst->has_logits, false, dst->adapter,
                                      dst->page_gens, dst->ckpt_id);
     }

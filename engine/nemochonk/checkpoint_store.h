@@ -569,7 +569,10 @@ public:
       const size_t n = c.ids.size();
       if (c.invalid || !n || n > len) continue;
       if (n == len && !c.has_logits) continue;
-      if (c.has_mtp != has_mtp || c.adapter != adapter) continue;
+      // A draft-capable worker can also mount a target-only checkpoint.
+      // As in the RAM cache, that continuation runs without drafting.
+      if (c.adapter != adapter || (c.has_mtp && !has_mtp)) continue;
+      if (c.speculative && c.has_mtp != has_mtp) continue;
       if (c.speculative && has_mtp && c.mtp_pos + c.pending != n) continue;
       if (!std::equal(c.ids.begin(), c.ids.end(), ids)) continue;
       if (!best || n > best->ids.size() ||
