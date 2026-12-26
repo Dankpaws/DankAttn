@@ -1,0 +1,160 @@
+#include "nemochonk/checkpoint_store.h"
+#include <cassert>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <numeric>
+
+using namespace nemochonk::kvstore;
+
+struct FakePool {
+  uint32_t npages;
+  bool has_mtp;
+  std::array<std::vector<uint8_t>, TRUNK_LAYERS> tk, tv, tsk, tsv, tidx, tisc;
+  std::vector<uint8_t> dk, dv, didx, disc;
+
+  FakePool(uint32_t n, bool mtp) : npages(n), has_mtp(mtp) {
+    const size_t toks = size_t(n) * PAGE_TOKENS;
+    for (uint32_t l = 0; l < TRUNK_LAYERS; ++l) {
+      tk[l].resize(toks * TRUNK_K_STRIDE);
+      tv[l].resize(toks * TRUNK_V_STRIDE);
+      tsk[l].resize(toks * TRUNK_SK_STRIDE);
+      tsv[l].resize(toks * TRUNK_SV_STRIDE);
+      tidx[l].resize(toks * TRUNK_IDX_STRIDE);
+      tisc[l].resize(toks * TRUNK_ISC_STRIDE);
+    }
+    if (mtp) {
+      dk.resize(toks * DRAFT_K_STRIDE);
+      dv.resize(toks * DRAFT_V_STRIDE);
+      didx.resize(toks * DRAFT_IDX_STRIDE);
+      disc.resize(toks * DRAFT_ISC_STRIDE);
+    }
+  }
+
+  KvBuffers view() {
+    KvBuffers b{};
+    b.has_mtp = has_mtp;
+    for (uint32_t l = 0; l < TRUNK_LAYERS; ++l) {
+      b.trunk[l] = {tk[l].data(), tv[l].data(), tsk[l].data(), tsv[l].data(), tidx[l].data(), tisc[l].data()};
+    }
+    if (has_mtp) b.draft = {dk.data(), dv.data(), nullptr, nullptr, didx.data(), disc.data()};
+    return b;
+  }
+
+  void fill_pattern(uint32_t pid, uint8_t seed) {
+    const size_t base = size_t(pid) * PAGE_TOKENS;
+    auto fill = [&](std::vector<uint8_t>& buf, size_t stride, uint8_t salt) {
+      for (size_t t = 0; t < PAGE_TOKENS; ++t) {
+        uint8_t* p = buf.data() + (base + t) * stride;
+        for (size_t i = 0; i < stride; ++i) p[i] = uint8_t((seed * 31 + salt * 17 + t * 7 + i) & 0xFF);
+      }
+    };
+    for (uint32_t l = 0; l < TRUNK_LAYERS; ++l) {
+      fill(tk[l], TRUNK_K_STRIDE, uint8_t(l * 6 + 1));
+      fill(tv[l], TRUNK_V_STRIDE, uint8_t(l * 6 + 2));
+      fill(tsk[l], TRUNK_SK_STRIDE, uint8_t(l * 6 + 3));
+      fill(tsv[l], TRUNK_SV_STRIDE, uint8_t(l * 6 + 4));
+      fill(tidx[l], TRUNK_IDX_STRIDE, uint8_t(l * 6 + 5));
+      fill(tisc[l], TRUNK_ISC_STRIDE, uint8_t(l * 6 + 6));
+    }
+    if (has_mtp) {
+      fill(dk, DRAFT_K_STRIDE, 91);
+      fill(dv, DRAFT_V_STRIDE, 92);
+      fill(didx, DRAFT_IDX_STRIDE, 93);
+      fill(disc, DRAFT_ISC_STRIDE, 94);
+    }
+  }
+};
+
+int main() {
+  namespace fs = std::filesystem;
+  const fs::path dir = "/tmp/test_nc_checkpoint_store";
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+
+  // 1. Save a non-page-aligned speculative checkpoint (529 tokens = 2 full + 17 tail, mtp_pos=526, pending=3).
+  FakePool src(4, true), dst(4, true);
+  src.fill_pattern(0, 11);
+  src.fill_pattern(1, 22);
+  src.fill_pattern(2, 33);
+  std::vector<uint32_t> ids(529);
+  std::iota(ids.begin(), ids.end(), 100);
+  uint32_t src_pids[3] = {0, 1, 2};
+  std::vector<uint8_t> gdp(4096);
+  for (size_t i = 0; i < gdp.size(); ++i) gdp[i] = uint8_t((i * 13 + 7) & 0xFF);
+
+  CheckpointStore st;
+  assert(st.init(dir.string(), 0xCAFEBABE12345678ull, 1, 256, true));
+  assert(st.save_checkpoint(ids.data(), ids.size(), src_pids, 3, src.view(), gdp.data(), gdp.size(),
+                            526, 3, true, true));
+  assert(st.stats.saves == 1);
+  assert(st.stats.pages_written == 2); // pages 0 and 1 are immutable (< 526/256 = 2)
+  assert(st.stats.clean_skips == 0);
+
+  // 2. Dirty-tracked zero-wear skip on identical save.
+  const uint64_t wr_before = st.stats.bytes_written;
+  assert(st.save_checkpoint(ids.data(), ids.size(), src_pids, 3, src.view(), gdp.data(), gdp.size(),
+                            526, 3, true, true));
+  assert(st.stats.clean_skips == 1);
+  assert(st.stats.bytes_written == wr_before);
+
+  // 3. Branch deduplication: child shares first 512 tokens, diverges at token 512.
+  auto ids2 = ids;
+  ids2[512] = 99999;
+  assert(st.save_checkpoint(ids2.data(), ids2.size(), src_pids, 3, src.view(), gdp.data(), gdp.size(),
+                            526, 3, true, true));
+  assert(st.stats.saves == 2);
+  assert(st.stats.pages_deduped == 2); // Both full pages deduplicated!
+  assert(st.stats.pages_written == 2); // No new .ncp files written!
+
+  // 4. Restart simulation: fresh CheckpointStore scans disk and restores into different physical pages.
+  CheckpointStore st2;
+  assert(st2.init(dir.string(), 0xCAFEBABE12345678ull, 1, 256, true));
+  assert(st2.ckpts.size() == 2);
+  const auto* m = st2.match(ids.data(), ids.size(), true, true);
+  assert(m != nullptr && m->ids.size() == 529);
+  uint32_t dst_pids[3] = {3, 1, 0}; // intentionally scrambled physical IDs
+  std::vector<uint8_t> gdp_out;
+  assert(st2.load_checkpoint(*m, dst_pids, 3, dst.view(), gdp_out));
+  assert(gdp_out == gdp);
+
+  // Verify every single byte of trunk + draft across full pages and the 17-token tail!
+  for (uint32_t p = 0; p < 3; ++p) {
+    const uint32_t cnt = (p < 2) ? PAGE_TOKENS : 17u;
+    const size_t sb = size_t(src_pids[p]) * PAGE_TOKENS;
+    const size_t db = size_t(dst_pids[p]) * PAGE_TOKENS;
+    for (uint32_t l = 0; l < TRUNK_LAYERS; ++l) {
+      assert(std::memcmp(src.tk[l].data() + sb * TRUNK_K_STRIDE, dst.tk[l].data() + db * TRUNK_K_STRIDE, cnt * TRUNK_K_STRIDE) == 0);
+      assert(std::memcmp(src.tv[l].data() + sb * TRUNK_V_STRIDE, dst.tv[l].data() + db * TRUNK_V_STRIDE, cnt * TRUNK_V_STRIDE) == 0);
+      assert(std::memcmp(src.tsk[l].data() + sb * TRUNK_SK_STRIDE, dst.tsk[l].data() + db * TRUNK_SK_STRIDE, cnt * TRUNK_SK_STRIDE) == 0);
+      assert(std::memcmp(src.tsv[l].data() + sb * TRUNK_SV_STRIDE, dst.tsv[l].data() + db * TRUNK_SV_STRIDE, cnt * TRUNK_SV_STRIDE) == 0);
+      assert(std::memcmp(src.tidx[l].data() + sb * TRUNK_IDX_STRIDE, dst.tidx[l].data() + db * TRUNK_IDX_STRIDE, cnt * TRUNK_IDX_STRIDE) == 0);
+      assert(std::memcmp(src.tisc[l].data() + sb * TRUNK_ISC_STRIDE, dst.tisc[l].data() + db * TRUNK_ISC_STRIDE, cnt * TRUNK_ISC_STRIDE) == 0);
+    }
+    assert(std::memcmp(src.dk.data() + sb * DRAFT_K_STRIDE, dst.dk.data() + db * DRAFT_K_STRIDE, cnt * DRAFT_K_STRIDE) == 0);
+    assert(std::memcmp(src.dv.data() + sb * DRAFT_V_STRIDE, dst.dv.data() + db * DRAFT_V_STRIDE, cnt * DRAFT_V_STRIDE) == 0);
+  }
+
+  // 5. Pack fingerprint mismatch rejects stale checkpoints.
+  CheckpointStore st_wrong;
+  assert(st_wrong.init(dir.string(), 0xDEADBEEF00000000ull, 1, 256, true));
+  assert(st_wrong.ckpts.empty());
+
+  // 6. Corruption detection: flip 1 byte in a page file and verify load_checkpoint rejects it.
+  {
+    const auto pp = st2.page_path(m->page_hashes[0]);
+    std::fstream f(pp, std::ios::binary | std::ios::in | std::ios::out);
+    f.seekg(64);
+    char c = 0;
+    f.read(&c, 1);
+    c ^= 0x55;
+    f.seekp(64);
+    f.write(&c, 1);
+  }
+  assert(!st2.load_checkpoint(*m, dst_pids, 3, dst.view(), gdp_out));
+  assert(st2.stats.restore_failures == 1);
+
+  fs::remove_all(dir, ec);
+  std::puts("test_nc_checkpoint_store PASS");
+  return 0;
+}
