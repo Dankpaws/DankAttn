@@ -5,14 +5,14 @@ or --gdp-gates to compile and exercise the GDP gate adapter specialization.
 All weights and disk checkpoints created by this test live in a temporary directory.
 """
 import argparse
-from io import BytesIO
 import json
 import os
 from pathlib import Path
 import random
 import struct
-import subprocess
 import tempfile
+
+from nemochonk_scored import run_scored
 
 
 def adapter(path, seed, wo=False, gdp_gates=False):
@@ -53,43 +53,7 @@ def check(pack, root, wo=False, gdp_gates=False):
             env["DANKATTN_NC_LORA_DECODE_ONLY"] = "0"
         if disk:
             env.update(DANKATTN_NC_KV_DIR=str(root / "cache"), DANKATTN_NC_KV_MIN_TOKENS="128")
-        commands = bytearray()
-        for rid, (slot, ids, count, masks) in enumerate(cases, 1):
-            flags = 32768 | 128 | (64 if masks else 0)
-            commands.extend(struct.pack(f"<4sII{len(ids)}I3IffIQII", b"OPUS", rid, len(ids),
-                                        *ids, count, flags, 0, 0., 1., 20, 123, 3, slot))
-            for allowed in masks:
-                commands.extend(struct.pack(f"<4sII{len(allowed)}I", b"OPMK", rid, len(allowed), *allowed))
-        proc = subprocess.run(["build/dankattn-nemochonk", pack, "serve"], env=env, input=commands,
-                              stdout=subprocess.PIPE, timeout=180, check=True)
-        stream = BytesIO(proc.stdout)
-
-        def read(fmt):
-            return struct.unpack("<" + fmt, stream.read(struct.calcsize("<" + fmt)))
-
-        assert read("II") == (lanes, 0xFFFFFFFD)
-        tokens = [[] for _ in cases]
-        scores = [[] for _ in cases]
-        reused = [None] * len(cases)
-        while stream.tell() < len(proc.stdout):
-            rid, word = read("II")
-            i = rid - 1
-            assert 0 <= i < len(cases) and reused[i] is None
-            if word == 0xFFFFFFFF:
-                reused[i], n, generated, *_ = read("6I2f")
-                assert n == len(cases[i][1]) and generated == len(tokens[i]) == cases[i][2]
-                assert [x[0] for x in scores[i]] == tokens[i]
-            elif word == 0xFFFFFFFB:
-                tok, lp, k = read("IfI")
-                scores[i].append((tok, lp, tuple(read("If") for _ in range(k))))
-            elif word == 0xFFFFFFFE:
-                error = stream.read(read("I")[0])
-                assert cases[i][0] == 9 and b"invalid adapter slot" in error, error
-                reused[i] = -1
-            else:
-                tokens[i].append(word)
-        assert None not in reused
-        return scores, reused
+        return run_scored(pack, env, cases, invalid_slot=9)
 
     # Without cache hits, every adapter must affect both short and large prefill.
     cold, _ = run([(s, prompt[:n], 1, ()) for n in (16, 17, 512) for s in range(3)], full=True)
