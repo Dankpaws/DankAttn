@@ -351,8 +351,22 @@ class WireFloat(float):
 def exact_dumps(value, *, sort_keys=False, ensure_ascii=False, separators=(",", ":")):
     """Serialize JSON trees without converting Decimal or wire numbers to binary64."""
     comma, colon = separators
+    # Schema names and string literals dominate this walk. Use the standard
+    # encoder's string primitive directly instead of constructing a JSONEncoder
+    # for every key. Keep the number lexeme and ordering rules below.
+    quote = json.encoder.encode_basestring_ascii if ensure_ascii else json.encoder.encode_basestring
 
     def encode(v):
+        if isinstance(v, str):
+            return quote(v)
+        if v is None:
+            return "null"
+        if v is True:
+            return "true"
+        if v is False:
+            return "false"
+        if type(v) is int:
+            return str(v)
         if isinstance(v, WireFloat):
             return v.lexeme
         if isinstance(v, Decimal):
@@ -361,7 +375,8 @@ def exact_dumps(value, *, sort_keys=False, ensure_ascii=False, separators=(",", 
             return str(v)
         if isinstance(v, dict):
             keys = sorted(v) if sort_keys else v
-            return "{" + comma.join(json.dumps(k, ensure_ascii=ensure_ascii) + colon + encode(v[k]) for k in keys) + "}"
+            return "{" + comma.join((quote(k) if isinstance(k, str) else json.dumps(k, ensure_ascii=ensure_ascii))
+                                    + colon + encode(v[k]) for k in keys) + "}"
         if isinstance(v, (list, tuple)):
             return "[" + comma.join(map(encode, v)) + "]"
         return json.dumps(v, allow_nan=False, ensure_ascii=ensure_ascii)

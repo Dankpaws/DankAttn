@@ -155,6 +155,21 @@ class _ByteTok(_ToyTok):
 
 
 class TestGrammarCache(unittest.TestCase):
+    def test_schema_key_and_exact_json_strings(self):
+        from decimal import Decimal
+        from json_schema_dfa import WireFloat, exact_dumps
+
+        text = '"\\\b\f\n\r\t\0 café \U0001f9ed \ud812'
+        value = {text: [text, True, False, None, -2, 0.125], "a": {"字": "Ω"}}
+        for ascii_only, ordered, separators in itertools.product(
+                (True, False), (True, False), ((",", ":"), (", ", ": "))):
+            opts = dict(ensure_ascii=ascii_only, sort_keys=ordered, separators=separators)
+            self.assertEqual(exact_dumps(value, **opts), json.dumps(value, **opts))
+        literal = "1.0000000000000000000000000001"
+        numbers = [WireFloat(literal), Decimal(literal)]
+        self.assertEqual(exact_dumps({text: numbers}, ensure_ascii=True),
+                         "{" + json.dumps(text) + ":[" + literal + "," + literal + "]}")
+
     def test_validated_responses_keep_independent_validators(self):
         import json_schema_dfa as js
         from engine_frontend import BadRequest, parse_chat_params
