@@ -1261,9 +1261,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   ple_event = [C.dev newSharedEvent];
   ple_e = C.buf(size_t(M) * H * 2);
   h_tgt = C.buf(size_t(M) * W * 4);
-  // Only mtp_lanes gathers into hsrc. Its aggregate row count is bounded
-  // by VMAX, independent of the much larger prefill tile used by h_tgt.
-  hsrc = C.buf(size_t(VMAX) * W * 4);
+  // Only a joint verify writes this buffer. Pending accept rows survive
+  // prefill or ordinary decode on the driver before the next round.
+  lane_h_tgt = C.buf(size_t(VMAX) * W * 4);
   // encode_mtp() chunks prefill at MP / HC rows and decode/lanes at <= VMAX rows.
   const size_t mtp_h_rows = std::max<size_t>(size_t(VMAX), (size_t(M) + HC - 1u) / HC);
   mtp_h = C.buf(mtp_h_rows * W * 4);

@@ -245,7 +245,7 @@ struct Model {
   // scratch
   id<MTLBuffer> ids, h, hn, hnf, ydn, df, inj, ymw, x, xf, yin, of, yo, topi, topw, sgate, shf, slots, nslots,
       slot_of, rmask, ygu, af, yd, ysh, moe_o, logits, amax_i, amax_v, rope, rope_blk, q, gate, iq, scores, sel, nsel,
-      ple_e, ple_gv, ple_gvn, mix_x, part, counters, h_tgt, hsrc, mtp_h, seed_h, erows, pe, ph;
+      ple_e, ple_gv, ple_gvn, mix_x, part, counters, h_tgt, lane_h_tgt, mtp_h, seed_h, erows, pe, ph;
   id<MTLComputePipelineState> k_copy, k_rms_frag, k_mtp_fuse, k_route_rows, k_plan_tiles, k_gather, k_comb_tiles;
   bool fused_layout = false, attn_mma = false, attn_tile_splits = false;
   bool kv8 = kv8_default();  // K/V caches as int8 + half scale per 32 dims (attn.metal kv8_scales)
@@ -466,7 +466,7 @@ struct Model {
   uint32_t mtp_pos = 0, seed = 0, prev_dn_N = 0;
   uint32_t mtp_lane_origin = 0;  // first target position represented by a newly seeded MTP lane suffix
   uint32_t spec_level = 0;  // joint speculation: log2 of this lane's chain depth
-  uint32_t acc_src0 = 0;
+  uint32_t acc_src0 = 0;  // driver lane_h_tgt row of this lane's first pending accept pair
   id<MTLBuffer> dump_h = nil, dump_moe = nil;
   // btest: weight bytes the step reads. Dense matmuls are counted on the host; each layer's distinct
   // expert count (the router's nslots) is copied to dump_nslots[layer]
@@ -476,7 +476,7 @@ struct Model {
   id<MTLBuffer> dump_nslots = nil;
   id<MTLComputePipelineState> k_route16 = nil;
   id<MTLComputePipelineState> k_route1 = nil;  // moe_route at M = 1 (plain decode)
-  id<MTLComputePipelineState> k_copy_u32;  // dtest: every layer's streams and pending MoE output    // joint speculation: driver h_tgt row of this lane's first pending accept pair
+  id<MTLComputePipelineState> k_copy_u32;
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;
   // sampling (temp <= 0: greedy)

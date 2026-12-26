@@ -1339,7 +1339,11 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output 
   }
   if (MH) encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
   if (rc.branch_logits) return MH;  // branches save h directly and have no drafter
-  if (dec(M)) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
+  if (dec(M)) {
+    // The joint verify can leave pending pairs for *other* lanes when
+    // this driver is immediately reused for an unrelated request.
+    copy(rc, h, 0, dankattn::qwen_pf::joint_verify(lane_rows, mode) ? lane_h_tgt : h_tgt, 0, M, H * HC);
+  }
   if (keep_h_tgt && final_df2_tap) emit_final_df2_tap(!dec(M) ? h_tgt : h, !dec(M));
   if (output != Output::Tokens) copy(rc, keep_h_tgt ? h_tgt : h, M - 1, h_last_row, 0, 1, H * HC);
   return MH;
@@ -4446,7 +4450,9 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   if (lane_batch) lanes_tables();
   Rec rc;
   begin(rc, nullptr);
-  for (auto& ln : jl) copy(rc, src[size_t(ln.slot)].first, src[size_t(ln.slot)].second, hsrc, ln.row0, ln.M, H * HC);
+  // Gather the pending lane_h_tgt rows or individual lane seeds into
+  // ordinary scratch. No extra buffer or copy is needed for interleaving.
+  for (auto& ln : jl) copy(rc, src[size_t(ln.slot)].first, src[size_t(ln.slot)].second, h_tgt, ln.row0, ln.M, H * HC);
   EmbArgs ea{M, H, 1};
   id<MTLComputeCommandEncoder> e = rc.op("embed");
   [e setComputePipelineState:k_embed];
@@ -4466,7 +4472,7 @@ std::vector<uint32_t> Model::mtp_lanes(const std::vector<Model*>& lanes, const s
   mm(rc, "mm.mtp.fc", mtp_fc_emb, xf, pe, M);
   e = rc.op("rms_frag");
   [e setComputePipelineState:k_rms_frag];
-  [e setBuffer:hsrc offset:0 atIndex:0];
+  [e setBuffer:h_tgt offset:0 atIndex:0];
   [e setBuffer:mtp_norm_hid.b offset:mtp_norm_hid.off atIndex:1];
   [e setBuffer:hnf offset:0 atIndex:2];
   [e setBytes:&rh length:sizeof rh atIndex:3];
@@ -4628,7 +4634,7 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       if (SERIAL) m.ensure_kv_cap(size_t(m.mtp_pos) + (j ? 1 : acc[k].size()));
       ml.push_back(&m);
       mt.push_back(j == 0 ? acc[k] : std::vector<uint32_t>{d[k][j - 1]});
-      ms.push_back(j == 0 ? std::pair{drv.h_tgt, m.acc_src0} : std::pair{m.seed_h_lane[k], 0u});
+      ms.push_back(j == 0 ? std::pair{drv.lane_h_tgt, m.acc_src0} : std::pair{m.seed_h_lane[k], 0u});
       seed.push_back(m.seed_h_lane[k]);
       ran.push_back(k);
     }

@@ -61,9 +61,34 @@ static void check_mtp_cuts() {
   }
 }
 
+static void check_pending_lane_rows() {
+  using namespace dankattn::qwen_pf;
+  // Two lanes share a verify. The driver then admits a prefill or advances
+  // a non-speculative request before the other lane consumes its pairs.
+  for (uint32_t k = 0; k <= 7; ++k) for (uint32_t accepted = 0; accepted <= k; ++accepted) {
+    const uint32_t appended = k ? k - 1 : 0, start = 4096;
+    uint32_t pos = start + appended, keep;
+    assert(rewind_mtp_pos(false, pos, appended, accepted, appended, keep));
+    const uint32_t pending = accepted - keep + 1;
+    assert(pos + pending == start + accepted + 1 && pending <= 2);
+    for (uint32_t row0 : {0u, 8u}) {
+      uint32_t rows[2][16]{};
+      auto& verify = rows[joint_verify(true, 1)];
+      std::iota(verify, verify + 16, 100u);
+      for (bool lanes : {false, true}) for (int mode : {0, 1}) {
+        if (lanes && mode == 1) continue;
+        std::fill_n(rows[joint_verify(lanes, mode)], 16, 42u);
+      }
+      for (uint32_t i = 0; i < pending; ++i)
+        assert(verify[row0 + keep + i] == 100 + row0 + keep + i);
+    }
+  }
+}
+
 int main() {
   using namespace dankattn::qwen_pf;
   check_mtp_cuts();
+  check_pending_lane_rows();
   // Reverse worker order so a cross-range dependency cannot pass by accident.
   for (uint32_t p0 : {0u, 3u, 131071u}) for (uint32_t ratio : {1u, 4u, 64u}) {
     constexpr uint32_t rows = 137, rot = 64;

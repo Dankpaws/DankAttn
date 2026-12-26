@@ -69,6 +69,12 @@ struct MtpBoundary {
   }
 };
 
+// A joint verify leaves pending accept rows on its driver. Interleaved
+// prefill, solo verify and ordinary lane decode all need separate scratch.
+constexpr bool joint_verify(bool lanes, int mode) {
+  return lanes && mode == 1;
+}
+
 // A late fork can skip only whole prefill tiles. Keep the sampling anchor
 // and, for DF2, enough real prompt rows to rebuild the entire draft window.
 // Plain MTP has no bounded window and cannot borrow a target-only checkpoint.
