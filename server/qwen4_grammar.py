@@ -28,9 +28,13 @@ its values), anything else as JSON. Other tools' keys and values are free text. 
 """
 from __future__ import annotations
 
-from types import SimpleNamespace
+import re
+from types import MappingProxyType, SimpleNamespace
 
-from json_schema_dfa import JsonSchemaDFA, VocabMasker, token_bytes, _resolve_ref
+from json_schema_dfa import (
+    JsonSchemaDFA, MaskIds, VocabMasker, _JSON_BOUNDARY, _JSON_CHARS, _grammar_cache_enabled,
+    _init_grammar, _json_program, _mask_ids, _resolve_ref, _scan_runs, _token_tables, token_bytes,
+)
 from qwen4_tools import CALL_CLOSE, CALL_OPEN, _schema_type
 
 THINK_END = "\ufdd2"
@@ -38,8 +42,9 @@ REJECT = "\ufdd3"
 MARKERS = (CALL_OPEN, CALL_CLOSE, THINK_END)
 VALUE_END = "\n</parameter>"
 _NAME_STOP = set(">\n<" + CALL_OPEN + CALL_CLOSE + THINK_END + REJECT)
+_JSON_KEY_BOUNDARY = re.compile(_JSON_BOUNDARY.pattern + "|[" + "".join(MARKERS) + "]")
 # characters JSON can take outside a string (whitespace, structure, numbers, true / false / null)
-JSON_CHARS = list(" \t\n\r{}[],:\"-+.0123456789eEtrufalsn")
+JSON_CHARS = list(_JSON_CHARS)
 
 
 class TokView:
@@ -147,6 +152,8 @@ class Q4Masker:
             else:
                 self.jsafe_ids.append(tid)
         self.gcache: dict = {}
+        self._q4free_base_set: frozenset[int] | None = None
+        self._q4free_extras: list[tuple] = []
         # second level: first char -> second char -> [(id, text)], so one test rejects a whole group
         self.by_two: dict[str, dict[str, list[tuple[int, str]]]] = {}
         for ch, items in self.by_first.items():
@@ -155,6 +162,19 @@ class Q4Masker:
                 g.setdefault(s[1] if len(s) > 1 else "", []).append((tid, s))
         self._vstr: dict[int, tuple[list[int], list[tuple[int, str]]]] = {}
         self._names: tuple[list[int], list[tuple[int, str]]] | None = None
+        self._tables = None
+        if _grammar_cache_enabled():
+            self._prepare_tables()
+
+    def _prepare_tables(self):
+        # Match scan()'s bucket order, including its exclusion of control IDs in keys.
+        def items():
+            return ((tid, s) for groups in self.by_two.values() for group in groups.values()
+                    for tid, s in group if s not in MARKERS)
+
+        kind = ("qwen4", tuple(self.marker_ids.items()))
+        self._fingerprint, self._tables = _token_tables(
+            self, kind, items, _JSON_KEY_BOUNDARY, order=self.text_ids)
 
     def vstr_classes(self, j: int):
         """From string-value state j: (ids that stay inside the value, [(id, text after the value ended)])."""
@@ -222,7 +242,23 @@ class Q4Masker:
         elif dfa.plain_string():
             candidates = self.jsafe_ids + [t for t, s in self.junsafe if top.accepts_token(s)]
         elif dfa.mode.startswith("str"):
-            candidates = [t for t in self.scan(top) if self.id_to_str[t] not in MARKERS]
+            use_runs = False
+            chars = None
+            if self._tables is not None and getattr(top, "_grammar_id", None) is not None and not top.dead:
+                if dfa.mode == "string" and dfa.str_is_key:
+                    starts = dfa._string_starts()
+                    if starts is None:
+                        use_runs = True
+                    else:
+                        chars = (ch for ch in self.by_two if ch in starts)
+                elif dfa.mode != "string":
+                    starts = dfa._string_starts()
+                    if starts is not None:
+                        chars = (ch for ch in self.by_two if ch in starts)
+            if use_runs:
+                candidates = _scan_runs(self._tables[0], top)
+            else:
+                candidates = [t for t in self.scan(top, chars) if self.id_to_str[t] not in MARKERS]
         else:
             candidates = self.scan(top, JSON_CHARS)
         if not self.fragments:
@@ -240,38 +276,121 @@ class Q4Masker:
         cache[key] = out
 
     def allowed_ids(self, dfa, eos_ids=(), cache=None) -> list[int]:
+        return _mask_ids(self, dfa, eos_ids, cache)
+
+    def _allowed_ids(self, dfa, eos_ids, cache):
         complete = dfa.is_complete()
         if complete and not (isinstance(dfa, JsonSchemaDFA) and dfa.can_extend()):
-            return list(eos_ids)
+            return MaskIds(self.size, eos_ids), False
+        if isinstance(dfa, ToolGrammar):
+            if dfa.mode == "free":
+                base = self.gcache.get(("q4free",))
+                hit = base is not None
+                if base is None:
+                    base = self.gcache[("q4free",)] = MaskIds(self.size, self.text_ids + [self.marker_ids[CALL_OPEN]])
+                    self._q4free_base_set = frozenset(base)
+                elif self._q4free_base_set is None:
+                    self._q4free_base_set = frozenset(base)
+                if not eos_ids:
+                    return base, hit
+                canon_eos = tuple(dict.fromkeys(eos_ids))
+                extra = tuple(e for e in canon_eos if e not in self._q4free_base_set)
+                if not extra:
+                    return base, hit
+                key = ("q4free", extra)
+                out = self.gcache.get(key)
+                if out is not None:
+                    return out, True
+                if cache is not None:
+                    out = cache.get(key)
+                    if out is not None:
+                        return out, True
+                out = MaskIds(self.size, base + list(extra))
+                # Cap process-global free-text variants so varying per-request stop tokens
+                # cannot retain unbounded multi-MiB masks across the server's lifetime.
+                if len(self._q4free_extras) < 8:
+                    self._q4free_extras.append(key)
+                    self.gcache[key] = out
+                elif cache is not None:
+                    self.remember(cache, key, out)
+                return out, False
+            if cache is not None:
+                ekey = ("q4eos", dfa.cache_key(), tuple(eos_ids))
+                cached = cache.get(ekey)
+                if cached is not None:
+                    return cached, True
+            out, hit = dfa._allowed(self, cache)
+            if (complete or (getattr(dfa, "accepts_eos", None) and dfa.accepts_eos())) and eos_ids:
+                out_set = set(out)
+                extra = [e for e in eos_ids if e not in out_set]
+                if extra:
+                    out = MaskIds(self.size, out + extra)
+            if not isinstance(out, MaskIds):
+                out = MaskIds(self.size, out)
+            if cache is not None:
+                self.remember(cache, ekey, out)
+            return out, hit
         if hasattr(dfa, "allowed"):
             out = dfa.allowed(self, cache)
+            hit = False
         else:  # JsonSchemaDFA: no markers inside JSON
-            key = ("json", dfa.cache_key())
-            out = cache.get(key) if cache is not None else None
+            out = None
+            if cache is not None:
+                key = ("json", dfa.cache_key())
+                out = cache.get(key)
+            hit = out is not None
             if out is None:
-                out = self.json_allowed(dfa)
+                out = MaskIds(self.size, self.json_allowed(dfa))
                 if cache is not None:
                     self.remember(cache, key, out)
-        if complete or (getattr(dfa, "accepts_eos", None) and dfa.accepts_eos()):
-            out = out + [e for e in eos_ids if e not in out]
-        return out
+        if (complete or (getattr(dfa, "accepts_eos", None) and dfa.accepts_eos())) and eos_ids:
+            out_set = set(out)
+            extra = [e for e in eos_ids if e not in out_set]
+            if extra:
+                out = MaskIds(self.size, out + extra)
+        return out, hit
+
+
+def _value_program(cached, raw, sch, root):
+    kind = _schema_type(sch) if sch else None
+    if sch and "const" in sch and isinstance(sch["const"], str):
+        return "venum", (sch["const"],) if cached else [sch["const"]]
+    if kind == "string" and isinstance(sch.get("enum"), list) and all(isinstance(v, str) for v in sch["enum"]):
+        return "venum", tuple(sch["enum"]) if cached else list(sch["enum"])
+    if sch is None or kind in (None, "string"):
+        return "vstr", None
+    return "vjson", _json_program(cached, raw if raw is not None else sch, root)
+
+
+def _tool_program(cached, tools, required, only, parallel):
+    fns = {}
+    for t in tools or []:
+        fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"]:
+            fns[fn["name"]] = fn
+    if only is not None:
+        fns = {only: fns[only]} if only in fns else {}
+    if not fns:
+        raise ValueError("no tools to call")
+    names = sorted(fns)
+    if not cached:
+        return fns, names, None
+    values = {}
+    for name, fn in fns.items():
+        root = fn.get("parameters")
+        if fn.get("strict") is True and isinstance(root, dict):
+            for key, raw in (root.get("properties") or {}).items():
+                sch = _resolve_ref(raw or {}, root)
+                values[name, key] = _value_program(True, raw, sch, root)
+    return MappingProxyType(fns), tuple(names), MappingProxyType(values)
 
 
 class ToolGrammar:
     """Character state machine for Qwen4 tool calls (see the module docstring)."""
 
     def __init__(self, tools: list, *, required: bool, only: str | None = None, parallel: bool = True):
-        fns = {}
-        for t in tools or []:
-            fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
-            if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"]:
-                fns[fn["name"]] = fn
-        if only is not None:
-            fns = {only: fns[only]} if only in fns else {}
-        if not fns:
-            raise ValueError("no tools to call")
-        self.fns = fns
-        self.names = sorted(fns)
+        self.fns, self.names, self._values = _init_grammar(
+            self, "qwen4", (tools, required, only, parallel), _tool_program)
         self.parallel = parallel and only is None
         self.required = required or only is not None
         self.mode = "lead" if self.required else "free"
@@ -328,18 +447,19 @@ class ToolGrammar:
             return
         self.mode, self.buf = mode, ""
         if mode == "value":
-            sch = self._value_schema()
-            kind = _schema_type(sch) if sch else None
-            if sch and "const" in sch and isinstance(sch["const"], str):
-                self.mode, self.choices = "venum", [sch["const"]]
-            elif kind == "string" and isinstance(sch.get("enum"), list) and all(isinstance(v, str) for v in sch["enum"]):
-                self.mode, self.choices = "venum", list(sch["enum"])
-            elif sch is None or kind in (None, "string"):
-                self.mode, self.j = "vstr", 0
-            else:
+            if self._values is None:
                 root = self._params()
-                original = root.get("properties", {}).get(self.key, sch)
-                self.mode, self.sub = "vjson", JsonSchemaDFA(original, root=root)
+                sch = self._value_schema()
+                original = (root.get("properties") or {}).get(self.key, sch)
+                self.mode, data = _value_program(False, original, sch, root)
+            else:
+                self.mode, data = self._values.get((self.fn, self.key), ("vstr", None))
+            if self.mode == "venum":
+                self.choices = data
+            elif self.mode == "vstr":
+                self.j = 0
+            else:
+                self.sub = JsonSchemaDFA(_embedded=data)
 
     def _end_value(self):
         self.seen = self.seen + (self.key,)
@@ -522,37 +642,47 @@ class ToolGrammar:
                 self.sub.cache_key() if self.sub is not None else None, self.dead)
 
     def allowed(self, m: Q4Masker, cache):
+        return self._allowed(m, cache)[0]
+
+    def _allowed(self, m: Q4Masker, cache):
         mode = self.mode
         if mode == "free":
             key = ("q4free",)
             out = m.gcache.get(key)
+            hit = out is not None
             if out is None:
-                out = m.gcache[key] = m.text_ids + [m.marker_ids[CALL_OPEN]]
-            return out
+                out = m.gcache[key] = MaskIds(m.size, m.text_ids + [m.marker_ids[CALL_OPEN]])
+            return out, hit
+        if cache is not None:
+            key = self.cache_key()
+            if key in cache:
+                return cache[key], True
         if mode == "vstr":
             stay, ends = m.vstr_classes(self.j)
-            out = m.safe_ids + stay
             done = self.clone()
             for ch in VALUE_END[self.j:]:
                 done.feed_char(ch)  # the state right after the value ends
-            return out + [tid for tid, rest in ends if not rest or done.clone().feed(rest)]
-        key = self.cache_key()
-        if cache is not None and key in cache:
-            return cache[key]
+            out = MaskIds(m.size, m.safe_ids)
+            out.extend(stay)
+            out.extend(tid for tid, rest in ends if not rest or done.clone().feed(rest))
+            if cache is not None:
+                m.remember(cache, key, out)
+            return out, False
         nx = self.next_chars()
         if nx is not None:
-            out = m.scan(self, nx)
+            out = MaskIds(m.size, m.scan(self, nx))
         elif mode == "key":
             # a full-vocabulary scan here cost 0.4 s per mask, several times per tool call
             extend, close = m.name_classes()
-            out = extend + [t for t, s in close if self.accepts_token(s)]
+            out = MaskIds(m.size, extend)
+            out.extend(t for t, s in close if self.accepts_token(s))
         elif mode == "vjson":
-            out = m.json_allowed(self.sub, outer=self)
+            out = MaskIds(m.size, m.json_allowed(self.sub, outer=self))
         else:
-            out = [t for t in m.scan(self) if m.id_to_str[t] not in MARKERS]
+            out = MaskIds(m.size, (t for t in m.scan(self) if m.id_to_str[t] not in MARKERS))
         if cache is not None:
             m.remember(cache, key, out)
-        return out
+        return out, False
 
 
 def wants_tool_grammar(body: dict, tools, mode: str) -> bool:
