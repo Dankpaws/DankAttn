@@ -204,6 +204,20 @@ class Edges(unittest.IsolatedAsyncioTestCase):
         r = await c.post(CHAT, json=dict(messages=[USER], max_tokens=1))
         self.assertEqual(r.json()["choices"][0]["message"]["content"], "O")
 
+    async def test_completion_prompt_must_leave_room_to_generate(self):
+        c = self.client(cap=8)
+        c.headers["Authorization"] = "Bearer secret"
+        self.engine.tokens = self.ids("Y")
+        for stream in (False, True):
+            r = await c.post("/v1/completions", json=dict(prompt="x"*7, max_tokens=1, stream=stream))
+            self.assertEqual(r.status_code, 200, r.text)
+            with patch.object(self.engine, "submit_async") as submit:
+                for prompt in ("é"*4, "x"*9, self.ids("x"*8), [self.ids("x"*9)]):
+                    r = await c.post("/v1/completions", json=dict(prompt=prompt, n=2, stream=stream))
+                    self.assertEqual(r.status_code, 400, r.text)
+                    self.assertEqual(r.json()["error"]["code"], "context_length_exceeded")
+                submit.assert_not_called()
+
     async def test_constrained_json(self):
         # Reply to the real driver's masks and forced spans from its worker
         # thread. Each choice must consume just its own committed tokens.

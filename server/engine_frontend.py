@@ -1876,6 +1876,13 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             return bad_request("empty prompt")
         if prompt_text is None and not all(0 <= x < vocab_n for x in ids):
             return bad_request(f"prompt token IDs must be integers in [0, {vocab_n})")
+        # Every engine needs room for at least one new token. Reject before
+        # starting any choices or committing streaming headers.
+        if len(ids) >= cap:
+            return JSONResponse({"error": {
+                "message": f"The {len(ids)}-token prompt leaves no room for generation in a {cap}-token context.",
+                "type": "invalid_request_error", "param": "prompt", "code": "context_length_exceeded",
+            }}, status_code=400)
         try:
             max_new = num(body, "max_tokens", int, 16, 1, 0xFFFFFFFF)
             temp = num(body, "temperature", float, 1.0, 0.0, 100.0)
