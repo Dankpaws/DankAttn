@@ -246,7 +246,7 @@ struct Model {
       slot_of, rmask, ygu, af, yd, ysh, moe_o, logits, amax_i, amax_v, rope, rope_blk, q, gate, iq, scores, sel, nsel,
       ple_e, ple_gv, ple_gvn, mix_x, part, counters, h_tgt, hsrc, mtp_h, seed_h, erows, pe, ph;
   id<MTLComputePipelineState> k_copy, k_rms_frag, k_mtp_fuse, k_route_rows, k_plan_tiles, k_gather, k_comb_tiles;
-  bool fused_layout = false, attn_mma = false;
+  bool fused_layout = false, attn_mma = false, attn_tile_splits = false;
   bool kv8 = kv8_default();  // K/V caches as int8 + half scale per 32 dims (attn.metal kv8_scales)
   size_t kv_data(size_t rows) const { return rows * nkv * hd; }
   size_t kv_bytes(size_t ntok) const { return kv8 ? ntok * nkv * hd + ntok * nkv * (hd / 32) * 2 : ntok * nkv * hd * 2; }

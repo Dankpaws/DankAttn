@@ -2363,6 +2363,9 @@ uint64_t Model::prefix_fingerprint() const {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
   mix(pack_identity.value); mix(MP); mix(act_fp16); mix(attn_skeys());
+  // Tile-aligned splits regroup the attention reduction. Earlier fingerprints
+  // did not distinguish the two settings, so neither can safely reuse them.
+  mix(attn_tile_splits);
   for (const char* key : {"DANKATTN_GDN_CHUNK", "DANKATTN_PF_FAST"}) {
     const char* value = getenv(key);
     mix(!value || atoi(value) != 0);

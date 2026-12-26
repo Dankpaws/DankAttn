@@ -1020,7 +1020,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   // Keep the partial layout paired for both ordinary and lane-batched attention.
   if (big_gpu && attn_mma && dankattn::env_b("DANKATTN_ATTN_PLANAR", true))
     at = "#define ATTN_PLANAR 1\n" + at;
-  if (dankattn::env_b("DANKATTN_ATTN_TILE_SPLITS", false))
+  attn_tile_splits = dankattn::env_b("DANKATTN_ATTN_TILE_SPLITS", false);
+  if (attn_tile_splits)
     at = "#define ATTN_TILE_SPLITS 1\n" + at;
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");

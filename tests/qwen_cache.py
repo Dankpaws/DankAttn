@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 
-def run(label, pack, cache, count, warm=False, pool=False, tree=None):
+def run(label, pack, cache, count, warm=False, pool=False, tree=None, tile_splits=False):
     def packet(rid, n):
         prompt = Path("tests/data/ids8k.bin").read_bytes()[:4*n]
         return (struct.pack("<III", 0x5355504F, rid, n) + prompt
@@ -18,6 +18,8 @@ def run(label, pack, cache, count, warm=False, pool=False, tree=None):
     data = (packet(2, 4096) if warm else b"") + packet(1, count)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DANKATTN_", "OPUS_"))}
     env.update(DANKATTN_WARM="0", DANKATTN_KV8="1", DANKATTN_CKPT_KEEP="0")
+    if tile_splits:
+        env["DANKATTN_ATTN_TILE_SPLITS"] = "1"
     if cache is not None:
         env["DANKATTN_PCACHE"] = str(cache)
     if tree:
@@ -95,6 +97,9 @@ if __name__ == "__main__":
         baseline = run("resident W4", a, "0", 4097, warm=True, tree=tree)
         assert baseline[0] == 4096
         assert run("default restore", a, None, 4097, tree=tree) == baseline
+        # Switching split policy changes the floating-point reduction order.
+        # A different result is possible, but reusing the old state is always wrong.
+        assert run("changed tile splits", a, None, 4097, tree=tree, tile_splits=True)[0] == 0
         cache = os.path.join(root, "shared")
         cold, reference = run("fresh", b, "0", 4097)
         assert cold == 0
