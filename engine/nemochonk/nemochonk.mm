@@ -143,7 +143,7 @@ struct Model::Impl {
     uint64_t last_used = 0;
     uint64_t base_ckpt_id = 0;
     uint64_t pinned_ckpt_id = 0;
-    uint32_t lora_id = 0;
+    uint32_t lora_id = 0, prompt_end = UINT32_MAX;
   };
   std::vector<Lane> lanes;
   uint32_t prefix_bank(const Lane& l, uint32_t offset) const {
@@ -1641,6 +1641,9 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
 
 void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next, bool folded) {
   in_prefill = pf;
+  // Decoder::feed also processes constrained anchors and forced output spans.
+  // Their dispatch shape does not make them part of the input prompt.
+  if (pf && lora_decode_only && !lanes.empty()) in_prefill = m.pos < lanes[active_lane].prompt_end;
   batch_lora_masks.fill(0);
   {
     const uint32_t lid = lanes.empty() ? default_lora_slot : lanes[active_lane].lora_id;
@@ -3474,11 +3477,14 @@ void Model::set_active_lane(uint32_t lane) {
   impl->sync_active_to_lane();
   impl->load_active_from_lane(lane);
 }
-void Model::set_lane_lora(uint32_t lane, uint32_t lora_id) {
+bool Model::set_lane_lora(uint32_t lane, uint32_t lora_id, uint32_t prompt_end) {
   if (lane >= impl->lanes.size()) mtl::die("set_lane_lora out of range");
-  if (lora_id >= impl->lora_slots.size())
-    mtl::die("set_lane_lora adapter slot out of range");
-  impl->lanes[lane].lora_id = lora_id;
+  if (lora_id == UINT32_MAX) lora_id = default_lora_id();
+  if (lora_id >= impl->lora_slots.size()) return false;
+  auto& L = impl->lanes[lane];
+  L.lora_id = lora_id;
+  L.prompt_end = prompt_end;
+  return true;
 }
 uint32_t Model::default_lora_id() const {
   return impl->default_lora_slot;

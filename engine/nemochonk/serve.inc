@@ -40,8 +40,8 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
       q.rep_pen == 1.0f && q.pres_pen == 0.0f && q.freq_pen == 0.0f && q.logit_bias.empty();
   const uint32_t max_new = std::min(q.max_new, capacity - uint32_t(q.ids.size()));
 #ifdef __OBJC__
+  if (!m.set_lane_lora(0, q.lora_id, uint32_t(q.ids.size()))) return error("invalid adapter slot");
   m.select_lineage(q.ids,spec && !nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),max_new,q.imgs.empty());
-  m.set_lane_lora(0, q.lora_id == 0xFFFFFFFFu ? m.default_lora_id() : q.lora_id);
   selected = true;
 #endif
   Decoder dec(m, spec, gpu_greedy, q.imgs.empty() ? Rows(q.ids) : Rows{});
@@ -575,7 +575,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
 
       m.set_active_lane(L.lane);
 #ifdef __OBJC__
-      m.set_lane_lora(L.lane, q->lora_id == 0xFFFFFFFFu ? m.default_lora_id() : q->lora_id);
+      if (!m.set_lane_lora(L.lane, q->lora_id, uint32_t(q->ids.size()))) {
+        finish_lane(L, "invalid adapter slot");
+        continue;
+      }
 #endif
       L.dec = std::make_unique<Decoder>(m, mode == PagedSpec::Mtp, L.gpu_greedy,
           q->imgs.empty() ? Rows(q->ids) : Rows{}, mode == PagedSpec::Lookup);
