@@ -41,6 +41,55 @@ template<size_t N> struct PageBudget {
   void release(size_t lane) { claims[lane] = {}; }
 };
 
+// Lossless anti-thrash admission cap (independent of Banker's PageBudget<N>).
+// Bounds concurrent active lanes and active prefills, optionally prioritizes
+// warm prefix hits among the first 4 FIFO eligible text requests (bounded by
+// 3 bypasses or aged head), and applies hysteresis when pool occupancy spikes
+// or warm cache hit rate collapses.
+struct AdmissionCap {
+  unsigned lanes = 1, prefill = 1;
+  bool adaptive = false, priority = false;
+  unsigned skips = 0, samples = 0, hits = 0;
+  bool warm = false, slump = false, tight = false;
+
+  constexpr void observe(bool hit) {
+    hits += hit ? 1u : 0u;
+    if (++samples != 8) return;
+    if (hits >= 5) { warm = true; slump = false; }
+    else if (warm && hits <= 2) slump = true;
+    samples = hits = 0;
+  }
+
+  constexpr bool slow() const { return adaptive && (tight || slump); }
+
+  constexpr bool allow(unsigned busy, unsigned filling,
+                       uint64_t granted, uint32_t total) {
+    if (adaptive && total) {
+      if (100ull * granted >= 85ull * total) tight = true;
+      else if (100ull * granted <= 65ull * total) tight = false;
+    }
+    const bool throttled = slow();
+    const unsigned lane_cap = std::max(1u, throttled ? (lanes + 1u) / 2u : lanes);
+    const unsigned pf_cap = std::max(1u, throttled ? 1u : prefill);
+    return busy < lane_cap && filling < pf_cap;
+  }
+
+  // n >= 1. Candidates are lane-compatible and FIFO ordered.
+  template<class Hit>
+  constexpr size_t pick(size_t n, bool aged, Hit hit) const {
+    if (priority && !aged && skips < 3 && n > 1) {
+      const size_t limit = std::min<size_t>(n, 4);
+      for (size_t i = 0; i < limit; ++i)
+        if (hit(i)) return i;
+    }
+    return 0;
+  }
+
+  constexpr void committed(size_t offset) {
+    skips = offset ? skips + 1u : 0u;
+  }
+};
+
 // Avoid a second launch for a short suffix. In particular, a verifier-sized
 // suffix can select different kernels and change an otherwise greedy result.
 // Preserve the same final partial batch as an uninterrupted PFM prefill.

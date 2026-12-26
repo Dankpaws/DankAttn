@@ -1,4 +1,5 @@
 #include "admission.h"
+#include "prefix_coalesce.h"
 #include "min_p.h"
 #include "lane_policy.h"
 #include "nemochonk.h"
