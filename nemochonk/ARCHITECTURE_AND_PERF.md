@@ -467,8 +467,9 @@ shared extension remains in the cache, eviction treats that ancestor as a
 branch point so the parent can resume from the same state. This preference
 can yield to memory pressure. Exact hits need saved logits. A speculative reader privately copies pages starting with the
 first uncommitted draft row, even if the target ends on a full page. A failed
-copy releases its temporary pins and falls back to cold prefill. Cache state
-lasts only for the worker lifetime. Use a single trust domain per worker.
+copy releases its temporary pins and falls back to cold prefill. By default
+cache state lasts only for the worker lifetime. Use a single trust domain
+per worker and cache directory.
 
 The server reports the allocated lane count at `/v1/metrics`. For test
 servers only, `DANKATTN_NC_TIMINGS=1` adds per-token timings to single-choice
@@ -476,10 +477,40 @@ chat usage. The server retains one timestamp per committed token for the
 request and sends the intervals at completion. Resumed and multiple-choice
 requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 
+### Adapter routing and persistent prefixes
+
+`DANKATTN_NC_LORAS` accepts up to 15 comma-separated entries such as
+`red=/path/red,blue=/path/blue@0.8`. Use the aliases in the request's
+`model` field. The configured model ID selects the first adapter and
+`<model-id>-base` selects the unadapted model. Invalid adapters, duplicate
+aliases and incompatible targets fail during startup. With multiple adapters,
+decode-only mode defaults on. It shares base prompt rows but excludes adapted
+assistant rows from subsequent base prefill. With `DANKATTN_NC_LORA_DECODE_ONLY=0`,
+the adapter participates in prefill and prefix reuse is scoped to that adapter.
+
+Set `DANKATTN_NC_KV_DIR` to a private, writable directory to persist paged
+checkpoints across restarts. These files include prompt token IDs and model
+state. Give each running worker its own directory. Version 2 starts cold and
+leaves older files untouched. Pack and prefill settings select a subdirectory.
+Full-prefill adapter weights and their slot order also affect that selection.
+The disk budget applies separately to each subdirectory. Account for retained
+files when switching packs or settings.
+
+Only complete immutable pages are shared. Speculative pages include the
+successor needed by the last draft row. Failed reads invalidate the affected
+entries so that a subsequent prefill can repair them. Successful reads update
+eviction order across restarts.
+
 ### Environment variables and opt-in flags
 
 | Variable | Default | Mode | Behavior |
 | --- | --- | --- | --- |
+| `DANKATTN_NC_KV_DIR` | Unset | Paged, opt-in | Store prompt checkpoints on disk. |
+| `DANKATTN_NC_KV_DISK_GIB` | `64` | Disk | Evict least recently used checkpoints above this budget, retaining the newest checkpoint. |
+| `DANKATTN_NC_KV_MIN_TOKENS` | `1024` | Disk | Minimum prefix length for ordinary saves. |
+| `DANKATTN_NC_KV_CODEC` | LZ4 | Disk | Set to `raw` to skip compression. |
+| `DANKATTN_NC_COALESCE` | `0` | Paged, opt-in | Share a cold prompt prefix between simultaneous text requests. |
+| `DANKATTN_NC_ADMIT_PREFIX` | `0` | Paged, opt-in | Prefer a warm prefix within a bounded queue window. Fall back to FIFO if the preferred request cannot reserve pages. |
 | `DANKATTN_NC_LANES` | Automatic for serving | `1..16` | Explicit lane count subject to the engine budget. `1` selects the single-slot path. |
 | `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
 | `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Radix checkpoint target. `0` disables checkpoints while retaining paged KV. Positive targets are clamped to 4–64, then reduced to fit available memory. |

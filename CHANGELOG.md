@@ -2,7 +2,32 @@
 
 ## Unreleased
 
-### Upcoming release — `release/2026-12-20-rc` (`c9cf72a`)
+Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/v2026.12.22) cover NemoChonk Prime and the Qwen4 W4 and Prime packs. Hy4 remains retired.
+
+### NemoChonk Prime
+
+- Added multi-adapter serving, shared prefill, prefix-aware admission and optional SSD checkpoints. See the [serving settings](nemochonk/ARCHITECTURE_AND_PERF.md#adapter-routing-and-persistent-prefixes) for defaults and opt-ins.
+- Preserved request masks when a warm prompt cannot fit. Kept the next draft token specific to each branch at coalesced forks. Long requests now grow the suffix lookup index as they generate.
+- Routed model aliases consistently across API formats and validated adapter slots at startup. Batched verification and large prefills apply the same supported projection adapters as single-row decoding.
+- Isolated prompt state by adapter and prefill mode. Version 2 SSD checkpoints validate metadata and page contents, track reads for eviction and recover after incomplete reads. Older files stay on disk. The first use after upgrading starts cold.
+
+### Qwen4 and shared serving
+
+- Preserved each lane's native sample through delayed masks, forced spans and DFlash2 rounds that transition to a restricted grammar.
+- Included the attention split policy in prefix cache identity. Existing snapshots may miss once. Fixed plain MTP inputs across prefill boundaries. A zero extension size disables extension.
+- Kept schema expansion budgets local to a choice while sharing token probes. Distinguished vocabularies with different split-byte mappings. Fixed UTF-8 tool arguments, string coercion and loss of numeric precision.
+- Cancelled disconnected requests during silent prefill and streaming. Legacy completions reject prompts that leave no generation room before starting a stream.
+
+### Tests and experimental tooling
+
+- Expanded CPU coverage for admission, checkpoint restore, adapters, delayed controls and pager retries. Added Metal regressions for adapter routing and constrained sampling.
+- Updated the experimental [retention benchmarks](bench/retention/README.md), including capsule builds, vocabulary requirements and independent speculative comparisons. PF4 verification rejects missing writes and non-finite results.
+
+## v2026.12.22
+
+[Changes since `v2026.12.20`](https://github.com/Dankpaws/DankAttn/compare/v2026.12.20...v2026.12.22) include NemoChonk drafting and kernel improvements, experimental startup-loaded LoRA support and the vision preprocessing dependency.
+
+## v2026.12.20
 
 [Changes since `v2026.12.18` (`c2915c6`)](https://github.com/Dankpaws/DankAttn/compare/v2026.12.18...c9cf72a) cover PRs #116–#124 and #126.
 

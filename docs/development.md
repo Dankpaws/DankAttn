@@ -198,12 +198,12 @@ The build target determines which weights it exercises.
 | Target | Checks |
 | --- | --- |
 | `qwen4` | W4 exactness suite, Prime 16-row verification against single-row logits, and shared quantized matrix multiplication against a CPU reference. |
-| `active` (default) | The Qwen4 checks plus two Hy4 v4 score runs on the same input to check repeatability. |
-| `all` | Also build Inkling and ERNIE and run their score checks when the packs are installed. Check ERNIE 16-row verification in exact mode when present. |
+| `active` (default) | Runs the same Qwen4 build and checks as `qwen4`. Run the separate NemoChonk checks below for changes to that engine. |
+| `all` | Builds all engines including NemoChonk. Adds legacy Hy4, Inkling and ERNIE score repeatability checks with their packs and ERNIE 16-row verification in exact mode. |
 
 The live chat and vision smoke test uses W4. The score golden belongs to W4 alone.
 For Prime, `DANKATTN_PRIME_PACK` defaults to `pack-w8mix-cp` beside `DANKATTN_PACK`.
-Set `HY4_PACK` to the CLI's `models/pack-v4-h128-w6` if it isn't under `DANKATTN_PACK_ROOT`.
+For `all`, set `HY4_PACK` to the CLI's `models/pack-v4-h128-w6` if it isn't under `DANKATTN_PACK_ROOT`.
 Actions requires the active inputs for the chosen target. Local runs report absent extra packs
 as skipped. The runner can stop a local server, so use the individual tests below for development.
 
@@ -223,7 +223,14 @@ pack=models/nemochonk-pack
 .venv/bin/python tools/check_pack.py "$pack" nemochonk
 DANKATTN_NC_LANES=2 build/dankattn-nemochonk "$pack" lanecheck
 DANKATTN_NC_LANES=1 DANKATTN_NC_RESUME=1 build/dankattn-nemochonk "$pack" resumecheck
+DANKATTN_NC_LANES=1 build/dankattn-nemochonk "$pack" prefixcheck
+.venv/bin/python tests/nemochonk_lora_routes.py "$pack"
 ```
+
+The LoRA test creates temporary adapters and checks the actual worker's token IDs,
+logprobs, prefix reuse and restart behavior. Use a fresh temporary directory for
+`kvcheck` with `DANKATTN_NC_KV_DIR` and at least two lanes. The CPU scheduler
+fixture uses synthetic logits to force cancellation, fallback and shared-prefix races.
 
 For `pfcheck-large`, save a baseline with `DANKATTN_NC_PFCHECK_SAVE=<file>`.
 On the candidate build set `DANKATTN_NC_PFCHECK_REF=<file>` and
@@ -240,6 +247,12 @@ caches), speculative vs plain decode (greedy and sampled) and `ctest` with and w
 sh build.sh qwen4
 DANKATTN_PACK=models/pack-qwen4-35b-w4g64-cal sh tests/gate.sh
 ```
+
+On a W4 pack with DFlash2, also run `tests/qwen_pool_exact.py` and
+`tests/qwen_constrained.py` with Python, passing `build/dankattn` and the pack
+directory. The former compares both lane orders including forced spans. The
+latter checks whether delayed and mixed masks preserve the same seeded choices
+in exact and speculative decoding, with fusion enabled and disabled.
 
 `ptest` (prefill vs 16-row steps) is printed but does not count: the fast prefill matmuls sum in a different order
 from decode (`PTEST_STRICT=1` counts it). Speculative and plain decode stay identical. Another pack needs its own
