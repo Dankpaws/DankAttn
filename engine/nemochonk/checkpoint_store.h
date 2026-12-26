@@ -23,7 +23,8 @@ namespace nemochonk::kvstore {
 
 constexpr uint32_t PAGE_MAGIC = 0x50434E44u; // "DNCP"
 constexpr uint32_t CKPT_MAGIC = 0x43434E44u; // "DNCC"
-constexpr uint32_t FORMAT_VER = 1u;
+// V1 entries do not identify the active adapter or draft provenance.
+constexpr uint32_t FORMAT_VER = 2u;
 constexpr uint32_t PAGE_TOKENS = 256u;
 constexpr uint32_t SUBBLOCK_TOKENS = 16u;
 constexpr uint32_t SUBBLOCKS_PER_PAGE = PAGE_TOKENS / SUBBLOCK_TOKENS; // 16
@@ -94,9 +95,10 @@ inline Hash128 hash128_step(uint64_t pack_fp, Hash128 prev, const void* data, si
   return {a, b};
 }
 
-inline std::vector<Hash128> chain_page_hashes(uint64_t pack_fp, const uint32_t* ids, uint32_t n_full_pages) {
+inline std::vector<Hash128> chain_page_hashes(uint64_t pack_fp, const uint32_t* ids, uint32_t n_full_pages,
+                                             uint32_t adapter = 0) {
   std::vector<Hash128> out(n_full_pages);
-  Hash128 cur{};
+  Hash128 cur{FORMAT_VER, adapter};
   for (uint32_t p = 0; p < n_full_pages; ++p) {
     cur = hash128_step(pack_fp, cur, ids + size_t(p) * PAGE_TOKENS, PAGE_TOKENS * sizeof(uint32_t), 0x50414745ull);
     out[p] = cur;
@@ -105,10 +107,11 @@ inline std::vector<Hash128> chain_page_hashes(uint64_t pack_fp, const uint32_t* 
 }
 
 inline Hash128 checkpoint_hash(uint64_t pack_fp, const uint32_t* ids, size_t n_tokens,
-                               uint32_t mtp_pos, uint32_t pending, bool speculative, bool has_logits) {
+                               uint32_t mtp_pos, uint32_t pending, bool speculative, bool has_logits,
+                               uint32_t adapter = 0) {
   uint64_t meta[4] = {uint64_t(n_tokens), uint64_t(mtp_pos), uint64_t(pending),
                       (uint64_t(speculative) << 1) | uint64_t(has_logits)};
-  Hash128 h = hash128_step(pack_fp, {}, meta, sizeof(meta), 0x434B5054ull);
+  Hash128 h = hash128_step(pack_fp, {FORMAT_VER, adapter}, meta, sizeof(meta), 0x434B5054ull);
   return hash128_step(pack_fp, h, ids, n_tokens * sizeof(uint32_t), 0x544F4B53ull);
 }
 
@@ -134,6 +137,8 @@ struct CkptHeader {
   uint32_t tail_tokens = 0;
   uint32_t mtp_pos = 0;
   uint32_t pending = 0;
+  uint32_t adapter = 0;
+  uint32_t page_size = PAGE_TOKENS;
   uint64_t pack_fp = 0;
   uint64_t gdp_bytes = 0;
   uint64_t tail_kv_bytes = 0;
@@ -368,6 +373,7 @@ struct DiskCkptMeta {
   uint32_t tail_tokens = 0;
   uint32_t mtp_pos = 0;
   uint32_t pending = 0;
+  uint32_t adapter = 0;
   bool speculative = false;
   bool has_logits = false;
   bool has_mtp = false;
@@ -461,7 +467,7 @@ public:
       CkptHeader hdr{};
       if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
       if (hdr.magic != CKPT_MAGIC || hdr.version != FORMAT_VER || hdr.pack_fp != pack_fp) continue;
-      if (!hdr.n_tokens || hdr.n_tokens > (1u << 20)) continue;
+      if (!hdr.n_tokens || hdr.n_tokens > (1u << 20) || hdr.page_size != PAGE_TOKENS) continue;
       DiskCkptMeta m;
       m.id = id;
       m.path = e.path();
@@ -469,6 +475,7 @@ public:
       m.tail_tokens = hdr.tail_tokens;
       m.mtp_pos = hdr.mtp_pos;
       m.pending = hdr.pending;
+      m.adapter = hdr.adapter;
       m.speculative = (hdr.flags & 1u) != 0;
       m.has_logits = (hdr.flags & 2u) != 0;
       m.has_mtp = (hdr.flags & 4u) != 0;
@@ -491,14 +498,15 @@ public:
   }
 
   // Find longest disk checkpoint compatible with ids[0..len) and speculative flag.
-  const DiskCkptMeta* match(const uint32_t* ids, size_t len, bool speculative, bool has_mtp) const {
+  const DiskCkptMeta* match(const uint32_t* ids, size_t len, bool speculative, bool has_mtp,
+                            uint32_t adapter = 0) const {
     if (!enabled || !len) return nullptr;
     const DiskCkptMeta* best = nullptr;
     for (const auto& c : ckpts) {
       const size_t n = c.ids.size();
       if (!n || n > len) continue;
       if (n == len && !c.has_logits) continue;
-      if (c.has_mtp != has_mtp) continue;
+      if (c.has_mtp != has_mtp || c.adapter != adapter) continue;
       if (c.speculative && has_mtp && c.mtp_pos + c.pending != n) continue;
       if (!std::equal(c.ids.begin(), c.ids.end(), ids)) continue;
       if (!best || n > best->ids.size() ||
@@ -515,11 +523,11 @@ public:
                        const void* gdp_data, size_t gdp_bytes,
                        uint32_t mtp_pos, uint32_t pending,
                        bool speculative, bool has_logits,
-                       bool force = false) {
+                       bool force = false, uint32_t adapter = 0) {
     if (!enabled || !n_tokens || (!force && n_tokens < min_tokens)) return false;
     const auto t0 = std::chrono::steady_clock::now();
 
-    const Hash128 cid = checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending, speculative, has_logits);
+    const Hash128 cid = checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending, speculative, has_logits, adapter);
     // Dirty-tracked zero-wear skip: already durable on disk!
     for (auto& c : ckpts) {
       if (c.id == cid && std::filesystem::exists(c.path)) {
@@ -537,7 +545,7 @@ public:
     if (n_imm_pages > n_pages) return false;
     const uint32_t n_tail_pages = n_pages - n_imm_pages;
 
-    auto page_hashes = chain_page_hashes(pack_fp, ids, n_imm_pages);
+    auto page_hashes = chain_page_hashes(pack_fp, ids, n_imm_pages, adapter);
 
     // 1. Persist any missing immutable 256-token pages (deduped across all branches/sessions).
     std::vector<uint8_t> raw_page, comp_page;
@@ -591,6 +599,7 @@ public:
     chdr.tail_tokens = tail_tokens;
     chdr.mtp_pos = mtp_pos;
     chdr.pending = pending;
+    chdr.adapter = adapter;
     chdr.pack_fp = pack_fp;
     chdr.gdp_bytes = gdp_bytes;
     chdr.tail_kv_bytes = tail_kv.size();
@@ -629,6 +638,7 @@ public:
     meta.tail_tokens = tail_tokens;
     meta.mtp_pos = mtp_pos;
     meta.pending = pending;
+    meta.adapter = adapter;
     meta.speculative = speculative;
     meta.has_logits = has_logits;
     meta.has_mtp = kv.has_mtp;
@@ -659,7 +669,8 @@ public:
     CkptHeader chdr{};
     if (!in.read(reinterpret_cast<char*>(&chdr), sizeof(chdr)) ||
         chdr.magic != CKPT_MAGIC || chdr.version != FORMAT_VER || chdr.pack_fp != pack_fp ||
-        chdr.n_tokens != meta.ids.size() || chdr.n_imm_pages != meta.n_imm_pages) {
+        chdr.n_tokens != meta.ids.size() || chdr.n_imm_pages != meta.n_imm_pages ||
+        chdr.adapter != meta.adapter || chdr.page_size != PAGE_TOKENS) {
       ++stats.restore_failures;
       return false;
     }

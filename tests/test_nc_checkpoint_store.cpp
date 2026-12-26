@@ -1,6 +1,7 @@
 #include "nemochonk/checkpoint_store.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -68,9 +69,10 @@ struct FakePool {
 
 int main() {
   namespace fs = std::filesystem;
-  const fs::path dir = "/tmp/test_nc_checkpoint_store";
+  auto name = (fs::temp_directory_path() / "nc-store.XXXXXX").string();
+  if (!mkdtemp(name.data())) return 1;
+  const fs::path dir(name);
   std::error_code ec;
-  fs::remove_all(dir, ec);
 
   // 1. Save a non-page-aligned speculative checkpoint (529 tokens = 2 full + 17 tail, mtp_pos=526, pending=3).
   FakePool src(4, true), dst(4, true);
@@ -139,6 +141,26 @@ int main() {
   CheckpointStore st_wrong;
   assert(st_wrong.init(dir.string(), 0xDEADBEEF00000000ull, 1, 256, true));
   assert(st_wrong.ckpts.empty());
+
+  // A single pack can serve multiple adapters. Reopening the store must
+  // distinguish both the lookup key and every deduplicated page.
+  {
+    assert(!st.match(ids.data(), ids.size(), true, true, 2));
+    const auto original = src.tk[0][0];
+    src.tk[0][0] ^= 1;
+    assert(st.save_checkpoint(ids.data(), ids.size(), src_pids, 3, src.view(), gdp.data(), gdp.size(),
+                              526, 3, true, true, false, 2));
+    CheckpointStore reopened;
+    assert(reopened.init(dir.string(), st.pack_fp, 1, 256, true));
+    auto alt = reopened.match(ids.data(), ids.size(), true, true, 2);
+    auto base = reopened.match(ids.data(), ids.size(), true, true, 0);
+    assert(alt && base && alt->id != base->id && alt->page_hashes[0] != base->page_hashes[0]);
+    assert(reopened.load_checkpoint(*alt, dst_pids, 3, dst.view(), gdp_out));
+    assert(dst.tk[0][dst_pids[0] * PAGE_TOKENS * TRUNK_K_STRIDE] == src.tk[0][0]);
+    assert(reopened.load_checkpoint(*base, dst_pids, 3, dst.view(), gdp_out));
+    assert(dst.tk[0][dst_pids[0] * PAGE_TOKENS * TRUNK_K_STRIDE] == original);
+    src.tk[0][0] = original;
+  }
 
   // 6. Corruption detection: flip 1 byte in a page file and verify load_checkpoint rejects it.
   {
