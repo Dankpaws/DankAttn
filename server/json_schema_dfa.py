@@ -488,6 +488,30 @@ _Validator = validators.extend(
 # attrs.evolve preserves the resolver/registry without consulting validator_for.
 _Validator.evolve = attrs.evolve
 
+# Draft's default integer test handles int and integral float, but not
+# Decimal. Carry the exact checker into nested meta-schema resources too.
+_DecimalDraft = validators.extend(Draft202012Validator, type_checker=_Validator.TYPE_CHECKER)
+_DecimalDraft.evolve = attrs.evolve
+
+
+def _has_decimals(value):
+    if isinstance(value, dict):
+        return any(map(_has_decimals, value.values()))
+    if isinstance(value, list):
+        return any(map(_has_decimals, value))
+    return isinstance(value, (WireFloat, Decimal))
+
+
+def _check_draft(schema):
+    # Before checking e.g. minItems or multipleOf, recover the decimal
+    # that may have rounded to an integer or underflowed to zero.
+    if not _has_decimals(schema):
+        return Draft202012Validator.check_schema(schema)
+    meta = _DecimalDraft(_DecimalDraft.META_SCHEMA, format_checker=_DecimalDraft.FORMAT_CHECKER)
+    error = next(meta.iter_errors(_exact_numbers(schema)), None)
+    if error is not None:
+        raise SchemaError.create_from(error)
+
 
 def _exact_validator(root, schema):
     exact = _exact_numbers(root)
@@ -567,7 +591,7 @@ def schema_validator(schema, *, check_only=False):
         cacheable = _grammar_cache_enabled() and _wire_schema(schema)
         fingerprint = _check_fingerprint(schema) if cacheable else None
         if fingerprint is None or _CHECKED_SCHEMAS.get(fingerprint) is None:
-            Draft202012Validator.check_schema(schema)
+            _check_draft(schema)
             if fingerprint is not None:
                 _CHECKED_SCHEMAS.put(fingerprint, True)
         if check_only:
@@ -594,6 +618,21 @@ def _instance_size(value):
     if isinstance(value, list):
         return 1 + sum(map(_instance_size, value))
     return 1
+
+
+_OUTPUT_JSON = msgspec.json.Decoder(float_hook=Decimal)
+
+
+def valid_json_text(text: str, validator) -> bool:
+    """Check one raw model output with the request's prepared Draft validator.
+
+    A tree may return hundreds of leaves. Parse each unique one directly
+    into exact numbers and reject non-JSON constants before validation.
+    """
+    try:
+        return validator.is_valid(_OUTPUT_JSON.decode(text))
+    except (ValueError, TypeError, ArithmeticError, RecursionError, Unresolvable, re.error):
+        return False
 
 
 def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None) -> tuple[bool, str]:

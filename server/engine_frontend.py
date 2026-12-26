@@ -2,6 +2,7 @@
 import codecs
 import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, math, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
+from decimal import Decimal
 from functools import lru_cache
 
 import jinja2
@@ -12,7 +13,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import (token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, pack_u32_ids,
+from json_schema_dfa import (token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, WireFloat, pack_u32_ids,
                              parse_response_format, schema_system_hint, schema_validator, validate_json_schema)
 from request_json import decode_request
 from responses_compat import register_responses_routes
@@ -1706,10 +1707,19 @@ def num(body, key, kind, default, lo=None, hi=None):
     if v is None:
         return default
     try:
-        if isinstance(v, bool) or (kind is int and isinstance(v, float) and not v.is_integer()):
+        if isinstance(v, bool):
             raise ValueError
+        if kind is int and isinstance(v, float):
+            if not v.is_integer():
+                raise ValueError
+            if isinstance(v, WireFloat):
+                # A decimal can round onto an integer or a different seed.
+                # The finite float check above also bounds integer expansion.
+                v = Decimal(v.lexeme)
+                if v != v.to_integral_value():
+                    raise ValueError
         v = kind(v)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, ArithmeticError):
         raise BadRequest(f"{key} must be a{'n integer' if kind is int else ' number'}")
     if (isinstance(v, float) and not math.isfinite(v)) or (lo is not None and v < lo) or (hi is not None and v > hi):
         raise BadRequest(f"{key} {v} is out of range" + (f" [{lo}, {hi}]" if lo is not None and hi is not None else ""))

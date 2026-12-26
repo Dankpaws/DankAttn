@@ -430,6 +430,15 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ef.PayloadTooLarge):
             await self._wire_body(deep[:10000], deep[10000:], return_raw=True, max_bytes=len(deep) - 1)
 
+    async def test_wire_integer_options_do_not_round_through_float(self):
+        body = await self._wire_body(b'{"seed":18446744073709551615.0,"max_tokens":10e-1}')
+        params = ef.parse_chat_params(body)
+        self.assertEqual((params["seed"], params["max_new"]), (2**64 - 1, 1))
+        for raw in (b'{"seed":1e-400}', b'{"max_tokens":2.00000000000000001}',
+                    b'{"top_k":1e400}', b'{"n":1.0000000000000000000001}'):
+            with self.assertRaises(ef.BadRequest):
+                ef.parse_chat_params(await self._wire_body(raw))
+
     async def test_wire_json_width_and_quoted_brackets(self):
         code = "if (a > b) { x[b]++; }\n" * 4500
         for suffix in ("", "\\", '"'):

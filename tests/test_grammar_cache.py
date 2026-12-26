@@ -297,6 +297,23 @@ class TestGrammarCache(unittest.TestCase):
             self.assertEqual(js._check_fingerprint(schema),
                              js._check_fingerprint(dict(reversed(schema.items()))))
 
+    def test_meta_schema_checks_exact_counts_and_tiny_positive_divisors(self):
+        import json_schema_dfa as js
+        from request_json import decode_request
+
+        for enabled in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=enabled):
+                for _ in range(2):
+                    schema = decode_request(b'{"items":{"multipleOf":1e-400},"minItems":1.0}')
+                    validator = js.schema_validator(schema)
+                    self.assertTrue(js.valid_json_text("[3e-400]", validator))
+                    self.assertFalse(js.valid_json_text("[3.5e-400]", validator))
+                    for raw in (b'{"maxLength":-1e-400}',
+                                b'{"items":{"minItems":1.00000000000000001}}',
+                                b'{"anyOf":[true,{"minProperties":1e-400}]}'):
+                        with self.assertRaises(ValueError):
+                            js.schema_validator(decode_request(raw), check_only=True)
+
     def test_pattern_deadline_does_not_charge_python_thread_handoffs(self):
         import json_schema_dfa as js
 
