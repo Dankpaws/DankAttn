@@ -37,6 +37,7 @@ from types import MappingProxyType
 from typing import Any
 
 import attrs
+import msgspec
 import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validators
 from referencing import Registry
@@ -497,15 +498,31 @@ def _exact_validator(root, schema):
 def _wire_schema(value):
     # JSON serialization loses distinctions visible to the Draft validator
     # for direct Python callers (e.g. a tuple and an array serialize alike).
-    if type(value) is dict or type(value) is _RequestSchema:
+    kind = type(value)
+    if kind is str or kind is int or value is None or kind is bool:
+        return True
+    if kind is dict or kind is _RequestSchema:
         return all(type(k) is str and _wire_schema(v) for k, v in value.items())
-    if type(value) is list:
+    if kind is list:
         return all(map(_wire_schema, value))
-    return value is None or type(value) in (str, int, float, WireFloat, bool)
+    if kind is WireFloat or kind is float:
+        _exact_numbers(value)  # Also check numbers in schemas used only at admission.
+        return True
+    return False
 
 
-def schema_validator(schema):
-    """Check even references in branches that successful anyOf could skip."""
+def _check_fingerprint(schema):
+    # The native encoder can handle ordinary JSON in one pass. Preserve
+    # exact wire numbers and Python-only strings with the general encoder.
+    try:
+        data = msgspec.json.encode(schema, order="sorted")
+    except (TypeError, UnicodeEncodeError, OverflowError):
+        return _fingerprint(schema)
+    return hashlib.sha256(data).digest()
+
+
+def schema_validator(schema, *, check_only=False):
+    """Check all references. Skip building the result validator only for unenforced calls."""
     try:
         budget = _Budget()
         registry = Registry()  # No remote retrieval.
@@ -542,13 +559,19 @@ def schema_validator(schema):
                 pending.append((child, resolver.in_subresource(child)))
         # Tool parameters arrive as plain dictionaries. Cache only a
         # successful Draft meta-schema check, for any JSON-shaped schema.
-        # The bounded walk above and each request's validator stay independent.
+        # The bounded walk and any response validator stay request-local.
         cacheable = _grammar_cache_enabled() and _wire_schema(schema)
-        fingerprint = _fingerprint(schema) if cacheable else None
+        fingerprint = _check_fingerprint(schema) if cacheable else None
         if fingerprint is None or _CHECKED_SCHEMAS.get(fingerprint) is None:
             Draft202012Validator.check_schema(schema)
             if fingerprint is not None:
                 _CHECKED_SCHEMAS.put(fingerprint, True)
+        if check_only:
+            # Non-strict tool calls need no per-response validator. The
+            # wire walk checked numbers already for cacheable schemas.
+            if not cacheable:
+                _exact_numbers(schema)
+            return None
         validator = _exact_validator(schema, schema)
         if isinstance(schema, _RequestSchema):
             schema.validator = validator

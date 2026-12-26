@@ -162,13 +162,10 @@ def validators_for(tools, *, strict_only: bool = False):
         if not isinstance(schema, dict):
             raise BadRequest("function parameters must be a JSON schema object")
         try:
-            validator = schema_validator(schema)
+            check_only = strict_only and fn.get("strict") is not True
+            validators[fn["name"]] = schema_validator(schema, check_only=check_only)
         except (ValueError, TypeError, RecursionError) as exc:
             raise BadRequest(f"invalid parameters schema for {fn['name']!r}") from exc
-        if strict_only and fn.get("strict") is not True:
-            validators[fn["name"]] = None
-        else:
-            validators[fn["name"]] = validator
     return validators
 
 

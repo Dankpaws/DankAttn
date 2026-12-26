@@ -255,6 +255,48 @@ class TestGrammarCache(unittest.TestCase):
             with self.assertRaises(BadRequest):
                 validators_for([{"function": {"name": "test", "parameters": invalid}}])
 
+    def test_unenforced_tools_still_check_schemas_and_exact_numbers(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest
+        from qwen4_tools import validators_for
+
+        def read(spec, strict=False):
+            fn = {"name": "tool", "strict": strict, "parameters": spec}
+            return validators_for([{"function": fn}], strict_only=True)["tool"]
+
+        for enabled in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=enabled), \
+                    mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(32)), \
+                    mock.patch.object(js, "_exact_validator", wraps=js._exact_validator) as build:
+                valid = {"type": "object", "properties": {"x": {"const": None}}}
+                self.assertIsNone(read(valid))
+                for bad in (
+                    {"type": "invalid"},
+                    {"anyOf": [True, {"$ref": "#/missing"}]},
+                    {"required": ("x",)},
+                    {"type": "object", "properties": {"x": {"const": float("nan")}}},
+                    {"const": float("inf")},
+                    {"const": js.WireFloat("NaN")},
+                ):
+                    with self.assertRaises(BadRequest):
+                        read(bad)
+                build.assert_not_called()
+                validator = read(valid, strict=True)
+                build.assert_called_once()
+                self.assertTrue(validator.is_valid({"x": None}))
+                self.assertFalse(validator.is_valid({"x": 1}))
+
+    def test_schema_check_keys_preserve_wire_floats_and_object_order_independence(self):
+        import json_schema_dfa as js
+
+        left = {"const": js.WireFloat("1.00000000000000001"), "title": "💡"}
+        right = dict(left, const=js.WireFloat("1.00000000000000002"))
+        self.assertEqual(float(left["const"]), float(right["const"]))
+        self.assertNotEqual(js._check_fingerprint(left), js._check_fingerprint(right))
+        for schema in (left, {"required": ["💡"], "type": "object"}):
+            self.assertEqual(js._check_fingerprint(schema),
+                             js._check_fingerprint(dict(reversed(schema.items()))))
+
     def test_pattern_intersections_have_per_choice_budgets(self):
         letters = "abcdefghij"
         schema = {"type": "object", "additionalProperties": False,
