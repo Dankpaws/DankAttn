@@ -2669,8 +2669,6 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   lora_slots.push_back(LoraSlot{"base", "", 1.0f, 0, {}}); // slot 0 = pure base model
   auto add_lora_slot = [&](const std::string& alias, const std::string& path, float scale_override) {
     auto host = nemochonk::lora::load_adapter(path, scale_override);
-    if (!host.active()) return;
-    if (lora_slots.size() >= 16) mtl::die("too many DANKATTN_NC_LORAS adapters (max 15)");
     LoraSlot sl;
     sl.name = alias;
     sl.path = path;
@@ -2693,40 +2691,24 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
             (host.total_bytes + tmp_bytes) / 1048576.0, path.c_str());
     lora_slots.push_back(std::move(sl));
   };
-  if (const char* llist = std::getenv("DANKATTN_NC_LORAS"); llist && *llist) {
-    float global_scale = 1.0f;
-    if (const char* ls = std::getenv("DANKATTN_NC_LORA_SCALE"); ls && *ls) global_scale = std::strtof(ls, nullptr);
-    std::string_view sv(llist);
-    while (!sv.empty()) {
-      size_t comma = sv.find(',');
-      std::string_view item = comma == std::string_view::npos ? sv : sv.substr(0, comma);
-      sv = comma == std::string_view::npos ? std::string_view{} : sv.substr(comma + 1);
-      while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
-      while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
-      if (item.empty()) continue;
-      size_t eq = item.find('=');
-      std::string alias = eq == std::string_view::npos ? ("lora" + std::to_string(lora_slots.size()))
-                                                       : std::string(item.substr(0, eq));
-      std::string spec = eq == std::string_view::npos ? std::string(item) : std::string(item.substr(eq + 1));
-      float sc = global_scale;
-      size_t at = spec.rfind('@');
-      if (at != std::string::npos && at + 1 < spec.size()) {
-        sc = std::strtof(spec.c_str() + at + 1, nullptr);
-        spec.resize(at);
-      }
-      add_lora_slot(alias, spec, sc);
+  try {
+    auto scale = [] {
+      const char* value = std::getenv("DANKATTN_NC_LORA_SCALE");
+      return value && *value ? lora::parse_scale(value) : 1.0f;
+    };
+    if (const char* list = std::getenv("DANKATTN_NC_LORAS"); list && *list) {
+      for (const auto& spec : lora::parse_slots(list, scale()))
+        add_lora_slot(spec.alias, spec.path, spec.scale);
+    } else if (const char* path = std::getenv("DANKATTN_NC_LORA"); path && *path) {
+      add_lora_slot("default", path, scale());
     }
-    default_lora_slot = lora_slots.size() > 1 ? 1u : 0u;
-    // Multi-LoRA defaults to decode-only so all adapters share one exact base KV/GDP prefix pool.
-    lora_decode_only = dankattn::env_b_alias("DANKATTN_NC_LORA_DECODE_ONLY", nullptr, lora_slots.size() > 2);
-  } else if (const char* lp = std::getenv("DANKATTN_NC_LORA"); lp && *lp) {
-    float scale_override = 1.0f;
-    if (const char* ls = std::getenv("DANKATTN_NC_LORA_SCALE"); ls && *ls) scale_override = std::strtof(ls, nullptr);
-    add_lora_slot("default", lp, scale_override);
-    default_lora_slot = lora_slots.size() > 1 ? 1u : 0u;
-    lora_decode_only = dankattn::env_b_alias("DANKATTN_NC_LORA_DECODE_ONLY", nullptr, false);
+  } catch (const std::exception& e) {
+    mtl::die(("NemoChonk LoRA registration failed: " + string(e.what())).c_str());
   }
   if (lora_active()) {
+    default_lora_slot = 1;
+    // Multi-LoRA defaults to decode-only so pure base prompt rows can be shared.
+    lora_decode_only = dankattn::env_b_alias("DANKATTN_NC_LORA_DECODE_ONLY", nullptr, lora_slots.size() > 2);
     for (auto& l : lanes) l.lora_id = default_lora_slot;
     fprintf(stderr, "nemochonk LoRA policy: slots=%zu default=%u decode_only=%d think_only=%d\n",
             lora_slots.size() - 1, default_lora_slot, int(lora_decode_only), int(lora_think_only));

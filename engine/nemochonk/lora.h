@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,52 @@
 // Converts F16/BF16/F32 tensors to FP32 and pre-folds (alpha / r) * scale_override into B.
 // Pure C++ so it unit-tests directly on Linux as well as macOS.
 namespace nemochonk::lora {
+
+struct SlotSpec {
+  std::string alias, path;
+  float scale;
+};
+
+inline std::string_view trim(std::string_view s) {
+  constexpr std::string_view ws = " \t\r\n\f\v";
+  const size_t begin = s.find_first_not_of(ws);
+  return begin == s.npos ? std::string_view{} : s.substr(begin, s.find_last_not_of(ws) + 1 - begin);
+}
+
+inline float parse_scale(std::string_view value) {
+  std::string s(trim(value));
+  char* end = nullptr;
+  float scale = std::strtof(s.c_str(), &end);
+  if (s.empty() || s.find_first_not_of("+-0123456789.eE") != s.npos ||
+      end != s.c_str() + s.size() || !std::isfinite(scale))
+    throw std::runtime_error("invalid LoRA scale");
+  return scale;
+}
+
+// Slot zero is the base model. Parse the complete list before allocating
+// anything so a bad entry can never silently renumber the wire slots.
+inline std::vector<SlotSpec> parse_slots(std::string_view list, float scale) {
+  std::vector<SlotSpec> slots;
+  if (list.empty()) return slots;
+  for (;;) {
+    if (slots.size() == 15) throw std::runtime_error("too many DANKATTN_NC_LORAS adapters (max 15)");
+    const auto comma = list.find(',');
+    auto item = trim(list.substr(0, comma));
+    const auto eq = item.find('=');
+    std::string alias = eq == item.npos ? "lora" + std::to_string(slots.size()+1)
+                                        : std::string(trim(item.substr(0, eq)));
+    if (eq != item.npos) item.remove_prefix(eq+1);
+    const auto at = item.rfind('@');
+    const auto path = trim(item.substr(0, at));
+    if (alias.empty() || path.empty()) throw std::runtime_error("empty LoRA alias or path");
+    for (const auto& slot : slots)
+      if (slot.alias == alias) throw std::runtime_error("duplicate LoRA alias " + alias);
+    slots.push_back({alias, std::string(path), at == item.npos ? scale : parse_scale(item.substr(at+1))});
+    if (comma == list.npos) break;
+    list.remove_prefix(comma+1);
+  }
+  return slots;
+}
 
 struct PairHost {
   uint32_t n = 0, k = 0, r = 0;
@@ -289,6 +336,7 @@ inline AdapterHost load_adapter(const std::string& path_str, float scale_overrid
     if (is_b) pend[base].b = &tm;
   }
 
+  if (pend.empty()) throw std::runtime_error("no recognized LoRA A/B pairs in " + st_path.string());
   AdapterHost res;
   res.scale_factor = scale_override;
   for (const auto& [name, pb] : pend) {
@@ -298,7 +346,7 @@ inline AdapterHost load_adapter(const std::string& path_str, float scale_overrid
     uint64_t r = pb.a->shape[0];
     uint64_t k = pb.a->shape[1];
     uint64_t n = pb.b->shape[0];
-    if (pb.b->shape[1] != r || r == 0)
+    if (pb.b->shape[1] != r || r == 0 || !n || !k)
       throw std::runtime_error("LoRA rank mismatch for " + name);
     float alpha = (cfg_alpha > 0 && cfg_r > 0) ? float(cfg_alpha / cfg_r) : 1.0f;
     float s = alpha * scale_override;

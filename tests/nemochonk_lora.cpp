@@ -42,9 +42,27 @@ static void write_synthetic_adapter(const std::filesystem::path& dir) {
   st.write(reinterpret_cast<const char*>(B_bf16.data()), b_bytes);
 }
 
+static void test_registration() {
+  using namespace nemochonk::lora;
+  auto slots = parse_slots(" \tred = /a @ +1.5 , /b, blue = /c@-5e-1 ", 0.25f);
+  assert(slots.size() == 3);
+  assert(slots[0].alias == "red" && slots[0].path == "/a" && slots[0].scale == 1.5f);
+  assert(slots[1].alias == "lora2" && slots[1].path == "/b" && slots[1].scale == 0.25f);
+  assert(slots[2].alias == "blue" && slots[2].path == "/c" && slots[2].scale == -0.5f);
+  assert(parse_slots("", 1).empty());
+  for (const char* bad : {"x,", ",x", "x, ,y", "x,,y", "x= ", "=x", "x=@1", "x@", "x@nan",
+                          "x@1e500", "x@3suffix", "x@0x10", "red=x,red=y", "lora2=x,y",
+                          "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"}) {
+    try { parse_slots(bad, 1); assert(false); }
+    catch (const std::runtime_error&) {}
+  }
+}
+
 int main() {
-  auto tmp = std::filesystem::temp_directory_path() / "dankattn_lora_test";
-  std::filesystem::remove_all(tmp);
+  test_registration();
+  auto dir = (std::filesystem::temp_directory_path() / "dankattn_lora_test_XXXXXX").string();
+  if (!mkdtemp(dir.data())) return 1;
+  std::filesystem::path tmp(dir);
   write_synthetic_adapter(tmp);
 
   auto ad = nemochonk::lora::load_adapter(tmp.string(), 0.5f); // alpha/r = 2.0, * 0.5 = 1.0
@@ -79,6 +97,16 @@ int main() {
   auto ad2 = nemochonk::lora::load_adapter(tmp.string(), 1.0f);
   assert(std::fabs(ad2.pairs.at("b05.mqa.wq").B[0] - 1.0f) < 1e-5f);
 
+  // Unsupported tensor suffixes cannot silently consume a frontend slot.
+  auto file = tmp / "adapter_model.safetensors";
+  auto raw = nemochonk::lora::read_file_bytes(file);
+  for (auto pos = raw.find(".default."); pos != raw.npos; pos = raw.find(".default."))
+    raw.replace(pos, 9, ".unknown.");
+  std::ofstream(file, std::ios::binary).write(raw.data(), raw.size());
+  try { nemochonk::lora::load_adapter(tmp.string()); assert(false); }
+  catch (const std::runtime_error& e) {
+    assert(std::string(e.what()).find("no recognized") != std::string::npos);
+  }
   std::filesystem::remove_all(tmp);
   std::puts("nemochonk_lora PASS");
   return 0;
