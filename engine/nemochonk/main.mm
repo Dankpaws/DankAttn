@@ -350,24 +350,47 @@ static int resume_check(Model& m) {
   return 0;
 }
 
+// Each sweep starts from position zero. The last verification temporarily
+// needs the whole chunk, including the suffix that will be rejected.
+struct PrefixSweep {
+  uint32_t width, min_keep, max_keep, rounds;
+
+  constexpr uint32_t keep(uint32_t round) const {
+    return min_keep + round % (max_keep - min_keep + 1);
+  }
+  constexpr uint32_t capacity() const {
+    uint32_t pos = 0;
+    for (uint32_t r = 1; r < rounds; ++r) pos += keep(r - 1);
+    return pos + width;
+  }
+};
+static constexpr PrefixSweep prefix_sweeps[] = {
+  {MAX_MTP_DEPTH + 1, 1, MAX_MTP_DEPTH, 3 * MAX_MTP_DEPTH + 1}, // direct prefix banks
+  {MAXM, MAX_MTP_DEPTH + 1, MAXM - 1, MAXM - 1 - MAX_MTP_DEPTH}, // compact GDP tape
+};
+static constexpr uint32_t prefix_capacity() {
+  uint32_t cap = 0;
+  for (const auto& sweep : prefix_sweeps) cap = std::max(cap, sweep.capacity());
+  return cap;
+}
+
 // Compare a chain of partial commits with the same tokens fed directly.
 // Poison the rejected suffix so stale convolution, KV or hidden rows show up
 // on the next step. Each keep length starts at all three ring offsets.
 static int prefix_check(Model& m, Tokens ids) {
-  auto run_sweep = [&](uint32_t width, uint32_t min_keep, uint32_t max_keep, uint32_t rounds) {
+  for (const auto& sweep : prefix_sweeps) {
     std::vector<float> reference;
     Tokens drafts;
     for (bool verify : {false, true}) {
       m.reset();
       size_t offset = 0;
-      const uint32_t span = max_keep - min_keep + 1;
-      for (uint32_t round = 0; round < rounds; ++round) {
-        uint32_t keep = min_keep + round % span;
+      for (uint32_t round = 0; round < sweep.rounds; ++round) {
+        uint32_t keep = sweep.keep(round);
         Tokens chunk;
         for (uint32_t i = 0; i < keep; ++i) chunk.push_back(ids[(m.pos+i)%ids.size()]);
         if (verify) {
           m.save();
-          chunk.resize(width, 1000 + round);
+          chunk.resize(sweep.width, 1000 + round);
         }
         m.step(chunk);
         if (verify && !m.select_prefix(keep)) mtl::die("GDP prefix capture unavailable");
@@ -386,10 +409,7 @@ static int prefix_check(Model& m, Tokens ids) {
         }
       }
     }
-  };
-  // Direct prefix banks (width 5, keep 1..4) and compact GDP update tape (width 16, keep 5..15).
-  run_sweep(MAX_MTP_DEPTH + 1, 1, MAX_MTP_DEPTH, 3 * MAX_MTP_DEPTH + 1);
-  run_sweep(MAXM, MAX_MTP_DEPTH + 1, MAXM - 1, MAXM - 1 - MAX_MTP_DEPTH);
+  }
   puts("prefixcheck PASS");
   return 0;
 }
@@ -893,7 +913,7 @@ int main(int argc, char** argv) {
     }
     if (n > MAX_CTX || n + ids.size() > MAX_CTX) mtl::die("context overflow");
     if (mode == "prefixcheck") {
-      constexpr uint32_t required = 3 * MAX_MTP_DEPTH * (MAX_MTP_DEPTH+1) / 2 + MAX_MTP_DEPTH+1;
+      constexpr uint32_t required = prefix_capacity();
       if (cap && cap < required) mtl::die("insufficient prefixcheck CAP");
       Model m(argv[1],cap ? cap : required);
       return prefix_check(m,ids);
