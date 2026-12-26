@@ -336,6 +336,14 @@ static int resume_check(Model& m) {
     if (length) next.insert(next.end(),suffix.begin(),suffix.end());
     m.select_lineage(next,spec,8);
     Decoder resumed(m,spec,false,next);
+    if (!m.cache_generated_rows(0)) {
+      // Decode-only output rows must be recomputed as base input next turn.
+      if (m.active || m.pos!=root.size() || !std::equal(root.begin(),root.end(),resumed.history.begin(),resumed.history.end()))
+        mtl::die("decode-only assistant reused non-base rows");
+      printf("resumecheck base prompt retained spec=%d length=%d lineages=%zu PASS\n",
+             spec,length,m.lineages.size());
+      continue;
+    }
     if (m.active || resumed.history!=committed || m.pos!=committed.size())
       mtl::die("missed assistant boundary");
     if (!length && memcmp(raw.data(),m.row(0),VOCAB*sizeof(float)))

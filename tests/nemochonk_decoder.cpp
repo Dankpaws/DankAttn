@@ -99,10 +99,12 @@ struct Model {
   struct Prompt {
     Tokens ids, data;
     std::vector<float> logits;
-    uint32_t pending=0, mtp_pos=0;
+    uint32_t pending=0, mtp_pos=0, adapter=0;
     bool speculative=false;
   };
   std::vector<Prompt> prompts;
+  uint32_t adapter = 0;
+  uint32_t prompt_adapter(uint32_t lane) const { assert(!lane); return adapter; }
   size_t prompt_slots() const;
   void discard_prompt();
   // Single-lane CPU model. The Metal checks exercise paged resume and lane state.
@@ -967,6 +969,19 @@ static void test_resume() {
     }
   }
   m.prompts.resize(3);
+  // Equal and strict-prefix matches must use the same prefill adapter.
+  q.ids.assign(160,100);
+  q.max_new=1;
+  m.adapter=1;
+  run(0);
+  run(160);
+  m.adapter=2;
+  run(0);
+  q.ids.push_back(101);
+  m.adapter=0;
+  run(0);
+  run(161);
+  m.discard_prompt();
   // A one-token response needs no forwards on retry, even with new sampling
   // parameters and a live row overwritten by the previous request.
   q.ids.assign(8128,100);

@@ -144,7 +144,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     have_anchor = true;
   }
 #ifdef __OBJC__
-  if (!q.cancel && !closed && !invalid && q.imgs.empty() && !m.lineages.empty() && count) {
+  if (!q.cancel && !closed && !invalid && q.imgs.empty() && !m.lineages.empty() && count && m.cache_generated_rows(0)) {
     // EOS is never emitted. On a length stop the final anchor (or the
     // emitted prefix of a forced span) still needs to enter the target.
     const size_t end=q.ids.size()+count;
@@ -230,7 +230,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     std::unique_ptr<Decoder> dec;
     size_t prompt_off = 0;
     uint64_t checked_revision = 0;
-    uint32_t max_new = 0, count = 0, thoughts = 0, anchor = 0, row = 0, reused = 0;
+    uint32_t max_new = 0, count = 0, thoughts = 0, anchor = 0, row = 0, reused = 0, adapter = 0;
     bool constrained = false, thinking = false, spec = false, gpu_greedy = false;
     bool prefilling = false, have_anchor = false;
     bool ctrl_ready = false, waiting_ctrl = false, jump = false, invalid = false, closed = false;
@@ -299,7 +299,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         m.set_active_lane(L.lane);
         m.discard_prompt();
       } else if (checkpoints && L.q->imgs.empty() && L.dec && L.dec->history.size() == m.lane_pos(L.lane) &&
-                 L.dec->history.size() > L.q->ids.size() &&
+                 L.dec->history.size() > L.q->ids.size() && m.cache_generated_rows(L.lane) &&
                  (!L.dec->speculate || !m.has_mtp || m.has_lane_hidden(L.lane, L.dec->pending))) {
         // Save assistant-end Radix checkpoint so follow-up turns skip re-prefilling generated output.
         m.set_active_lane(L.lane);
@@ -430,7 +430,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (coalesce_on && !cap.slow() && busy < cap.lanes && q->imgs.empty() && !q->ids.empty()) {
           for (const auto& L : lanes) {
             if (!L.occupied || !L.prefilling || L.q->cancel || !L.q->imgs.empty()) continue;
-            if (canonical_shared_boundary(L.q->ids, q->ids, PFM, 128) > L.prompt_off) {
+            if (L.adapter == m.prompt_adapter(q->lora_id) &&
+                canonical_shared_boundary(L.q->ids, q->ids, PFM, 128) > L.prompt_off) {
               allow_follower = true;
               break;
             }
@@ -468,7 +469,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
                                            nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),
                                            uint32_t(probe_lane), m.spec_lane_limit(),
                                            lane_spec_max_b >= 2, any_occ_tmp);
-              return m.radix_match_len(r.ids, mode == PagedSpec::Mtp) >= 128;
+              return m.radix_match_len(r.ids, mode == PagedSpec::Mtp, r.lora_id) >= 128;
             });
             if (pick_offset > 0) {
               pick_idx = scan_idx + pick_offset;
@@ -579,6 +580,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         finish_lane(L, "invalid adapter slot");
         continue;
       }
+      L.adapter = m.prompt_adapter(q->lora_id);
 #endif
       L.dec = std::make_unique<Decoder>(m, mode == PagedSpec::Mtp, L.gpu_greedy,
           q->imgs.empty() ? Rows(q->ids) : Rows{}, mode == PagedSpec::Lookup);
@@ -1043,7 +1045,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (nc >= MAXM) break;
         cc[nc++] = {
             {L.lane, L.generation},
-            {1u, 1u, L.spec},
+            {1u, L.adapter, L.spec},
             Rows(L.q->ids),
             L.prompt_off,
             L.order,
@@ -1072,7 +1074,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // before its first local slice, and scan once per checkpoint publication.
       if (L.q->imgs.empty() && L.prompt_off == L.reused && L.checked_revision != m.radix_revision()) {
         L.checked_revision = m.radix_revision();
-        const size_t match = m.radix_match_len(L.q->ids, L.spec);
+        const size_t match = m.radix_match_len(L.q->ids, L.spec, L.q->lora_id);
         if (match >= 128 && match > L.prompt_off) {
           m.set_active_lane(L.lane);
           const uint32_t pnd = m.resume_prompt(L.q->ids, L.spec);
@@ -1142,7 +1144,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         const uint32_t li = uint32_t(&L - lanes.data());
         for (uint32_t oi = 0; oi < nlanes; ++oi) {
           auto& other = lanes[oi];
-          if (oi == li || !other.occupied || !other.prefilling || !other.q->imgs.empty() ||
+          if (oi == li || !other.occupied || !other.prefilling || L.adapter != other.adapter || !other.q->imgs.empty() ||
               other.prompt_off >= L.q->ids.size()) continue;
           const size_t k = shared_boundary_cache.get(li, oi, L.q, other.q, boundary_logits);
           if (k >= 128 && k > L.prompt_off) {

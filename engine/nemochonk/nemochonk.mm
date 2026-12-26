@@ -116,7 +116,7 @@ struct Model::Impl {
   struct Prompt {
     Tokens ids;
     std::vector<unsigned char> data;
-    uint32_t pending = 0, mtp_pos = 0;
+    uint32_t pending = 0, mtp_pos = 0, adapter = 0;
     bool speculative = false;
   };
   uint32_t last_logit_row = 0;
@@ -146,6 +146,9 @@ struct Model::Impl {
     uint32_t lora_id = 0, prompt_end = UINT32_MAX;
   };
   std::vector<Lane> lanes;
+  uint32_t prompt_adapter(uint32_t lane) const {
+    return m.prompt_adapter(lanes.empty() ? default_lora_slot : lanes[lane].lora_id);
+  }
   uint32_t prefix_bank(const Lane& l, uint32_t offset) const {
     return l.gdp_base + ((l.read_base - l.gdp_base) / ng + offset) % l.gdp_banks * ng;
   }
@@ -197,7 +200,7 @@ struct Model::Impl {
            (c.has_logits ? VOCAB * sizeof(float) : 0);
   }
   RadixCkpt* restore_disk_ckpt(const nemochonk::kvstore::DiskCkptMeta& meta) {
-    if (!paged_mode || !kv_store.enabled) return nullptr;
+    if (!paged_mode || !kv_store.enabled || meta.adapter != prompt_adapter(active_lane)) return nullptr;
     const uint32_t n = uint32_t(meta.ids.size());
     const uint32_t need_pages = (n + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
     if (need_pages > avail_pages()) return nullptr;
@@ -237,6 +240,7 @@ struct Model::Impl {
     // Populate RadixCkpt and release temporary I/O pins (mount_checkpoint_pages will pin on mount).
     dst->ckpt_id = ++next_ckpt_id;
     dst->parent_ckpt_id = 0;
+    dst->adapter = meta.adapter;
     dst->pending = meta.pending ? meta.pending : 1u;
     dst->mtp_pos = meta.mtp_pos;
     dst->speculative = meta.speculative;
@@ -309,11 +313,12 @@ struct Model::Impl {
     }
     return true;
   }
-  RadixCkpt* radix_match(Rows ids, bool speculative) {
+  RadixCkpt* radix_match(Rows ids, bool speculative, uint32_t adapter = UINT32_MAX) {
+    if (adapter == UINT32_MAX) adapter = prompt_adapter(active_lane);
     RadixCkpt* best = nullptr;
     for (auto& c : ckpts) {
       const auto n = c.ids.size();
-      if (!n || n > ids.size() || (n == ids.size() && !c.has_logits)) continue;
+      if (c.adapter != adapter || !n || n > ids.size() || (n == ids.size() && !c.has_logits)) continue;
       if (best && (n < best->ids.size() ||
           (n == best->ids.size() && best->speculative == speculative))) continue;
       // A draft-capable checkpoint includes the complete target state. AR
@@ -411,6 +416,7 @@ struct Model::Impl {
   uint32_t total_draft_cap = 0;
   // Global shared-prefix checkpoints for multi-lane swarm forking (GDP + trunk KV snapshot).
   struct SharedPrefix {
+    uint32_t adapter = 0;
     Tokens tokens;
     std::vector<unsigned char> gdp;   // state_bytes + conv_bytes
     std::vector<unsigned char> kv;    // na * tokens.size() * 660 bytes
@@ -2449,8 +2455,8 @@ static size_t prompt_slot_count(size_t total, size_t per_slot, size_t budget = W
   return 0;
 }
 
-static bool matches(const auto& p, Rows ids, bool spec, bool mtp) {
-  return !p.ids.empty() && p.speculative==spec && p.ids.size()<=ids.size() &&
+static bool matches(const auto& p, Rows ids, bool spec, bool mtp, uint32_t adapter) {
+  return p.adapter == adapter && !p.ids.empty() && p.speculative==spec && p.ids.size()<=ids.size() &&
          (!spec || !mtp || p.mtp_pos+p.pending==p.ids.size()) &&
          std::equal(p.ids.begin(),p.ids.end(),ids.begin());
 }
@@ -2850,9 +2856,26 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
       uint64_t cfg_sig[5] = {N_GDP, N_DSA, NC_PAGE_SIZE, uint64_t(TRUNK_FP8_KV), uint64_t(m.has_mtp)};
       fp = nemochonk::kvstore::fnv1a_64(cfg_sig, sizeof(cfg_sig), fp);
       if (lora_active() && !lora_decode_only) {
+        // The on-disk slot numbers refer to this immutable set of weights.
+        // Hash the loaded values once, in stable order. A file may be replaced
+        // at the same path between restarts, including its alpha/r metadata.
+        auto include = [&](const void* data, size_t size) {
+          fp = nemochonk::kvstore::fnv1a_64(data, size, fp);
+        };
         for (size_t s = 1; s < lora_slots.size(); ++s) {
-          fp = nemochonk::kvstore::fnv1a_64(lora_slots[s].path.data(), lora_slots[s].path.size(), fp);
-          fp = nemochonk::kvstore::fnv1a_64(&lora_slots[s].scale, sizeof(float), fp);
+          const auto& sl = lora_slots[s];
+          const uint64_t settings[] = {s, sl.pairs.size(), uint64_t(lora_think_only)};
+          include(settings, sizeof(settings));
+          include(&sl.scale, sizeof(sl.scale));
+          std::map<string, const LoraGpuPair*> ordered;
+          for (const auto& [name, pair] : sl.pairs) ordered.emplace(name, &pair);
+          for (const auto& [name, pair] : ordered) {
+            const uint64_t shape[] = {name.size(), pair->n, pair->k, pair->r};
+            include(shape, sizeof(shape));
+            include(name.data(), name.size());
+            include(pair->A.contents, size_t(pair->r) * pair->k * sizeof(float));
+            include(pair->B.contents, size_t(pair->r) * pair->n * sizeof(float));
+          }
         }
       } else {
         const char* tag = "base_pf";
@@ -2916,13 +2939,14 @@ uint32_t Model::full_capacity() const {
 
 void Model::select_lineage(Rows ids, bool spec, uint32_t max_new, bool text) {
   if (lineages.empty()) return;
+  const uint32_t adapter = impl->prompt_adapter(impl->active_lane);
   const size_t need=ids.size()+size_t(max_new);
   if (need>full_capacity()) mtl::die("request exceeds lineage capacity");
   size_t chosen=0, longest=0;
   for (size_t i=0;i<lineages.size();++i) {
     auto& l=*lineages[i];
     auto consider=[&](const Impl::Prompt& p) {
-      if (text && p.ids.size()>longest && matches(p,ids,spec,has_mtp)) {
+      if (text && p.ids.size()>longest && matches(p,ids,spec,has_mtp,adapter)) {
         chosen=i;
         longest=p.ids.size();
       }
@@ -2975,7 +2999,7 @@ void Model::select_lineage(Rows ids, bool spec, uint32_t max_new, bool text) {
       copy_kv(impl->slot.trunk[a],src.trunk[a],longest,true);
     auto promote=[&](Impl::Prompt& dst, Impl::Prompt& p) {
       dst.ids.clear();
-      if (matches(p,ids,spec,has_mtp)) {
+      if (matches(p,ids,spec,has_mtp,adapter)) {
         dst=p;
         if (has_mtp && spec && p.ids.size()==longest)
           copy_kv(impl->slot.draft,src.draft,p.mtp_pos,false);
@@ -2991,9 +3015,10 @@ void Model::select_lineage(Rows ids, bool spec, uint32_t max_new, bool text) {
 }
 
 void Model::save_assistant(Rows ids, uint32_t pending, bool spec) {
-  if (lineages.empty() || ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
+  if (lineages.empty() || !cache_generated_rows(impl->active_lane) || ids.size()!=pos || !pending || pending>MAXM || pending>pos ||
       !impl->slot.image_positions.empty() || (spec && has_mtp && mtp_pos+pending!=pos)) return;
   auto& p=lineages[active]->assistant;
+  p.adapter=impl->prompt_adapter(impl->active_lane);
   p.pending=pending;
   p.mtp_pos=mtp_pos;
   p.speculative=spec;
@@ -3049,7 +3074,9 @@ void Model::discard_prompt() {
 }
 
 void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_logits) {
+  const uint32_t adapter = impl->prompt_adapter(impl->active_lane);
 #ifdef __OBJC__
+  if (!cache_generated_rows(impl->active_lane) && pos > impl->lanes[impl->active_lane].prompt_end) return;
   if (impl->paged_mode) {
     if (impl->ckpts.empty()) return;
     if (ids.size() != pos || !pos || pending > MAXM || pending > pos ||
@@ -3067,7 +3094,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         if (!c.active_refs && !dst) dst = &c;
         continue;
       }
-      if (c.speculative != speculative || c.ids.size() != ids.size() ||
+      if (c.adapter != adapter || c.speculative != speculative || c.ids.size() != ids.size() ||
           !std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
       if (c.has_logits || !with_logits) {
         L.base_ckpt_id = c.ckpt_id;
@@ -3079,7 +3106,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
           gpu.wait_copies();
           impl->kv_store.save_checkpoint(c.ids.data(), c.ids.size(), c.pages.data(), uint32_t(c.pages.size()),
                                          impl->kv_buffers_view(), c.data.data(), impl->snapshot_bytes(c),
-                                         c.mtp_pos, c.pending, c.speculative, c.has_logits);
+                                         c.mtp_pos, c.pending, c.speculative, c.has_logits, false, c.adapter);
         }
         return;
       }
@@ -3120,6 +3147,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     if (impl->trace_cache && dst->ckpt_id && !impl->ckpt_valid(*dst)) ++impl->stats.invalidated;
     dst->ckpt_id = ++impl->next_ckpt_id;
     dst->parent_ckpt_id = impl->find_ckpt_by_id(parent_id) ? parent_id : 0;
+    dst->adapter = adapter;
     dst->pending = pending ? pending : 1u;
     dst->mtp_pos = mtp_pos;
     dst->speculative = speculative;
@@ -3151,7 +3179,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       gpu.wait_copies();
       impl->kv_store.save_checkpoint(dst->ids.data(), dst->ids.size(), dst->pages.data(), uint32_t(dst->pages.size()),
                                      impl->kv_buffers_view(), dst->data.data(), impl->snapshot_bytes(*dst),
-                                     dst->mtp_pos, dst->pending, dst->speculative, dst->has_logits);
+                                     dst->mtp_pos, dst->pending, dst->speculative, dst->has_logits, false, dst->adapter);
     }
     return;
   }
@@ -3175,6 +3203,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     if (slots.size()>2) std::rotate(slots.begin()+1,slots.begin()+2,slots.end());
     it = slots.end()-1;
   }
+  it->adapter = adapter;
   it->pending = pending;
   it->mtp_pos = mtp_pos;
   it->speculative = speculative;
@@ -3184,13 +3213,14 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
 
 uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   if (ids.empty()) return 0;
+  const uint32_t adapter = impl->prompt_adapter(impl->active_lane);
 #ifdef __OBJC__
   if (impl->paged_mode) {
     const auto previous = impl->lanes[impl->active_lane].pinned_ckpt_id;
     impl->release_lane_pages_impl(impl->active_lane);
     auto* best = impl->radix_match(ids, speculative);
     if (impl->kv_store.enabled) {
-      const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp);
+      const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp, adapter);
       if (dbest && (!best || dbest->ids.size() > best->ids.size() ||
                     (dbest->ids.size() == best->ids.size() && dbest->speculative && !best->speculative && speculative))) {
         // A restore can recycle unpinned pages before an I/O error. Dropping
@@ -3207,7 +3237,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
       size_t matched = 0;
       for (const auto& c : impl->ckpts) {
         const auto n = c.ids.size();
-        if (!n || n > ids.size() ||
+        if (c.adapter != adapter || !n || n > ids.size() ||
             !std::equal(c.ids.begin(), c.ids.end(), ids.begin())) continue;
         any = true;
         matched = std::max(matched, n);
@@ -3296,7 +3326,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
 #ifdef __OBJC__
   if (!lineages.empty()) {
     auto& p=lineages[active]->assistant;
-    const auto pending=matches(p,ids,speculative,has_mtp) ? restore(p) : 0;
+    const auto pending=matches(p,ids,speculative,has_mtp,adapter) ? restore(p) : 0;
     p.ids.clear();
     if (pending) return pending;
   }
@@ -3305,7 +3335,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
   for (auto it=slots.rbegin(); it!=slots.rend(); ++it) {
     auto& p=*it;
     if (p.ids.empty()) continue;
-    if (matches(p,ids,speculative,has_mtp)) return restore(p);
+    if (matches(p,ids,speculative,has_mtp,adapter)) return restore(p);
     p.ids.clear();
   }
   return 0;
@@ -3429,20 +3459,22 @@ uint32_t Model::lane_pos(uint32_t lane) const {
   return lane == impl->active_lane ? pos : impl->lanes[lane].pos;
 }
 size_t Model::lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const {
-  if (impl->paged_mode) return radix_match_len(ids, speculative);
   if (lane >= impl->lanes.size() || ids.empty()) return 0;
+  if (impl->paged_mode) return radix_match_len(ids, speculative, impl->lanes[lane].lora_id);
+  const uint32_t adapter = impl->prompt_adapter(lane);
   size_t best = 0;
   for (const auto& p : impl->lane_prompts(lane)) {
-    if (p.ids.size() > best && matches(p, ids, speculative, has_mtp)) best = p.ids.size();
+    if (p.ids.size() > best && matches(p, ids, speculative, has_mtp, adapter)) best = p.ids.size();
   }
   return best;
 }
-size_t Model::radix_match_len(Rows ids, bool speculative) const {
+size_t Model::radix_match_len(Rows ids, bool speculative, uint32_t lora_id) const {
   if (!impl->paged_mode || ids.empty()) return 0;
-  const auto* best = impl->radix_match(ids, speculative);
+  const uint32_t adapter = prompt_adapter(lora_id);
+  const auto* best = impl->radix_match(ids, speculative, adapter);
   size_t len = best ? best->ids.size() : 0;
   if (impl->kv_store.enabled) {
-    if (const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp))
+    if (const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp, adapter))
       len = std::max(len, dbest->ids.size());
   }
   return len;
@@ -3488,6 +3520,17 @@ bool Model::set_lane_lora(uint32_t lane, uint32_t lora_id, uint32_t prompt_end) 
 }
 uint32_t Model::default_lora_id() const {
   return impl->default_lora_slot;
+}
+uint32_t Model::prompt_adapter(uint32_t lora_id) const {
+  // Slots are immutable for this worker. Decode-only adapters all prefill
+  // under the base model, so their prompt boundaries are interchangeable.
+  if (impl->lora_decode_only) return 0;
+  return lora_id == UINT32_MAX ? default_lora_id() : lora_id;
+}
+bool Model::cache_generated_rows(uint32_t lane) const {
+  // On a subsequent turn the same generated IDs are *input* tokens. A
+  // decode-only adapter's hidden rows cannot represent that base prefill.
+  return !impl->lora_decode_only || !impl->lanes[lane].lora_id;
 }
 void Model::reset_lane(uint32_t lane) {
   set_active_lane(lane);
@@ -3771,6 +3814,8 @@ void Model::save_shared_prefix(uint32_t lane, Rows tokens) {
   impl->sync_active_to_lane();
   const auto& L = impl->lanes[lane];
   const uint32_t n = uint32_t(tokens.size());
+  const uint32_t adapter = impl->prompt_adapter(lane);
+  if (!cache_generated_rows(lane) && n > L.prompt_end) return;
   // A primary prompt can reach 1M tokens. Bound host copies to the
   // useful side-lane window even when the primary has a much larger KV.
   if (n != L.pos || n > L.cap || impl->lanes.size() < 2 ||
@@ -3778,7 +3823,7 @@ void Model::save_shared_prefix(uint32_t lane, Rows tokens) {
   gpu.wait_copies();
   // Deduplicate exact match.
   for (auto& sp : impl->shared_prefixes) {
-    if (sp.tokens.size() == n && std::equal(sp.tokens.begin(), sp.tokens.end(), tokens.begin())) {
+    if (sp.adapter == adapter && sp.tokens.size() == n && std::equal(sp.tokens.begin(), sp.tokens.end(), tokens.begin())) {
       sp.last_used = ++impl->shared_prefix_clock;
       return;
     }
@@ -3790,6 +3835,7 @@ void Model::save_shared_prefix(uint32_t lane, Rows tokens) {
     dst = &*std::min_element(impl->shared_prefixes.begin(), impl->shared_prefixes.end(),
                              [](const auto& a, const auto& b) { return a.last_used < b.last_used; });
   }
+  dst->adapter = adapter;
   dst->tokens.assign(tokens.begin(), tokens.end());
   dst->last_used = ++impl->shared_prefix_clock;
   const size_t state_bank = impl->slot.state.length / impl->total_gdp_banks;
@@ -3829,10 +3875,11 @@ void Model::save_shared_prefix(uint32_t lane, Rows tokens) {
 
 uint32_t Model::fork_shared_prefix(uint32_t lane, Rows ids) {
   if (lane >= impl->lanes.size() || ids.size() < 129 || impl->shared_prefixes.empty()) return 0;
+  const uint32_t adapter = impl->prompt_adapter(lane);
   Impl::SharedPrefix* best = nullptr;
   for (auto& sp : impl->shared_prefixes) {
     const size_t n = sp.tokens.size();
-    if (n < ids.size() && (!best || n > best->tokens.size()) &&
+    if (sp.adapter == adapter && n < ids.size() && (!best || n > best->tokens.size()) &&
         n < impl->lanes[lane].cap &&
         std::equal(sp.tokens.begin(), sp.tokens.end(), ids.begin())) {
       best = &sp;
