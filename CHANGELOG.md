@@ -16,6 +16,7 @@ Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/
 ### Qwen4 and shared serving
 
 - Preserved each lane's native sample through delayed masks, forced spans and DFlash2 rounds that transition to a restricted grammar.
+- Preserved exact integer seeds and decimal schema limits. Thousand Minds and native verification now use the same precise JSON validation. Corrected split UTF-8 and multi-token numbers in Minds frontiers, JSON vote grouping and fractional portfolio comparisons.
 - Included the attention split policy in prefix cache identity. Existing snapshots may miss once. Fixed plain MTP inputs across prefill boundaries. A zero extension size disables extension.
 - Kept schema expansion budgets local to a choice while sharing token probes. Distinguished vocabularies with different split-byte mappings. Fixed UTF-8 tool arguments, string coercion and loss of numeric precision.
 - Reused property-name rules across token probes and applied them to split UTF-8 keys. Qwen4 now accepts a byte token that finishes a JSON argument and starts the closing delimiter.

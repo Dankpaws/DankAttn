@@ -104,6 +104,9 @@ of fractional and exponent values while supporting float sampling options. Schem
 checks use `Decimal` for those values and for decimals parsed from generated JSON.
 This preserves distinctions that binary floats can lose in bounds, `enum` and
 `multipleOf`. Nonstandard constants such as `NaN` and `Infinity` are rejected.
+Integer options that accept decimal notation, including the chat completion
+`seed`, use the original digits. For example, `9007199254740993.0` and
+`9007199254740993` select the same seed. An actual fraction is rejected.
 
 Set `response_format.json_schema.strict=true` to require a match. After the initial
 role announcement, SSE holds each choice until it can send the validated message
@@ -277,6 +280,18 @@ separate state. The engine shares equal prefixes and returns distinct choices.
 Look up sample i with `choices[seed_to_choice[i]]`. The ratio between
 `minds_stats.independent_evals` (the sum of sampled sequence lengths) and
 `shared_evals` counts token evaluations. Measure wall time separately.
+
+For a Minds completion with `response_format`, inspect `schema.valid` on
+each distinct choice. Minds keeps the seed mapping even when an output
+fails validation. It checks the same local Draft 2020-12 references and
+decimal values as Chat Completions. The schema check in `/v1/native/verify`
+uses these rules too. JSON voting keeps distinct decimal answers separate.
+
+Portfolio constraints for `constrained_search` accept finite fractional
+costs, values and lower bounds. The budget remains a nonnegative integer.
+The solver compares and ranks in common integer units before converting
+fractional totals for display. Use values and totals within floating-point
+range when supplying fractional inputs.
 
 Use `POST /v1/minds/solve` for weighted voting, adaptive stopping or constrained
 search. Chat accepts a nested `"minds":{"strategy":"adaptive","n":16}` option
