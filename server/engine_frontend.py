@@ -117,6 +117,16 @@ async def while_connected(receive, work):
     if receive is None:
         return await work
     worker = asyncio.ensure_future(work)
+    # A reply or a first event may be buffered already. Give the worker its
+    # first turn before starting a receive through every HTTP middleware.
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+    if worker.done():
+        return worker.result()
     watcher = asyncio.create_task(_wait_for_disconnect(receive))
     try:
         done, _ = await asyncio.wait((worker, watcher), return_when=asyncio.FIRST_COMPLETED)

@@ -288,11 +288,38 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
             # A streaming request can wait for a nonstreaming skeleton before its first event.
             await exercise("/v1/parallel", dict(prompt="plan"), 1, version, True, False)
 
-    async def test_first_token_and_disconnect_in_same_turn(self):
-        from unittest.mock import AsyncMock, Mock
-        request = Request({"type": "http"}, receive=AsyncMock(return_value={"type": "http.disconnect"}))
+    async def test_already_buffered_result_skips_receive(self):
+        from unittest.mock import AsyncMock
+        receive = AsyncMock(return_value={"type": "http.disconnect"})
         q = asyncio.Queue()
-        q.put_nowait(ord("Y"))
+        q.put_nowait("ready")
+        self.assertEqual(await ef.while_connected(receive, q.get()), "ready")
+        receive.assert_not_awaited()
+
+    async def test_cancel_during_first_receive_handoff(self):
+        closed = asyncio.Event()
+
+        async def work():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        task = asyncio.create_task(ef.while_connected(asyncio.Event().wait, work()))
+        asyncio.get_running_loop().call_soon(task.cancel)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(closed.is_set())
+
+    async def test_first_token_and_disconnect_in_same_turn(self):
+        from unittest.mock import Mock
+        q = asyncio.Queue()
+
+        async def receive():
+            q.put_nowait(ord("Y"))
+            return {"type": "http.disconnect"}
+
+        request = Request({"type": "http"}, receive=receive)
         eng = Mock()
         response = await ef.run_chat_completion_n(
             request, {"stream": True}, eng, [(11, q, ef.Splitter(FakeTokenizer(), False, "", ()))],
