@@ -383,15 +383,24 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(flushed.wait, 1))
         eng.engine.stdin.write.assert_called_once_with(struct.pack("<II", 0x5843504F, 1))
 
+    @staticmethod
+    async def _wire_body(*chunks, return_raw=False, max_bytes=None):
+        from types import SimpleNamespace
+
+        async def stream():
+            for chunk in chunks:
+                yield chunk
+
+        app = FastAPI()
+        if max_bytes is not None:
+            app.state.max_body_bytes = max_bytes
+        return await ef.json_body(SimpleNamespace(app=app, stream=stream), return_raw=return_raw)
+
     async def test_wire_schema_precision_and_deep_input(self):
         from json_schema_dfa import exact_dumps
         from completion import check_schema
 
-        async def parse(raw):
-            async def stream():
-                yield raw
-            req = type("Request", (), {"app": FastAPI(), "stream": staticmethod(stream)})
-            return await ef.json_body(req)
+        parse = self._wire_body
 
         body = await parse(b'{"input":"test","text":{"format":{"type":"json_schema",'
                            b'"schema":{"minimum":1.00000000000000001}}},"parallel_tool_calls":false}')
@@ -406,6 +415,40 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
         deep = "[" * 10000 + "]" * 10000
         self.assertIsNone(await parse(deep.encode()))
         self.assertFalse(check_schema(deep, rf)[1]["valid"])
+
+    async def test_wire_json_depth_counts_every_container(self):
+        self.assertIsNotNone(await self._wire_body(b"[" * 256 + b"]" * 256))
+        for name, left, right in (("array", "[", "]"), ("object", '{"x":', "}"), ("mixed", '{"x":[', "]}")):
+            at_limit = left * (256 // len(right)) + "0" + right * (256 // len(right))
+            with self.subTest(name=name):
+                self.assertIsNotNone(await self._wire_body(at_limit.encode()))
+                for raw in ("[" + at_limit + "]", '{"ignored":' + at_limit + ',"ignored":0}'):
+                    self.assertIsNone(await self._wire_body(raw.encode()))
+
+        deep = b'{"prompt":"hello","extra":' + b"[" * 10000 + b"]" * 10000 + b"}"
+        self.assertEqual(await self._wire_body(deep[:87], b"", deep[87:], return_raw=True), (None, deep))
+        with self.assertRaises(ef.PayloadTooLarge):
+            await self._wire_body(deep[:10000], deep[10000:], return_raw=True, max_bytes=len(deep) - 1)
+
+    async def test_wire_json_width_and_quoted_brackets(self):
+        text = ('π[{\\"' * 400) + "\\\\"
+        body = {"prompt": text, text: [{str(i): []} for i in range(1000)]}
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32-be"):
+            raw = json.dumps(body, ensure_ascii=False).encode(encoding)
+            with self.subTest(encoding=encoding):
+                chunks = [raw[i:i+17] for i in range(0, len(raw), 17)]
+                self.assertEqual(await self._wire_body(*chunks, return_raw=True), (body, raw))
+                deep = ('{"label":"' + "]" * 400 + '","input":' + "[" * 256 + "]" * 256 + "}").encode(encoding)
+                self.assertIsNone(await self._wire_body(deep))
+
+    async def test_wire_depth_rejects_ignored_fields_before_submission(self):
+        app, eng = _build_test_app(None)
+        value = 0
+        for _ in range(256):
+            value = [value]
+        response = await TestClient(app)._call("POST", "/v1/completions", {"prompt": "hi", "extra": value})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(eng.submitted, [])
 
     def test_complex_schema_rejected_at_admission(self):
         schema = {"allOf": [{"type": "integer"} for _ in range(2100)]}

@@ -36,6 +36,15 @@ admission late. Stream cleanup also runs if sending the HTTP headers fails befor
 first body chunk. The router interrupts abandoned backend I/O and keeps the model
 in use until the worker or stream reader finishes cleanup.
 
+## Request limits
+
+The router and model servers accept up to 256 nested JSON containers. Each
+object or array on a path counts once, including the outer request object.
+Sibling fields and brackets inside strings do not add depth. Deeper requests
+return HTTP 400 before generation. The separate body size limit defaults to
+128 MiB. Set it with `--max-body-mb` or `DANKATTN_MAX_BODY_MB`. Exceeding
+the size limit returns HTTP 413.
+
 ## Endpoints
 
 | Method & Path | Availability | Purpose |
