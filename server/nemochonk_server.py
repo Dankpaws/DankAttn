@@ -143,9 +143,21 @@ def create_app(args):
         lanes_cap = max(1, min(16, int(os.environ.get("DANKATTN_NC_LANES", "1"))))
     except ValueError:
         lanes_cap = 1
+    lora_map = {}
+    if os.environ.get("DANKATTN_NC_LORAS", "").strip():
+        idx = 1
+        for raw_item in os.environ["DANKATTN_NC_LORAS"].split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            alias = item.split("=", 1)[0].strip() if "=" in item else f"lora{idx}"
+            lora_map[alias] = idx
+            idx += 1
+        lora_map.setdefault(f"{args.model_id}-base", 0)
     register_common_routes(app, eng, args.model_id, args.cap, lambda: getattr(eng, "reported_lanes", lanes_cap), None, tok,
                            encode_fn=lambda body: encode(body)[0],
-                           extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}})
+                           extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}},
+                           extra_models=list(lora_map.keys()))
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
@@ -182,11 +194,13 @@ def create_app(args):
                         raise BadRequest(f"invalid response_format schema: {exc}") from exc
                     drivers.append(driver)
                     cb = constrained_callback(driver, cb)
+                req_model = body.get("model") if isinstance(body.get("model"), str) else ""
+                lora_id = lora_map.get(req_model) if lora_map else None
                 eid = await eng.submit_async(
                     ids, p["max_new"], not args.no_spec, p["temp"], p["top_p"], p["top_k"],
                     (p["seed"] + i) % (1 << 64), eng.metered(cb),
                     constrained=bool(rf), think_budget=budget, min_p=p["min_p"], vision_imgs=images,
-                    top_logprobs=p["top_logprobs"], penalties=p["penalties"])
+                    top_logprobs=p["top_logprobs"], penalties=p["penalties"], lora_id=lora_id)
                 lanes.append((eid, q, Reply(tok, tools)))
                 if rf:
                     driver.start(eid)

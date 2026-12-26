@@ -14,6 +14,7 @@ kernel void nc_lora_down(device const float* x [[buffer(0)]],
   const uint m = gid.y;
   const uint tid = tpos.x;
   if (r >= a.R || m >= a.M) return;
+  if (m < 32 && !(a.row_mask & (1u << m))) return;
   device const float* xr = x + size_t(m) * a.K;
   device const float* ar = A + size_t(r) * a.K;
   float sum = 0.0f;
@@ -38,6 +39,7 @@ kernel void nc_lora_down_relu2(device const float* x [[buffer(0)]],
   const uint m = gid.y;
   const uint tid = tpos.x;
   if (r >= a.R || m >= a.M) return;
+  if (m < 32 && !(a.row_mask & (1u << m))) return;
   device const float* xr = x + size_t(m) * a.K;
   device const float* ar = A + size_t(r) * a.K;
   float sum = 0.0f;
@@ -67,6 +69,7 @@ kernel void nc_lora_up_f32(device const float* tmp [[buffer(0)]],
   const uint n = gid.x * 128 + tpos.x;
   const uint m = gid.y;
   if (n >= a.N || m >= a.M) return;
+  if (m < 32 && !(a.row_mask & (1u << m))) return;
   device const float* tr = tmp + size_t(m) * a.R;
   device const float* br = B + size_t(n) * a.R;
   float sum = 0.0f;
@@ -83,6 +86,7 @@ kernel void nc_lora_up_bf16_out(device const float* tmp [[buffer(0)]],
   const uint n = gid.x * 128 + tpos.x;
   const uint m = gid.y;
   if (n >= a.N || m >= a.M) return;
+  if (m < 32 && !(a.row_mask & (1u << m))) return;
   device const float* tr = tmp + size_t(m) * a.R;
   device const float* br = B + size_t(n) * a.R;
   float sum = 0.0f;

@@ -79,6 +79,8 @@ struct Model {
   void release_lane_pages(uint32_t lane);
   uint64_t lane_last_used(uint32_t lane) const;
   void set_active_lane(uint32_t lane);
+  void set_lane_lora(uint32_t lane, uint32_t lora_id);
+  uint32_t default_lora_id() const;
   void reset_lane(uint32_t lane);
   // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
   // Leaves logits in row(0..B-1); returns greedy winners when greedy=true.
