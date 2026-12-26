@@ -116,5 +116,30 @@ int main() {
       }
     }
   }
+  // DFlash2 never writes the MTP KV cache: rejections must leave mtp_pos untouched
+  // (preventing uint32_t underflow -> invalid KV resize on elastic KV growth).
+  {
+    uint32_t mtp_pos = 0, keep = 99;
+    assert(rewind_mtp_pos(/*has_df2=*/true, mtp_pos, /*appended=*/6, /*accepted=*/0, /*jd=*/0, keep));
+    assert(mtp_pos == 0 && keep == 0);
+    mtp_pos = 20;
+    for (int round = 0; round < 10; ++round) {
+      assert(rewind_mtp_pos(/*has_df2=*/true, mtp_pos, /*appended=*/13, /*accepted=*/1, /*jd=*/1, keep));
+      assert(mtp_pos == 20 && keep == 0);
+    }
+    // MTP path: normal rewind, exact-zero boundary, and underflow detection.
+    mtp_pos = 100 + 6;
+    assert(rewind_mtp_pos(/*has_df2=*/false, mtp_pos, /*appended=*/6, /*accepted=*/4, /*jd=*/2, keep));
+    assert(keep == 2 && mtp_pos == 102);
+    mtp_pos = 4;
+    assert(rewind_mtp_pos(/*has_df2=*/false, mtp_pos, /*appended=*/6, /*accepted=*/2, /*jd=*/6, keep));
+    assert(keep == 2 && mtp_pos == 0);
+    mtp_pos = 2;
+    assert(!rewind_mtp_pos(/*has_df2=*/false, mtp_pos, /*appended=*/6, /*accepted=*/3, /*jd=*/3, keep));
+    assert(mtp_pos == 2);
+    mtp_pos = 0;
+    assert(!rewind_mtp_pos(/*has_df2=*/false, mtp_pos, /*appended=*/6, /*accepted=*/0, /*jd=*/0, keep));
+    assert(mtp_pos == 0);
+  }
   puts("Qwen interleaved prefill boundaries OK");
 }
