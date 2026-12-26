@@ -412,6 +412,10 @@ def _multiple_of(validator, divisor, instance, schema):
 def _compile_pattern(pattern):
     if len(pattern) > 2048 or any(int(n) > 10000 for n in re.findall(r"(?<=[{,])([0-9]+)", pattern)):
         raise ValueError("schema pattern too complex")
+    # A literal or anchored literal needs no regex engine or timeout. Simple
+    # key probes otherwise incur a GIL handoff on every candidate token.
+    if re.fullmatch(r"\^?[a-zA-Z0-9_ -]+", pattern):
+        return None
     try:
         return regex.compile(pattern, regex.VERSION0)
     except (regex.error, OverflowError, RecursionError) as exc:
@@ -419,8 +423,11 @@ def _compile_pattern(pattern):
 
 
 def _matches(pattern, text):
+    compiled = _compile_pattern(pattern)
+    if compiled is None:
+        return text.startswith(pattern[1:]) if pattern[0] == "^" else pattern in text
     try:
-        return _compile_pattern(pattern).search(text, timeout=0.01) is not None
+        return compiled.search(text, timeout=0.01) is not None
     except TimeoutError as exc:
         raise ValueError("schema pattern timed out") from exc
 
@@ -594,6 +601,7 @@ class _Expansion:
         self.keys = {}
         self.sources = {}
         self.property_rules = {}
+        self.lazy_intersections = False
         self.intersection_lock = threading.RLock()
         self.root_validator = getattr(root, "validator", None)
         self.combinations = {}
@@ -602,6 +610,26 @@ class _Expansion:
         self.empty = _EMPTY if frozen else {}
         self.schema_key(self.empty)
         self.schema_key(self.impossible)
+
+    def for_cursor(self):
+        """Fork only the maps a lazy property intersection can extend.
+
+        Keep the compiled nodes, resolver and initial cost. Choices get
+        independent budgets, while probes of one choice share its memoized
+        intersections and cannot repeatedly spend the same work.
+        """
+        if not self.lazy_intersections:
+            return self
+        graph = _Expansion.__new__(_Expansion)
+        graph.__dict__.update(self.__dict__)
+        for name in ("nodes", "allowed", "targets", "scoped", "scopes", "node_bases",
+                     "number_validators", "keys", "sources", "property_rules", "combinations", "members"):
+            setattr(graph, name, getattr(self, name).copy())
+        graph.budget = _Budget()
+        graph.budget.remaining = self.budget.remaining
+        graph.active = set()
+        graph.intersection_lock = threading.RLock()
+        return graph
 
     def _wrap_node(self, node):
         return _freeze(node) if self.frozen else node
@@ -683,6 +711,8 @@ class _Expansion:
             node = self.resolve(raw)
             self.types(node)
             self.schema_key(node)
+            if node.get("patternProperties") or id(node) in self.property_rules:
+                self.lazy_intersections = True
             props = node.get("properties") or {}
             self.budget.spend(len(props) + len(node.get("patternProperties", {}))
                               + len(node.get("prefixItems", ())))
@@ -936,7 +966,7 @@ class JsonSchemaDFA:
     def __init__(self, schema: dict | None = None, root: dict | None = None, *, _embedded=None):
         template = getattr(schema, "template", None)
         if _embedded is None and template is not None and root is None:
-            self.__dict__.update(template.clone().__dict__)
+            self.__dict__.update(template.for_choice().__dict__)
             return
         if _embedded is None:
             program = _init_grammar(self, "json", (schema, root), _json_program)
@@ -945,6 +975,9 @@ class JsonSchemaDFA:
             self._grammar_id = self._profile = None
             program = _embedded
         self.root, self.schema, self._graph, self._root_key = program
+        if self._graph.frozen and self._graph.lazy_intersections:
+            self._graph = self._graph.for_cursor()
+            self._graph.root_validator = getattr(schema, "validator", None)
         self.stack: list[_Frame] = []
         self.mode: str = "value"  # "value"|"string"|"str_esc"|"str_u1".."str_u4"|"num_sign"|"num_zero"|"num_int"|"num_dot"|"num_frac"|"num_e"|"num_esign"|"num_exp"|"lit"|"done"
         self.cur_schema: dict = self.schema
@@ -982,6 +1015,11 @@ class JsonSchemaDFA:
             self.num_is_int, self.number,
             stack_key,
         )
+
+    def for_choice(self) -> "JsonSchemaDFA":
+        cursor = self.clone()
+        cursor._graph = self._graph.for_cursor()
+        return cursor
 
     def clone(self) -> "JsonSchemaDFA":
         c = JsonSchemaDFA.__new__(JsonSchemaDFA)
@@ -1039,7 +1077,7 @@ class JsonSchemaDFA:
         rules = self._graph.property_rules.get(id(sch))
         if rules is None and not sch.get("patternProperties"):
             return self._graph.resolve(sch.get("properties", {}).get(name, sch.get("additionalProperties", True)))
-        # Intersections for arbitrary keys are interned lazily across choice workers.
+        # Intersections for arbitrary keys are interned lazily across token probes.
         with self._graph.intersection_lock:
             result = True
             for branch in rules.values() if rules else (sch,):

@@ -2070,7 +2070,10 @@ class ConstrainedDriver:
         self.masker = masker if masker is not None else get_vocab_masker(tok)
         # dfa: any grammar with JsonSchemaDFA's interface (Qwen4 tool calls: qwen4_grammar.ToolGrammar)
         # Grammar templates may be shared by every choice in the request.
-        self.dfa = dfa.clone() if dfa is not None else JsonSchemaDFA(rf.get("schema"))
+        if isinstance(dfa, JsonSchemaDFA):
+            self.dfa = dfa.for_choice()
+        else:
+            self.dfa = dfa.clone() if dfa is not None else JsonSchemaDFA(rf.get("schema"))
         self.eos_ids = tuple(int(x) for x in eos_ids if x is not None)
         self.in_think = bool(thinking and think_close)
         self.think_close = think_close

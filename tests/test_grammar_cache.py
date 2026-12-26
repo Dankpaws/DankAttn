@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import gc
 import io
+import itertools
+import json
 import os
 import struct
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "server")))
 
-from engine_frontend import _advance_think  # noqa: E402
+from engine_frontend import ConstrainedDriver, _advance_think  # noqa: E402
 from json_schema_dfa import JsonSchemaDFA, MaskIds, VocabMasker, pack_u32_ids, validate_json_schema  # noqa: E402
 from qwen4_grammar import Q4Masker, ToolGrammar  # noqa: E402
 from qwen4_tools import CALL_CLOSE, CALL_OPEN  # noqa: E402
@@ -152,6 +155,34 @@ class _ByteTok(_ToyTok):
 
 
 class TestGrammarCache(unittest.TestCase):
+    def test_pattern_intersections_have_per_choice_budgets(self):
+        letters = "abcdefghij"
+        schema = {"type": "object", "additionalProperties": False,
+                  "patternProperties": {ch: {"type": "integer"} for ch in letters}}
+        keys = ["".join(chars) for n in range(1, len(letters) + 1)
+                for chars in itertools.combinations(letters, n)]
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"):
+            template = JsonSchemaDFA(schema)
+
+            def check(key):
+                cursor = JsonSchemaDFA(schema)
+                self.assertIs(cursor.schema, template.schema)
+                self.assertTrue(cursor.feed(json.dumps({key: 0})) and cursor.is_complete())
+
+            for key in keys:
+                check(key)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(check, reversed(keys)))
+
+            # One choice can still exceed the bound. It cannot exhaust the
+            # second choice, a later request or the shared template.
+            first, second = [ConstrainedDriver(None, None, {}, (), masker=object(), dfa=template).dfa
+                             for _ in range(2)]
+            with self.assertRaisesRegex(ValueError, "expansion budget"):
+                first.feed(json.dumps(dict.fromkeys(keys, 0)))
+            self.assertTrue(second.feed('{"abcdefghij":0}') and second.is_complete())
+            check(letters)
+
     def test_fragment_mapping_is_part_of_tokenizer_identity(self):
         with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"):
             dfa = JsonSchemaDFA({"const": "é"})
