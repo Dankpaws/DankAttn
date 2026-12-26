@@ -316,6 +316,14 @@ static bool observe_only(const Req& q) {
   return (q.flags & EXACT_FLAGS) == 128u && q.top_k <= 64;
 }
 
+// Constrained-only requests without logprobs, penalties or top_k > 64 can use the model's
+// native GPU sampler (amax_i) on unrestricted (empty-mask) steps, allowing fused DFlash2
+// rounds while thinking and matching exact_run token for token. DANKATTN_CONSTRAINED_FUSE=0 opts out.
+static bool native_unrestricted_ok(const Req& q) {
+  static const bool on = !(getenv("DANKATTN_CONSTRAINED_FUSE") && atoi(getenv("DANKATTN_CONSTRAINED_FUSE")) == 0);
+  return on && (q.flags & EXACT_FLAGS) == 64u && q.top_k <= 64;
+}
+
 void set_sampling(qwen::Model& m, const Req& q) {
   m.temp = q.temp;
   m.top_p = q.top_p;
@@ -394,7 +402,11 @@ struct ServeHook : qwen::ExactHook {
   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
   bool jumping = false, failed = false;
   std::vector<std::vector<uint32_t>> masks;
-  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; observe = observe_only(q); }
+  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) {
+    constrained = q.flags & 64u;
+    observe = observe_only(q);
+    fuse_unrestricted = native_unrestricted_ok(q);
+  }
   bool cancelled() const override { return failed || q.cancel.load(); }
   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
@@ -422,6 +434,9 @@ struct ServeHook : qwen::ExactHook {
   }
   void accept(uint32_t n) override { dankattn::proto::send_spec_accept(q.rid, n); }
   uint32_t sample(id<MTLBuffer> lg, size_t off, const std::vector<uint32_t>* allow, uint32_t pos, uint32_t row) override {
+    if (fuse_unrestricted && (!allow || allow->empty())) {
+      return static_cast<const uint32_t*>(m.amax_i.contents)[off / (size_t(m.vocab) * 4)];
+    }
     if (lps.size() <= row) lps.resize(row + 1);
     float lp = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
@@ -492,7 +507,8 @@ static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok,
     return last * row_stride(m);
   };
   const bool sampled = dankattn::sched::sample_or_jump_forward_gpu(
-      inbox_state(), q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok, emit, feed_ff, m.cap, length, m.mtl4, selected);
+      inbox_state(), q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok, emit, feed_ff, m.cap, length, m.mtl4, selected,
+      native_unrestricted_ok(q) ? static_cast<const uint32_t*>(m.amax_i.contents) : nullptr);
   if (!pending.empty()) memcpy(next, pending.data(), pending.size());
   return sampled;
 }
