@@ -9,6 +9,7 @@
 //     bench/test_pf4_ublk.mm -framework Metal -framework Foundation -o build/test_pf4_ublk
 //   ./build/test_pf4_ublk
 #include "../engine/mtl.h"
+#include "pf4_compare.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -24,20 +25,6 @@ struct AttnArgs {
 };
 
 static inline uint32_t vperm(uint32_t d) { return (d & ~31u) + (d & 7u) * 4u + ((d >> 3) & 3u); }
-
-static inline uint32_t frag_off(uint32_t m, uint32_t k, uint32_t K) {
-  const uint32_t kk = k & 31u, mm = m & 15u;
-  const uint32_t l = ((kk >> 2) & 1u) | ((mm & 3u) << 1) | (((kk >> 3) & 1u) << 3) | (((mm >> 2) & 1u) << 4);
-  const uint32_t i = (kk & 3u) | ((mm >> 3) << 2) | ((kk >> 4) << 3);
-  return ((m >> 4) * (K >> 5) + (k >> 5)) * 512u + l * 16u + i;
-}
-
-static inline float bf16_to_f32(uint16_t b) {
-  uint32_t u = uint32_t(b) << 16;
-  float f;
-  memcpy(&f, &u, 4);
-  return f;
-}
 
 static inline double sigm_f64(double x) { return 1.0 / (1.0 + exp(-x)); }
 
@@ -230,7 +217,8 @@ int main() {
 
         for (uint32_t pf_fast : {0u, 1u}) {
           auto run_kernel = [&](id<MTLComputePipelineState> pipe, id<MTLBuffer> bof, bool is_pf4) {
-            memset(bof.contents, 0, of_bytes);
+            // Unwritten BF16 elements must fail the finite check.
+            memset(bof.contents, 0xff, of_bytes);
             id<MTLCommandBuffer> cb = [C.q commandBuffer];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             [e setComputePipelineState:pipe];
@@ -248,32 +236,21 @@ int main() {
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusCompleted && !cb.error) return true;
+            fprintf(stderr, "PF%d dispatch failed at p0=%u M=%u pf_fast=%u: %s\n",
+                    is_pf4 ? 4 : 2, p0, M, pf_fast,
+                    cb.error ? cb.error.localizedDescription.UTF8String : "command buffer did not complete");
+            return false;
           };
 
-          run_kernel(p_pf4, bof4, true);
-          run_kernel(p_pf2, bof2, false);
+          if (!run_kernel(p_pf4, bof4, true) || !run_kernel(p_pf2, bof2, false)) return 1;
 
           const uint16_t* out4 = (const uint16_t*)bof4.contents;
           const uint16_t* out2 = (const uint16_t*)bof2.contents;
-          double max_rel_ref = 0.0, max_abs_pf2 = 0.0;
-          for (uint32_t r = 0; r < M; r++) {
-            for (uint32_t h = 0; h < NH; h++) {
-              double en = 0.0, rn = 0.0;
-              for (uint32_t d = 0; d < HD; d++) {
-                const uint32_t fo = frag_off(r, h * HD + d, NH * HD);
-                const double y4 = double(bf16_to_f32(out4[fo]));
-                const double y2 = double(bf16_to_f32(out2[fo]));
-                const double yr = ref[(size_t(r) * NH + h) * HD + d];
-                en += (y4 - yr) * (y4 - yr);
-                rn += yr * yr;
-                max_abs_pf2 = std::max(max_abs_pf2, fabs(y4 - y2));
-              }
-              max_rel_ref = std::max(max_rel_ref, sqrt(en / std::max(rn, 1e-12)));
-            }
-          }
-          const bool ok = (max_rel_ref < 2e-2) && (max_abs_pf2 < 5e-2);
+          const auto errors = pf4_test::compare(out4, out2, ref.data(), M, NH, HD);
+          const bool ok = errors.passed();
           printf("p0=%u M=%u pf_fast=%u  max_rel_vs_f64=%.4g  max_abs_vs_pf2=%.4g  %s\n",
-                 p0, M, pf_fast, max_rel_ref, max_abs_pf2, ok ? "PASS" : "FAIL");
+                 p0, M, pf_fast, errors.max_rel_ref, errors.max_abs_pf2, ok ? "PASS" : "FAIL");
           if (!ok) failures++;
         }
       }
