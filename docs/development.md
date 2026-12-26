@@ -259,6 +259,18 @@ directory. The former compares both lane orders including forced spans. The
 latter checks whether delayed and mixed masks preserve the same seeded choices
 in exact and speculative decoding, with fusion enabled and disabled.
 
+To test prefix snapshots, use same-shape W4 and Prime packs. Set `TMPDIR`
+to a writable directory on the same APFS volume as Prime so the test can
+clone a shard. Both packs stay unchanged.
+
+```sh
+TMPDIR="$SCRATCH" .venv/bin/python tests/qwen_cache.py "$DANKATTN_PACK" "$DANKATTN_PRIME_PACK"
+```
+
+The default attention policy must restore 4,096 tokens. Switching tile
+splits must restore zero from a copy of that same snapshot. The test also
+checks concurrent restore, changed weights, damaged files and shard replacement.
+
 For packs that contain native MTP weights, check draft K/V and index bytes
 after forks, resumed checkpoints, changed successors, and pending lane accepts.
 The test crosses the hidden and token matmul thresholds separately, compares

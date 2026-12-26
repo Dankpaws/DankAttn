@@ -96,10 +96,14 @@ if __name__ == "__main__":
         assert saved.stat().st_mtime_ns == stamp
         baseline = run("resident W4", a, "0", 4097, warm=True, tree=tree)
         assert baseline[0] == 4096
+        # Restoring also saves 4097 tokens and prunes the shorter prefix.
+        # Give both policies the same eligible 4096-token snapshot.
+        split_cache = Path(root) / "tile-splits"
+        shutil.copytree(default, split_cache)
         assert run("default restore", a, None, 4097, tree=tree) == baseline
         # Switching split policy changes the floating-point reduction order.
         # A different result is possible, but reusing the old state is always wrong.
-        assert run("changed tile splits", a, None, 4097, tree=tree, tile_splits=True)[0] == 0
+        assert run("changed tile splits", a, split_cache, 4097, tree=tree, tile_splits=True)[0] == 0
         cache = os.path.join(root, "shared")
         cold, reference = run("fresh", b, "0", 4097)
         assert cold == 0
