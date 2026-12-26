@@ -371,6 +371,44 @@ void Model::allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t 
   l.bk = bk;
 }
 
+#ifdef DANKATTN_RETENTION_BENCH
+bool Model::replace_retained_kv(uint32_t new_kv_cap) {
+  if (heap_kv || !kv_rs || !new_kv_cap || new_kv_cap > cap || !ratio || new_kv_cap % ratio || new_kv_cap % 4)
+    return false;
+  if (mtl4 && mtl4->enabled) mtl4->wait_pending();
+  wait_state_copies();
+  auto fence = [C.q commandBuffer];
+  if (!fence) return false;
+  [fence commit];
+  [fence waitUntilCompleted];
+  if (fence.error) return false;
+
+  // The caller restores the prefix from the pager. pos remains logical.
+  detach_kv();
+  auto rs = make_kv_set(C.dev);
+  auto replace = [&](Layer& l) {
+    if (l.attn) {
+      @autoreleasepool { allocate_kv(l, new_kv_cap, rs); }
+    }
+  };
+  for (auto& l : L) replace(l);
+  replace(mtp);
+  attach_kv(rs);
+  kv_cap = new_kv_cap;
+  if (mtl4) mtl4->clear_baked_tables();
+  return true;
+}
+
+size_t Model::kv_allocated_bytes() const {
+  auto bytes = [](const Layer& l) -> size_t {
+    // KV8 scale planes are part of Kc and Vc.
+    return l.attn ? l.Kc.length + l.Vc.length + l.rawk.length + l.bk.length : 0;
+  };
+  size_t total = bytes(mtp);
+  for (const auto& l : L) total += bytes(l);
+  return total;
+}
+#endif
 void Model::ensure_kv_cap(size_t needed_end, size_t live_hint) {
   if (needed_end <= kv_cap) return;
   if (needed_end > cap) mtl::die("kv_cap exceeds logical cap");

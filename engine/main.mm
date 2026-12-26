@@ -247,11 +247,17 @@ static int run(int argc, char** argv) {
 }
 }  // namespace minds_cli
 
+#ifdef DANKATTN_RETENTION_BENCH
+int run_retention_bench(int argc, char** argv);
+#endif
 int main(int argc, char** argv) {
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
     if (argc < 3) { fprintf(stderr, "usage: dankattn <pack> score|gen|minds|spec|vtest|prof|serve ...\n"); return 2; }
     std::string mode = argv[2];
+#ifdef DANKATTN_RETENTION_BENCH
+    if (mode == "retain") return run_retention_bench(argc, argv);
+#endif
     if (mode == "minds") {
       try { return minds_cli::run(argc, argv); }
       catch (const std::exception& e) { fprintf(stderr, "minds: %s\n", e.what()); return 2; }

@@ -163,7 +163,12 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
   } else {
     mm(rc, "mm.in", l.in, xf, yin, M, 0, 0, 0, nil, 0, 1.0f, input_barrier);
     if (!jl.empty() && lane_batch) encode_attn_lanes_b(rc, l, li); else if (!jl.empty()) encode_attn_lanes(rc, l, li); else {
+#ifdef DANKATTN_RETENTION_BENCH
+    const uint32_t kv0 = retention.physical(p0);
+    AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, kv0, ratio, kv_cap, budget, 0, kv8};
+#else
     AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, kv_cap, budget, 0, kv8};
+#endif
     e = rc.op("attn_prep");
     [e setComputePipelineState:k_attn_prep];
     [e setBuffer:yin offset:0 atIndex:0];
@@ -182,11 +187,16 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:rope_blk offset:0 atIndex:13];
     [e setBytes:&aa length:sizeof aa atIndex:14];
     [e dispatchThreadgroups:MTLSizeMake(M, nh + nkv + inh, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+#ifdef DANKATTN_RETENTION_BENCH
+    const bool completes = (kv0 + M) / ratio > kv0 / ratio;
+    const bool sparse = (kv0 + M) / ratio > budget / ratio;
+#else
     bool completes = false, sparse = false;
     for (uint32_t r = 0; r < M; r++) {
       completes |= (p0 + r + 1) % ratio == 0;
       sparse |= (p0 + r + 1) / ratio > budget / ratio;
     }
+#endif
     if (completes) {
     e = rc.op("attn_blocks");
     [e setComputePipelineState:k_attn_blocks];
@@ -198,9 +208,15 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(ihd, 1, 1)];
     }
     if (sparse) {
+#ifdef DANKATTN_RETENTION_BENCH
+      const uint32_t maxnb = (kv0 + M) / ratio;
+      const bool decode = dec(M);
+      const auto plan = dankattn::qsa::plan(M, kv_cap / ratio, maxnb, decode ? 0 : qsa_slab_words);
+#else
       const uint32_t maxnb = (p0 + M) / ratio;
       const bool decode = dec(M);
       const auto plan = dankattn::qsa::plan(M, cap / ratio, maxnb, decode ? 0 : qsa_slab_words);
+#endif
       for (uint32_t first = 0; first < M; first += plan.rows) {
         AttnArgs sa = aa;
         sa.M = std::min(plan.rows, M - first);
@@ -260,7 +276,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     } else if (sparse && !dec(M) && attn_mma && attn_pf) {
       static const bool attn_pf4tg = !(getenv("DANKATTN_ATTN_PF4TG") && atoi(getenv("DANKATTN_ATTN_PF4TG")) == 0);
       static const bool attn_pf2 = !(getenv("DANKATTN_ATTN_PF2") && atoi(getenv("DANKATTN_ATTN_PF2")) == 0);
+#ifdef DANKATTN_RETENTION_BENCH
+      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (kv0 + M <= 262140u);
+#else
       const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 262140u);
+#endif
       const bool use_pf2 = !use_pf4tg && attn_pf2 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512);
       e = rc.op("attn_rows_pf");
       [e setComputePipelineState:(use_pf4tg ? k_attn_rows_pf4_tg : (use_pf2 ? k_attn_rows_pf2 : k_attn_rows_pf))];
@@ -277,7 +297,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
         threadsPerThreadgroup:MTLSizeMake(use_pf4tg ? 256 : 128, 1, 1)];
     } else {
     // splits the rows can use (attn.metal nsplits): rows hold at most p0 + M keys, sparse rows at most budget + ratio - 1
+#ifdef DANKATTN_RETENTION_BENCH
+    const uint32_t ntok_max = sparse ? std::min<uint32_t>(kv0 + M, budget + ratio) : kv0 + M;
+#else
     const uint32_t ntok_max = sparse ? std::min<uint32_t>(p0 + M, budget + ratio) : p0 + M;
+#endif
     const uint32_t sk = aa.skeys == 0 ? std::max<uint32_t>(32u, (ntok_max + 31u) / 32u) : 128u;
     const uint32_t attn_z = std::min<uint32_t>(aa.skeys == 0 ? 32u : 16u, (ntok_max + sk - 1) / sk);
     // With no QSA, blocks updates bk from rawk while rows reads Q/K/V.
@@ -1038,13 +1062,28 @@ void Model::finish_plain_rows() {
 
 // Trunk forward over M tokens at positions pos.. . mode 0 commits every row; mode 1
 // (verify) leaves recurrent state, conv/PLE history and pos untouched until commit(j).
+#ifdef DANKATTN_RETENTION_BENCH
+void Model::prepare_trunk_kv(uint32_t rows) {
+  if (!retention.active) {
+    ensure_kv_cap(size_t(pos) + rows);
+    return;
+  }
+  if (pos < retention.prefix_len || retention.kept > retention.prefix_len ||
+      size_t(retention.physical(pos)) + rows > kv_cap)
+    mtl::die("retained KV capacity exceeded");
+}
+#endif
 std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms,
                                      std::vector<float>* logits_out, std::map<std::string, double>* profile, Output output) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: invalid row count for this mode");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
   if (!cache_fits(size_t(pos) + M)) mtl::die("forward: KV capacity exceeded");
+#ifdef DANKATTN_RETENTION_BENCH
+  prepare_trunk_kv(M);
+#else
   ensure_kv_cap(size_t(pos) + M);
+#endif
   memcpy(ids.contents, toks.data(), M * 4);
   const uint32_t p0 = pos;
   nsel = nsel_trunk;
@@ -1125,7 +1164,11 @@ uint32_t Model::plain_decode(uint32_t x, uint32_t count, const std::function<boo
       if (!cb(x) || ++n == count) break;
       yield = on_round_yield && (!has_yield_work || has_yield_work());
     } else {
+#ifdef DANKATTN_RETENTION_BENCH
+      prepare_trunk_kv(batch);
+#else
       ensure_kv_cap(size_t(pos) + batch);
+#endif
       nsel = nsel_trunk;
       vis_rows = 0;
       memcpy(ids.contents, &x, sizeof x);
