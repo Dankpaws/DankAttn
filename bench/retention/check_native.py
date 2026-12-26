@@ -152,6 +152,8 @@ def check(path, policies=None):
         require(row.get("suite") != "identity" or b == n, "identity requires full budget")
         require(isinstance(policy, str) and policy and i not in groups[policy],
                 f"duplicate or invalid policy/id {policy}/{i}")
+        if policy in {"symbol", "graph", "clean_graph"} and "vocab_size" in row:
+            integer(row["vocab_size"], "vocab_size", 1)
         require(isinstance(row["kind"], str) and isinstance(row["expected"], str), "invalid metadata")
         ids = row.get("gen_ids", row.get("generated_ids"))
         groups[policy][i] = normalize(row, ids, row.get("correct"), decode, policy == "full")

@@ -293,7 +293,9 @@ bool report(ofstream& output, const Options& opt, const vector<string>& vocab, q
             size_t i, const Question& q, const char* arm, const Paging& io, const Trial& t,
             const char* baseline, const Trial& ref) {
   const auto& st = t.stats;
-  bool exact = t.ids == ref.ids;
+  // Keep the boolean for older receipt readers. Count only comparisons across arms.
+  const bool distinct = strcmp(arm, baseline) != 0;
+  const bool exact = t.ids == ref.ids;
   bool hit = correct(t, vocab, q.fields[@"expected"]);
   double rate = t.decode_ms ? 1000.0 * (t.ids.size() - 1) / t.decode_ms : 0;
   double mean = st.rounds ? double(st.accepted) / st.rounds : 0;
@@ -304,7 +306,7 @@ bool report(ofstream& output, const Options& opt, const vector<string>& vocab, q
   printf("%2zu %-23s %3d %3d %8.2f %9zu %8.2f %7.2f %7.2f %7.2f %4zu %9.2f %7.2f %4u %4u %5.2f %5s %3d\n",
          i, arm, int(m.kv8), int(r.dense_no_idx), mib, io.page_bytes, io.write_ms, io.resolve_ms,
          io.gather_ms, t.query_ms, t.ids.size(), t.decode_ms, rate, st.rounds, st.accepted, mean,
-         exact ? "yes" : "NO", int(hit));
+         !distinct ? "-" : exact ? "yes" : "NO", int(hit));
   NSMutableDictionary* row = [q.fields mutableCopy];
   [row addEntriesFromDictionary:@{
     @"arm": @(arm), @"policy": @(opt.policy.c_str()), @"length": @(n), @"budget": @(opt.budget),
@@ -316,14 +318,14 @@ bool report(ofstream& output, const Options& opt, const vector<string>& vocab, q
     @"gen_tokens": @(t.ids.size()), @"decode_tokens": @(t.ids.size() - 1), @"decode_ms": @(t.decode_ms), @"decode_tok_s": @(rate),
     @"spec_rounds": @(st.rounds), @"drafted": @(st.drafted), @"accepted_drafts": @(st.accepted), @"mean_accept_per_round": @(mean),
     @"generated_ids": numbers(t.ids), @"correct_first_6": @(hit),
-    @"greedy_arm": @(baseline), @"exact_match_vs_greedy": @(exact)
+    @"greedy_arm": @(baseline), @"independent_comparison": @(distinct), @"exact_match_vs_greedy": @(exact)
   }];
   NSData* json = [NSJSONSerialization dataWithJSONObject:row options:0 error:nullptr];
   check(json != nil, "cannot serialize trial");
   output.write(static_cast<const char*>(json.bytes), json.length) << endl;
   if (!exact)
     fprintf(stderr, "query %zu: %s differs from %s at token %zu\n", i, arm, baseline,
-            size_t(mismatch(t.ids.begin(), t.ids.end(), ref.ids.begin()).first - t.ids.begin()));
+            size_t(mismatch(t.ids.begin(), t.ids.end(), ref.ids.begin(), ref.ids.end()).first - t.ids.begin()));
   return exact;
 }
 
