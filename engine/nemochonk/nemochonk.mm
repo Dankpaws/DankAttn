@@ -2854,7 +2854,12 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
         std::string ms((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
         fp = nemochonk::kvstore::fnv1a_64(ms.data(), ms.size(), fp);
       }
-      uint64_t cfg_sig[5] = {N_GDP, N_DSA, NC_PAGE_SIZE, uint64_t(TRUNK_FP8_KV), uint64_t(m.has_mtp)};
+      // The same manifest can serve different GDP overlays and quantized
+      // prefill paths. Their hidden state, KV and saved logits may differ.
+      const uint64_t cfg_sig[] = {
+          N_GDP, N_DSA, NC_PAGE_SIZE, TRUNK_FP8_KV, m.has_mtp, PFM,
+          gdp_bits, lmhead_bits, use_q4a, mx_i8, dsa_i8, use_w8_i8,
+      };
       fp = nemochonk::kvstore::fnv1a_64(cfg_sig, sizeof(cfg_sig), fp);
       if (lora_active() && !lora_decode_only) {
         // The on-disk slot numbers refer to this immutable set of weights.

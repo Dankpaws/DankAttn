@@ -36,13 +36,14 @@ def check(pack, root):
     adapter(root / "blue", 42)
     prompt = [1] + [1000 + (i * 131 + 17) % 40000 for i in range(511)]
 
-    def run(cases, *, lanes=2, full=False, resume=False, disk=False, parallel=False):
+    def run(cases, *, lanes=2, full=False, resume=False, disk=False, parallel=False,
+            adapters=("red", "blue")):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("DANKATTN_", "_DANKATTN_", "NEMOCHONK_"))}
         env.update(DANKATTN_CAP="4096", DANKATTN_NC_LANES=str(lanes),
                    DANKATTN_NC_RESUME=str(int(resume)), _DANKATTN_NC_REPORT="1",
                    DANKATTN_NC_ADMIT_MAX=str(lanes if parallel else 1),
-                   DANKATTN_NC_LORAS=f"red={root / 'red'},blue={root / 'blue'}")
+                   DANKATTN_NC_LORAS=",".join(f"{name}={root / name}" for name in adapters))
         if full:
             env["DANKATTN_NC_LORA_DECODE_ONLY"] = "0"
         if disk:
@@ -94,6 +95,12 @@ def check(pack, root):
     assert reused == [0, 512, 0, 0] and warm == [cold[6+c[0]] for c in cases]
     again, reused = run(cases, full=True, resume=True, disk=True)
     assert reused == [512] * 4 and again == warm
+    # Persistent entries must follow the actual weights even when slot
+    # numbers are reused after restart. Returning to the first profile stays warm.
+    swapped, reused = run(cases, full=True, resume=True, disk=True, adapters=("blue", "red"))
+    assert reused == [0, 512, 0, 0] and swapped == [warm[3], warm[3], warm[2], warm[0]]
+    restored, reused = run(cases, full=True, resume=True, disk=True)
+    assert reused == [512] * 4 and restored == warm
 
     # Multiple adapters default to decode-only. Empty OPMK records permit all IDs.
     controls = [(s, prompt[:48], 4, masks) for s in range(3) for masks in ((), [()] * 4)]
