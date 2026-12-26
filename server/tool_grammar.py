@@ -6,18 +6,20 @@ drives strict / required / named tool calls with zero engine-side changes.
 """
 from __future__ import annotations
 
-from json_schema_dfa import JsonSchemaDFA
+from types import MappingProxyType
+
+from json_schema_dfa import JsonSchemaDFA, _freeze, _init_grammar, _json_program
 
 
 def wants_tool_grammar(eff_tools: list[dict] | None, tc_mode: str) -> bool:
-    """True when tool_choice requires a tool call ('required' or 'named')."""
-    if not eff_tools or tc_mode not in ("required", "named"):
+    """True when tool_choice requires a tool call ('required', 'named', or 'function')."""
+    if not eff_tools or tc_mode not in ("required", "named", "function"):
         return False
     return True
 
 
 def _selected_tools(eff_tools: list[dict], tc_mode: str, tc_name: str | None) -> list[dict]:
-    if tc_mode == "named" and tc_name:
+    if tc_mode in ("named", "function") and tc_name:
         picked = [t for t in eff_tools if (t.get("function") or {}).get("name") == tc_name]
         if not picked:
             raise ValueError(f"tool_choice names unknown tool {tc_name!r}")
@@ -46,15 +48,24 @@ def _tool_call_json_schema(tools: list[dict]) -> dict:
     return {"anyOf": variants}
 
 
+def _wrapped_program(cached, open_tag, close_tag, schema, tools):
+    if tools is not None:
+        schema = _tool_call_json_schema(tools)
+        if cached:
+            schema = _freeze(schema)
+    return schema, _json_program(True, schema) if cached else None
+
+
 class WrappedJsonToolGrammar:
     """DFA enforcing `<open><json_tool_call><close>` (one or more calls) for JSON-envelope models (ERNIE-5.5)."""
 
-    def __init__(self, open_tag: str, close_tag: str, schema: dict, *,
+    def __init__(self, open_tag: str, close_tag: str, schema: dict | None, *, _tools=None,
                  _phase: str = "open", _idx: int = 0, _dfa: JsonSchemaDFA | None = None,
                  _calls: int = 0, _dead: bool = False):
         self.open_tag = open_tag
         self.close_tag = close_tag
-        self.schema = schema
+        self.schema, self._program = _init_grammar(
+            self, "wrapped", (open_tag, close_tag, schema, _tools), _wrapped_program)
         self._phase = _phase      # "open" | "json" | "close" | "between"
         self._idx = _idx
         self._dfa = _dfa
@@ -62,12 +73,10 @@ class WrappedJsonToolGrammar:
         self._dead = _dead
 
     def clone(self) -> "WrappedJsonToolGrammar":
-        return WrappedJsonToolGrammar(
-            self.open_tag, self.close_tag, self.schema,
-            _phase=self._phase, _idx=self._idx,
-            _dfa=self._dfa.clone() if self._dfa is not None else None,
-            _calls=self._calls, _dead=self._dead,
-        )
+        c = WrappedJsonToolGrammar.__new__(WrappedJsonToolGrammar)
+        c.__dict__.update(self.__dict__)
+        c._dfa = self._dfa.clone() if self._dfa is not None else None
+        return c
 
     def cache_key(self) -> tuple:
         if self._dead:
@@ -91,7 +100,7 @@ class WrappedJsonToolGrammar:
                 if self._idx >= len(self.open_tag):
                     self._phase = "json"
                     self._idx = 0
-                    self._dfa = JsonSchemaDFA(self.schema)
+                    self._dfa = JsonSchemaDFA(_embedded=self._program or _json_program(False, self.schema))
                 return True
             self._dead = True
             return False
@@ -103,7 +112,7 @@ class WrappedJsonToolGrammar:
                 if self._idx >= len(self.open_tag):
                     self._phase = "json"
                     self._idx = 0
-                    self._dfa = JsonSchemaDFA(self.schema)
+                    self._dfa = JsonSchemaDFA(_embedded=self._program or _json_program(False, self.schema))
                 return True
             self._dead = True
             return False
@@ -166,6 +175,22 @@ class WrappedJsonToolGrammar:
         return ""
 
 
+def _hy4_program(cached, tools):
+    schemas = {
+        (t.get("function") or {}).get("name", ""): (t.get("function") or {}).get("parameters") or {}
+        for t in tools
+        if (t.get("function") or {}).get("name")
+    }
+    if not cached:
+        return schemas, None
+    rules = {}
+    for name, schema in schemas.items():
+        props = schema.get("properties")
+        keys = frozenset(props) if isinstance(props, dict) else frozenset()
+        rules[name] = keys, frozenset(schema.get("required") or ())
+    return _freeze(schemas), MappingProxyType(rules)
+
+
 class Hy4ToolGrammar:
     """DFA enforcing Hy4's XML tool-call envelope:
       <tool_calls:opensource>
@@ -185,11 +210,7 @@ class Hy4ToolGrammar:
     def __init__(self, tools: list[dict], *, _phase: str = "outer_open", _idx: int = 0,
                  _buf: str = "", _tool: str = "", _key: str = "", _seen: frozenset[str] = frozenset(),
                  _calls: int = 0, _dead: bool = False):
-        self.tools = {
-            (t.get("function") or {}).get("name", ""): (t.get("function") or {}).get("parameters") or {}
-            for t in tools
-            if (t.get("function") or {}).get("name")
-        }
+        self.tools, self._rules = _init_grammar(self, "hy4", (tools,), _hy4_program)
         self._phase = _phase
         self._idx = _idx
         self._buf = _buf
@@ -201,32 +222,38 @@ class Hy4ToolGrammar:
 
     def clone(self) -> "Hy4ToolGrammar":
         c = Hy4ToolGrammar.__new__(Hy4ToolGrammar)
-        c.tools = self.tools
-        c._phase = self._phase
-        c._idx = self._idx
-        c._buf = self._buf
-        c._tool = self._tool
-        c._key = self._key
-        c._seen = self._seen
-        c._calls = self._calls
-        c._dead = self._dead
+        c.__dict__.update(self.__dict__)
         return c
+
+    def _val_close_prefix_len(self) -> int:
+        """Length of the longest suffix of _buf that is a proper prefix of VAL_CLOSE (0..len(VAL_CLOSE)-1)."""
+        vc = self.VAL_CLOSE
+        lim = min(len(self._buf), len(vc) - 1)
+        for k in range(lim, 0, -1):
+            if self._buf.endswith(vc[:k]):
+                return k
+        return 0
 
     def cache_key(self) -> tuple:
         if self._dead:
             return ("h4tool_dead",)
-        return ("h4tool", self._phase, self._idx, self._buf, self._tool, self._key, self._seen, self._calls)
+        buf_key = self._val_close_prefix_len() if self._phase == "val" else self._buf
+        return ("h4tool", self._phase, self._idx, buf_key, self._tool, self._key, self._seen, self._calls)
 
     def is_complete(self) -> bool:
         return (not self._dead) and self._phase == "done" and self._calls >= 1
 
-    def _allowed_keys(self) -> set[str]:
+    def _allowed_keys(self) -> set[str] | frozenset[str]:
+        if self._rules is not None:
+            return self._rules[self._tool][0] - self._seen
         props = (self.tools.get(self._tool) or {}).get("properties")
         if isinstance(props, dict) and props:
             return set(props.keys()) - set(self._seen)
         return set()
 
-    def _missing_required(self) -> set[str]:
+    def _missing_required(self) -> set[str] | frozenset[str]:
+        if self._rules is not None:
+            return self._rules[self._tool][1] - self._seen
         req = (self.tools.get(self._tool) or {}).get("required") or []
         return set(req) - set(self._seen)
 
@@ -358,6 +385,9 @@ class Hy4ToolGrammar:
                 self._buf = ""
                 self._phase = "arg_or_close"
                 self._idx = 0
+            elif not self.VAL_CLOSE.startswith(self._buf):
+                # Only a partial closing tag can affect subsequent transitions.
+                self._buf = "<" if ch == "<" else ""
             return True
         self._dead = True
         return False
@@ -371,6 +401,8 @@ class Hy4ToolGrammar:
     def accepts_token(self, tok_str: str) -> bool:
         if not tok_str or self._dead:
             return False
+        if self._rules is not None and self._phase == "val" and self.VAL_CLOSE not in self._buf + tok_str:
+            return True
         return self.clone().feed(tok_str)
 
     def forced_prefix(self, max_chars: int = 128) -> str:
@@ -401,7 +433,7 @@ class Hy4ToolGrammar:
 
 def ernie_tool_grammar(eff_tools: list[dict], tc_mode: str, tc_name: str | None) -> WrappedJsonToolGrammar:
     tools = _selected_tools(eff_tools, tc_mode, tc_name)
-    return WrappedJsonToolGrammar("<ernie:tool_call>", "</ernie:tool_call>", _tool_call_json_schema(tools))
+    return WrappedJsonToolGrammar("<ernie:tool_call>", "</ernie:tool_call>", None, _tools=tools)
 
 
 def hy4_tool_grammar(eff_tools: list[dict], tc_mode: str, tc_name: str | None) -> Hy4ToolGrammar:

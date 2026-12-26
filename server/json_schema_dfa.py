@@ -11,19 +11,29 @@ Provides:
      for any DFA state.
   3. `validate_json_schema(obj, schema)`: full post-parse schema validation.
   4. `schema_system_hint(response_format)`: concise schema instruction for prompt guidance.
+
+Grammar caching (shared read-only compiled programs, token classes, and masks) is on
+by default; set DANKATTN_GRAMMAR_CACHE=0 to disable it.
+Set DANKATTN_GRAMMAR_PROF=1 for one stderr timing record when a request releases its cursors.
 """
 from __future__ import annotations
 
 import codecs
 import hashlib
 import json
+import os
 import re
+import struct
+import sys
 import threading
+from array import array
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from functools import lru_cache
+from time import perf_counter_ns
+from types import MappingProxyType
 from typing import Any
 
 import attrs
@@ -32,6 +42,199 @@ from jsonschema import Draft202012Validator, SchemaError, ValidationError, valid
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
+
+
+_U32_NATIVE_LE = sys.byteorder == "little" and array("I").itemsize == 4
+
+
+class _LRU:
+    """Process-local. Never hold the lock while compiling a schema or scanning tokens."""
+
+    def __init__(self, capacity, max_ids=None):
+        self.capacity, self.max_ids = capacity, max_ids
+        self.entries = OrderedDict()
+        self.ids = 0
+        self.lock = threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            value = self.entries.get(key)
+            if value is not None:
+                self.entries.move_to_end(key)
+            return value
+
+    def put(self, key, value):
+        with self.lock:
+            if key in self.entries:  # another worker published it first
+                self.entries.move_to_end(key)
+                return self.entries[key]
+            self.entries[key] = value
+            if self.max_ids is not None:
+                self.ids += len(value)
+            while len(self.entries) > self.capacity or (self.max_ids is not None and self.ids > self.max_ids):
+                _, evicted = self.entries.popitem(last=False)
+                if self.max_ids is not None:
+                    self.ids -= len(evicted)
+            return value
+
+
+_GRAMMARS = _LRU(64)
+_MASKS = _LRU(4096, max_ids=8 * 1024 * 1024)  # also bound the many 248K-entry free-text masks
+_TOKEN_CLASSES = _LRU(4)
+
+
+class _GrammarProfile:
+    """One lifetime per request, shared by its choices and speculative cursors only."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.first_start = None
+        self.hit = self.compile_ns = self.first = self.total = self.calls = self.hits = 0
+
+    def record(self, started, hit):
+        elapsed = perf_counter_ns() - started
+        with self.lock:
+            if self.first_start is None or started < self.first_start:
+                self.first_start = started
+                self.first = elapsed
+            self.total += elapsed
+            self.calls += 1
+            self.hits += hit
+
+    def __del__(self):
+        # EOS may never be fed (cancellation, length, or parallel tool calls). The
+        # last cursor's release also covers these cases and outstanding probes.
+        stream = getattr(sys, "stderr", None)
+        if stream is not None and not stream.closed:
+            stream.write("grammar_prof cache_hit=%d compile_ms=%.2f first_mask_ms=%.2f total_mask_ms=%.2f "
+                         "mask_calls=%d mask_cache_hits=%d\n" %
+                         (self.hit, self.compile_ns / 1e6, self.first / 1e6, self.total / 1e6, self.calls, self.hits))
+            stream.flush()
+
+
+def _readonly(*args, **kwargs):
+    raise TypeError("compiled grammar is read-only")
+
+
+# Retain isinstance(..., dict/list) and JSON encoding for existing schema helpers.
+class _FrozenDict(dict):
+    __slots__ = ()
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _readonly
+
+
+class _FrozenList(list):
+    __slots__ = ()
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = append = clear = extend = insert = _readonly
+    pop = remove = reverse = sort = _readonly
+
+
+def _freeze(value):
+    if isinstance(value, (_FrozenDict, _FrozenList)):
+        return value
+    if isinstance(value, dict):
+        return _FrozenDict((k, _freeze(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return _FrozenList(map(_freeze, value))
+    if isinstance(value, tuple):
+        return tuple(map(_freeze, value))
+    return value
+
+
+def _grammar_cache_enabled() -> bool:
+    return os.environ.get("DANKATTN_GRAMMAR_CACHE", "1") != "0"
+
+
+def _init_grammar(cursor, kind, args, build):
+    """Intern only tokenizer-independent tables. Bind the vocabulary at mask time."""
+    prof = _GrammarProfile() if os.environ.get("DANKATTN_GRAMMAR_PROF") == "1" else None
+    started = perf_counter_ns() if prof else 0
+    cursor._profile = prof
+    cursor._grammar_id = None
+    hit = False
+    if _grammar_cache_enabled():
+        canonical = exact_dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        # Object literal order can affect forced_prefix's serialized const/enum.
+        has_literals = any(s in canonical for s in ('"const":{', '"const":[', '"enum":[{', '"enum":[['))
+        order = exact_dumps(args, ensure_ascii=False) if has_literals else None
+        key = (kind, canonical, order)
+        entry = _GRAMMARS.get(key)
+        hit = entry is not None
+        if entry is None:
+            tables = build(True, *map(_freeze, args))
+            # A unique namespace prevents stale hits after eviction or Python id reuse.
+            entry = _GRAMMARS.put(key, (object(), tables))
+        cursor._grammar_id, tables = entry
+    else:
+        tables = build(False, *args)
+    if prof:
+        prof.hit = hit
+        prof.compile_ns = perf_counter_ns() - started
+    return tables
+
+
+_JSON_BOUNDARY = re.compile(r'["\\\x00-\x1f\ud800-\udfff]')
+_JSON_CHARS = ' \t\n\r{}[],:"-+.0123456789eEtrufalsn'
+_JSON_STARTS = frozenset(_JSON_CHARS)
+_EMPTY = _FrozenDict()
+
+
+def _token_runs(items, boundary):
+    """Runs of unconditional IDs, interspersed with tokens needing the actual DFA."""
+    runs, safe = [], []
+    for tid, text in items:
+        if boundary.search(text):
+            runs.append((tuple(safe), tid, text))
+            safe = []
+        else:
+            safe.append(tid)
+    runs.append((tuple(safe), None, None))
+    return tuple(runs)
+
+
+def _scan_runs(runs, dfa, out=None):
+    if out is None:
+        out = []
+    for safe, tid, text in runs:
+        out.extend(safe)
+        if tid is not None and dfa.accepts_token(text):
+            out.append(tid)
+    return out
+
+
+def _token_tables(masker, kind, items, *boundaries, order=None):
+    # Include decoded marker mappings and iteration order, even for tokenizers
+    # with identical raw vocabularies but different decoders.
+    decoded = json.dumps(masker.id_to_str, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(decoded.encode("utf-8", "surrogatepass"))
+    digest.update(array("I", order if order is not None else (tid for tid, _ in items())))
+    key = (kind, digest.digest())
+    tables = _TOKEN_CLASSES.get(key)
+    if tables is None:
+        tables = _TOKEN_CLASSES.put(key, tuple(_token_runs(items(), b) for b in boundaries))
+    return key, tables
+
+
+def _mask_ids(masker, dfa, eos_ids, cache):
+    prof = getattr(dfa, "_profile", None)
+    started = perf_counter_ns() if prof else 0
+    grammar_id = getattr(dfa, "_grammar_id", None)
+    if grammar_id is None:
+        out, hit = masker._allowed_ids(dfa, eos_ids, cache)
+    else:
+        if masker._tables is None:  # opt-in after masker construction
+            masker._prepare_tables()
+        eos_ids = tuple(eos_ids)
+        key = (masker._fingerprint, grammar_id, dfa.cache_key(), eos_ids)
+        out = _MASKS.get(key)
+        hit = out is not None
+        if not hit:
+            out, _ = masker._allowed_ids(dfa, eos_ids, None)
+            if not isinstance(out, MaskIds):
+                out = MaskIds(masker.size, out)
+            out = _MASKS.put(key, out)
+    if prof:
+        prof.record(started, hit)
+    return out
 
 
 _MAX_WORK = 4096
@@ -354,7 +557,8 @@ def _type_set(t):
 
 _JSON_TYPES = frozenset(("object", "array", "string", "number", "integer", "boolean", "null"))
 _VALUE_TYPES = {type(None): "null", bool: "boolean", int: "integer", float: "number",
-                str: "string", list: "array", dict: "object"}
+                str: "string", list: "array", _FrozenList: "array", dict: "object",
+                _FrozenDict: "object", _RequestSchema: "object"}
 
 
 def _value_type(value):
@@ -368,7 +572,8 @@ def _value_type(value):
 class _Expansion:
     """Compile a bounded graph once. Clones only read it during token probes."""
 
-    def __init__(self, root):
+    def __init__(self, root, *, frozen: bool = False):
+        self.frozen = frozen
         self.resolver = Registry().resolver_with_root(DRAFT202012.create_resource(root))
         self.budget = _Budget()
         self.nodes = {}
@@ -387,25 +592,30 @@ class _Expansion:
         self.root_validator = getattr(root, "validator", None)
         self.combinations = {}
         self.members = {}
-        self.impossible = {"type": []}
-        self.empty = {}
+        self.impossible = _FrozenDict(type=_FrozenList()) if frozen else {"type": []}
+        self.empty = _EMPTY if frozen else {}
         self.schema_key(self.empty)
         self.schema_key(self.impossible)
 
+    def _wrap_node(self, node):
+        return _freeze(node) if self.frozen else node
+
     def valid_number(self, value, schema):
-        if id(schema) not in self.number_validators:
-            source = self.sources.get(id(schema), schema)
-            if self.root_validator is None:
-                self.root_validator = _exact_validator(self.root, self.root)
-            validator = self.root_validator
-            if source is not self.root:
-                child = _exact_numbers(source)
-                resolver = validator._resolver.in_subresource(DRAFT202012.create_resource(child))
-                validator = validator.evolve(schema=child, _resolver=resolver)
-            self.number_validators[id(schema)] = validator
+        with self.intersection_lock:
+            validator = self.number_validators.get(id(schema))
+            if validator is None:
+                source = self.sources.get(id(schema), schema)
+                if self.root_validator is None:
+                    self.root_validator = _exact_validator(self.root, self.root)
+                validator = self.root_validator
+                if source is not self.root:
+                    child = _exact_numbers(source)
+                    resolver = validator._resolver.in_subresource(DRAFT202012.create_resource(child))
+                    validator = validator.evolve(schema=child, _resolver=resolver)
+                self.number_validators[id(schema)] = validator
         token = _evaluation.set(_Evaluation())
         try:
-            return self.number_validators[id(schema)].is_valid(value)
+            return validator.is_valid(value)
         except (Unresolvable, TypeError, ValueError, ArithmeticError, RecursionError):
             return False
         finally:
@@ -419,7 +629,7 @@ class _Expansion:
         key = (id(schema), resolver._base_uri)
         if key not in self.scoped:
             self.budget.spend()
-            copy = dict(schema)
+            copy = _FrozenDict(schema) if self.frozen else dict(schema)
             self.scoped[key] = (schema, copy)
             self.scopes[id(copy)] = resolver
         return self.scoped[key][1]
@@ -450,7 +660,7 @@ class _Expansion:
         for key in ("additionalProperties", "items"):
             if key in node:
                 node[key] = bind(node[key])
-        return node
+        return self._wrap_node(node)
 
     def compile(self, schema):
         if schema is not self.root and isinstance(schema, dict):
@@ -527,7 +737,7 @@ class _Expansion:
             siblings = {k: v for k, v in schema.items() if k != "$ref"}
             if not siblings:
                 return self.resolve(target)
-            schema = {**siblings, "allOf": [target, *siblings.get("allOf", [])]}
+            schema = self._wrap_node({**siblings, "allOf": [target, *siblings.get("allOf", [])]})
         if schema.get("allOf"):
             return self.merge(schema)
         return schema
@@ -546,7 +756,7 @@ class _Expansion:
         key = tuple(unique)
         if key not in self.combinations:
             self.budget.spend(len(parts))
-            node = {"allOf": list(unique.values())}
+            node = self._wrap_node({"allOf": list(unique.values())})
             self.combinations[key] = node
             self.members[id(node)] = node["allOf"]
         return self.combinations[key]
@@ -654,6 +864,7 @@ class _Expansion:
             merged["required"] = req
         if addl is not True:
             merged["additionalProperties"] = addl
+        merged = self._wrap_node(merged)
         if rules:
             self.property_rules[id(merged)] = rules
         self.allowed[id(merged)] = (merged, frozenset(allowed_types))
@@ -663,6 +874,17 @@ class _Expansion:
 def _resolve_ref(schema, root):
     """Standalone entry point for the tool grammar."""
     return _Expansion(root).compile(schema)
+
+
+def _json_program(cached, schema, root=None):
+    root_obj = root or schema or (_EMPTY if cached else {})
+    graph = _Expansion(root_obj, frozen=cached)
+    try:
+        compiled = graph.compile(schema)
+        root_key = graph.schema_key(root_obj)[1]
+    except RecursionError as exc:
+        raise ValueError(_COMPLEXITY) from exc
+    return root_obj, compiled, graph, root_key
 
 
 _WS = frozenset(" \t\r\n")
@@ -705,18 +927,18 @@ class JsonSchemaDFA:
     whole-container constraints still require final Draft 2020-12 validation.
     """
 
-    def __init__(self, schema: dict | None = None, root: dict | None = None):
+    def __init__(self, schema: dict | None = None, root: dict | None = None, *, _embedded=None):
         template = getattr(schema, "template", None)
-        if template is not None and root is None:
+        if _embedded is None and template is not None and root is None:
             self.__dict__.update(template.clone().__dict__)
             return
-        self.root = root or schema or {}
-        self._graph = _Expansion(self.root)
-        try:
-            self.schema = self._graph.compile(schema)
-            self._root_key = self._graph.schema_key(self.root)[1]
-        except RecursionError as exc:
-            raise ValueError(_COMPLEXITY) from exc
+        if _embedded is None:
+            program = _init_grammar(self, "json", (schema, root), _json_program)
+        else:
+            # A tool parameter belongs to the enclosing grammar and profile.
+            self._grammar_id = self._profile = None
+            program = _embedded
+        self.root, self.schema, self._graph, self._root_key = program
         self.stack: list[_Frame] = []
         self.mode: str = "value"  # "value"|"string"|"str_esc"|"str_u1".."str_u4"|"num_sign"|"num_zero"|"num_int"|"num_dot"|"num_frac"|"num_e"|"num_esign"|"num_exp"|"lit"|"done"
         self.cur_schema: dict = self.schema
@@ -727,7 +949,7 @@ class JsonSchemaDFA:
         self.lit_pos: int = 0
         self.num_is_int: bool = False
         self.number = ""
-        self.number_schema = schema
+        self.number_schema = self.schema
         self.number_valid = None
         self.dead: bool = False
         self.pending = b""
@@ -757,6 +979,8 @@ class JsonSchemaDFA:
 
     def clone(self) -> "JsonSchemaDFA":
         c = JsonSchemaDFA.__new__(JsonSchemaDFA)
+        c._grammar_id = self._grammar_id
+        c._profile = self._profile
         c.pending = self.pending
         c.root = self.root
         c._graph = self._graph
@@ -779,6 +1003,23 @@ class JsonSchemaDFA:
 
     def _allowed_types(self, sch: dict) -> frozenset[str]:
         return self._graph.types(sch)
+
+    def _string_starts(self):
+        """Possible first characters in a constrained string, or None for open text."""
+        if self.mode == "str_esc":
+            return _ESCAPES
+        if self.mode.startswith("str_u"):
+            return _HEX
+        if self.str_is_key:
+            top = self.stack[-1]
+            sch = top.schema
+            if (not self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True)))
+                    and not any(self._allowed_types(self._graph.resolve(v))
+                                for v in sch.get("patternProperties", {}).values())):
+                n = len(self.str_buf)
+                return {'"', '\\'} | {k[n] for k in sch.get("properties") or ()
+                                      if k not in top.seen_keys and len(k) > n and k.startswith(self.str_buf)}
+        return None
 
     def _finish_value(self):
         if not self.stack:
@@ -1209,16 +1450,47 @@ class JsonSchemaDFA:
 
 
 class MaskIds(list):
-    """Read-only after publication. The frontend attaches a rid-independent wire encoding."""
-    __slots__ = ("vocab_size", "wire")
+    """Read-only after publication. Carries lazily packed wire encodings (OPMK/OPMB and raw u32)."""
+    __slots__ = ("vocab_size", "wire", "_u32_bytes")
 
-    def __init__(self, vocab_size):
-        super().__init__()
+    def __init__(self, vocab_size: int = 0, iterable=()):
+        super().__init__(iterable)
         self.vocab_size = vocab_size
         self.wire = None
+        self._u32_bytes: bytes | None = None
 
 
-_STRING_SPECIAL = re.compile(r'["\\\x00-\x1f\ud800-\udfff]')
+_MaskIds = MaskIds
+
+
+def pack_u32_ids(ids) -> bytes:
+    """Pack uint32 token IDs into little-endian wire bytes, reusing cached bytes on MaskIds."""
+    if isinstance(ids, MaskIds):
+        b = ids._u32_bytes
+        if b is not None:
+            return b
+        n = len(ids)
+        if not n:
+            b = b""
+        elif n == 1:
+            b = struct.pack("<I", ids[0])
+        elif _U32_NATIVE_LE:
+            b = array("I", ids).tobytes()
+        else:
+            b = struct.pack(f"<{n}I", *ids)
+        ids._u32_bytes = b
+        return b
+    n = len(ids)
+    if not n:
+        return b""
+    if n == 1:
+        return struct.pack("<I", ids[0])
+    if _U32_NATIVE_LE:
+        return array("I", ids).tobytes()
+    return struct.pack(f"<{n}I", *ids)
+
+
+_STRING_SPECIAL = _JSON_BOUNDARY
 
 
 # Invert the ByteLevel alphabet used by HuggingFace BPE tokenizers.
@@ -1283,6 +1555,15 @@ class VocabMasker:
                     continue
             if dec:
                 self.by_first.setdefault(dec[0], []).append((tid, dec))
+        self._tables = None
+        if _grammar_cache_enabled():
+            self._prepare_tables()
+
+    def _prepare_tables(self):
+        def items():
+            return (pair for group in self.by_first.values() for pair in group)
+
+        self._fingerprint, self._tables = _token_tables(self, "generic", items, _JSON_BOUNDARY)
 
     def allowed_ids(
         self,
@@ -1290,53 +1571,84 @@ class VocabMasker:
         eos_ids: tuple[int, ...] = (),
         cache: dict[tuple, list[int]] | None = None,
     ) -> list[int]:
-        # Other grammars may have request-local state keys.
-        shared = type(dfa) is JsonSchemaDFA
-        if shared or cache is not None:
+        if type(dfa) is JsonSchemaDFA:
+            prof = getattr(dfa, "_profile", None)
+            started = perf_counter_ns() if prof else 0
+            out, hit = self._allowed_ids(dfa, eos_ids, cache)
+            if prof:
+                prof.record(started, hit)
+            return out
+        return _mask_ids(self, dfa, eos_ids, cache)
+
+    def _allowed_ids(self, dfa, eos_ids, cache):
+        # JsonSchemaDFA uses per-masker bounded LRU when grammar cache is on.
+        shared = type(dfa) is JsonSchemaDFA and getattr(dfa, "_grammar_id", None) is not None
+        if shared:
+            if self._tables is None:  # opt-in after masker construction
+                self._prepare_tables()
             key = (dfa.cache_key(), tuple(eos_ids))
-            if shared:
-                with self._lock:
-                    cached = self._states.get(key)
-                    if cached is not None:
-                        self._states.move_to_end(key)
-                        return cached
-            elif key in cache:
-                return cache[key]
+            with self._lock:
+                cached = self._states.get(key)
+                if cached is not None:
+                    self._states.move_to_end(key)
+                    return cached, True
+        elif cache is not None:
+            key = (dfa.cache_key(), tuple(eos_ids))
+            cached = cache.get(key)
+            if cached is not None:
+                return cached, True
 
         out = MaskIds(self.size)
         complete = dfa.is_complete()
         if complete:
             out.extend(eos_ids)
         if not complete or (isinstance(dfa, JsonSchemaDFA) and dfa.can_extend()):
-            # Ordinary string contents cannot change state. Quotes, escapes and
-            # invalid code points still need the full token transition.
-            plain = shared and dfa.plain_string()
-            if shared:
+            is_json = isinstance(dfa, JsonSchemaDFA)
+            if is_json:
                 out.extend(t for t, raw in self.fragments.items() if dfa.accepts_token(raw))
             else:
                 out.extend(t for t in self.fragments if dfa.accepts_token(self.id_to_str[t]))
-            for ch, items in self.by_first.items():
-                if not dfa.accepts_token(ch):
-                    continue
-                for tid, s in items:
-                    if len(s) == 1 or (plain and not _STRING_SPECIAL.search(s)) or dfa.accepts_token(s):
-                        out.append(tid)
+            use_runs = False
+            starts = None
+            if is_json and getattr(dfa, "_grammar_id", None) is not None and not dfa.dead and self._tables is not None:
+                if dfa.plain_string():
+                    use_runs = True
+                elif dfa.mode == "string" or dfa.mode.startswith("str_"):
+                    if dfa.str_is_key and not dfa.pending:
+                        starts = dfa._string_starts()
+                        use_runs = starts is None
+                    elif dfa.mode != "string":
+                        starts = dfa._string_starts()
+                else:
+                    starts = _JSON_STARTS
+            if use_runs:
+                _scan_runs(self._tables[0], dfa, out)
+            else:
+                # Ordinary string contents cannot change state. Quotes, escapes and
+                # invalid code points still need the full token transition.
+                plain = is_json and dfa.plain_string()
+                for ch, items in self.by_first.items():
+                    if (starts is not None and ch not in starts) or not dfa.accepts_token(ch):
+                        continue
+                    for tid, s in items:
+                        if len(s) == 1 or (plain and not _STRING_SPECIAL.search(s)) or dfa.accepts_token(s):
+                            out.append(tid)
         if shared:
             # Scan outside the lock so unrelated lanes can hit the cache.
             with self._lock:
                 if key in self._states:
                     self._states.move_to_end(key)
-                    return self._states[key]
+                    return self._states[key], False
                 self._states[key] = out
                 self._cached_ids += len(out)
                 while len(self._states) > self.MAX_STATES or self._cached_ids > self.MAX_CACHED_IDS:
                     self._cached_ids -= len(self._states.popitem(last=False)[1])
-            return out
+            return out, False
         if cache is not None:
             if len(cache) >= 256:
                 cache.clear()
             cache[key] = out
-        return out
+        return out, False
 
 
 def parse_response_format(body: dict) -> dict | None:

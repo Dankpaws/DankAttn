@@ -1,0 +1,350 @@
+"""Unit tests for shared grammar program, token-class, and mask caching."""
+from __future__ import annotations
+
+import gc
+import io
+import os
+import struct
+import sys
+import threading
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "server")))
+
+from engine_frontend import _advance_think  # noqa: E402
+from json_schema_dfa import JsonSchemaDFA, MaskIds, VocabMasker, pack_u32_ids, validate_json_schema  # noqa: E402
+from qwen4_grammar import Q4Masker, ToolGrammar  # noqa: E402
+from qwen4_tools import CALL_CLOSE, CALL_OPEN  # noqa: E402
+from tool_grammar import ernie_tool_grammar, hy4_tool_grammar  # noqa: E402
+
+
+class _ToyTok:
+    """Minimal HuggingFace-Tokenizer-compatible stub with single-char and merged pieces."""
+
+    def __init__(self, pieces: list[str]):
+        self._pieces = list(pieces)
+        self._vocab = {p: i for i, p in enumerate(self._pieces)}
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._vocab)
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        return "".join(self._pieces[i] for i in ids)
+
+
+def _toy_tok() -> _ToyTok:
+    chars = list(
+        '{}[]":, \n\ttruefalsn0123456789.-_'
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ<>/=\\!?'
+    )
+    merged = [
+        '{"', '":', '",', '"}', '[]', 'true', 'false', 'null',
+        'city', 'unit', 'Austin', 'Boston', 'metric', 'imperial',
+        'get_weather', 'search', 'query', 'limit', 'filters', 'tags',
+        '<function=', '<parameter=', '</parameter>', '</function>',
+        '\n</parameter>', '>\n', '": "', '", "',
+        CALL_OPEN, CALL_CLOSE, "\ufdd2",
+    ]
+    seen = set()
+    pieces = []
+    for p in chars + merged:
+        if p not in seen:
+            seen.add(p)
+            pieces.append(p)
+    return _ToyTok(pieces)
+
+
+SCHEMAS = [
+    {
+        "type": "object",
+        "properties": {
+            "city": {"type": "string"},
+            "limit": {"type": "integer"},
+            "dry_run": {"type": "boolean"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["city", "limit"],
+        "additionalProperties": False,
+    },
+    {
+        "$defs": {
+            "filter": {
+                "type": "object",
+                "properties": {
+                    "kind": {"enum": ["exact", "prefix"]},
+                    "meta": {"const": {"v": 1}},
+                },
+                "required": ["kind", "meta"],
+                "additionalProperties": False,
+            }
+        },
+        "allOf": [
+            {"type": "object", "properties": {"f": {"$ref": "#/$defs/filter"}}, "required": ["f"]},
+        ],
+    },
+    {
+        "anyOf": [
+            {"const": {"x": 1}},
+            {"const": [1, 2]},
+        ]
+    },
+    {
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "minLength": 2, "maxLength": 4},
+            "pair": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}], "items": False},
+        },
+        "patternProperties": {"^x_": {"type": "integer", "minimum": 0, "maximum": 9}},
+        "required": ["code"],
+        "additionalProperties": False,
+    },
+]
+
+JSON_PREFIXES = [
+    (SCHEMAS[0], '{"city":"Austin","limit":10,"dry_run":false,"tags":["a","b"]}'),
+    (SCHEMAS[1], '{"f":{"kind":"exact","meta":{"v":1}}}'),
+    (SCHEMAS[2], '{"x":1}'),
+    (SCHEMAS[2], '[1,2]'),
+    (SCHEMAS[3], '{"code":"ab","pair":[1,"ok"],"x_1":5}'),
+]
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "unit": {"type": "string", "enum": ["metric", "imperial"]},
+                    "filters": {
+                        "type": "object",
+                        "properties": {"limit": {"type": "integer"}},
+                        "required": ["limit"],
+                        "additionalProperties": False,
+                    },
+                },
+                "required": ["city"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+
+class TestGrammarCache(unittest.TestCase):
+    def test_default_on_and_opt_out(self):
+        tok = _toy_tok()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DANKATTN_GRAMMAR_CACHE", None)
+            dfa_on = JsonSchemaDFA(SCHEMAS[0])
+            masker_on = VocabMasker(tok)
+            q4_on = Q4Masker(tok)
+            self.assertIsNotNone(dfa_on._grammar_id)
+            self.assertIsNotNone(masker_on._tables)
+            self.assertIsNotNone(q4_on._tables)
+
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+            dfa_off = JsonSchemaDFA(SCHEMAS[0])
+            masker_off = VocabMasker(tok)
+            q4_off = Q4Masker(tok)
+            self.assertIsNone(dfa_off._grammar_id)
+            self.assertIsNone(masker_off._tables)
+            self.assertIsNone(q4_off._tables)
+
+    def test_json_mask_parity(self):
+        tok = _toy_tok()
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+            m_off = VocabMasker(tok)
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+            m_on = VocabMasker(tok)
+
+        for schema, text in JSON_PREFIXES:
+            with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+                d_off = JsonSchemaDFA(schema)
+            with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+                d_on = JsonSchemaDFA(schema)
+
+            c_off, c_on = {}, {}
+            for i in range(len(text) + 1):
+                ids_off = m_off.allowed_ids(d_off, eos_ids=(0,), cache=c_off)
+                ids_on = m_on.allowed_ids(d_on, eos_ids=(0,), cache=c_on)
+                self.assertEqual(ids_on, ids_off, f"mismatch at offset {i} in {text!r}")
+                self.assertEqual(d_on.forced_prefix(), d_off.forced_prefix())
+                self.assertEqual(d_on.is_complete(), d_off.is_complete())
+                if i < len(text):
+                    self.assertTrue(d_off.feed(text[i]))
+                    self.assertTrue(d_on.feed(text[i]))
+
+    def test_qwen4_tool_mask_parity(self):
+        tok = _toy_tok()
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+            m_off = Q4Masker(tok)
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+            m_on = Q4Masker(tok)
+
+        samples = [
+            (
+                dict(required=True, only=None, parallel=True),
+                f"{CALL_OPEN}\n<function=get_weather>\n<parameter=city>\nAustin\n</parameter>\n"
+                f"<parameter=unit>\nmetric\n</parameter>\n"
+                f'<parameter=filters>\n{{"limit":5}}\n</parameter>\n</function>\n{CALL_CLOSE}',
+            ),
+            (
+                dict(required=False, only=None, parallel=False),
+                f"hello {CALL_OPEN}\n<function=search>\n<parameter=query>\nabc\n</parameter>\n</function>\n{CALL_CLOSE}",
+            ),
+        ]
+        for kwargs, text in samples:
+            with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+                g_off = ToolGrammar(TOOLS, **kwargs)
+            with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+                g_on = ToolGrammar(TOOLS, **kwargs)
+
+            c_off, c_on = {}, {}
+            for i in range(len(text) + 1):
+                self.assertEqual(
+                    m_on.allowed_ids(g_on, eos_ids=(0,), cache=c_on),
+                    m_off.allowed_ids(g_off, eos_ids=(0,), cache=c_off),
+                    f"qwen4 mismatch at offset {i}",
+                )
+                self.assertEqual(g_on.forced_prefix(), g_off.forced_prefix())
+                self.assertEqual(g_on.is_complete(), g_off.is_complete())
+                self.assertEqual(g_on.accepts_eos(), g_off.accepts_eos())
+                if i < len(text):
+                    self.assertTrue(g_off.feed(text[i]))
+                    self.assertTrue(g_on.feed(text[i]))
+
+    def test_ernie_and_hy4_parity(self):
+        tok = _toy_tok()
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+            m_off = VocabMasker(tok)
+            e_off = ernie_tool_grammar(TOOLS, "named", "get_weather")
+            h_off = hy4_tool_grammar(TOOLS, "named", "get_weather")
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+            m_on = VocabMasker(tok)
+            e_on = ernie_tool_grammar(TOOLS, "named", "get_weather")
+            h_on = hy4_tool_grammar(TOOLS, "named", "get_weather")
+
+        ernie_text = '<ernie:tool_call>{"name":"get_weather","arguments":{"city":"Austin"}}</ernie:tool_call>'
+        for i in range(len(ernie_text) + 1):
+            self.assertEqual(m_on.allowed_ids(e_on, (0,)), m_off.allowed_ids(e_off, (0,)))
+            if i < len(ernie_text):
+                self.assertTrue(e_off.feed(ernie_text[i]))
+                self.assertTrue(e_on.feed(ernie_text[i]))
+
+        self.assertEqual(h_on.forced_prefix(), h_off.forced_prefix())
+        self.assertEqual(m_on.allowed_ids(h_on, (0,)), m_off.allowed_ids(h_off, (0,)))
+
+    def test_validate_frozen_const_and_enum(self):
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+            d_obj = JsonSchemaDFA({"const": {"x": 1}})
+            d_arr = JsonSchemaDFA({"const": [1, 2]})
+            d_enum = JsonSchemaDFA({"enum": [{"a": 1}, [2, 3], True, 1]})
+
+        self.assertTrue(validate_json_schema({"x": 1}, d_obj.schema)[0])
+        self.assertFalse(validate_json_schema({"x": True}, d_obj.schema)[0])
+        self.assertFalse(validate_json_schema({"x": 2}, d_obj.schema)[0])
+
+        self.assertTrue(validate_json_schema([1, 2], d_arr.schema)[0])
+        self.assertFalse(validate_json_schema([True, 2], d_arr.schema)[0])
+
+        self.assertTrue(validate_json_schema({"a": 1}, d_enum.schema)[0])
+        self.assertTrue(validate_json_schema([2, 3], d_enum.schema)[0])
+        self.assertTrue(validate_json_schema(True, d_enum.schema)[0])
+        self.assertTrue(validate_json_schema(1, d_enum.schema)[0])
+        self.assertFalse(validate_json_schema(False, d_enum.schema)[0])
+        self.assertFalse(validate_json_schema({"a": True}, d_enum.schema)[0])
+
+    def test_frozen_immutability_and_caller_mutation_isolation(self):
+        src = {"type": "object", "properties": {"k": {"type": "string"}}, "required": ["k"]}
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+            dfa = JsonSchemaDFA(src)
+            src["required"].append("other")
+            with self.assertRaises(TypeError):
+                dfa.schema["required"].append("mutated")
+            self.assertEqual(list(dfa.schema["required"]), ["k"])
+
+    def test_pack_u32_ids_and_advance_think(self):
+        ids = MaskIds(100, [1, 42, 99])
+        packed = pack_u32_ids(ids)
+        self.assertEqual(packed, struct.pack("<3I", 1, 42, 99))
+        self.assertIs(pack_u32_ids(ids), packed)
+        self.assertEqual(pack_u32_ids([]), b"")
+        self.assertEqual(pack_u32_ids([7]), struct.pack("<I", 7))
+
+        buf = ""
+        for chunk in ["hello ", "world ", "</th", "in"]:
+            closed, buf, tail = _advance_think(buf, chunk, "</think>")
+            self.assertFalse(closed)
+            self.assertLessEqual(len(buf), len("</think>") - 1)
+        closed, buf, tail = _advance_think(buf, "k>{\"a\":1}", "</think>")
+        self.assertTrue(closed)
+        self.assertEqual(buf, "")
+        self.assertEqual(tail, '{"a":1}')
+
+    def test_grammar_prof_emits_record(self):
+        tok = _toy_tok()
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1", "DANKATTN_GRAMMAR_PROF": "1"}):
+            with mock.patch.object(sys, "stderr", buf):
+                masker = VocabMasker(tok)
+                dfa = JsonSchemaDFA(SCHEMAS[0])
+                masker.allowed_ids(dfa, (0,))
+                del dfa
+                gc.collect()
+        self.assertIn("grammar_prof ", buf.getvalue())
+        self.assertIn("mask_calls=1", buf.getvalue())
+
+    def test_concurrent_cursors_isolated(self):
+        tok = _toy_tok()
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+            m_off = VocabMasker(tok)
+        with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+            m_on = VocabMasker(tok)
+
+        errors: list[Exception] = []
+        barrier = threading.Barrier(8)
+
+        def worker(idx: int):
+            try:
+                schema, text = JSON_PREFIXES[idx % len(JSON_PREFIXES)]
+                barrier.wait()
+                with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "1"}):
+                    d_on = JsonSchemaDFA(schema)
+                with mock.patch.dict(os.environ, {"DANKATTN_GRAMMAR_CACHE": "0"}):
+                    d_off = JsonSchemaDFA(schema)
+                for ch in text:
+                    if m_on.allowed_ids(d_on, (0,)) != m_off.allowed_ids(d_off, (0,)):
+                        raise AssertionError(f"thread {idx} mask mismatch")
+                    d_on.feed(ch)
+                    d_off.feed(ch)
+                if not d_on.is_complete():
+                    raise AssertionError(f"thread {idx} incomplete")
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
