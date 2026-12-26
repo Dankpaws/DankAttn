@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
+#include <cstring>
 
 namespace dankattn::qwen_pf {
 // Remaining rows are outside this feed call. A whole ring of later
@@ -61,6 +63,23 @@ constexpr Slice slice(uint32_t pos, uint32_t total, uint32_t limit, uint32_t mp,
   // complete tile. Below 128 rows only an unsplit step is safe.
   const uint32_t rows = left <= step || left < 128 ? left : std::min(step, (left - 64u) / 32u * 32u);
   return {rows, pos + left - std::max(start, pos - pos % mp)};
+}
+
+// Read once per tuning knob. Do not let negative or overflowing input wrap
+// into a seemingly valid draft width.
+inline uint32_t mtp_count(const char* value, uint32_t fallback, uint32_t minimum = 0) {
+  if (!value) return fallback;
+  const char* end = value + std::strlen(value);
+  uint32_t count;
+  const auto result = std::from_chars(value, end, count);
+  if (result.ec != std::errc{} || result.ptr != end) return fallback;
+  return std::max(minimum, count);
+}
+
+// An extension consumes at least one draft and reserves two verify rows.
+constexpr bool mtp_can_extend(uint32_t k, uint32_t extra, uint32_t limit, uint32_t verify, uint32_t room) {
+  const uint64_t total = uint64_t(k) + extra;
+  return k && extra && total <= limit && total + 2 <= verify && total <= room;
 }
 
 // Rewind mtp_pos after a speculative verify round. DFlash2 uses its own

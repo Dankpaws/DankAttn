@@ -3688,7 +3688,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     static const bool conflog = getenv("DANKATTN_CONFLOG") != nullptr;
     static const bool trace = getenv("DANKATTN_TRACE") != nullptr;
-    static const uint32_t KLO = getenv("DANKATTN_KLO") ? atoi(getenv("DANKATTN_KLO")) : 3;
+    static const uint32_t KLO = dankattn::qwen_pf::mtp_count(getenv("DANKATTN_KLO"), 3, 1);
     static const double KTH = getenv("DANKATTN_KTH") ? atof(getenv("DANKATTN_KTH")) : 0.8;
     // Confidence-adaptive chain (DANKATTN_CONF=0 disables): each draft's argmax margin (best logit
     // minus runner-up) maps to an acceptance estimate through conf_rate, calibrated online.
@@ -3698,8 +3698,8 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     static const bool CONF_ALL = getenv("DANKATTN_CONF_ALL") != nullptr;
     static const double CTH = getenv("DANKATTN_CTH") ? atof(getenv("DANKATTN_CTH")) : 0.15;
     static const double XTH = getenv("DANKATTN_XTH") ? atof(getenv("DANKATTN_XTH")) : 0.40;
-    static const uint32_t XN = getenv("DANKATTN_XN") ? atoi(getenv("DANKATTN_XN")) : 2;
-    static const uint32_t KMAX = getenv("DANKATTN_KMAX") ? atoi(getenv("DANKATTN_KMAX")) : 13;
+    static const uint32_t XN = dankattn::qwen_pf::mtp_count(getenv("DANKATTN_XN"), 2);
+    static const uint32_t KMAX = dankattn::qwen_pf::mtp_count(getenv("DANKATTN_KMAX"), 13);
     // rows past the reply's remaining room can never be emitted, and near the slot's capacity they would
     // write K/V and draft-head rows past its end: the chain holds at most EMAX tokens after x
     const uint32_t EMAX = std::min<uint32_t>(VMAX - 1, max_new - n - 1);
@@ -3832,7 +3832,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
         double P = 1.0;
         bool stop_seen = false;
         for (uint32_t i = 0; i < K; i++) { P *= pc(i); stop_seen |= is_stop(dd[i]); }
-        while (!stop_seen && P > XTH && K + XN <= KMAX && K + XN + 2 <= VMAX && K + XN <= EMAX) {
+        while (!stop_seen && P > XTH && dankattn::qwen_pf::mtp_can_extend(K, XN, KMAX, VMAX, EMAX)) {
           ensure_kv_cap(size_t(mtp_pos) + XN);
           Rec rx;
           begin(rx, nullptr);

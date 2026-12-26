@@ -27,6 +27,19 @@ int main() {
   }
   static_assert(need_last(0, true, true) && need_last(1, true, false));
   static_assert(!need_last(1, true, true) && !need_last(1, false, false));
+  assert(mtp_count(nullptr, 3, 1) == 3);
+  assert(mtp_count("0", 3, 1) == 1);  // KLO must always create a first draft.
+  assert(mtp_count("0", 2) == 0);     // XN=0 disables extensions.
+  for (auto invalid : {"", "-1", "3x", "4294967296"}) assert(mtp_count(invalid, 2) == 2);
+  static_assert(!mtp_can_extend(3, 0, 13, 16, 15));
+  static_assert(!mtp_can_extend(0, 2, 13, 16, 15));
+  static_assert(!mtp_can_extend(3, UINT32_MAX, UINT32_MAX, 16, 15));
+  static_assert(!mtp_can_extend(13, 2, 15, 16, 15));
+  static_assert(!mtp_can_extend(3, 2, 13, 16, 4));
+  static_assert(mtp_can_extend(11, 2, 13, 16, 13));
+  uint32_t chain = 3;
+  while (mtp_can_extend(chain, 2, 13, 16, 7)) chain += 2;
+  assert(chain == 7);
   static_assert(!overwrite_ring(2047, 2048) && overwrite_ring(2048, 2048));
   static_assert(ring_complete(1024, 1024, 1024, 2048));
   static_assert(ring_complete(8192, 8192, 2048, 2048));
