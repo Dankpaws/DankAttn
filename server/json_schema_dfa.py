@@ -494,32 +494,18 @@ _DecimalDraft = validators.extend(Draft202012Validator, type_checker=_Validator.
 _DecimalDraft.evolve = attrs.evolve
 
 
-def _has_decimals(value):
-    if isinstance(value, dict):
-        return any(map(_has_decimals, value.values()))
-    if isinstance(value, list):
-        return any(map(_has_decimals, value))
-    return isinstance(value, (WireFloat, Decimal))
-
-
-def _check_draft(schema):
-    # Before checking e.g. minItems or multipleOf, recover the decimal
-    # that may have rounded to an integer or underflowed to zero.
-    if not _has_decimals(schema):
-        return Draft202012Validator.check_schema(schema)
+def _check_draft(exact):
+    # The meta-schema and all its resources use Draft 2020-12. Keep the
+    # same checker throughout, including integral decimals in nested schemas.
     meta = _DecimalDraft(_DecimalDraft.META_SCHEMA, format_checker=_DecimalDraft.FORMAT_CHECKER)
-    error = next(meta.iter_errors(_exact_numbers(schema)), None)
+    error = next(meta.iter_errors(exact), None)
     if error is not None:
         raise SchemaError.create_from(error)
 
 
-def _exact_validator(root, schema):
-    exact = _exact_numbers(root)
+def _exact_validator(exact):
     registry = Registry()
     resolver = registry.resolver_with_root(DRAFT202012.create_resource(exact))
-    if schema is not root:
-        exact = _exact_numbers(schema)
-        resolver = resolver.in_subresource(DRAFT202012.create_resource(exact))
     return _Validator(exact, registry=registry, _resolver=_BoundedResolver(resolver))
 
 
@@ -590,17 +576,19 @@ def schema_validator(schema, *, check_only=False):
         # The bounded walk and any response validator stay request-local.
         cacheable = _grammar_cache_enabled() and _wire_schema(schema)
         fingerprint = _check_fingerprint(schema) if cacheable else None
-        if fingerprint is None or _CHECKED_SCHEMAS.get(fingerprint) is None:
-            _check_draft(schema)
+        checked = fingerprint is not None and _CHECKED_SCHEMAS.get(fingerprint) is not None
+        if checked and check_only:
+            return None
+        # Recover the wire digits once, before either check. The same
+        # request-local tree can serve both the meta-schema and the output.
+        exact = _exact_numbers(schema)
+        if not checked:
+            _check_draft(exact)
             if fingerprint is not None:
                 _CHECKED_SCHEMAS.put(fingerprint, True)
         if check_only:
-            # Non-strict tool calls need no per-response validator. The
-            # wire walk checked numbers already for cacheable schemas.
-            if not cacheable:
-                _exact_numbers(schema)
             return None
-        validator = _exact_validator(schema, schema)
+        validator = _exact_validator(exact)
         if isinstance(schema, _RequestSchema):
             schema.validator = validator
         return validator
@@ -749,7 +737,7 @@ class _Expansion:
             if validator is None:
                 source = self.sources.get(id(schema), schema)
                 if self.root_validator is None:
-                    self.root_validator = _exact_validator(self.root, self.root)
+                    self.root_validator = _exact_validator(_exact_numbers(self.root))
                 validator = self.root_validator
                 if source is not self.root:
                     child = _exact_numbers(source)

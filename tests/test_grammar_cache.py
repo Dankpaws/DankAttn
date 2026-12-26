@@ -181,8 +181,7 @@ class TestGrammarCache(unittest.TestCase):
         spec = {"type": "array", "items": {"type": "string"}}
         with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
                 mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(2)), \
-                mock.patch.object(js.Draft202012Validator, "check_schema",
-                                  wraps=js.Draft202012Validator.check_schema) as inspect:
+                mock.patch.object(js, "_check_draft", wraps=js._check_draft) as inspect:
             first = check(spec)
             second = check(json.loads(json.dumps(spec)))
             self.assertEqual(inspect.call_count, 1)
@@ -216,8 +215,7 @@ class TestGrammarCache(unittest.TestCase):
                  for i in range(100)]
         with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
                 mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(js._CHECKED_SCHEMAS.capacity)), \
-                mock.patch.object(js.Draft202012Validator, "check_schema",
-                                  wraps=js.Draft202012Validator.check_schema) as check:
+                mock.patch.object(js, "_check_draft", wraps=js._check_draft) as check:
             first = validators_for(tools)
             second = validators_for(json.loads(json.dumps(tools)))
             self.assertEqual(check.call_count, len(tools))
@@ -296,6 +294,24 @@ class TestGrammarCache(unittest.TestCase):
         for schema in (left, {"required": ["💡"], "type": "object"}):
             self.assertEqual(js._check_fingerprint(schema),
                              js._check_fingerprint(dict(reversed(schema.items()))))
+
+    def test_meta_schema_matches_draft_on_nested_resources(self):
+        import json_schema_dfa as js
+
+        for nested in (True, False, {"type": "integer"}, {"minLength": 2.0},
+                       {"type": "invalid"}, {"required": ["same", "same"]},
+                       {"multipleOf": 0}, {"maxProperties": 0.5}, {"items": []},
+                       {"anyOf": []}, {"pattern": "["}, {"$anchor": "bad anchor"}):
+            for schema in (nested, {"properties": {"p": nested}}, {"anyOf": [True, nested]},
+                           {"$defs": {"child": nested}}, {"prefixItems": [False, nested]}):
+                with self.subTest(schema=schema):
+                    try:
+                        js.Draft202012Validator.check_schema(schema)
+                    except js.SchemaError:
+                        with self.assertRaises(js.SchemaError):
+                            js._check_draft(js._exact_numbers(schema))
+                    else:
+                        js._check_draft(js._exact_numbers(schema))
 
     def test_meta_schema_checks_exact_counts_and_tiny_positive_divisors(self):
         import json_schema_dfa as js

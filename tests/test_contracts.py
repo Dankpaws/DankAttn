@@ -404,8 +404,7 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
     async def test_schema_compiled_once_per_request(self):
         schema = {"$defs": {"small": {"maximum": 3}}, "$ref": "#/$defs/small"}
         rf = {"type": "json_schema", "json_schema": {"schema": schema}}
-        with patch.object(js.Draft202012Validator, "check_schema",
-                          wraps=js.Draft202012Validator.check_schema) as check:
+        with patch.object(js, "_check_draft", wraps=js._check_draft) as check:
             obj = await complete(Engine(), [tokens("1"), tokens("4")], False, response_format=rf)
             check.assert_called_once()
         choices = obj["usage"]["dankattn"]["schema"]["choices"]
