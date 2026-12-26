@@ -48,7 +48,7 @@ class TestParse(unittest.TestCase):
         from qwen4_tools import validators_for
 
         for raw in ("123", "true", "null"):
-            for prop in ({"const": raw}, {"$ref": "#/$defs/string"}):
+            for prop in ({"const": raw}, {"$ref": "#/$defs/string"}, {"type": ["string", "null"], "enum": [raw]}):
                 schema = {"type": "object", "properties": {"path": prop}, "required": ["path"],
                           "$defs": {"string": {"type": "string", "enum": [raw]}}}
                 tools = [{"type": "function", "function": {"name": "read", "strict": True, "parameters": schema}}]
@@ -56,6 +56,22 @@ class TestParse(unittest.TestCase):
                 self.assertEqual(ToolGrammar(tools, required=True).forced_prefix(), text)
                 _, calls = parse_content(text, tools, validators=validators_for(tools))
                 self.assertEqual(args(calls), {"path": raw})
+
+    def test_string_ref_and_const_inside_nullable_unions(self):
+        from qwen4_grammar import ToolGrammar
+        from qwen4_tools import validators_for
+
+        for prop in ({"anyOf": [{"$ref": "#/$defs/string"}, {"type": "null"}]},
+                     {"oneOf": [{"const": "123"}, {"type": "null"}]}):
+            schema = {"properties": {"path": prop}, "required": ["path"], "$defs": {"string": {"type": "string"}}}
+            tools = [{"name": "read", "strict": True, "parameters": schema}]
+            validators = validators_for(tools)
+            for raw, value in (("123", "123"), ("null", None)):
+                text = call(("path", raw))
+                g = ToolGrammar(tools, required=True)
+                self.assertTrue(g.feed(text) and g.accepts_eos())
+                _, calls = parse_content(text, tools, validators=validators)
+                self.assertEqual(args(calls), {"path": value})
 
     def test_schema_aware_values(self):
         content, calls = parse_content(

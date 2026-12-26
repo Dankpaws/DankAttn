@@ -55,7 +55,7 @@ def _parameter_schema(schema, root):
     """Resolve the same local type information for masking and delivery."""
     if not isinstance(schema, dict):
         return {}
-    if "$ref" in schema or "allOf" in schema:
+    if "$ref" in schema or "allOf" in schema or "anyOf" in schema or "oneOf" in schema:
         return _resolve_ref(schema, root)
     return schema
 
@@ -99,11 +99,15 @@ def decode_value(raw: str, schema: Any = None) -> Any:
     kind = _schema_type(schema)
     if kind == "string":
         # Nullable raw strings reserve bare null for absence and "null" for literal text.
-        if raw.strip() in ("null", '"null"') and (
-                (isinstance(schema.get("type"), list) and "null" in schema["type"])
-                or None in schema.get("enum", ())
-                or any(_schema_type(v) == "null" for k in ("anyOf", "oneOf") for v in schema.get(k, ()))):
-            return None if raw.strip() == "null" else "null"
+        # A string-only enum can further narrow an otherwise nullable type.
+        if raw.strip() in ("null", '"null"') and ("enum" not in schema or None in schema["enum"]):
+            types = schema.get("type")
+            nullable = isinstance(types, list) and "null" in types
+            if types is None:
+                nullable = None in schema.get("enum", ()) or any(
+                    _schema_type(v) == "null" for k in ("anyOf", "oneOf") for v in schema.get(k, ()))
+            if nullable:
+                return None if raw.strip() == "null" else "null"
         return raw
     if kind == "boolean" and raw.strip() in ("True", "False"):  # Python spelling, which Qwen4 often writes
         return raw.strip() == "True"

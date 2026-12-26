@@ -909,7 +909,16 @@ class _Expansion:
 
 def _resolve_ref(schema, root):
     """Standalone entry point for the tool grammar."""
-    return _Expansion(root).compile(schema)
+    graph = _Expansion(root)
+    node = graph.compile(schema)
+    if "anyOf" in node or "oneOf" in node:
+        # A local reference or const inside a nullable union can declare a
+        # raw string without a top-level type. Reuse the bounded expansion's
+        # inference so the tool parser needn't recursively follow references.
+        types = graph.types(node)
+        if "string" in types and types <= {"string", "null"}:
+            return dict(node, type=sorted(types))
+    return node
 
 
 def _json_program(cached, schema, root=None):
