@@ -182,7 +182,9 @@ end of any mounted prefix, even when decoding peers finish early.
 - `DANKATTN_NC_RESUME` defaults to **1 paged, 0 single-slot**. Zero disables
   paged Radix checkpoints. `DANKATTN_NC_CKPT_SLOTS` targets 32 (0 disables,
   otherwise clamped to 4–64 before memory limits). `DANKATTN_NC_BOUNDARY_LOGITS=1`
-  saves logits for exact branch hits. Single-slot resume uses
+  saves logits for exact branch hits. The scheduler may stop a shared
+  prefill a few tokens before a fork to keep both continuations on the
+  same kernels as independent requests. Single-slot resume uses
   `DANKATTN_NC_RESUME_SLOTS=3` (1–4).
 - `DANKATTN_NC_POOL_TOKENS` targets 2,097,152 tokens at context caps of 65,536
   or more, otherwise cap × lanes. The shared pool uses 256-token pages, with

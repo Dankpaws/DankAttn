@@ -228,7 +228,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     bool occupied = false;
     sched::ReqP q;
     std::unique_ptr<Decoder> dec;
-    size_t prompt_off = 0;
+    size_t prompt_off = 0, prefill_origin = 0, planned_fork = 0;
     uint64_t checked_revision = 0;
     uint32_t max_new = 0, count = 0, thoughts = 0, anchor = 0, row = 0, reused = 0, adapter = 0;
     bool constrained = false, thinking = false, spec = false, gpu_greedy = false;
@@ -593,7 +593,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       }
       if (m.pos) snapshot(L);
       L.reused = m.pos;
-      L.prompt_off = m.pos;
+      L.prompt_off = L.prefill_origin = m.pos;
+      L.planned_fork = 0;
       if (!q->imgs.empty()) {
         auto img_err = m.images(q->ids, q->imgs, &q->cancel);
         if (!img_err.empty()) { finish_lane(L, img_err); continue; }
@@ -1073,12 +1074,16 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           if (!pnd) {
             // A failed private tail allocation also released the old mount.
             m.reset();
-            L.reused = L.prompt_off = 0;
+            L.reused = L.prompt_off = L.prefill_origin = L.planned_fork = 0;
             L.dec->history.clear();
             L.dec->pending = 0;
             L.dec->speculate = L.spec;
           } else {
             const bool kept_spec = L.spec && m.last_resumed_spec();
+            // Siblings split a single logical prefill. A newly finished
+            // independent prompt instead starts a fresh continuation.
+            if (m.pos != L.planned_fork) L.prefill_origin = m.pos;
+            L.planned_fork = 0;
             L.reused = m.pos;
             L.prompt_off = m.pos;
             L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + m.pos);
@@ -1108,7 +1113,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     }
     // Allow a bounded decode burst between long prefill slices. Never delay
     // a short continuation, an exact mount, or a prefill with no ready peers.
-    const size_t consumed = pf_lane ? pf_lane->prompt_off - pf_lane->reused : 0;
+    const size_t consumed = pf_lane ? pf_lane->prompt_off - pf_lane->prefill_origin : 0;
     const size_t target = decoding_count ? pf_slice : PFM;
     const size_t pf_limit = prefill_slice(pf_rem, target, pf_tail, PFM, consumed);
     if (pf_lane && did_work && decoding_count && pf_rem != SIZE_MAX &&
@@ -1131,19 +1136,26 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       size_t shared_boundary = 0;
       if (coalesce_on) {
         shared_boundary = coalesce.stop_at({L.lane, L.generation});
-      } else if (checkpoints && L.q->imgs.empty()) {
+      } else if (checkpoints && L.q->imgs.empty() && (branch_cache || !L.dec->speculate)) {
+        // A speculative slice without independent finalization already
+        // consumed the next label. It cannot provide a fork to any sibling.
         const uint32_t li = uint32_t(&L - lanes.data());
         for (uint32_t oi = 0; oi < nlanes; ++oi) {
           auto& other = lanes[oi];
           if (oi == li || !other.occupied || !other.prefilling || L.adapter != other.adapter || !other.q->imgs.empty() ||
-              other.prompt_off >= L.q->ids.size()) continue;
-          const size_t k = shared_boundary_cache.get(li, oi, L.q, other.q, boundary_logits);
+              other.prompt_off >= L.q->ids.size() || other.prefill_origin != L.prefill_origin) continue;
+          const size_t common = shared_boundary_cache.get(li, oi, L.q, other.q, boundary_logits);
+          const size_t k = common == L.q->ids.size() ? common :
+              prefill_fork(common, std::min(L.q->ids.size(), other.q->ids.size()),
+                           L.prefill_origin, L.prompt_off, PFM);
           if (k >= 128 && k > L.prompt_off) {
             if (!shared_boundary || k < shared_boundary) shared_boundary = k;
             // Work toward this sibling's own fork counts as progress. Aging
             // it here would split a long common prefix into duplicate prefills.
-            if (branch_cache && other.prompt_off == other.reused && k > other.prompt_off)
-              other.skipped = 0;
+            if (other.prompt_off == other.reused && k > other.prompt_off) {
+              if (k < L.q->ids.size()) other.planned_fork = k;
+              if (branch_cache) other.skipped = 0;
+            }
           }
         }
       }

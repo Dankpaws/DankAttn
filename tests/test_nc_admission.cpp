@@ -44,6 +44,28 @@ int main() {
   assert(prefill_slice(258, 256, MAXM + 1, 2048, 1792) == 256);
   assert(prefill_slice(3586, 4096, 0, 4096, 512) == 3584);
   assert(prefill_slice(0, 256, 0, 4096, 0) == 0);
+  assert(prefill_fork(2048, 2050, 0, 0, 4096) == 2032);
+  assert(prefill_fork(2048, 2050, 0, 0, 2048) == 2048);
+  assert(prefill_fork(4095, 4098, 0, 0, 4096) == 4078);
+  assert(prefill_fork(4097, 4098, 0, 0, 4096) == 4096);
+  assert(prefill_fork(8194, 8195, 2049, 6145, 4096) == 8177);
+  assert(prefill_fork(8194, 8195, 2049, 6145, 2048) == 8193);
+  assert(prefill_fork(2048, 2050, 0, 2030, 4096) == 0);
+  assert(prefill_fork(2048, 2048, 0, 0, 4096) == 0);
+  for (size_t tile : {2048u, 2064u, 3072u, 4096u, 8192u}) {
+    constexpr size_t warm = 257;
+    for (size_t common = warm + 128; common < warm + 3 * tile; ++common)
+      for (size_t tail : {1u, 2u, 16u, 17u, 18u, 19u, 128u, 8194u}) {
+        const size_t end = common + tail;
+        const size_t cut = prefill_fork(common, end, warm, warm, tile);
+        assert(cut > warm && cut <= common && common - cut < 2 * (MAXM + 2));
+        const size_t offset = (cut - warm) % tile;
+        if (offset) {
+          assert(offset >= MAXM + 2);
+          assert(std::min(end - cut, tile - offset) >= MAXM + 2);
+        }
+      }
+  }
   for (size_t maximum : {2048u, 2064u, 4096u, 8192u})
     for (size_t width : {64u, 65u, 127u, 240u, 255u, 256u, 257u, 1024u, 2048u, 4096u}) {
       if (width > maximum) continue;

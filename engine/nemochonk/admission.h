@@ -106,6 +106,20 @@ inline constexpr size_t prefill_slice(size_t remaining, size_t target, size_t ta
   return target;
 }
 
+// A fork inside a wide tile must leave a wide launch on both sides.
+// Preserve full-tile cuts, including before a genuine verifier-sized tail.
+// If the fork is too close to the start of a tile, share up to its start.
+inline constexpr size_t prefill_fork(size_t common, size_t shorter, size_t origin,
+                                     size_t offset, size_t maximum) {
+  if (origin > offset || common <= offset || common >= shorter) return 0;
+  const size_t base = common - (common - origin) % maximum;
+  const size_t end = base + std::min(shorter - base, maximum);
+  constexpr size_t wide = MAXM + 2; // May need one separate final row.
+  const size_t cut = end - base >= 2 * wide && common - base >= wide
+                       ? std::min(common, end - wide) : base;
+  return cut > offset && cut - offset >= wide ? cut : 0;
+}
+
 // Hardware limits affect only automatic serving. A primary that already
 // exceeds the reported allowance keeps the old warning and single-slot path.
 inline uint32_t automatic_lanes(uint64_t budget, uint64_t base, uint64_t per_lane) {

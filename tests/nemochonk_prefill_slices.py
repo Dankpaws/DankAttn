@@ -14,7 +14,10 @@ def check(pack):
         prompt = [1] + [1000 + (j * 131 + 17 * i) % 40000 for j in range(length - 1)]
         cases.append((0, prompt, count, ()))
 
-    def run(spec, active, width=None):
+    common = cases[1][1][:1024]
+    branches = [(0, common + [label, 42], 6, ()) for label in (1234, 5678)]
+
+    def run(spec, active, width=None, *, fork=False, cache=False):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("DANKATTN_", "_DANKATTN_", "NEMOCHONK_"))}
         env.update(DANKATTN_CAP="16384", DANKATTN_NC_LANES="4", DANKATTN_NC_RESUME="0",
@@ -22,8 +25,13 @@ def check(pack):
                    DANKATTN_NC_ADMIT_MAX=str(active))
         if width is not None:
             env["DANKATTN_NC_PF_SLICE"] = str(width)
-        scores, reused = run_scored(pack, env, cases, spec=spec)
-        assert reused == [0] * len(cases)
+        if fork:
+            env.update(DANKATTN_NC_RESUME="1", DANKATTN_NC_BRANCH_CACHE=str(int(cache)))
+        scores, reused = run_scored(pack, env, branches if fork else cases, spec=spec)
+        if fork and active > 1 and (cache or not spec):
+            assert sorted(reused) == [0, 1008], reused
+        else:
+            assert not any(reused), reused
         return scores
 
     for spec in (False, True):
@@ -32,6 +40,9 @@ def check(pack):
             batch = run(spec, 4, width)
             for case, reference, result in zip(cases, serial, batch, strict=True):
                 assert result == reference, (spec, width, len(case[1]), result[0], reference[0])
+        separate = run(spec, 1, fork=True)
+        for cache in (False, True):
+            assert separate == run(spec, 4, fork=True, cache=cache), (spec, cache)
     print("prefill slices PASS (tokens and top-3 logprobs, AR and speculative)")
 
 
