@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -130,6 +131,7 @@ struct PageHeader {
   uint64_t stored_bytes = 0;
   uint64_t payload_hash = 0;
   uint64_t pack_fp = 0;
+  Hash128 id{};
 };
 
 struct CkptHeader {
@@ -148,6 +150,30 @@ struct CkptHeader {
   uint64_t tail_kv_bytes = 0;
   uint64_t stored_body_bytes = 0;
   uint64_t payload_hash = 0;
+  uint64_t index_hash = 0;
+
+  uint64_t checksum(Hash128 id, const std::vector<Hash128>& pages) const {
+    // The checkpoint ID already covers the token sequence. Bind the page
+    // references, flags, lengths and body digest to it as well.
+    uint64_t h = fnv1a_64(this, offsetof(CkptHeader, index_hash));
+    h = fnv1a_64(&id, sizeof(id), h);
+    return fnv1a_64(pages.data(), pages.size() * sizeof(Hash128), h);
+  }
+
+  bool valid_layout(uint64_t fp, uint64_t file_bytes) const {
+    if (magic != CKPT_MAGIC || version != FORMAT_VER || pack_fp != fp || page_size != PAGE_TOKENS ||
+        (flags & ~15u) || !n_tokens || n_tokens > (1u << 20) || pending > n_tokens || pending > 16) return false;
+    const bool draft = (flags & 5u) == 5u;
+    if (draft && (!pending || mtp_pos != n_tokens - pending)) return false;
+    if (n_imm_pages != (draft ? mtp_pos : n_tokens) / PAGE_TOKENS ||
+        tail_tokens != n_tokens - n_imm_pages * PAGE_TOKENS ||
+        tail_kv_bytes != tail_raw_bytes(tail_tokens, flags & 4u)) return false;
+    const uint64_t header = sizeof(*this) + n_tokens * sizeof(uint32_t) + n_imm_pages * sizeof(Hash128);
+    if (header > file_bytes || stored_body_bytes != file_bytes - header ||
+        gdp_bytes > UINT64_MAX - tail_kv_bytes) return false;
+    const uint64_t raw = gdp_bytes + tail_kv_bytes;
+    return flags & 8u ? stored_body_bytes && stored_body_bytes < raw : stored_body_bytes == raw;
+  }
 };
 
 struct LayerPlanes {
@@ -381,7 +407,8 @@ struct DiskCkptMeta {
   bool speculative = false;
   bool has_logits = false;
   bool has_mtp = false;
-  uint64_t last_used = 0;
+  mutable uint64_t last_used = 0;
+  mutable bool invalid = false;
   uint64_t file_bytes = 0;
 };
 
@@ -417,7 +444,9 @@ public:
             uint32_t min_toks = 1024, bool lz4 = true) {
     if (dir.empty()) return false;
     namespace fs = std::filesystem;
-    root = fs::path(dir);
+    // Quota collection operates on one pack's files. A different pack or
+    // format in the same cache directory must not lose its backing pages.
+    root = fs::path(dir) / ("v" + std::to_string(FORMAT_VER) + "-" + std::to_string(fingerprint));
     pages_dir = root / "pages";
     ckpts_dir = root / "ckpts";
     tmp_dir = root / "tmp";
@@ -427,7 +456,9 @@ public:
     use_lz4 = lz4;
     std::error_code ec;
     fs::create_directories(pages_dir, ec);
+    if (ec) return false;
     fs::create_directories(ckpts_dir, ec);
+    if (ec) return false;
     fs::create_directories(tmp_dir, ec);
     if (ec) return false;
     // Clean any interrupted staging files.
@@ -444,11 +475,21 @@ public:
     return ckpts_dir / (h.hex() + ".ncc");
   }
 
+  void touch(const DiskCkptMeta& c) {
+    if (c.last_used == clock) return;
+    c.last_used = ++clock;
+    // Persist just the recency order, without rewriting a checkpoint.
+    std::error_code ec;
+    std::filesystem::last_write_time(c.path, std::filesystem::file_time_type::clock::now(), ec);
+  }
+
   void scan_disk() {
     namespace fs = std::filesystem;
     ckpts.clear();
     page_sizes.clear();
     total_bytes = 0;
+    clock = 0;
+    std::vector<std::pair<fs::file_time_type, size_t>> recency;
     std::error_code ec;
 
     for (auto& e : fs::directory_iterator(pages_dir, ec)) {
@@ -456,7 +497,7 @@ public:
       Hash128 h{};
       if (!parse_hex128(e.path().stem().string(), h)) continue;
       uint64_t sz = e.file_size(ec);
-      if (!ec) {
+      if (!ec && sz > sizeof(PageHeader) && sz <= sizeof(PageHeader) + page_raw_bytes(true)) {
         page_sizes[h] = sz;
         total_bytes += sz;
       }
@@ -470,8 +511,8 @@ public:
       if (!in) continue;
       CkptHeader hdr{};
       if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
-      if (hdr.magic != CKPT_MAGIC || hdr.version != FORMAT_VER || hdr.pack_fp != pack_fp) continue;
-      if (!hdr.n_tokens || hdr.n_tokens > (1u << 20) || hdr.page_size != PAGE_TOKENS) continue;
+      const uint64_t bytes = e.file_size(ec);
+      if (ec || !hdr.valid_layout(pack_fp, bytes)) continue;
       DiskCkptMeta m;
       m.id = id;
       m.path = e.path();
@@ -483,22 +524,27 @@ public:
       m.speculative = (hdr.flags & 1u) != 0;
       m.has_logits = (hdr.flags & 2u) != 0;
       m.has_mtp = (hdr.flags & 4u) != 0;
-      m.file_bytes = e.file_size(ec);
-      m.last_used = ++clock;
+      m.file_bytes = bytes;
       m.ids.resize(hdr.n_tokens);
       m.page_hashes.resize(hdr.n_imm_pages);
       if (!in.read(reinterpret_cast<char*>(m.ids.data()), size_t(hdr.n_tokens) * sizeof(uint32_t))) continue;
       if (hdr.n_imm_pages &&
           !in.read(reinterpret_cast<char*>(m.page_hashes.data()), size_t(hdr.n_imm_pages) * sizeof(Hash128)))
         continue;
+      if (hdr.index_hash != hdr.checksum(id, m.page_hashes) ||
+          id != checkpoint_hash(pack_fp, m.ids.data(), m.ids.size(), m.mtp_pos, m.pending, m.speculative,
+                                m.has_logits, m.adapter, m.has_mtp)) continue;
       bool all_pages_present = true;
       for (const auto& ph : m.page_hashes) {
         if (!page_sizes.count(ph)) { all_pages_present = false; break; }
       }
       if (!all_pages_present) continue;
+      recency.emplace_back(e.last_write_time(ec), ckpts.size());
       total_bytes += m.file_bytes;
       ckpts.push_back(std::move(m));
     }
+    std::sort(recency.begin(), recency.end());
+    for (const auto& entry : recency) ckpts[entry.second].last_used = ++clock;
   }
 
   // Find longest disk checkpoint compatible with ids[0..len) and speculative flag.
@@ -508,7 +554,7 @@ public:
     const DiskCkptMeta* best = nullptr;
     for (const auto& c : ckpts) {
       const size_t n = c.ids.size();
-      if (!n || n > len) continue;
+      if (c.invalid || !n || n > len) continue;
       if (n == len && !c.has_logits) continue;
       if (c.has_mtp != has_mtp || c.adapter != adapter) continue;
       if (c.speculative && has_mtp && c.mtp_pos + c.pending != n) continue;
@@ -529,19 +575,25 @@ public:
                        bool speculative, bool has_logits,
                        bool force = false, uint32_t adapter = 0) {
     if (!enabled || !n_tokens || (!force && n_tokens < min_tokens) || n_tokens > (1u << 20) ||
-        n_pages < (n_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS || pending > n_tokens ||
+        n_pages < (n_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS || pending > n_tokens || pending > 16 ||
         (speculative && kv.has_mtp && (!pending || mtp_pos != n_tokens - pending))) return false;
     const auto t0 = std::chrono::steady_clock::now();
 
     const Hash128 cid = checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending, speculative, has_logits,
                                        adapter, kv.has_mtp);
-    // Dirty-tracked zero-wear skip: already durable on disk!
+    // A failed load leaves a tombstone until the next successful save. Do
+    // not invalidate pointers into ckpts while a reader is using a match.
+    DiskCkptMeta* replacing = nullptr;
+    std::error_code ec;
     for (auto& c : ckpts) {
-      if (c.id == cid && std::filesystem::exists(c.path)) {
-        c.last_used = ++clock;
+      if (c.id != cid) continue;
+      if (!c.invalid && std::filesystem::file_size(c.path, ec) == c.file_bytes && !ec) {
+        touch(c);
         ++stats.clean_skips;
         return true;
       }
+      replacing = &c;
+      break;
     }
 
     // Immutable full pages: strictly before min(n_tokens, mtp_pos when speculative+mtp).
@@ -558,7 +610,8 @@ public:
     std::vector<uint8_t> raw_page, comp_page;
     for (uint32_t p = 0; p < n_imm_pages; ++p) {
       const Hash128& ph = page_hashes[p];
-      if (page_sizes.count(ph) && std::filesystem::exists(page_path(ph))) {
+      auto existing = page_sizes.find(ph);
+      if (existing != page_sizes.end() && std::filesystem::file_size(page_path(ph), ec) == existing->second && !ec) {
         ++stats.pages_deduped;
         continue;
       }
@@ -574,10 +627,12 @@ public:
       phdr.stored_bytes = payload_sz;
       phdr.payload_hash = fnv1a_64(raw_page.data(), raw_page.size());
       phdr.pack_fp = pack_fp;
+      phdr.id = ph;
 
       const auto dst = page_path(ph);
       if (!atomic_write_two(dst, &phdr, sizeof(phdr), payload_ptr, payload_sz)) return false;
       const uint64_t fsz = sizeof(phdr) + payload_sz;
+      if (existing != page_sizes.end()) total_bytes -= existing->second;
       page_sizes[ph] = fsz;
       total_bytes += fsz;
       stats.bytes_written += fsz;
@@ -612,6 +667,7 @@ public:
     chdr.tail_kv_bytes = tail_kv.size();
     chdr.stored_body_bytes = body_sz;
     chdr.payload_hash = fnv1a_64(raw_body.data(), raw_body.size());
+    chdr.index_hash = chdr.checksum(cid, page_hashes);
 
     const auto cdst = ckpt_path(cid);
     const auto ctmp = tmp_dir / (cid.hex() + ".ncc.tmp");
@@ -626,7 +682,6 @@ public:
       out.flush();
       if (!out) { std::error_code ec; std::filesystem::remove(ctmp, ec); return false; }
     }
-    std::error_code ec;
     std::filesystem::rename(ctmp, cdst, ec);
     if (ec) { std::filesystem::remove(ctmp, ec); return false; }
 
@@ -651,7 +706,12 @@ public:
     meta.has_mtp = kv.has_mtp;
     meta.last_used = ++clock;
     meta.file_bytes = csz;
-    ckpts.push_back(std::move(meta));
+    if (replacing) {
+      total_bytes -= replacing->file_bytes;
+      *replacing = std::move(meta);
+    } else {
+      ckpts.push_back(std::move(meta));
+    }
 
     stats.last_save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     prune_to_quota();
@@ -661,85 +721,91 @@ public:
   bool load_checkpoint(const DiskCkptMeta& meta,
                        const uint32_t* dst_pids, uint32_t n_pages,
                        const KvBuffers& kv,
-                       std::vector<uint8_t>& gdp_out) {
+                       std::vector<uint8_t>& gdp_out, size_t expected_gdp_bytes = 0) {
     if (!enabled) return false;
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t need_pages = (uint32_t(meta.ids.size()) + PAGE_TOKENS - 1u) / PAGE_TOKENS;
-    if (n_pages < need_pages || meta.n_imm_pages > n_pages) {
+    if (meta.invalid || n_pages < need_pages || meta.n_imm_pages > n_pages || meta.has_mtp != kv.has_mtp) {
       ++stats.restore_failures;
       return false;
     }
+    auto failed = [&](const Hash128* bad_page = nullptr) {
+      ++stats.restore_failures;
+      meta.invalid = true;
+      if (bad_page) {
+        // No later clean skip or deduplication may keep this page alive.
+        auto page = page_sizes.find(*bad_page);
+        if (page != page_sizes.end()) {
+          total_bytes -= page->second;
+          page_sizes.erase(page);
+        }
+        for (auto& c : ckpts) {
+          if (std::find(c.page_hashes.begin(), c.page_hashes.end(), *bad_page) != c.page_hashes.end())
+            c.invalid = true;
+        }
+      }
+      return false;
+    };
 
     // 1. Read and verify checkpoint manifest + GDP + tail KV.
     std::ifstream in(meta.path, std::ios::binary);
-    if (!in) { ++stats.restore_failures; return false; }
+    if (!in) return failed();
     CkptHeader chdr{};
     if (!in.read(reinterpret_cast<char*>(&chdr), sizeof(chdr)) ||
-        chdr.magic != CKPT_MAGIC || chdr.version != FORMAT_VER || chdr.pack_fp != pack_fp ||
+        !chdr.valid_layout(pack_fp, meta.file_bytes) ||
+        chdr.index_hash != chdr.checksum(meta.id, meta.page_hashes) ||
         chdr.n_tokens != meta.ids.size() || chdr.n_imm_pages != meta.n_imm_pages ||
-        chdr.adapter != meta.adapter || chdr.page_size != PAGE_TOKENS) {
-      ++stats.restore_failures;
-      return false;
-    }
+        chdr.adapter != meta.adapter || (expected_gdp_bytes && chdr.gdp_bytes != expected_gdp_bytes))
+      return failed();
     const size_t skip_bytes = size_t(chdr.n_tokens) * sizeof(uint32_t) + size_t(chdr.n_imm_pages) * sizeof(Hash128);
     in.seekg(std::streamoff(sizeof(chdr) + skip_bytes), std::ios::beg);
     std::vector<uint8_t> stored_body(chdr.stored_body_bytes);
-    if (!in.read(reinterpret_cast<char*>(stored_body.data()), stored_body.size())) {
-      ++stats.restore_failures;
-      return false;
-    }
+    if (!in.read(reinterpret_cast<char*>(stored_body.data()), stored_body.size())) return failed();
     stats.bytes_read += sizeof(chdr) + skip_bytes + stored_body.size();
 
     std::vector<uint8_t> raw_body;
     const bool body_lz4 = (chdr.flags & 8u) != 0;
-    if (!maybe_lz4_decompress(stored_body.data(), stored_body.size(),
-                              size_t(chdr.gdp_bytes + chdr.tail_kv_bytes), body_lz4, raw_body)) {
-      ++stats.restore_failures;
-      return false;
-    }
-    if (fnv1a_64(raw_body.data(), raw_body.size()) != chdr.payload_hash) {
-      ++stats.restore_failures;
-      return false;
-    }
+    if (!body_lz4) raw_body.swap(stored_body);
+    else if (!maybe_lz4_decompress(stored_body.data(), stored_body.size(),
+                                   size_t(chdr.gdp_bytes + chdr.tail_kv_bytes), true, raw_body)) return failed();
+    if (fnv1a_64(raw_body.data(), raw_body.size()) != chdr.payload_hash) return failed();
 
     // 2. Read and verify all immutable 256-token pages directly into destination physical pages.
     std::vector<uint8_t> stored_page, raw_page;
     for (uint32_t p = 0; p < meta.n_imm_pages; ++p) {
-      const auto ppath = page_path(meta.page_hashes[p]);
+      const auto& id = meta.page_hashes[p];
+      const auto ppath = page_path(id);
       std::ifstream pin(ppath, std::ios::binary);
-      if (!pin) { ++stats.restore_failures; return false; }
+      if (!pin) return failed(&id);
       PageHeader phdr{};
       if (!pin.read(reinterpret_cast<char*>(&phdr), sizeof(phdr)) ||
           phdr.magic != PAGE_MAGIC || phdr.version != FORMAT_VER || phdr.pack_fp != pack_fp ||
-          phdr.raw_bytes != page_raw_bytes(kv.has_mtp)) {
-        ++stats.restore_failures;
-        return false;
-      }
+          phdr.id != id || phdr.n_dsa != TRUNK_LAYERS || phdr.page_size != PAGE_TOKENS ||
+          phdr.subblock_size != SUBBLOCK_TOKENS || (phdr.flags & ~3u) ||
+          bool(phdr.flags & 1u) != kv.has_mtp || phdr.raw_bytes != page_raw_bytes(kv.has_mtp) ||
+          !phdr.stored_bytes || phdr.stored_bytes > phdr.raw_bytes) return failed(&id);
       stored_page.resize(phdr.stored_bytes);
-      if (!pin.read(reinterpret_cast<char*>(stored_page.data()), stored_page.size())) {
-        ++stats.restore_failures;
-        return false;
-      }
+      if (!pin.read(reinterpret_cast<char*>(stored_page.data()), stored_page.size())) return failed(&id);
       stats.bytes_read += sizeof(phdr) + stored_page.size();
-      const bool plz4 = (phdr.flags & 2u) != 0;
-      if (!maybe_lz4_decompress(stored_page.data(), stored_page.size(), size_t(phdr.raw_bytes), plz4, raw_page) ||
-          fnv1a_64(raw_page.data(), raw_page.size()) != phdr.payload_hash ||
-          !unpack_full_page(raw_page.data(), raw_page.size(), kv, dst_pids[p])) {
-        ++stats.restore_failures;
-        return false;
+      const auto* data = &stored_page;
+      if (phdr.flags & 2u) {
+        if (!maybe_lz4_decompress(stored_page.data(), stored_page.size(), size_t(phdr.raw_bytes), true, raw_page))
+          return failed(&id);
+        data = &raw_page;
       }
+      if (data->size() != phdr.raw_bytes || fnv1a_64(data->data(), data->size()) != phdr.payload_hash ||
+          !unpack_full_page(data->data(), data->size(), kv, dst_pids[p])) return failed(&id);
     }
 
     // 3. Unpack optional partial tail KV + GDP snapshot.
     if (chdr.tail_tokens > 0) {
       const uint32_t n_tail_pages = need_pages - meta.n_imm_pages;
       if (!unpack_tail_tokens(raw_body.data() + chdr.gdp_bytes, size_t(chdr.tail_kv_bytes),
-                              kv, dst_pids + meta.n_imm_pages, n_tail_pages, chdr.tail_tokens)) {
-        ++stats.restore_failures;
-        return false;
-      }
+                              kv, dst_pids + meta.n_imm_pages, n_tail_pages, chdr.tail_tokens)) return failed();
     }
-    gdp_out.assign(raw_body.begin(), raw_body.begin() + std::ptrdiff_t(chdr.gdp_bytes));
+    raw_body.resize(chdr.gdp_bytes);
+    gdp_out.swap(raw_body);
+    touch(meta);
     ++stats.restores;
     stats.last_restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
@@ -751,6 +817,7 @@ public:
     // Evict oldest checkpoints until under quota (keeping the newest one).
     while (total_bytes > quota_bytes && ckpts.size() > 1) {
       auto oldest = std::min_element(ckpts.begin(), ckpts.end(), [](const auto& a, const auto& b) {
+        if (a.invalid != b.invalid) return a.invalid;
         return a.last_used < b.last_used;
       });
       std::filesystem::remove(oldest->path, ec);

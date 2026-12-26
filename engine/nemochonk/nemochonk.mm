@@ -188,6 +188,14 @@ struct Model::Impl {
     }
     return b;
   }
+  // copy_prompt packs only the live state, optional pending draft input and
+  // optional final logits. Never persist or restore unused slot capacity.
+  template<class Ckpt>
+  size_t snapshot_bytes(const Ckpt& c) const {
+    return (slot.state.length + slot.conv.length) / total_gdp_banks +
+           (c.speculative && m.has_mtp ? c.pending * D * sizeof(float) : 0) +
+           (c.has_logits ? VOCAB * sizeof(float) : 0);
+  }
   RadixCkpt* restore_disk_ckpt(const nemochonk::kvstore::DiskCkptMeta& meta) {
     if (!paged_mode || !kv_store.enabled) return nullptr;
     const uint32_t n = uint32_t(meta.ids.size());
@@ -204,7 +212,7 @@ struct Model::Impl {
         if (!dst || c.last_used < dst->last_used) dst = &c;
       }
     }
-    if (!dst) return nullptr;
+    if (!dst || snapshot_bytes(meta) > dst->data.size()) return nullptr;
     std::vector<uint32_t> pids;
     pids.reserve(need_pages);
     auto rollback = [&]() {
@@ -222,7 +230,7 @@ struct Model::Impl {
     }
     m.gpu.wait_copies();
     std::vector<uint8_t> gdp_bytes;
-    if (!kv_store.load_checkpoint(meta, pids.data(), need_pages, kv_buffers_view(), gdp_bytes)) {
+    if (!kv_store.load_checkpoint(meta, pids.data(), need_pages, kv_buffers_view(), gdp_bytes, snapshot_bytes(meta))) {
       rollback();
       return nullptr;
     }
@@ -244,8 +252,7 @@ struct Model::Impl {
       if (phys_pages[pids[i]].pin > 0) phys_pages[pids[i]].pin--;
       phys_pages[pids[i]].last_used = ++page_clock;
     }
-    if (dst->data.size() < gdp_bytes.size()) dst->data.resize(gdp_bytes.size());
-    if (!gdp_bytes.empty()) std::memcpy(dst->data.data(), gdp_bytes.data(), gdp_bytes.size());
+    std::memcpy(dst->data.data(), gdp_bytes.data(), gdp_bytes.size());
     dst->ids = meta.ids;
     return dst;
   }
@@ -3080,7 +3087,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         if (impl->kv_store.enabled) {
           gpu.wait_copies();
           impl->kv_store.save_checkpoint(c.ids.data(), c.ids.size(), c.pages.data(), uint32_t(c.pages.size()),
-                                         impl->kv_buffers_view(), c.data.data(), c.data.size(),
+                                         impl->kv_buffers_view(), c.data.data(), impl->snapshot_bytes(c),
                                          c.mtp_pos, c.pending, c.speculative, c.has_logits);
         }
         return;
@@ -3152,7 +3159,7 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     if (impl->kv_store.enabled) {
       gpu.wait_copies();
       impl->kv_store.save_checkpoint(dst->ids.data(), dst->ids.size(), dst->pages.data(), uint32_t(dst->pages.size()),
-                                     impl->kv_buffers_view(), dst->data.data(), dst->data.size(),
+                                     impl->kv_buffers_view(), dst->data.data(), impl->snapshot_bytes(*dst),
                                      dst->mtp_pos, dst->pending, dst->speculative, dst->has_logits);
     }
     return;

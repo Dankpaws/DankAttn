@@ -195,15 +195,82 @@ int main() {
   {
     const auto pp = st2.page_path(m->page_hashes[0]);
     std::fstream f(pp, std::ios::binary | std::ios::in | std::ios::out);
-    f.seekg(64);
+    f.seekg(sizeof(PageHeader) + 8);
     char c = 0;
     f.read(&c, 1);
     c ^= 0x55;
-    f.seekp(64);
+    f.seekp(sizeof(PageHeader) + 8);
     f.write(&c, 1);
   }
   assert(!st2.load_checkpoint(*m, dst_pids, 3, dst.view(), gdp_out));
   assert(st2.stats.restore_failures == 1);
+  assert(!st2.match(ids.data(), ids.size(), true, true));
+
+  // Repair a bad or missing shared page without treating its manifest as a
+  // clean hit. Include a length-preserving payload error and a short read.
+  for (int damage = 0; damage != 3; ++damage) {
+    CheckpointStore store;
+    auto root = (dir / ("repair-" + std::to_string(damage))).string();
+    assert(store.init(root, 89, 1, 1, false));
+    auto save = [&] {
+      return store.save_checkpoint(ids.data(), ids.size(), src_pids, 3, src.view(), gdp.data(), gdp.size(),
+                                   526, 3, true, true);
+    };
+    assert(save());
+    const auto bytes = store.total_bytes;
+    auto first = store.match(ids.data(), ids.size(), true, true);
+    assert(first);
+    const auto file = store.page_path(first->page_hashes[1]);
+    if (!damage) fs::remove(file);
+    if (damage == 1) fs::resize_file(file, sizeof(PageHeader));
+    if (damage == 2) fs::copy_file(store.page_path(first->page_hashes[0]), file, fs::copy_options::overwrite_existing);
+    assert(!store.load_checkpoint(*first, dst_pids, 3, dst.view(), gdp_out));
+    assert(!store.match(ids.data(), ids.size(), true, true));
+    assert(save() && store.stats.clean_skips == 0 && store.total_bytes == bytes);
+    assert(store.ckpts.size() == 1);
+    store.scan_disk();
+    auto repaired = store.match(ids.data(), ids.size(), true, true);
+    assert(repaired && store.load_checkpoint(*repaired, dst_pids, 3, dst.view(), gdp_out));
+    assert(gdp_out == gdp && store.total_bytes == bytes);
+
+    // Neither a changed first token nor a modified page reference may
+    // associate an unrelated prompt with a valid body after reopening.
+    std::fstream f(repaired->path, std::ios::binary | std::ios::in | std::ios::out);
+    const auto offset = damage == 0 ? sizeof(CkptHeader) : damage == 1
+        ? sizeof(CkptHeader) + ids.size() * sizeof(uint32_t) : offsetof(CkptHeader, tail_tokens);
+    char value;
+    f.seekg(offset);
+    f.read(&value, 1);
+    value ^= 1;
+    f.seekp(offset);
+    f.write(&value, 1);
+    f.close();
+    assert(f);
+    store.scan_disk();
+    assert(store.ckpts.empty());
+  }
+
+  // A successful read renews recency before the next quota eviction.
+  {
+    CheckpointStore lru;
+    assert(lru.init((dir / "lru").string(), 32, 1, 1, false));
+    auto save = [&](uint32_t token) {
+      return lru.save_checkpoint(&token, 1, src_pids, 1, src.view(), gdp.data(), gdp.size(), 0, 1, false, true);
+    };
+    auto lookup = [&](uint32_t token) { return lru.match(&token, 1, false, true); };
+    assert(save(1) && save(2));
+    // Avoid tied write times on coarse file systems.
+    const auto now = fs::file_time_type::clock::now();
+    fs::last_write_time(lookup(1)->path, now - std::chrono::minutes(2));
+    fs::last_write_time(lookup(2)->path, now - std::chrono::minutes(1));
+    const auto hot = lookup(1);
+    assert(hot && lru.load_checkpoint(*hot, dst_pids, 1, dst.view(), gdp_out));
+    assert(lookup(1)->last_used > lookup(2)->last_used);
+    lru.scan_disk();
+    assert(lookup(1)->last_used > lookup(2)->last_used);
+    lru.quota_bytes = lru.total_bytes;
+    assert(save(3) && lookup(1) && !lookup(2) && lookup(3));
+  }
 
   fs::remove_all(dir, ec);
   std::puts("test_nc_checkpoint_store PASS");
