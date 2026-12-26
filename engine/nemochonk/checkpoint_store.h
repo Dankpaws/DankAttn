@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -98,8 +99,8 @@ inline Hash128 hash128_step(uint64_t pack_fp, Hash128 prev, const void* data, si
 
 // AR and draft-bearing pages can have the same target K/V but different
 // draft K/V. Draft row i consumes token i+1, including at a page boundary.
-inline std::vector<Hash128> chain_page_hashes(uint64_t pack_fp, const uint32_t* ids, uint32_t n_full_pages,
-                                             uint32_t adapter, bool has_mtp, bool speculative) {
+inline std::vector<Hash128> chain_page_prefixes(uint64_t pack_fp, const uint32_t* ids, uint32_t n_full_pages,
+                                               uint32_t adapter, bool has_mtp, bool speculative) {
   std::vector<Hash128> out(n_full_pages);
   const bool shifted = has_mtp && speculative;
   Hash128 cur{FORMAT_VER, adapter | (uint64_t(has_mtp) << 32) | (uint64_t(shifted) << 33)};
@@ -109,6 +110,13 @@ inline std::vector<Hash128> chain_page_hashes(uint64_t pack_fp, const uint32_t* 
     out[p] = cur;
   }
   return out;
+}
+
+// Matching IDs and shifted labels are necessary but insufficient. A short
+// continuation and a wide prefill can produce different KV for the same IDs.
+// Use the checksum of the actual uncompressed page, independent of its codec.
+inline Hash128 page_id(uint64_t pack_fp, Hash128 prefix, uint64_t payload_hash) {
+  return hash128_step(pack_fp, prefix, &payload_hash, sizeof(payload_hash), 0x53544154ull);
 }
 
 inline Hash128 checkpoint_hash(uint64_t pack_fp, const uint32_t* ids, size_t n_tokens,
@@ -410,6 +418,8 @@ struct DiskCkptMeta {
   mutable uint64_t last_used = 0;
   mutable bool invalid = false;
   uint64_t file_bytes = 0;
+  uint64_t payload_hash = 0, gdp_bytes = 0;
+  Hash128 live_source{}; // Process-local identity of an immutable Radix snapshot. Never persisted.
 };
 
 struct StoreStats {
@@ -487,6 +497,7 @@ public:
     namespace fs = std::filesystem;
     ckpts.clear();
     page_sizes.clear();
+    live_pages.clear();
     total_bytes = 0;
     clock = 0;
     std::vector<std::pair<fs::file_time_type, size_t>> recency;
@@ -525,6 +536,8 @@ public:
       m.has_logits = (hdr.flags & 2u) != 0;
       m.has_mtp = (hdr.flags & 4u) != 0;
       m.file_bytes = bytes;
+      m.payload_hash = hdr.payload_hash;
+      m.gdp_bytes = hdr.gdp_bytes;
       m.ids.resize(hdr.n_tokens);
       m.page_hashes.resize(hdr.n_imm_pages);
       if (!in.read(reinterpret_cast<char*>(m.ids.data()), size_t(hdr.n_tokens) * sizeof(uint32_t))) continue;
@@ -567,34 +580,74 @@ public:
     return best;
   }
 
+  // Called only after a successful load. The checked page IDs are already
+  // known for these new allocations, even though the copy changed their PIDs.
+  void remember_restored(const DiskCkptMeta& meta, std::span<const uint32_t> pids,
+                         std::span<const uint64_t> generations) {
+    if (meta.invalid || (meta.has_mtp && !meta.speculative) ||
+        meta.n_imm_pages > pids.size() || meta.n_imm_pages > generations.size()) return;
+    const auto prefixes = chain_page_prefixes(pack_fp, meta.ids.data(), meta.n_imm_pages,
+                                              meta.adapter, meta.has_mtp, meta.speculative);
+    for (uint32_t p = 0; p < meta.n_imm_pages; ++p)
+      if (generations[p]) live_pages[pids[p]] = {generations[p], prefixes[p], meta.page_hashes[p]};
+  }
+
+  // Optional in-process hints from the Radix pool. A nonzero generation
+  // identifies a physical allocation until it is recycled. A nonzero snapshot
+  // ID identifies one immutable GDP + tail capture. Neither is a disk key.
   bool save_checkpoint(const uint32_t* ids, size_t n_tokens,
                        const uint32_t* phys_pids, uint32_t n_pages,
                        const KvBuffers& kv,
                        const void* gdp_data, size_t gdp_bytes,
                        uint32_t mtp_pos, uint32_t pending,
                        bool speculative, bool has_logits,
-                       bool force = false, uint32_t adapter = 0) {
+                       bool force = false, uint32_t adapter = 0,
+                       std::span<const uint64_t> page_gens = {}, uint64_t snapshot_id = 0) {
     if (!enabled || !n_tokens || (!force && n_tokens < min_tokens) || n_tokens > (1u << 20) ||
         n_pages < (n_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS || pending > n_tokens || pending > 16 ||
+        (!page_gens.empty() && page_gens.size() < n_pages) ||
         (speculative && kv.has_mtp && (!pending || mtp_pos != n_tokens - pending))) return false;
     const auto t0 = std::chrono::steady_clock::now();
 
-    const Hash128 cid = checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending, speculative, has_logits,
-                                       adapter, kv.has_mtp);
+    Hash128 source{};
+    if (snapshot_id && !page_gens.empty() &&
+        std::all_of(page_gens.begin(), page_gens.end(), [](uint64_t g) { return g != 0; })) {
+      const uint64_t layout = fnv1a_64(phys_pids, n_pages * sizeof(uint32_t));
+      source = {snapshot_id, fnv1a_64(page_gens.data(), n_pages * sizeof(uint64_t), layout)};
+    }
     // A failed load leaves a tombstone until the next successful save. Do
     // not invalidate pointers into ckpts while a reader is using a match.
     DiskCkptMeta* replacing = nullptr;
     std::error_code ec;
-    for (auto& c : ckpts) {
-      if (c.id != cid) continue;
-      if (!c.invalid && std::filesystem::file_size(c.path, ec) == c.file_bytes && !ec) {
-        touch(c);
-        ++stats.clean_skips;
-        return true;
+    // The live snapshot can be compared directly. Only hash the prompt
+    // when looking for an equivalent capture from a different allocation.
+    if (source.h0) {
+      for (auto& c : ckpts) {
+        if (c.live_source == source && c.adapter == adapter && c.has_mtp == kv.has_mtp &&
+            c.mtp_pos == mtp_pos && c.pending == pending && c.speculative == speculative &&
+            c.has_logits == has_logits && c.ids.size() == n_tokens && std::equal(c.ids.begin(), c.ids.end(), ids)) {
+          replacing = &c;
+          break;
+        }
       }
-      replacing = &c;
-      break;
     }
+    const auto cid = replacing ? replacing->id : checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending,
+                                                                speculative, has_logits, adapter, kv.has_mtp);
+    if (!replacing) {
+      for (auto& c : ckpts)
+        if (c.id == cid) { replacing = &c; break; }
+    }
+    const bool valid = replacing && !replacing->invalid && replacing->gdp_bytes == gdp_bytes &&
+        std::filesystem::file_size(replacing->path, ec) == replacing->file_bytes && !ec;
+    auto clean_skip = [&] {
+      replacing->live_source = source;
+      touch(*replacing);
+      ++stats.clean_skips;
+      return true;
+    };
+    // An unchanged live snapshot needs no page scan. A failed restore
+    // invalidates every manifest sharing the bad page, including this one.
+    if (valid && source.h0 && replacing->live_source == source) return clean_skip();
 
     // Immutable full pages: strictly before min(n_tokens, mtp_pos when speculative+mtp).
     const uint32_t imm_limit = (speculative && kv.has_mtp) ? std::min<uint32_t>(uint32_t(n_tokens), mtp_pos)
@@ -604,18 +657,37 @@ public:
     if (n_imm_pages > n_pages) return false;
     const uint32_t n_tail_pages = n_pages - n_imm_pages;
 
-    auto page_hashes = chain_page_hashes(pack_fp, ids, n_imm_pages, adapter, kv.has_mtp, speculative);
+    auto page_hashes = chain_page_prefixes(pack_fp, ids, n_imm_pages, adapter, kv.has_mtp, speculative);
 
-    // 1. Persist any missing immutable 256-token pages (deduped across all branches/sessions).
+    // Reuse a live digest only for a complete immutable page with the same
+    // scoped prefix, including adapter, draft mode and successor. An AR
+    // borrower may still share its last draft row with a speculative writer.
+    const bool memoize = !page_gens.empty() && (!kv.has_mtp || speculative);
+    auto page_present = [&](Hash128 h) {
+      auto it = page_sizes.find(h);
+      return it != page_sizes.end() && std::filesystem::file_size(page_path(h), ec) == it->second && !ec;
+    };
+    uint32_t deduped = 0;
     std::vector<uint8_t> raw_page, comp_page;
     for (uint32_t p = 0; p < n_imm_pages; ++p) {
-      const Hash128& ph = page_hashes[p];
-      auto existing = page_sizes.find(ph);
-      if (existing != page_sizes.end() && std::filesystem::file_size(page_path(ph), ec) == existing->second && !ec) {
-        ++stats.pages_deduped;
+      const uint32_t pid = phys_pids[p];
+      const Hash128 prefix = page_hashes[p];
+      auto& ph = page_hashes[p];
+      LivePage* live = memoize && page_gens[p] ? &live_pages[pid] : nullptr;
+      if (live && live->generation == page_gens[p] && live->prefix == prefix &&
+          page_present(live->id)) {
+        ph = live->id;
+        ++deduped;
         continue;
       }
-      pack_full_page(kv, phys_pids[p], raw_page);
+      pack_full_page(kv, pid, raw_page);
+      const auto digest = fnv1a_64(raw_page.data(), raw_page.size());
+      ph = page_id(pack_fp, prefix, digest);
+      if (live) *live = {page_gens[p], prefix, ph};
+      if (page_present(ph)) {
+        ++deduped;
+        continue;
+      }
       bool used_lz4 = false;
       const bool compressed = maybe_lz4_compress(raw_page.data(), raw_page.size(), use_lz4, comp_page, used_lz4);
       const uint8_t* payload_ptr = compressed ? comp_page.data() : raw_page.data();
@@ -625,14 +697,14 @@ public:
       phdr.flags = (kv.has_mtp ? 1u : 0u) | (used_lz4 ? 2u : 0u);
       phdr.raw_bytes = raw_page.size();
       phdr.stored_bytes = payload_sz;
-      phdr.payload_hash = fnv1a_64(raw_page.data(), raw_page.size());
+      phdr.payload_hash = digest;
       phdr.pack_fp = pack_fp;
       phdr.id = ph;
 
       const auto dst = page_path(ph);
       if (!atomic_write_two(dst, &phdr, sizeof(phdr), payload_ptr, payload_sz)) return false;
       const uint64_t fsz = sizeof(phdr) + payload_sz;
-      if (existing != page_sizes.end()) total_bytes -= existing->second;
+      if (auto existing = page_sizes.find(ph); existing != page_sizes.end()) total_bytes -= existing->second;
       page_sizes[ph] = fsz;
       total_bytes += fsz;
       stats.bytes_written += fsz;
@@ -647,6 +719,11 @@ public:
     std::vector<uint8_t> raw_body(gdp_bytes + tail_kv.size());
     if (gdp_bytes) std::memcpy(raw_body.data(), gdp_data, gdp_bytes);
     if (!tail_kv.empty()) std::memcpy(raw_body.data() + gdp_bytes, tail_kv.data(), tail_kv.size());
+
+    const auto body_hash = fnv1a_64(raw_body.data(), raw_body.size());
+    if (valid && deduped == n_imm_pages && replacing->page_hashes == page_hashes &&
+        replacing->payload_hash == body_hash)
+      return clean_skip();
 
     std::vector<uint8_t> comp_body;
     bool body_lz4 = false;
@@ -666,7 +743,7 @@ public:
     chdr.gdp_bytes = gdp_bytes;
     chdr.tail_kv_bytes = tail_kv.size();
     chdr.stored_body_bytes = body_sz;
-    chdr.payload_hash = fnv1a_64(raw_body.data(), raw_body.size());
+    chdr.payload_hash = body_hash;
     chdr.index_hash = chdr.checksum(cid, page_hashes);
 
     const auto cdst = ckpt_path(cid);
@@ -690,6 +767,7 @@ public:
     total_bytes += csz;
     stats.bytes_written += csz;
     ++stats.saves;
+    stats.pages_deduped += deduped;
 
     DiskCkptMeta meta;
     meta.id = cid;
@@ -706,9 +784,14 @@ public:
     meta.has_mtp = kv.has_mtp;
     meta.last_used = ++clock;
     meta.file_bytes = csz;
+    meta.gdp_bytes = gdp_bytes;
+    meta.payload_hash = body_hash;
+    meta.live_source = source;
     if (replacing) {
+      const bool changed_pages = replacing->page_hashes != meta.page_hashes;
       total_bytes -= replacing->file_bytes;
       *replacing = std::move(meta);
+      if (changed_pages) gc_unreferenced_pages();
     } else {
       ckpts.push_back(std::move(meta));
     }
@@ -771,6 +854,8 @@ public:
     if (fnv1a_64(raw_body.data(), raw_body.size()) != chdr.payload_hash) return failed();
 
     // 2. Read and verify all immutable 256-token pages directly into destination physical pages.
+    const auto prefixes = chain_page_prefixes(pack_fp, meta.ids.data(), meta.n_imm_pages,
+                                              meta.adapter, meta.has_mtp, meta.speculative);
     std::vector<uint8_t> stored_page, raw_page;
     for (uint32_t p = 0; p < meta.n_imm_pages; ++p) {
       const auto& id = meta.page_hashes[p];
@@ -780,7 +865,8 @@ public:
       PageHeader phdr{};
       if (!pin.read(reinterpret_cast<char*>(&phdr), sizeof(phdr)) ||
           phdr.magic != PAGE_MAGIC || phdr.version != FORMAT_VER || phdr.pack_fp != pack_fp ||
-          phdr.id != id || phdr.n_dsa != TRUNK_LAYERS || phdr.page_size != PAGE_TOKENS ||
+          phdr.id != id || page_id(pack_fp, prefixes[p], phdr.payload_hash) != id ||
+          phdr.n_dsa != TRUNK_LAYERS || phdr.page_size != PAGE_TOKENS ||
           phdr.subblock_size != SUBBLOCK_TOKENS || (phdr.flags & ~3u) ||
           bool(phdr.flags & 1u) != kv.has_mtp || phdr.raw_bytes != page_raw_bytes(kv.has_mtp) ||
           !phdr.stored_bytes || phdr.stored_bytes > phdr.raw_bytes) return failed(&id);
@@ -861,6 +947,12 @@ public:
   }
 
 private:
+  struct LivePage {
+    uint64_t generation = 0;
+    Hash128 prefix{}, id{};
+  };
+  std::unordered_map<uint32_t, LivePage> live_pages;
+
   bool atomic_write_two(const std::filesystem::path& dst, const void* a, size_t alen,
                         const void* b, size_t blen) const {
     const auto tmp = tmp_dir / (dst.filename().string() + ".tmp");

@@ -255,6 +255,7 @@ struct Model::Impl {
       if (phys_pages[pids[i]].pin > 0) phys_pages[pids[i]].pin--;
       phys_pages[pids[i]].last_used = ++page_clock;
     }
+    kv_store.remember_restored(meta, dst->pages, dst->page_gens);
     std::memcpy(dst->data.data(), gdp_bytes.data(), gdp_bytes.size());
     dst->ids = meta.ids;
     return dst;
@@ -3154,7 +3155,8 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
           gpu.wait_copies();
           impl->kv_store.save_checkpoint(c.ids.data(), c.ids.size(), c.pages.data(), uint32_t(c.pages.size()),
                                          impl->kv_buffers_view(), c.data.data(), impl->snapshot_bytes(c),
-                                         c.mtp_pos, c.pending, c.speculative, c.has_logits, false, c.adapter);
+                                         c.mtp_pos, c.pending, c.speculative, c.has_logits, false, c.adapter,
+                                         c.page_gens, c.ckpt_id);
         }
         return;
       }
@@ -3227,7 +3229,8 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
       gpu.wait_copies();
       impl->kv_store.save_checkpoint(dst->ids.data(), dst->ids.size(), dst->pages.data(), uint32_t(dst->pages.size()),
                                      impl->kv_buffers_view(), dst->data.data(), impl->snapshot_bytes(*dst),
-                                     dst->mtp_pos, dst->pending, dst->speculative, dst->has_logits, false, dst->adapter);
+                                     dst->mtp_pos, dst->pending, dst->speculative, dst->has_logits, false, dst->adapter,
+                                     dst->page_gens, dst->ckpt_id);
     }
     return;
   }
