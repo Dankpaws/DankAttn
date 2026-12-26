@@ -305,6 +305,12 @@ static bool finite_winner(const float* logits, uint32_t winner) {
   return winner < VOCAB && std::isfinite(logits[winner]);
 }
 
+// A coalesced MTP follower needs the last hidden row with its shifted label
+// still pending, even when explicit lanes leave the branch cache disabled.
+constexpr bool finalize_prefill_slice(bool branch_cache, bool coalesce, bool speculative, bool late, bool fork) {
+  return (branch_cache && (late || fork)) || (coalesce && speculative && fork);
+}
+
 static size_t shared_prompt_boundary(const auto& ids, const auto& peer, bool boundary_logits) {
   const size_t lim = std::min(ids.size(), peer.size());
   size_t k = 0;

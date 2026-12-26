@@ -1157,8 +1157,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       const size_t total = L.q->ids.size();
       const bool late = !shared_boundary && total - L.reused >= late_min &&
                         end < total && total - end <= slice;
-      const bool publish = branch_cache && L.q->imgs.empty() &&
-                           (late || (end == shared_boundary && end < total));
+      const bool fork = end == shared_boundary && end < total;
+      const bool publish = L.q->imgs.empty() &&
+                           finalize_prefill_slice(branch_cache, coalesce_on, L.dec->speculate, late, fork);
       // Late fork boundaries are only mounted as prefixes; skip their logits.
       const bool save_logits = boundary_logits && !late;
       m.set_active_lane(L.lane);

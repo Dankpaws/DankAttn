@@ -1068,6 +1068,37 @@ static void test_prefill_mtp() {
   assert(cancel && m.forwards==1 && m.pos==PFM && m.mtp_pos==PFM && !dec.pending);
 }
 
+static void test_coalesced_mtp_fork() {
+  // The CPU model disables tail folding, so reaching the fork takes two
+  // slices. The last one cannot consume the leader's private next label.
+  Model m;
+  m.prompts.resize(1);
+  Tokens ids(PFM + 2, 42);
+  ids[PFM] = 57;
+  Decoder leader(m, true);
+  constexpr bool branch_cache = false, coalesce = true, late = false, fork = true;
+  static_assert(!finalize_prefill_slice(branch_cache, coalesce, false, late, fork)); // AR
+  static_assert(!finalize_prefill_slice(branch_cache, false, true, late, fork)); // coalescing off
+  static_assert(!finalize_prefill_slice(branch_cache, coalesce, true, late, false)); // between forks
+  while (m.pos < PFM) {
+    const size_t slice = PFM - m.pos;
+    auto suffix = Rows(ids).subspan(m.pos);
+    if (finalize_prefill_slice(branch_cache, coalesce, leader.speculate, late, fork))
+      suffix = suffix.first(slice);
+    auto r = leader.feed_slice(suffix, slice, nullptr, false);
+    assert(r.consumed);
+  }
+  assert(m.mtp_pos == PFM-1 && leader.pending == 1);
+  m.save_prompt(leader.history, leader.pending, true, false);
+  for (uint32_t label : {57u, 83u}) {
+    ids[PFM] = label;
+    Decoder follower(m, true, false, ids);
+    assert(m.pos == PFM && follower.pending == 1);
+    follower.feed(Rows(ids).subspan(m.pos));
+    assert(m.shifted.size() == PFM && m.shifted.back() == label);
+  }
+}
+
 static void test_round_flush() {
   using namespace dankattn;
   // Inspect the underlying file offset without flushing stdio between samples.
@@ -1267,6 +1298,7 @@ int main() {
   nemochonk::test_lane_policy();
   nemochonk::test_policy();
   nemochonk::test_prefill_mtp();
+  nemochonk::test_coalesced_mtp_fork();
   nemochonk::test_round_flush();
   nemochonk::test_serve_greedy();
   nemochonk::test_controls();
