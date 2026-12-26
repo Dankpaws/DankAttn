@@ -36,6 +36,20 @@ admission late. Stream cleanup also runs if sending the HTTP headers fails befor
 first body chunk. The router interrupts abandoned backend I/O and keeps the model
 in use until the worker or stream reader finishes cleanup.
 
+## Request limits
+
+The router and model servers accept up to 256 nested JSON containers. Each
+object or array on a path counts once, including the outer request object.
+Sibling fields and brackets inside strings do not add depth. Deeper requests
+return HTTP 400 before generation. The separate body size limit defaults to
+128 MiB. Set it with `--max-body-mb` or `DANKATTN_MAX_BODY_MB`. Exceeding
+the size limit returns HTTP 413.
+
+Request strings and property names must be encodable as UTF-8. A valid
+escaped UTF-16 pair represents one character. An unpaired surrogate returns
+HTTP 400. Chat message content may be a string, a list of parts or null.
+Each part with `"type": "text"` must have a string `text` field.
+
 ## Endpoints
 
 | Method & Path | Availability | Purpose |
@@ -90,6 +104,9 @@ of fractional and exponent values while supporting float sampling options. Schem
 checks use `Decimal` for those values and for decimals parsed from generated JSON.
 This preserves distinctions that binary floats can lose in bounds, `enum` and
 `multipleOf`. Nonstandard constants such as `NaN` and `Infinity` are rejected.
+Integer options that accept decimal notation, including the chat completion
+`seed`, use the original digits. For example, `9007199254740993.0` and
+`9007199254740993` select the same seed. An actual fraction is rejected.
 
 Set `response_format.json_schema.strict=true` to require a match. After the initial
 role announcement, SSE holds each choice until it can send the validated message
@@ -263,6 +280,18 @@ separate state. The engine shares equal prefixes and returns distinct choices.
 Look up sample i with `choices[seed_to_choice[i]]`. The ratio between
 `minds_stats.independent_evals` (the sum of sampled sequence lengths) and
 `shared_evals` counts token evaluations. Measure wall time separately.
+
+For a Minds completion with `response_format`, inspect `schema.valid` on
+each distinct choice. Minds keeps the seed mapping even when an output
+fails validation. It checks the same local Draft 2020-12 references and
+decimal values as Chat Completions. The schema check in `/v1/native/verify`
+uses these rules too. JSON voting keeps distinct decimal answers separate.
+
+Portfolio constraints for `constrained_search` accept finite fractional
+costs, values and lower bounds. The budget remains a nonnegative integer.
+The solver compares and ranks in common integer units before converting
+fractional totals for display. Use values and totals within floating-point
+range when supplying fractional inputs.
 
 Use `POST /v1/minds/solve` for weighted voting, adaptive stopping or constrained
 search. Chat accepts a nested `"minds":{"strategy":"adaptive","n":16}` option

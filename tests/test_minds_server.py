@@ -192,6 +192,37 @@ class Grammar(unittest.TestCase):
         self.assertIs(a[3], b[3])
         self.assertEqual(driver.decide([(5, 3, 3, 34)])[0][1], 2)
 
+    def test_number_can_stop_or_extend_after_a_complete_digit(self):
+        driver = MindsGrammarDriver(JsonSchemaDFA({"type": "number"}), tokenizer=Ascii(), eos_ids=(127,))
+        row, = driver.decide([(1, 0, 0, 0)])
+        for node, c in enumerate("12.5e-3 ", 2):
+            self.assertIn(ord(c), row[3])
+            row, = driver.decide([(node, node - 1, node - 1, ord(c))])
+            if c == " ":
+                self.assertEqual(row[1:], (2, [], []))
+            else:
+                self.assertEqual(row[3].count(127), int(c.isdigit()))
+
+    def test_split_utf8_survives_sibling_frontiers(self):
+        class Bytes(Ascii):
+            def get_vocab(self):
+                return {**super().get_vocab(), **{f"<0x{i:02X}>": i for i in range(128, 256)}}
+
+            def decode(self, ids, **kwargs):
+                return bytes(ids).decode("utf-8", "replace")
+
+        driver = MindsGrammarDriver(JsonSchemaDFA({"type": "string", "maxLength": 1}),
+                                    tokenizer=Bytes(), eos_ids=(127,))
+        driver.decide([(1, 0, 0, 0), (2, 1, 1, 34)])
+        a, b = driver.decide([(3, 2, 2, 0xC3), (4, 2, 2, 0xE9)])
+        self.assertIn(0xA9, a[3])
+        self.assertIn(0x9B, b[3])
+        self.assertNotIn(34, a[3])
+        driver.decide([(5, 4, 3, 0x9B), (6, 3, 3, 0xA9)])
+        driver.decide([(7, 5, 4, 0xAA)])
+        self.assertEqual(driver.decide([(8, 7, 5, 34), (9, 6, 4, 34)]),
+                         [(8, 2, [], []), (9, 2, [], [])])
+
 
 class Wire(unittest.TestCase):
     def test_minds_packet(self):
@@ -425,6 +456,27 @@ class Endpoints(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIsNone(self.run_minds.await_args.kwargs["grammar_driver"])
 
+    def test_exact_enum_grammar_and_leaf_checks(self):
+        # Distinct numbers can have the same nearest binary64 value.
+        prefix = b"1.0000000000000000"
+        outputs = [prefix + b"1", prefix + b"2", b"1.0"]
+        self.result([(i, list(v)) for i, v in enumerate(outputs)], [0, 1, 2])
+        raw = (b'{"prompt":[77],"n":3,"response_format":{"type":"json_schema","json_schema":'
+               b'{"schema":{"enum":[' + b",".join(outputs[:2]) + b']}}}}')
+        r = self.client.post("/v1/minds/completions", content=raw, headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        driver = self.run_minds.await_args.kwargs["grammar_driver"]
+        self.assertEqual(driver.decide([(1, 0, 0, 0)]), [(1, 1, list(prefix), [49, 50])])
+        self.assertEqual([c["schema"]["valid"] for c in r.json()["choices"]], [True, True, False])
+
+    def test_decimal_multiple_and_non_json_constants(self):
+        self.result([(0, list(b"0.3")), (1, list(b"NaN"))], [0, 1])
+        rf = dict(type="json_schema", json_schema=dict(schema={"type": "number", "multipleOf": 0.1}))
+        r = self.client.post("/v1/minds/chat/completions", json=dict(
+            messages=[dict(role="user", content="choose")], n=2, response_format=rf))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([c["schema"]["valid"] for c in r.json()["choices"]], [True, False])
+
     def test_invalid_requests_never_reach_engine(self):
         for bad in (dict(n=0), dict(n=1025), dict(n=True), dict(seeds=[]), dict(seeds=[False]),
                     dict(seed=1, seeds=[1]), dict(n=1, seeds=[7, 7]), dict(seeds=[2**64]), dict(seed=-1),
@@ -438,6 +490,15 @@ class Endpoints(unittest.TestCase):
                 self.assertEqual(r.status_code, 400, r.text)
                 self.assertIn("error", r.json())
         self.assertEqual(self.client.post("/v1/minds/chat/completions", json={"messages": []}).status_code, 400)
+        self.run_minds.assert_not_awaited()
+
+    def test_finite_grammar_checks_schema_before_submission(self):
+        self.result([(4, [49])], [4])
+        for spec in ({"schema": {"enum": [1], "$ref": "#/missing"}},
+                     {"schema": {"const": 1}, "strict": "true"}):
+            rf = dict(type="json_schema", json_schema=spec)
+            r = self.client.post("/v1/minds/completions", json={"prompt": "hi", "response_format": rf})
+            self.assertEqual(r.status_code, 400, r.text)
         self.run_minds.assert_not_awaited()
 
 

@@ -28,14 +28,15 @@ its values), anything else as JSON. Other tools' keys and values are free text. 
 """
 from __future__ import annotations
 
+import codecs
 import re
 from types import MappingProxyType, SimpleNamespace
 
 from json_schema_dfa import (
     JsonSchemaDFA, MaskIds, VocabMasker, _JSON_BOUNDARY, _JSON_CHARS, _grammar_cache_enabled,
-    _init_grammar, _json_program, _mask_ids, _resolve_ref, _scan_runs, _token_tables, token_bytes,
+    _init_grammar, _json_program, _mask_ids, _scan_runs, _token_tables, token_bytes,
 )
-from qwen4_tools import CALL_CLOSE, CALL_OPEN, _schema_type
+from qwen4_tools import CALL_CLOSE, CALL_OPEN, _parameter_schema, _schema_type
 
 THINK_END = "\ufdd2"
 REJECT = "\ufdd3"
@@ -128,13 +129,15 @@ class Q4Masker:
         self.jsafe_ids, self.junsafe = [], []  # inside a JSON string: always fine / needs the state
         self.marker_ids = {}
         self.fragments = {}
+        self.fragments_by_byte = {}
         for s, tid in vocab.items():
             d = view.decode([tid])
             self.id_to_str[tid] = d
             if "\ufffd" in d:
                 raw = token_bytes(view, tid, d, s)
-                if raw != d.encode():
+                if raw and raw != d.encode():
                     self.fragments[tid] = raw
+                    self.fragments_by_byte.setdefault(raw[0], []).append((tid, raw))
             if not d or REJECT in d:
                 continue
             if d in MARKERS:
@@ -380,7 +383,7 @@ def _tool_program(cached, tools, required, only, parallel):
         root = fn.get("parameters")
         if fn.get("strict") is True and isinstance(root, dict):
             for key, raw in (root.get("properties") or {}).items():
-                sch = _resolve_ref(raw or {}, root)
+                sch = _parameter_schema(raw or {}, root)
                 values[name, key] = _value_program(True, raw, sch, root)
     return MappingProxyType(fns), tuple(names), MappingProxyType(values)
 
@@ -395,6 +398,7 @@ class ToolGrammar:
         self.required = required or only is not None
         self.mode = "lead" if self.required else "free"
         self.buf = ""          # literal / trie progress
+        self.pending = b""    # incomplete UTF-8 in a name, key or enum
         self.lit = ""          # literal target (mode lit)
         self.then = ""         # mode after the literal
         self.fn = None         # current function name
@@ -429,7 +433,7 @@ class ToolGrammar:
         if not self._strict():
             return None
         root = self._params()
-        return _resolve_ref((root.get("properties") or {}).get(self.key) or {}, root)
+        return _parameter_schema((root.get("properties") or {}).get(self.key) or {}, root)
 
     # -- state machine -------------------------------------------------------------------------------
     def clone(self):
@@ -467,7 +471,7 @@ class ToolGrammar:
         self._goto_lit("\n", "ptag")
 
     def feed_char(self, ch: str) -> bool:
-        if self.dead:
+        if self.dead or self.pending:
             return False
         ok = self._feed(ch)
         if not ok:
@@ -582,15 +586,46 @@ class ToolGrammar:
             return self.sub.feed_char(ch)
         return False
 
+    @property
+    def accepts_bytes(self):
+        # Free text and non-strict keys use precomputed token classes.
+        return self.mode == "vjson" or self.next_chars() is not None
+
     def feed(self, text: str | bytes) -> bool:
-        if self.mode == "vjson" and (self.sub.pending or isinstance(text, bytes)):
-            return self.sub.feed(text)
+        if self.dead:
+            return False
+        # The JSON cursor owns pending bytes inside a value, but a single
+        # piece can finish a code point, close JSON and enter the delimiter.
+        # Route decoded text through the enclosing grammar in every mode.
+        owner = self.sub if self.mode == "vjson" else self
+        tail = b""
+        if owner.pending or isinstance(text, bytes):
+            raw = owner.pending + (text if isinstance(text, bytes) else text.encode("utf-8", "surrogatepass"))
+            try:
+                text, used = codecs.utf_8_decode(raw, "strict", False)
+            except UnicodeDecodeError:
+                self.dead = True
+                return False
+            # Only an actual control token may stand for a tool delimiter.
+            if any(ch in MARKERS for ch in text):
+                self.dead = True
+                return False
+            owner.pending, tail = b"", raw[used:]
         for ch in text:
             if not self.feed_char(ch):
                 return False
-        return True
+        if tail:
+            if self.mode == "vjson":
+                self.dead = not self.sub._feed_tail(tail)
+                return not self.dead
+            if not any(ch not in MARKERS and ch.encode("utf-8", "surrogatepass").startswith(tail)
+                       for ch in self.next_chars() or ()):
+                self.dead = True
+                return False
+            self.pending = tail
+        return not self.dead
 
-    def accepts_token(self, s: str) -> bool:
+    def accepts_token(self, s: str | bytes) -> bool:
         return self.clone().feed(s)
 
     def is_complete(self) -> bool:
@@ -625,7 +660,7 @@ class ToolGrammar:
         return None
 
     def forced_prefix(self, max_chars: int = 128) -> str:
-        if self.dead or self.accepts_eos():
+        if self.dead or self.pending or self.accepts_eos():
             return ""
         c, out = self.clone(), []
         while len(out) < max_chars:
@@ -638,7 +673,7 @@ class ToolGrammar:
         return "".join(out)
 
     def cache_key(self):
-        return (self.mode, self.buf, self.lit, self.then, self.fn, self.seen, self.key, self.j, self.calls,
+        return (self.mode, self.buf, self.pending, self.lit, self.then, self.fn, self.seen, self.key, self.j, self.calls,
                 self.sub.cache_key() if self.sub is not None else None, self.dead)
 
     def allowed(self, m: Q4Masker, cache):
@@ -670,7 +705,16 @@ class ToolGrammar:
             return out, False
         nx = self.next_chars()
         if nx is not None:
-            out = MaskIds(m.size, m.scan(self, nx))
+            # A split token decodes to U+FFFD in isolation. Probe its bytes
+            # only in the buckets that can extend a permitted code point.
+            out = MaskIds(m.size)
+            if not self.pending:
+                out.extend(t for t in m.scan(self, nx) if t not in m.fragments)
+            if m.fragments:
+                starts = {raw[len(self.pending)] for ch in nx if ch not in MARKERS
+                          if (raw := ch.encode("utf-8", "surrogatepass")).startswith(self.pending)}
+                for byte in sorted(starts):
+                    out.extend(t for t, raw in m.fragments_by_byte.get(byte, ()) if self.accepts_token(raw))
         elif mode == "key":
             # a full-vocabulary scan here cost 0.4 s per mask, several times per tool call
             extend, close = m.name_classes()

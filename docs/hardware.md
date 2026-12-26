@@ -173,13 +173,18 @@ after engine startup for actual capacity.
 
 Without decoding peers, prefill can use a full tile. The compile-time
 `DANKATTN_NC_PFM` defaults to 2048 rows and accepts multiples of 16 through
-8192. With both lanes and slice unset, a slice can absorb up to 256 trailing
-tokens within the current full tile.
+8192. A default slice can absorb up to 256 trailing tokens with automatic
+lanes, or 17 with explicit lanes. An explicit slice is a hard cap. The
+scheduler shortens a slice when needed so a yield never moves the last
+few tokens of a wide tile onto verification kernels. Tiles start at the
+end of any mounted prefix, even when decoding peers finish early.
 
 - `DANKATTN_NC_RESUME` defaults to **1 paged, 0 single-slot**. Zero disables
   paged Radix checkpoints. `DANKATTN_NC_CKPT_SLOTS` targets 32 (0 disables,
   otherwise clamped to 4–64 before memory limits). `DANKATTN_NC_BOUNDARY_LOGITS=1`
-  saves logits for exact branch hits. Single-slot resume uses
+  saves logits for exact branch hits. The scheduler may stop a shared
+  prefill a few tokens before a fork to keep both continuations on the
+  same kernels as independent requests. Single-slot resume uses
   `DANKATTN_NC_RESUME_SLOTS=3` (1–4).
 - `DANKATTN_NC_POOL_TOKENS` targets 2,097,152 tokens at context caps of 65,536
   or more, otherwise cap × lanes. The shared pool uses 256-token pages, with

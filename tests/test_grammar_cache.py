@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import gc
 import io
+import itertools
+import json
 import os
 import struct
 import sys
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "server")))
 
-from engine_frontend import _advance_think  # noqa: E402
+from engine_frontend import ConstrainedDriver, _advance_think  # noqa: E402
 from json_schema_dfa import JsonSchemaDFA, MaskIds, VocabMasker, pack_u32_ids, validate_json_schema  # noqa: E402
 from qwen4_grammar import Q4Masker, ToolGrammar  # noqa: E402
 from qwen4_tools import CALL_CLOSE, CALL_OPEN  # noqa: E402
@@ -146,7 +149,343 @@ TOOLS = [
 ]
 
 
+class _ByteTok(_ToyTok):
+    def decode(self, ids, skip_special_tokens=False):
+        return b"".join(self._pieces[i] for i in ids).decode("utf-8", "replace")
+
+
 class TestGrammarCache(unittest.TestCase):
+    def test_schema_key_and_exact_json_strings(self):
+        from decimal import Decimal
+        from json_schema_dfa import WireFloat, exact_dumps
+
+        text = '"\\\b\f\n\r\t\0 café \U0001f9ed \ud812'
+        value = {text: [text, True, False, None, -2, 0.125], "a": {"字": "Ω"}}
+        for ascii_only, ordered, separators in itertools.product(
+                (True, False), (True, False), ((",", ":"), (", ", ": "))):
+            opts = dict(ensure_ascii=ascii_only, sort_keys=ordered, separators=separators)
+            self.assertEqual(exact_dumps(value, **opts), json.dumps(value, **opts))
+        literal = "1.0000000000000000000000000001"
+        numbers = [WireFloat(literal), Decimal(literal)]
+        self.assertEqual(exact_dumps({text: numbers}, ensure_ascii=True),
+                         "{" + json.dumps(text) + ":[" + literal + "," + literal + "]}")
+
+    def test_validated_responses_keep_independent_validators(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest, parse_chat_params
+
+        def check(spec):
+            body = {"response_format": {"type": "json_schema", "json_schema": {"schema": spec}}}
+            return parse_chat_params(body)["response_format"]["schema"]
+
+        spec = {"type": "array", "items": {"type": "string"}}
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
+                mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(2)), \
+                mock.patch.object(js, "_check_draft", wraps=js._check_draft) as inspect:
+            first = check(spec)
+            second = check(json.loads(json.dumps(spec)))
+            self.assertEqual(inspect.call_count, 1)
+            self.assertIsNot(first.validator, second.validator)
+            self.assertTrue(first.validator.is_valid(["one"]))
+            self.assertFalse(second.validator.is_valid([1]))
+            spec["items"]["type"] = "invalid"
+            for _ in range(2):
+                with self.assertRaises(BadRequest):
+                    check(spec)
+            self.assertEqual(inspect.call_count, 3)
+            spec["items"]["type"] = "string"
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="0"):
+                check(spec)
+            self.assertEqual(inspect.call_count, 4)
+            check({"type": "integer"})
+            check({"type": "boolean"})
+            check(spec)
+            self.assertEqual(inspect.call_count, 7)
+            check({"type": ["string", "integer"]})
+            with self.assertRaises(BadRequest):
+                check({"type": ("string", "integer")})
+
+    def test_large_tool_lists_reuse_only_successful_schema_checks(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest
+        from qwen4_tools import validators_for
+
+        tools = [{"function": {"name": f"fn{i}", "strict": True, "parameters": {
+            "type": "object", "properties": {"n": {"const": i}}, "required": ["n"]}}}
+                 for i in range(100)]
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
+                mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(js._CHECKED_SCHEMAS.capacity)), \
+                mock.patch.object(js, "_check_draft", wraps=js._check_draft) as check:
+            first = validators_for(tools)
+            second = validators_for(json.loads(json.dumps(tools)))
+            self.assertEqual(check.call_count, len(tools))
+            self.assertIsNot(first["fn0"], second["fn0"])
+            spec = tools[0]["function"]["parameters"]
+            spec["properties"]["n"]["const"] = -1
+            edited = validators_for(tools[:1])
+            self.assertTrue(edited["fn0"].is_valid({"n": -1}))
+            self.assertFalse(first["fn0"].is_valid({"n": -1}))
+            self.assertTrue(second["fn0"].is_valid({"n": 0}))
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="0"):
+                validators_for(tools[:1])
+            self.assertEqual(check.call_count, len(tools) + 2)
+            # A tuple serializes exactly like the valid list in the cache.
+            spec["required"] = ("n",)
+            for _ in range(2):
+                with self.assertRaises(BadRequest):
+                    validators_for(tools[:1])
+            self.assertEqual(check.call_count, len(tools) + 4)
+
+    def test_checked_schemas_keep_supplementary_characters_distinct(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest, parse_chat_params
+        from qwen4_tools import validators_for
+
+        scalar, pair = "\U00010000", "\ud800\udc00"
+        spec = {"required": [scalar, pair]}
+        invalid = {"required": [scalar, scalar]}
+        self.assertEqual(json.dumps(spec), json.dumps(invalid))
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
+                mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(8)):
+            parse_chat_params({"response_format": {"type": "json_schema", "json_schema": {"schema": spec}}})
+            with self.assertRaises(BadRequest):
+                parse_chat_params({"response_format": {"type": "json_schema", "json_schema": {"schema": invalid}}})
+            with self.assertRaises(BadRequest):
+                validators_for([{"function": {"name": "test", "parameters": invalid}}])
+
+    def test_unenforced_tools_still_check_schemas_and_exact_numbers(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest
+        from qwen4_tools import validators_for
+
+        def read(spec, strict=False):
+            fn = {"name": "tool", "strict": strict, "parameters": spec}
+            return validators_for([{"function": fn}], strict_only=True)["tool"]
+
+        for enabled in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=enabled), \
+                    mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(32)), \
+                    mock.patch.object(js, "_exact_validator", wraps=js._exact_validator) as build:
+                valid = {"type": "object", "properties": {"x": {"const": None}}}
+                self.assertIsNone(read(valid))
+                for bad in (
+                    {"type": "invalid"},
+                    {"anyOf": [True, {"$ref": "#/missing"}]},
+                    {"required": ("x",)},
+                    {"type": "object", "properties": {"x": {"const": float("nan")}}},
+                    {"const": float("inf")},
+                    {"const": js.WireFloat("NaN")},
+                ):
+                    with self.assertRaises(BadRequest):
+                        read(bad)
+                build.assert_not_called()
+                validator = read(valid, strict=True)
+                build.assert_called_once()
+                self.assertTrue(validator.is_valid({"x": None}))
+                self.assertFalse(validator.is_valid({"x": 1}))
+
+    def test_schema_check_keys_preserve_wire_floats_and_object_order_independence(self):
+        import json_schema_dfa as js
+
+        left = {"const": js.WireFloat("1.00000000000000001"), "title": "💡"}
+        right = dict(left, const=js.WireFloat("1.00000000000000002"))
+        self.assertEqual(float(left["const"]), float(right["const"]))
+        self.assertNotEqual(js._check_fingerprint(left), js._check_fingerprint(right))
+        for schema in (left, {"required": ["💡"], "type": "object"}):
+            self.assertEqual(js._check_fingerprint(schema),
+                             js._check_fingerprint(dict(reversed(schema.items()))))
+
+    def test_meta_schema_matches_draft_on_nested_resources(self):
+        import json_schema_dfa as js
+
+        for nested in (True, False, {"type": "integer"}, {"minLength": 2.0},
+                       {"type": "invalid"}, {"required": ["same", "same"]},
+                       {"multipleOf": 0}, {"maxProperties": 0.5}, {"items": []},
+                       {"anyOf": []}, {"pattern": "["}, {"$anchor": "bad anchor"}):
+            for schema in (nested, {"properties": {"p": nested}}, {"anyOf": [True, nested]},
+                           {"$defs": {"child": nested}}, {"prefixItems": [False, nested]}):
+                with self.subTest(schema=schema):
+                    try:
+                        js.Draft202012Validator.check_schema(schema)
+                    except js.SchemaError:
+                        with self.assertRaises(js.SchemaError):
+                            js._check_draft(js._exact_numbers(schema))
+                    else:
+                        js._check_draft(js._exact_numbers(schema))
+
+    def test_meta_schema_checks_exact_counts_and_tiny_positive_divisors(self):
+        import json_schema_dfa as js
+        from request_json import decode_request
+
+        for enabled in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=enabled):
+                for _ in range(2):
+                    schema = decode_request(b'{"items":{"multipleOf":1e-400},"minItems":1.0}')
+                    validator = js.schema_validator(schema)
+                    self.assertTrue(js.valid_json_text("[3e-400]", validator))
+                    self.assertFalse(js.valid_json_text("[3.5e-400]", validator))
+                    for raw in (b'{"maxLength":-1e-400}',
+                                b'{"items":{"minItems":1.00000000000000001}}',
+                                b'{"anyOf":[true,{"minProperties":1e-400}]}'):
+                        with self.assertRaises(ValueError):
+                            js.schema_validator(decode_request(raw), check_only=True)
+
+    def test_pattern_deadline_does_not_charge_python_thread_handoffs(self):
+        import json_schema_dfa as js
+
+        pattern = r"^value[0-9]+$"
+        real = js._compile_pattern(pattern)
+        with mock.patch.object(js, "_compile_pattern") as make:
+            search = make.return_value.search
+            search.side_effect = real.search
+            self.assertTrue(js._matches(pattern, "value12"))
+            self.assertFalse(js._matches(pattern, "valuex"))
+            search.assert_called_with("valuex", concurrent=False, timeout=0.01)
+            search.side_effect = TimeoutError()
+            with self.assertRaisesRegex(ValueError, "schema pattern timed out"):
+                js._matches(pattern, "value12")
+
+        start = threading.Barrier(6)
+        def check(offset):
+            start.wait(timeout=10)
+            for i in range(500):
+                self.assertTrue(js._matches(pattern, f"value{offset + i}"))
+                self.assertFalse(js._matches(pattern, f"value{offset + i}x"))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(check, range(6)))
+
+    def test_pattern_intersections_have_per_choice_budgets(self):
+        letters = "abcdefghij"
+        schema = {"type": "object", "additionalProperties": False,
+                  "patternProperties": {ch: {"type": "integer"} for ch in letters}}
+        keys = ["".join(chars) for n in range(1, len(letters) + 1)
+                for chars in itertools.combinations(letters, n)]
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"):
+            template = JsonSchemaDFA(schema)
+
+            def check(key):
+                cursor = JsonSchemaDFA(schema)
+                self.assertIs(cursor.schema, template.schema)
+                self.assertTrue(cursor.feed(json.dumps({key: 0})) and cursor.is_complete())
+
+            for key in keys:
+                check(key)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(check, reversed(keys)))
+
+            # One choice can still exceed the bound. It cannot exhaust the
+            # second choice, a later request or the shared template.
+            first, second = [ConstrainedDriver(None, None, {}, (), masker=object(), dfa=template).dfa
+                             for _ in range(2)]
+            with self.assertRaisesRegex(ValueError, "expansion budget"):
+                first.feed(json.dumps(dict.fromkeys(keys, 0)))
+            self.assertTrue(second.feed('{"abcdefghij":0}') and second.is_complete())
+            check(letters)
+
+    def test_fragment_mapping_is_part_of_tokenizer_identity(self):
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"):
+            dfa = JsonSchemaDFA({"const": "é"})
+            self.assertTrue(dfa.feed(b'"\xc3'))
+            for tails, expected in (([b"\xa9", b"\xa8"], 2), ([b"\xa8", b"\xa9"], 3)):
+                masker = Q4Masker(_ByteTok([b'"', b"\xc3", *tails]))
+                self.assertEqual(masker.allowed_ids(dfa), [expected])
+
+    def test_property_probes_preserve_key_constraints(self):
+        schema = {"type": "object", "maxProperties": 2, "additionalProperties": False,
+                  "patternProperties": {"^x": {"type": "integer"}, "^xx": False},
+                  "properties": {"é": True, "a": False}}
+        for cache in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=cache):
+                dfa = JsonSchemaDFA(schema)
+                self.assertTrue(dfa.feed('{"x":0,"'))
+                original = dfa.cache_key()
+                for piece in ('', 'x', 'x"', 'xx"', 'x2":false', 'x2":1,', 'a"', r'\u0078"',
+                              'é":true}', '\ud800', '\0', r'x\ud83d\ude80":2}', b'\xc3', b'\xff'):
+                    self.assertEqual(dfa.accepts_token(piece), dfa.clone().feed(piece), repr(piece))
+                self.assertEqual(dfa.cache_key(), original)
+                self.assertFalse(dfa.accepts_token('x"'))
+                self.assertFalse(dfa.accepts_token('xx"'))
+                self.assertFalse(dfa.accepts_token('x2":1,'))
+                self.assertTrue(dfa.feed(r'x\ud83d') and dfa.feed(r'\ude80":2}') and dfa.is_complete())
+                self.assertTrue(JsonSchemaDFA({"maxProperties": 0}).feed("{}"))
+                self.assertFalse(JsonSchemaDFA({"maxProperties": 0}).feed('{"'))
+
+    def test_property_fragments_respect_resolved_rules_and_dead_states(self):
+        tok = _ByteTok([b'"', b'\xc3', b'\xa9', b'\xf0', b'a'])
+        for cache in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=cache):
+                for extra in ({"$defs": {"no": False}, "additionalProperties": {"$ref": "#/$defs/no"}},
+                              {"additionalProperties": False, "patternProperties": {"^x": False}}):
+                    dfa = JsonSchemaDFA(dict(extra, properties={"é": True, "a": False}))
+                    self.assertTrue(dfa.feed('{"'))
+                    for masker in (Q4Masker(tok), VocabMasker(tok)):
+                        self.assertEqual(masker.allowed_ids(dfa), [1])
+                        split = dfa.clone()
+                        self.assertTrue(split.feed(b'\xc3'))
+                        self.assertEqual(masker.allowed_ids(split), [2])
+                        self.assertTrue(split.feed(b'\xa9":1}') and split.is_complete())
+                        self.assertFalse(dfa.accepts_token(b'\xf0'))
+                        dead = dfa.clone()
+                        self.assertFalse(dead.feed("a"))
+                        self.assertFalse(dead.feed(b'\xc3'))
+                        self.assertTrue(dead.dead)
+                        self.assertEqual(masker.allowed_ids(dead), [])
+
+    def test_qwen_embedded_json_bytes_cross_the_parameter_delimiter(self):
+        tools = [{"name": "choose", "strict": True, "parameters": {
+            "properties": {"obj": {"type": "object"}}, "required": ["obj"]}}]
+        raw = '{"é":"🚲"}\n</parameter>\n</function>\n'.encode()
+        for cache in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=cache):
+                start = ToolGrammar(tools, required=True, parallel=False)
+                self.assertTrue(start.feed(CALL_OPEN + "\n<function=choose>\n<parameter=obj>\n"))
+                target = start.clone()
+                self.assertTrue(target.feed(raw.decode()) and target.feed(CALL_CLOSE) and target.is_complete())
+                for i in range(len(raw) + 1):
+                    state = start.clone()
+                    self.assertTrue(state.feed(raw[:i]) and state.feed(raw[i:]) and state.feed(CALL_CLOSE), i)
+                    self.assertEqual(state.cache_key(), target.cache_key())
+                # Split inside the first key, then consume the rest in one token.
+                masker = Q4Masker(_ByteTok([raw[:3], raw[3:], b'\xff', CALL_CLOSE.encode()]))
+                split = start.clone()
+                self.assertEqual(masker.allowed_ids(split), [0])
+                self.assertTrue(split.feed(masker.fragments[0]))
+                self.assertEqual(masker.allowed_ids(split), [1])
+                self.assertTrue(split.feed(masker.fragments[1]))
+                self.assertEqual(masker.allowed_ids(split), [3])
+                for raw_bad in (b'{"\xff', ('{"' + CALL_OPEN + '":0}').encode(), b'{"x":\xc3'):
+                    state = start.clone()
+                    self.assertFalse(state.feed(raw_bad))
+                    self.assertTrue(state.dead)
+                    self.assertFalse(state.feed("{}"))
+
+    def test_qwen_enum_split_across_byte_tokens(self):
+        tok = _ByteTok([bytes([i]) for i in range(256)] + [CALL_OPEN.encode(), CALL_CLOSE.encode()])
+        masker = Q4Masker(tok)
+        choices = ["🚲", "🧪"]
+        tools = [{"name": "choose", "strict": True, "parameters": {
+            "properties": {"icon": {"enum": choices}}, "required": ["icon"]}}]
+        grammar = ToolGrammar(tools, required=True, parallel=False)
+        self.assertEqual(masker.allowed_ids(grammar), [256])
+        self.assertTrue(grammar.feed(CALL_OPEN + "\n<function=choose>\n<parameter=icon>\n"))
+        for text in choices:
+            engine = mock.Mock()
+            driver = ConstrainedDriver(engine, tok, {}, (258,), allow_ff=False, masker=masker, dfa=grammar)
+            driver._handle_start(1)
+            driver._handle_spec_probe(list(text.encode()))
+            probe = engine.send_spec_masks.call_args.args[1]
+            self.assertEqual(len(probe), 4)
+            for i, tid in enumerate(text.encode()):
+                self.assertIn(tid, engine.send_mask.call_args.args[1])
+                driver._handle_token(tid)
+                self.assertEqual(engine.send_mask.call_args.args[1], probe[i])
+                if i < 3:
+                    self.assertEqual(driver.dfa.forced_prefix(), "")
+                    self.assertFalse(driver.dfa.clone().feed(b"\x00"))
+            self.assertEqual(driver.dfa.buf, text)
+            self.assertTrue(driver.dfa.feed("\n</parameter>\n</function>\n" + CALL_CLOSE))
+            self.assertTrue(driver.dfa.is_complete())
+
     def test_default_on_and_opt_out(self):
         tok = _toy_tok()
         with mock.patch.dict(os.environ, {}, clear=False):

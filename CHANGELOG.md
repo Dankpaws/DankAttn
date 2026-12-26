@@ -2,7 +2,41 @@
 
 ## Unreleased
 
-### Upcoming release — `release/2026-12-20-rc` (`c9cf72a`)
+Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/v2026.12.22) cover NemoChonk Prime and the Qwen4 W4 and Prime packs. Hy4 remains retired.
+
+### NemoChonk Prime
+
+- Added multi-adapter serving, shared prefill, prefix-aware admission and optional SSD checkpoints. See the [serving settings](nemochonk/ARCHITECTURE_AND_PERF.md#adapter-routing-and-persistent-prefixes) for defaults and opt-ins.
+- Preserved request masks when a warm prompt cannot fit. Kept the next draft token specific to each branch at coalesced forks. Long requests now grow the suffix lookup index as they generate.
+- Preserved prefill kernel selection when other lanes start or finish decoding. Interleaving a long prompt could previously change its greedy output.
+- Routed model aliases consistently across API formats and validated adapter slots at startup. Batched verification and large prefills apply the same supported projection adapters as single-row decoding.
+- Isolated prompt state by adapter and prefill mode. Version 2 SSD checkpoints validate metadata and page contents, track reads for eviction and recover after incomplete reads. Older files stay on disk. The first use after upgrading starts cold.
+- Bound shared SSD pages to their saved KV contents so a warm continuation cannot overwrite a different prefill of the same tokens. Target-only checkpoints omit unused draft data.
+
+### Qwen4 and shared serving
+
+- Preserved each lane's native sample through delayed masks, forced spans and DFlash2 rounds that transition to a restricted grammar.
+- Preserved exact integer seeds and decimal schema limits. Thousand Minds and native verification now use the same precise JSON validation. Corrected split UTF-8 and multi-token numbers in Minds frontiers, JSON vote grouping and fractional portfolio comparisons.
+- Included the attention split policy in prefix cache identity. Existing snapshots may miss once. Fixed plain MTP inputs across prefill boundaries. A zero extension size disables extension.
+- Kept schema expansion budgets local to a choice while sharing token probes. Distinguished vocabularies with different split-byte mappings. Fixed UTF-8 tool arguments, string coercion and loss of numeric precision.
+- Reused property-name rules across token probes and applied them to split UTF-8 keys. Qwen4 now accepts a byte token that finishes a JSON argument and starts the closing delimiter.
+- Prevented spurious pattern timeouts during concurrent validation while keeping the 10 ms search limit.
+- Reused successful schema checks across repeated tool lists and skipped empty tool validation on Qwen4. Each request builds only the response validators it will use. Cache keys distinguish supplementary characters from explicit surrogate pairs.
+- Rejected unpaired surrogates, malformed text parts and invalid forced tool selections before tokenization.
+- Cancelled disconnected requests during silent prefill and streaming. Legacy completions reject prompts that leave no generation room before starting a stream.
+- Enforced the same [JSON request depth limit](docs/api.md#request-limits) of 256 nested objects and arrays across supported Python versions. The HTTP front end uses `msgspec` for fast decoding and preserves exact decimal values. The installer includes it. For a manual checkout, run `sh tools/setup_venv.sh` before serving.
+
+### Tests and experimental tooling
+
+- Fixed the W4 sweep on Python 3.11 and checked the OpenChamber adapter's recovery after deeply nested input on both older and newer JSON parsers. CPU CI now tests the same OpenCV version that ships with the server.
+- Expanded CPU coverage for admission, checkpoint restore, adapters, delayed controls and pager retries. Added Metal regressions for adapter routing and constrained sampling.
+- Updated the experimental [retention benchmarks](bench/retention/README.md), including capsule builds, vocabulary requirements and independent speculative comparisons. PF4 verification rejects missing writes and non-finite results.
+
+## v2026.12.22
+
+[Changes since `v2026.12.20`](https://github.com/Dankpaws/DankAttn/compare/v2026.12.20...v2026.12.22) include NemoChonk drafting and kernel improvements, experimental startup-loaded LoRA support and the vision preprocessing dependency.
+
+## v2026.12.20
 
 [Changes since `v2026.12.18` (`c2915c6`)](https://github.com/Dankpaws/DankAttn/compare/v2026.12.18...c9cf72a) cover PRs #116–#124 and #126.
 

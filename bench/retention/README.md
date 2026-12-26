@@ -109,6 +109,10 @@ Ported to native DankAttn (`Qwen4-35B-A3B`) on Apple M5 Ultra (macOS 27.3, Metal
 - **Parallel NVMe I/O (`bench/retention/pager.cpp`)**: Upgraded `KvPager` resolve callback to `dispatch_apply_f` (up to 8 concurrent workers on macOS, reusable thread pool on Linux).
 - **Workload generator & checker (`bench/retention/studio_gen.py`, `check_native.py`, `run_studio.sh`)**: Native Qwen4 tokenization, `identity` / `probe` / `reuse` (direct + 2-hop alias + 3-hop chain + post-eviction repeats) / `hard` (32-token decoy stride, cross-page definitions, namespace collisions).
 
+For `retain`, pass `--vocab "$dir/vocab.bin"` with `symbol`, `graph` and `clean_graph`.
+These policies use decoded pieces. The runner supplies the generated vocabulary automatically.
+The remaining policies can run with token IDs alone.
+
 ### Verified Mac Studio Receipts (`studio-results/round1` & `round2`)
 
 All runs passed mandatory SHA-256 page integrity and `identity` (`1K/1K` on both Prime `pack-w8mix-cp` and W4 `pack-w4g64-cal-dh`: `0.0` KL, `0.0` max abs logit diff, `4/4` exact).

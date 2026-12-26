@@ -40,8 +40,8 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
       q.rep_pen == 1.0f && q.pres_pen == 0.0f && q.freq_pen == 0.0f && q.logit_bias.empty();
   const uint32_t max_new = std::min(q.max_new, capacity - uint32_t(q.ids.size()));
 #ifdef __OBJC__
+  if (!m.set_lane_lora(0, q.lora_id, uint32_t(q.ids.size()))) return error("invalid adapter slot");
   m.select_lineage(q.ids,spec && !nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),max_new,q.imgs.empty());
-  m.set_lane_lora(0, q.lora_id == 0xFFFFFFFFu ? m.default_lora_id() : q.lora_id);
   selected = true;
 #endif
   Decoder dec(m, spec, gpu_greedy, q.imgs.empty() ? Rows(q.ids) : Rows{});
@@ -144,7 +144,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     have_anchor = true;
   }
 #ifdef __OBJC__
-  if (!q.cancel && !closed && !invalid && q.imgs.empty() && !m.lineages.empty() && count) {
+  if (!q.cancel && !closed && !invalid && q.imgs.empty() && !m.lineages.empty() && count && m.cache_generated_rows(0)) {
     // EOS is never emitted. On a length stop the final anchor (or the
     // emitted prefix of a forced span) still needs to enter the target.
     const size_t end=q.ids.size()+count;
@@ -181,7 +181,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       dankattn::env_i_alias("DANKATTN_NC_DECODE_QUANTA", nullptr, automatic ? 3 : 1), 1, 16);
   unsigned decode_credit = 0;
   const size_t pf_slice = size_t(std::clamp(dankattn::env_i_alias("DANKATTN_NC_PF_SLICE", nullptr, automatic ? 1024 : 256), 64, int(PFM)));
-  const size_t pf_tail = automatic && !std::getenv("DANKATTN_NC_PF_SLICE") ? NC_PAGE_SIZE : 0;
+  const size_t pf_tail = std::getenv("DANKATTN_NC_PF_SLICE") ? 0 : (automatic ? NC_PAGE_SIZE : MAXM + 1);
   const uint32_t lane_spec_max_b = uint32_t(std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_LANE_SPEC_MAX_B", nullptr, automatic ? 4 : 2), 0, int(m.spec_lane_limit())));
   const uint32_t depth_limit = uint32_t(std::clamp(
@@ -228,9 +228,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     bool occupied = false;
     sched::ReqP q;
     std::unique_ptr<Decoder> dec;
-    size_t prompt_off = 0;
+    size_t prompt_off = 0, prefill_origin = 0, planned_fork = 0;
     uint64_t checked_revision = 0;
-    uint32_t max_new = 0, count = 0, thoughts = 0, anchor = 0, row = 0, reused = 0;
+    uint32_t max_new = 0, count = 0, thoughts = 0, anchor = 0, row = 0, reused = 0, adapter = 0;
     bool constrained = false, thinking = false, spec = false, gpu_greedy = false;
     bool prefilling = false, have_anchor = false;
     bool ctrl_ready = false, waiting_ctrl = false, jump = false, invalid = false, closed = false;
@@ -299,7 +299,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         m.set_active_lane(L.lane);
         m.discard_prompt();
       } else if (checkpoints && L.q->imgs.empty() && L.dec && L.dec->history.size() == m.lane_pos(L.lane) &&
-                 L.dec->history.size() > L.q->ids.size() &&
+                 L.dec->history.size() > L.q->ids.size() && m.cache_generated_rows(L.lane) &&
                  (!L.dec->speculate || !m.has_mtp || m.has_lane_hidden(L.lane, L.dec->pending))) {
         // Save assistant-end Radix checkpoint so follow-up turns skip re-prefilling generated output.
         m.set_active_lane(L.lane);
@@ -405,6 +405,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   auto admit = [&]() {
     size_t scan_idx = 0;
     bool primary_waiting = false;
+    bool retry_fifo = false;
     while (std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return !lane.occupied; })) {
       unsigned busy = 0, filling = 0;
       uint64_t granted = 0;
@@ -430,7 +431,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (coalesce_on && !cap.slow() && busy < cap.lanes && q->imgs.empty() && !q->ids.empty()) {
           for (const auto& L : lanes) {
             if (!L.occupied || !L.prefilling || L.q->cancel || !L.q->imgs.empty()) continue;
-            if (canonical_shared_boundary(L.q->ids, q->ids, PFM, 128) > L.prompt_off) {
+            if (L.adapter == m.prompt_adapter(q->lora_id) &&
+                canonical_shared_boundary(L.q->ids, q->ids, PFM, 128, L.reused) > L.prompt_off) {
               allow_follower = true;
               break;
             }
@@ -441,7 +443,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // Optional bounded warm-prefix preference among the first 4 FIFO eligible text requests.
       size_t pick_idx = scan_idx;
       size_t pick_offset = 0;
-      if (cap.priority && q->imgs.empty() && !q->ids.empty()) {
+      if (cap_ok && cap.priority && !retry_fifo && q->imgs.empty() && !q->ids.empty()) {
         std::vector<sched::ReqP> cands;
         {
           std::lock_guard lock(in.mu);
@@ -468,7 +470,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
                                            nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),
                                            uint32_t(probe_lane), m.spec_lane_limit(),
                                            lane_spec_max_b >= 2, any_occ_tmp);
-              return m.radix_match_len(r.ids, mode == PagedSpec::Mtp) >= 128;
+              return m.radix_match_len(r.ids, mode == PagedSpec::Mtp, r.lora_id) >= 128;
             });
             if (pick_offset > 0) {
               pick_idx = scan_idx + pick_offset;
@@ -477,6 +479,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           }
         }
       }
+      retry_fifo = false;
       // The reader only appends. Requests are immutable apart from cancellation.
       auto bad = validated_waiter.lock() == q ? std::string{} : proto::bad_token_ids(*q, VOCAB);
       if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap ||
@@ -492,7 +495,6 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         in.forget(q->rid);
         continue;
       }
-      const bool req_constrained = (q->flags & 64u) != 0;
       bool any_occupied = false;
       for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
       // All paged lanes have the full logical context. Only images require
@@ -514,22 +516,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // million-token prompt on every decode iteration can itself stall decode.
       if (!reserve(uint32_t(chosen), *q, 0, MAXM)) {
         if (pick_offset > 0) {
-          // Preferred warm candidate couldn't reserve; fall back cleanly to FIFO head.
-          std::lock_guard lock(in.mu);
-          if (scan_idx < in.queue.size()) {
-            q = in.queue[scan_idx];
-            pick_idx = scan_idx;
-            pick_offset = 0;
-          }
-          if (!q || q->cancel || !reserve(uint32_t(chosen), *q, 0, MAXM)) {
-            if (q) validated_waiter = q;
-            return SIZE_MAX;
-          }
-        } else {
-          validated_waiter = q;
-          // The head cannot fit. Only a release or cancellation can unblock FIFO.
-          return SIZE_MAX;
+          // Retry the head through normal validation and lane selection. No
+          // request state or validation result can cross the failed grant.
+          retry_fifo = true;
+          continue;
         }
+        validated_waiter = q;
+        // The head cannot fit. Only a release or cancellation can unblock FIFO.
+        return SIZE_MAX;
       }
       {
         std::lock_guard lock(in.mu);
@@ -555,7 +549,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       L.blocked = false;
       L.deferred = false;
       L.count = L.thoughts = L.anchor = L.row = L.reused = 0;
-      L.constrained = req_constrained;
+      L.constrained = (q->flags & 64u) != 0;
       L.thinking = (q->flags & 4u) != 0;
       L.gpu_greedy = q->temp <= 0.0f && !L.constrained && !(q->flags & 128u) &&
           q->rep_pen == 1.0f && q->pres_pen == 0.0f && q->freq_pen == 0.0f && q->logit_bias.empty();
@@ -575,7 +569,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
 
       m.set_active_lane(L.lane);
 #ifdef __OBJC__
-      m.set_lane_lora(L.lane, q->lora_id == 0xFFFFFFFFu ? m.default_lora_id() : q->lora_id);
+      if (!m.set_lane_lora(L.lane, q->lora_id, uint32_t(q->ids.size()))) {
+        finish_lane(L, "invalid adapter slot");
+        continue;
+      }
+      L.adapter = m.prompt_adapter(q->lora_id);
 #endif
       L.dec = std::make_unique<Decoder>(m, mode == PagedSpec::Mtp, L.gpu_greedy,
           q->imgs.empty() ? Rows(q->ids) : Rows{}, mode == PagedSpec::Lookup);
@@ -595,7 +593,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       }
       if (m.pos) snapshot(L);
       L.reused = m.pos;
-      L.prompt_off = m.pos;
+      L.prompt_off = L.prefill_origin = m.pos;
+      L.planned_fork = 0;
       if (!q->imgs.empty()) {
         auto img_err = m.images(q->ids, q->imgs, &q->cancel);
         if (!img_err.empty()) { finish_lane(L, img_err); continue; }
@@ -1040,7 +1039,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (nc >= MAXM) break;
         cc[nc++] = {
             {L.lane, L.generation},
-            {1u, 1u, L.spec},
+            {1u, L.adapter, L.spec},
             Rows(L.q->ids),
             L.prompt_off,
             L.order,
@@ -1050,10 +1049,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       coalesce.reconcile(std::span<const PrefixCoalesce<MAXM>::Candidate>(cc.data(), nc),
           [&](const PrefixCoalesce<MAXM>::Candidate& a, const PrefixCoalesce<MAXM>::Candidate& b) -> size_t {
             if (a.key.speculative != b.key.speculative) return 0;
-            // Cut divergent shared prefixes on a canonical PFM chunk boundary (e.g. 2048)
-            // so both leader and follower preserve the exact same matmul batching as solo.
-            // Identical complete prompts share their full length directly.
-            return canonical_shared_boundary(a.ids, b.ids, PFM, 128);
+            const size_t origin = lanes[a.ticket.lane].reused;
+            if (origin != lanes[b.ticket.lane].reused) return 0;
+            return canonical_shared_boundary(a.ids, b.ids, PFM, 128, origin);
           });
     }
 
@@ -1069,19 +1067,23 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // before its first local slice, and scan once per checkpoint publication.
       if (L.q->imgs.empty() && L.prompt_off == L.reused && L.checked_revision != m.radix_revision()) {
         L.checked_revision = m.radix_revision();
-        const size_t match = m.radix_match_len(L.q->ids, L.spec);
+        const size_t match = m.radix_match_len(L.q->ids, L.spec, L.q->lora_id);
         if (match >= 128 && match > L.prompt_off) {
           m.set_active_lane(L.lane);
           const uint32_t pnd = m.resume_prompt(L.q->ids, L.spec);
           if (!pnd) {
             // A failed private tail allocation also released the old mount.
             m.reset();
-            L.reused = L.prompt_off = 0;
+            L.reused = L.prompt_off = L.prefill_origin = L.planned_fork = 0;
             L.dec->history.clear();
             L.dec->pending = 0;
             L.dec->speculate = L.spec;
           } else {
             const bool kept_spec = L.spec && m.last_resumed_spec();
+            // Siblings split a single logical prefill. A newly finished
+            // independent prompt instead starts a fresh continuation.
+            if (m.pos != L.planned_fork) L.prefill_origin = m.pos;
+            L.planned_fork = 0;
             L.reused = m.pos;
             L.prompt_off = m.pos;
             L.dec->history.assign(L.q->ids.begin(), L.q->ids.begin() + m.pos);
@@ -1111,8 +1113,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     }
     // Allow a bounded decode burst between long prefill slices. Never delay
     // a short continuation, an exact mount, or a prefill with no ready peers.
-    const size_t consumed = pf_lane ? pf_lane->prompt_off - pf_lane->reused : 0;
-    const size_t pf_limit = prefill_slice(pf_rem, pf_slice, pf_tail, PFM, consumed);
+    const size_t consumed = pf_lane ? pf_lane->prompt_off - pf_lane->prefill_origin : 0;
+    const size_t target = decoding_count ? pf_slice : PFM;
+    const size_t pf_limit = prefill_slice(pf_rem, target, pf_tail, PFM, consumed);
     if (pf_lane && did_work && decoding_count && pf_rem != SIZE_MAX &&
         pf_rem > pf_limit && decode_credit) {
       --decode_credit;
@@ -1127,40 +1130,48 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           ++peer.skipped;
       L.skipped = 0;
       if (decoding_count && pf_rem != SIZE_MAX && pf_rem > pf_limit) decode_credit = decode_quanta - 1;
-      size_t slice = decoding_count > 0 ? pf_limit : PFM;
+      size_t slice = pf_limit;
       // Single-flight swarm prefix detection: use PrefixCoalesce target when enabled,
       // otherwise keep existing pairwise boundary detection.
       size_t shared_boundary = 0;
       if (coalesce_on) {
         shared_boundary = coalesce.stop_at({L.lane, L.generation});
-        if (shared_boundary && shared_boundary > L.prompt_off && shared_boundary - L.prompt_off < slice)
-          slice = shared_boundary - L.prompt_off;
-      } else if (checkpoints && L.q->imgs.empty()) {
+      } else if (checkpoints && L.q->imgs.empty() && (branch_cache || !L.dec->speculate)) {
+        // A speculative slice without independent finalization already
+        // consumed the next label. It cannot provide a fork to any sibling.
         const uint32_t li = uint32_t(&L - lanes.data());
         for (uint32_t oi = 0; oi < nlanes; ++oi) {
           auto& other = lanes[oi];
-          if (oi == li || !other.occupied || !other.prefilling || !other.q->imgs.empty() ||
-              other.prompt_off >= L.q->ids.size()) continue;
-          const size_t k = shared_boundary_cache.get(li, oi, L.q, other.q, boundary_logits);
+          if (oi == li || !other.occupied || !other.prefilling || L.adapter != other.adapter || !other.q->imgs.empty() ||
+              other.prompt_off >= L.q->ids.size() || other.prefill_origin != L.prefill_origin) continue;
+          const size_t common = shared_boundary_cache.get(li, oi, L.q, other.q, boundary_logits);
+          const size_t k = common == L.q->ids.size() ? common :
+              prefill_fork(common, std::min(L.q->ids.size(), other.q->ids.size()),
+                           L.prefill_origin, L.prompt_off, PFM);
           if (k >= 128 && k > L.prompt_off) {
             if (!shared_boundary || k < shared_boundary) shared_boundary = k;
             // Work toward this sibling's own fork counts as progress. Aging
             // it here would split a long common prefix into duplicate prefills.
-            if (branch_cache && other.prompt_off == other.reused && k > other.prompt_off)
-              other.skipped = 0;
+            if (other.prompt_off == other.reused && k > other.prompt_off) {
+              if (k < L.q->ids.size()) other.planned_fork = k;
+              if (branch_cache) other.skipped = 0;
+            }
           }
         }
-        if (shared_boundary && shared_boundary - L.prompt_off < slice)
-          slice = shared_boundary - L.prompt_off;
       }
+      // Plan toward the fork before splitting. Clipping only the very last
+      // launch can strand a verifier-sized fragment immediately before it.
+      if (shared_boundary > L.prompt_off)
+        slice = prefill_slice(shared_boundary - L.prompt_off, target, pf_tail, PFM, consumed);
       // A late sibling cannot use a full prompt checkpoint if its tail differs.
       // Keep one natural chunk boundary near the end of a cold suffix.
       const size_t end = L.prompt_off + slice;
       const size_t total = L.q->ids.size();
       const bool late = !shared_boundary && total - L.reused >= late_min &&
                         end < total && total - end <= slice;
-      const bool publish = branch_cache && L.q->imgs.empty() &&
-                           (late || (end == shared_boundary && end < total));
+      const bool fork = end == shared_boundary && end < total;
+      const bool publish = L.q->imgs.empty() &&
+                           finalize_prefill_slice(branch_cache, coalesce_on, L.dec->speculate, late, fork);
       // Late fork boundaries are only mounted as prefixes; skip their logits.
       const bool save_logits = boundary_logits && !late;
       m.set_active_lane(L.lane);
@@ -1169,7 +1180,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // Normal MTP prefill consumes the next token as a shifted label.
       // Finish this chunk independently so either sibling can supply it.
       if (publish) suffix = suffix.first(slice);
-      auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel, !publish || save_logits);
+      auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel, !publish || save_logits, !publish);
       L.prompt_off += res.consumed;
       if (L.q->cancel) {
         finish_lane(L);

@@ -71,7 +71,7 @@ struct Model {
   uint32_t lane_capacity(uint32_t lane) const;
   uint32_t lane_pos(uint32_t lane) const;
   size_t lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const;
-  size_t radix_match_len(Rows ids, bool speculative) const;
+  size_t radix_match_len(Rows ids, bool speculative, uint32_t lora_id = UINT32_MAX) const;
   uint64_t radix_revision() const;
   bool last_resumed_spec() const;
   uint32_t pool_available_pages() const;
@@ -79,8 +79,12 @@ struct Model {
   void release_lane_pages(uint32_t lane);
   uint64_t lane_last_used(uint32_t lane) const;
   void set_active_lane(uint32_t lane);
-  void set_lane_lora(uint32_t lane, uint32_t lora_id);
+  // A server request supplies its prompt length. Control tokens after that
+  // boundary are generated rows even when they take a prefill-shaped step.
+  bool set_lane_lora(uint32_t lane, uint32_t lora_id, uint32_t prompt_end = UINT32_MAX);
   uint32_t default_lora_id() const;
+  uint32_t prompt_adapter(uint32_t lora_id) const;
+  bool cache_generated_rows(uint32_t lane) const;
   void reset_lane(uint32_t lane);
   // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
   // Leaves logits in row(0..B-1); returns greedy winners when greedy=true.

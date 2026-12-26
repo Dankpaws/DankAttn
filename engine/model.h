@@ -2,6 +2,7 @@
 #pragma once
 #include "core/pack_identity.h"
 #include "core/pack.h"
+#include "core/qwen_prefill.h"
 #include "core/mtl4.h"
 #include "core/burst_edit.h"
 #include "mtl.h"
@@ -52,6 +53,7 @@ constexpr uint32_t MAXD = 7;    // most MTP drafts per round
 
 using dankattn::Lin;
 using dankattn::Raw;
+using dankattn::qwen_pf::DensePath;
 
 struct Layer {
 #ifdef DANKATTN_RETENTION_BENCH
@@ -82,6 +84,7 @@ struct BranchSlot {
 
 struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of CKPT)
   uint32_t pos = 0, conv_par = 0, ple_par = 0;
+  dankattn::qwen_pf::MtpMatmul mtp_matmul{};
   id<MTLBuffer> blob = nil;               // per layer S, convh, plehist, then the last-row hidden
   id<MTLBuffer> df2_blob = nil;           // optional complete draft K/V ring
   uint64_t pinned = 0;                     // > 0: a later request branched from here (kept; larger = more recent)
@@ -244,9 +247,9 @@ struct Model {
   // scratch
   id<MTLBuffer> ids, h, hn, hnf, ydn, df, inj, ymw, x, xf, yin, of, yo, topi, topw, sgate, shf, slots, nslots,
       slot_of, rmask, ygu, af, yd, ysh, moe_o, logits, amax_i, amax_v, rope, rope_blk, q, gate, iq, scores, sel, nsel,
-      ple_e, ple_gv, ple_gvn, mix_x, part, counters, h_tgt, hsrc, mtp_h, seed_h, erows, pe, ph;
+      ple_e, ple_gv, ple_gvn, mix_x, part, counters, h_tgt, lane_h_tgt, mtp_h, seed_h, erows, pe, ph;
   id<MTLComputePipelineState> k_copy, k_rms_frag, k_mtp_fuse, k_route_rows, k_plan_tiles, k_gather, k_comb_tiles;
-  bool fused_layout = false, attn_mma = false;
+  bool fused_layout = false, attn_mma = false, attn_tile_splits = false;
   bool kv8 = kv8_default();  // K/V caches as int8 + half scale per 32 dims (attn.metal kv8_scales)
   size_t kv_data(size_t rows) const { return rows * nkv * hd; }
   size_t kv_bytes(size_t ntok) const { return kv8 ? ntok * nkv * hd + ntok * nkv * (hd / 32) * 2 : ntok * nkv * hd * 2; }
@@ -321,8 +324,12 @@ struct Model {
   uint32_t mmp_min = 512;
   uint32_t unsplit_rows = 0;  // preserve the dense matmul algorithm on partial prefill slices
   bool mmp_eligible(uint32_t rows) const { return std::max(rows, unsplit_rows) >= mmp_min; }
+  DensePath dense_path(uint32_t rows, DensePath replay = DensePath::Auto) const {
+    if (replay != DensePath::Auto) return replay;
+    if (dec(rows)) return DensePath::Decode;
+    return use_mmp && mmp_eligible(rows) ? DensePath::Mmp : DensePath::Prefill;
+  }
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
-  bool hnf_q8_ready = false;  // true when hc_pre_pf_q8 already populated x_i8/x_sc for the next mm.dn
   uint32_t xf_q8_gs = 0;      // non-zero when x_i8/x_sc already hold frag_q8(xf, M, K, gs)
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read
   // pf (the weights of an upcoming bandwidth-bound op), pf_mb bytes each (0 disables)
@@ -383,8 +390,7 @@ struct Model {
   Checkpoint snapshot();                 // recurrent state now (not kept in ckpts)
   void rollback(const Checkpoint& c);
   // Become a copy of `src` at its current position (src.pos <= cap): the attention caches up to src.pos,
-  // the recurrent state and the history. Both must be built on the same pack. MTP state is not copied
-  // (mtp_synced = false), so a speculative request on this slot re-prefills unless it is a lane.
+  // the recurrent state, history and any synchronized draft context. Both must be built on the same pack.
   void fork_from(const Model& src);
   // start from src's history[0:p], where p is src's newest checkpoint at or below `common` (src keeps
   // running: its cache rows below p are final). Returns p, 0 when src has no such checkpoint.
@@ -466,7 +472,8 @@ struct Model {
   uint32_t mtp_pos = 0, seed = 0, prev_dn_N = 0;
   uint32_t mtp_lane_origin = 0;  // first target position represented by a newly seeded MTP lane suffix
   uint32_t spec_level = 0;  // joint speculation: log2 of this lane's chain depth
-  uint32_t acc_src0 = 0;
+  uint32_t acc_src0 = 0;  // driver lane_h_tgt row of this lane's first pending accept pair
+  void keep_mtp_tail(const Model& driver, size_t pending);
   id<MTLBuffer> dump_h = nil, dump_moe = nil;
   // btest: weight bytes the step reads. Dense matmuls are counted on the host; each layer's distinct
   // expert count (the router's nslots) is copied to dump_nslots[layer]
@@ -476,7 +483,7 @@ struct Model {
   id<MTLBuffer> dump_nslots = nil;
   id<MTLComputePipelineState> k_route16 = nil;
   id<MTLComputePipelineState> k_route1 = nil;  // moe_route at M = 1 (plain decode)
-  id<MTLComputePipelineState> k_copy_u32;  // dtest: every layer's streams and pending MoE output    // joint speculation: driver h_tgt row of this lane's first pending accept pair
+  id<MTLComputePipelineState> k_copy_u32;
   bool skip_attn_extras = true;
   std::vector<uint32_t> pending_toks;
   // sampling (temp <= 0: greedy)
@@ -498,6 +505,7 @@ struct Model {
   bool lane_rows = false;  // a forward_lanes step is being encoded: sampling comes from row_samp only
   id<MTLComputePipelineState> k_sample;
   bool mtp_synced = false;
+  dankattn::qwen_pf::MtpBoundary mtp_boundary;
   static constexpr uint32_t CKPT = 1024;  // checkpoint spacing; older ones thinned to 8192
   size_t ckpt_keep = 8, ckpt_far = 8192, ckpt_pins = 4;
   uint64_t pin_tick = 0;
@@ -660,12 +668,14 @@ struct Model {
   void encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode);
   void encode_attn_lanes_b(Rec& rc, Layer& l, size_t li);
   std::vector<uint32_t> mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
-                                    double* gpu_ms = nullptr);
+                                    double* gpu_ms = nullptr, bool cache_only = false,
+                                    dankattn::qwen_pf::MtpMatmul replay = {});
   uint32_t last_feed_row = 0;  // final logits row before any native MTP pass
   // A nonzero remaining count promises more prompt rows before any sampling.
-  // The caller must discard an incomplete DF2 ring on cancellation.
+  // The caller must discard an incomplete DF2 ring on cancellation. Supply
+  // mtp_next at a serving cut independently of the optional PLE lookahead.
   uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr, size_t remaining = 0,
-                PleSlice* ple = nullptr, std::span<const uint32_t> next = {});
+                PleSlice* ple = nullptr, std::span<const uint32_t> next = {}, uint32_t mtp_next = UINT32_MAX);
   ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
   // Optional cooperative yield hooks called between generate() rounds when the GPU is idle,
   // allowing Server::run_pool() to admit and step concurrent pool lanes without waiting for slot 0.
@@ -716,7 +726,8 @@ struct Model {
   void mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t M,
           uint32_t slots_max = 0, uint32_t xstride = 0, uint32_t ystride = 0,
           id<MTLComputePipelineState> pipe = nil, uint32_t ldx = 0, float xdiv = 1.0f, bool barrier = true,
-          int epi = 0, id<MTLBuffer> e0 = nil, id<MTLBuffer> e1 = nil, id<MTLBuffer> e2 = nil, uint32_t epiR = 0);
+          int epi = 0, id<MTLBuffer> e0 = nil, id<MTLBuffer> e1 = nil, id<MTLBuffer> e2 = nil, uint32_t epiR = 0,
+          bool input_q8 = false);
   void set_rope(uint32_t p0, uint32_t M, int slot = 0);
   void encode_commit(Rec& rc, uint32_t j, id<MTLBuffer> gpu_acc = nil);
   // Encode before the first write to recurrent state (S, conv / PLE history, h_last_row) in a step: orders it after
@@ -736,18 +747,20 @@ struct Model {
   uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output = Output::Tokens,
                         uint32_t first_layer = 0, bool save_h_tgt = true);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
-                  int out_slot, uint32_t sample_base = 0);
+                  int out_slot, uint32_t sample_base = 0, bool cache_only = false,
+                  dankattn::qwen_pf::MtpMatmul replay = {});
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,
             bool barrier = true);
   void copy_enc(id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst,
                        uint32_t dst0, uint32_t rows, uint32_t n);
-  void encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending);
+  void encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending, bool kv_only = false);
   void encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                    const Lin* head = nullptr);
   void begin(Rec& rc, std::map<std::string, double>* profile);
   double finish(Rec& rc, std::map<std::string, double>* profile);
   void copy_mtp_to_seed(uint32_t row = 0);
-  void encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes = 0);
+  bool encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes = 0,
+                     const Lin* down = nullptr);
   void hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o);
 };
 

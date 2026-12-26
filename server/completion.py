@@ -227,9 +227,12 @@ def usage(choices):
 
 async def records(request, choices):
     """One outstanding read per choice. Never drain into another unbounded queue."""
+    # ASGI receive is owned by while_connected or by the streaming response.
+    # Keep polling only for callers without a receive channel.
+    poll = request is not None and not hasattr(request, "receive")
     if len(choices) == 1:
         c = choices[0]
-        watch = ef.Watch(c.queue, request)
+        watch = ef.Watch(c.queue, request) if poll else c.queue
         while c.stats is None:
             yield c, await watch.get()
         return
@@ -238,8 +241,9 @@ async def records(request, choices):
     deadline = clock() + 1
     try:
         while tasks:
-            done, _ = await asyncio.wait(tasks, timeout=max(0, deadline - clock()), return_when=asyncio.FIRST_COMPLETED)
-            if clock() >= deadline:
+            timeout = max(0, deadline - clock()) if poll else None
+            done, _ = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if poll and clock() >= deadline:
                 if await request.is_disconnected():
                     raise ef.ClientGone
                 deadline = clock() + 1
@@ -257,6 +261,11 @@ async def records(request, choices):
 
 class EngineFailure(Exception):
     pass
+
+
+async def _drain(source):
+    async for _ in source:
+        pass
 
 
 async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new,
@@ -350,10 +359,15 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
         source = events()
         if stream:
             # Prime before committing HTTP 200, so a refused first event keeps its status.
-            first = await anext(source)
-            return ef.OwnedEventStream(sse(source, first), source.aclose)
-        async for _ in source:
-            pass
+            try:
+                first = await ef.while_connected(getattr(request, "receive", None), anext(source))
+            except BaseException:
+                # A simultaneous first token and disconnect can leave a
+                # primed source with unfinished choices.
+                await source.aclose()
+                raise
+            return ef.OwnedEventStream(sse(source, first), source.aclose, model_id=model_id)
+        await ef.while_connected(getattr(request, "receive", None), _drain(source))
         return dict(id=rid, object="chat.completion", created=created, model=model_id,
                     choices=[c.result for c in choices], usage=usage(choices))
     except EngineFailure as exc:
@@ -444,8 +458,7 @@ async def complete_text(request, body, eng, lanes, tok, rid, created, model_id,
     if stream:
         return ef.OwnedEventStream(events(), release)
     try:
-        async for _ in events():
-            pass
+        await ef.while_connected(getattr(request, "receive", None), _drain(events()))
     except EngineFailure as exc:
         return ef.error_response(str(exc))
     except ef.ClientGone:

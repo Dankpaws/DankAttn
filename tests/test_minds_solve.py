@@ -78,6 +78,20 @@ class Consensus(unittest.TestCase):
         self.assertEqual((fast["answer"], fast["confidence"], fast["votes"]), ("B", .98, []))
         self.assertEqual(solve.adaptive(leaves, dict(early_exited=0)), solve.weighted_vote(leaves))
 
+    def test_exact_json_voting(self):
+        first = '{"n":1.00000000000000000000000000001}'
+        second = '{"n":1.00000000000000000000000000002}'
+        leaves = [leaf(first), leaf(second, 2), leaf("Answer: " + first[:-1] + "0}", 3)]
+        for fmt in ("json", "auto"):
+            result = solve.weighted_vote(leaves, fmt)
+            self.assertEqual([(v["answer"], v["count"]) for v in result["votes"]], [(first, 4), (second, 2)])
+        self.assertEqual(solve.extract_answer('{"x":1e400}', "json"), '{"x":1E+400}')
+        self.assertEqual(solve.extract_answer('{"x":NaN}', "json"), "")
+        self.assertEqual(solve.extract_answer("[1.230,1.23e0,123e-2,-0.0]", "json"), "[1.23,1.23,1.23,0]")
+        for raw in ['"Answer: 3"', '{"s":"<think>literal</think>"}']:
+            self.assertEqual(solve.extract_answer(raw, "json"), raw)
+            self.assertEqual(solve.extract_answer("```json\n" + raw + "\n```", "json"), raw)
+
 
 class Verification(unittest.TestCase):
     def test_unique_code_in_rank_order_and_real_assertions(self):
@@ -557,6 +571,26 @@ class Endpoints(unittest.TestCase):
         self.assertTrue(tree["nodes"][tree["leaves"][0]["node_id"]]["pruned"])
         self.assertTrue(tree["nodes"][tree["leaves"][1]["node_id"]]["winner"])
 
+    def test_fractional_portfolio_constraints_on_the_wire(self):
+        self.run_minds.return_value = self.tree(leaf("10"), leaf("01"))
+        result = self.post(dict(prompt="?", n=2, strategy="constrained_search", decision_spec=dict(steps=2),
+                                constraints=dict(costs=[0.75, 1], values=[2.5, 2], lower_bound=2.25, budget=1)))
+        self.assertEqual((result["answer"], result["score"], result["cost"]), ("10", 2.5, 0.75))
+        self.run_minds.return_value = self.tree(leaf("111"), leaf("110"))
+        result = self.post(dict(prompt="?", n=2, strategy="constrained_search", decision_spec=dict(steps=3),
+                                constraints=dict(costs=[.56, .33, .11], values=[.1, .2, .3],
+                                                 lower_bound=.3, budget=1)))
+        self.assertEqual((result["answer"], result["score"], result["cost"]), ("111", .6, 1.0))
+        self.assertEqual(result["candidates_passed"], 1)
+
+    def test_portfolio_rank_precedes_rounding_for_display(self):
+        self.run_minds.return_value = self.tree(leaf("100", 2), leaf("010"), leaf("001"))
+        body = (b'{"prompt":"?","n":4,"strategy":"constrained_search","decision_spec":{"steps":3},'
+                b'"constraints":{"costs":[1,1,1.00000000000000001],"values":[1,1.00000000000000001,2],"budget":1}}')
+        r = self.client.post("/v1/minds/solve", content=body, headers={"Content-Type": "application/json"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["answer"], r.json()["candidates_passed"]), ("010", 2))
+
     def test_adaptive_fast_and_full(self):
         self.run_minds.return_value = self.tree(leaf("ANSWER: C", 16), early_exited=1, root_top1_prob=.97)
         result = self.post(dict(**self.chat, strategy="adaptive"))
@@ -607,6 +641,8 @@ class Endpoints(unittest.TestCase):
                         dict(confidence_threshold=1.1), dict(stream=True), dict(constraints={}),
                         dict(strategy="constrained_search", decision_spec=dict(steps=1),
                              constraints=dict(costs=[1, 2], values=[3, 4], budget=1)),
+                        dict(strategy="constrained_search", decision_spec=dict(steps=2),
+                             constraints=dict(costs=[0, 0], values=[1e308, 1e308], budget=1)),
                         dict(strategy="constrained_search", decision_spec=dict(steps=1),
                              constraints=dict(costs=[1], values=[2], budget=1, requires=[[0, 3]]))):
             with self.subTest(invalid=invalid):

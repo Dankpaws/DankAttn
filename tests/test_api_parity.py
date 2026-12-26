@@ -44,9 +44,9 @@ class TestClient:
     def post(self, path: str, json: dict):
         return asyncio.run(self._call("POST", path, json))
 
-    async def _call(self, method: str, path: str, payload: dict):
+    async def _call(self, method: str, path: str, payload: dict | bytes):
         import json as _json
-        raw = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw = payload if isinstance(payload, bytes) else _json.dumps(payload, ensure_ascii=False).encode("utf-8")
         sent = [False]
         status = [500]
         chunks = []
@@ -223,6 +223,111 @@ def _build_test_app(script_fn):
 # ── Tests ────────────────────────────────────────────────────────────────────
 
 class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_during_prefill_and_stream_handoff(self):
+        from parallel_2d import register_2d_routes
+
+        async def exercise(path, payload, lanes, version, stream, after_first):
+            app, eng = _build_test_app(None)
+            if path in ("/v1/infill", "/v1/parallel"):
+                register_2d_routes(app, eng, eng.tok, lambda _: ([1], False), lambda: 1, lambda: 2, "test")
+            ef.install_security_middleware(app)
+            loop = asyncio.get_running_loop()
+            disconnected = asyncio.Event()
+            cancelled = []
+            eng.cancel = cancelled.append
+
+            def submit(ids, limit, spec, t, p, k, seed, cb, **opts):
+                eng._rid += 1
+                if after_first:
+                    cb(ord("Y"))
+                elif eng._rid == lanes:
+                    loop.call_soon_threadsafe(disconnected.set)
+                return eng._rid  # Hold the request open until cancelled.
+
+            eng.submit = submit
+            data = json.dumps(dict(payload, stream=stream)).encode()
+            body = [{"type": "http.request", "body": data, "more_body": False}]
+            reading = False
+
+            async def receive():
+                nonlocal reading
+                self.assertFalse(reading, "two concurrent ASGI receive owners")
+                if body:
+                    return body.pop()
+                reading = True
+                try:
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+                finally:
+                    reading = False
+
+            async def send(event):
+                if after_first and event["type"] == "http.response.body" and event.get("body"):
+                    disconnected.set()
+
+            scope = dict(type="http", asgi=dict(version="3.0", spec_version=version), http_version="1.1",
+                         method="POST", path=path, query_string=b"", scheme="http",
+                         headers=[(b"host", b"127.0.0.1"), (b"content-type", b"application/json")])
+            await asyncio.wait_for(app(scope, receive, send), 2)
+            self.assertTrue(disconnected.is_set())
+            self.assertCountEqual(cancelled, range(1, lanes + 1))
+            self.assertFalse(reading)
+
+        messages = [dict(role="user", content="hello")]
+        routes = [("/v1/chat/completions", dict(messages=messages, n=2), 2),
+                  ("/v1/completions", dict(prompt="hi", n=2), 2),
+                  ("/v1/messages", dict(messages=messages, max_tokens=8), 1),
+                  ("/v1/responses", dict(input="hi"), 1),
+                  ("/v1/infill", dict(code="[[EDIT:a]]+[[EDIT:b]]"), 2),
+                  ("/v1/parallel", dict(prompt="hi", regions=[dict(id="a"), dict(id="b")]), 2)]
+        for version in ("2.3", "2.4"):
+            for path, payload, lanes in routes:
+                for stream, after in ((False, False), (True, False), (True, True)):
+                    with self.subTest(version=version, path=path, stream=stream, after_first=after):
+                        await exercise(path, payload, lanes, version, stream, after)
+            # A streaming request can wait for a nonstreaming skeleton before its first event.
+            await exercise("/v1/parallel", dict(prompt="plan"), 1, version, True, False)
+
+    async def test_already_buffered_result_skips_receive(self):
+        from unittest.mock import AsyncMock
+        receive = AsyncMock(return_value={"type": "http.disconnect"})
+        q = asyncio.Queue()
+        q.put_nowait("ready")
+        self.assertEqual(await ef.while_connected(receive, q.get()), "ready")
+        receive.assert_not_awaited()
+
+    async def test_cancel_during_first_receive_handoff(self):
+        closed = asyncio.Event()
+
+        async def work():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        task = asyncio.create_task(ef.while_connected(asyncio.Event().wait, work()))
+        asyncio.get_running_loop().call_soon(task.cancel)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(closed.is_set())
+
+    async def test_first_token_and_disconnect_in_same_turn(self):
+        from unittest.mock import Mock
+        q = asyncio.Queue()
+
+        async def receive():
+            q.put_nowait(ord("Y"))
+            return {"type": "http.disconnect"}
+
+        request = Request({"type": "http"}, receive=receive)
+        eng = Mock()
+        response = await ef.run_chat_completion_n(
+            request, {"stream": True}, eng, [(11, q, ef.Splitter(FakeTokenizer(), False, "", ()))],
+            rid="test", created=0, model_id="test", max_new=8, stop_strs=[],
+            parse_tools_for_sp=None, use_tools=False)
+        self.assertEqual(response.status_code, 499)
+        eng.cancel.assert_called_once_with(11)
+
     async def test_busy_lanes_still_poll_disconnect(self):
         from completion import Choice, records
         from unittest.mock import AsyncMock, patch
@@ -278,15 +383,24 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(flushed.wait, 1))
         eng.engine.stdin.write.assert_called_once_with(struct.pack("<II", 0x5843504F, 1))
 
+    @staticmethod
+    async def _wire_body(*chunks, return_raw=False, max_bytes=None):
+        from types import SimpleNamespace
+
+        async def stream():
+            for chunk in chunks:
+                yield chunk
+
+        app = FastAPI()
+        if max_bytes is not None:
+            app.state.max_body_bytes = max_bytes
+        return await ef.json_body(SimpleNamespace(app=app, stream=stream), return_raw=return_raw)
+
     async def test_wire_schema_precision_and_deep_input(self):
         from json_schema_dfa import exact_dumps
         from completion import check_schema
 
-        async def parse(raw):
-            async def stream():
-                yield raw
-            req = type("Request", (), {"app": FastAPI(), "stream": staticmethod(stream)})
-            return await ef.json_body(req)
+        parse = self._wire_body
 
         body = await parse(b'{"input":"test","text":{"format":{"type":"json_schema",'
                            b'"schema":{"minimum":1.00000000000000001}}},"parallel_tool_calls":false}')
@@ -301,6 +415,152 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
         deep = "[" * 10000 + "]" * 10000
         self.assertIsNone(await parse(deep.encode()))
         self.assertFalse(check_schema(deep, rf)[1]["valid"])
+
+    async def test_wire_json_depth_counts_every_container(self):
+        self.assertIsNotNone(await self._wire_body(b"[" * 256 + b"]" * 256))
+        for name, left, right in (("array", "[", "]"), ("object", '{"x":', "}"), ("mixed", '{"x":[', "]}")):
+            at_limit = left * (256 // len(right)) + "0" + right * (256 // len(right))
+            with self.subTest(name=name):
+                self.assertIsNotNone(await self._wire_body(at_limit.encode()))
+                for raw in ("[" + at_limit + "]", '{"ignored":' + at_limit + ',"ignored":0}'):
+                    self.assertIsNone(await self._wire_body(raw.encode()))
+
+        deep = b'{"prompt":"hello","extra":' + b"[" * 10000 + b"]" * 10000 + b"}"
+        self.assertEqual(await self._wire_body(deep[:87], b"", deep[87:], return_raw=True), (None, deep))
+        with self.assertRaises(ef.PayloadTooLarge):
+            await self._wire_body(deep[:10000], deep[10000:], return_raw=True, max_bytes=len(deep) - 1)
+
+    async def test_wire_integer_options_do_not_round_through_float(self):
+        body = await self._wire_body(b'{"seed":18446744073709551615.0,"max_tokens":10e-1}')
+        params = ef.parse_chat_params(body)
+        self.assertEqual((params["seed"], params["max_new"]), (2**64 - 1, 1))
+        for raw in (b'{"seed":1e-400}', b'{"max_tokens":2.00000000000000001}',
+                    b'{"top_k":1e400}', b'{"n":1.0000000000000000000001}'):
+            with self.assertRaises(ef.BadRequest):
+                ef.parse_chat_params(await self._wire_body(raw))
+
+    async def test_wire_json_width_and_quoted_brackets(self):
+        code = "if (a > b) { x[b]++; }\n" * 4500
+        for suffix in ("", "\\", '"'):
+            text = code + suffix
+            self.assertEqual(await self._wire_body(json.dumps({"prompt": text}).encode()), {"prompt": text})
+            hidden = '{"prompt":' + json.dumps(text) + ',"unused":' + "[" * 256 + "]" * 256 + "}"
+            self.assertIsNone(await self._wire_body(hidden.encode()))
+        text = ('π[{\\"' * 400) + "\\\\"
+        body = {"prompt": text, text: [{str(i): []} for i in range(1000)]}
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32-be"):
+            raw = json.dumps(body, ensure_ascii=False).encode(encoding)
+            with self.subTest(encoding=encoding):
+                chunks = [raw[i:i+17] for i in range(0, len(raw), 17)]
+                self.assertEqual(await self._wire_body(*chunks, return_raw=True), (body, raw))
+                deep = ('{"label":"' + "]" * 400 + '","input":' + "[" * 256 + "]" * 256 + "}").encode(encoding)
+                self.assertIsNone(await self._wire_body(deep))
+
+    async def test_wire_wide_siblings_do_not_hide_deep_values(self):
+        # Count the initial '[' and an empty leaf even when most of the
+        # brackets are subscripts inside a quoted code sample.
+        sample = b'["' + b"function(x) { y[x]=x; } " * 200 + b'",'
+        for space in (b"", b" ", b"\t", b"\n", b"\r"):
+            for prefix, suffix in ((b"", b""), (b'{"key":', b"}")):
+                with self.subTest(space=space, prefix=prefix):
+                    count = 254 - len(suffix)
+                    left = sample + prefix + (space + b"[") * count
+                    right = b"]" * count + suffix + b"]"
+                    self.assertIsNotNone(await self._wire_body(left + b"{}" + right))
+                    self.assertIsNone(await self._wire_body(left + b"[{}]" + right))
+
+        # Exercise the sparse scan with adjacent empty and nonempty siblings.
+        head = b'{"padding":"' + b"x" * 33000 + b'","tree":'
+        for space in (b"", b" ", b"\r\n"):
+            for peers in (b"[],", b"[1],", b"[1],[],", b"[1],[2],"):
+                with self.subTest(space=space, peers=peers):
+                    left = b"[" + peers.replace(b",", b"," + space)
+                    tree = left * 254 + b"[]" + b"]" * 254
+                    self.assertIsNotNone(await self._wire_body(head + tree + b"}"))
+                    hidden = head + b"[" + tree + b'],"tree":0}'
+                    self.assertIsNone(await self._wire_body(hidden))
+        # Removing all the siblings in one pass still consumes a level.
+        wide = b"[" + b"{}," * 2000 + b"0]"
+        for depth in (256, 257):
+            raw = b"[" * (depth - 2) + wide + b"]" * (depth - 2)
+            self.assertEqual(await self._wire_body(raw) is None, depth == 257)
+
+    async def test_wire_escaped_quotes_across_scan_boundaries(self):
+        for boundary in (128 * 1024, 256 * 1024):
+            for delta in (-1, 0, 1, 2):
+                for slashes in range(1, 5):
+                    with self.subTest(boundary=boundary, delta=delta, slashes=slashes):
+                        prefix = b'{"s":"' + b"[{" * 1000
+                        prefix += b"x" * (boundary + delta - slashes - len(prefix))
+                        prefix += b"\\" * slashes + b'"'
+                        if slashes % 2:
+                            prefix += b"}]" * 1000 + b'"'
+                        self.assertEqual(prefix[boundary + delta], ord('"'))
+                        prefix += b',"data":'
+                        valid = prefix + b"[" * 255 + b"]" * 255 + b"}"
+                        self.assertEqual(await self._wire_body(valid), json.loads(valid))
+                        hidden = prefix + b"[" * 256 + b"]" * 256 + b',"data":null}'
+                        self.assertIsNone(await self._wire_body(hidden[:boundary], hidden[boundary:]))
+
+    async def test_wire_decoder_compatibility(self):
+        from json_schema_dfa import WireFloat
+
+        for suffix in ("", r', "escaped": "\ud800\udc00"', r', "literal": "\\ud800"'):
+            text = '{"x":1,"n":-0.00000000000000001E-7,"x":2,"s":"🚲"' + suffix + '}'
+            for encoding in ("utf-8", "utf-8-sig", "utf-16-le", "utf-32"):
+                raw = text.encode(encoding)
+                decoded, forwarded = await self._wire_body(raw[:3], raw[3:], return_raw=True)
+                self.assertEqual(forwarded, raw)
+                self.assertEqual(list(decoded.items()), list(json.loads(raw).items()))
+                self.assertIsInstance(decoded["n"], WireFloat)
+                self.assertEqual(decoded["n"].lexeme, "-0.00000000000000001E-7")
+        for raw in (b'{"n":-Infinity}', b'{"n":NaN}', b'{"n":1e}', b'[1,]', b'{"a":"\xff"}'):
+            self.assertEqual(await self._wire_body(raw, return_raw=True), (None, raw))
+
+    async def test_unpaired_surrogates_rejected_before_tokenization(self):
+        app, eng = _build_test_app(None)
+        client = TestClient(app)
+        for text in (r'"\ud800"', r'"hi\udfff"', r'"\ud800\ud800"', r'"\udc00\ud800"'):
+            for message in ('{"prompt":' + text + '}', '{"prompt":"ok","meta":[{' + text + ':1}]}'):
+                for encoding in ("utf-8", "utf-16", "utf-32"):
+                    raw = message.encode(encoding)
+                    self.assertEqual(await self._wire_body(raw[:4], raw[4:], return_raw=True), (None, raw))
+                    res = await client._call("POST", "/v1/completions", raw)
+                    self.assertEqual(res.status_code, 400)
+                    self.assertEqual(res.json()["error"]["type"], "invalid_request_error")
+        self.assertEqual(eng.submitted, [])
+
+    async def test_message_parts_and_tool_names_are_checked(self):
+        app, eng = _build_test_app(None)
+        client = TestClient(app)
+        def body(content):
+            return {"messages": [{"role": "user", "content": content}]}
+
+        for value in (None, 1, False, [], {}):
+            part = {"type": "text", "text": value}
+            for content in ([part], [{"type": "text", "text": "ok"}, part]):
+                response = await client._call("POST", "/tokenize", body(content))
+                self.assertEqual(response.status_code, 400)
+            with self.assertRaises(ef.BadRequest):
+                ef.normalize_messages(body([{"type": "image_url"}, part]), keep_vision=True)
+        for content in (1, False, {}, [{"type": "text"}]):
+            self.assertEqual((await client._call("POST", "/tokenize", body(content))).status_code, 400)
+        for name in ([], {}):
+            forced = dict(body("hi"), tools=[{"type": "function", "function": {"name": name}}],
+                          tool_choice={"type": "function", "function": {"name": "lookup"}})
+            self.assertEqual((await client._call("POST", "/tokenize", forced)).status_code, 400)
+        text = [{"type": "text", "text": s} for s in ("hi", "", "🐈")]
+        self.assertEqual(ef.normalize_messages(body(text)), body("hi🐈")["messages"])
+        self.assertEqual(eng.submitted, [])
+
+    async def test_wire_depth_rejects_ignored_fields_before_submission(self):
+        app, eng = _build_test_app(None)
+        value = 0
+        for _ in range(256):
+            value = [value]
+        response = await TestClient(app)._call("POST", "/v1/completions", {"prompt": "hi", "extra": value})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(eng.submitted, [])
 
     def test_complex_schema_rejected_at_admission(self):
         schema = {"allOf": [{"type": "integer"} for _ in range(2100)]}
@@ -802,6 +1062,22 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
         for usage in (msg["usage"], delta["usage"]):
             self.assertEqual(usage["cache_read_input_tokens"], 3)
             self.assertEqual(usage["input_tokens"], len("[user]test") - 3)
+
+    def test_anthropic_exact_tool_arguments(self):
+        from decimal import Decimal
+        app = FastAPI()
+
+        @app.post("/v1/chat/completions")
+        async def chat(request: Request):
+            args = '{"id":1.000000000000000001,"nested":[2e400]}'
+            call = dict(function=dict(name="find", arguments=args))
+            return dict(choices=[dict(message=dict(tool_calls=[call]), finish_reason="tool_calls")])
+
+        ac.register_anthropic_routes(app, "m", None, None, Request.json, None, ValueError)
+        res = TestClient(app).post("/v1/messages", json=dict(messages=[dict(role="user", content="test")]))
+        self.assertEqual(res.status_code, 200, res.text)
+        block = json.loads(res.text, parse_float=Decimal)["content"][0]
+        self.assertEqual(block["input"], {"id": Decimal("1.000000000000000001"), "nested": [Decimal("2e400")]})
 
     def test_anthropic_cached_tokens_and_streaming_tools(self):
         xml = (

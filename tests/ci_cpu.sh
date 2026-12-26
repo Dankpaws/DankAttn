@@ -99,6 +99,10 @@ check_cpp() {
   # On macOS also test the actual speculative OPFF consumer with CPU stubs.
   if [ "$1" = tests/test_token_ids.cpp ] && [ "$(uname -s)" = Darwin ]; then
     set -- -x objective-c++ -fobjc-arc -framework Metal -framework Foundation "$1"
+  elif [ "$1" = tests/test_nc_checkpoint_store.cpp ] && [ "$(uname -s)" = Darwin ]; then
+    set -- "$1" -lcompression
+  elif [ "$1" = tests/test_nonblocking_ctrl.cpp ]; then
+    set -- "$1" -pthread
   fi
   "$CXX" -std=c++20 -O2 -Iengine "$@" -o "$tmpbin" && "$tmpbin" || rc=$?
   rm -f "$tmpbin"
@@ -106,12 +110,17 @@ check_cpp() {
   return "$rc"
 }
 run_step "NemoChonk decoder" env CXX="$CXX" "$PY" tests/nemochonk_decoder.py
+run_step "NemoChonk scheduler" env CXX="$CXX" "$PY" tests/nemochonk_scheduler_cpu.py
 run_step "NemoChonk scale stripping" "$PY" -m pytest -q tests/test_strip_mx_fp16_scales.py
 run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py tests/test_nemochonk_pack_lmhead.py
 run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
 run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
 
-for t in tests/test_nc_release_fixes.cpp tests/test_nc_coding_suffix.cpp tests/test_nc_admission.cpp tests/test_nc_coalesce.cpp tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp tests/test_pf4_ublk.cpp; do
+for t in tests/test_nonblocking_ctrl.cpp tests/test_kv_pager.cpp tests/test_nc_checkpoint_store.cpp tests/nemochonk_lora.cpp \
+         tests/test_nc_release_fixes.cpp tests/test_nc_coding_suffix.cpp tests/test_nc_admission.cpp tests/test_nc_coalesce.cpp \
+         tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp \
+         tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp \
+         tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp tests/test_pf4_ublk.cpp; do
   run_step "$t" check_cpp "$t"
 done
 

@@ -9,7 +9,7 @@
 namespace nemochonk {
 
 // Request-local 3-gram suffix index using a flat open-bucket intrusive chain:
-// O(1) insert, zero ring eviction in long coding sessions, and ~0.75 MiB at 64K
+// Amortized O(1) insert, zero ring eviction in long coding sessions, and ~0.75 MiB at 64K
 // (vs 8.25 MiB for the old 64K x 32 ring). Verify collisions against history.
 class SuffixLookup {
  public:
@@ -50,11 +50,10 @@ class SuffixLookup {
       reset();
     if (history.size() <= N || history.size() == indexed_) return;
 
-    if (head_.empty()) {
-      init(next_cap(uint32_t(history.size())));
-    } else if (history.size() > prev_.size()) {
-      prev_.resize(next_cap(uint32_t(history.size())), NONE);
-    }
+    // Grow heads and links together. Keeping the initial mask would let
+    // collisions exhaust the bounded candidate scan before old matches.
+    // init resets indexed_ so the loop rebuilds once per capacity doubling.
+    if (history.size() > prev_.size()) init(next_cap(uint32_t(history.size())));
 
     for (uint32_t p = std::max<uint32_t>(indexed_, N); p < history.size(); ++p) {
       const uint32_t h = bucket(history.data() + p - N);

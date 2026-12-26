@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,54 @@
 // Pure C++ so it unit-tests directly on Linux as well as macOS.
 namespace nemochonk::lora {
 
+struct SlotSpec {
+  std::string alias, path;
+  float scale;
+};
+
+inline std::string_view trim(std::string_view s) {
+  constexpr std::string_view ws = " \t\r\n\f\v";
+  const size_t begin = s.find_first_not_of(ws);
+  return begin == s.npos ? std::string_view{} : s.substr(begin, s.find_last_not_of(ws) + 1 - begin);
+}
+
+inline float parse_scale(std::string_view value) {
+  std::string s(trim(value));
+  char* end = nullptr;
+  float scale = std::strtof(s.c_str(), &end);
+  const auto mantissa = std::string_view(s).substr(0, s.find_first_of("eE"));
+  if (s.empty() || s.find_first_not_of("+-0123456789.eE") != s.npos ||
+      end != s.c_str() + s.size() || !std::isfinite(scale) ||
+      (scale == 0 && mantissa.find_first_of("123456789") != mantissa.npos))
+    throw std::runtime_error("invalid LoRA scale");
+  return scale;
+}
+
+// Slot zero is the base model. Parse the complete list before allocating
+// anything so a bad entry can never silently renumber the wire slots.
+inline std::vector<SlotSpec> parse_slots(std::string_view list, float scale) {
+  std::vector<SlotSpec> slots;
+  if (list.empty()) return slots;
+  for (;;) {
+    if (slots.size() == 15) throw std::runtime_error("too many DANKATTN_NC_LORAS adapters (max 15)");
+    const auto comma = list.find(',');
+    auto item = trim(list.substr(0, comma));
+    const auto eq = item.find('=');
+    std::string alias = eq == item.npos ? "lora" + std::to_string(slots.size()+1)
+                                        : std::string(trim(item.substr(0, eq)));
+    if (eq != item.npos) item.remove_prefix(eq+1);
+    const auto at = item.rfind('@');
+    const auto path = trim(item.substr(0, at));
+    if (alias.empty() || path.empty()) throw std::runtime_error("empty LoRA alias or path");
+    for (const auto& slot : slots)
+      if (slot.alias == alias) throw std::runtime_error("duplicate LoRA alias " + alias);
+    slots.push_back({alias, std::string(path), at == item.npos ? scale : parse_scale(item.substr(at+1))});
+    if (comma == list.npos) break;
+    list.remove_prefix(comma+1);
+  }
+  return slots;
+}
+
 struct PairHost {
   uint32_t n = 0, k = 0, r = 0;
   std::vector<float> A; // [r, k] row-major
@@ -30,6 +79,45 @@ struct AdapterHost {
   size_t total_bytes = 0;
   bool active() const { return !pairs.empty(); }
 };
+
+// A pack entry alone does not imply a trunk projection. Embeddings, norms,
+// convolution, grouped experts and the separate draft model have no such
+// dispatch. Sparse index weights only influence queries above the top-k cap.
+inline bool supported_target(std::string_view name, bool sparse_index) {
+  if (name == "final.readout" || name == "output.weight") return true;
+  if (name.size() < 5 || name[0] != 'b' || name[3] != '.' ||
+      name[1] < '0' || name[1] > '9' || name[2] < '0' || name[2] > '9') return false;
+  const auto key = name.substr(4);
+  return key == "mqa.wq" || key == "mqa.wk" || key == "mqa.wv" || key == "mqa.wo" ||
+         key == "dense.in" || key == "dense.w1" || key == "dense.w2" ||
+         key == "moe.shared_in" || key == "moe.shared_w1" || key == "moe.shared_w2" ||
+         key == "moe.down_proj" || key == "moe.up_proj" || key == "moe.gate" ||
+         key == "gdp.wqkv" || key == "gdp.wo_gate" || key == "gdp.wo" ||
+         key == "gdp.w_decay" || key == "gdp.w_beta" ||
+         (sparse_index && (key == "idx.wq_b" || key == "idx.wk" || key == "idx.weights_proj"));
+}
+
+// Check against the selected pack before allocating GPU buffers. Readout and
+// the two FFN input residuals are square projections without a pack tensor of
+// their own. For the latter, require the corresponding W1 in this block.
+inline void validate_targets(const AdapterHost& host, const auto& weights, uint32_t width, bool sparse_index = true) {
+  for (const auto& [name, pair] : host.pairs) {
+    if (!supported_target(name, sparse_index))
+      throw std::runtime_error("unsupported LoRA target " + name + " for this configuration");
+    uint32_t n = width, k = width;
+    if (name != "final.readout") {
+      const bool input = name.ends_with(".dense.in") || name.ends_with(".moe.shared_in");
+      const auto it = weights.find(input ? name.substr(0, name.size()-2) + "w1" : name);
+      if (it == weights.end() || it->second.experts != 1)
+        throw std::runtime_error("unknown or unsupported LoRA target " + name);
+      if (!input) n = it->second.n;
+      k = it->second.k;
+    }
+    if (pair.n != n || pair.k != k)
+      throw std::runtime_error("LoRA shape mismatch for " + name + ", expected " +
+                               std::to_string(n) + " x " + std::to_string(k));
+  }
+}
 
 inline float bf16_to_f32(uint16_t v) {
   uint32_t bits = uint32_t(v) << 16;
@@ -221,7 +309,8 @@ inline std::unordered_map<std::string, TensorMeta> parse_safetensors_header(std:
         skip_ws(hdr, i);
         if (i < hdr.size() && hdr[i] == ',') ++i;
       }
-      out.emplace(std::move(key), std::move(tm));
+      if (!out.emplace(std::move(key), std::move(tm)).second)
+        throw std::runtime_error("duplicate safetensors tensor name");
     }
     skip_ws(hdr, i);
     if (i < hdr.size() && hdr[i] == ',') ++i;
@@ -281,14 +370,24 @@ inline AdapterHost load_adapter(const std::string& path_str, float scale_overrid
     const TensorMeta* b = nullptr;
   };
   std::unordered_map<std::string, Pending> pend;
+  std::string unsupported;
   for (const auto& [k, tm] : metas) {
     bool is_a = false, is_b = false;
     std::string base = normalize_key(k, is_a, is_b);
-    if (base.empty()) continue;
-    if (is_a) pend[base].a = &tm;
-    if (is_b) pend[base].b = &tm;
+    if (base.empty()) {
+      if (k.find(".lora_") != k.npos) unsupported = k;
+      continue;
+    }
+    // The bare and PEFT-prefixed names can represent the same projection.
+    // Never let unordered map iteration choose the adapter weights.
+    auto& pair = pend[base];
+    auto& side = is_a ? pair.a : pair.b;
+    if (side) throw std::runtime_error("duplicate LoRA tensor for " + base);
+    side = &tm;
   }
 
+  if (pend.empty()) throw std::runtime_error("no recognized LoRA A/B pairs in " + st_path.string());
+  if (!unsupported.empty()) throw std::runtime_error("unsupported LoRA tensor " + unsupported);
   AdapterHost res;
   res.scale_factor = scale_override;
   for (const auto& [name, pb] : pend) {
@@ -298,17 +397,24 @@ inline AdapterHost load_adapter(const std::string& path_str, float scale_overrid
     uint64_t r = pb.a->shape[0];
     uint64_t k = pb.a->shape[1];
     uint64_t n = pb.b->shape[0];
-    if (pb.b->shape[1] != r || r == 0)
+    if (pb.b->shape[1] != r || r == 0 || !n || !k)
       throw std::runtime_error("LoRA rank mismatch for " + name);
     float alpha = (cfg_alpha > 0 && cfg_r > 0) ? float(cfg_alpha / cfg_r) : 1.0f;
     float s = alpha * scale_override;
+    if (!std::isfinite(s) || (s == 0 && scale_override != 0))
+      throw std::runtime_error("invalid effective LoRA scale for " + name);
     PairHost ph;
     ph.n = uint32_t(n);
     ph.k = uint32_t(k);
     ph.r = uint32_t(r);
     ph.A = decode_tensor_f32(payload, payload_len, *pb.a);
     ph.B = decode_tensor_f32(payload, payload_len, *pb.b);
-    for (float& v : ph.B) v *= s;
+    if (!std::all_of(ph.A.begin(), ph.A.end(), [](float v) { return std::isfinite(v); }))
+      throw std::runtime_error("nonfinite LoRA A weights for " + name);
+    for (float& v : ph.B) {
+      v *= s;
+      if (!std::isfinite(v)) throw std::runtime_error("nonfinite scaled LoRA B weights for " + name);
+    }
     res.max_r = std::max(res.max_r, ph.r);
     res.total_bytes += (ph.A.size() + ph.B.size()) * sizeof(float);
     res.pairs.emplace(name, std::move(ph));

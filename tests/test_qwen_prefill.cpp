@@ -4,9 +4,126 @@
 #include "prompt_window.h"
 #include <cassert>
 #include <cstdio>
+#include <numeric>
+
+static void check_mtp_cuts() {
+  using namespace dankattn::qwen_pf;
+  constexpr uint32_t bonus = 42;
+  std::vector<uint32_t> prompt(4097);
+  std::iota(prompt.begin(), prompt.end(), 100u);
+  prompt[2048] = 0;  // Token zero is also a real successor.
+  const auto whole = mtp_inputs(prompt, 0, prompt.size(), bonus);
+  assert(whole[2047] == 0 && whole.back() == bonus);
+  for (uint32_t chunk : {1u, 257u, 1024u, 2048u, 4096u}) for (bool trim : {false, true}) {
+    std::vector<uint32_t> actual;
+    for (size_t i = 0; i < prompt.size(); i += chunk) {
+      const auto end = std::min(i + chunk, prompt.size());
+      const auto toks = std::span(prompt).subspan(i, end - i);
+      const uint32_t successor = end < prompt.size() ? prompt[end] : UINT32_MAX;
+      bool sample = need_last(trim ? prompt.size() - end : 0, true, false, successor);
+      assert(sample == (end == prompt.size()));
+      for (size_t r = 0; r < toks.size(); r += 512) {
+        auto pairs = mtp_inputs(toks, r, std::min<size_t>(512, toks.size() - r), sample ? bonus : successor);
+        actual.insert(actual.end(), pairs.begin(), pairs.end());
+      }
+    }
+    assert(actual == whole);
+  }
+  // A cancelled slice can have a known successor not present in history.
+  // An older checkpoint, in contrast, can read its successor from history.
+  MtpBoundary edge{2048, 99};
+  assert(edge.checkpoint(2048, std::span(prompt).first(2048)).repair(2048, 0));
+  assert(!edge.checkpoint(2048, prompt).repair(2048, 99));
+  assert(!edge.repair(2049, 0));  // A later decode no longer owns that hidden row.
+  assert(!edge.checkpoint(1024, prompt).repair(1024, prompt[1024]));
+  assert(edge.checkpoint(1024, prompt).repair(1024, 0));
+  edge.matmul = {DensePath::Mmp, DensePath::Prefill};
+  const MtpMatmul saved{DensePath::Mmp, DensePath::Mmp};
+  const auto live = edge.checkpoint(2048, prompt, saved);
+  const auto older = edge.checkpoint(1024, prompt, saved);
+  assert(live.matmul.hidden == DensePath::Mmp && live.matmul.token == DensePath::Prefill);
+  assert(older.matmul.hidden == DensePath::Mmp && older.matmul.token == DensePath::Mmp);
+  // A branch can diverge at an earlier restored checkpoint and then
+  // diverge *again* when a member forks the driver's shared prefix.
+  for (size_t cut : {0u, 1u, 2048u, 4096u}) {
+    for (size_t reused : {size_t(0), cut / 2, cut}) for (bool diverge : {false, true}) {
+      auto member = prompt;
+      if (diverge) member[cut] = 7;
+      auto old = prompt;
+      old[reused] = 77;
+      auto pairs = mtp_inputs(std::span(old).first(reused), 0, reused, old[reused]);
+      auto at = MtpBoundary{uint32_t(old.size()), bonus}.checkpoint(uint32_t(reused), old);
+      if (reused < cut) {
+        if (at.repair(uint32_t(reused), prompt[reused])) pairs.back() = prompt[reused];
+        auto middle = mtp_inputs(std::span(prompt).first(cut), reused, cut - reused, prompt[cut]);
+        pairs.insert(pairs.end(), middle.begin(), middle.end());
+        at = {uint32_t(cut), prompt[cut]};
+      }
+      if (at.repair(uint32_t(cut), member[cut])) pairs.back() = member[cut];
+      auto tail = mtp_inputs(std::span(member).subspan(cut), 0, member.size() - cut, bonus);
+      pairs.insert(pairs.end(), tail.begin(), tail.end());
+      assert(pairs == mtp_inputs(member, 0, member.size(), bonus));
+    }
+  }
+}
+
+static void check_pending_lane_rows() {
+  using namespace dankattn::qwen_pf;
+  constexpr uint32_t start = 4096;
+  std::vector<uint32_t> tokens(start + 8);
+  std::iota(tokens.begin(), tokens.end(), 11u);
+  // Two lanes share a verify. The driver then admits a prefill or advances
+  // a non-speculative request before the other lane consumes its pairs.
+  for (uint32_t k = 0; k <= 7; ++k) for (uint32_t accepted = 0; accepted <= k; ++accepted) {
+    const uint32_t appended = k ? k - 1 : 0;
+    uint32_t pos = start + appended, keep;
+    assert(rewind_mtp_pos(false, pos, appended, accepted, appended, keep));
+    const uint32_t pending = accepted - keep + 1;
+    assert(pos + pending == start + accepted + 1 && pending <= 2);
+    for (uint32_t row0 : {0u, 8u}) {
+      uint32_t rows[2][16]{};
+      auto& verify = rows[joint_verify(true, 1)];
+      std::iota(verify, verify + 16, 100u);
+      for (bool lanes : {false, true}) for (int mode : {0, 1}) {
+        if (lanes && mode == 1) continue;
+        std::fill_n(rows[joint_verify(lanes, mode)], 16, 42u);
+      }
+      for (uint32_t i = 0; i < pending; ++i)
+        assert(verify[row0 + keep + i] == 100 + row0 + keep + i);
+    }
+    // A completed lane can resume with a different token, including zero.
+    // An interrupted lane may have started a new draft suffix at 'start'.
+    const uint32_t end = pos + pending;
+    const auto history = std::span(tokens).first(end);
+    for (uint32_t origin : {0u, start}) for (uint32_t first : {0u, 91u}) {
+      auto plan = resume_mtp(end, first, true, origin, pos - origin, {end, UINT32_MAX, pending});
+      assert(plan.origin == origin && plan.written == pos - origin && plan.replay == pending);
+      auto tail = mtp_inputs(history, end - plan.replay, plan.replay, first);
+      if (pending == 2) assert(tail.front() == tokens[end - 1]);
+      assert(tail.back() == first && plan.origin + plan.written + tail.size() == end);
+      assert(mtp_checkpoint_rows(pos, true, origin, plan.written) == pos - origin);
+      assert(!mtp_checkpoint_rows(end, true, origin, plan.written));  // still pending
+      auto warm = resume_mtp(end, first, true, origin, end - origin, {end, first});
+      assert(warm.origin == origin && warm.written == end - origin && warm.replay == 0);
+      auto branch = resume_mtp(end, first + 1, true, origin, end - origin, {end, first});
+      assert(branch.origin == origin && branch.written == end - origin - 1 && branch.replay == 1);
+    }
+  }
+  // Never advertise unwritten rows, or rewind through the origin of a suffix.
+  static_assert(resume_mtp(100, 3, false, 0, 100, {}).origin == 100);
+  static_assert(resume_mtp(100, 3, true, 0, 98, {}).origin == 100);
+  static_assert(resume_mtp(100, 3, true, 0, 99, {99, 4, 1}).origin == 100);
+  static_assert(resume_mtp(100, 3, true, 100, 0, {100, 4}).replay == 0);
+  static_assert(resume_mtp(1, 3, true, UINT32_MAX, 2, {}).origin == 1);
+  static_assert(mtp_checkpoint_rows(99, true, 100, 10) == 0);
+  static_assert(mtp_checkpoint_rows(105, true, 100, 10) == 5);
+  static_assert(mtp_checkpoint_rows(105, false, 100, 10) == 0);
+}
 
 int main() {
   using namespace dankattn::qwen_pf;
+  check_mtp_cuts();
+  check_pending_lane_rows();
   // Reverse worker order so a cross-range dependency cannot pass by accident.
   for (uint32_t p0 : {0u, 3u, 131071u}) for (uint32_t ratio : {1u, 4u, 64u}) {
     constexpr uint32_t rows = 137, rot = 64;
@@ -27,6 +144,21 @@ int main() {
   }
   static_assert(need_last(0, true, true) && need_last(1, true, false));
   static_assert(!need_last(1, true, true) && !need_last(1, false, false));
+  static_assert(need_last(0, true, true, 0) && !need_last(1, true, true, 0));
+  static_assert(!need_last(0, true, false, 0));
+  assert(mtp_count(nullptr, 3, 1) == 3);
+  assert(mtp_count("0", 3, 1) == 1);  // KLO must always create a first draft.
+  assert(mtp_count("0", 2) == 0);     // XN=0 disables extensions.
+  for (auto invalid : {"", "-1", "3x", "4294967296"}) assert(mtp_count(invalid, 2) == 2);
+  static_assert(!mtp_can_extend(3, 0, 13, 16, 15));
+  static_assert(!mtp_can_extend(0, 2, 13, 16, 15));
+  static_assert(!mtp_can_extend(3, UINT32_MAX, UINT32_MAX, 16, 15));
+  static_assert(!mtp_can_extend(13, 2, 15, 16, 15));
+  static_assert(!mtp_can_extend(3, 2, 13, 16, 4));
+  static_assert(mtp_can_extend(11, 2, 13, 16, 13));
+  uint32_t chain = 3;
+  while (mtp_can_extend(chain, 2, 13, 16, 7)) chain += 2;
+  assert(chain == 7);
   static_assert(!overwrite_ring(2047, 2048) && overwrite_ring(2048, 2048));
   static_assert(ring_complete(1024, 1024, 1024, 2048));
   static_assert(ring_complete(8192, 8192, 2048, 2048));

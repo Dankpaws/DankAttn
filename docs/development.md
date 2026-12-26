@@ -189,8 +189,11 @@ Conversion scripts for `tencent/Hy4-flash` live in `hy4/convert/`:
 
 ## Verification & Tests
 
-Install `requirements.lock` and `tests/requirements-ci.txt` in the same environment,
-then run `sh tests/ci_cpu.sh`. The OpenChamber unit tests use Playwright
+In a fresh virtual environment, run
+`python -m pip install -r requirements.lock -r tests/requirements-ci.txt`.
+Resolving both files together keeps the server's OpenCV version in the tests.
+Install CPU PyTorch as in the [CPU workflow](../.github/workflows/ci-cpu.yml)
+for the pack conversion tests, then run `sh tests/ci_cpu.sh`. The OpenChamber unit tests use Playwright
 without downloading a browser. The browser smoke suite is separate. On the Studio the maintainer runs
 [the on-demand workflow](../.github/workflows/studio-gate.yml) on the merge commit.
 The build target determines which weights it exercises.
@@ -198,12 +201,12 @@ The build target determines which weights it exercises.
 | Target | Checks |
 | --- | --- |
 | `qwen4` | W4 exactness suite, Prime 16-row verification against single-row logits, and shared quantized matrix multiplication against a CPU reference. |
-| `active` (default) | The Qwen4 checks plus two Hy4 v4 score runs on the same input to check repeatability. |
-| `all` | Also build Inkling and ERNIE and run their score checks when the packs are installed. Check ERNIE 16-row verification in exact mode when present. |
+| `active` (default) | Runs the same Qwen4 build and checks as `qwen4`. Run the separate NemoChonk checks below for changes to that engine. |
+| `all` | Builds all engines including NemoChonk. Adds legacy Hy4, Inkling and ERNIE score repeatability checks with their packs and ERNIE 16-row verification in exact mode. |
 
 The live chat and vision smoke test uses W4. The score golden belongs to W4 alone.
 For Prime, `DANKATTN_PRIME_PACK` defaults to `pack-w8mix-cp` beside `DANKATTN_PACK`.
-Set `HY4_PACK` to the CLI's `models/pack-v4-h128-w6` if it isn't under `DANKATTN_PACK_ROOT`.
+For `all`, set `HY4_PACK` to the CLI's `models/pack-v4-h128-w6` if it isn't under `DANKATTN_PACK_ROOT`.
 Actions requires the active inputs for the chosen target. Local runs report absent extra packs
 as skipped. The runner can stop a local server, so use the individual tests below for development.
 
@@ -223,7 +226,16 @@ pack=models/nemochonk-pack
 .venv/bin/python tools/check_pack.py "$pack" nemochonk
 DANKATTN_NC_LANES=2 build/dankattn-nemochonk "$pack" lanecheck
 DANKATTN_NC_LANES=1 DANKATTN_NC_RESUME=1 build/dankattn-nemochonk "$pack" resumecheck
+DANKATTN_NC_LANES=1 build/dankattn-nemochonk "$pack" prefixcheck
+.venv/bin/python tests/nemochonk_lora_routes.py "$pack"
+.venv/bin/python tests/nemochonk_lora_routes.py "$pack" --wo
+.venv/bin/python tests/nemochonk_lora_routes.py "$pack" --gdp-gates
 ```
+
+The LoRA test creates temporary adapters and checks the actual worker's token IDs,
+logprobs, prefix reuse and restart behavior. Use a fresh temporary directory for
+`kvcheck` with `DANKATTN_NC_KV_DIR` and at least two lanes. The CPU scheduler
+fixture uses synthetic logits to force cancellation, fallback and shared-prefix races.
 
 For `pfcheck-large`, save a baseline with `DANKATTN_NC_PFCHECK_SAVE=<file>`.
 On the candidate build set `DANKATTN_NC_PFCHECK_REF=<file>` and
@@ -239,6 +251,38 @@ caches), speculative vs plain decode (greedy and sampled) and `ctest` with and w
 ```sh
 sh build.sh qwen4
 DANKATTN_PACK=models/pack-qwen4-35b-w4g64-cal sh tests/gate.sh
+```
+
+On a W4 pack with DFlash2, also run `tests/qwen_pool_exact.py` and
+`tests/qwen_constrained.py` with Python, passing `build/dankattn` and the pack
+directory. The former compares both lane orders including forced spans. The
+latter checks whether delayed and mixed masks preserve the same seeded choices
+in exact and speculative decoding, with fusion enabled and disabled.
+
+To test prefix snapshots, use same-shape W4 and Prime packs. Set `TMPDIR`
+to a writable directory on the same APFS volume as Prime so the test can
+clone a shard. Both packs stay unchanged.
+
+```sh
+TMPDIR="$SCRATCH" .venv/bin/python tests/qwen_cache.py "$DANKATTN_PACK" "$DANKATTN_PRIME_PACK"
+```
+
+The default attention policy must restore 4,096 tokens. Switching tile
+splits must restore zero from a copy of that same snapshot. The test also
+checks concurrent restore, changed weights, damaged files and shard replacement.
+
+For packs that contain native MTP weights, check draft K/V and index bytes
+after forks, resumed checkpoints, changed successors, and pending lane accepts.
+The test crosses the hidden and token matmul thresholds separately, compares
+full draft steps against cache-only steps and repeats a partial prefill tile.
+The verifier can hide a stale draft cache by rejecting proposals.
+
+```sh
+clang++ -std=c++20 -fobjc-arc -O2 -DDANKATTN_MP=4096 \
+    engine/model.mm engine/ngram.mm engine/qvision.mm tests/qwen_mtp_boundary.mm \
+    -framework Metal -framework Foundation -o build/qwen_mtp_boundary
+DANKATTN_KV8=1 build/qwen_mtp_boundary "$DANKATTN_PACK"
+DANKATTN_KV8=0 build/qwen_mtp_boundary "$DANKATTN_PACK"
 ```
 
 `ptest` (prefill vs 16-row steps) is printed but does not count: the fast prefill matmuls sum in a different order

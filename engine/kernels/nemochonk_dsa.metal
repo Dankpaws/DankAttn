@@ -590,6 +590,9 @@ kernel void nc_dsa_decode(NC_ATTN_BUFFERS, uint3 g [[threadgroup_position_in_gri
 #include "nemochonk_quant.metal"
 
 kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device bfloat* frag [[buffer(1)]],
+#ifdef NC_DSA_LORA_WO
+                         device float* rows [[buffer(2)]],
+#endif
                          uint2 g [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
   uint h = g.x * 16 + g.y;
   part += h * 16 * 258;
@@ -602,6 +605,10 @@ kernel void nc_dsa_merge(device const float* part [[buffer(0)]], device bfloat* 
   }
   // Each SIMD group covers one aligned MX block. Preserve the merge rounding.
   const float v = float(bfloat(val / den));
+#ifdef NC_DSA_LORA_WO
+  // Preserve the same pre-MX activation as nc_dsa_prefill.
+  rows[h * 256 + t] = v;
+#endif
   float scale;
   uchar code;
   frag[frag_off(g.x, g.y * 256 + t, 4096)] = nc_quant_value(v, scale, code);

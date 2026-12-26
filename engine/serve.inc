@@ -355,10 +355,12 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix, size_t d
 }
 
 // Bring m to exactly `prefix` (optionally with MTP pass). Returns the tokens reused.
-uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st, bool with_mtp = false) {
+uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st,
+                    bool with_mtp, uint32_t mtp_next) {
   const uint32_t reused = resume_to(m, prefix, with_mtp ? prefix.size() : 0);
-  if (with_mtp) m.mtp_pos = m.pos;
-  if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), with_mtp, st);
+  if (with_mtp && m.has_df2) m.mtp_pos = m.pos;
+  if (m.pos < prefix.size())
+    m.feed({prefix.begin() + m.pos, prefix.end()}, with_mtp, st, 0, nullptr, {}, mtp_next);
   return reused;
 }
 
@@ -500,16 +502,25 @@ static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint3
 // shared logits. Only save later rows when a jump actually occurs.
 template<class Emit>
 static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok, Emit emit, std::deque<uint32_t>& force, bool& length,
-                        size_t pending_bytes = 0, uint32_t selected = UINT32_MAX, double* verify_ms = nullptr) {
-  // Select the forced token on this row to retain logprobs and penalty counts.
-  if (!q.control.parked() && !force.empty()) {
-    selected = force.front();
-    force.pop_front();
-  } else if (observe_only(q)) {
-    if (selected == UINT32_MAX) selected = static_cast<const uint32_t*>(m.amax_i.contents)[off / row_stride(m)];
-    if (selected >= m.vocab) {
-      q.failure = "sampling failed: native token outside the vocabulary";
-      return false;
+                        size_t pending_bytes = 0, uint32_t winner = UINT32_MAX, double* verify_ms = nullptr) {
+  const bool native = native_unrestricted_ok(q);
+  uint32_t selected = UINT32_MAX;
+  if (!q.control.parked()) {
+    q.control.native = UINT32_MAX;
+    // An explicit choice also goes through the sampler for logprobs and penalties.
+    if (!force.empty()) {
+      selected = force.front();
+      force.pop_front();
+    } else if (observe_only(q) || native) {
+      // Joint forwards return the driver's choices by value. Only a local
+      // forward (prefill or slot decode) writes this lane's private amax_i.
+      if (winner == UINT32_MAX) winner = static_cast<const uint32_t*>(m.amax_i.contents)[off / row_stride(m)];
+      if (winner >= m.vocab) {
+        q.failure = "sampling failed: native token outside the vocabulary";
+        return false;
+      }
+      if (native) q.control.native = winner;
+      else selected = winner;
     }
   }
   std::vector<uint8_t> pending;
@@ -519,14 +530,15 @@ static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok,
     size_t last = 0;
     for (size_t i = 0; i < f.size(); i += qwen::MP) {
       double ms = 0;
-      last = m.step({f.begin() + i, f.begin() + std::min(f.size(), i + qwen::MP)}, &ms).size() - 1;
+      const auto choices = m.step({f.begin() + i, f.begin() + std::min(f.size(), i + qwen::MP)}, &ms);
+      last = choices.size() - 1;
+      if (native) q.control.native = choices.back();
       if (verify_ms) *verify_ms += ms;
     }
     return last * row_stride(m);
   };
   const bool sampled = dankattn::sched::sample_or_jump_forward_gpu(
-      inbox_state(), q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok, emit, feed_ff, m.cap, length, m.mtl4, selected,
-      native_unrestricted_ok(q) ? static_cast<const uint32_t*>(m.amax_i.contents) : nullptr);
+      inbox_state(), q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok, emit, feed_ff, m.cap, length, m.mtl4, selected);
   if (!pending.empty()) memcpy(next, pending.data(), pending.size());
   return sampled;
 }
@@ -848,7 +860,7 @@ struct Server {
     }
     if (!on) return false;
     qwen::Model& m = *lanes[r.lane];
-    m.mtp_pos = m.pos;
+    if (m.has_df2) m.mtp_pos = m.pos;
     qwen::SpecStats st;
     r.x = r.feed(m, seq, &st);
     memcpy(m.seed_h_lane[r.lane].contents, m.seed_h.contents, m.seed_h.length);
@@ -908,8 +920,11 @@ struct Server {
       }
       flush();
     }
-    for (Run* r : forcing)
+    for (Run* r : done) lanes[r->lane]->keep_mtp_tail(*lanes[0], r->acc.size());
+    for (Run* r : forcing) {
+      lanes[r->lane]->keep_mtp_tail(*lanes[0], r->acc.size());
       if (!feed_force(*r)) done.push_back(r);
+    }
     for (Run* r : done) {
       finish_run(*r);
       runs.erase(std::find_if(runs.begin(), runs.end(), [&](auto& p) { return p.get() == r; }));
@@ -973,7 +988,7 @@ struct Server {
     // A cold long worker must also yield to newly arriving slot work.
     if (pf_dec_chunk > 0 && (any_decoding || (lending && m.cap > base_cap)) && rem > pf_dec_chunk) {
       // Interleave chunked prefill with active decoding lanes so they never freeze on long prompts.
-      if (r->spec) m.mtp_pos = m.pos;
+      if (draft_ring) m.mtp_pos = m.pos;
       r->pf_next = m.pos;
       lane_used[k] = ++tick;
       runs.push_back(std::move(r));
@@ -990,7 +1005,7 @@ struct Server {
     if (r->spec) {
       // as generate() with speculation: the remaining prompt goes through the MTP pass too, whose last row
       // drafts the first token; the draft cache picks up at the resume point
-      m.mtp_pos = m.pos;
+      if (draft_ring) m.mtp_pos = m.pos;
       r->x = r->feed(m, {q->ids.begin() + m.pos, q->ids.end()}, &st);
       memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
       m.spec_level = 0;
@@ -1010,7 +1025,7 @@ struct Server {
   }
   // Sample the current logits row on an exact (constrained/logprobs/penalties) pool lane and emit it.
   // Returns true while the run remains active, false when finished/cancelled.
-  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0, uint32_t selected = UINT32_MAX) {
+  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0, uint32_t winner = UINT32_MAX) {
     qwen::Model& m = *lanes[r.lane];
     auto emit_e = [&](uint32_t t) -> bool {
       {
@@ -1023,7 +1038,7 @@ struct Server {
       return r.n >= r.max_new || m.pos + 2 >= m.cap;
     };
     uint32_t tok = 0;
-    const bool sampled = sample_full(m, *r.q, logits_off, tok, emit_e, r.force, r.length, pending_bytes, selected);
+    const bool sampled = sample_full(m, *r.q, logits_off, tok, emit_e, r.force, r.length, pending_bytes, winner);
     if (!sampled) {
       std::lock_guard<std::mutex> g(out_mu);
       flush();
@@ -1099,7 +1114,7 @@ struct Server {
     r.pf_next = r.reused = r.forked = uint32_t(copied);
     if (r.spec) {
       // As with PF_TRIM, cancellation must invalidate a partially refilled ring.
-      m.mtp_pos = m.pos;
+      if (m.has_df2) m.mtp_pos = m.pos;
       r.skipped_df2 = m.has_df2 && !m.df2_lane_ok();
     }
   }
@@ -1177,7 +1192,8 @@ struct Server {
       if (prediction.rows >= 64 && chunk.size() >= 64)
         next = {r.q->ids.data() + end, prediction.rows};
     }
-    const uint32_t last = m.feed(chunk, r.spec, &st, remaining, ple, next);
+    const uint32_t mtp_next = end < total ? r.q->ids[end] : UINT32_MAX;
+    const uint32_t last = m.feed(chunk, r.spec, &st, remaining, ple, next, mtp_next);
     if (m.pos < r.df2_ready || (r.skipped_df2 && r.prefilling())) m.df2_synced = false;
     r.pre_ms += float(st.prefill_ms);
     if (!r.prefilling()) {
@@ -1227,13 +1243,13 @@ struct Server {
         const size_t i = indices[start + j];
         Run& r = *runs[i];
         if (r.exact) {
-          const uint32_t selected = observe_only(*r.q) ? choices[j][0] : UINT32_MAX;
-          if (!exact_sample_and_emit(r, j * stride, (count - j - 1) * stride, selected)) done.push_back(i);
+          if (!exact_sample_and_emit(r, j * stride, (count - j - 1) * stride, choices[j][0])) done.push_back(i);
           continue;
         }
         if (r.spec) {  // a plain step skipped a draft position
           r.acc.clear();
-          active[j]->mtp_pos = active[j]->pos;
+          if (active[j]->has_df2) active[j]->mtp_pos = active[j]->pos;
+          else active[j]->mtp_synced = false;
           active[j]->spec_level = 0;
         }
         r.x = choices[j][0];
@@ -1285,7 +1301,7 @@ struct Server {
     r->spec = lane_spec && L.has_mtp;
     qwen::SpecStats st2;
     if (r->spec) {
-      L.mtp_pos = L.pos;
+      if (L.has_df2) L.mtp_pos = L.pos;
       r->x = L.feed({said.back()}, true, &st2);
       memcpy(L.seed_h_lane[k].contents, L.seed_h.contents, L.seed_h.length);
       L.spec_level = 0;
@@ -1601,7 +1617,7 @@ struct Server {
     const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::VMAX) &&
                           std::all_of(g.begin(), g.end(), [](const ReqP& q) { return (q->flags & 1) != 0; });
     qwen::SpecStats pst;
-    const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst, use_spec);
+    const uint32_t reused = prefill_to(drv, {g[0]->ids.begin(), g[0]->ids.begin() + P}, &pst, use_spec, g[0]->ids[P]);
     const double ms_prefix = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (uint32_t k = 1; k < N; k++) lanes[k]->fork_from(drv);
     const double ms_fork = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - ms_prefix;
@@ -1618,7 +1634,7 @@ struct Server {
       qwen::Model& m = *lanes[k];
       if (k) set_sampling(m, *g[k]);
       qwen::SpecStats st;
-      if (use_spec) m.mtp_pos = m.pos;
+      if (use_spec && m.has_df2) m.mtp_pos = m.pos;
       x[k] = m.feed(std::vector<uint32_t>(g[k]->ids.begin() + P, g[k]->ids.end()), use_spec, &st);
       if (use_spec) {
         memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
@@ -1693,9 +1709,14 @@ struct Server {
           }
           flush();
         }
-        for (uint32_t k : done) finish_lane(k);
+        for (uint32_t k : done) {
+          L[k]->keep_mtp_tail(drv, acc[k].size());
+          finish_lane(k);
+        }
         continue;
       }
+      if (spec_active)
+        for (uint32_t k = 0; k < N; ++k) if (on[k]) L[k]->mtp_synced = false;
       spec_active = false;
       std::vector<qwen::Model*> act;
       std::vector<uint32_t> idx;

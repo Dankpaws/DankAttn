@@ -183,6 +183,37 @@ greedy output against speculative decoding at depths 1–4. Supply a pack
 with MTP. A separate baseline binary must use the same arithmetic.
 For comparisons across precision changes, use the FP32 fixture gate.
 
+## Trunk LoRA adapters
+
+Set `DANKATTN_NC_LORA` to a PEFT adapter directory or a safetensors file.
+For named slots use `DANKATTN_NC_LORAS=red=/path/a,blue=/path/b@0.5`
+(up to 15). The first adapter is the default. Scale zero disables its effect
+while keeping the slot. With multiple adapters the default is decode-only,
+so the first token uses base prompt logits. Set `DANKATTN_NC_LORA_DECODE_ONLY=0`
+for adapted prompts and separate prompt caches. Both modes support the same sites.
+
+Use the packed block number in place of `NN`, for example `b03.mqa.wo`.
+One adapter can combine any of these targets present in the selected pack.
+
+| Component | Target names |
+| --- | --- |
+| Final hidden state and vocabulary | `final.readout`, `output.weight` |
+| GDP | `bNN.gdp.{wqkv,wo_gate,wo,w_decay,w_beta}` |
+| MQA | `bNN.mqa.{wq,wk,wv,wo}` |
+| Sparse index | `bNN.idx.{wq_b,wk,weights_proj}` |
+| Dense FFN | `bNN.dense.{in,w1,w2}` |
+| Router, routed latent and shared FFN | `bNN.moe.{gate,down_proj,up_proj,shared_in,shared_w1,shared_w2}` |
+
+Sparse index targets require a context cap above 2,048 and can affect
+selection only after the sequence exceeds 2,048 tokens. The readout and
+FFN input residuals are 3,072 × 3,072. Other shapes match the pack.
+For `b03.mqa.wo`, use `lora_A.weight` shaped [rank, 4096] and
+`lora_B.weight` shaped [3072, rank]. Both plain and `.default.weight`
+suffixes are supported. Each projection must have one unambiguous A/B pair.
+Registration rejects nonfinite weights, invalid scales, shape mismatches
+and unsupported targets, including embeddings, norms, convolution, grouped
+experts, vision and the MTP draft model.
+
 ## Optional overlays
 
 The MTP block concatenates normalized next-token embedding first and normalized
@@ -467,8 +498,9 @@ shared extension remains in the cache, eviction treats that ancestor as a
 branch point so the parent can resume from the same state. This preference
 can yield to memory pressure. Exact hits need saved logits. A speculative reader privately copies pages starting with the
 first uncommitted draft row, even if the target ends on a full page. A failed
-copy releases its temporary pins and falls back to cold prefill. Cache state
-lasts only for the worker lifetime. Use a single trust domain per worker.
+copy releases its temporary pins and falls back to cold prefill. By default
+cache state lasts only for the worker lifetime. Use a single trust domain
+per worker and cache directory.
 
 The server reports the allocated lane count at `/v1/metrics`. For test
 servers only, `DANKATTN_NC_TIMINGS=1` adds per-token timings to single-choice
@@ -476,10 +508,43 @@ chat usage. The server retains one timestamp per committed token for the
 request and sends the intervals at completion. Resumed and multiple-choice
 requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 
+### Adapter routing and persistent prefixes
+
+Use the [registered LoRA aliases](#trunk-lora-adapters) in the request's
+`model` field. With `DANKATTN_NC_LORAS`, the configured model ID selects
+the first adapter and `<model-id>-base` selects the unadapted model.
+Duplicate and reserved aliases fail during startup. Decode-only mode shares
+base prompt rows but excludes adapted assistant rows from subsequent base
+prefill. When the adapter participates in prefill, prefix reuse is scoped
+to that adapter.
+
+Set `DANKATTN_NC_KV_DIR` to a private, writable directory to persist paged
+checkpoints across restarts. These files include prompt token IDs and model
+state. Give each running worker its own directory. Version 2 starts cold and
+leaves older files untouched. Pack and prefill settings select a subdirectory.
+Full-prefill adapter weights and their slot order also affect that selection.
+The disk budget applies separately to each subdirectory. Account for retained
+files when switching packs or settings.
+
+Only complete immutable pages are shared. Their identity covers the token
+prefix and the saved page contents. A warm continuation can compute different
+KV for the same tokens as a single wide prefill. Speculative pages also
+include the successor needed by the last draft row. Target-only checkpoints
+omit draft data and resume without speculation, even in a draft-capable
+worker. Failed reads invalidate the affected
+entries so that a subsequent prefill can repair them. Successful reads update
+eviction order across restarts.
+
 ### Environment variables and opt-in flags
 
 | Variable | Default | Mode | Behavior |
 | --- | --- | --- | --- |
+| `DANKATTN_NC_KV_DIR` | Unset | Paged, opt-in | Store prompt checkpoints on disk. |
+| `DANKATTN_NC_KV_DISK_GIB` | `64` | Disk | Evict least recently used checkpoints above this budget, retaining the newest checkpoint. |
+| `DANKATTN_NC_KV_MIN_TOKENS` | `1024` | Disk | Minimum prefix length for ordinary saves. |
+| `DANKATTN_NC_KV_CODEC` | LZ4 | Disk | Set to `raw` to skip compression. |
+| `DANKATTN_NC_COALESCE` | `0` | Paged, opt-in | Share a cold prompt prefix between simultaneous text requests. |
+| `DANKATTN_NC_ADMIT_PREFIX` | `0` | Paged, opt-in | Prefer a warm prefix within a bounded queue window. Fall back to FIFO if the preferred request cannot reserve pages. |
 | `DANKATTN_NC_LANES` | Automatic for serving | `1..16` | Explicit lane count subject to the engine budget. `1` selects the single-slot path. |
 | `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
 | `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Radix checkpoint target. `0` disables checkpoints while retaining paged KV. Positive targets are clamped to 4–64, then reduced to fit available memory. |
