@@ -254,6 +254,18 @@ directory. The former compares both lane orders including forced spans. The
 latter checks whether delayed and mixed masks preserve the same seeded choices
 in exact and speculative decoding, with fusion enabled and disabled.
 
+For packs that contain native MTP weights, check the draft K/V bytes after
+forks, resumed checkpoints, changed successors, and pending lane accepts.
+The verifier can hide a stale draft cache by rejecting proposals.
+
+```sh
+clang++ -std=c++20 -fobjc-arc -O2 -DDANKATTN_MP=4096 \
+    engine/model.mm engine/ngram.mm engine/qvision.mm tests/qwen_mtp_boundary.mm \
+    -framework Metal -framework Foundation -o build/qwen_mtp_boundary
+DANKATTN_KV8=1 build/qwen_mtp_boundary "$DANKATTN_PACK"
+DANKATTN_KV8=0 build/qwen_mtp_boundary "$DANKATTN_PACK"
+```
+
 `ptest` (prefill vs 16-row steps) is printed but does not count: the fast prefill matmuls sum in a different order
 from decode (`PTEST_STRICT=1` counts it). Speculative and plain decode stay identical. Another pack needs its own
 golden hash: `DANKATTN_GATE_GOLDEN=<file> sh tests/gate.sh --bless` once, on a build you trust.
