@@ -33,9 +33,9 @@ from types import MappingProxyType, SimpleNamespace
 
 from json_schema_dfa import (
     JsonSchemaDFA, MaskIds, VocabMasker, _JSON_BOUNDARY, _JSON_CHARS, _grammar_cache_enabled,
-    _init_grammar, _json_program, _mask_ids, _resolve_ref, _scan_runs, _token_tables, token_bytes,
+    _init_grammar, _json_program, _mask_ids, _scan_runs, _token_tables, token_bytes,
 )
-from qwen4_tools import CALL_CLOSE, CALL_OPEN, _schema_type
+from qwen4_tools import CALL_CLOSE, CALL_OPEN, _parameter_schema, _schema_type
 
 THINK_END = "\ufdd2"
 REJECT = "\ufdd3"
@@ -380,7 +380,7 @@ def _tool_program(cached, tools, required, only, parallel):
         root = fn.get("parameters")
         if fn.get("strict") is True and isinstance(root, dict):
             for key, raw in (root.get("properties") or {}).items():
-                sch = _resolve_ref(raw or {}, root)
+                sch = _parameter_schema(raw or {}, root)
                 values[name, key] = _value_program(True, raw, sch, root)
     return MappingProxyType(fns), tuple(names), MappingProxyType(values)
 
@@ -429,7 +429,7 @@ class ToolGrammar:
         if not self._strict():
             return None
         root = self._params()
-        return _resolve_ref((root.get("properties") or {}).get(self.key) or {}, root)
+        return _parameter_schema((root.get("properties") or {}).get(self.key) or {}, root)
 
     # -- state machine -------------------------------------------------------------------------------
     def clone(self):

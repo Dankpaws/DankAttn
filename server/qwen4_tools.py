@@ -34,7 +34,7 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from json_schema_dfa import exact_dumps, schema_validator
+from json_schema_dfa import _resolve_ref, exact_dumps, schema_validator
 from referencing.exceptions import Unresolvable
 
 from engine_frontend import BadRequest, ToolCallError
@@ -49,6 +49,15 @@ _PARAM_CLOSE_RE = re.compile(r"\r?\n</parameter[0-9]*>(?:\r?\n|\Z)")
 _PARAM_NEXT_RE = re.compile(r"\r?\n(?=<parameter=)|\Z")
 # complete calls, and (for streamed content) a trailing call that never closed
 STRIP_RE = re.compile(re.escape(CALL_OPEN) + r".*?(?:" + re.escape(CALL_CLOSE) + r"|\Z)", re.S)
+
+
+def _parameter_schema(schema, root):
+    """Resolve the same local type information for masking and delivery."""
+    if not isinstance(schema, dict):
+        return {}
+    if "$ref" in schema or "allOf" in schema:
+        return _resolve_ref(schema, root)
+    return schema
 
 
 def _schema_type(schema: Any) -> str | None:
@@ -84,6 +93,9 @@ def _schema_type(schema: Any) -> str | None:
 
 
 def decode_value(raw: str, schema: Any = None) -> Any:
+    # A string const is a raw tool value even without an explicit type.
+    if isinstance(schema, dict) and isinstance(schema.get("const"), str):
+        return raw
     kind = _schema_type(schema)
     if kind == "string":
         # Nullable raw strings reserve bare null for absence and "null" for literal text.
@@ -156,14 +168,14 @@ def validators_for(tools, *, strict_only: bool = False):
     return validators
 
 
-def _properties(name: str, tools) -> dict:
+def _parameters(name: str, tools) -> dict:
     for t in tools or []:
         if not isinstance(t, dict):
             continue
         fn = t.get("function") if isinstance(t.get("function"), dict) else t
         if fn.get("name") == name:
-            props = (fn.get("parameters") or {}).get("properties") or {}
-            return props if isinstance(props, dict) else {}
+            params = fn.get("parameters")
+            return params if isinstance(params, dict) else {}
     return {}
 
 
@@ -207,11 +219,14 @@ def parse_call(inner: str, tools, validators=None) -> dict:
     params = _parse_params(m.group("body"))
     if params is None:
         raise ToolCallError("malformed_tool_call", f"tool call {name!r} has text outside its <parameter> blocks")
-    schemas = _properties(name, tools)
+    root = _parameters(name, tools)
+    schemas = root.get("properties")
+    if not isinstance(schemas, dict):
+        schemas = {}
     if any(not k for k, _ in params) or len({k for k, _ in params}) != len(params):
         raise ToolCallError("malformed_tool_call", "empty or duplicate parameter name")
     try:
-        args = {k: decode_value(v, schemas.get(k)) for k, v in params}
+        args = {k: decode_value(v, _parameter_schema(schemas.get(k), root)) for k, v in params}
         arguments = exact_dumps(args, separators=(", ", ": "))
         arguments.encode("utf-8")  # reject lone surrogates from nested JSON
         if validators is not None:

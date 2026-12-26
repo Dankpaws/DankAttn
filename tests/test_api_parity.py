@@ -803,6 +803,22 @@ class TestMultiChoiceAndEndpoints(unittest.TestCase):
             self.assertEqual(usage["cache_read_input_tokens"], 3)
             self.assertEqual(usage["input_tokens"], len("[user]test") - 3)
 
+    def test_anthropic_exact_tool_arguments(self):
+        from decimal import Decimal
+        app = FastAPI()
+
+        @app.post("/v1/chat/completions")
+        async def chat(request: Request):
+            args = '{"id":1.000000000000000001,"nested":[2e400]}'
+            call = dict(function=dict(name="find", arguments=args))
+            return dict(choices=[dict(message=dict(tool_calls=[call]), finish_reason="tool_calls")])
+
+        ac.register_anthropic_routes(app, "m", None, None, Request.json, None, ValueError)
+        res = TestClient(app).post("/v1/messages", json=dict(messages=[dict(role="user", content="test")]))
+        self.assertEqual(res.status_code, 200, res.text)
+        block = json.loads(res.text, parse_float=Decimal)["content"][0]
+        self.assertEqual(block["input"], {"id": Decimal("1.000000000000000001"), "nested": [Decimal("2e400")]})
+
     def test_anthropic_cached_tokens_and_streaming_tools(self):
         xml = (
             "<tool_calls:opensource><tool_call:opensource>read_file\n"

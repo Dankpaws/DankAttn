@@ -43,6 +43,20 @@ def args(calls, i=0):
 
 
 class TestParse(unittest.TestCase):
+    def test_strict_string_literal_and_local_ref_survive_delivery(self):
+        from qwen4_grammar import ToolGrammar
+        from qwen4_tools import validators_for
+
+        for raw in ("123", "true", "null"):
+            for prop in ({"const": raw}, {"$ref": "#/$defs/string"}):
+                schema = {"type": "object", "properties": {"path": prop}, "required": ["path"],
+                          "$defs": {"string": {"type": "string", "enum": [raw]}}}
+                tools = [{"type": "function", "function": {"name": "read", "strict": True, "parameters": schema}}]
+                text = call(("path", raw))
+                self.assertEqual(ToolGrammar(tools, required=True).forced_prefix(), text)
+                _, calls = parse_content(text, tools, validators=validators_for(tools))
+                self.assertEqual(args(calls), {"path": raw})
+
     def test_schema_aware_values(self):
         content, calls = parse_content(
             "Let me look." + call(("path", "123"), ("n", "5"), ("opts", '{"a": 1}'), ("tags", '["x"]'),
