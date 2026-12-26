@@ -66,3 +66,125 @@ One full prefill supplies the recurrent snapshot and backing store. Resolve the 
 | [W4](studio-results/expAB/swarm-64k-w4.jsonl) | 139.7 · 1/1 | 421.3 · 4/4 | 655.3 · 7/8 | **939.9 · 13/16** | 3.125667 ms |
 
 Both 16-lane runs requested 1,024 pages with 191 unique (81.34765625% overlap). Prior batches left 160 hits, so only 31 pages required reads (12,062,720 bytes). The SSD timing includes those hits. Full KV projects 16 independent allocations. The displayed 26.29/0.52 GiB suggests 50.6×, while the receipt bytes give **50.46×** (28,227,403,776 / 559,415,296). Lane KV excludes weights, the 380 MiB pager arena, backing file, recurrent state and scratch. Throughput excludes selection, resolve, gather and query prefill.
+
+### Experiment C · Indexer-free dense + KV8 + DFlash2
+
+Verified on Mac Studio M5 Ultra (`DANKATTN_MTL4=1 DANKATTN_LAZY_KV=0 DANKATTN_DRAFTER=dflash2`, `reuse-64k`, `N=65536, B=1024`, `policy=graph`, `--gen 128 --queries 4`, ignoring EOS during steady-state timing):
+
+- **Exactness (60/60 trials):** Every single arm across Prime BF16, Prime KV8, and W4 KV8 passed **`exact = yes`** (100% token-for-token match over all 128 generated tokens: `retained_dense_greedy == retained_greedy`, `retained_dense_dflash2 == retained_dense_greedy`, `full_dflash2 == full_greedy`).
+- **KV & Pager Payload Shrink:**
+  - Prime BF16 (`full` → `retained` → `retained_dense`): `1,679.22 → 33.34 → 27.50 MiB` (`389,120 → 327,680 B/page`, -15.8%; `gather_ms` `0.53 → 0.29 ms`; greedy decode `130.5 → 143.5 → 144.3 tok/s`, **+10.6%**).
+  - Prime KV8 (`full` → `retained` → `retained_dense`): `1,016.64 → 20.45 → 14.61 MiB` (**114.9× smaller than full BF16**; `174,080 B/page`, **-55.3% pager payload**; `write_ms` `350.2 → 66.0 ms`, **5.3× faster SSD write**; greedy decode `141.6 tok/s`, `retained_dense_dflash2` up to **`166.5 tok/s`**).
+  - W4 KV8 (`full` → `retained_dense`): `1,016.64 → 14.61 MiB`; greedy decode `130.9 → 145.9 tok/s` (+11.5%); **`retained_dense_dflash2`** hit **`133.1–310.1 tok/s`** across the 4 queries (mean **`219.7 tok/s`** vs `161.5 tok/s` `full_dflash2`, **+36% faster than full DFlash2** and **+68% faster than full greedy**, peak `1.95` accepted drafts/round).
+
+Receipts: [spec-64k-prime-bf16.jsonl](studio-results/expC/spec-64k-prime-bf16.jsonl), [spec-64k-prime-kv8.jsonl](studio-results/expC/spec-64k-prime-kv8.jsonl), [spec-64k-w4-kv8.jsonl](studio-results/expC/spec-64k-w4-kv8.jsonl).
+
+### Scope
+
+The workloads plant facts, operators, misleading identifiers and dependency chains in source text. They test targeted retrieval. They do not establish open-ended whole-repository synthesis, long-generation quality or production concurrency. Only full-budget identity establishes exactness. Post-prefill preserves full-prefix GDN state but still requires full initial KV and linear backing storage. Neither method bounds future generation memory. Keep the benchmark opt-in via `DANKATTN_RETENTION_BENCH`. Serving remains unchanged.
+
+## File inventory and proposed merge order
+
+Snapshot from `git status -uall` and `git diff --stat`. The engine diff has five tracked files, 267 insertions and no deletions. The new benchmark tree is untracked in this checkout, so the diff stat excludes it. Paths below are relative to `bench/retention/` except `engine/...` at the repository root. Brace lists enumerate files.
+
+**Macro-off invariant.** Removing the benchmark guards and selecting their original branches must recover the base source bytes. This passes against `c2915c6` for `engine/main.mm` (+12 CLI), `engine/model.h` (+25 state and declarations), `engine/model.mm` (+65 allocation and pipelines), `engine/step.inc` (+101 attention, lane and speculative offsets) and `engine/kernels/attn.metal` (+64 dense preparation). This is a source check, with binary reproducibility untested.
+
+Submit six sequential PRs to `Dankpaws/DankAttn` `main`, rebasing each after its predecessor lands. Each PR builds on merged dependencies. Split shared files by the functionality below, adding each CLI declaration and dispatch only with its implementation. Keep code and matching tests together, then commit receipts separately within each PR.
+
+| PR | Exact files or hunks | Required Studio gate |
+|---|---|---|
+| 1 · Desktop controls and indexed selector | `README.md` desktop probe section, `probe.py`, `check.py`, `select.cpp`, `select_v2.h`, `select_v2.cpp`, `test_select_v2.cpp`, `{control,pilot,identity,short,long,heldout,wider}.json` | Run selector and desktop receipt checks below. Require exact legacy parity, geometry, symbol and scope tests. Record 16K–128K warm medians. |
+| 2 · Parallel pager bridge | `README.md` reuse section, `pager.cpp`, `reuse.py`, `check_reuse.py`, `reuse-{control,8k}.json`, `native-{control,8k,16k,wide}.json` | Compile bridge and run existing Metal pager test. Require eviction and replay integrity. Exercise the bridge with fresh desktop reuse receipts before merge. |
+| 3 · Post-prefill Metal benchmark | `engine/{main.mm,model.h,model.mm,step.inc}` single-lane indexed path and `retain`, `native.mm`, `studio_gen.py`, `check_native.py`, `run_studio.sh`, `README.md` Studio section, round 1 and 2 files below | Build 3. Both packs must pass identity, hashes and hard 6/6. Check probe coverage and paired reuse deltas against the table, including repeats and the 16K losses. |
+| 4 · Query-first | `engine/main.mm` (`retain-qf`), `query_first.mm`, `run_studio.sh` link update, four A files below | Build 4. Repeat identity. Run all four A configurations on Prime. Require 17/17 and zero losses at 64K/1,024 for `clean_graph`. Report cold times and separate index cost. |
+| 5 · Shared-prefix lanes | `engine/main.mm` (`retain-swarm`), `engine/step.inc` lane hunks, `swarm_bench.mm`, `run_studio.sh` link update, two B files below, `STUDIO_REPORT.md` through B | Build 5. Repeat identity. Both packs must pass page hashes at 1/4/8/16 lanes. Compare batch-on/off first-six IDs, union accounting, KV bytes, accuracy and decode rates. |
+| 6 · Dense retained attention and speculation | `engine/{main.mm,model.h,model.mm,step.inc,kernels/attn.metal}` dense and speculative hunks including `retain-spec`, `spec_bench.mm`, `run_studio.sh` link update, `STUDIO_REPORT.md` C update | Build 6. Repeat identity and B regression. With KV8 off/on and a compatible DFlash2 overlay, require speculative IDs equal corresponding greedy IDs, dense/indexed parity within the dense budget, fixed KV capacity and no dense `rawk` or `bk`. Hold for Studio evidence. |
+
+Receipt inventory under `studio-results/` (all names end in `.jsonl`).
+
+- PR 3 `round1/` — `id-1k`, `hard-16k-b512`, `{probe,reuse}-16k-b{512,2048}`, `reuse-32k-b1024`.
+- PR 3 `round2/` — `hard-16k-b512`, `reuse-16k-b{512,2048}`, `reuse-32k-b1024`, `reuse-64k-b{1024,2048}`, `w4-{id-1k,hard-16k-b512,reuse-32k-b1024}`.
+- PR 4 `expAB/` — `qf-hard-16k-b512`, `qf-reuse-32k-b1024`, `qf-reuse-64k-b{1024,2048}`.
+- PR 5 `expAB/` — `swarm-64k-{prime,w4}`.
+- PR 6 `expC/` — `spec-64k-prime-bf16`, `spec-64k-prime-kv8`, `spec-64k-w4-kv8`.
+
+## Build and gate commands
+
+Run from the repository root in Bash on the Studio. Set `PRIME` and `W4` to pack directories. Use Python with `tokenizers` and `jinja2`. For every engine PR build the ordinary target too and check macro-off bytes against its base. The current `run_studio.sh` links only PR 3 sources. Until its planned updates land, use build 6 for the complete working tree.
+
+```bash
+set -euo pipefail
+r=bench/retention
+mkdir -p build
+# PR 1
+xcrun clang++ -std=c++20 -O2 -DRETAIN_TEST_SCORES "$r"/{select.cpp,test_select_v2.cpp,select_v2.cpp} -o build/test_select_v2
+build/test_select_v2
+python3 "$r/check.py" "$r"/{identity,short,long,heldout,wider}.json
+# PR 2
+xcrun clang++ -std=c++20 -O2 -c "$r/pager.cpp" -o build/retention-pager.o
+xcrun clang++ -std=c++20 -fobjc-arc -O2 bench/kv_pager_test.mm -framework Metal -framework Foundation -o build/kv_pager_test
+build/kv_pager_test "$PWD"
+# PRs 3–6, set pr to the PR being tested
+pr=6
+src=("$r"/{native.mm,pager.cpp,select_v2.cpp})
+if ((pr >= 4)); then src+=("$r/query_first.mm"); fi
+if ((pr >= 5)); then src+=("$r/swarm_bench.mm"); fi
+if ((pr >= 6)); then src+=("$r/spec_bench.mm"); fi
+bin=build/dankattn-retention
+sh build.sh qwen4 build/dankattn-standard
+sh build.sh qwen4 "$bin" -DDANKATTN_RETENTION_BENCH "${src[@]}"
+python3 "$r/studio_gen.py" --self-test
+export DANKATTN_MTL4=1 DANKATTN_KV8=0 DANKATTN_LANE_BATCH=1
+```
+
+Generate a fresh directory for each pack, suite and budget. The seeds below reproduce the planted answer sequences with the current generator. The JSONL lacks explicit seeds and corpus hashes. Keep the generated vocabulary beside native trials for `check_native.py`.
+
+```bash
+retention_case() {
+  pack=$1
+  budget=$4
+  d=$(mktemp -d "$PWD/build/retention.XXXXXXXX")
+  mkdir "$d/pager"
+  python3 "$r/studio_gen.py" --pack "$pack" --suite "$2" --length "$3" --seed "$5" --out-dir "$d"
+  args=("$d/prefix.bin" "$d/questions.jsonl" --vocab "$d/vocab.bin" --budget "$budget")
+}
+pol=recent,longest,idf,symbol,graph,clean_graph
+retention_native() {
+  retention_case "$@"
+  "$bin" "$pack" retain "${args[@]}" --policies "$pol" --pager-dir "$d/pager" --new 6 --out "$d/trials.jsonl"
+  python3 "$r/check_native.py" --policies "$pol" "$d/trials.jsonl"
+}
+for p in "$PRIME" "$W4"; do
+  retention_native "$p" identity 1024 1024 73
+  retention_native "$p" hard 16384 512 521
+  retention_native "$p" reuse 32768 1024 349
+done
+for b in 512 2048; do
+  retention_native "$PRIME" probe 16384 "$b" 97
+  retention_native "$PRIME" reuse 16384 "$b" 349
+done
+for b in 1024 2048; do retention_native "$PRIME" reuse 65536 "$b" 349; done
+
+# PR 4
+for fixture in 'hard 16384 512 521' 'reuse 32768 1024 349' 'reuse 65536 1024 349' 'reuse 65536 2048 349'; do
+  retention_case "$PRIME" $fixture
+  "$bin" "$pack" retain-qf "${args[@]}" --policies graph,clean_graph,idf,longest --new 6 --out "$d/qf.jsonl"
+done
+# PR 5
+for p in "$PRIME" "$W4"; do
+  for batch in 1 0; do
+    retention_case "$p" reuse 65536 1024 349
+    DANKATTN_LANE_BATCH=$batch "$bin" "$pack" retain-swarm "${args[@]}" --batches 1,4,8,16 \
+      --policy graph --pager-dir "$d/pager" --decode-steps 64 --out "$d/swarm.jsonl"
+  done
+done
+# PR 6, requires a pack with dflash2_manifest.json
+export DANKATTN_DRAFTER=dflash2
+for kv in 0 1; do
+  retention_case "$PRIME" reuse 65536 1024 349
+  DANKATTN_KV8=$kv "$bin" "$pack" retain-spec "${args[@]}" --policy graph \
+    --pager-dir "$d/pager" --gen 128 --queries 4 --out "$d/spec.jsonl"
+done
+```
+
+The five PR 1 desktop receipts pass `check.py`. All four historical `native-*.json` desktop receipts pin an older `pager.cpp`, so `check_reuse.py` currently rejects them. Preserve provenance and run `python3 check_reuse.py rerun` on fresh outputs from the [README desktop reuse procedure](README.md#repeated-queries-through-the-native-pager-2026-12-25). The Studio numbers above come from archived rows. The proposed gates require a separate hardware rerun.

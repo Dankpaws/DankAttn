@@ -54,6 +54,9 @@ using dankattn::Lin;
 using dankattn::Raw;
 
 struct Layer {
+#ifdef DANKATTN_RETENTION_BENCH
+  Lin dense_in;  // retained Q/gate/K/V view of in, with the same split-K plan
+#endif
   bool attn = false, ple = false;
   Lin ahc_dn, ahc_up, mhc_dn, mhc_up, in, out, moe_in, moe_sdown, moe_gu, moe_dn, ple_kv;
   Lin ffn_gu, ffn_dn;                              // dense Qwen4 SwiGLU (no MoE): gate | up, down
@@ -199,6 +202,7 @@ struct RetentionState {
   bool active = false;
   uint32_t prefix_len = 0;
   uint32_t kept = 0;
+  bool dense_no_idx = false;
   uint32_t physical(uint32_t logical) const {
     return active ? kept + (logical - prefix_len) : logical;
   }
@@ -520,14 +524,19 @@ struct Model {
   uint32_t cap = 0;        // logical context limit
 #ifdef DANKATTN_RETENTION_BENCH
   RetentionState retention;
-  void prepare_trunk_kv(uint32_t rows);
+  id<MTLComputePipelineState> k_attn_prep_dense = nil;
+  void prepare_trunk_kv(uint32_t rows, uint32_t reserve = 0);
   bool replace_retained_kv(uint32_t new_kv_cap);
   size_t kv_allocated_bytes() const;
 #endif
   uint32_t kv_cap = 0;     // allocated rows and K/V scale stride
   bool lazy_kv = false;
   void ensure_kv_cap(size_t needed_end, size_t live_hint = 0);
+#ifdef DANKATTN_RETENTION_BENCH
+  void allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live = 0, bool omit_index = false);
+#else
   void allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live = 0);
+#endif
   void attach_kv(id<MTLResidencySet> rs);
   void detach_kv();
   uint32_t pos = 0;        // tokens already in the cache

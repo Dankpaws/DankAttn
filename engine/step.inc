@@ -161,11 +161,33 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     encode_gdn(rc, l, gi, ga, M);
     }
   } else {
+#ifdef DANKATTN_RETENTION_BENCH
+    const bool dense_no_idx = jl.empty() && retention.active && retention.dense_no_idx;
+    const Lin& in = dense_no_idx && l.dense_in.N ? l.dense_in : l.in;
+    mm(rc, "mm.in", in, xf, yin, M, 0, 0, 0, nil, 0, 1.0f, input_barrier);
+#else
     mm(rc, "mm.in", l.in, xf, yin, M, 0, 0, 0, nil, 0, 1.0f, input_barrier);
+#endif
     if (!jl.empty() && lane_batch) encode_attn_lanes_b(rc, l, li); else if (!jl.empty()) encode_attn_lanes(rc, l, li); else {
 #ifdef DANKATTN_RETENTION_BENCH
     const uint32_t kv0 = retention.physical(p0);
-    AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, kv0, ratio, kv_cap, budget, 0, kv8};
+    AttnArgs aa{M, 1, in.N, nh, nkv, hd, inh, ihd, rot, kv0, ratio, kv_cap, budget, 0, kv8};
+    if (dense_no_idx) {
+      // forward and both speculative verify paths initialize nsel to all keys.
+      e = rc.op("attn_prep_dense");
+      [e setComputePipelineState:k_attn_prep_dense];
+      [e setBuffer:yin offset:0 atIndex:0];
+      [e setBuffer:rope offset:0 atIndex:1];
+      [e setBuffer:l.q_norm.b offset:l.q_norm.off atIndex:2];
+      [e setBuffer:l.k_norm.b offset:l.k_norm.off atIndex:3];
+      [e setBuffer:q offset:0 atIndex:4];
+      [e setBuffer:gate offset:0 atIndex:5];
+      [e setBuffer:l.Kc offset:0 atIndex:6];
+      [e setBuffer:l.Vc offset:0 atIndex:7];
+      [e setBytes:&aa length:sizeof aa atIndex:8];
+      [e dispatchThreadgroups:MTLSizeMake(M, nh + nkv, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+      if (!l.rawk || !l.bk) mtl::die("indexed attention requires indexer KV");
 #else
     AttnArgs aa{M, 1, l.in.N, nh, nkv, hd, inh, ihd, rot, p0, ratio, kv_cap, budget, 0, kv8};
 #endif
@@ -188,8 +210,9 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBytes:&aa length:sizeof aa atIndex:14];
     [e dispatchThreadgroups:MTLSizeMake(M, nh + nkv + inh, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 #ifdef DANKATTN_RETENTION_BENCH
-    const bool completes = (kv0 + M) / ratio > kv0 / ratio;
-    const bool sparse = (kv0 + M) / ratio > budget / ratio;
+    }
+    const bool completes = !dense_no_idx && (kv0 + M) / ratio > kv0 / ratio;
+    const bool sparse = !dense_no_idx && (kv0 + M) / ratio > budget / ratio;
 #else
     bool completes = false, sparse = false;
     for (uint32_t r = 0; r < M; r++) {
@@ -1063,9 +1086,11 @@ void Model::finish_plain_rows() {
 // Trunk forward over M tokens at positions pos.. . mode 0 commits every row; mode 1
 // (verify) leaves recurrent state, conv/PLE history and pos untouched until commit(j).
 #ifdef DANKATTN_RETENTION_BENCH
-void Model::prepare_trunk_kv(uint32_t rows) {
+// Reserve speculative lookahead only for growable KV. Retained KV has a
+// fixed physical extent and needs room for the actual verify rows only.
+void Model::prepare_trunk_kv(uint32_t rows, uint32_t reserve) {
   if (!retention.active) {
-    ensure_kv_cap(size_t(pos) + rows);
+    ensure_kv_cap(std::min<size_t>(cap, size_t(pos) + std::max(rows, reserve)));
     return;
   }
   if (pos < retention.prefix_len || retention.kept > retention.prefix_len ||
@@ -1773,6 +1798,7 @@ std::vector<std::vector<uint32_t>> Model::forward_lanes_impl(const std::vector<L
     else {
 #ifdef DANKATTN_RETENTION_BENCH
       const auto& r = m->retention;
+      if (r.dense_no_idx) mtl::die("indexer-free retained attention requires a single lane");
       if (!r.active) m->ensure_kv_cap(size_t(m->pos) + Ml);
       if ((r.active && (m->pos < r.prefix_len || r.kept > r.prefix_len)) ||
           size_t(r.physical(m->pos)) + Ml > m->kv_cap)
@@ -3954,7 +3980,13 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (getenv("DANKATTN_HOSTT") && ++tn % 50 == 0) fprintf(stderr, "host/round: chain %.3f ms, rope %.3f ms, ngram %.3f ms\n", tA / tn, tB / tn, tC / tn);
     t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
     if (!cache_fits(pos + MV)) mtl::die("verify: KV capacity exceeded");
+#ifdef DANKATTN_RETENTION_BENCH
+    // Both verify paths leave pos logical. Only j accepted rows advance
+    // pos on commit, so the next physical append overwrites rejected rows.
+    prepare_trunk_kv(MV, VMAX);
+#else
     ensure_kv_cap(std::min<size_t>(cap, size_t(pos) + std::max(MV, VMAX)));
+#endif
     static const float TOL_ENV = getenv("DANKATTN_TOL") ? float(atof(getenv("DANKATTN_TOL"))) : 0.0f;
     const float TOL = (tol_off || xh) ? 0.0f : TOL_ENV;
     static const uint32_t dprof_n_chk = getenv("DANKATTN_DPROF") ? uint32_t(atoi(getenv("DANKATTN_DPROF"))) : 0;

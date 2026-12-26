@@ -39,7 +39,7 @@ xcrun clang++ -std=c++20 -fobjc-arc -O2 bench/kv_pager_test.mm \
 "$run/kv_pager_test" "$PWD"
 
 sh build.sh qwen4 build/dankattn-retention -DDANKATTN_RETENTION_BENCH \
-    "$bench/native.mm" "$bench/pager.cpp" "$bench/select_v2.cpp" "$bench/query_first.mm" "$bench/swarm_bench.mm"
+    "$bench/native.mm" "$bench/pager.cpp" "$bench/select_v2.cpp" "$bench/query_first.mm" "$bench/swarm_bench.mm" "$bench/spec_bench.mm"
 run_suite() {
     local suite=$1 n=$2 b=$3 dir="$run/$1"
     mkdir -p "$dir/pager"
