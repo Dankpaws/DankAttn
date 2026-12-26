@@ -1212,17 +1212,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   // Default to a 512 MiB ceiling (512 rows at 1M context, full tile <= 128K);
   // DANKATTN_QSA_SLAB_ROWS=0 restores uncapped full-tile storage.
   const char* slab_env = getenv("DANKATTN_QSA_SLAB_ROWS");
-  uint32_t sr = M;
-  if (slab_env) {
-    const uint32_t requested = uint32_t(std::max(0, atoi(slab_env)));
-    if (requested) sr = std::min(M, std::max({MAXM, 16u, requested}));
-  } else {
-    const size_t blocks = std::max<size_t>(1, cap / ratio);
-    const size_t cap_words = (512ULL << 20) / sizeof(float);
-    const uint32_t auto_sr = uint32_t((std::min<size_t>(M, (cap_words + blocks - 1) / blocks) + 15u) / 16u * 16u);
-    sr = std::min(M, std::max({MAXM, 16u, auto_sr}));
-  }
-  const size_t words = size_t(sr) * (cap / ratio + 1);
+  const size_t words = dankattn::qsa::score_words(M, MAXM, cap / ratio, slab_env ? std::max(0, atoi(slab_env)) : -1);
   scores = share ? share->scores : C.buf(words * sizeof(float));
   if (scores.length / sizeof(float) < size_t(std::min(M, std::max(MAXM, 16u))) * (cap / ratio))
     mtl::die("QSA score buffer too small for shared decode");
