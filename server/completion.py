@@ -351,7 +351,7 @@ async def complete(request, body, eng, lanes, *, rid, created, model_id, max_new
         if stream:
             # Prime before committing HTTP 200, so a refused first event keeps its status.
             first = await anext(source)
-            return ef.OwnedEventStream(sse(source, first), source.aclose)
+            return ef.OwnedEventStream(sse(source, first), source.aclose, model_id=model_id)
         async for _ in source:
             pass
         return dict(id=rid, object="chat.completion", created=created, model=model_id,

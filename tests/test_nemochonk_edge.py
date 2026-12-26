@@ -204,6 +204,47 @@ class Edges(unittest.IsolatedAsyncioTestCase):
         r = await c.post(CHAT, json=dict(messages=[USER], max_tokens=1))
         self.assertEqual(r.json()["choices"][0]["message"]["content"], "O")
 
+    def test_lora_registration_is_positional(self):
+        slots = server.lora_slots
+        self.assertEqual(slots("", "nc"), {})
+        self.assertEqual(slots(" red = A@.25 , B, blue=C@-2e-1", "nc"),
+                         {"red": 1, "lora2": 2, "blue": 3, "nc-base": 0})
+        self.assertEqual(slots(",".join(["A"] * 15), "nc")["lora15"], 15)
+        for spec in (" ", ",B", "A,", "A,,B", " =A", "red= ", "red=@1", "red=A@", "red=A@nan",
+                     "A@1e40", "red=A,red=B", "lora2=A,B", "nc=A", "nc-base=B", ",".join(["A"] * 16)):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                slots(spec, "nc")
+
+    async def test_lora_selection_and_reply_model(self):
+        with patch.dict(os.environ, DANKATTN_NC_LORAS="red=A,blue=B"):
+            c = self.client()
+        c.headers["Authorization"] = "Bearer secret"
+        self.engine.tokens = self.ids("Y")
+        models = {"nemochonk": None, "red": 1, "blue": 2, "nemochonk-base": 0}
+        self.assertEqual([m["id"] for m in (await c.get("/v1/models")).json()["data"]], list(models))
+        routes = {CHAT: dict(messages=[USER]), "/v1/completions": dict(prompt="hello"),
+                  "/v1/messages": dict(messages=[USER], max_tokens=8), "/v1/responses": dict(input="hello")}
+        with patch.object(self.engine, "submit_async", wraps=self.engine.submit_async) as submit:
+            for path, payload in routes.items():
+                submit.reset_mock()
+                self.assertEqual((await c.post(path, json=dict(payload, model="missing"))).status_code, 400)
+                submit.assert_not_called()
+                for model, slot in models.items():
+                    for stream in (False, True):
+                        with self.subTest(path=path, model=model, stream=stream):
+                            submit.reset_mock()
+                            res = await c.post(path, json=dict(payload, model=model, stream=stream))
+                            self.assertEqual(res.status_code, 200, res.text)
+                            submit.assert_awaited_once()
+                            self.assertEqual(submit.call_args.kwargs.get("lora_id"), slot)
+                            events = ([json.loads(line[6:]) for line in res.text.splitlines()
+                                       if line.startswith("data: ") and line != "data: [DONE]"]
+                                      if stream else [res.json()])
+                            names = {obj["model"] for event in events
+                                     for obj in (event, event.get("message"), event.get("response"))
+                                     if isinstance(obj, dict) and "model" in obj}
+                            self.assertEqual(names, {model})
+
     async def test_completion_prompt_must_leave_room_to_generate(self):
         c = self.client(cap=8)
         c.headers["Authorization"] = "Bearer secret"

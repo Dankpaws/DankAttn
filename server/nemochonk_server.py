@@ -120,7 +120,46 @@ def constrained_callback(driver, deliver):
     return track
 
 
+def lora_slots(spec, model_id):
+    """Mirror the engine's positional slots. Never drop a bad entry and renumber the rest."""
+    if not spec:
+        return {}
+    slots = {}
+    base = f"{model_id}-base"
+    space = " \t\n\r\f\v"
+    for index, item in enumerate(spec.split(","), 1):
+        if index > 15:
+            raise ValueError("DANKATTN_NC_LORAS supports at most 15 adapters")
+        alias, eq, path = item.partition("=")
+        if not eq:
+            alias, path = f"lora{index}", item
+        alias, path = alias.strip(space), path.strip(space)
+        if "@" in path:
+            path, scale = path.rsplit("@", 1)
+            scale = scale.strip(space)
+            if (not re.fullmatch(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", scale)
+                    or abs(float(scale)) > 3.4028235e38):
+                raise ValueError(f"invalid DANKATTN_NC_LORAS scale at slot {index}")
+        if not alias or not path.strip(space):
+            raise ValueError(f"empty DANKATTN_NC_LORAS alias or path at slot {index}")
+        if alias in slots or alias in (base, model_id):
+            raise ValueError(f"duplicate or reserved DANKATTN_NC_LORAS alias {alias!r}")
+        slots[alias] = index
+    slots[base] = 0
+    return slots
+
+
 def create_app(args):
+    slots = lora_slots(os.environ.get("DANKATTN_NC_LORAS"), args.model_id)
+
+    def resolve_model(body):
+        name = body.get("model") or args.model_id
+        if not slots or name == args.model_id:
+            return args.model_id, None  # engine default
+        if not isinstance(name, str) or name not in slots:
+            raise BadRequest("unknown model, see /v1/models")
+        return name, slots[name]
+
     pack = Path(args.pack)
     tok = Tekken(pack / "tekken.json")
     quant = os.getenv("DANKATTN_NC_GDP_QUANT", "0")
@@ -143,21 +182,10 @@ def create_app(args):
         lanes_cap = max(1, min(16, int(os.environ.get("DANKATTN_NC_LANES", "1"))))
     except ValueError:
         lanes_cap = 1
-    lora_map = {}
-    if os.environ.get("DANKATTN_NC_LORAS", "").strip():
-        idx = 1
-        for raw_item in os.environ["DANKATTN_NC_LORAS"].split(","):
-            item = raw_item.strip()
-            if not item:
-                continue
-            alias = item.split("=", 1)[0].strip() if "=" in item else f"lora{idx}"
-            lora_map[alias] = idx
-            idx += 1
-        lora_map.setdefault(f"{args.model_id}-base", 0)
     register_common_routes(app, eng, args.model_id, args.cap, lambda: getattr(eng, "reported_lanes", lanes_cap), None, tok,
                            encode_fn=lambda body: encode(body)[0],
                            extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}},
-                           extra_models=list(lora_map.keys()))
+                           extra_models=slots.keys(), resolve_model=resolve_model)
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
@@ -166,6 +194,7 @@ def create_app(args):
             body = await json_body(request)
             if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
                 return bad_request("messages must be a non-empty list")
+            model_id, lora_id = resolve_model(body)
             p = parse_chat_params(body, default_temp=1.0, default_top_p=1.0, default_min_p=MIN_P)
             ids, images = await asyncio.to_thread(encode, body)
             if len(ids) >= args.cap:
@@ -194,8 +223,6 @@ def create_app(args):
                         raise BadRequest(f"invalid response_format schema: {exc}") from exc
                     drivers.append(driver)
                     cb = constrained_callback(driver, cb)
-                req_model = body.get("model") if isinstance(body.get("model"), str) else ""
-                lora_id = lora_map.get(req_model) if lora_map else None
                 eid = await eng.submit_async(
                     ids, p["max_new"], not args.no_spec, p["temp"], p["top_p"], p["top_k"],
                     (p["seed"] + i) % (1 << 64), eng.metered(cb),
@@ -216,7 +243,7 @@ def create_app(args):
             return unavailable(str(exc)) if isinstance(exc, Unavailable) else bad_request(str(exc))
         return await run_chat_completion_n(
             request, body, eng, lanes, rid="chatcmpl-" + uuid.uuid4().hex[:16], created=int(time.time()),
-            model_id=args.model_id, max_new=p["max_new"], stop_strs=p["stop_strs"],
+            model_id=model_id, max_new=p["max_new"], stop_strs=p["stop_strs"],
             parse_tools_for_sp=Reply.parse, tools_take_truncated=True, use_tools=tools,
             tool_stream_parser_factory=TekkenStreamToolParser if body.get("stream") and tools else None,
             tool_start=Reply.START, tool_strip_re=re.compile(Reply.START + ".*", re.S),

@@ -38,7 +38,8 @@ def env_alias(canonical: str, legacy: str | None = None, default: str = "") -> s
 class OwnedEventStream(StreamingResponse):
     """Release already acquired resources even if sending headers fails."""
 
-    def __init__(self, source, release):
+    def __init__(self, source, release, *, model_id=None):
+        self.model_id = model_id
         self._source = source
         self._release = release
         super().__init__(self._events(), media_type="text/event-stream")
@@ -1703,7 +1704,7 @@ class Watch:
 
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
-                           extra_model_fields=None, encode_fn=None, extra_models=None):
+                           extra_model_fields=None, encode_fn=None, extra_models=None, resolve_model=None):
     # Start indexing Tekken while the native engine loads. A racing request
     # joins the same build via get_vocab_masker's lock.
     if type(tok).__name__ == "Tekken":
@@ -1884,6 +1885,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 "type": "invalid_request_error", "param": "prompt", "code": "context_length_exceeded",
             }}, status_code=400)
         try:
+            selected_model, slot = resolve_model(body) if resolve_model else (model_id, None)
             max_new = num(body, "max_tokens", int, 16, 1, 0xFFFFFFFF)
             temp = num(body, "temperature", float, 1.0, 0.0, 100.0)
             top_p = num(body, "top_p", float, 1.0, 0.0, 1.0)
@@ -1928,6 +1930,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             if len(sids) == 1:
                 extra_stops.append(sids[0])
         penalties = (freq_pen, pres_pen, rep_pen, logit_bias)
+        adapter = {"lora_id": slot} if slot is not None else {}
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
 
@@ -1939,7 +1942,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 # submit_async owns a late result until we take the RID here.
                 eid = await eng.submit_async(
                     ids, max_new, True, temp, top_p, top_k, (seed + i) & ((1 << 64) - 1), cb,
-                    min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
+                    min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties, **adapter,
                 )
                 lanes.append((eid, q))
         except BaseException as e:
@@ -1952,7 +1955,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             raise
 
         from completion import complete_text
-        return await complete_text(request, body, eng, lanes, tok, rid, created, model_id,
+        return await complete_text(request, body, eng, lanes, tok, rid, created, selected_model,
                                    max_new, stop_strs, top_lp, echo_prefix, stream_usage_mode)
 
 
