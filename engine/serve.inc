@@ -358,7 +358,7 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix, size_t d
 uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st,
                     bool with_mtp, uint32_t mtp_next) {
   const uint32_t reused = resume_to(m, prefix, with_mtp ? prefix.size() : 0);
-  if (with_mtp) m.mtp_pos = m.pos;
+  if (with_mtp && m.has_df2) m.mtp_pos = m.pos;
   if (m.pos < prefix.size())
     m.feed({prefix.begin() + m.pos, prefix.end()}, with_mtp, st, 0, nullptr, {}, mtp_next);
   return reused;
@@ -860,7 +860,7 @@ struct Server {
     }
     if (!on) return false;
     qwen::Model& m = *lanes[r.lane];
-    m.mtp_pos = m.pos;
+    if (m.has_df2) m.mtp_pos = m.pos;
     qwen::SpecStats st;
     r.x = r.feed(m, seq, &st);
     memcpy(m.seed_h_lane[r.lane].contents, m.seed_h.contents, m.seed_h.length);
@@ -920,8 +920,11 @@ struct Server {
       }
       flush();
     }
-    for (Run* r : forcing)
+    for (Run* r : done) lanes[r->lane]->keep_mtp_tail(*lanes[0], r->acc.size());
+    for (Run* r : forcing) {
+      lanes[r->lane]->keep_mtp_tail(*lanes[0], r->acc.size());
       if (!feed_force(*r)) done.push_back(r);
+    }
     for (Run* r : done) {
       finish_run(*r);
       runs.erase(std::find_if(runs.begin(), runs.end(), [&](auto& p) { return p.get() == r; }));
@@ -985,7 +988,7 @@ struct Server {
     // A cold long worker must also yield to newly arriving slot work.
     if (pf_dec_chunk > 0 && (any_decoding || (lending && m.cap > base_cap)) && rem > pf_dec_chunk) {
       // Interleave chunked prefill with active decoding lanes so they never freeze on long prompts.
-      if (r->spec) m.mtp_pos = m.pos;
+      if (draft_ring) m.mtp_pos = m.pos;
       r->pf_next = m.pos;
       lane_used[k] = ++tick;
       runs.push_back(std::move(r));
@@ -1002,7 +1005,7 @@ struct Server {
     if (r->spec) {
       // as generate() with speculation: the remaining prompt goes through the MTP pass too, whose last row
       // drafts the first token; the draft cache picks up at the resume point
-      m.mtp_pos = m.pos;
+      if (draft_ring) m.mtp_pos = m.pos;
       r->x = r->feed(m, {q->ids.begin() + m.pos, q->ids.end()}, &st);
       memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
       m.spec_level = 0;
@@ -1111,7 +1114,7 @@ struct Server {
     r.pf_next = r.reused = r.forked = uint32_t(copied);
     if (r.spec) {
       // As with PF_TRIM, cancellation must invalidate a partially refilled ring.
-      m.mtp_pos = m.pos;
+      if (m.has_df2) m.mtp_pos = m.pos;
       r.skipped_df2 = m.has_df2 && !m.df2_lane_ok();
     }
   }
@@ -1245,7 +1248,8 @@ struct Server {
         }
         if (r.spec) {  // a plain step skipped a draft position
           r.acc.clear();
-          active[j]->mtp_pos = active[j]->pos;
+          if (active[j]->has_df2) active[j]->mtp_pos = active[j]->pos;
+          else active[j]->mtp_synced = false;
           active[j]->spec_level = 0;
         }
         r.x = choices[j][0];
@@ -1297,7 +1301,7 @@ struct Server {
     r->spec = lane_spec && L.has_mtp;
     qwen::SpecStats st2;
     if (r->spec) {
-      L.mtp_pos = L.pos;
+      if (L.has_df2) L.mtp_pos = L.pos;
       r->x = L.feed({said.back()}, true, &st2);
       memcpy(L.seed_h_lane[k].contents, L.seed_h.contents, L.seed_h.length);
       L.spec_level = 0;
@@ -1630,7 +1634,7 @@ struct Server {
       qwen::Model& m = *lanes[k];
       if (k) set_sampling(m, *g[k]);
       qwen::SpecStats st;
-      if (use_spec) m.mtp_pos = m.pos;
+      if (use_spec && m.has_df2) m.mtp_pos = m.pos;
       x[k] = m.feed(std::vector<uint32_t>(g[k]->ids.begin() + P, g[k]->ids.end()), use_spec, &st);
       if (use_spec) {
         memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);
@@ -1705,9 +1709,14 @@ struct Server {
           }
           flush();
         }
-        for (uint32_t k : done) finish_lane(k);
+        for (uint32_t k : done) {
+          L[k]->keep_mtp_tail(drv, acc[k].size());
+          finish_lane(k);
+        }
         continue;
       }
+      if (spec_active)
+        for (uint32_t k = 0; k < N; ++k) if (on[k]) L[k]->mtp_synced = false;
       spec_active = false;
       std::vector<qwen::Model*> act;
       std::vector<uint32_t> idx;

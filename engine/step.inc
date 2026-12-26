@@ -2077,7 +2077,7 @@ std::vector<uint32_t> Model::mtp_forward(const std::vector<uint32_t>& toks, id<M
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
   Rec rc;
   begin(rc, mtp_profile);
-  encode_mtp(rc, M, toks.data(), src, src0, 1, -1, 0, cache_only);
+  encode_mtp(rc, M, toks.data(), src, src0, 1, -1, mtp_lane_origin, cache_only);
   const double ms = finish(rc, mtp_profile);
   if (gpu_ms) *gpu_ms = ms;
   if (cache_only) return {};
@@ -2233,8 +2233,9 @@ bool Model::restore_ckpt(size_t common) {
   conv_par = c.conv_par;
   ple_par = c.ple_par;
   if (mtp_synced) {
-    mtp_boundary = mtp_boundary.checkpoint(pos, history);
-    mtp_pos = pos;
+    mtp_pos = dankattn::qwen_pf::mtp_checkpoint_rows(pos, true, mtp_lane_origin, mtp_pos);
+    mtp_synced = mtp_pos != 0;
+    mtp_boundary = mtp_synced ? mtp_boundary.checkpoint(pos, history) : dankattn::qwen_pf::MtpBoundary{};
   }
   history.resize(pos);
   lk.clear_all();
@@ -2303,11 +2304,18 @@ void Model::fork_from(const Model& src) {
       if (a) cp(a, b, a.length);
   }
   cp(src.h_last_row, h_last_row, size_t(H) * HC * 4);
-  const bool copy_mtp = has_mtp && mtp.attn && src.mtp_synced;
+  const bool copy_mtp = has_mtp && mtp.attn && src.mtp_synced &&
+      uint64_t(src.mtp_lane_origin) + src.mtp_pos + src.mtp_boundary.pending == P;
   if (copy_mtp) {
-    kv_copy(bl, src.mtp, src.kv_cap, mtp, P);
-    cp(src.mtp.rawk, mtp.rawk, P * ihd * 2);
-    cp(src.mtp.bk, mtp.bk, (P / ratio) * ihd * 4);
+    const size_t n = src.mtp_pos;
+    kv_copy(bl, src.mtp, src.kv_cap, mtp, n);
+    cp(src.mtp.rawk, mtp.rawk, n * ihd * 2);
+    cp(src.mtp.bk, mtp.bk, (n / ratio) * ihd * 4);
+    if (src.mtp_boundary.pending) {
+      const size_t row = size_t(H) * HC * 4;
+      [bl copyFromBuffer:src.h_tgt sourceOffset:VMAX * row toBuffer:h_tgt destinationOffset:VMAX * row
+                    size:src.mtp_boundary.pending * row];
+    }
   }
   // the DFlash2 context ring (positional, df2_cap slots per drafter layer), so a forked lane drafts with DFlash2 at once
   const bool copy_df2 = has_df2 && src.has_df2 && src.df2_synced && src.df2_ctx_pos == src.pos;
@@ -2329,12 +2337,12 @@ void Model::fork_from(const Model& src) {
   lk.clear_all();
   mtp_synced = copy_mtp;
   mtp_pos = copy_mtp ? src.mtp_pos : 0;
+  mtp_lane_origin = copy_mtp ? src.mtp_lane_origin : 0;
   mtp_boundary = copy_mtp ? src.mtp_boundary : dankattn::qwen_pf::MtpBoundary{};
   df2_synced = copy_df2;
   df2_ctx_pos = copy_df2 ? src.df2_ctx_pos : 0;
   df2_valid_len = copy_df2 ? std::min(src.df2_ctx_pos, df2_cap) : 0;
   df2_lane_pos = UINT32_MAX;
-  mtp_lane_origin = 0;
 }
 
 // Detect accidental corruption of the header, token IDs and model state, including
@@ -2694,11 +2702,13 @@ size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
       cp(ck->df2_blob, (size_t(l) * 2 + 1) * n, df2_L[l].v_cache, n);
     }
   }
-  const bool copy_mtp = has_mtp && mtp.attn && src.mtp_synced && P <= src.mtp_pos;
+  const size_t draft_rows = dankattn::qwen_pf::mtp_checkpoint_rows(
+      uint32_t(P), src.mtp_synced, src.mtp_lane_origin, src.mtp_pos);
+  const bool copy_mtp = has_mtp && mtp.attn && draft_rows;
   if (copy_mtp) {
-    kv_copy(bl, src.mtp, src.kv_cap, mtp, P);
-    cp(src.mtp.rawk, 0, mtp.rawk, P * ihd * 2);
-    cp(src.mtp.bk, 0, mtp.bk, (P / ratio) * ihd * 4);
+    kv_copy(bl, src.mtp, src.kv_cap, mtp, draft_rows);
+    cp(src.mtp.rawk, 0, mtp.rawk, draft_rows * ihd * 2);
+    cp(src.mtp.bk, 0, mtp.bk, (draft_rows / ratio) * ihd * 4);
   }
   [bl endEncoding];
   [cb commit];
@@ -2713,7 +2723,8 @@ size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
     if (s.kv0 < P) vspans.push_back({s.kv0, s.n, s.hm, s.wm, s.hash, nullptr, nullptr});
   lk.clear_all();
   mtp_synced = copy_mtp;
-  mtp_pos = copy_mtp ? pos : 0;
+  mtp_pos = copy_mtp ? uint32_t(draft_rows) : 0;
+  mtp_lane_origin = copy_mtp ? src.mtp_lane_origin : 0;
   mtp_boundary = copy_mtp ? src.mtp_boundary.checkpoint(pos, src.history) : dankattn::qwen_pf::MtpBoundary{};
   df2_synced = restore_df2;
   df2_ctx_pos = pos;
@@ -3222,20 +3233,41 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   }
 }
 
+// A joint verify defers up to two MTP pairs to the next round. When a
+// request ends or is about to feed a forced span, keep their hidden rows
+// locally before the driver is reused. Complete them only on continuation,
+// with the actual next token. No GPU work is needed on retirement.
+void Model::keep_mtp_tail(const Model& driver, size_t pending) {
+  if (!pending || has_df2 || !mtp_synced) return;
+  if (pending > 2 || acc_src0 + pending > VMAX || uint64_t(mtp_lane_origin) + mtp_pos + pending != pos)
+    mtl::die("inconsistent pending MTP rows");
+  const size_t row = size_t(H) * HC * 4;
+  std::memcpy(static_cast<uint8_t*>(h_tgt.contents) + VMAX * row,
+              static_cast<const uint8_t*>(driver.lane_h_tgt.contents) + acc_src0 * row, pending * row);
+  mtp_boundary = {pos, UINT32_MAX, uint32_t(pending)};
+}
+
 uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st, size_t remaining,
                      PleSlice* ple, std::span<const uint32_t> next, uint32_t mtp_next) {
   const bool need_last = dankattn::qwen_pf::need_last(remaining, with_mtp, has_df2, mtp_next);
   // New prompts and forced spans invalidate a pending lane proposal, even if
   // they happen to end at the same position with the same sampled anchor.
   df2_lane_pos = UINT32_MAX;
-  mtp_lane_origin = 0;
-  // Re-pair a restored or forked prefill row before the first new row
-  // consumes its K/V. A normal sequential cut already has the right token.
-  if (with_mtp && !has_df2 && mtp_synced && !toks.empty() && mtp_boundary.repair(pos, toks.front())) {
-    double ms;
-    mtp_pos = pos - 1;
-    mtp_forward({toks.front()}, h_last_row, 0, &ms, /*cache_only=*/true);
-    if (st) st->prefill_ms += ms;
+  if (with_mtp && !has_df2 && !toks.empty()) {
+    const auto prep = dankattn::qwen_pf::resume_mtp(pos, toks.front(), mtp_synced, mtp_lane_origin, mtp_pos, mtp_boundary);
+    mtp_lane_origin = prep.origin;
+    mtp_pos = prep.written;
+    if (prep.replay) {
+      // Restore the correct pair(s) before the first new row consumes
+      // their K/V. A sequential cut already has the right successor.
+      double ms;
+      const auto pairs = dankattn::qwen_pf::mtp_inputs(history, pos - prep.replay, prep.replay, toks.front());
+      mtp_forward(pairs, mtp_boundary.pending ? h_tgt : h_last_row, mtp_boundary.pending ? VMAX : 0,
+                  &ms, /*cache_only=*/true);
+      if (st) st->prefill_ms += ms;
+    }
+  } else {
+    mtp_lane_origin = 0;
   }
   static const bool PRE_ROWS = !(getenv("DANKATTN_PRE_ROWS") && atoi(getenv("DANKATTN_PRE_ROWS")) == 0);
   uint32_t last = with_mtp && !has_df2 && !need_last ? mtp_next : 0;
@@ -3437,7 +3469,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   const bool refill = refill_df2 && has_df2 && spec && !xh && !vspans.empty() &&
                       pos == history.size() && prompt.size() >= size_t(pos) + df2_window;
   if (prompt.size() > history.size() && history.size() <= vcap && std::equal(history.begin(), history.end(), prompt.begin()) &&
-      (!spec || refill || (has_df2 ? df2_synced : mtp_synced))) {
+      (!spec || refill || (has_df2 ? df2_synced : mtp_synced && !mtp_lane_origin))) {
     reuse = history.size();
     if (refill) { df2_ctx_pos = pos; df2_valid_len = 0; }
   } else {
@@ -3452,7 +3484,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     // A masked sampling anchor is verified separately and cannot refill the ring here.
     const size_t feed_end = prompt.size() - size_t(xh && !xh->observe);
     const size_t resume = spec && has_df2 ? draft_checkpoint(common, feed_end) : common;
-    if ((!spec || has_df2 || mtp_synced) && resume > 0 && restore_ckpt(resume)) {
+    if ((!spec || has_df2 || (mtp_synced && !mtp_lane_origin)) && resume > 0 && restore_ckpt(resume)) {
       reuse = pos;
     } else {
       reset();
@@ -3548,6 +3580,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // Only a completed, uncommitted verify owns rows. Clear ownership as
   // soon as the commit is encoded, before any control read can fail.
   bool pending = false;
+  uint32_t last_mtp_row = UINT32_MAX;
   auto cut_round = [&](const uint32_t* tokens, uint32_t accepted) {
     accepted = cut_accept(tokens, accepted, n, max_new);
     if (burst_guard && burst_guard_limit) {
@@ -3576,6 +3609,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     for (uint32_t r = 0; r < MAXM; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
     encode_mtp(rs, uint32_t(t_acc.size()), t_acc.data(), h_tgt, keep_prev, 1, 0);
     finish(rs, nullptr);
+    last_mtp_row = a_prev;
     seed = ((const uint32_t*)draft_out.contents)[0];
   };
   bool stopped = false;
@@ -3659,6 +3693,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
                 std::vector<uint32_t> t(v.begin() + off + 1, v.begin() + off + m);
                 t.push_back(more ? v[off + m] : g[k]);
                 const auto d = mtp_forward(t, h_tgt, 0, &msd);
+                last_mtp_row = m - 1;
                 seed = d.back();
                 copy_mtp_to_seed(m - 1);
               }
@@ -4415,6 +4450,13 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   // settle: commit the last verify and feed the accept pairs so the state is consistent
   (void)stopped;
   if (pending) settle();
+  // A later request can extend the committed target prefix but choose
+  // a different next token. Preserve the last hidden once at retirement.
+  if (last_mtp_row != UINT32_MAX && mtp_synced && mtp_boundary.end != pos) {
+    const size_t row = size_t(H) * HC * 4;
+    std::memcpy(h_last_row.contents, static_cast<const uint8_t*>(h_tgt.contents) + last_mtp_row * row, row);
+    mtp_boundary = {pos, x};
+  }
   return n;
 }
 
@@ -4548,12 +4590,13 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
   // DF2 prefill only initializes its own ring. A handoff, plain interruption or
   // crossing the lane cutoff can leave no valid MTP seed. Verify the anchor
   // alone once. Its real (hidden, next token) pair starts a fresh suffix.
-  if (lane_mtp_cold) for (uint32_t k : live_k) {
+  for (uint32_t k : live_k) {
     Model& m = *lanes[k];
-    if (m.has_df2 && !use2[k] && acc[k].empty()) {
+    if (!use2[k] && acc[k].empty() && (m.has_df2 ? lane_mtp_cold : !m.mtp_synced)) {
       m.mtp_lane_origin = m.pos;
       m.mtp_pos = 0;
-      m.mtp_synced = false;
+      m.mtp_synced = !m.has_df2;
+      m.mtp_boundary = {};
       K[k] = 0;
     }
   }

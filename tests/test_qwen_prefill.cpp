@@ -63,10 +63,13 @@ static void check_mtp_cuts() {
 
 static void check_pending_lane_rows() {
   using namespace dankattn::qwen_pf;
+  constexpr uint32_t start = 4096;
+  std::vector<uint32_t> tokens(start + 8);
+  std::iota(tokens.begin(), tokens.end(), 11u);
   // Two lanes share a verify. The driver then admits a prefill or advances
   // a non-speculative request before the other lane consumes its pairs.
   for (uint32_t k = 0; k <= 7; ++k) for (uint32_t accepted = 0; accepted <= k; ++accepted) {
-    const uint32_t appended = k ? k - 1 : 0, start = 4096;
+    const uint32_t appended = k ? k - 1 : 0;
     uint32_t pos = start + appended, keep;
     assert(rewind_mtp_pos(false, pos, appended, accepted, appended, keep));
     const uint32_t pending = accepted - keep + 1;
@@ -82,7 +85,33 @@ static void check_pending_lane_rows() {
       for (uint32_t i = 0; i < pending; ++i)
         assert(verify[row0 + keep + i] == 100 + row0 + keep + i);
     }
+    // A completed lane can resume with a different token, including zero.
+    // An interrupted lane may have started a new draft suffix at 'start'.
+    const uint32_t end = pos + pending;
+    const auto history = std::span(tokens).first(end);
+    for (uint32_t origin : {0u, start}) for (uint32_t first : {0u, 91u}) {
+      auto plan = resume_mtp(end, first, true, origin, pos - origin, {end, UINT32_MAX, pending});
+      assert(plan.origin == origin && plan.written == pos - origin && plan.replay == pending);
+      auto tail = mtp_inputs(history, end - plan.replay, plan.replay, first);
+      if (pending == 2) assert(tail.front() == tokens[end - 1]);
+      assert(tail.back() == first && plan.origin + plan.written + tail.size() == end);
+      assert(mtp_checkpoint_rows(pos, true, origin, plan.written) == pos - origin);
+      assert(!mtp_checkpoint_rows(end, true, origin, plan.written));  // still pending
+      auto warm = resume_mtp(end, first, true, origin, end - origin, {end, first});
+      assert(warm.origin == origin && warm.written == end - origin && warm.replay == 0);
+      auto branch = resume_mtp(end, first + 1, true, origin, end - origin, {end, first});
+      assert(branch.origin == origin && branch.written == end - origin - 1 && branch.replay == 1);
+    }
   }
+  // Never advertise unwritten rows, or rewind through the origin of a suffix.
+  static_assert(resume_mtp(100, 3, false, 0, 100, {}).origin == 100);
+  static_assert(resume_mtp(100, 3, true, 0, 98, {}).origin == 100);
+  static_assert(resume_mtp(100, 3, true, 0, 99, {99, 4, 1}).origin == 100);
+  static_assert(resume_mtp(100, 3, true, 100, 0, {100, 4}).replay == 0);
+  static_assert(resume_mtp(1, 3, true, UINT32_MAX, 2, {}).origin == 1);
+  static_assert(mtp_checkpoint_rows(99, true, 100, 10) == 0);
+  static_assert(mtp_checkpoint_rows(105, true, 100, 10) == 5);
+  static_assert(mtp_checkpoint_rows(105, false, 100, 10) == 0);
 }
 
 int main() {

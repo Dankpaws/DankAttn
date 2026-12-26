@@ -1260,7 +1260,9 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   nsel = nsel_trunk;
   ple_event = [C.dev newSharedEvent];
   ple_e = C.buf(size_t(M) * H * 2);
-  h_tgt = C.buf(size_t(M) * W * 4);
+  // A retired lane keeps up to two pending MTP pairs above the VMAX
+  // rows that joint decode can touch before the lane's next prefill.
+  h_tgt = C.buf(size_t(std::max(M, VMAX + 2)) * W * 4);
   // Only a joint verify writes this buffer. Pending accept rows survive
   // prefill or ordinary decode on the driver before the next round.
   lane_h_tgt = C.buf(size_t(VMAX) * W * 4);

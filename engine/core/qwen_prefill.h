@@ -59,6 +59,7 @@ inline std::vector<uint32_t> mtp_inputs(std::span<const uint32_t> toks, size_t f
 // later decode. Record the live successor even at the very end of history.
 struct MtpBoundary {
   uint32_t end = 0, successor = UINT32_MAX;
+  uint32_t pending = 0;  // after joint verify: the last accepted draft (if any) and the bonus
 
   constexpr bool repair(uint32_t pos, uint32_t first) const {
     return pos && pos == end && first != successor;
@@ -68,6 +69,26 @@ struct MtpBoundary {
     return {at, at < history.size() ? history[at] : UINT32_MAX};
   }
 };
+
+struct MtpResume {
+  uint32_t origin, written, replay;
+};
+
+// Draft positions are relative to origin. An interrupted lane can keep
+// the target prefix without inventing draft rows it never actually wrote.
+constexpr MtpResume resume_mtp(uint32_t pos, uint32_t first, bool synced, uint32_t origin,
+                              uint32_t written, MtpBoundary saved) {
+  if (!synced || uint64_t(origin) + written + saved.pending != pos ||
+      (saved.pending && (saved.end != pos || saved.pending > 2)))
+    return {pos, 0, 0};
+  if (saved.pending) return {origin, written, saved.pending};
+  if (written && saved.repair(pos, first)) return {origin, written - 1, 1};
+  return {origin, written, 0};
+}
+
+constexpr uint32_t mtp_checkpoint_rows(uint32_t pos, bool synced, uint32_t origin, uint32_t written) {
+  return synced && pos > origin && pos - origin <= written ? pos - origin : 0;
+}
 
 // A joint verify leaves pending accept rows on its driver. Interleaved
 // prefill, solo verify and ordinary lane decode all need separate scratch.

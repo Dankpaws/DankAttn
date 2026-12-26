@@ -467,6 +467,7 @@ struct Model {
   uint32_t mtp_lane_origin = 0;  // first target position represented by a newly seeded MTP lane suffix
   uint32_t spec_level = 0;  // joint speculation: log2 of this lane's chain depth
   uint32_t acc_src0 = 0;  // driver lane_h_tgt row of this lane's first pending accept pair
+  void keep_mtp_tail(const Model& driver, size_t pending);
   id<MTLBuffer> dump_h = nil, dump_moe = nil;
   // btest: weight bytes the step reads. Dense matmuls are counted on the host; each layer's distinct
   // expert count (the router's nslots) is copied to dump_nslots[layer]
