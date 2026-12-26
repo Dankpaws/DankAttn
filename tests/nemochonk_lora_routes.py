@@ -1,8 +1,9 @@
 """Studio check. Run python3 tests/nemochonk_lora_routes.py PACK from the build root.
 
-Exercise the native OPUS interface using two synthetic Q/K/V-only adapters.
+Exercise two synthetic Q/K/V-only adapters. Pass --wo to isolate the MQA output.
 All weights and disk checkpoints created by this test live in a temporary directory.
 """
+import argparse
 from io import BytesIO
 import json
 import os
@@ -10,17 +11,17 @@ from pathlib import Path
 import random
 import struct
 import subprocess
-import sys
 import tempfile
 
 
-def adapter(path, seed):
+def adapter(path, seed, wo=False):
     path.mkdir()
     rng = random.Random(seed)
     rank = 8
     header, data = {}, bytearray()
-    for target, n in (("wq", 4096), ("wk", 256), ("wv", 256)):
-        for side, shape in (("A", (rank, 3072)), ("B", (n, rank))):
+    sites = (("wo", 3072, 4096),) if wo else (("wq", 4096, 3072), ("wk", 256, 3072), ("wv", 256, 3072))
+    for target, n, k in sites:
+        for side, shape in (("A", (rank, k)), ("B", (n, rank))):
             start, count = len(data), shape[0] * shape[1]
             data.extend(struct.pack(f"<{count}f", *(rng.uniform(-0.22, 0.22) for _ in range(count))))
             header[f"b03.mqa.{target}.lora_{side}.weight"] = dict(
@@ -31,9 +32,9 @@ def adapter(path, seed):
     (path / "adapter_config.json").write_text(json.dumps(dict(r=rank, lora_alpha=rank)))
 
 
-def check(pack, root):
-    adapter(root / "red", 41)
-    adapter(root / "blue", 42)
+def check(pack, root, wo=False):
+    adapter(root / "red", 41, wo)
+    adapter(root / "blue", 42, wo)
     prompt = [1] + [1000 + (i * 131 + 17) % 40000 for i in range(511)]
 
     def run(cases, *, lanes=2, full=False, resume=False, disk=False, parallel=False,
@@ -124,5 +125,9 @@ def check(pack, root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pack")
+    parser.add_argument("--wo", action="store_true", help="exercise MQA output only")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        check(sys.argv[1], Path(temp))
+        check(args.pack, Path(temp), args.wo)

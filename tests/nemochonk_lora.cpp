@@ -48,9 +48,9 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   // bare, model.*, base_model.model.* and nested model prefixes.
   std::string hdr = "{";
   std::vector<float> data;
-  auto add = [&](std::string key, uint32_t n, bool named) {
+  auto add = [&](std::string key, uint32_t n, bool named, uint32_t k=3072) {
     for (bool a : {true, false}) {
-      auto rows = a ? 1u : n, cols = a ? 3072u : 1u;
+      auto rows = a ? 1u : n, cols = a ? k : 1u;
       size_t start = data.size()*4;
       data.resize(data.size() + rows*cols, 0.25f);
       if (hdr.size() > 1) hdr += ",";
@@ -64,6 +64,7 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   add("b03.mqa.wq", 4096, false);
   add("model.b03.mqa.wk", 256, false);
   add("base_model.model.model.b03.mqa.wv", 256, true);
+  add("b03.mqa.wo", 3072, false, 4096);
   add("b00.dense.in", 3072, false);
   add("b03.moe.shared_in", 3072, false);
   hdr += "}";
@@ -75,9 +76,9 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   struct Matrix { uint32_t n, k, experts = 1; };
   std::unordered_map<std::string, Matrix> weights{
       {"b03.mqa.wq", {4096,3072}}, {"b03.mqa.wk", {256,3072}}, {"b03.mqa.wv", {256,3072}},
-      {"b00.dense.w1", {12288,3072}}, {"b03.moe.shared_w1", {4096,3072}}};
+      {"b03.mqa.wo", {3072,4096}}, {"b00.dense.w1", {12288,3072}}, {"b03.moe.shared_w1", {4096,3072}}};
   auto host = load_adapter(dir.string());
-  assert(host.pairs.size() == 6);
+  assert(host.pairs.size() == 7);
   validate_targets(host, weights, 3072);
   auto reject = [&] {
     try { validate_targets(host, weights, 3072); assert(false); }
@@ -86,6 +87,9 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   --host.pairs.at("b03.mqa.wq").k;
   reject();
   ++host.pairs.at("b03.mqa.wq").k;
+  --host.pairs.at("b03.mqa.wo").k;
+  reject();
+  ++host.pairs.at("b03.mqa.wo").k;
   --host.pairs.at("final.readout").n;
   reject();
   ++host.pairs.at("final.readout").n;
@@ -95,7 +99,7 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   // These are real single-expert pack entries, but none has a trunk
   // adapter dispatch. Matching its matrix shape alone must not admit it.
   for (const auto& [name, matrix] : std::unordered_map<std::string, Matrix>{
-           {"embed.weight", {262144,3072}}, {"b03.mqa.wo", {3072,4096}},
+           {"embed.weight", {262144,3072}},
            {"b00.gdp.qkv_conv", {16896,4}}, {"b03.attn_norm", {1,3072}},
            {"mtp.linear", {3072,6144}}, {"mtp.mqa.wq", {4096,3072}},
            {"mtp.moe.shared_w1", {4096,3072}}}) {

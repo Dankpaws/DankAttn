@@ -453,7 +453,7 @@ struct Model::Impl {
   std::vector<LoraSlot> lora_slots;
   uint32_t default_lora_slot = 0;
   std::array<uint32_t, 16> batch_lora_masks{};
-  bool lora_gdp_gates = false, lora_router = false;
+  bool lora_gdp_gates = false, lora_router = false, lora_mqa_wo = false;
   Buffer lora_tmp = nil;
   uint32_t lora_max_r = 0;
   bool lora_decode_only = false;
@@ -581,7 +581,7 @@ struct Model::Impl {
   X(w4_lmhead_argmax) X(w4_lmhead_pair) X(nf4_lmhead_argmax) X(nf4_lmhead_pair) \
   X(q4_lmhead_argmax) X(q4_lmhead_pair) \
   X(argmax_final) X(argmax_logits) X(argmax_logits_final) \
-  X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_decode_lanes) X(dsa_merge) \
+  X(bf16_lmhead_pair) X(pair_final) X(bf16_lmhead_argmax) X(bf16_mm) X(bf16_verify) X(bf16_verify_five) X(dsa_decode) X(dsa_decode_lanes) X(dsa_merge) X(dsa_merge_lora) \
   X(dsa_prefill) X(embed_repeat) X(fourth_gate) X(frag) X(frag_pf) \
   X(gdp_conv_silu) X(gdp_conv_silu_gates) X(gdp_conv_silu_gates_lanes) X(gdp_conv_silu_gates_lanes_v2) X(gdp_conv_silu_gates_pf) X(gdp_conv_silu_pf) \
   X(gdp_decode_step) X(gdp_decode_step_ogate) X(gdp_decode_step_ogate_lanes) X(gdp_decode_step_ogate_lanes_v2) X(gdp_decode_step_ogate_tape) X(gdp_ogate_norm) X(gdp_prefill_chunk) X(gdp_wave) \
@@ -854,6 +854,16 @@ struct Model::Impl {
   void route_plan(const string& p, Order order=Joined);
   Buffer combine_moe(const string& p, Order order);
   std::pair<Buffer,Buffer> finish_moe(const string& p, Buffer x, Buffer mx, Order order);
+  Buffer merge_attention(const string& wo, Buffer part, Buffer o, Buffer q) {
+    if (lora_mqa_wo && lora_enabled_here() && lora_has_weight(wo)) {
+      // This joined merge retires decode's last read of q. Its M x 4096
+      // FP32 rows can now hold the adapter input until the joined wo.
+      run(nc_dsa_merge_lora,grid(M,Q_HEADS),256,{part,o,q});
+      return q;
+    }
+    run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
+    return nil;
+  }
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
                  bool cache_only=false, const string& route={}, uint32_t kv_base=0, uint32_t dsa_layer=N_DSA);
   void attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, Buffer mx, const string& route,
@@ -1492,6 +1502,8 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     mm(route+"experts_w1",41,EXPERT_H,LATENT,input,h,true,false,Independent);
   }
   const bool merged = M <= MAXM;
+  const string wo = p+"mqa.wo";
+  Buffer raw_o = nil;
   if (!merged) {
     static_assert(Q_HEADS == 16 && KV_HEADS == 1 && HEAD_DIM == 256 && FP8_GROUP == 128);
     run(nc_dsa_prefill,grid(M),128,{q,kv_k,kv_v,kv_sk,kv_sv,sel,o,pt_arg},a,8);
@@ -1500,14 +1512,14 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
     run(nc_dsa_decode,grid(M,Q_HEADS/2,ASPLIT),256,{q,kv_k,kv_v,kv_sk,kv_sv,sel,part,pt_arg},a,8);
     if (overlap)
       mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
-    run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
+    raw_o=merge_attention(wo,part,o,q);
     if (overlap) combined=combine_moe(route,Independent);
   }
   if (!merged && !route.empty()) {
     h=prefill_expert_w1(*this,route);
-    return prefill_expert_output(*this,route,h,p+"mqa.wo",80,4096,o,y);
+    return prefill_expert_output(*this,route,h,wo,80,4096,o,y);
   }
-  mm(p+"mqa.wo",80,D,4096,o,y,merged);
+  mm(wo,80,D,4096,o,y,merged,false,Joined,false,{},raw_o);
   if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
@@ -1612,9 +1624,10 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
   run(nc_dsa_decode_lanes,grid(da.B,Q_HEADS/2,ASPLIT),256,{q,kv.k,kv.v,kv.sk,kv.sv,sel,part,page_table},da,8);
   if (overlap)
     mm(route+"experts_w2",41,LATENT,EXPERT_H,h,tmp("expert_z",PFM*TOP_K*LATENT*4),true,true,Independent);
-  run(nc_dsa_merge,grid(M,Q_HEADS),256,{part,o});
+  const string wo = p+"mqa.wo";
+  Buffer raw_o=merge_attention(wo,part,o,q);
   if (overlap) combined=combine_moe(route,Independent);
-  mm(p+"mqa.wo",80,D,4096,o,y,true);
+  mm(wo,80,D,4096,o,y,true,false,Joined,false,{},raw_o);
   if (overlap) mm(route+"up_proj",weights.at(route+"up_proj").bits,D,LATENT,combined,tmp("routed"),false,false,Independent);
 }
 
@@ -2709,6 +2722,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     for (const auto& [name, ph] : host.pairs) {
       lora_gdp_gates |= name.ends_with(".gdp.w_decay") || name.ends_with(".gdp.w_beta");
       lora_router |= name.ends_with(".moe.gate");
+      lora_mqa_wo |= name.ends_with(".mqa.wo");
       LoraGpuPair gp;
       gp.n = ph.n; gp.k = ph.k; gp.r = ph.r;
       gp.A = m.C.buf(ph.A.size() * sizeof(float));
@@ -2779,6 +2793,10 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     if (i==nc_solo_quant && !quant_solo) continue;
     if (i==nc_idx_scores_mpp_lanes && !index_mpp) continue;
     if (fn.starts_with("nc_lora_") && !lora_active()) continue;
+    if (i==nc_dsa_merge_lora) {
+      if (lora_mqa_wo) psos[i] = m.C.pipe(dsa_src,"nc_dsa_merge",{{"NC_DSA_LORA_WO","1"}});
+      continue;
+    }
     if (i==nc_gdp_wave && !gdp_wave) continue;
     if (i==nc_w8_pf_quant || i==nc_mx_pf_quant) {
       if (i==nc_w8_pf_quant ? use_w8_i8 : cache_i8)

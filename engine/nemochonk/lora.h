@@ -80,13 +80,13 @@ struct AdapterHost {
 
 // A pack entry alone does not imply a trunk projection. Embeddings, norms,
 // convolution, grouped experts and the separate draft model have no such
-// dispatch. MQA output receives only quantized fragments on decode.
+// dispatch. Sparse index weights only influence queries above the top-k cap.
 inline bool supported_target(std::string_view name, bool sparse_index) {
   if (name == "final.readout" || name == "output.weight") return true;
   if (name.size() < 5 || name[0] != 'b' || name[3] != '.' ||
       name[1] < '0' || name[1] > '9' || name[2] < '0' || name[2] > '9') return false;
   const auto key = name.substr(4);
-  return key == "mqa.wq" || key == "mqa.wk" || key == "mqa.wv" ||
+  return key == "mqa.wq" || key == "mqa.wk" || key == "mqa.wv" || key == "mqa.wo" ||
          key == "dense.in" || key == "dense.w1" || key == "dense.w2" ||
          key == "moe.shared_in" || key == "moe.shared_w1" || key == "moe.shared_w2" ||
          key == "moe.down_proj" || key == "moe.up_proj" || key == "moe.gate" ||
