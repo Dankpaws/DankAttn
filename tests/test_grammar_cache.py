@@ -155,6 +155,42 @@ class _ByteTok(_ToyTok):
 
 
 class TestGrammarCache(unittest.TestCase):
+    def test_validated_responses_keep_independent_validators(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest, parse_chat_params
+
+        def check(spec):
+            body = {"response_format": {"type": "json_schema", "json_schema": {"schema": spec}}}
+            return parse_chat_params(body)["response_format"]["schema"]
+
+        spec = {"type": "array", "items": {"type": "string"}}
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
+                mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(2)), \
+                mock.patch.object(js.Draft202012Validator, "check_schema",
+                                  wraps=js.Draft202012Validator.check_schema) as inspect:
+            first = check(spec)
+            second = check(json.loads(json.dumps(spec)))
+            self.assertEqual(inspect.call_count, 1)
+            self.assertIsNot(first.validator, second.validator)
+            self.assertTrue(first.validator.is_valid(["one"]))
+            self.assertFalse(second.validator.is_valid([1]))
+            spec["items"]["type"] = "invalid"
+            for _ in range(2):
+                with self.assertRaises(BadRequest):
+                    check(spec)
+            self.assertEqual(inspect.call_count, 3)
+            spec["items"]["type"] = "string"
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="0"):
+                check(spec)
+            self.assertEqual(inspect.call_count, 4)
+            check({"type": "integer"})
+            check({"type": "boolean"})
+            check(spec)
+            self.assertEqual(inspect.call_count, 7)
+            check({"type": ["string", "integer"]})
+            with self.assertRaises(BadRequest):
+                check({"type": ("string", "integer")})
+
     def test_pattern_intersections_have_per_choice_budgets(self):
         letters = "abcdefghij"
         schema = {"type": "object", "additionalProperties": False,

@@ -79,6 +79,7 @@ class _LRU:
 
 
 _GRAMMARS = _LRU(64)
+_CHECKED_SCHEMAS = _LRU(64)
 _MASKS = _LRU(4096, max_ids=8 * 1024 * 1024)  # also bound the many 248K-entry free-text masks
 _TOKEN_CLASSES = _LRU(4)
 
@@ -476,6 +477,16 @@ def _exact_validator(root, schema):
     return _Validator(exact, registry=registry, _resolver=_BoundedResolver(resolver))
 
 
+def _wire_schema(value):
+    # JSON serialization loses distinctions visible to the Draft validator
+    # for direct Python callers (e.g. a tuple and an array serialize alike).
+    if type(value) is dict or type(value) is _RequestSchema:
+        return all(type(k) is str and _wire_schema(v) for k, v in value.items())
+    if type(value) is list:
+        return all(map(_wire_schema, value))
+    return value is None or type(value) in (str, int, float, WireFloat, bool)
+
+
 def schema_validator(schema):
     """Check even references in branches that successful anyOf could skip."""
     try:
@@ -512,7 +523,16 @@ def schema_validator(schema):
             for child in resource.subresources():
                 budget.spend()
                 pending.append((child, resolver.in_subresource(child)))
-        Draft202012Validator.check_schema(schema)
+        # Repeated strict responses often use the same schema for every
+        # turn. Cache only a successful Draft meta-schema check. The bounded
+        # walk above and all per-request resolver and evaluation state stay
+        # independent, including after a schema is edited in place.
+        cacheable = isinstance(schema, _RequestSchema) and _grammar_cache_enabled() and _wire_schema(schema)
+        fingerprint = _fingerprint(schema) if cacheable else None
+        if fingerprint is None or _CHECKED_SCHEMAS.get(fingerprint) is None:
+            Draft202012Validator.check_schema(schema)
+            if fingerprint is not None:
+                _CHECKED_SCHEMAS.put(fingerprint, True)
         validator = _exact_validator(schema, schema)
         if isinstance(schema, _RequestSchema):
             schema.validator = validator
