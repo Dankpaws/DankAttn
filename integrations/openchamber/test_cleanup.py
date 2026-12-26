@@ -28,16 +28,33 @@ class Cleanup(unittest.IsolatedAsyncioTestCase):
 
     def test_deep_frame_followed_by_ping(self):
         nested = b"[" * 10000 + b"]" * 10000 + b"\n"
-        ping = b'{"jsonrpc":"2.0","method":"ping","id":7}\n'
+        # A parser that handles the full depth returns an array. That is
+        # valid JSON but not a request. Older parsers fail during decoding.
+        try:
+            json.loads(nested)
+        except (ValueError, RecursionError):
+            expected = -32700
+        else:
+            expected = -32600
+        # Exercise both errors on every runtime, regardless of its depth limit.
+        cases = [(nested, expected), (b"[[0]]\n", -32600), (b"[[0]\n", -32700)]
+        data = b"".join(
+            frame + json.dumps({"jsonrpc": "2.0", "method": "ping", "id": rid}).encode() + b"\n"
+            for rid, (frame, _) in enumerate(cases, 1)
+        )
         p = subprocess.run([sys.executable, Path(__file__).with_name("adapter.py"),
                             "--endpoint", "http://127.0.0.1:1234/v1"],
-                           input=nested + ping, capture_output=True, timeout=15)
+                           input=data, capture_output=True, timeout=15)
         self.assertEqual(p.returncode, 0, p.stderr)
-        error, reply = map(json.loads, p.stdout.splitlines())
-        self.assertIsNone(error["id"])
-        self.assertEqual(error["error"]["code"], -32700)
-        self.assertEqual(reply["id"], 7)
-        self.assertEqual(reply["result"], {})
+        replies = list(map(json.loads, p.stdout.splitlines()))
+        self.assertEqual(len(replies), 2 * len(cases))
+        for i, (_, code) in enumerate(cases):
+            with self.subTest(frame=i):
+                error, reply = replies[2 * i : 2 * i + 2]
+                self.assertIsNone(error["id"])
+                self.assertEqual(error["error"]["code"], code)
+                self.assertEqual(reply["id"], i + 1)
+                self.assertEqual(reply["result"], {})
 
     async def test_duplicate_id_keeps_original_task_until_eof(self):
         started, stopped = asyncio.Event(), asyncio.Event()
