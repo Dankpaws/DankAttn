@@ -300,9 +300,9 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
       static const bool attn_pf4tg = !(getenv("DANKATTN_ATTN_PF4TG") && atoi(getenv("DANKATTN_ATTN_PF4TG")) == 0);
       static const bool attn_pf2 = !(getenv("DANKATTN_ATTN_PF2") && atoi(getenv("DANKATTN_ATTN_PF2")) == 0);
 #ifdef DANKATTN_RETENTION_BENCH
-      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (kv0 + M <= 262140u);
+      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (kv0 + M <= 4194300u);
 #else
-      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 262140u);
+      const bool use_pf4tg = attn_pf4tg && kv8 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512) && (p0 + M <= 4194300u);
 #endif
       const bool use_pf2 = !use_pf4tg && attn_pf2 && (nh / nkv <= 8) && (ratio == 4) && (budget / ratio <= 512);
       e = rc.op("attn_rows_pf");
@@ -1099,7 +1099,8 @@ void Model::prepare_trunk_kv(uint32_t rows, uint32_t reserve) {
 }
 #endif
 std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode, double* gpu_ms,
-                                     std::vector<float>* logits_out, std::map<std::string, double>* profile, Output output) {
+                                     std::vector<float>* logits_out, std::map<std::string, double>* profile, Output output,
+                                     bool save_h_tgt, bool commit_df2) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MP || (mode != 0 && !dec(M))) mtl::die("forward: invalid row count for this mode");
   if (want_all && M > SROWS) mtl::die("forward: per-row logits for at most SROWS rows");
@@ -1149,7 +1150,8 @@ std::vector<uint32_t> Model::forward(const std::vector<uint32_t>& toks, int mode
   begin(rc, profile);
   const bool lp_full0 = lp_full;
   if (logits_out) lp_full = true;  // the caller reads every logit
-  const uint32_t MH = encode_trunk(rc, M, mode, p0, output);
+  const uint32_t MH = encode_trunk(rc, M, mode, p0, output, 0, save_h_tgt);
+  if (commit_df2 && has_df2) encode_df2_commit(rc, M, 0);
   lp_full = lp_full0;
   vis_rows = 0;
   const double ms = finish(rc, profile);
@@ -1296,7 +1298,7 @@ void Model::encode_embed(Rec& rc, uint32_t M) {
 
 // A chained plain step can resume after layer zero with its MoE output already injected.
 uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output,
-                             uint32_t first_layer) {
+                             uint32_t first_layer, bool save_h_tgt) {
   uint32_t pending = 0;
   if (!first_layer) encode_embed(rc, M);
   static const bool early_flush = !(getenv("DANKATTN_EARLY_FLUSH") && atoi(getenv("DANKATTN_EARLY_FLUSH")) == 0);
@@ -1309,31 +1311,37 @@ uint32_t Model::encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output 
     }
   }
   uint32_t MH = M;
+  static const bool pf_skip_htgt = dankattn::env_b("DANKATTN_PF_SKIP_HTGT", true);
+  const bool keep_h_tgt = dec(M) || !pf_skip_htgt || save_h_tgt || want_all;
+  const bool final_df2_tap = !rc.branch_logits && has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0;
+  auto emit_final_df2_tap = [&](id<MTLBuffer> src, bool barrier) {
+    struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
+    id<MTLComputeCommandEncoder> e = rc.op("df2.tap", barrier);
+    [e setComputePipelineState:k_df2_tap_mean];
+    [e setBuffer:src offset:0 atIndex:0];
+    [e setBuffer:df2_taps offset:0 atIndex:1];
+    [e setBytes:&ta length:sizeof ta atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  };
   if (!dec(M)) {
     // prefill: only the last row needs logits. Land the MoE output in h, keep every row's
-    // final streams for the MTP head, then run the mixer and lm_head on the last row.
+    // final streams in h_tgt only when needed (plain MTP / streak chunks), then run the mixer
+    // and lm_head on the last row.
     encode_hc_pre(rc, mix_norm, M, pending, moe_o);
-    copy(rc, h, 0, h_tgt, 0, M, H * HC);
+    if (keep_h_tgt) copy(rc, h, 0, h_tgt, 0, M, H * HC);
     pending = 0;
+    if (!keep_h_tgt && final_df2_tap) emit_final_df2_tap(h, true);
     if (output == Output::PrefillState) MH = 0;
     else if (!want_all) {  // streak chunks keep every row: the head then runs exactly as it does per row
-      copy(rc, h_tgt, M - 1, h, 0, 1, H * HC);
+      copy(rc, keep_h_tgt ? h_tgt : h, M - 1, h, 0, 1, H * HC);
       MH = 1;
     }
   }
   if (MH) encode_head(rc, mix_dn, mix_up, mix_norm, MH, pending, (!dec(M) && MH == 1) ? p0 + M - 1 : p0);
   if (rc.branch_logits) return MH;  // branches save h directly and have no drafter
   if (dec(M)) copy(rc, h, 0, h_tgt, 0, M, H * HC);  // final hidden streams, for the MTP head
-  if (has_df2 && df2_tap_at_layer.size() > nL && df2_tap_at_layer[nL] >= 0) {
-    struct { uint32_t H, HC, MP, tap_idx, row0; } ta{H, HC, MP, uint32_t(df2_tap_at_layer[nL]), 0u};
-    id<MTLComputeCommandEncoder> e = rc.op("df2.tap", !dec(M));
-    [e setComputePipelineState:k_df2_tap_mean];
-    [e setBuffer:(!dec(M) ? h_tgt : h) offset:0 atIndex:0];
-    [e setBuffer:df2_taps offset:0 atIndex:1];
-    [e setBytes:&ta length:sizeof ta atIndex:2];
-    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-  }
-  if (output != Output::Tokens) copy(rc, h_tgt, M - 1, h_last_row, 0, 1, H * HC);
+  if (keep_h_tgt && final_df2_tap) emit_final_df2_tap(!dec(M) ? h_tgt : h, !dec(M));
+  if (output != Output::Tokens) copy(rc, keep_h_tgt ? h_tgt : h, M - 1, h_last_row, 0, 1, H * HC);
   return MH;
 }
 
@@ -3270,10 +3278,18 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       }
     }
     double ms;
+    static const bool pf_fuse_df2 = dankattn::env_b("DANKATTN_PF_FUSE_DF2", true);
+    const bool need_h_tgt = with_mtp && !has_df2;
+    // Only elide complete dispatches. Keep the original commit shape
+    // for any slice contributing even one row to the final window.
+    const bool do_df2_commit =
+        with_mtp && has_df2 && !dankattn::qwen_pf::overwrite_ring(remaining, df2_window) && i2 + df2_window >= toks.size();
+    const bool fused_df2 = do_df2_commit && pf_fuse_df2;
     // Every non-final chunk has a known successor, including shifted MTP input.
     // Small decode tiles still need the mixer to materialize the final streams.
     auto out = forward(c, 0, &ms, nullptr, nullptr,
-                       need_last && i2 == toks.size() ? Output::PrefillLast : Output::PrefillState);
+                       need_last && i2 == toks.size() ? Output::PrefillLast : Output::PrefillState,
+                       need_h_tgt, fused_df2);
     if (need_last && i2 == toks.size()) {
       last = out.back();
       last_feed_row = uint32_t(out.size() - 1);
@@ -3281,11 +3297,11 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     if (st) st->prefill_ms += ms;
     if (with_mtp) {
       if (has_df2) {
-        // Only elide complete dispatches. Keep the original commit shape
-        // for any slice contributing even one row to the final window.
-        if (!dankattn::qwen_pf::overwrite_ring(remaining, df2_window) && i2 + df2_window >= toks.size()) {
-          df2_commit(uint32_t(c.size()), 0, &ms);
-          if (st) st->prefill_ms += ms;
+        if (do_df2_commit) {
+          if (!fused_df2) {
+            df2_commit(uint32_t(c.size()), 0, &ms);
+            if (st) st->prefill_ms += ms;
+          }
         } else {
           df2_ctx_pos += uint32_t(c.size());
           df2_valid_len = 0;
@@ -4312,14 +4328,17 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     if (st) for (uint32_t i = 0; i < E; i++) st->lk_proposed += src[i] == 1;
     lk.on_verify_round(E, a, msrc.data(), mpos.data());
     pending = true;
-    // MTP cache: the chained calls appended pairs for d[0..K-2]; keep those that were accepted
-    const uint32_t keep = std::min(std::min(a, appended), jd);
-    mtp_pos -= appended - keep;
-    t_acc.clear();
-    for (uint32_t k = keep; k < a; k++) t_acc.push_back(c[k]);
-    t_acc.push_back(nt);
     a_prev = a;
-    keep_prev = keep;
+    if (!has_df2) {
+      // MTP cache: the chained calls appended pairs for d[0..K-2]; keep those that were accepted
+      uint32_t keep = 0;
+      if (!dankattn::qwen_pf::rewind_mtp_pos(false, mtp_pos, appended, a, jd, keep))
+        mtl::die("mtp_pos underflow");
+      t_acc.clear();
+      for (uint32_t k = keep; k < a; k++) t_acc.push_back(c[k]);
+      t_acc.push_back(nt);
+      keep_prev = keep;
+    }
     x = nt;
     bool go = true;
     if (xh) {
@@ -4678,8 +4697,10 @@ void Model::spec_lanes_round(Model& drv, const std::vector<Model*>& lanes, std::
       acc[k].clear();
     } else {
       m.spec_level = (K[k] && a == K[k]) ? std::min<uint32_t>(m.spec_level + 1, 3) : 0;
-      const uint32_t appended = K[k] ? K[k] - 1 : 0, keep = std::min(a, appended);
-      m.mtp_pos -= appended - keep;
+      const uint32_t appended = K[k] ? K[k] - 1 : 0;
+      uint32_t keep = 0;
+      if (!dankattn::qwen_pf::rewind_mtp_pos(false, m.mtp_pos, appended, a, appended, keep))
+        mtl::die("mtp_pos underflow");
       acc[k].assign(t.begin() + 1 + keep, t.begin() + 1 + a);
       acc[k].push_back(nt);
       m.acc_src0 = row0[k] + keep;
