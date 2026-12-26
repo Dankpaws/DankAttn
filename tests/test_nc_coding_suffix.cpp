@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <new>
+#include <random>
 #include <vector>
 
 using namespace nemochonk;
@@ -42,6 +43,26 @@ static void test_long_context_no_eviction() {
   assert(hist[r.p] == 18 && hist[r.p + 1] == 19);
 }
 
+static void test_incremental_growth() {
+  // Start with a short prompt and grow through every capacity boundary. Old
+  // trigrams should be as easy to find as on a fresh resume of the same IDs.
+  std::mt19937 rng(40751);
+  std::vector<uint32_t> hist(MAX_CTX - 64);
+  for (auto& token : hist) token = 1000 + rng() % 120000;
+  const std::span<const uint32_t> ids(hist);
+  SuffixLookup incremental, resumed;
+  for (size_t n = 4096; n < ids.size(); n += 4096) incremental.sync(ids.first(n));
+  incremental.sync(ids);
+  resumed.sync(ids);
+  for (size_t i = 0; i < 65536; i += 16) {
+    const auto tail = ids.subspan(i, SuffixLookup::N);
+    const auto a = incremental.find(ids, tail, 8);
+    const auto b = resumed.find(ids, tail, 8);
+    assert(b.p == i + SuffixLookup::N && b.prop_len == 3);
+    assert(a.p == b.p && a.prop_len == b.prop_len && a.match_len == b.match_len && a.clipped == b.clipped);
+  }
+}
+
 static void test_zero_alloc_hot_path() {
   SuffixLookup l;
   l.init(8192);
@@ -64,6 +85,7 @@ static void test_zero_alloc_hot_path() {
 int main() {
   test_raw_exact_hit();
   test_long_context_no_eviction();
+  test_incremental_growth();
   test_zero_alloc_hot_path();
   return 0;
 }
