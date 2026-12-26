@@ -183,6 +183,35 @@ greedy output against speculative decoding at depths 1–4. Supply a pack
 with MTP. A separate baseline binary must use the same arithmetic.
 For comparisons across precision changes, use the FP32 fixture gate.
 
+## Trunk LoRA adapters
+
+Set `DANKATTN_NC_LORA` to a PEFT adapter directory or a safetensors file.
+For named slots use `DANKATTN_NC_LORAS=red=/path/a,blue=/path/b@0.5`
+(up to 15). The first adapter is the default. Scale zero disables its effect
+while keeping the slot. With multiple adapters the default is decode-only,
+so the first token uses base prompt logits. Set `DANKATTN_NC_LORA_DECODE_ONLY=0`
+for adapted prompts and separate prompt caches. Both modes support the same sites.
+
+Use the packed block number in place of `NN`, for example `b03.mqa.wo`.
+One adapter can combine any of these targets present in the selected pack.
+
+| Component | Target names |
+| --- | --- |
+| Final hidden state and vocabulary | `final.readout`, `output.weight` |
+| GDP | `bNN.gdp.{wqkv,wo_gate,wo,w_decay,w_beta}` |
+| MQA | `bNN.mqa.{wq,wk,wv,wo}` |
+| Sparse index | `bNN.idx.{wq_b,wk,weights_proj}` |
+| Dense FFN | `bNN.dense.{in,w1,w2}` |
+| Router, routed latent and shared FFN | `bNN.moe.{gate,down_proj,up_proj,shared_in,shared_w1,shared_w2}` |
+
+Sparse index targets require a context cap above 2,048 and can affect
+selection only after the sequence exceeds 2,048 tokens. The readout and
+FFN input residuals are 3,072 × 3,072. Other shapes match the pack.
+For `b03.mqa.wo`, use `lora_A.weight` shaped [rank, 4096] and
+`lora_B.weight` shaped [3072, rank]. Registration rejects incomplete pairs,
+shape mismatches and unsupported targets, including embeddings, norms,
+convolution, grouped experts, vision and the MTP draft model.
+
 ## Optional overlays
 
 The MTP block concatenates normalized next-token embedding first and normalized
