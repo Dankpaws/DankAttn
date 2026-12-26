@@ -92,6 +92,35 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   weights.erase("b03.moe.shared_w1");
   reject();
   weights.emplace("b03.moe.shared_w1", Matrix{4096,3072});
+  // These are real single-expert pack entries, but none has a trunk
+  // adapter dispatch. Matching its matrix shape alone must not admit it.
+  for (const auto& [name, matrix] : std::unordered_map<std::string, Matrix>{
+           {"embed.weight", {262144,3072}}, {"b03.mqa.wo", {3072,4096}},
+           {"b00.gdp.qkv_conv", {16896,4}}, {"b03.attn_norm", {1,3072}},
+           {"mtp.linear", {3072,6144}}, {"mtp.mqa.wq", {4096,3072}},
+           {"mtp.moe.shared_w1", {4096,3072}}}) {
+    weights.emplace(name, matrix);
+    auto& pair = host.pairs[name];
+    pair.n = matrix.n;
+    pair.k = matrix.k;
+    reject();
+    host.pairs.erase(name);
+  }
+  for (const auto& [name, matrix] : std::unordered_map<std::string, Matrix>{
+           {"output.weight", {262144,3072}}, {"b00.gdp.wqkv", {16896,3072}},
+           {"b00.gdp.wo_gate", {1536,3072}}, {"b00.gdp.wo", {3072,1536}},
+           {"b00.gdp.w_beta", {72,3072}}, {"b00.gdp.w_decay", {24,3072}},
+           {"b03.moe.gate", {512,3072}}, {"b03.moe.down_proj", {768,3072}},
+           {"b03.moe.up_proj", {3072,768}}, {"b03.idx.wq_b", {512,3072}},
+           {"b03.idx.wk", {128,3072}}, {"b03.idx.weights_proj", {4,3072}}}) {
+    weights.emplace(name, matrix);
+    auto& pair = host.pairs[name];
+    pair.n = matrix.n;
+    pair.k = matrix.k;
+  }
+  validate_targets(host, weights, 3072);
+  try { validate_targets(host, weights, 3072, false); assert(false); }
+  catch (const std::runtime_error& e) { assert(std::string(e.what()).find("idx.") != std::string::npos); }
   host.pairs["b07.unknown"] = host.pairs.at("b03.mqa.wk");
   reject();
 }
@@ -104,6 +133,8 @@ static void test_registration() {
   assert(slots[1].alias == "lora2" && slots[1].path == "/b" && slots[1].scale == 0.25f);
   assert(slots[2].alias == "blue" && slots[2].path == "/c" && slots[2].scale == -0.5f);
   assert(parse_slots("", 1).empty());
+  auto disabled = parse_slots("off=/a@0,on=/b", 1);
+  assert(disabled.size() == 2 && disabled[0].scale == 0 && disabled[1].scale == 1);
   for (const char* bad : {"x,", ",x", "x, ,y", "x,,y", "x= ", "=x", "x=@1", "x@", "x@nan",
                           "x@1e500", "x@3suffix", "x@0x10", "red=x,red=y", "lora2=x,y",
                           "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"}) {

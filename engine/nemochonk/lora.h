@@ -78,11 +78,30 @@ struct AdapterHost {
   bool active() const { return !pairs.empty(); }
 };
 
+// A pack entry alone does not imply a trunk projection. Embeddings, norms,
+// convolution, grouped experts and the separate draft model have no such
+// dispatch. MQA output receives only quantized fragments on decode.
+inline bool supported_target(std::string_view name, bool sparse_index) {
+  if (name == "final.readout" || name == "output.weight") return true;
+  if (name.size() < 5 || name[0] != 'b' || name[3] != '.' ||
+      name[1] < '0' || name[1] > '9' || name[2] < '0' || name[2] > '9') return false;
+  const auto key = name.substr(4);
+  return key == "mqa.wq" || key == "mqa.wk" || key == "mqa.wv" ||
+         key == "dense.in" || key == "dense.w1" || key == "dense.w2" ||
+         key == "moe.shared_in" || key == "moe.shared_w1" || key == "moe.shared_w2" ||
+         key == "moe.down_proj" || key == "moe.up_proj" || key == "moe.gate" ||
+         key == "gdp.wqkv" || key == "gdp.wo_gate" || key == "gdp.wo" ||
+         key == "gdp.w_decay" || key == "gdp.w_beta" ||
+         (sparse_index && (key == "idx.wq_b" || key == "idx.wk" || key == "idx.weights_proj"));
+}
+
 // Check against the selected pack before allocating GPU buffers. Readout and
 // the two FFN input residuals are square projections without a pack tensor of
 // their own. For the latter, require the corresponding W1 in this block.
-inline void validate_targets(const AdapterHost& host, const auto& weights, uint32_t width) {
+inline void validate_targets(const AdapterHost& host, const auto& weights, uint32_t width, bool sparse_index = true) {
   for (const auto& [name, pair] : host.pairs) {
+    if (!supported_target(name, sparse_index))
+      throw std::runtime_error("unsupported LoRA target " + name + " for this configuration");
     uint32_t n = width, k = width;
     if (name != "final.readout") {
       const bool input = name.ends_with(".dense.in") || name.ends_with(".moe.shared_in");
