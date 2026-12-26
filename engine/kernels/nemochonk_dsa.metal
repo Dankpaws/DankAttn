@@ -228,18 +228,71 @@ kernel void nc_idx_scores(NC_IDX_BUFFERS, uint2 g [[threadgroup_position_in_grid
 
 kernel void nc_idx_scores_small(NC_IDX_BUFFERS, uint g [[threadgroup_position_in_grid]],
                                 ushort t [[thread_index_in_threadgroup]]) {
-  uint s = g * 8 + t / 32, lane = t % 32;
-  if (s >= a.p0 + a.first + a.rows) return;
-  const uint phys = nc_phys(pt, s);
-  float4 key = nc_expand(k[size_t(phys) * 32 + lane]);
-  float scale = ks[phys];
+  const uint lane = t % 32;
+  const uint limit = a.p0 + a.first + a.rows;
+  if (a.rows == 1) {
+    // Single-row decode: keep the four head queries resident while each warp
+    // scans sixteen consecutive keys. Sixteen aligned keys stay in one page.
+    const uint first = g * 128 + (t / 32) * 16;
+    if (first >= limit) return;
+    const uint row = a.first, pos = a.p0 + row, phys = nc_phys(pt, first);
+    float4 query[4];
+    float weight[4];
+    #pragma unroll
+    for (uint h = 0; h < 4; ++h) {
+      query[h] = nc_expand(q[(row * 4 + h) * 32 + lane]);
+      weight[h] = nc_idx_weight(wi[row * 4 + h], qs[row * 4 + h]);
+    }
+    for (uint j = 0; j < 16; ++j) {
+      const uint s = first + j;
+      if (s >= limit) break;
+      if (pos < max(2048u, s)) continue;
+      const float4 key = nc_expand(k[size_t(phys + j) * 32 + lane]);
+      const float scale = ks[phys + j];
+      float score = 0;
+      #pragma unroll
+      for (uint h = 0; h < 4; ++h)
+        score = nc_idx_accumulate(score, query[h], key, scale, weight[h]);
+      if (!lane) scratch[s] = nc_idx_bits(score);
+    }
+    return;
+  }
+  const uint first = g * 32 + (t / 32) * 4;
+  if (first >= limit) return;
+  // Multi-row verification: four consecutive keys stay within one 256-token
+  // physical page. Load them once and reuse each query/weight set across all four.
+  const uint phys = nc_phys(pt, first);
+  float4 keys[4];
+  float scales[4];
+  #pragma unroll
+  for (uint j = 0; j < 4; ++j) {
+    if (first + j < limit) {
+      keys[j] = nc_expand(k[size_t(phys + j) * 32 + lane]);
+      scales[j] = ks[phys + j];
+    } else {
+      keys[j] = float4(0);
+      scales[j] = 0;
+    }
+  }
   for (uint r = 0; r < a.rows; ++r) {
-    uint row = a.first + r;
-    if (a.p0 + row < max(2048u, s)) continue;
-    float score = 0;
-    for (uint h = row * 4; h < row * 4 + 4; ++h)
-      score = nc_idx_accumulate(score, nc_expand(q[h * 32 + lane]), key, scale, nc_idx_weight(wi[h], qs[h]));
-    if (!lane) scratch[size_t(r) * a.stride + s] = nc_idx_bits(score);
+    uint row = a.first + r, pos = a.p0 + row;
+    float4 query[4];
+    float weight[4];
+    #pragma unroll
+    for (uint h = 0; h < 4; ++h) {
+      query[h] = nc_expand(q[(row * 4 + h) * 32 + lane]);
+      weight[h] = nc_idx_weight(wi[row * 4 + h], qs[row * 4 + h]);
+    }
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+      const uint s = first + j;
+      if (s >= limit || pos < max(2048u, s)) continue;
+      float score = 0;
+      #pragma unroll
+      for (uint h = 0; h < 4; ++h)
+        score = nc_idx_accumulate(score, query[h], keys[j], scales[j], weight[h]);
+      if (!lane) scratch[size_t(r) * a.stride + s] = nc_idx_bits(score);
+    }
   }
 }
 

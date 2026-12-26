@@ -7,6 +7,7 @@
 #include <atomic>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -90,6 +91,25 @@ static void test_shared_prompt_boundary() {
   }
 }
 
+static void test_shared_boundary_cache() {
+  struct Req { std::vector<unsigned> ids; };
+  nemochonk::SharedBoundaryCache<Req> cache(3);
+  auto a = std::make_shared<Req>(Req{{1, 2, 3, 4}});
+  auto b = std::make_shared<Req>(Req{{1, 2, 3, 5}});
+  auto c = std::make_shared<Req>(Req{{1, 2, 3, 4, 6}});
+  auto d = std::make_shared<Req>(Req{{1, 2, 9}});
+  assert(cache.get(0, 1, a, b, true) == 3);
+  assert(cache.get(1, 0, b, a, true) == 3);
+  assert(cache.get(0, 2, a, c, true) == 4);
+  assert(cache.get(0, 0, a, a, true) == 0);
+  // A reused lane must not see the previous request pair's length.
+  assert(cache.get(0, 1, a, d, true) == 2);
+  assert(cache.get(0, 1, a, b, true) == 3);
+  nemochonk::SharedBoundaryCache<Req> no_logits(3);
+  assert(no_logits.get(0, 2, a, c, false) == 3);
+  assert(no_logits.get(2, 0, c, a, false) == 4);
+}
+
 static void test_finite_winner() {
   using nemochonk::finite_winner;
   constexpr float inf = std::numeric_limits<float>::infinity();
@@ -157,6 +177,7 @@ int main() {
   test_mmpg_mode();
   test_queue();
   test_shared_prompt_boundary();
+  test_shared_boundary_cache();
   test_finite_winner();
   test_shortlist();
   test_paged_spec();

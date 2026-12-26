@@ -112,7 +112,16 @@ six-row tiles. W8 and MXFP8 handle 13 rows as disjoint 8 + 5 tiles.
 Prefill uses the GDP wave kernel, pipelined W8 and grouped MXFP4 kernels
 and fused dense operations by default. Set `DANKATTN_NC_PFM` at build time
 to a multiple of 16 from 2048 through 8192. The build selects 4096 on
-Macs with at least 64 GiB and 2048 otherwise.
+Macs with at least 64 GiB and 2048 otherwise. On the full Prime v2 pack at
+1M cap, an 8192 build kept eight automatic lanes at a `86.25 GiB` wired
+estimate but reduced the pool from 2,097,152 to 1,430,784 tokens and
+checkpoints from 32 to 20; it stays opt-in for that reason.
+
+Fourteen-row verification uses an eight-slot W8/MXFP8 grid (8 + 6 rows),
+cutting four weight scans to two. Other awkward widths measured neutral or
+slower on the Studio and keep their existing tiles. Single-row sparse index
+scoring scans sixteen aligned keys per warp with the four head queries and
+weights resident; multi-row verification keeps four keys per warp.
 
 The exactness comparison assumes the same weights and arithmetic.
 `DANKATTN_NC_GDP_Q4A` (W8 GDP with representable FP16 metadata) and
@@ -476,8 +485,9 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_NC_CKPT_SLOTS` | `32` | Paged | Radix checkpoint target. `0` disables checkpoints while retaining paged KV. Positive targets are clamped to 4–64, then reduced to fit available memory. |
 | `DANKATTN_NC_GDP_WAVE` | `1` | Default-on | Use the wave kernel for GDP prefill over 16 tokens. By default each SIMD group keeps one value row in registers. |
 | `DANKATTN_NC_INDEX_MPP` | `0` | Opt-in | Use matrix scoring for even verification batches when each row pair covers consecutive positions in one lane starting at position 131072 or later. |
-| `DANKATTN_NC_BOUNDARY_LOGITS` | `1` | Default-on | With branch cache, finalize shared and late boundaries with raw logits so exact repeats can mount them. Assistant snapshots still require a suffix. |
-| `DANKATTN_NC_CACHE_STATS` | `0` | Diagnostic | Print cumulative paged mount counters to stderr. Longer stale, draft-incomplete and logit-free candidates can accompany partial hits. Slot replacements count all capacity evictions and cannot identify the cause of an individual miss. |
+| `DANKATTN_NC_BOUNDARY_LOGITS` | `1` | Default-on | With branch cache, finalize shared boundaries with raw logits so exact repeats can mount them. Late fork boundaries are saved without logits and mount as prefixes only. Assistant snapshots still require a suffix. |
+| `DANKATTN_NC_LATE_MIN` | `8192` | Paged | Minimum cold prompt suffix length that keeps one natural late checkpoint boundary near the end for sequential forks. Late boundaries never save logits. |
+| `DANKATTN_NC_CACHE_STATS` | `0` | Diagnostic | Print cumulative paged mount counters to stderr: exact/partial/miss, rejection reasons (`stale`, `draft`, `no_logits`), `mount_failed`, `replaced`, `invalidated`, `pinned`, `resumes`, `absent`, `matched_tokens` and `reused_tokens`. Longer stale, draft-incomplete and logit-free candidates can accompany partial hits. Slot replacements count all capacity evictions and cannot identify the cause of an individual miss. |
 | `DANKATTN_NC_BRANCH_CACHE` | Automatic `1`, explicit lanes `0` | Paged | Save forkable speculative boundaries for shared and late prompts. |
 | `DANKATTN_NC_PF_SLICE` | Automatic `1024`, explicit lanes `256` | Paged | Prefill target during contention. Automatic serving can finish up to 256 extra tokens in the same slice within a solo prefill chunk. An explicit slice is a hard limit. |
 | `DANKATTN_NC_DECODE_QUANTA` | Automatic `3`, explicit lanes `1` | Paged | Decode iterations between long prefill slices. |
@@ -486,6 +496,7 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 | `DANKATTN_NC_TIMINGS` | `0` | HTTP, opt-in | Detailed timing and proposal counts for the benchmark. |
 | `DANKATTN_NC_W8_PAIR_MASK` | Automatic W8 GDP `92`, otherwise `0` | Paged | Pair output columns for batched W8 matrix row counts selected by the bit mask (92 selects 2, 3, 4 and 6). |
 | `DANKATTN_NC_OVERLAP` | Automatic paged W8 GDP `1`, otherwise `0` | `0`, `1` | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
+| `DANKATTN_NC_MTP_OVERLAP` | `1` | Default-on (`0` disables) | Overlap MTP routed experts with MTP attention for `M≤MAXM`. |
 | `DANKATTN_NC_PREFIX` | `1` | Default-on (`0` disables) | GDP prefix banks (`keep=1..4`) + compact update tape (`keep=5..15`) for partial-commit rollback. |
 | `DANKATTN_NC_MTP_LMHEAD` | `32k` shell launcher, `0` engine | Configurable | Draft shortlist or full vocabulary (`0`). |
 | `DANKATTN_NC_FOURTH_MARGIN` | `0` | Opt-in (positive) | GPU confidence margin threshold for attempting a 4th MTP draft. |

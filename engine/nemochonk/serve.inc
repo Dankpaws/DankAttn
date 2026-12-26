@@ -174,6 +174,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   const bool checkpoints = m.prompt_slots() != 0;
   const bool boundary_logits = env_b_alias("DANKATTN_NC_BOUNDARY_LOGITS", nullptr, true);
   const bool branch_cache = checkpoints && env_b_alias("DANKATTN_NC_BRANCH_CACHE", nullptr, automatic);
+  const size_t late_min = size_t(std::clamp(
+      dankattn::env_i_alias("DANKATTN_NC_LATE_MIN", nullptr, 8192), 128, int(MAX_CTX)));
+  SharedBoundaryCache<sched::Req> shared_boundary_cache(nlanes);
   const unsigned decode_quanta = std::clamp(
       dankattn::env_i_alias("DANKATTN_NC_DECODE_QUANTA", nullptr, automatic ? 3 : 1), 1, 16);
   unsigned decode_credit = 0;
@@ -997,8 +1000,12 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // a common prefix > L.prompt_off, stop cleanly on that boundary and publish a checkpoint.
       size_t shared_boundary = 0;
       if (checkpoints && L.q->imgs.empty()) {
-        auto check_peer = [&](ActiveLane& other) {
-          const size_t k = shared_prompt_boundary(L.q->ids, other.q->ids, boundary_logits);
+        const uint32_t li = uint32_t(&L - lanes.data());
+        for (uint32_t oi = 0; oi < nlanes; ++oi) {
+          auto& other = lanes[oi];
+          if (oi == li || !other.occupied || !other.prefilling || !other.q->imgs.empty() ||
+              other.prompt_off >= L.q->ids.size()) continue;
+          const size_t k = shared_boundary_cache.get(li, oi, L.q, other.q, boundary_logits);
           if (k >= 128 && k > L.prompt_off) {
             if (!shared_boundary || k < shared_boundary) shared_boundary = k;
             // Work toward this sibling's own fork counts as progress. Aging
@@ -1006,29 +1013,27 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
             if (branch_cache && other.prompt_off == other.reused && k > other.prompt_off)
               other.skipped = 0;
           }
-        };
-        for (auto& O : lanes) {
-          if (&O != &L && O.occupied && O.prefilling && O.q->imgs.empty() && O.prompt_off < L.q->ids.size())
-            check_peer(O);
         }
         if (shared_boundary && shared_boundary - L.prompt_off < slice)
           slice = shared_boundary - L.prompt_off;
       }
       // A late sibling cannot use a full prompt checkpoint if its tail differs.
-      // Keep one natural chunk boundary near the end of a large cold suffix.
+      // Keep one natural chunk boundary near the end of a cold suffix.
       const size_t end = L.prompt_off + slice;
       const size_t total = L.q->ids.size();
-      const bool late = !shared_boundary && total - L.reused >= 16384 &&
+      const bool late = !shared_boundary && total - L.reused >= late_min &&
                         end < total && total - end <= slice;
       const bool publish = branch_cache && L.q->imgs.empty() &&
                            (late || (end == shared_boundary && end < total));
+      // Late fork boundaries are only mounted as prefixes; skip their logits.
+      const bool save_logits = boundary_logits && !late;
       m.set_active_lane(L.lane);
       restore(L);
       Rows suffix = Rows(L.q->ids).subspan(L.prompt_off);
       // Normal MTP prefill consumes the next token as a shifted label.
       // Finish this chunk independently so either sibling can supply it.
-      if (publish && (L.dec->speculate || boundary_logits)) suffix = suffix.first(slice);
-      auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel);
+      if (publish) suffix = suffix.first(slice);
+      auto res = L.dec->feed_slice(suffix, slice, &L.q->cancel, !publish || save_logits);
       L.prompt_off += res.consumed;
       if (L.q->cancel) {
         finish_lane(L);
@@ -1039,7 +1044,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
           // Only a completed, independently finalized slice has a valid output
           // row. Otherwise radix_match falls back to the longest strict ancestor.
-          const bool finalized = publish && boundary_logits && res.consumed == suffix.size();
+          const bool finalized = publish && save_logits && res.consumed == suffix.size();
           m.save_prompt(Rows(L.q->ids).first(L.prompt_off), save_pnd, L.dec->speculate, finalized);
         }
         if (L.prompt_off >= L.q->ids.size()) {

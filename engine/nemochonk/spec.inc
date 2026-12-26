@@ -1,6 +1,6 @@
 #ifndef NC_SERVE_LOGIC_TEST
 #ifdef __OBJC__
-Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy);
+Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy, bool want_logits = true);
 #endif
 
 // The anchor has been sampled and emitted but has not entered the target.
@@ -80,7 +80,8 @@ struct Decoder {
 
   // Advance at most one chunk of up to max_rows tokens from ids (the full remaining suffix).
   // Preserves exact finality, tail folding, and shifted MTP state across scheduler yields.
-  SliceResult feed_slice(Rows ids, size_t max_rows, const std::atomic<bool>* cancel = nullptr) {
+  SliceResult feed_slice(Rows ids, size_t max_rows, const std::atomic<bool>* cancel = nullptr,
+                         bool final_logits = true) {
     if (ids.empty()) {
       if (greedy && pending) winners = m.restored_greedy();
       return {0, 0};
@@ -105,10 +106,11 @@ struct Decoder {
     const bool folded = rest.empty() && chunk.size() > MAXM;
     if (advance_mtp) m.step_prefill_with_mtp(chunk, rest.front());
 #ifdef __OBJC__
-    else if (folded && speculate && m.has_mtp) winners = step_tail_with_mtp(m, chunk, greedy);
+    else if (folded && speculate && m.has_mtp)
+      winners = step_tail_with_mtp(m, chunk, greedy, final_logits);
 #endif
-    else if (greedy && rest.empty()) winners = m.step_greedy(chunk, true);
-    else m.step(chunk, rest.empty(), true);
+    else if (greedy && rest.empty() && final_logits) winners = m.step_greedy(chunk, true);
+    else m.step(chunk, rest.empty() && final_logits, true);
     m.shortlist_add(chunk);
     // Folded logits and the sole pending hidden row both start at row zero.
     pending = advance_mtp ? 0 : folded ? 1 : uint32_t(chunk.size());
@@ -311,6 +313,33 @@ static size_t shared_prompt_boundary(const auto& ids, const auto& peer, bool bou
   if (!boundary_logits && k && k == ids.size()) --k;
   return k;
 }
+
+// Requests are immutable after admission, so a shared prefix length only
+// changes when a lane is assigned a different request. Weak references make
+// lane reuse invalidate the entry without an explicit clear.
+template<class Req>
+class SharedBoundaryCache {
+  struct Entry {
+    std::weak_ptr<Req> a, b;
+    size_t len = 0;
+    bool ready = false;
+  };
+  size_t lanes;
+  std::vector<Entry> entries;
+ public:
+  explicit SharedBoundaryCache(size_t n) : lanes(n), entries(n * n) {}
+  size_t get(size_t i, size_t j, const std::shared_ptr<Req>& a,
+             const std::shared_ptr<Req>& b, bool boundary_logits) {
+    if (i == j || i >= lanes || j >= lanes || !a || !b) return 0;
+    auto& e = entries[i * lanes + j];
+    if (e.ready && e.a.lock() == a && e.b.lock() == b) return e.len;
+    e.len = shared_prompt_boundary(a->ids, b->ids, boundary_logits);
+    e.a = a;
+    e.b = b;
+    e.ready = true;
+    return e.len;
+  }
+};
 
 static void rebuild_shortlist(auto& model, const auto& lanes) {
   model.shortlist_reset();
