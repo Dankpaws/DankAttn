@@ -42,6 +42,60 @@ static void write_synthetic_adapter(const std::filesystem::path& dir) {
   st.write(reinterpret_cast<const char*>(B_bf16.data()), b_bytes);
 }
 
+static void test_runtime_targets(const std::filesystem::path& dir) {
+  using namespace nemochonk::lora;
+  // Real target sizes with rank-one vectors. Cover both PEFT suffixes and
+  // bare, model.*, base_model.model.* and nested model prefixes.
+  std::string hdr = "{";
+  std::vector<float> data;
+  auto add = [&](std::string key, uint32_t n, bool named) {
+    for (bool a : {true, false}) {
+      auto rows = a ? 1u : n, cols = a ? 3072u : 1u;
+      size_t start = data.size()*4;
+      data.resize(data.size() + rows*cols, 0.25f);
+      if (hdr.size() > 1) hdr += ",";
+      hdr += "\"" + key + (a ? ".lora_A" : ".lora_B") + (named ? ".default" : "") +
+             ".weight\":{\"dtype\":\"F32\",\"shape\":[" + std::to_string(rows) + "," +
+             std::to_string(cols) + "],\"data_offsets\":[" + std::to_string(start) + "," +
+             std::to_string(data.size()*4) + "]}";
+    }
+  };
+  add("base_model.model.final.readout", 3072, true);
+  add("b03.mqa.wq", 4096, false);
+  add("model.b03.mqa.wk", 256, false);
+  add("base_model.model.model.b03.mqa.wv", 256, true);
+  add("b00.dense.in", 3072, false);
+  add("b03.moe.shared_in", 3072, false);
+  hdr += "}";
+  uint64_t len = hdr.size();
+  std::ofstream(dir / "adapter_model.safetensors", std::ios::binary)
+      .write(reinterpret_cast<const char*>(&len), 8).write(hdr.data(), hdr.size())
+      .write(reinterpret_cast<const char*>(data.data()), data.size()*4);
+
+  struct Matrix { uint32_t n, k, experts = 1; };
+  std::unordered_map<std::string, Matrix> weights{
+      {"b03.mqa.wq", {4096,3072}}, {"b03.mqa.wk", {256,3072}}, {"b03.mqa.wv", {256,3072}},
+      {"b00.dense.w1", {12288,3072}}, {"b03.moe.shared_w1", {4096,3072}}};
+  auto host = load_adapter(dir.string());
+  assert(host.pairs.size() == 6);
+  validate_targets(host, weights, 3072);
+  auto reject = [&] {
+    try { validate_targets(host, weights, 3072); assert(false); }
+    catch (const std::runtime_error&) {}
+  };
+  --host.pairs.at("b03.mqa.wq").k;
+  reject();
+  ++host.pairs.at("b03.mqa.wq").k;
+  --host.pairs.at("final.readout").n;
+  reject();
+  ++host.pairs.at("final.readout").n;
+  weights.erase("b03.moe.shared_w1");
+  reject();
+  weights.emplace("b03.moe.shared_w1", Matrix{4096,3072});
+  host.pairs["b07.unknown"] = host.pairs.at("b03.mqa.wk");
+  reject();
+}
+
 static void test_registration() {
   using namespace nemochonk::lora;
   auto slots = parse_slots(" \tred = /a @ +1.5 , /b, blue = /c@-5e-1 ", 0.25f);
@@ -107,6 +161,7 @@ int main() {
   catch (const std::runtime_error& e) {
     assert(std::string(e.what()).find("no recognized") != std::string::npos);
   }
+  test_runtime_targets(tmp);
   std::filesystem::remove_all(tmp);
   std::puts("nemochonk_lora PASS");
   return 0;

@@ -78,6 +78,26 @@ struct AdapterHost {
   bool active() const { return !pairs.empty(); }
 };
 
+// Check against the selected pack before allocating GPU buffers. Readout and
+// the two FFN input residuals are square projections without a pack tensor of
+// their own. For the latter, require the corresponding W1 in this block.
+inline void validate_targets(const AdapterHost& host, const auto& weights, uint32_t width) {
+  for (const auto& [name, pair] : host.pairs) {
+    uint32_t n = width, k = width;
+    if (name != "final.readout") {
+      const bool input = name.ends_with(".dense.in") || name.ends_with(".moe.shared_in");
+      const auto it = weights.find(input ? name.substr(0, name.size()-2) + "w1" : name);
+      if (it == weights.end() || it->second.experts != 1)
+        throw std::runtime_error("unknown or unsupported LoRA target " + name);
+      if (!input) n = it->second.n;
+      k = it->second.k;
+    }
+    if (pair.n != n || pair.k != k)
+      throw std::runtime_error("LoRA shape mismatch for " + name + ", expected " +
+                               std::to_string(n) + " x " + std::to_string(k));
+  }
+}
+
 inline float bf16_to_f32(uint16_t v) {
   uint32_t bits = uint32_t(v) << 16;
   float f;

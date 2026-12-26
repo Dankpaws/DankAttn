@@ -2678,6 +2678,7 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   lora_slots.push_back(LoraSlot{"base", "", 1.0f, 0, {}}); // slot 0 = pure base model
   auto add_lora_slot = [&](const std::string& alias, const std::string& path, float scale_override) {
     auto host = nemochonk::lora::load_adapter(path, scale_override);
+    nemochonk::lora::validate_targets(host, weights, D);
     LoraSlot sl;
     sl.name = alias;
     sl.path = path;
