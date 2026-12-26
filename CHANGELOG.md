@@ -28,6 +28,7 @@ Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/
 
 ### Tests and experimental tooling
 
+- Fixed the W4 sweep on Python 3.11 and checked the OpenChamber adapter's recovery after deeply nested input on both older and newer JSON parsers. CPU CI now tests the same OpenCV version that ships with the server.
 - Expanded CPU coverage for admission, checkpoint restore, adapters, delayed controls and pager retries. Added Metal regressions for adapter routing and constrained sampling.
 - Updated the experimental [retention benchmarks](bench/retention/README.md), including capsule builds, vocabulary requirements and independent speculative comparisons. PF4 verification rejects missing writes and non-finite results.
 
