@@ -19,7 +19,7 @@ Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/
 - Included the attention split policy in prefix cache identity. Existing snapshots may miss once. Fixed plain MTP inputs across prefill boundaries. A zero extension size disables extension.
 - Kept schema expansion budgets local to a choice while sharing token probes. Distinguished vocabularies with different split-byte mappings. Fixed UTF-8 tool arguments, string coercion and loss of numeric precision.
 - Cancelled disconnected requests during silent prefill and streaming. Legacy completions reject prompts that leave no generation room before starting a stream.
-- Enforced the same [JSON request depth limit](docs/api.md) of 256 nested objects and arrays across supported Python versions.
+- Enforced the same [JSON request depth limit](docs/api.md#request-limits) of 256 nested objects and arrays across supported Python versions. The HTTP front end uses `msgspec` for fast decoding and preserves exact decimal values. The installer includes it. For a manual checkout, run `sh tools/setup_venv.sh` before serving.
 
 ### Tests and experimental tooling
 

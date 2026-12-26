@@ -447,6 +447,55 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
                 deep = ('{"label":"' + "]" * 400 + '","input":' + "[" * 256 + "]" * 256 + "}").encode(encoding)
                 self.assertIsNone(await self._wire_body(deep))
 
+    async def test_wire_wide_siblings_do_not_hide_deep_values(self):
+        # Exercise the sparse scan with adjacent empty and nonempty siblings.
+        head = b'{"padding":"' + b"x" * 33000 + b'","tree":'
+        for space in (b"", b" ", b"\r\n"):
+            for peers in (b"[],", b"[1],", b"[1],[],", b"[1],[2],"):
+                with self.subTest(space=space, peers=peers):
+                    left = b"[" + peers.replace(b",", b"," + space)
+                    tree = left * 254 + b"[]" + b"]" * 254
+                    self.assertIsNotNone(await self._wire_body(head + tree + b"}"))
+                    hidden = head + b"[" + tree + b'],"tree":0}'
+                    self.assertIsNone(await self._wire_body(hidden))
+        # Removing all the siblings in one pass still consumes a level.
+        wide = b"[" + b"{}," * 2000 + b"0]"
+        for depth in (256, 257):
+            raw = b"[" * (depth - 2) + wide + b"]" * (depth - 2)
+            self.assertEqual(await self._wire_body(raw) is None, depth == 257)
+
+    async def test_wire_escaped_quotes_across_scan_boundaries(self):
+        for boundary in (128 * 1024, 256 * 1024):
+            for delta in (-1, 0, 1, 2):
+                for slashes in range(1, 5):
+                    with self.subTest(boundary=boundary, delta=delta, slashes=slashes):
+                        prefix = b'{"s":"' + b"[{" * 1000
+                        prefix += b"x" * (boundary + delta - slashes - len(prefix))
+                        prefix += b"\\" * slashes + b'"'
+                        if slashes % 2:
+                            prefix += b"}]" * 1000 + b'"'
+                        self.assertEqual(prefix[boundary + delta], ord('"'))
+                        prefix += b',"data":'
+                        valid = prefix + b"[" * 255 + b"]" * 255 + b"}"
+                        self.assertEqual(await self._wire_body(valid), json.loads(valid))
+                        hidden = prefix + b"[" * 256 + b"]" * 256 + b',"data":null}'
+                        self.assertIsNone(await self._wire_body(hidden[:boundary], hidden[boundary:]))
+
+    async def test_wire_decoder_compatibility(self):
+        from json_schema_dfa import WireFloat
+
+        for suffix in ("", r', "escaped": "\ud800"'):
+            text = '{"x":1,"n":-0.00000000000000001E-7,"x":2,"s":"🚲"' + suffix + '}'
+            for encoding in ("utf-8", "utf-8-sig", "utf-16-le", "utf-32"):
+                raw = text.encode(encoding)
+                decoded, forwarded = await self._wire_body(raw[:3], raw[3:], return_raw=True)
+                self.assertEqual(forwarded, raw)
+                self.assertEqual(list(decoded.items()), list(json.loads(raw).items()))
+                self.assertIsInstance(decoded["n"], WireFloat)
+                self.assertEqual(decoded["n"].lexeme, "-0.00000000000000001E-7")
+        for raw in (b'{"n":-Infinity}', b'{"n":NaN}', b'{"n":1e}', b'[1,]', b'{"a":"\xff"}'):
+            self.assertEqual(await self._wire_body(raw, return_raw=True), (None, raw))
+
     async def test_wire_depth_rejects_ignored_fields_before_submission(self):
         app, eng = _build_test_app(None)
         value = 0

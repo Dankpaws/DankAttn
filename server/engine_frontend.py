@@ -12,8 +12,9 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import (WireFloat, token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, pack_u32_ids,
+from json_schema_dfa import (token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, pack_u32_ids,
                              parse_response_format, schema_system_hint, schema_validator, validate_json_schema)
+from request_json import decode_request
 from responses_compat import register_responses_routes
 
 # Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
@@ -1508,7 +1509,6 @@ class PayloadTooLarge(Exception):
 
 
 DEFAULT_MAX_BODY_MB = 128
-_MAX_JSON_DEPTH = 256
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _RESERVED_TEMPLATE_KWARGS = frozenset({"messages", "tools", "add_generation_prompt"})
 
@@ -1675,68 +1675,6 @@ def safe_template_kwargs(body):
     return {k: v for k, v in kw.items() if k not in _RESERVED_TEMPLATE_KWARGS}
 
 
-def _invalid_constant(value):
-    raise ValueError(f"invalid JSON constant {value}")
-
-
-_REQUEST_DECODER = json.JSONDecoder(parse_float=WireFloat, parse_constant=_invalid_constant)
-_JSON_NON_MARKERS = bytes(c for c in range(256) if c not in b'[]{}"')
-_JSON_BRACKETS = bytes.maketrans(b"{}", b"[]")
-
-
-def _many_openers(text):
-    # Bound the number of searches even on dense input. For long prompts
-    # with few opening brackets, str.find skips entire spans in C.
-    budget = _MAX_JSON_DEPTH
-    for opener in "[{":
-        pos = -1
-        while (pos := text.find(opener, pos + 1)) >= 0:
-            if not budget:
-                return True
-            budget -= 1
-    return False
-
-
-def _too_deep(data):
-    # A large code or data sample can contain thousands of brackets in one
-    # string. Bound the work here, then fall back on any ambiguous escape.
-    # If the remaining bytes cannot hold 257 pairs, no marker copy is needed.
-    remaining = 2 * _MAX_JSON_DEPTH
-    pos = 0
-    for _ in range(32):
-        start = data.find(b'"', pos, pos + remaining + 1)
-        if start < 0:
-            break
-        end = data.find(b'"', start + 1)
-        if end < 0 or data[end - 1] == ord("\\"):
-            break
-        remaining -= start - pos
-        pos = end + 1
-        if len(data) - pos <= remaining:
-            return False
-
-    # Count containers before decoding, including values hidden by a later
-    # duplicate key. Remove escaped backslashes in pairs before escaped quotes.
-    if b'\\' in data and b'\\"' in data:
-        data = data.replace(b'\\\\', b'').replace(b'\\"', b'')
-    markers = data.translate(_JSON_BRACKETS, _JSON_NON_MARKERS)
-    # Adjacent quotes cancel. Only strings containing brackets remain.
-    markers = markers.replace(b'""', b'')
-    if b'"' in markers:
-        markers = re.sub(rb'"[^"]*+"', b'', markers)
-    # Closing one sibling and opening the next cannot increase peak depth.
-    # The decoder still checks syntax and matching bracket types.
-    markers = markers.replace(b'][', b'')
-    if len(markers) <= 2 * _MAX_JSON_DEPTH:
-        return False
-    depth = 0
-    for char in markers:
-        depth += 1 if char == ord("[") else -1
-        if depth > _MAX_JSON_DEPTH:
-            return True
-    return False
-
-
 async def json_body(request: Request, *, return_raw=False):
     max_bytes = getattr(getattr(request.app, "state", None), "max_body_bytes", DEFAULT_MAX_BODY_MB * 1024 * 1024)
     chunks = []
@@ -1748,15 +1686,7 @@ async def json_body(request: Request, *, return_raw=False):
         chunks.append(chunk)
     raw = b"".join(chunks)
     try:
-        # Match json.loads' byte decoding while reusing its configured decoder.
-        encoding = json.detect_encoding(raw)
-        text = raw.decode(encoding, "surrogatepass")
-        # Each container needs at least two characters, even an empty array.
-        if len(text) > 2 * _MAX_JSON_DEPTH and _many_openers(text):
-            data = raw if encoding.startswith("utf-8") else text.encode("utf-8", "surrogatepass")
-            if _too_deep(data):
-                raise ValueError("JSON request exceeds nesting limit")
-        body = _REQUEST_DECODER.decode(text)
+        body = decode_request(raw)
     except (ValueError, RecursionError):
         body = None
     return (body, raw) if return_raw else body
