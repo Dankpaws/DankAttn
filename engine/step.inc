@@ -72,7 +72,7 @@ static bool step_overlap(uint32_t rows) {
 
 // One decoder layer: [PLE] -> attention/GDN -> MoE. h holds the residual streams; the MoE
 // output is left pending (1: in moe_o, 2: directly in yd/ysh for hc_pre inject=2).
-void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending) {
+void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending, bool kv_only) {
   id<MTLComputeCommandEncoder> e;
   const size_t li = size_t(&l - L.data());  // only meaningful for trunk layers (joint steps)
   const bool overlap = step_overlap(M) && jl.empty();
@@ -229,6 +229,12 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
     [e setBuffer:rope_blk offset:0 atIndex:3];
     [e setBytes:&aa length:sizeof aa atIndex:4];
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(ihd, 1, 1)];
+    }
+    // A known successor needs only draft KV, raw keys and completed index
+    // blocks. No later layer consumes this row's attention or MoE output.
+    if (kv_only) {
+      xf_q8_gs = 0;
+      return;
     }
     if (sparse) {
 #ifdef DANKATTN_RETENTION_BENCH
@@ -1994,7 +2000,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
 // row's argmax to draft_out[out_slot] and chains it into ids for the next call; the last
 // row's pre-mixer streams go to seed_h.
 void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
-                       int out_slot, uint32_t sample_base, bool cache_only) {
+                       int out_slot, uint32_t sample_base, bool cache_only, dankattn::qwen_pf::MtpMatmul replay) {
   if (M == 0 || M * HC > MP) mtl::die("mtp: too many rows");
   if (!cache_fits(mtp_pos + M)) mtl::die("mtp: draft-head KV capacity exceeded");
   nsel = nsel_mtp;
@@ -2026,7 +2032,9 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   [e setBuffer:xf offset:0 atIndex:2];
   [e setBytes:&ra length:sizeof ra atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  rc.replay = replay.hidden;
   mm(rc, "mm.mtp.fc", mtp_fc_hid, hnf, ph, M * HC, 0, 0, 0, nil, 0, 1.0f, false);
+  rc.replay = replay.token;
   mm(rc, "mm.mtp.fc", mtp_fc_emb, xf, pe, M);
   struct { uint32_t H, HC; } fa{H, HC};
   e = rc.op("mtp_fuse");
@@ -2037,7 +2045,8 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   [e setBytes:&fa length:sizeof fa atIndex:3];
   [e dispatchThreads:MTLSizeMake(H * HC, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   uint32_t pending = 0;
-  encode_layer(rc, mtp, M, mtp_pos, 0, pending);
+  encode_layer(rc, mtp, M, mtp_pos, 0, pending, cache_only);
+  rc.replay = DensePath::Auto;
   // Intermediate prompt pairs only populate K/V. The next pair already
   // has a target hidden row and a known input token.
   if (cache_only) {
@@ -2071,13 +2080,13 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
 }
 
 std::vector<uint32_t> Model::mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
-                                         double* gpu_ms, bool cache_only) {
+                                         double* gpu_ms, bool cache_only, dankattn::qwen_pf::MtpMatmul replay) {
   const uint32_t M = uint32_t(toks.size());
   ensure_kv_cap(size_t(mtp_pos) + M);
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
   Rec rc;
   begin(rc, mtp_profile);
-  encode_mtp(rc, M, toks.data(), src, src0, 1, -1, mtp_lane_origin, cache_only);
+  encode_mtp(rc, M, toks.data(), src, src0, 1, -1, mtp_lane_origin, cache_only, replay);
   const double ms = finish(rc, mtp_profile);
   if (gpu_ms) *gpu_ms = ms;
   if (cache_only) return {};
@@ -2184,6 +2193,7 @@ static std::vector<dankattn::BlitCopy> ckpt_copies(Model& m, id<MTLBuffer> blob,
 void Model::save_ckpt() {
   Checkpoint c;
   c.pos = pos;
+  if (mtp_boundary.end == pos) c.mtp_matmul = mtp_boundary.matmul;
   c.conv_par = conv_par;
   c.ple_par = ple_par;
   c.blob = ckpt_blob(*this);
@@ -2235,7 +2245,7 @@ bool Model::restore_ckpt(size_t common) {
   if (mtp_synced) {
     mtp_pos = dankattn::qwen_pf::mtp_checkpoint_rows(pos, true, mtp_lane_origin, mtp_pos);
     mtp_synced = mtp_pos != 0;
-    mtp_boundary = mtp_synced ? mtp_boundary.checkpoint(pos, history) : dankattn::qwen_pf::MtpBoundary{};
+    mtp_boundary = mtp_synced ? mtp_boundary.checkpoint(pos, history, c.mtp_matmul) : dankattn::qwen_pf::MtpBoundary{};
   }
   history.resize(pos);
   lk.clear_all();
@@ -2725,7 +2735,7 @@ size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
   mtp_synced = copy_mtp;
   mtp_pos = copy_mtp ? uint32_t(draft_rows) : 0;
   mtp_lane_origin = copy_mtp ? src.mtp_lane_origin : 0;
-  mtp_boundary = copy_mtp ? src.mtp_boundary.checkpoint(pos, src.history) : dankattn::qwen_pf::MtpBoundary{};
+  mtp_boundary = copy_mtp ? src.mtp_boundary.checkpoint(pos, src.history, ck->mtp_matmul) : dankattn::qwen_pf::MtpBoundary{};
   df2_synced = restore_df2;
   df2_ctx_pos = pos;
   df2_valid_len = restore_df2 ? std::min(pos, df2_cap) : 0;
@@ -3263,7 +3273,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       double ms;
       const auto pairs = dankattn::qwen_pf::mtp_inputs(history, pos - prep.replay, prep.replay, toks.front());
       mtp_forward(pairs, mtp_boundary.pending ? h_tgt : h_last_row, mtp_boundary.pending ? VMAX : 0,
-                  &ms, /*cache_only=*/true);
+                  &ms, /*cache_only=*/true, mtp_boundary.matmul);
       if (st) st->prefill_ms += ms;
     }
   } else {
@@ -3373,6 +3383,8 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
           auto t = dankattn::qwen_pf::mtp_inputs(toks, i + r, m, last);
           const bool cache_only = !need_last || i + r + m < toks.size();
           auto d = mtp_forward(t, h_tgt, r, &ms, cache_only);
+          if (r + m == c.size())
+            mtp_boundary = {pos, t.back(), 0, {dense_path(m * HC), dense_path(m)}};
           if (st) st->prefill_ms += ms;
           if (!cache_only) {
             seed = d.back();
@@ -3386,7 +3398,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     if (pos % CKPT == 0) save_ckpt();
   }
   mtp_synced = with_mtp && !has_df2;
-  mtp_boundary = mtp_synced ? dankattn::qwen_pf::MtpBoundary{pos, last} : dankattn::qwen_pf::MtpBoundary{};
+  if (!mtp_synced) mtp_boundary = {};
   // Never publish a provisional ring to a fork or a cache writer.
   df2_synced = with_mtp && has_df2 && !remaining;
   return last;

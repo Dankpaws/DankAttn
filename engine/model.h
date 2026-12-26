@@ -53,6 +53,7 @@ constexpr uint32_t MAXD = 7;    // most MTP drafts per round
 
 using dankattn::Lin;
 using dankattn::Raw;
+using dankattn::qwen_pf::DensePath;
 
 struct Layer {
 #ifdef DANKATTN_RETENTION_BENCH
@@ -83,6 +84,7 @@ struct BranchSlot {
 
 struct Checkpoint {  // recurrent state at a prefill boundary (pos multiple of CKPT)
   uint32_t pos = 0, conv_par = 0, ple_par = 0;
+  dankattn::qwen_pf::MtpMatmul mtp_matmul{};
   id<MTLBuffer> blob = nil;               // per layer S, convh, plehist, then the last-row hidden
   id<MTLBuffer> df2_blob = nil;           // optional complete draft K/V ring
   uint64_t pinned = 0;                     // > 0: a later request branched from here (kept; larger = more recent)
@@ -322,8 +324,12 @@ struct Model {
   uint32_t mmp_min = 512;
   uint32_t unsplit_rows = 0;  // preserve the dense matmul algorithm on partial prefill slices
   bool mmp_eligible(uint32_t rows) const { return std::max(rows, unsplit_rows) >= mmp_min; }
+  DensePath dense_path(uint32_t rows, DensePath replay = DensePath::Auto) const {
+    if (replay != DensePath::Auto) return replay;
+    if (dec(rows)) return DensePath::Decode;
+    return use_mmp && mmp_eligible(rows) ? DensePath::Mmp : DensePath::Prefill;
+  }
   uint32_t mmp_ch = 8;  // mmp row blocks per threadgroup (one simdgroup each): 8 = 128 rows per weight read
-  bool hnf_q8_ready = false;  // true when hc_pre_pf_q8 already populated x_i8/x_sc for the next mm.dn
   uint32_t xf_q8_gs = 0;      // non-zero when x_i8/x_sc already hold frag_q8(xf, M, K, gs)
   // ride-along prefetch: the next ungrouped mm2 dispatches carry extra threadgroups that read
   // pf (the weights of an upcoming bandwidth-bound op), pf_mb bytes each (0 disables)
@@ -662,7 +668,8 @@ struct Model {
   void encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode);
   void encode_attn_lanes_b(Rec& rc, Layer& l, size_t li);
   std::vector<uint32_t> mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
-                                    double* gpu_ms = nullptr, bool cache_only = false);
+                                    double* gpu_ms = nullptr, bool cache_only = false,
+                                    dankattn::qwen_pf::MtpMatmul replay = {});
   uint32_t last_feed_row = 0;  // final logits row before any native MTP pass
   // A nonzero remaining count promises more prompt rows before any sampling.
   // The caller must discard an incomplete DF2 ring on cancellation. Supply
@@ -719,7 +726,8 @@ struct Model {
   void mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t M,
           uint32_t slots_max = 0, uint32_t xstride = 0, uint32_t ystride = 0,
           id<MTLComputePipelineState> pipe = nil, uint32_t ldx = 0, float xdiv = 1.0f, bool barrier = true,
-          int epi = 0, id<MTLBuffer> e0 = nil, id<MTLBuffer> e1 = nil, id<MTLBuffer> e2 = nil, uint32_t epiR = 0);
+          int epi = 0, id<MTLBuffer> e0 = nil, id<MTLBuffer> e1 = nil, id<MTLBuffer> e2 = nil, uint32_t epiR = 0,
+          bool input_q8 = false);
   void set_rope(uint32_t p0, uint32_t M, int slot = 0);
   void encode_commit(Rec& rc, uint32_t j, id<MTLBuffer> gpu_acc = nil);
   // Encode before the first write to recurrent state (S, conv / PLE history, h_last_row) in a step: orders it after
@@ -739,18 +747,20 @@ struct Model {
   uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output = Output::Tokens,
                         uint32_t first_layer = 0, bool save_h_tgt = true);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
-                  int out_slot, uint32_t sample_base = 0, bool cache_only = false);
+                  int out_slot, uint32_t sample_base = 0, bool cache_only = false,
+                  dankattn::qwen_pf::MtpMatmul replay = {});
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,
             bool barrier = true);
   void copy_enc(id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst,
                        uint32_t dst0, uint32_t rows, uint32_t n);
-  void encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending);
+  void encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, uint32_t& pending, bool kv_only = false);
   void encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t pending, uint32_t p0,
                    const Lin* head = nullptr);
   void begin(Rec& rc, std::map<std::string, double>* profile);
   double finish(Rec& rc, std::map<std::string, double>* profile);
   void copy_mtp_to_seed(uint32_t row = 0);
-  void encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes = 0);
+  bool encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes = 0,
+                     const Lin* down = nullptr);
   void hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o);
 };
 

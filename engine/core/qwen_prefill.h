@@ -53,6 +53,14 @@ inline std::vector<uint32_t> mtp_inputs(std::span<const uint32_t> toks, size_t f
   inputs.back() = first + count < toks.size() ? toks[first + count] : last;
   return inputs;
 }
+// The hidden projection processes HC times as many rows as the embedding
+// and attention projections. Either can cross the prefill matmul threshold
+// independently. A replacement row must use the original arithmetic.
+enum class DensePath : uint8_t { Auto, Decode, Prefill, Mmp };
+struct MtpMatmul {
+  DensePath hidden = DensePath::Auto, token = DensePath::Auto;
+};
+
 // The pair at end - 1 belongs to the *next* token, which may change when
 // a checkpoint is restored, a prefill is cancelled, or a sibling forks.
 // h_last_row is usable only at the boundary that saved it, never after a
@@ -60,13 +68,14 @@ inline std::vector<uint32_t> mtp_inputs(std::span<const uint32_t> toks, size_t f
 struct MtpBoundary {
   uint32_t end = 0, successor = UINT32_MAX;
   uint32_t pending = 0;  // after joint verify: the last accepted draft (if any) and the bonus
+  MtpMatmul matmul{};
 
   constexpr bool repair(uint32_t pos, uint32_t first) const {
     return pos && pos == end && first != successor;
   }
-  constexpr MtpBoundary checkpoint(uint32_t at, std::span<const uint32_t> history) const {
+  constexpr MtpBoundary checkpoint(uint32_t at, std::span<const uint32_t> history, MtpMatmul saved = {}) const {
     if (at == end) return *this;
-    return {at, at < history.size() ? history[at] : UINT32_MAX};
+    return {at, at < history.size() ? history[at] : UINT32_MAX, 0, saved};
   }
 };
 

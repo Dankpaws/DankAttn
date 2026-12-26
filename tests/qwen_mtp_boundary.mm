@@ -30,6 +30,8 @@ static State state(Model& m, uint32_t token) {
       take(b, 0, m.kv_bytes(s.rows));
     }
   }
+  take(m.mtp.rawk, 0, size_t(s.rows) * m.ihd * 2);
+  take(m.mtp.bk, 0, size_t(s.rows / m.ratio) * m.ihd * 4);
   return s;
 }
 
@@ -45,12 +47,23 @@ static void check(const char* label, uint32_t cut, const State& ref, const State
   assert(got == ref);
 }
 
-static void prefill(Model& m, Model& sibling, const Tokens& ids, uint32_t cut) {
+static void prefill(Model& m, Model& sibling, const Tokens& ids, uint32_t cut, uint32_t unsplit = 0) {
   const Tokens left(ids.begin(), ids.begin() + cut), right(ids.begin() + cut, ids.begin() + cut + 13);
   auto start = [&](uint32_t successor) {
     m.reset();
+    m.unsplit_rows = unsplit;
     m.feed(left, true, nullptr, right.size(), nullptr, {}, successor);
+    m.unsplit_rows = 0;
   };
+  // Compare the KV-only path with a full draft pass on identical pairs.
+  // The target's last fused norm can leave unrelated quantization in scratch.
+  m.reset();
+  m.unsplit_rows = unsplit;
+  const auto anchor = m.feed(left, true);
+  m.unsplit_rows = 0;
+  const auto full = state(m, anchor);
+  start(anchor);
+  assert(full.bytes == state(m, anchor).bytes);
   start(right[0]);
   const auto good = state(m, 0);
   const auto ref = state(m, m.feed(right, true));
@@ -60,9 +73,12 @@ static void prefill(Model& m, Model& sibling, const Tokens& ids, uint32_t cut) {
   sibling.fork_from(m);
   check("fork", cut, ref, state(sibling, sibling.feed(right, true)));
   check("resume", cut, ref, state(m, m.feed(right, true)));
-  if (cut == Model::CKPT) {
+  if (cut % Model::CKPT == 0) {
     start(other);
     m.feed({other, right[1], right[2]}, true);
+    const size_t copied = sibling.fork_prefix(m, cut);
+    assert(copied == cut);
+    check("fork-prefix", cut, ref, state(sibling, sibling.feed(right, true)));
     const bool restored = m.restore_ckpt(cut);
     assert(restored && m.pos == cut);
     check("checkpoint", cut, ref, state(m, m.feed(right, true)));
@@ -116,7 +132,9 @@ int main(int argc, char** argv) {
     Model m(argv[1], 8192);
     assert(m.has_mtp && m.mtp.attn && !m.has_df2);
     Model sibling(argv[1], m.cap, &m);
-    for (uint32_t cut : {1u, 4u, 16u, 17u, 257u, Model::CKPT, 4096u}) prefill(m, sibling, ids, cut);
+    for (uint32_t cut : {1u, 4u, 16u, 17u, 127u, 128u, 129u, 255u, 257u, 511u, 512u, 513u,
+                         Model::CKPT, 1025u, 4096u}) prefill(m, sibling, ids, cut);
+    prefill(m, sibling, ids, 64, 4096);
     terminal(m, sibling, ids, false, false);
     terminal(m, sibling, ids, true, false);
     terminal(m, sibling, ids, false, true);

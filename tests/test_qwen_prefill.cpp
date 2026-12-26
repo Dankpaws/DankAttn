@@ -37,6 +37,12 @@ static void check_mtp_cuts() {
   assert(!edge.repair(2049, 0));  // A later decode no longer owns that hidden row.
   assert(!edge.checkpoint(1024, prompt).repair(1024, prompt[1024]));
   assert(edge.checkpoint(1024, prompt).repair(1024, 0));
+  edge.matmul = {DensePath::Mmp, DensePath::Prefill};
+  const MtpMatmul saved{DensePath::Mmp, DensePath::Mmp};
+  const auto live = edge.checkpoint(2048, prompt, saved);
+  const auto older = edge.checkpoint(1024, prompt, saved);
+  assert(live.matmul.hidden == DensePath::Mmp && live.matmul.token == DensePath::Prefill);
+  assert(older.matmul.hidden == DensePath::Mmp && older.matmul.token == DensePath::Mmp);
   // A branch can diverge at an earlier restored checkpoint and then
   // diverge *again* when a member forks the driver's shared prefix.
   for (size_t cut : {0u, 1u, 2048u, 4096u}) {

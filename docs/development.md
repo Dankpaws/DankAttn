@@ -256,8 +256,10 @@ directory. The former compares both lane orders including forced spans. The
 latter checks whether delayed and mixed masks preserve the same seeded choices
 in exact and speculative decoding, with fusion enabled and disabled.
 
-For packs that contain native MTP weights, check the draft K/V bytes after
-forks, resumed checkpoints, changed successors, and pending lane accepts.
+For packs that contain native MTP weights, check draft K/V and index bytes
+after forks, resumed checkpoints, changed successors, and pending lane accepts.
+The test crosses the hidden and token matmul thresholds separately, compares
+full draft steps against cache-only steps and repeats a partial prefill tile.
 The verifier can hide a stale draft cache by rejecting proposals.
 
 ```sh
