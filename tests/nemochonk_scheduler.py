@@ -71,6 +71,22 @@ def group(prompts, limits, spec, cancel=False, temp=0.0):
     return jobs
 
 
+def check_fork(cut, common, shorter, origin=0):
+    # Enumerate legal cuts independently of the planner. For a custom build
+    # pass its compile-time PFM. Otherwise check both standard tile sizes.
+    configured = os.getenv("DANKATTN_NC_PFM")
+    tiles = (int(configured),) if configured else (2048, 4096)
+    expected = set()
+    for tile in tiles:
+        start = origin + (common - origin) // tile * tile
+        end = min(shorter, start + tile)
+        # A split needs two wide launches, each with room for a separate
+        # terminal row. If impossible, keep the preceding full tile.
+        eligible = [k for k in range(start + 18, common + 1) if end - k >= 18]
+        expected.add(max(eligible, default=start))
+    assert cut in expected, (cut, expected, common, shorter, origin)
+
+
 try:
     prompts = [
         base["raw_code"],
@@ -132,12 +148,9 @@ try:
             for n, temp in [(2000, 0.0), (2047, 0.0), (2048, 0.7), (2049, 0.0)]:
                 root = [1] + [1600 + n] * (n - 1)
                 pair = group([root + [3501]*128, root + [3502]*128], [1, 1], True)
-                # The same length can be just either side of a tile on
-                # different builds. Query the actual safe cut for logits.
+                # Query the latest safe cut for logits on this build.
                 cut = max(j["reused"] for j in pair)
-                assert 0 <= n - cut < 36
-                if n == 2000:
-                    assert cut == n
+                check_fork(cut, n, n + 128)
                 root = root[:cut]
                 hit = group([root], [32], True, temp=temp)[0]
                 repeat = group([root], [32], True, temp=temp)[0]
@@ -151,7 +164,7 @@ try:
         assert group([right], [32], False)[0]["out"] == fork["out"]
         root = tok.encode(" mountain" * 5001).ids
         pair = group([root + [1011] + base["raw_code"], root + [1022] + base["raw_code"]], [32, 32], True)
-        assert max(j["reused"] for j in pair) == len(root)
+        check_fork(max(j["reused"] for j in pair), len(root), len(root) + 1 + len(base["raw_code"]))
         assert all(j["rounds"] for j in pair)
         # Sequential forks below 16K still retain one late boundary.
         short_root = tok.encode(" garden" * 12288).ids
@@ -172,7 +185,7 @@ try:
         # One divergent row cannot run alone if it belongs to a wide tile.
         # Keep the twin exact and bound the unshared part of the middle fork.
         assert forks[0]["reused"] == len(warm) and forks[2]["reused"] == len(right)
-        assert 0 < len(shared) - forks[1]["reused"] < 36
+        check_fork(forks[1]["reused"], len(shared), len(right), len(warm))
         assert forks[1]["out"] == forks[2]["out"] and forks[1]["generated"] == 1
         # A longer earlier waiter must not lend its decode delay to either
         # exact follower. A decode between mount and sample overwrites logits.
