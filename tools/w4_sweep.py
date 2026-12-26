@@ -181,12 +181,12 @@ def sweep(a) -> dict:
     src, work = Path(a.pack).resolve(), Path(a.work)
     specs = a.groups or list(SWEEP)
     man = json.loads((src / "manifest.json").read_text())
-    plan = [(s, len(dense_w8(man, parse_groups(s)))) for s in specs]
-    tag = src.name
+    plan = [(s, len(dense_w8(man, parse_groups(s))), work / f"{src.name}-w4-{s.replace(',', '-')}")
+            for s in specs]
     if a.dry_run:
         print(f"baseline: {a.bin} {src} nll <first {a.tokens} ids of {a.ids}>")
-        for s, n in plan:
-            print(f"{s}: {n} tensors -> {work / f'{tag}-w4-{s.replace(',', '-')}'}")
+        for s, n, out in plan:
+            print(f"{s}: {n} tensors -> {out}")
         return {}
     work.mkdir(parents=True, exist_ok=True)
     ids = work / f"ids{a.tokens}.bin"
@@ -196,11 +196,10 @@ def sweep(a) -> dict:
     ids.write_bytes(raw)
     res = dict(pack=str(src), tokens=len(raw) // 4, base_nll=nll(a.bin, src, ids), groups={})
     print(f"baseline nll {res['base_nll']:.4f} over {res['tokens']} ids", flush=True)
-    for s, n in plan:
+    for s, n, out in plan:
         if not n:
             print(f"{s}: no dense W8 tensors, skipped", flush=True)
             continue
-        out = work / f"{tag}-w4-{s.replace(',', '-')}"
         with pack_install.in_place(out):
             if out.exists():
                 raise FileExistsError(out)

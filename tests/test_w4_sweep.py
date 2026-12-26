@@ -143,7 +143,8 @@ class TestW4Sweep(unittest.TestCase):
         args = [str(eng), str(pack), str(ids), str(work), "attn", "gdn,attn", "ple"]
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ws.main(["sweep", *args, "--dry-run"])
-        self.assertIn("gdn,attn: 2 tensors", out.getvalue())
+        variant = work / "pack-w4-gdn-attn"
+        self.assertIn(f"gdn,attn: 2 tensors -> {variant}", out.getvalue().splitlines())
         self.assertFalse(work.exists())
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ws.main(["sweep", *args, "--json", str(js)])
