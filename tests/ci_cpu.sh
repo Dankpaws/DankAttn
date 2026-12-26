@@ -110,7 +110,7 @@ run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py t
 run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
 run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
 
-for t in tests/test_nc_release_fixes.cpp tests/test_nc_admission.cpp tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
+for t in tests/test_nc_release_fixes.cpp tests/test_nc_coding_suffix.cpp tests/test_nc_admission.cpp tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
   run_step "$t" check_cpp "$t"
 done
 
