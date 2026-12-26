@@ -4,6 +4,7 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -58,6 +59,17 @@ source bench/retention/run_studio.sh .
                 receipt.write_text(json.dumps(dict(id=0, policy=policy, length=512, budget=128, vocab_size=0)))
                 with self.assertRaisesRegex(ValueError, "vocab_size"):
                     check(receipt)
+
+    def test_reuse_receipts_pin_their_sources(self):
+        cmd = [sys.executable, str(BENCH / "check_reuse.py")]
+        subprocess.run(cmd, check=True, capture_output=True)
+        # Only the original receipt can use a historical pager revision.
+        with tempfile.TemporaryDirectory() as d:
+            control = "native-control.json"
+            (Path(d) / control).write_bytes((BENCH / control).read_bytes() + b"\n")
+            result = subprocess.run([*cmd, d], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("source mismatch", result.stderr)
 
     def test_archived_spec_comparisons(self):
         pairs = {"full_dflash2": "full_greedy",

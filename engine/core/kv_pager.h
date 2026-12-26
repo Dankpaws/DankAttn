@@ -153,20 +153,26 @@ class KvPager {
   // Merge read ops whose disk ranges are adjacent into vectored reads (ops sorted by offset).
   static void coalesce(std::vector<IoOp>& ops) {
     if (ops.size() < 2) return;
-    std::sort(ops.begin(), ops.end(), [](const IoOp& a, const IoOp& b) { return a.offset < b.offset; });
-    std::vector<IoOp> out;
-    out.reserve(ops.size());
-    for (auto& op : ops) {
-      if (!out.empty()) {
-        IoOp& last = out.back();
-        if (last.offset + off_t(last.bytes()) == op.offset && last.iov.size() < 256) {
-          last.iov.insert(last.iov.end(), op.iov.begin(), op.iov.end());
-          continue;
-        }
+    auto by_offset = [](const IoOp& a, const IoOp& b) { return a.offset < b.offset; };
+    if (!std::is_sorted(ops.begin(), ops.end(), by_offset))
+      std::sort(ops.begin(), ops.end(), by_offset);
+    // Compact in place. Remember the end of the run instead of rescanning
+    // all its iovecs each time another consecutive page arrives.
+    size_t count = 0;
+    off_t end = 0;
+    for (size_t i = 0; i < ops.size(); ++i) {
+      auto& op = ops[i];
+      const off_t next = op.offset + off_t(op.bytes());
+      if (count && end == op.offset && ops[count - 1].iov.size() < 256) {
+        auto& last = ops[count - 1].iov;
+        last.insert(last.end(), op.iov.begin(), op.iov.end());
+      } else {
+        if (count != i) ops[count] = std::move(op);
+        ++count;
       }
-      out.push_back(std::move(op));
+      end = next;
     }
-    ops.swap(out);
+    ops.resize(count);
   }
 
  public:
@@ -315,7 +321,7 @@ class KvPager {
   }
 
   // Make every page in `colds` readable by the GPU for layer `s`; out[i] = its global arena page, or INVALID
-  // when it got no place (only possible with allow_overflow == false: the caller decides what that means).
+  // when the available pool and any allowed overflow pages have run out.
   // mark_dirty: the GPU will write these pages (KV rows of new tokens). Dirty pages never go to overflow.
   // run_io(std::vector<IoOp>&) executes a batch of independent ops; returns false on an I/O error.
   template <typename RunIo>
@@ -348,7 +354,7 @@ class KvPager {
         if (mark_dirty) ls.hot_dirty[h] = 1;
         out[i] = global_of(s, h);
         stats_.hits++;
-      } else if (allow_overflow && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_) {
+      } else if (allow_overflow && !mark_dirty && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_) {
         out[i] = n_layers_ * pool_ + ovf_slot_[c];
         stats_.hits++;
       } else {
@@ -360,89 +366,112 @@ class KvPager {
       }
     }
     if (miss.empty()) return true;
-    // 2) place misses: free pool page, else the LRU page if unpinned (written back first if dirty),
-    //    else (synchronized resolves only) the overflow region
+    // 2) Reserve destinations in free-list, LRU and then overflow order.
+    // Hold the lock and leave the mappings intact until writeback succeeds.
+    // Replaying that order below needs no per-miss journal or page copies.
     std::vector<IoOp> writes, reads;
-    std::vector<std::pair<uint32_t, uint32_t>> placed;  // (cold, global page)
-    placed.reserve(miss.size());
-    bool short_of_room = false;
+    size_t free_left = ls.free_hot.size(), in_pool = 0;
+    uint32_t victim = ls.head, overflow_end = ovf_used_;
     for (uint32_t c : miss) {
       uint32_t h = INVALID;
-      if (!ls.free_hot.empty()) {
-        h = ls.free_hot.back();
-        ls.free_hot.pop_back();
-      } else if (ls.head != INVALID && !ls.hot_pin[ls.head]) {
-        h = ls.head;
-        const uint32_t vc = ls.hot_to_cold[h];
-        if (vc != INVALID) {
-          if (ls.hot_dirty[h]) {
-            IoOp w;
-            w.fd = fd_;
-            w.offset = disk_off(s, vc);
-            w.is_write = true;
-            w.iov.push_back({pool_ptr(s, h), page_bytes_});
-            writes.push_back(std::move(w));
-            ls.cold_on_disk[vc] = 1;
-            stats_.pwrite_pages++;
-            stats_.pwrite_bytes += page_bytes_;
-          }
-          ls.cold_to_hot[vc] = INVALID;
-          stats_.evictions++;
+      if (free_left) {
+        h = ls.free_hot[--free_left];
+      } else if (victim != INVALID && !ls.hot_pin[victim]) {
+        h = victim;
+        victim = ls.next[h];
+        if (ls.hot_dirty[h]) {
+          IoOp w;
+          w.fd = fd_;
+          w.offset = disk_off(s, ls.hot_to_cold[h]);
+          w.is_write = true;
+          w.iov.push_back({pool_ptr(s, h), page_bytes_});
+          writes.push_back(std::move(w));
         }
-        lru_unlink(ls, h);
-        ls.hot_to_cold[h] = INVALID;
-        ls.hot_dirty[h] = 0;
       }
-      uint8_t* dst = nullptr;
-      uint32_t gpage = INVALID;
+      uint8_t* dst;
       if (h != INVALID) {
-        ls.cold_to_hot[c] = h;
-        ls.hot_to_cold[h] = c;
-        ls.hot_dirty[h] = mark_dirty ? 1 : 0;
-        lru_push_tail(ls, h);
-        ls.hot_pin[h] = 1;
-        ls.pinned.push_back(h);
         dst = pool_ptr(s, h);
-        gpage = global_of(s, h);
-      } else if (allow_overflow && !mark_dirty && ovf_used_ < ovf_) {
-        const uint32_t o = ovf_used_++;
-        ovf_stamp_[c] = ovf_epoch_;
-        ovf_slot_[c] = o;
-        dst = ovf_ptr(o);
-        gpage = n_layers_ * pool_ + o;
-        stats_.overflow++;
-        stats_.overflow_peak = std::max(stats_.overflow_peak, ovf_used_);
+        in_pool++;
+      } else if (allow_overflow && !mark_dirty && overflow_end < ovf_) {
+        dst = ovf_ptr(overflow_end++);
       } else {
-        short_of_room = true;
-        continue;
+        // Read-only callers accept an unmapped suffix. A write needs every page.
+        if (mark_dirty) return false;
+        break;
       }
-      stats_.misses++;
-      placed.push_back({c, gpage});
       if (ls.cold_on_disk[c]) {
         IoOp r;
         r.fd = fd_;
         r.offset = disk_off(s, c);
-        r.is_write = false;
         r.iov.push_back({dst, page_bytes_});
         reads.push_back(std::move(r));
-        stats_.pread_pages++;
-        stats_.pread_bytes += page_bytes_;
       }
     }
+    // A failed write can be retried from the original, still-dirty hot pages.
+    const size_t write_pages = writes.size(), read_pages = reads.size();
     coalesce(reads);
-    stats_.pread_ops += reads.size();
-    // 3) write dirty victims back BEFORE their pages are refilled, then read the misses. The lock stays held:
-    // a prefix-cache thread must not see a mapping whose bytes are still in flight (radix-shared pages).
     if (!writes.empty() && !run_io(writes)) return false;
-    if (!reads.empty() && !run_io(reads)) return false;
+    stats_.pwrite_pages += write_pages;
+    stats_.pwrite_bytes += write_pages * page_bytes_;
+    auto evict = [&] {
+      const uint32_t h = ls.head, old = ls.hot_to_cold[h];
+      if (ls.hot_dirty[h]) ls.cold_on_disk[old] = 1;
+      ls.cold_to_hot[old] = INVALID;
+      lru_unlink(ls, h);
+      stats_.evictions++;
+      return h;
+    };
+    if (!reads.empty() && !run_io(reads)) {
+      // Even a failed batch may have overwritten some victims. They are
+      // recoverable from disk. Never publish a partially filled destination.
+      for (size_t i = ls.free_hot.size(); i < in_pool; ++i) {
+        const uint32_t h = evict();
+        ls.hot_to_cold[h] = INVALID;
+        ls.hot_dirty[h] = 0;
+        ls.free_hot.push_back(h);
+      }
+      return false;
+    }
+
+    // 3) Publish the completed batch. Recycled frames can contain bytes from
+    // another block, so a first access without disk backing starts at zero.
+    stats_.pread_ops += reads.size();
+    stats_.pread_pages += read_pages;
+    stats_.pread_bytes += read_pages * page_bytes_;
+    stats_.misses += in_pool + (overflow_end - ovf_used_);
+    for (size_t i = 0; i < in_pool; ++i) {
+      const uint32_t c = miss[i];
+      uint32_t h;
+      if (!ls.free_hot.empty()) {
+        h = ls.free_hot.back();
+        ls.free_hot.pop_back();
+      } else {
+        h = evict();
+      }
+      if (!ls.cold_on_disk[c]) std::memset(pool_ptr(s, h), 0, page_bytes_);
+      ls.cold_to_hot[c] = h;
+      ls.hot_to_cold[h] = c;
+      ls.hot_dirty[h] = mark_dirty;
+      lru_push_tail(ls, h);
+      ls.hot_pin[h] = 1;
+      ls.pinned.push_back(h);
+    }
+    stats_.overflow += overflow_end - ovf_used_;
+    stats_.overflow_peak = std::max(stats_.overflow_peak, overflow_end);
+    for (size_t i = in_pool; ovf_used_ < overflow_end; ++i) {
+      const uint32_t c = miss[i];
+      if (!ls.cold_on_disk[c]) std::memset(ovf_ptr(ovf_used_), 0, page_bytes_);
+      ovf_stamp_[c] = ovf_epoch_;
+      ovf_slot_[c] = ovf_used_++;
+    }
     for (size_t i = 0; i < n; i++) {
       if (out[i] != INVALID) continue;
       const uint32_t c = colds[i];
       const uint32_t h = ls.cold_to_hot[c];
       if (h != INVALID) out[i] = global_of(s, h);
-      else if (allow_overflow && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_) out[i] = n_layers_ * pool_ + ovf_slot_[c];
+      else if (allow_overflow && !mark_dirty && ovf_layer_ == s && ovf_stamp_[c] == ovf_epoch_) out[i] = n_layers_ * pool_ + ovf_slot_[c];
     }
-    return !short_of_room || !mark_dirty;
+    return true;
   }
 
   // Lossless block read for SSD prefix-cache snapshots (from the arena if resident, else from the backing file).
@@ -498,16 +527,22 @@ class KvPager {
         ls.hot_dirty[h] = 1;
         continue;
       }
-      // a partial last page keeps the rest of the page as it is on disk (or zero)
+      // Preserve an existing tail. A fresh or recycled page must be
+      // readable in full even at EOF, with zeros in every unwritten row.
       IoOp w;
       w.fd = fd_;
       w.offset = disk_off(s, c);
       w.is_write = true;
       w.iov.push_back({const_cast<uint8_t*>(p + o), len});
+      std::vector<uint8_t> zeros;
+      if (len < page_bytes_ && !ls.cold_on_disk[c]) {
+        zeros.resize(page_bytes_ - len);
+        w.iov.push_back({zeros.data(), zeros.size()});
+      }
       if (!run_one(w)) return false;
       ls.cold_on_disk[c] = 1;
       stats_.pwrite_pages++;
-      stats_.pwrite_bytes += len;
+      stats_.pwrite_bytes += len + zeros.size();
     }
     return true;
   }

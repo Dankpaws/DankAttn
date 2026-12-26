@@ -204,4 +204,4 @@ for kv in 0 1; do
 done
 ```
 
-The five PR 1 desktop receipts pass `check.py`. All four historical `native-*.json` desktop receipts pin an older `pager.cpp`. The checker accepts those exact archived files and prints their pager revision. Run `python3 check_reuse.py rerun` on fresh outputs from the [README desktop reuse procedure](README.md#repeated-queries-through-the-native-pager-2026-12-25). The Studio numbers above come from archived rows. The proposed gates require a separate hardware rerun.
+The five PR 1 desktop receipts pass `check.py`. All four historical `native-*.json` desktop receipts pin older versions of `pager.cpp` and `kv_pager.h`. The checker verifies those source digests for the exact archived receipts and requires current source digests for fresh runs. Run `python3 check_reuse.py rerun` on fresh outputs from the [README desktop reuse procedure](README.md#repeated-queries-through-the-native-pager-2026-12-25). The Studio numbers above come from archived rows. The proposed gates require a separate hardware rerun.
