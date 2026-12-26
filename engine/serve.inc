@@ -438,6 +438,24 @@ struct ServeHook : qwen::ExactHook {
     lps[row] = {lp, std::move(tops)};
     return t;
   }
+  bool sample_batch(id<MTLBuffer> lg, uint32_t row_stride_floats,
+                    const std::vector<const std::vector<uint32_t>*>& allows, uint32_t pos0,
+                    uint32_t n_rows, std::vector<uint32_t>& out) override {
+    std::vector<dankattn::GpuSampler::BatchRowOut> bout;
+    const uint32_t* sel = observe ? static_cast<const uint32_t*>(m.amax_i.contents) : nullptr;
+    if (!dankattn::sched::sample_rows_exact_gpu(
+            q, gpu_sampler(), m.C, lg, 0u, row_stride_floats, m.vocab, n_rows, allows,
+            0.0f, pos0, bout, m.mtl4, sel)) {
+      return false;
+    }
+    if (lps.size() < n_rows) lps.resize(n_rows);
+    out.resize(n_rows);
+    for (uint32_t r = 0; r < n_rows; r++) {
+      out[r] = bout[r].chosen;
+      lps[r] = {bout[r].chosen_lp, std::move(bout[r].tops)};
+    }
+    return true;
+  }
   void lp(uint32_t row, uint32_t tok) override {
     if ((q.flags & 128u) && row < lps.size()) dankattn::proto::send_logprob(q.rid, tok, lps[row].first, lps[row].second);
   }

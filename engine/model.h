@@ -104,6 +104,12 @@ struct ExactHook {
   // sample row `row` of logits (token position pos) under `allow`; keeps its logprob for lp(row)
   virtual uint32_t sample(id<MTLBuffer> logits, size_t byte_off, const std::vector<uint32_t>* allow, uint32_t pos,
                           uint32_t row) = 0;
+  // optional batched exact sampling across rows 0..n_rows-1 in one GPU dispatch; returns false to fall back
+  virtual bool sample_batch(id<MTLBuffer> /*logits*/, uint32_t /*row_stride_floats*/,
+                            const std::vector<const std::vector<uint32_t>*>& /*allows*/, uint32_t /*pos0*/,
+                            uint32_t /*n_rows*/, std::vector<uint32_t>& /*out*/) {
+    return false;
+  }
   virtual void lp(uint32_t row, uint32_t tok) = 0;  // send row's logprob (before the token is emitted)
 };
 

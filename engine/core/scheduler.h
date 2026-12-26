@@ -352,6 +352,20 @@ inline void apply_penalties(const Req& req, const float* src, uint32_t vocab, st
 }
 
 #ifdef __OBJC__
+inline bool gpu_sample_enabled() {
+  // Default on across all Metal 4 engines.
+  // Set DANKATTN_GPU_SAMPLE=0 to fall back to the CPU sampler.
+  static const bool use_gpu = !(getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) == 0);
+  return use_gpu;
+}
+
+template <class Request>
+inline bool can_gpu_sample_exact(const Request& req, bool has_mask) {
+  const bool want_lp = (req.flags & 128u) != 0u;
+  const bool has_pen = (req.flags & 256u) != 0u;
+  return gpu_sample_enabled() && !has_pen && (req.input_row_rng || has_mask || want_lp);
+}
+
 // Exact single-row sampler shared by both 1-row OPMK/logprobs/penalties and speculative verify rows.
 template <class Request>
 inline uint32_t sample_row_exact(
@@ -362,9 +376,6 @@ inline uint32_t sample_row_exact(
     Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
   const bool want_lp = (req.flags & 128u) != 0u;
   const bool has_pen = (req.flags & 256u) != 0u;
-  // Default on across all Metal 4 engines.
-  // Set DANKATTN_GPU_SAMPLE=0 to fall back to the CPU sampler.
-  static const bool use_gpu = !(getenv("DANKATTN_GPU_SAMPLE") && atoi(getenv("DANKATTN_GPU_SAMPLE")) == 0);
   out_lp = 0.0f;
   out_tops.clear();
   const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
@@ -382,7 +393,7 @@ inline uint32_t sample_row_exact(
     }
     return tok;
   };
-  if (use_gpu && !has_pen && (req.input_row_rng || allowed != nullptr || want_lp)) {
+  if (can_gpu_sample_exact(req, allowed != nullptr)) {
     return checked(gs.sample(
         C, logits_buf, logits_byte_off, vocab, allowed,
         eff_temp, eff_top_p, req.top_k, eff_min_p,
@@ -398,6 +409,37 @@ inline uint32_t sample_row_exact(
       lg, vocab, allowed,
       eff_temp, eff_top_p, req.top_k, eff_min_p,
       req.seed, pos, want_lp, req.top_logprobs, out_lp, out_tops, selected));
+}
+
+// Batched exact GPU sampler for speculative verify rows (when !has_pen and GPU sampling applies).
+// Returns false if CPU row-by-row fallback should be used instead.
+template <class Request>
+inline bool sample_rows_exact_gpu(
+    Request& req, GpuSampler& gs, mtl::Ctx& C,
+    id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t logits_row_stride, uint32_t vocab,
+    uint32_t n_rows, const std::vector<const std::vector<uint32_t>*>& allowed_rows,
+    float default_min_p, uint32_t pos0,
+    std::vector<GpuSampler::BatchRowOut>& out_rows,
+    Mtl4Runtime* mtl4 = nullptr, const uint32_t* selected_rows = nullptr) {
+  if (n_rows <= 1u) return false;
+  bool has_mask = false;
+  for (uint32_t r = 0; r < n_rows && r < allowed_rows.size(); r++) {
+    if (allowed_rows[r] != nullptr) { has_mask = true; break; }
+  }
+  if (!can_gpu_sample_exact(req, has_mask)) return false;
+  const bool want_lp = (req.flags & 128u) != 0u;
+  const float eff_temp = req.temp > 0.0f ? req.temp : 0.0f;
+  const float eff_top_p = (req.top_p > 0.0f && req.top_p <= 1.0f) ? req.top_p : 1.0f;
+  const float eff_min_p = req.min_p >= 0.0f ? req.min_p : default_min_p;
+  if (req.input_row_rng) {
+    if (pos0 == 0u) return false;
+    --pos0;
+  }
+  gs.sample_batch(
+      C, logits_buf, logits_byte_off, logits_row_stride, vocab, n_rows, allowed_rows,
+      eff_temp, eff_top_p, req.top_k, eff_min_p, req.seed, pos0,
+      want_lp, req.top_logprobs, out_rows, mtl4, selected_rows, &req.packed_mask);
+  return true;
 }
 
 #endif
