@@ -405,6 +405,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   auto admit = [&]() {
     size_t scan_idx = 0;
     bool primary_waiting = false;
+    bool retry_fifo = false;
     while (std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return !lane.occupied; })) {
       unsigned busy = 0, filling = 0;
       uint64_t granted = 0;
@@ -442,7 +443,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // Optional bounded warm-prefix preference among the first 4 FIFO eligible text requests.
       size_t pick_idx = scan_idx;
       size_t pick_offset = 0;
-      if (cap.priority && q->imgs.empty() && !q->ids.empty()) {
+      if (cap_ok && cap.priority && !retry_fifo && q->imgs.empty() && !q->ids.empty()) {
         std::vector<sched::ReqP> cands;
         {
           std::lock_guard lock(in.mu);
@@ -478,6 +479,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           }
         }
       }
+      retry_fifo = false;
       // The reader only appends. Requests are immutable apart from cancellation.
       auto bad = validated_waiter.lock() == q ? std::string{} : proto::bad_token_ids(*q, VOCAB);
       if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap ||
@@ -493,7 +495,6 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         in.forget(q->rid);
         continue;
       }
-      const bool req_constrained = (q->flags & 64u) != 0;
       bool any_occupied = false;
       for (const auto& L : lanes) if (L.occupied) { any_occupied = true; break; }
       // All paged lanes have the full logical context. Only images require
@@ -515,22 +516,14 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       // million-token prompt on every decode iteration can itself stall decode.
       if (!reserve(uint32_t(chosen), *q, 0, MAXM)) {
         if (pick_offset > 0) {
-          // Preferred warm candidate couldn't reserve; fall back cleanly to FIFO head.
-          std::lock_guard lock(in.mu);
-          if (scan_idx < in.queue.size()) {
-            q = in.queue[scan_idx];
-            pick_idx = scan_idx;
-            pick_offset = 0;
-          }
-          if (!q || q->cancel || !reserve(uint32_t(chosen), *q, 0, MAXM)) {
-            if (q) validated_waiter = q;
-            return SIZE_MAX;
-          }
-        } else {
-          validated_waiter = q;
-          // The head cannot fit. Only a release or cancellation can unblock FIFO.
-          return SIZE_MAX;
+          // Retry the head through normal validation and lane selection. No
+          // request state or validation result can cross the failed grant.
+          retry_fifo = true;
+          continue;
         }
+        validated_waiter = q;
+        // The head cannot fit. Only a release or cancellation can unblock FIFO.
+        return SIZE_MAX;
       }
       {
         std::lock_guard lock(in.mu);
@@ -556,7 +549,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       L.blocked = false;
       L.deferred = false;
       L.count = L.thoughts = L.anchor = L.row = L.reused = 0;
-      L.constrained = req_constrained;
+      L.constrained = (q->flags & 64u) != 0;
       L.thinking = (q->flags & 4u) != 0;
       L.gpu_greedy = q->temp <= 0.0f && !L.constrained && !(q->flags & 128u) &&
           q->rep_pen == 1.0f && q->pres_pen == 0.0f && q->freq_pen == 0.0f && q->logit_bias.empty();
