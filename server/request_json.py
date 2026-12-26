@@ -9,6 +9,7 @@ from json_schema_dfa import WireFloat
 
 _MAX_DEPTH = 256
 _SAMPLE = 512
+_BLOCK = 128 * 1024
 _DECODER = msgspec.json.Decoder(float_hook=WireFloat)
 _NON_MARKERS = bytes(c for c in range(256) if c not in b'[]{}"')
 _BRACKETS = bytes.maketrans(b"{}", b"[]")
@@ -50,17 +51,30 @@ def _many_openers(data):
     return False
 
 
+def _few_containers(data):
+    """Bound depth without extracting the strings in a block of text or code."""
+    # Each nonempty object contributes at least one colon. Before a real
+    # '[' only whitespace, ',', ':', or '[' are possible, all <= ord('[').
+    # Reserve one level for a root '[' at byte zero and one for an empty
+    # object at the leaf. Counting punctuation in strings is conservative.
+    raw = np.frombuffer(data, dtype=np.uint8)
+    objects = np.count_nonzero(raw == ord(':'))
+    if objects > _MAX_DEPTH - 2:
+        return False
+    arrays = np.count_nonzero((raw[1:] == ord('[')) & (raw[:-1] <= ord('[')))
+    return objects + arrays + 2 <= _MAX_DEPTH
+
+
 def _without_strings(data):
     """Skip long escaped code blocks. Return None to use the general scanner."""
     # Work in bounded chunks. Include two preceding bytes so escapes at
     # chunk boundaries behave exactly like those in the middle. A run of
     # two or more backslashes before a quote needs the full parity check.
-    step = 128 * 1024
     view = np.frombuffer(data, dtype=np.uint8)
     offsets = []
-    for start in range(0, len(data), step):
+    for start in range(0, len(data), _BLOCK):
         begin = max(0, start - 2)
-        chunk = view[begin:start + step]
+        chunk = view[begin:start + _BLOCK]
         quotes = chunk == ord('"')
         escapes = chunk[:-1] == ord("\\")
         if np.any(quotes[2:] & escapes[1:] & escapes[:-1]):
@@ -85,7 +99,7 @@ def _without_strings(data):
     return b''.join(parts)
 
 
-def _markers(data):
+def _markers(data, sparse):
     """Map containers to [] and ignore all string content. The decoder checks syntax."""
     if b'\\' in data:
         compact = _without_strings(data) if len(data) >= 32768 else None
@@ -96,7 +110,7 @@ def _markers(data):
             data = data.replace(b'\\\\', b'').replace(b'\\"', b'')
     # Long quoted runs of code are cheaper to skip before extracting
     # markers. Limit the number of pieces if the rest is actually dense.
-    if data.count(b'"', 0, _SAMPLE) <= 16:
+    if sparse:
         data = _STRING.sub(b'', data, count=8192)
     # Adjacent quotes in the remaining marker stream cancel.
     markers = data.translate(_BRACKETS, _NON_MARKERS).replace(b'""', b'')
@@ -113,10 +127,14 @@ def _too_deep(data):
     elif not _many_openers(data):
         return False
 
+    sparse = data.count(b'"', 0, _SAMPLE) <= 16
+    if sparse and len(data) <= _BLOCK and _few_containers(data):
+        return False
+
     # Removing all leaves subtracts exactly one from the maximum depth.
     # Do this in bulk only while the stream shrinks geometrically. Switch
     # to one linear scan for deep inputs.
-    markers = _markers(data)
+    markers = _markers(data, sparse)
     limit = _MAX_DEPTH
     while len(markers) > 2 * limit:
         inner = markers.replace(b'[]', b'')

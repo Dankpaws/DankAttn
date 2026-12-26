@@ -448,6 +448,18 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await self._wire_body(deep))
 
     async def test_wire_wide_siblings_do_not_hide_deep_values(self):
+        # Count the initial '[' and an empty leaf even when most of the
+        # brackets are subscripts inside a quoted code sample.
+        sample = b'["' + b"function(x) { y[x]=x; } " * 200 + b'",'
+        for space in (b"", b" ", b"\t", b"\n", b"\r"):
+            for prefix, suffix in ((b"", b""), (b'{"key":', b"}")):
+                with self.subTest(space=space, prefix=prefix):
+                    count = 254 - len(suffix)
+                    left = sample + prefix + (space + b"[") * count
+                    right = b"]" * count + suffix + b"]"
+                    self.assertIsNotNone(await self._wire_body(left + b"{}" + right))
+                    self.assertIsNone(await self._wire_body(left + b"[{}]" + right))
+
         # Exercise the sparse scan with adjacent empty and nonempty siblings.
         head = b'{"padding":"' + b"x" * 33000 + b'","tree":'
         for space in (b"", b" ", b"\r\n"):
