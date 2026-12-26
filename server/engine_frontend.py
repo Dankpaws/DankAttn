@@ -2134,8 +2134,9 @@ class ConstrainedDriver:
         return fp, ff_ids
 
     def _piece(self, dfa, tid, piece):
-        if isinstance(dfa, JsonSchemaDFA) or getattr(dfa, "mode", None) == "vjson":
-            return getattr(self.masker, "fragments", {}).get(tid, piece)
+        raw = getattr(self.masker, "fragments", {}).get(tid)
+        if raw is not None and (isinstance(dfa, JsonSchemaDFA) or getattr(dfa, "accepts_bytes", False)):
+            return raw
         return piece
 
     def _handle_token(self, tok_id: int):

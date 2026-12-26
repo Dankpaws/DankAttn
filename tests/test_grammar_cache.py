@@ -191,6 +191,33 @@ class TestGrammarCache(unittest.TestCase):
                 masker = Q4Masker(_ByteTok([b'"', b"\xc3", *tails]))
                 self.assertEqual(masker.allowed_ids(dfa), [expected])
 
+    def test_qwen_enum_split_across_byte_tokens(self):
+        tok = _ByteTok([bytes([i]) for i in range(256)] + [CALL_OPEN.encode(), CALL_CLOSE.encode()])
+        masker = Q4Masker(tok)
+        choices = ["🚲", "🧪"]
+        tools = [{"name": "choose", "strict": True, "parameters": {
+            "properties": {"icon": {"enum": choices}}, "required": ["icon"]}}]
+        grammar = ToolGrammar(tools, required=True, parallel=False)
+        self.assertEqual(masker.allowed_ids(grammar), [256])
+        self.assertTrue(grammar.feed(CALL_OPEN + "\n<function=choose>\n<parameter=icon>\n"))
+        for text in choices:
+            engine = mock.Mock()
+            driver = ConstrainedDriver(engine, tok, {}, (258,), allow_ff=False, masker=masker, dfa=grammar)
+            driver._handle_start(1)
+            driver._handle_spec_probe(list(text.encode()))
+            probe = engine.send_spec_masks.call_args.args[1]
+            self.assertEqual(len(probe), 4)
+            for i, tid in enumerate(text.encode()):
+                self.assertIn(tid, engine.send_mask.call_args.args[1])
+                driver._handle_token(tid)
+                self.assertEqual(engine.send_mask.call_args.args[1], probe[i])
+                if i < 3:
+                    self.assertEqual(driver.dfa.forced_prefix(), "")
+                    self.assertFalse(driver.dfa.clone().feed(b"\x00"))
+            self.assertEqual(driver.dfa.buf, text)
+            self.assertTrue(driver.dfa.feed("\n</parameter>\n</function>\n" + CALL_CLOSE))
+            self.assertTrue(driver.dfa.is_complete())
+
     def test_default_on_and_opt_out(self):
         tok = _toy_tok()
         with mock.patch.dict(os.environ, {}, clear=False):
