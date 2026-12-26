@@ -164,14 +164,14 @@ kernel void nc_gdp_conv_silu_gates(device const float4* raw [[buffer(0)]],
                                    device const float4* input [[buffer(10)]],
                                    constant NcGdpArgs& a [[buffer(11)]],
 #ifdef NC_GDP_LORA_GATES
-                                   uint3 groups [[threadgroups_per_grid]],
+                                   uint groups [[threadgroups_per_grid]],
 #endif
                                    uint block [[threadgroup_position_in_grid]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
   if (block >= NC_C4 / 32) {
 #ifdef NC_GDP_LORA_GATES
     // The host schedules one group per row for already adjusted gate logits.
-    if (groups.x == NC_C4 / 32 + 96) {
+    if (groups == NC_C4 / 32 + 96) {
 #else
     if (a.M == 1
 #ifdef NC_GDP_FUSE_M

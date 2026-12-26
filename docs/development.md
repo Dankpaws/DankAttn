@@ -225,6 +225,8 @@ DANKATTN_NC_LANES=2 build/dankattn-nemochonk "$pack" lanecheck
 DANKATTN_NC_LANES=1 DANKATTN_NC_RESUME=1 build/dankattn-nemochonk "$pack" resumecheck
 DANKATTN_NC_LANES=1 build/dankattn-nemochonk "$pack" prefixcheck
 .venv/bin/python tests/nemochonk_lora_routes.py "$pack"
+.venv/bin/python tests/nemochonk_lora_routes.py "$pack" --wo
+.venv/bin/python tests/nemochonk_lora_routes.py "$pack" --gdp-gates
 ```
 
 The LoRA test creates temporary adapters and checks the actual worker's token IDs,

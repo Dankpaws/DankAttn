@@ -1,6 +1,7 @@
 """Studio check. Run python3 tests/nemochonk_lora_routes.py PACK from the build root.
 
-Exercise two synthetic Q/K/V-only adapters. Pass --wo to isolate the MQA output.
+Exercise two synthetic Q/K/V-only adapters. Pass --wo to isolate the MQA output
+or --gdp-gates to compile and exercise the GDP gate adapter specialization.
 All weights and disk checkpoints created by this test live in a temporary directory.
 """
 import argparse
@@ -14,17 +15,20 @@ import subprocess
 import tempfile
 
 
-def adapter(path, seed, wo=False):
+def adapter(path, seed, wo=False, gdp_gates=False):
     path.mkdir()
     rng = random.Random(seed)
     rank = 8
     header, data = {}, bytearray()
     sites = (("wo", 3072, 4096),) if wo else (("wq", 4096, 3072), ("wk", 256, 3072), ("wv", 256, 3072))
+    if gdp_gates:
+        sites = (("w_decay", 24, 3072), ("w_beta", 72, 3072))
+    prefix = "b00.gdp" if gdp_gates else "b03.mqa"
     for target, n, k in sites:
         for side, shape in (("A", (rank, k)), ("B", (n, rank))):
             start, count = len(data), shape[0] * shape[1]
             data.extend(struct.pack(f"<{count}f", *(rng.uniform(-0.22, 0.22) for _ in range(count))))
-            header[f"b03.mqa.{target}.lora_{side}.weight"] = dict(
+            header[f"{prefix}.{target}.lora_{side}.weight"] = dict(
                 shape=shape, dtype="F32", data_offsets=[start, len(data)])
     meta = json.dumps(header).encode()
     meta += b" " * (-len(meta) % 8)
@@ -32,9 +36,9 @@ def adapter(path, seed, wo=False):
     (path / "adapter_config.json").write_text(json.dumps(dict(r=rank, lora_alpha=rank)))
 
 
-def check(pack, root, wo=False):
-    adapter(root / "red", 41, wo)
-    adapter(root / "blue", 42, wo)
+def check(pack, root, wo=False, gdp_gates=False):
+    adapter(root / "red", 41, wo, gdp_gates)
+    adapter(root / "blue", 42, wo, gdp_gates)
     prompt = [1] + [1000 + (i * 131 + 17) % 40000 for i in range(511)]
 
     def run(cases, *, lanes=2, full=False, resume=False, disk=False, parallel=False,
@@ -127,7 +131,9 @@ def check(pack, root, wo=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack")
-    parser.add_argument("--wo", action="store_true", help="exercise MQA output only")
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--wo", action="store_true", help="exercise MQA output only")
+    targets.add_argument("--gdp-gates", action="store_true", help="exercise GDP decay and beta gates")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        check(args.pack, Path(temp), args.wo)
+        check(args.pack, Path(temp), args.wo, args.gdp_gates)
