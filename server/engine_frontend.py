@@ -208,12 +208,8 @@ def parse_tool_choice(body):
         if not isinstance(name, str) or not name.strip():
             raise BadRequest("tool_choice function must specify a non-empty name")
         name = name.strip()
-        avail = {
-            (t.get("function") or {}).get("name")
-            for t in tools
-            if isinstance(t, dict) and t.get("type") == "function"
-        }
-        if name not in avail:
+        if not any(t.get("type") == "function" and t.get("function", {}).get("name") == name
+                   for t in tools):
             raise BadRequest(f"tool_choice function {name!r} is not in tools")
         return "function", name
     raise BadRequest("tool_choice must be 'auto', 'none', 'required', or {type: 'function', function: {name}}")
@@ -395,17 +391,23 @@ def normalize_messages(body, keep_vision=False, *, object_arguments=False):
         if not isinstance(m, dict):
             raise BadRequest("each message must be an object")
         m = dict(m)
-        if isinstance(m.get("content"), list):
-            if not all(isinstance(p, dict) for p in m["content"]):
-                raise BadRequest("content parts must be objects")
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    raise BadRequest("content parts must be objects")
+                if part.get("type") == "text" and not isinstance(part.get("text"), str):
+                    raise BadRequest("text content parts require a text string")
             if keep_vision and any(
                 p.get("type") in ("image_url", "image", "video_url", "video")
                 or "image_url" in p or "image" in p or "video_url" in p or "video" in p
-                for p in m["content"]
+                for p in content
             ):
-                m["content"] = list(m["content"])
+                m["content"] = list(content)
             else:
-                m["content"] = "".join(p.get("text", "") for p in m["content"] if p.get("type") == "text")
+                m["content"] = "".join(p["text"] for p in content if p.get("type") == "text")
+        elif content is not None and not isinstance(content, str):
+            raise BadRequest("message content must be a string, a list of parts, or null")
         tcs = m.get("tool_calls") or []
         if not isinstance(tcs, list) or not all(isinstance(tc, dict) and isinstance(tc.get("function", {}), dict) for tc in tcs):
             raise BadRequest("tool_calls must be a list of {function: {...}} objects")

@@ -555,7 +555,8 @@ async def _linear_chat(request, body, p):
     tc_mode, tc_name, rf = p["tool_choice_mode"], p["tool_choice_name"], p["response_format"]
     try:
         eff_tools, use_tools, _, _ = effective_tools(body)
-        if QWEN4 is not None:
+        validators = {}
+        if QWEN4 is not None and eff_tools:
             strict_only = os.getenv("DANKATTN_STRICT_TOOL_VALIDATION", "0") != "1"
             validators = await asyncio.to_thread(qwen4_tools.validators_for, eff_tools, strict_only=strict_only)
         ids, thinking, vision_imgs = await asyncio.to_thread(encode_with_vision, body)

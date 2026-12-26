@@ -45,6 +45,11 @@ return HTTP 400 before generation. The separate body size limit defaults to
 128 MiB. Set it with `--max-body-mb` or `DANKATTN_MAX_BODY_MB`. Exceeding
 the size limit returns HTTP 413.
 
+Request strings and property names must be encodable as UTF-8. A valid
+escaped UTF-16 pair represents one character. An unpaired surrogate returns
+HTTP 400. Chat message content may be a string, a list of parts or null.
+Each part with `"type": "text"` must have a string `text` field.
+
 ## Endpoints
 
 | Method & Path | Availability | Purpose |

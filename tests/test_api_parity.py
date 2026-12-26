@@ -44,9 +44,9 @@ class TestClient:
     def post(self, path: str, json: dict):
         return asyncio.run(self._call("POST", path, json))
 
-    async def _call(self, method: str, path: str, payload: dict):
+    async def _call(self, method: str, path: str, payload: dict | bytes):
         import json as _json
-        raw = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        raw = payload if isinstance(payload, bytes) else _json.dumps(payload, ensure_ascii=False).encode("utf-8")
         sent = [False]
         status = [500]
         chunks = []
@@ -496,7 +496,7 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
     async def test_wire_decoder_compatibility(self):
         from json_schema_dfa import WireFloat
 
-        for suffix in ("", r', "escaped": "\ud800"'):
+        for suffix in ("", r', "escaped": "\ud800\udc00"', r', "literal": "\\ud800"'):
             text = '{"x":1,"n":-0.00000000000000001E-7,"x":2,"s":"🚲"' + suffix + '}'
             for encoding in ("utf-8", "utf-8-sig", "utf-16-le", "utf-32"):
                 raw = text.encode(encoding)
@@ -507,6 +507,42 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(decoded["n"].lexeme, "-0.00000000000000001E-7")
         for raw in (b'{"n":-Infinity}', b'{"n":NaN}', b'{"n":1e}', b'[1,]', b'{"a":"\xff"}'):
             self.assertEqual(await self._wire_body(raw, return_raw=True), (None, raw))
+
+    async def test_unpaired_surrogates_rejected_before_tokenization(self):
+        app, eng = _build_test_app(None)
+        client = TestClient(app)
+        for text in (r'"\ud800"', r'"hi\udfff"', r'"\ud800\ud800"', r'"\udc00\ud800"'):
+            for message in ('{"prompt":' + text + '}', '{"prompt":"ok","meta":[{' + text + ':1}]}'):
+                for encoding in ("utf-8", "utf-16", "utf-32"):
+                    raw = message.encode(encoding)
+                    self.assertEqual(await self._wire_body(raw[:4], raw[4:], return_raw=True), (None, raw))
+                    res = await client._call("POST", "/v1/completions", raw)
+                    self.assertEqual(res.status_code, 400)
+                    self.assertEqual(res.json()["error"]["type"], "invalid_request_error")
+        self.assertEqual(eng.submitted, [])
+
+    async def test_message_parts_and_tool_names_are_checked(self):
+        app, eng = _build_test_app(None)
+        client = TestClient(app)
+        def body(content):
+            return {"messages": [{"role": "user", "content": content}]}
+
+        for value in (None, 1, False, [], {}):
+            part = {"type": "text", "text": value}
+            for content in ([part], [{"type": "text", "text": "ok"}, part]):
+                response = await client._call("POST", "/tokenize", body(content))
+                self.assertEqual(response.status_code, 400)
+            with self.assertRaises(ef.BadRequest):
+                ef.normalize_messages(body([{"type": "image_url"}, part]), keep_vision=True)
+        for content in (1, False, {}, [{"type": "text"}]):
+            self.assertEqual((await client._call("POST", "/tokenize", body(content))).status_code, 400)
+        for name in ([], {}):
+            forced = dict(body("hi"), tools=[{"type": "function", "function": {"name": name}}],
+                          tool_choice={"type": "function", "function": {"name": "lookup"}})
+            self.assertEqual((await client._call("POST", "/tokenize", forced)).status_code, 400)
+        text = [{"type": "text", "text": s} for s in ("hi", "", "🐈")]
+        self.assertEqual(ef.normalize_messages(body(text)), body("hi🐈")["messages"])
+        self.assertEqual(eng.submitted, [])
 
     async def test_wire_depth_rejects_ignored_fields_before_submission(self):
         app, eng = _build_test_app(None)

@@ -14,6 +14,7 @@ _DECODER = msgspec.json.Decoder(float_hook=WireFloat)
 _NON_MARKERS = bytes(c for c in range(256) if c not in b'[]{}"')
 _BRACKETS = bytes.maketrans(b"{}", b"[]")
 _STRING = re.compile(rb'"[^"]*+"')
+_SURROGATE = re.compile(r'[\ud800-\udfff]')
 
 # For large, wide documents we only need an upper bound on the number
 # of ancestors. An empty container can only be a leaf. Count a run of
@@ -156,6 +157,21 @@ def _invalid_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
+def _check_fallback_strings(value):
+    # json.loads accepts lone UTF-16 surrogates in both keys and values.
+    # The tokenizer and UTF-8 response encoder cannot represent those strings.
+    if isinstance(value, str):
+        if not value.isascii() and _SURROGATE.search(value):
+            raise ValueError("unpaired surrogate in request")
+    elif isinstance(value, list):
+        for item in value:
+            _check_fallback_strings(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_fallback_strings(key)
+            _check_fallback_strings(item)
+
+
 def decode_request(raw: bytes):
     """Decode a complete wire body, preserving the byte encodings accepted by json.loads."""
     encoding = json.detect_encoding(raw)
@@ -165,5 +181,8 @@ def decode_request(raw: bytes):
     try:
         return _DECODER.decode(data)
     except msgspec.DecodeError:
-        # Keep Python's handling of lone surrogate escapes and wide numbers.
-        return json.loads(raw, parse_float=WireFloat, parse_constant=_invalid_constant)
+        # Python can accept wider numbers. Match the fast path's Unicode
+        # contract without walking the tree on ordinary requests.
+        value = json.loads(raw, parse_float=WireFloat, parse_constant=_invalid_constant)
+    _check_fallback_strings(value)
+    return value
