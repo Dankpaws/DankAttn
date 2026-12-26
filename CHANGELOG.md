@@ -11,6 +11,7 @@ Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/
 - Preserved prefill kernel selection when other lanes start or finish decoding. Interleaving a long prompt could previously change its greedy output.
 - Routed model aliases consistently across API formats and validated adapter slots at startup. Batched verification and large prefills apply the same supported projection adapters as single-row decoding.
 - Isolated prompt state by adapter and prefill mode. Version 2 SSD checkpoints validate metadata and page contents, track reads for eviction and recover after incomplete reads. Older files stay on disk. The first use after upgrading starts cold.
+- Bound shared SSD pages to their saved KV contents so a warm continuation cannot overwrite a different prefill of the same tokens. Target-only checkpoints omit unused draft data.
 
 ### Qwen4 and shared serving
 
@@ -18,6 +19,7 @@ Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/
 - Included the attention split policy in prefix cache identity. Existing snapshots may miss once. Fixed plain MTP inputs across prefill boundaries. A zero extension size disables extension.
 - Kept schema expansion budgets local to a choice while sharing token probes. Distinguished vocabularies with different split-byte mappings. Fixed UTF-8 tool arguments, string coercion and loss of numeric precision.
 - Cancelled disconnected requests during silent prefill and streaming. Legacy completions reject prompts that leave no generation room before starting a stream.
+- Enforced the same [JSON request depth limit](docs/api.md) of 256 nested objects and arrays across supported Python versions.
 
 ### Tests and experimental tooling
 
