@@ -15,7 +15,7 @@
 #   DANKATTN_VISION_GOLDEN  default: $HOME/qwen4-35b/vision-golden-448x640.bin (if present)
 #   QWEN4_DIR               default: /Volumes/StudioSSD/models/Qwen4-35B-A3B (if present)
 #   PROD_DIR                default: $HOME/dankattn
-#   BUILD_TARGET            active (Qwen4 + Hy4), qwen4, or all (also Inkling and ERNIE)
+#   BUILD_TARGET            active (Qwen4), qwen4, or all (also Hy4, Inkling and ERNIE)
 #   DANKATTN_PRIME_PACK     default: pack-w8mix-cp beside DANKATTN_PACK
 #   HY4_PACK                default: pack-v4-h128-w6 under DANKATTN_PACK_ROOT
 #   RESTORE_PROD            default: 1    (set 0 to skip pausing/restoring prod server)
@@ -52,7 +52,7 @@ PRIME_PACK="${DANKATTN_PRIME_PACK:-$(dirname "$DANKATTN_PACK")/pack-w8mix-cp}"
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
   MULTI_ENGINE_GATE=1
   if [ ! -d "$PRIME_PACK" ]; then echo "Missing Prime pack: $PRIME_PACK" >&2; exit 2; fi
-  if [ "$BUILD_TARGET" != qwen4 ] && [ ! -d "$HY4_PACK" ]; then echo "Missing Hy4 pack: $HY4_PACK" >&2; exit 2; fi
+  if [ "$BUILD_TARGET" = all ] && [ ! -d "$HY4_PACK" ]; then echo "Missing Hy4 pack: $HY4_PACK" >&2; exit 2; fi
 fi
 
 PY="${PYTHON:-}"
@@ -102,7 +102,6 @@ echo "================================================================"
 echo "== [1/5] Build ($BUILD_TARGET) =="
 if [ "$BUILD_TARGET" = active ]; then
   sh build.sh qwen4
-  sh build.sh hy4
 else
   sh build.sh "$BUILD_TARGET"
 fi
@@ -206,8 +205,8 @@ if [ "$GATE_RC" -eq 0 ] && [ "$SMOKE_RC" -eq 0 ] && [ "$BUILD_TARGET" != qwen4 ]
       MULTI_RC=1
     fi
   }
-  check_engine_det "hy4" "$REPO_ROOT/build/dankattn-hy4" "$HY4_PACK"
   if [ "$BUILD_TARGET" = all ]; then
+    check_engine_det "hy4"      "$REPO_ROOT/build/dankattn-hy4"      "$HY4_PACK"
     check_engine_det "inkling2" "$REPO_ROOT/build/dankattn-inkling2" "$INK_PACK"
     check_engine_det "ernie55"  "$REPO_ROOT/build/dankattn-ernie55"  "$E5_PACK"
     # vtest is diagnostic and can exit 0 on differing logits. Require its affirmative result.

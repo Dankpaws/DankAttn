@@ -274,9 +274,9 @@ class PackCheck(unittest.TestCase):
         for command in ("models", "doctor", "help"):
             packs = self.cli(command).stdout.split("Active packs", 1)[1]
             active, legacy = packs.split("Legacy packs", 1)
-            for name in ("qwen4-35b-prime", "qwen4-35b", "hy4"):
+            for name in ("qwen4-35b-prime", "qwen4-35b", "nemochonk"):
                 self.assertRegex(active, rf"(?m)^  {name}[: ]")
-            for name in ("qwen4-35b-w8", "inkling2", "ernie55"):
+            for name in ("qwen4-35b-w8", "hy4", "inkling2", "ernie55"):
                 self.assertIn(name, legacy)
                 self.assertNotIn(name, active)
         self.scale.write_bytes(b"ab")

@@ -20,8 +20,8 @@ resolve_root() {
 ROOT=$(CDPATH= cd -P -- "${DANKATTN_HOME:-$(resolve_root)}" && pwd)
 
 # Keep legacy names available for downloads and single-pack auto-detection.
-ACTIVE_MODELS="qwen4-35b-prime qwen4-35b hy4 nemochonk"
-LEGACY_MODELS="qwen4-35b-w8 inkling2 ernie55"
+ACTIVE_MODELS="qwen4-35b-prime qwen4-35b nemochonk"
+LEGACY_MODELS="qwen4-35b-w8 hy4 inkling2 ernie55"
 MODELS="$ACTIVE_MODELS $LEGACY_MODELS"
 override="${DANKATTN_PACK:-${OPUS_PACK:-}}"
 
@@ -753,10 +753,9 @@ Active packs
   qwen4-35b-prime    Qwen4-35B-A3B Prime, recommended on 64 GB+ Macs
   qwen4-35b          Qwen4-35B-A3B W4, fits 32 GB+ Macs
   nemochonk          Mistral 5 Nano Preview (Prime)
-  hy4                Hy4-flash, 96 GB+
 
 Legacy packs (no routine testing or promised fixes)
-  qwen4-35b-w8 (original W8), inkling2, ernie55
+  qwen4-35b-w8 (original W8), hy4 (Hy4-flash), inkling2, ernie55
 
 Usage:
   dankattn pull <model|org/repo> [--dir <path>] [--revision <ref>]
