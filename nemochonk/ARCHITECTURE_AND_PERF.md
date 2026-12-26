@@ -208,9 +208,11 @@ Sparse index targets require a context cap above 2,048 and can affect
 selection only after the sequence exceeds 2,048 tokens. The readout and
 FFN input residuals are 3,072 × 3,072. Other shapes match the pack.
 For `b03.mqa.wo`, use `lora_A.weight` shaped [rank, 4096] and
-`lora_B.weight` shaped [3072, rank]. Registration rejects incomplete pairs,
-shape mismatches and unsupported targets, including embeddings, norms,
-convolution, grouped experts, vision and the MTP draft model.
+`lora_B.weight` shaped [3072, rank]. Both plain and `.default.weight`
+suffixes are supported. Each projection must have one unambiguous A/B pair.
+Registration rejects nonfinite weights, invalid scales, shape mismatches
+and unsupported targets, including embeddings, norms, convolution, grouped
+experts, vision and the MTP draft model.
 
 ## Optional overlays
 
@@ -508,14 +510,13 @@ requests omit these fields. See [benchmark details](../bench/nc_concurrent.md).
 
 ### Adapter routing and persistent prefixes
 
-`DANKATTN_NC_LORAS` accepts up to 15 comma-separated entries such as
-`red=/path/red,blue=/path/blue@0.8`. Use the aliases in the request's
-`model` field. The configured model ID selects the first adapter and
-`<model-id>-base` selects the unadapted model. Invalid adapters, duplicate
-aliases and incompatible targets fail during startup. With multiple adapters,
-decode-only mode defaults on. It shares base prompt rows but excludes adapted
-assistant rows from subsequent base prefill. With `DANKATTN_NC_LORA_DECODE_ONLY=0`,
-the adapter participates in prefill and prefix reuse is scoped to that adapter.
+Use the [registered LoRA aliases](#trunk-lora-adapters) in the request's
+`model` field. With `DANKATTN_NC_LORAS`, the configured model ID selects
+the first adapter and `<model-id>-base` selects the unadapted model.
+Duplicate and reserved aliases fail during startup. Decode-only mode shares
+base prompt rows but excludes adapted assistant rows from subsequent base
+prefill. When the adapter participates in prefill, prefix reuse is scoped
+to that adapter.
 
 Set `DANKATTN_NC_KV_DIR` to a private, writable directory to persist paged
 checkpoints across restarts. These files include prompt token IDs and model

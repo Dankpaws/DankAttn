@@ -33,8 +33,10 @@ inline float parse_scale(std::string_view value) {
   std::string s(trim(value));
   char* end = nullptr;
   float scale = std::strtof(s.c_str(), &end);
+  const auto mantissa = std::string_view(s).substr(0, s.find_first_of("eE"));
   if (s.empty() || s.find_first_not_of("+-0123456789.eE") != s.npos ||
-      end != s.c_str() + s.size() || !std::isfinite(scale))
+      end != s.c_str() + s.size() || !std::isfinite(scale) ||
+      (scale == 0 && mantissa.find_first_of("123456789") != mantissa.npos))
     throw std::runtime_error("invalid LoRA scale");
   return scale;
 }
@@ -307,7 +309,8 @@ inline std::unordered_map<std::string, TensorMeta> parse_safetensors_header(std:
         skip_ws(hdr, i);
         if (i < hdr.size() && hdr[i] == ',') ++i;
       }
-      out.emplace(std::move(key), std::move(tm));
+      if (!out.emplace(std::move(key), std::move(tm)).second)
+        throw std::runtime_error("duplicate safetensors tensor name");
     }
     skip_ws(hdr, i);
     if (i < hdr.size() && hdr[i] == ',') ++i;
@@ -367,15 +370,24 @@ inline AdapterHost load_adapter(const std::string& path_str, float scale_overrid
     const TensorMeta* b = nullptr;
   };
   std::unordered_map<std::string, Pending> pend;
+  std::string unsupported;
   for (const auto& [k, tm] : metas) {
     bool is_a = false, is_b = false;
     std::string base = normalize_key(k, is_a, is_b);
-    if (base.empty()) continue;
-    if (is_a) pend[base].a = &tm;
-    if (is_b) pend[base].b = &tm;
+    if (base.empty()) {
+      if (k.find(".lora_") != k.npos) unsupported = k;
+      continue;
+    }
+    // The bare and PEFT-prefixed names can represent the same projection.
+    // Never let unordered map iteration choose the adapter weights.
+    auto& pair = pend[base];
+    auto& side = is_a ? pair.a : pair.b;
+    if (side) throw std::runtime_error("duplicate LoRA tensor for " + base);
+    side = &tm;
   }
 
   if (pend.empty()) throw std::runtime_error("no recognized LoRA A/B pairs in " + st_path.string());
+  if (!unsupported.empty()) throw std::runtime_error("unsupported LoRA tensor " + unsupported);
   AdapterHost res;
   res.scale_factor = scale_override;
   for (const auto& [name, pb] : pend) {
@@ -389,13 +401,20 @@ inline AdapterHost load_adapter(const std::string& path_str, float scale_overrid
       throw std::runtime_error("LoRA rank mismatch for " + name);
     float alpha = (cfg_alpha > 0 && cfg_r > 0) ? float(cfg_alpha / cfg_r) : 1.0f;
     float s = alpha * scale_override;
+    if (!std::isfinite(s) || (s == 0 && scale_override != 0))
+      throw std::runtime_error("invalid effective LoRA scale for " + name);
     PairHost ph;
     ph.n = uint32_t(n);
     ph.k = uint32_t(k);
     ph.r = uint32_t(r);
     ph.A = decode_tensor_f32(payload, payload_len, *pb.a);
     ph.B = decode_tensor_f32(payload, payload_len, *pb.b);
-    for (float& v : ph.B) v *= s;
+    if (!std::all_of(ph.A.begin(), ph.A.end(), [](float v) { return std::isfinite(v); }))
+      throw std::runtime_error("nonfinite LoRA A weights for " + name);
+    for (float& v : ph.B) {
+      v *= s;
+      if (!std::isfinite(v)) throw std::runtime_error("nonfinite scaled LoRA B weights for " + name);
+    }
     res.max_r = std::max(res.max_r, ph.r);
     res.total_bytes += (ph.A.size() + ph.B.size()) * sizeof(float);
     res.pairs.emplace(name, std::move(ph));

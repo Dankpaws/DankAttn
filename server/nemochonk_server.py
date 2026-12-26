@@ -1,6 +1,7 @@
 """Loopback OpenAI, Anthropic and Responses front end for the NemoChonk engine."""
 import argparse
 import asyncio
+import math
 import os
 from pathlib import Path
 import re
@@ -120,6 +121,19 @@ def constrained_callback(driver, deliver):
     return track
 
 
+def _valid_lora_scale(text):
+    # Parse the same decimal syntax and FP32 range as the native loader.
+    match = re.fullmatch(r"([+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+))(?:[eE][+-]?[0-9]+)?", text)
+    if not match:
+        return False
+    try:
+        value, = struct.unpack("<f", struct.pack("<f", float(text)))
+    except OverflowError:
+        return False
+    # A literal zero disables a slot. Underflow is a configuration error.
+    return math.isfinite(value) and (value != 0 or not re.search("[1-9]", match[1]))
+
+
 def lora_slots(spec, model_id):
     """Mirror the engine's positional slots. Never drop a bad entry and renumber the rest."""
     if not spec:
@@ -137,8 +151,7 @@ def lora_slots(spec, model_id):
         if "@" in path:
             path, scale = path.rsplit("@", 1)
             scale = scale.strip(space)
-            if (not re.fullmatch(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", scale)
-                    or abs(float(scale)) > 3.4028235e38):
+            if not _valid_lora_scale(scale):
                 raise ValueError(f"invalid DANKATTN_NC_LORAS scale at slot {index}")
         if not alias or not path.strip(space):
             raise ValueError(f"empty DANKATTN_NC_LORAS alias or path at slot {index}")

@@ -210,8 +210,10 @@ class Edges(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slots(" red = A@.25 , B, blue=C@-2e-1", "nc"),
                          {"red": 1, "lora2": 2, "blue": 3, "nc-base": 0})
         self.assertEqual(slots(",".join(["A"] * 15), "nc")["lora15"], 15)
+        self.assertEqual(slots("x=A@0.00e9,y=B@-0", "nc"), {"x": 1, "y": 2, "nc-base": 0})
         for spec in (" ", ",B", "A,", "A,,B", " =A", "red= ", "red=@1", "red=A@", "red=A@nan",
-                     "A@1e40", "red=A,red=B", "lora2=A,B", "nc=A", "nc-base=B", ",".join(["A"] * 16)):
+                     "A@1e40", "A@1e-48", "A@1e-1000", "red=A,red=B", "lora2=A,B", "nc=A", "nc-base=B",
+                     ",".join(["A"] * 16)):
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 slots(spec, "nc")
 

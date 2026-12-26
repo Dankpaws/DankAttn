@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,7 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   using namespace nemochonk::lora;
   // Real target sizes with rank-one vectors. Cover both PEFT suffixes and
   // bare, model.*, base_model.model.* and nested model prefixes.
+  std::ofstream(dir / "adapter_config.json") << R"({"r":1,"lora_alpha":2})";
   std::string hdr = "{";
   std::vector<float> data;
   auto add = [&](std::string key, uint32_t n, bool named, uint32_t k=3072) {
@@ -68,10 +70,13 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   add("b00.dense.in", 3072, false);
   add("b03.moe.shared_in", 3072, false);
   hdr += "}";
-  uint64_t len = hdr.size();
-  std::ofstream(dir / "adapter_model.safetensors", std::ios::binary)
-      .write(reinterpret_cast<const char*>(&len), 8).write(hdr.data(), hdr.size())
-      .write(reinterpret_cast<const char*>(data.data()), data.size()*4);
+  auto write = [&] {
+    uint64_t len = hdr.size();
+    std::ofstream(dir / "adapter_model.safetensors", std::ios::binary)
+        .write(reinterpret_cast<const char*>(&len), 8).write(hdr.data(), hdr.size())
+        .write(reinterpret_cast<const char*>(data.data()), data.size()*4);
+  };
+  write();
 
   struct Matrix { uint32_t n, k, experts = 1; };
   std::unordered_map<std::string, Matrix> weights{
@@ -127,6 +132,28 @@ static void test_runtime_targets(const std::filesystem::path& dir) {
   catch (const std::runtime_error& e) { assert(std::string(e.what()).find("idx.") != std::string::npos); }
   host.pairs["b07.unknown"] = host.pairs.at("b03.mqa.wk");
   reject();
+
+  auto reject_file = [&](const char* reason) {
+    write();
+    try { load_adapter(dir.string()); assert(false); }
+    catch (const std::runtime_error& e) { assert(std::string(e.what()).find(reason) != std::string::npos); }
+  };
+  // Valid pairs must not hide another malformed or ambiguous target.
+  const auto saved = hdr;
+  for (const auto& [index, value] : std::vector<std::pair<size_t, float>>{
+           {0, std::numeric_limits<float>::quiet_NaN()}, {3072, std::numeric_limits<float>::infinity()},
+           {3072, std::numeric_limits<float>::max()}}) {
+    data[index] = value;
+    reject_file("nonfinite");  // max() overflows only after scaling B by alpha / r.
+    data[index] = 0.25f;
+  }
+  hdr.replace(hdr.find(".default."), 9, ".other.");
+  reject_file("unsupported LoRA tensor");
+  hdr = saved;
+  hdr.pop_back();
+  add("model.b03.mqa.wq", 4096, true);
+  hdr += "}";
+  reject_file("duplicate LoRA tensor");
 }
 
 static void test_registration() {
@@ -137,10 +164,10 @@ static void test_registration() {
   assert(slots[1].alias == "lora2" && slots[1].path == "/b" && slots[1].scale == 0.25f);
   assert(slots[2].alias == "blue" && slots[2].path == "/c" && slots[2].scale == -0.5f);
   assert(parse_slots("", 1).empty());
-  auto disabled = parse_slots("off=/a@0,on=/b", 1);
+  auto disabled = parse_slots("off=/a@0.0e9,on=/b", 1);
   assert(disabled.size() == 2 && disabled[0].scale == 0 && disabled[1].scale == 1);
   for (const char* bad : {"x,", ",x", "x, ,y", "x,,y", "x= ", "=x", "x=@1", "x@", "x@nan",
-                          "x@1e500", "x@3suffix", "x@0x10", "red=x,red=y", "lora2=x,y",
+                          "x@1e500", "x@1e-48", "x@1e-1000", "x@3suffix", "x@0x10", "red=x,red=y", "lora2=x,y",
                           "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"}) {
     try { parse_slots(bad, 1); assert(false); }
     catch (const std::runtime_error&) {}
