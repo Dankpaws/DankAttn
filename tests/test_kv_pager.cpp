@@ -86,6 +86,44 @@ static void io_retry() {
   p.unpin_all();
 }
 
+static void overflow_reuse() {
+  constexpr size_t page = 16;
+  KvPager p;
+  Bytes arena(5 * page, 0xcc), data(page, 0x31), patch(1, 0x49);
+  assert(p.init(2, 4, 1, 3, 2, 1, arena.data()));
+  assert(p.write_block_bytes(0, 1, data.data(), page));
+  uint32_t ids[] = {0, 8}, slots[2];
+  p.begin_resolve();
+  assert(p.ensure(0, ids, 2, false, true, slots, run));
+  assert(slots[0] == 0 && slots[1] == 2);
+  assert(p.write_block_bytes(1, 1, patch.data(), 1));
+  assert(p.ensure(0, ids + 1, 1, false, true, slots, run) && slots[0] == 2);
+
+  // Overflow stays readable by its original users until the next resolve.
+  // New lookups after a partial write need the new prefix and original tail.
+  assert(p.write_block_bytes(0, 1, patch.data(), 1));
+  assert(p.ensure(0, ids + 1, 1, false, true, slots, run) && slots[0] == 3);
+  assert(arena[3 * page] == 0x49 && arena[3 * page + 1] == 0x31);
+  p.invalidate_block(1);
+  assert(p.ensure(0, ids + 1, 1, false, true, slots, run) && slots[0] == 4);
+  assert(std::all_of(arena.begin() + 4 * page, arena.end(), [](uint8_t v) { return v == 0; }));
+  assert(arena[2 * page] == 0x31 && arena[3 * page] == 0x49);
+  p.unpin_all();
+
+  // Promoting a read-only overflow page and writing it also retires the
+  // old lookup, even if the hot copy is evicted within this resolve.
+  p.begin_resolve();
+  assert(p.ensure(0, ids, 2, false, true, slots, run) && slots[1] == 2);
+  p.unpin_all();
+  assert(p.ensure(0, ids + 1, 1, true, false, slots, run) && slots[0] == 0);
+  arena[0] = 0xab;
+  p.unpin_all();
+  assert(p.ensure(0, ids, 1, true, false, slots, run) && slots[0] == 0);
+  assert(p.ensure(0, ids + 1, 1, false, true, slots, run) && slots[0] == 3);
+  assert(arena[3 * page] == 0xab && arena[2 * page] == 0);
+  p.unpin_all();
+}
+
 static void coalesced_reads() {
   constexpr uint32_t count = 512;
   KvPager p;
@@ -106,6 +144,7 @@ static void coalesced_reads() {
 int main() {
   partial_restore();
   io_retry();
+  overflow_reuse();
   coalesced_reads();
   puts("KV pager restore, retry and coalescing checks passed");
 }

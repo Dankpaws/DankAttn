@@ -113,7 +113,8 @@ class KvPager {
   std::vector<LayerState> layers_;
   mutable std::mutex mu_;
 
-  // per-resolve scratch (engine thread only)
+  // Per-resolve scratch. The engine owns the cursors. A prefix writer can
+  // retire a lookup under mu_ without recycling its in-flight arena slot.
   uint32_t ovf_used_ = 0;
   uint32_t ovf_epoch_ = 1;
   std::vector<uint32_t> ovf_stamp_;  // [num_cold] -> epoch it was placed in overflow (per layer: keyed by s, see ovf_layer_)
@@ -270,8 +271,8 @@ class KvPager {
   // so the overflow region can be reused.
   void begin_resolve() {
     ovf_used_ = 0;
-    ovf_layer_ = INVALID;
     if (++ovf_epoch_ == 0) {
+      std::lock_guard<std::mutex> g(mu_);
       std::fill(ovf_stamp_.begin(), ovf_stamp_.end(), 0u);
       ovf_epoch_ = 1;
     }
@@ -284,6 +285,7 @@ class KvPager {
     for (uint32_t sub = 0; sub < ppb_; sub++) {
       const uint32_t c = block * ppb_ + sub;
       if (c >= num_cold_) return;
+      ovf_stamp_[c] = 0;
       for (auto& ls : layers_) {
         const uint32_t h = ls.cold_to_hot[c];
         if (h != INVALID) {
@@ -333,7 +335,7 @@ class KvPager {
     if (allow_overflow && ovf_layer_ != s) {
       // overflow pages of another layer from this resolve window are still in flight only if the caller
       // broke the contract; keep them apart anyway by starting a fresh epoch for this layer's lookups
-      if (ovf_layer_ != INVALID && ++ovf_epoch_ == 0) {
+      if (ovf_used_ && ++ovf_epoch_ == 0) {
         std::fill(ovf_stamp_.begin(), ovf_stamp_.end(), 0u);
         ovf_epoch_ = 1;
       }
@@ -449,6 +451,7 @@ class KvPager {
         h = evict();
       }
       if (!ls.cold_on_disk[c]) std::memset(pool_ptr(s, h), 0, page_bytes_);
+      if (ovf_used_ && ovf_layer_ == s) ovf_stamp_[c] = 0;
       ls.cold_to_hot[c] = h;
       ls.hot_to_cold[h] = c;
       ls.hot_dirty[h] = mark_dirty;
@@ -540,6 +543,7 @@ class KvPager {
         w.iov.push_back({zeros.data(), zeros.size()});
       }
       if (!run_one(w)) return false;
+      if (ovf_layer_ == s) ovf_stamp_[c] = 0;
       ls.cold_on_disk[c] = 1;
       stats_.pwrite_pages++;
       stats_.pwrite_bytes += len + zeros.size();
