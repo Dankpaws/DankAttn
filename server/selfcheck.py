@@ -73,22 +73,52 @@ def main():
     except Exception as e:
         fail("import", e)
     try:
-        from engine_frontend import install_security_middleware, register_common_routes
-        import anthropic_compat, responses_compat, json_schema_dfa  # noqa: F401
+        from engine_frontend import install_security_middleware, json_body, register_common_routes
+        import anthropic_compat, responses_compat, json_schema_dfa, config, effective_config, config_import, cache_manage  # noqa: F401
     except Exception as e:
         fail("front-end modules", e)
     try:
         app = fastapi.FastAPI()
         install_security_middleware(app)
         register_common_routes(app, StubEngine(), "selfcheck", 4096, lambda: 1, lambda body: "", None)
+
+        @app.post("/_selfcheck_json")
+        async def _sc_json(request: fastapi.Request):
+            data = await json_body(request)
+            return {"ok": data.get("n") == 1}
     except Exception as e:
         fail("building the app", e)
-    for path in ("/health", "/v1/models"):
+    for path in ("/health", "/v1/models", "/v1/config"):
         status, detail = asyncio.run(get(app, path))
         if status != 200:
             print(f"selfcheck: FAILED: GET {path} -> HTTP {status}: {detail}", file=sys.stderr)
             print(f"selfcheck: installed: {versions()}", file=sys.stderr)
             sys.exit(1)
+    async def post_json():
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+                 "path": "/_selfcheck_json", "raw_path": b"/_selfcheck_json", "query_string": b"", "root_path": "",
+                 "headers": [(b"host", b"127.0.0.1:8344"), (b"content-type", b"application/json")],
+                 "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", 8344)}
+        sent = []
+        done = False
+
+        async def receive():
+            nonlocal done
+            if done:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            done = True
+            return {"type": "http.request", "body": b'{"n":1}', "more_body": False}
+
+        async def send(msg):
+            sent.append(msg)
+
+        await app(scope, receive, send)
+        return next((m["status"] for m in sent if m["type"] == "http.response.start"), 0)
+
+    post_status = asyncio.run(post_json())
+    if post_status != 200:
+        print(f"selfcheck: FAILED: POST /_selfcheck_json -> HTTP {post_status}", file=sys.stderr)
+        sys.exit(1)
     print(f"selfcheck: OK ({versions()})")
 
 

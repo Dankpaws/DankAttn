@@ -84,6 +84,7 @@ for t in tests/test_nc_concurrent_bench.py tests/test_stream_gaps.py tests/test_
          tests/test_grammar_cache.py \
          tests/test_streaming_tools_and_schema_qa.py \
          tests/test_metrics.py \
+         tests/test_config_overhaul.py \
          tests/test_router.py tests/test_http_security.py \
          tests/test_w4_sweep.py; do
   run_step "$t" "$PY" "$t"

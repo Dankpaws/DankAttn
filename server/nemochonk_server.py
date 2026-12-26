@@ -14,12 +14,15 @@ import uuid
 import uvicorn
 from fastapi import FastAPI, Request
 
+from config import resolve_config
+from effective_config import build_http_config_payload, format_startup_banner
 from engine_frontend import (
     BadRequest, ConstrainedDriver, EngineProc, PayloadTooLarge, Unavailable, add_security_args, bad_request,
     effective_tools, get_vocab_masker_async, install_security_middleware, json_body, parse_chat_params, payload_too_large,
     queue_callback, register_common_routes, run_chat_completion_n, unavailable,
 )
 from json_schema_dfa import JsonSchemaDFA
+from lora_config import lora_slots
 from nemochonk_pack import check_pack
 from nemochonk_chat import MIN_P, Reply, Tekken, TekkenStreamToolParser, encode_chat
 
@@ -121,49 +124,20 @@ def constrained_callback(driver, deliver):
     return track
 
 
-def _valid_lora_scale(text):
-    # Parse the same decimal syntax and FP32 range as the native loader.
-    match = re.fullmatch(r"([+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+))(?:[eE][+-]?[0-9]+)?", text)
-    if not match:
-        return False
-    try:
-        value, = struct.unpack("<f", struct.pack("<f", float(text)))
-    except OverflowError:
-        return False
-    # A literal zero disables a slot. Underflow is a configuration error.
-    return math.isfinite(value) and (value != 0 or not re.search("[1-9]", match[1]))
-
-
-def lora_slots(spec, model_id):
-    """Mirror the engine's positional slots. Never drop a bad entry and renumber the rest."""
-    if not spec:
-        return {}
-    slots = {}
-    base = f"{model_id}-base"
-    space = " \t\n\r\f\v"
-    for index, item in enumerate(spec.split(","), 1):
-        if index > 15:
-            raise ValueError("DANKATTN_NC_LORAS supports at most 15 adapters")
-        alias, eq, path = item.partition("=")
-        if not eq:
-            alias, path = f"lora{index}", item
-        alias, path = alias.strip(space), path.strip(space)
-        if "@" in path:
-            path, scale = path.rsplit("@", 1)
-            scale = scale.strip(space)
-            if not _valid_lora_scale(scale):
-                raise ValueError(f"invalid DANKATTN_NC_LORAS scale at slot {index}")
-        if not alias or not path.strip(space):
-            raise ValueError(f"empty DANKATTN_NC_LORAS alias or path at slot {index}")
-        if alias in slots or alias in (base, model_id):
-            raise ValueError(f"duplicate or reserved DANKATTN_NC_LORAS alias {alias!r}")
-        slots[alias] = index
-    slots[base] = 0
-    return slots
-
-
 def create_app(args):
     slots = lora_slots(os.environ.get("DANKATTN_NC_LORAS"), args.model_id)
+    resolved_cfg = resolve_config(
+        model="nemochonk",
+        cli={
+            "pack": args.pack,
+            "port": getattr(args, "port", 8345),
+            "cap": args.cap,
+            "idle_unload": args.idle_unload,
+            "no_spec": args.no_spec,
+            "model_id": args.model_id,
+        },
+        no_config=True,
+    )
 
     def resolve_model(body):
         name = body.get("model") or args.model_id
@@ -195,10 +169,17 @@ def create_app(args):
         lanes_cap = max(1, min(16, int(os.environ.get("DANKATTN_NC_LANES", "1"))))
     except ValueError:
         lanes_cap = 1
+    print(format_startup_banner(resolved_cfg, runtime_lanes=getattr(eng, "reported_lanes", None)),
+          file=sys.stderr, flush=True)
     register_common_routes(app, eng, args.model_id, args.cap, lambda: getattr(eng, "reported_lanes", lanes_cap), None, tok,
                            encode_fn=lambda body: encode(body)[0],
                            extra_model_fields={"capabilities": {"vision": vision, "max_group": 1}},
-                           extra_models=slots.keys(), resolve_model=resolve_model)
+                           extra_models=slots.keys(), resolve_model=resolve_model,
+                           config_fn=lambda: build_http_config_payload(
+                               resolved_cfg,
+                               runtime_state=eng.state["state"],
+                               runtime_lanes=getattr(eng, "reported_lanes", None),
+                           ))
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):

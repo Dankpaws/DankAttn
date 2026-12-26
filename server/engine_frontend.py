@@ -1771,7 +1771,8 @@ class Watch:
 
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
-                           extra_model_fields=None, encode_fn=None, extra_models=None, resolve_model=None):
+                           extra_model_fields=None, encode_fn=None, extra_models=None, resolve_model=None,
+                           config_fn=None):
     # Start indexing Tekken while the native engine loads. A racing request
     # joins the same build via get_vocab_masker's lock.
     if type(tok).__name__ == "Tekken":
@@ -1853,6 +1854,19 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
     @app.get("/v1/metrics")
     def metrics_json():
         return _metrics_snapshot()
+
+    @app.get("/v1/config")
+    def config_json():
+        if config_fn is not None:
+            return config_fn()
+        return {
+            "schema_version": 1,
+            "model": model_id,
+            "configured": {"cap": cap},
+            "runtime": {"state": eng.state["state"], "lanes": int(lanes_fn())},
+            "overrides": {"cli": [], "env": [], "internal_count": 0},
+            "warnings": [],
+        }
 
     @app.get("/metrics")
     def metrics_prom(request: Request):
