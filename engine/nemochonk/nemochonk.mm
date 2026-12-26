@@ -71,6 +71,7 @@ static std::optional<GdpWavePlan> gdp_wave_plan(const char* rows_env, const char
 #define DANKATTN_MTL4_IMPL
 #include "nemochonk.h"
 #include "checkpoint_pages.h"
+#include "checkpoint_store.h"
 #include "admission.h"
 #include "pack_format.h"
 #include "kernel_args.h"
@@ -173,6 +174,81 @@ struct Model::Impl {
     uint32_t gd_hits = 1; // saves and resumes since this slot was filled
   };
   std::vector<RadixCkpt> ckpts;
+  nemochonk::kvstore::CheckpointStore kv_store;
+  nemochonk::kvstore::KvBuffers kv_buffers_view() {
+    nemochonk::kvstore::KvBuffers b{};
+    b.has_mtp = m.has_mtp;
+    for (uint32_t l = 0; l < N_DSA && l < slot.trunk.size(); ++l) {
+      auto& tk = slot.trunk[l];
+      b.trunk[l] = {tk.k.contents, tk.v.contents, tk.sk.contents, tk.sv.contents, tk.index.contents, tk.scale.contents};
+    }
+    if (m.has_mtp) {
+      auto& dk = slot.draft;
+      b.draft = {dk.k.contents, dk.v.contents, nullptr, nullptr, dk.index.contents, dk.scale.contents};
+    }
+    return b;
+  }
+  RadixCkpt* restore_disk_ckpt(const nemochonk::kvstore::DiskCkptMeta& meta) {
+    if (!paged_mode || !kv_store.enabled) return nullptr;
+    const uint32_t n = uint32_t(meta.ids.size());
+    const uint32_t need_pages = (n + NC_PAGE_SIZE - 1u) / NC_PAGE_SIZE;
+    if (need_pages > avail_pages()) return nullptr;
+    // Find an unpinned RadixCkpt slot first (never evict active_refs).
+    RadixCkpt* dst = nullptr;
+    for (auto& c : ckpts) {
+      if (!ckpt_valid(c) && !c.active_refs) { dst = &c; break; }
+    }
+    if (!dst) {
+      for (auto& c : ckpts) {
+        if (c.active_refs) continue;
+        if (!dst || c.last_used < dst->last_used) dst = &c;
+      }
+    }
+    if (!dst) return nullptr;
+    std::vector<uint32_t> pids;
+    pids.reserve(need_pages);
+    auto rollback = [&]() {
+      for (uint32_t pid : pids) {
+        if (phys_pages[pid].pin > 0) phys_pages[pid].pin--;
+        phys_pages[pid].last_used = ++page_clock;
+      }
+    };
+    for (uint32_t i = 0; i < need_pages; ++i) {
+      uint32_t pid = alloc_page();
+      if (pid == UINT32_MAX) { rollback(); return nullptr; }
+      phys_pages[pid].pin++;
+      phys_pages[pid].last_used = ++page_clock;
+      pids.push_back(pid);
+    }
+    m.gpu.wait_copies();
+    std::vector<uint8_t> gdp_bytes;
+    if (!kv_store.load_checkpoint(meta, pids.data(), need_pages, kv_buffers_view(), gdp_bytes)) {
+      rollback();
+      return nullptr;
+    }
+    // Populate RadixCkpt and release temporary I/O pins (mount_checkpoint_pages will pin on mount).
+    dst->ckpt_id = ++next_ckpt_id;
+    dst->parent_ckpt_id = 0;
+    dst->pending = meta.pending ? meta.pending : 1u;
+    dst->mtp_pos = meta.mtp_pos;
+    dst->speculative = meta.speculative;
+    dst->has_logits = meta.has_logits;
+    dst->last_used = ++m.clock_tick;
+    dst->gd_base = gd_inflation;
+    dst->gd_hits = 1;
+    dst->shared_parent = false;
+    dst->pages = pids;
+    dst->page_gens.resize(need_pages);
+    for (uint32_t i = 0; i < need_pages; ++i) {
+      dst->page_gens[i] = phys_pages[pids[i]].gen;
+      if (phys_pages[pids[i]].pin > 0) phys_pages[pids[i]].pin--;
+      phys_pages[pids[i]].last_used = ++page_clock;
+    }
+    if (dst->data.size() < gdp_bytes.size()) dst->data.resize(gdp_bytes.size());
+    if (!gdp_bytes.empty()) std::memcpy(dst->data.data(), gdp_bytes.data(), gdp_bytes.size());
+    dst->ids = meta.ids;
+    return dst;
+  }
   const bool trace_cache = dankattn::env_i_alias("DANKATTN_NC_CACHE_STATS", nullptr, 0) == 1;
   struct CacheStats {
     uint64_t exact = 0, partial = 0, miss = 0, no_logits = 0, stale = 0,
@@ -2741,6 +2817,38 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
     std::vector<Buffer> dbufs(dsa_loc_sel.begin(), dsa_loc_sel.end());
     m.gpu.add_buffers(dbufs);
   }
+  if (paged_mode) {
+    if (const char* kv_dir = std::getenv("DANKATTN_NC_KV_DIR"); kv_dir && *kv_dir) {
+      uint64_t fp = 14695981039346656037ull;
+      {
+        std::ifstream mf(dir + "/manifest.json", std::ios::binary);
+        std::string ms((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        fp = nemochonk::kvstore::fnv1a_64(ms.data(), ms.size(), fp);
+      }
+      uint64_t cfg_sig[5] = {N_GDP, N_DSA, NC_PAGE_SIZE, uint64_t(TRUNK_FP8_KV), uint64_t(m.has_mtp)};
+      fp = nemochonk::kvstore::fnv1a_64(cfg_sig, sizeof(cfg_sig), fp);
+      if (lora_active() && !lora_decode_only) {
+        for (size_t s = 1; s < lora_slots.size(); ++s) {
+          fp = nemochonk::kvstore::fnv1a_64(lora_slots[s].path.data(), lora_slots[s].path.size(), fp);
+          fp = nemochonk::kvstore::fnv1a_64(&lora_slots[s].scale, sizeof(float), fp);
+        }
+      } else {
+        const char* tag = "base_pf";
+        fp = nemochonk::kvstore::fnv1a_64(tag, 7, fp);
+      }
+      const uint64_t quota_gib = dankattn::env_u_alias("DANKATTN_NC_KV_DISK_GIB", nullptr, 64);
+      const uint32_t min_toks = dankattn::env_u_alias("DANKATTN_NC_KV_MIN_TOKENS", nullptr, 1024);
+      const char* codec = std::getenv("DANKATTN_NC_KV_CODEC");
+      const bool use_lz4 = !(codec && std::string_view(codec) == "raw");
+      if (kv_store.init(kv_dir, fp, quota_gib, min_toks, use_lz4)) {
+        fprintf(stderr, "nemochonk kv_store: dir=%s ckpts=%zu pages=%zu disk=%.1f MiB quota=%llu GiB min_tok=%u lz4=%d\n",
+                kv_dir, kv_store.ckpts.size(), kv_store.page_sizes.size(), kv_store.total_bytes / 1048576.0,
+                (unsigned long long)quota_gib, min_toks, int(use_lz4));
+      } else {
+        fprintf(stderr, "nemochonk kv_store: failed to initialize %s\n", kv_dir);
+      }
+    }
+  }
   keeper.start({m.gpu.own_rs},1000);
 }
 Model::Model(const string& pack,uint32_t capacity,bool serving) : cap(capacity) {
@@ -2750,6 +2858,7 @@ Model::Model(const string& pack,uint32_t capacity,bool serving) : cap(capacity) 
 Model::~Model() {
   gpu.wait_copies();
   if (impl && impl->dsa_locality) impl->dsa_loc_stats.dump("final");
+  if (impl && impl->kv_store.enabled) impl->kv_store.report("final");
 }
 
 // Speculative verification rotates the GDP banks. Copy the active bank
@@ -2944,6 +3053,12 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
         c.gd_base = impl->gd_inflation;
         ++c.gd_hits;
         if (with_logits) impl->pin_lane_ckpt(impl->active_lane, c);
+        if (impl->kv_store.enabled) {
+          gpu.wait_copies();
+          impl->kv_store.save_checkpoint(c.ids.data(), c.ids.size(), c.pages.data(), uint32_t(c.pages.size()),
+                                         impl->kv_buffers_view(), c.data.data(), c.data.size(),
+                                         c.mtp_pos, c.pending, c.speculative, c.has_logits);
+        }
         return;
       }
       // Upgrading an assistant boundary needs a fresh logits snapshot.
@@ -3010,6 +3125,12 @@ void Model::save_prompt(Rows ids, uint32_t pending, bool speculative, bool with_
     L.base_ckpt_id = dst->ckpt_id;
     L.last_used = dst->last_used;
     if (with_logits) impl->pin_lane_ckpt(impl->active_lane, *dst);
+    if (impl->kv_store.enabled) {
+      gpu.wait_copies();
+      impl->kv_store.save_checkpoint(dst->ids.data(), dst->ids.size(), dst->pages.data(), uint32_t(dst->pages.size()),
+                                     impl->kv_buffers_view(), dst->data.data(), dst->data.size(),
+                                     dst->mtp_pos, dst->pending, dst->speculative, dst->has_logits);
+    }
     return;
   }
 #endif
@@ -3046,6 +3167,13 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     const auto previous = impl->lanes[impl->active_lane].pinned_ckpt_id;
     impl->release_lane_pages_impl(impl->active_lane);
     auto* best = impl->radix_match(ids, speculative);
+    if (impl->kv_store.enabled) {
+      const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp);
+      if (dbest && (!best || dbest->ids.size() > best->ids.size() ||
+                    (dbest->ids.size() == best->ids.size() && dbest->speculative && !best->speculative && speculative))) {
+        if (auto* restored = impl->restore_disk_ckpt(*dbest)) best = restored;
+      }
+    }
     // Count reasons only at actual mount attempts, never during scheduler probes.
     // A reason can accompany a partial hit if a longer boundary was unusable.
     if (impl->trace_cache && (!best || best->ids.size() < ids.size())) {
@@ -3279,7 +3407,12 @@ size_t Model::lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const
 size_t Model::radix_match_len(Rows ids, bool speculative) const {
   if (!impl->paged_mode || ids.empty()) return 0;
   const auto* best = impl->radix_match(ids, speculative);
-  return best ? best->ids.size() : 0;
+  size_t len = best ? best->ids.size() : 0;
+  if (impl->kv_store.enabled) {
+    if (const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp))
+      len = std::max(len, dbest->ids.size());
+  }
+  return len;
 }
 uint64_t Model::radix_revision() const {
   return impl->next_ckpt_id;

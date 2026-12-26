@@ -745,6 +745,72 @@ static int lane_spec_check(Model& m, uint32_t B, uint32_t ctx, uint32_t rounds) 
          ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }
+static int kv_check(const char* pack, uint32_t cap) {
+  const char* kv_dir = std::getenv("DANKATTN_NC_KV_DIR");
+  if (!kv_dir || !*kv_dir) mtl::die("kvcheck requires DANKATTN_NC_KV_DIR");
+  Tokens ids(4113);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = 1000u + uint32_t((i * 131u + 17u) % 40000u);
+  ids[0] = 1;
+  bool ok = true;
+  for (bool spec : {false, true}) {
+    std::vector<float> ref_logits(VOCAB);
+    Tokens ref_gen;
+    {
+      Model m(pack, cap);
+      if (m.lane_count() < 2) mtl::die("kvcheck requires paged mode (DANKATTN_NC_LANES>=2)");
+      m.set_active_lane(0);
+      m.reset();
+      // Pass empty prefix to Decoder so reference run genuinely prefills cold.
+      Decoder dec(m, spec, true, Rows{});
+      uint32_t row = dec.feed(ids);
+      m.save_prompt(ids, dec.pending, dec.speculate, true);
+      // Repeated save must hit dirty-tracked zero-wear skip.
+      m.save_prompt(ids, dec.pending, dec.speculate, true);
+      std::memcpy(ref_logits.data(), m.row(row), VOCAB * sizeof(float));
+      uint32_t cur = dec.winners[row];
+      for (int s = 0; s < 16; ++s) {
+        ref_gen.push_back(cur);
+        if (s + 1 < 16) {
+          m.step(Rows(&cur, 1), true, false);
+          cur = uint32_t(std::max_element(m.row(0), m.row(0) + VOCAB) - m.row(0));
+        }
+      }
+    }
+    // Full restart: fresh Model with empty RAM pool must restore from SSD bit-for-bit.
+    {
+      Model m(pack, cap);
+      m.set_active_lane(0);
+      m.reset();
+      const uint32_t pnd = m.resume_prompt(ids, spec);
+      const uint32_t reused_pos = m.pos;
+      if (!pnd || reused_pos != ids.size()) {
+        fprintf(stderr, "kvcheck spec=%d FAIL: expected pos=%zu got pos=%u pnd=%u\n",
+                int(spec), ids.size(), reused_pos, pnd);
+        ok = false;
+        continue;
+      }
+      auto winners = m.restored_greedy();
+      float max_abs = 0.0f;
+      const float* got = m.row(pnd - 1);
+      for (uint32_t v = 0; v < VOCAB; ++v)
+        max_abs = std::max(max_abs, std::fabs(got[v] - ref_logits[v]));
+      uint32_t cur = winners[pnd - 1];
+      Tokens got_gen;
+      for (int s = 0; s < 16; ++s) {
+        got_gen.push_back(cur);
+        if (s + 1 < 16) {
+          m.step(Rows(&cur, 1), true, false);
+          cur = uint32_t(std::max_element(m.row(0), m.row(0) + VOCAB) - m.row(0));
+        }
+      }
+      const bool match = (max_abs == 0.0f) && (got_gen == ref_gen);
+      printf("kvcheck spec=%d len=%zu reused=%u max_abs=%.3e gen_match=%d %s\n",
+             int(spec), ids.size(), reused_pos, max_abs, int(got_gen == ref_gen), match ? "PASS" : "FAIL");
+      if (!match) ok = false;
+    }
+  }
+  return ok ? 0 : 1;
+}
 } // namespace nemochonk
 
 int main(int argc, char** argv) {
@@ -772,6 +838,9 @@ int main(int argc, char** argv) {
     if (mode == "lanecheck") {
       Model m(argv[1], cap ? cap : 4096);
       return lane_check(m);
+    }
+    if (mode == "kvcheck") {
+      return kv_check(argv[1], cap ? cap : 8192);
     }
     if (mode == "lanebench") {
       uint32_t B = argc > 3 ? uint32_t(atoi(argv[3])) : 4;

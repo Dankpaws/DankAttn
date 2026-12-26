@@ -124,7 +124,7 @@ case "$target" in
     build_one "build/dankattn-hy4"      "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
     build_one "build/dankattn-inkling2" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $FRAMEWORKS -framework IOKit
     build_one "build/dankattn-ernie55"  "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
-    build_one "build/dankattn-nemochonk" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
+    build_one "build/dankattn-nemochonk" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS -lcompression
     build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
     ;;
   hy4)
@@ -137,7 +137,7 @@ case "$target" in
     build_one "${out:-build/dankattn-ernie55}" "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
     ;;
   nemochonk)
-    build_one "${out:-build/dankattn-nemochonk}" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS
+    build_one "${out:-build/dankattn-nemochonk}" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS -lcompression
     ;;
   qwen4|flash|opus)
     build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
