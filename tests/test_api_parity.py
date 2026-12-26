@@ -431,6 +431,12 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
             await self._wire_body(deep[:10000], deep[10000:], return_raw=True, max_bytes=len(deep) - 1)
 
     async def test_wire_json_width_and_quoted_brackets(self):
+        code = "if (a > b) { x[b]++; }\n" * 4500
+        for suffix in ("", "\\", '"'):
+            text = code + suffix
+            self.assertEqual(await self._wire_body(json.dumps({"prompt": text}).encode()), {"prompt": text})
+            hidden = '{"prompt":' + json.dumps(text) + ',"unused":' + "[" * 256 + "]" * 256 + "}"
+            self.assertIsNone(await self._wire_body(hidden.encode()))
         text = ('π[{\\"' * 400) + "\\\\"
         body = {"prompt": text, text: [{str(i): []} for i in range(1000)]}
         for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32-be"):

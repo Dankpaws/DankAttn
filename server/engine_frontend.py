@@ -1698,6 +1698,23 @@ def _many_openers(text):
 
 
 def _too_deep(data):
+    # A large code or data sample can contain thousands of brackets in one
+    # string. Bound the work here, then fall back on any ambiguous escape.
+    # If the remaining bytes cannot hold 257 pairs, no marker copy is needed.
+    remaining = 2 * _MAX_JSON_DEPTH
+    pos = 0
+    for _ in range(32):
+        start = data.find(b'"', pos, pos + remaining + 1)
+        if start < 0:
+            break
+        end = data.find(b'"', start + 1)
+        if end < 0 or data[end - 1] == ord("\\"):
+            break
+        remaining -= start - pos
+        pos = end + 1
+        if len(data) - pos <= remaining:
+            return False
+
     # Count containers before decoding, including values hidden by a later
     # duplicate key. Remove escaped backslashes in pairs before escaped quotes.
     if b'\\' in data and b'\\"' in data:
