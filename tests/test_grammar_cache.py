@@ -357,6 +357,47 @@ class TestGrammarCache(unittest.TestCase):
                 masker = Q4Masker(_ByteTok([b'"', b"\xc3", *tails]))
                 self.assertEqual(masker.allowed_ids(dfa), [expected])
 
+    def test_property_probes_preserve_key_constraints(self):
+        schema = {"type": "object", "maxProperties": 2, "additionalProperties": False,
+                  "patternProperties": {"^x": {"type": "integer"}, "^xx": False},
+                  "properties": {"é": True, "a": False}}
+        for cache in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=cache):
+                dfa = JsonSchemaDFA(schema)
+                self.assertTrue(dfa.feed('{"x":0,"'))
+                original = dfa.cache_key()
+                for piece in ('', 'x', 'x"', 'xx"', 'x2":false', 'x2":1,', 'a"', r'\u0078"',
+                              'é":true}', '\ud800', '\0', r'x\ud83d\ude80":2}', b'\xc3', b'\xff'):
+                    self.assertEqual(dfa.accepts_token(piece), dfa.clone().feed(piece), repr(piece))
+                self.assertEqual(dfa.cache_key(), original)
+                self.assertFalse(dfa.accepts_token('x"'))
+                self.assertFalse(dfa.accepts_token('xx"'))
+                self.assertFalse(dfa.accepts_token('x2":1,'))
+                self.assertTrue(dfa.feed(r'x\ud83d') and dfa.feed(r'\ude80":2}') and dfa.is_complete())
+                self.assertTrue(JsonSchemaDFA({"maxProperties": 0}).feed("{}"))
+                self.assertFalse(JsonSchemaDFA({"maxProperties": 0}).feed('{"'))
+
+    def test_property_fragments_respect_resolved_rules_and_dead_states(self):
+        tok = _ByteTok([b'"', b'\xc3', b'\xa9', b'\xf0', b'a'])
+        for cache in ("0", "1"):
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE=cache):
+                for extra in ({"$defs": {"no": False}, "additionalProperties": {"$ref": "#/$defs/no"}},
+                              {"additionalProperties": False, "patternProperties": {"^x": False}}):
+                    dfa = JsonSchemaDFA(dict(extra, properties={"é": True, "a": False}))
+                    self.assertTrue(dfa.feed('{"'))
+                    for masker in (Q4Masker(tok), VocabMasker(tok)):
+                        self.assertEqual(masker.allowed_ids(dfa), [1])
+                        split = dfa.clone()
+                        self.assertTrue(split.feed(b'\xc3'))
+                        self.assertEqual(masker.allowed_ids(split), [2])
+                        self.assertTrue(split.feed(b'\xa9":1}') and split.is_complete())
+                        self.assertFalse(dfa.accepts_token(b'\xf0'))
+                        dead = dfa.clone()
+                        self.assertFalse(dead.feed("a"))
+                        self.assertFalse(dead.feed(b'\xc3'))
+                        self.assertTrue(dead.dead)
+                        self.assertEqual(masker.allowed_ids(dead), [])
+
     def test_qwen_enum_split_across_byte_tokens(self):
         tok = _ByteTok([bytes([i]) for i in range(256)] + [CALL_OPEN.encode(), CALL_CLOSE.encode()])
         masker = Q4Masker(tok)

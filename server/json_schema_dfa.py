@@ -228,7 +228,9 @@ def _mask_ids(masker, dfa, eos_ids, cache):
     prof = getattr(dfa, "_profile", None)
     started = perf_counter_ns() if prof else 0
     grammar_id = getattr(dfa, "_grammar_id", None)
-    if grammar_id is None:
+    if getattr(dfa, "dead", False):
+        out, hit = MaskIds(masker.size), False
+    elif grammar_id is None:
         out, hit = masker._allowed_ids(dfa, eos_ids, cache)
     else:
         if masker._tables is None:  # opt-in after masker construction
@@ -646,6 +648,13 @@ def _value_type(value):
 class _Expansion:
     """Compile a bounded graph once. Clones only read it during token probes."""
 
+    # Keep ownership explicit. Materializing __dict__ to copy a cursor
+    # slows subsequent attribute reads in the token probe loop on CPython.
+    _SHARED = ("frozen", "resolver", "root", "lazy_intersections", "root_validator", "impossible", "empty")
+    _MAPS = ("nodes", "allowed", "targets", "scoped", "scopes", "node_bases",
+             "number_validators", "keys", "sources", "property_rules", "combinations", "members")
+    __slots__ = _SHARED + _MAPS + ("budget", "active", "intersection_lock")
+
     def __init__(self, root, *, frozen: bool = False):
         self.frozen = frozen
         self.resolver = Registry().resolver_with_root(DRAFT202012.create_resource(root))
@@ -682,9 +691,9 @@ class _Expansion:
         if not self.lazy_intersections:
             return self
         graph = _Expansion.__new__(_Expansion)
-        graph.__dict__.update(self.__dict__)
-        for name in ("nodes", "allowed", "targets", "scoped", "scopes", "node_bases",
-                     "number_validators", "keys", "sources", "property_rules", "combinations", "members"):
+        for name in self._SHARED:
+            setattr(graph, name, getattr(self, name))
+        for name in self._MAPS:
             setattr(graph, name, getattr(self, name).copy())
         graph.budget = _Budget()
         graph.budget.remaining = self.budget.remaining
@@ -1018,6 +1027,7 @@ class _Frame:
     cur_key: str = ""
     seen_keys: frozenset[str] = frozenset()
     index: int = 0
+    open_keys: bool | None = None
 
 
 def _fingerprint(schema: dict) -> bytes:
@@ -1129,9 +1139,7 @@ class JsonSchemaDFA:
         if self.str_is_key:
             top = self.stack[-1]
             sch = top.schema
-            if (not self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True)))
-                    and not any(self._allowed_types(self._graph.resolve(v))
-                                for v in sch.get("patternProperties", {}).values())):
+            if not top.open_keys:
                 n = len(self.str_buf)
                 return {'"', '\\'} | {k[n] for k in sch.get("properties") or ()
                                       if k not in top.seen_keys and len(k) > n and k.startswith(self.str_buf)}
@@ -1165,14 +1173,20 @@ class JsonSchemaDFA:
             self._graph.schema_key(node)
             return node
 
-    def _allowed_key_prefix(self, sch, seen, prefix, closed):
+    def _open_keys(self, sch):
+        """Whether to defer the name check until the closing quote."""
+        if sch.get("maxProperties") == 0:
+            return False
+        return bool(self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True)))) or any(
+            self._allowed_types(self._graph.resolve(v)) for v in sch.get("patternProperties", {}).values())
+
+    def _allowed_key_prefix(self, top, prefix, closed):
+        sch, seen = top.schema, top.seen_keys
         if len(seen) >= sch.get("maxProperties", float("inf")):
             return False
         if closed:
             return prefix not in seen and bool(self._allowed_types(self._property(sch, prefix)))
-        if self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True))):
-            return True
-        if any(self._allowed_types(self._graph.resolve(v)) for v in sch.get("patternProperties", {}).values()):
+        if top.open_keys:
             return True
         if prefix and 0xD800 <= ord(prefix[-1]) <= 0xDBFF:
             return True
@@ -1207,7 +1221,9 @@ class JsonSchemaDFA:
             self.dead = not self._valid_string(False)
             return not self.dead
         top = self.stack[-1]
-        if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=False):
+        # The opening quote already checked maxProperties. Neither the
+        # object schema nor the seen names can change before the key closes.
+        if not top.open_keys and not self._allowed_key_prefix(top, self.str_buf, closed=False):
             self.dead = True
         return not self.dead
 
@@ -1225,7 +1241,7 @@ class JsonSchemaDFA:
             if ch == '"':
                 if self.str_is_key:
                     top = self.stack[-1]
-                    if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=True):
+                    if not self._allowed_key_prefix(top, self.str_buf, closed=True):
                         self.dead = True
                         return False
                     self.stack[-1] = replace(top, cur_key=self.str_buf,
@@ -1313,7 +1329,11 @@ class JsonSchemaDFA:
                     self._finish_value()
                     return True
                 if top.expect in ("key_or_end", "key") and ch == '"':
-                    if not self._allowed_key_prefix(top.schema, top.seen_keys, "", False):
+                    # Empty objects need no key rules. Resolving an intersection
+                    # can spend part of this choice's schema expansion budget.
+                    if top.open_keys is None:
+                        top = self.stack[-1] = replace(top, open_keys=self._open_keys(top.schema))
+                    if not self._allowed_key_prefix(top, "", False):
                         self.dead = True
                         return False
                     self.mode = "string"
@@ -1326,7 +1346,7 @@ class JsonSchemaDFA:
                     self.mode = "value"
                     return True
                 if top.expect == "comma_or_end" and ch == ",":
-                    if not self._allowed_key_prefix(top.schema, top.seen_keys, "", False):
+                    if not self._allowed_key_prefix(top, "", False):
                         self.dead = True
                         return False
                     self.stack[-1] = replace(top, expect="key")
@@ -1405,6 +1425,8 @@ class JsonSchemaDFA:
         return False
 
     def feed(self, text: str | bytes) -> bool:
+        if self.dead:
+            return False
         tail = b""
         if self.pending or isinstance(text, bytes):
             raw = text if isinstance(text, bytes) else text.encode("utf8", "surrogatepass")
@@ -1419,8 +1441,13 @@ class JsonSchemaDFA:
             if not self.feed_char(ch):
                 return False
         if tail:
-            self.pending = tail
-            self.dead = not self._pending_allowed()
+            return self._feed_tail(tail)
+        return not self.dead
+
+    def _feed_tail(self, tail):
+        """Save the incomplete code point left by strict UTF-8 decoding."""
+        self.pending = tail
+        self.dead = not self._pending_allowed()
         return not self.dead
 
     def _pending_allowed(self):
@@ -1428,7 +1455,7 @@ class JsonSchemaDFA:
             return False
         if self.str_is_key:
             top = self.stack[-1]
-            if top.schema.get("additionalProperties") is not False or top.schema.get("patternProperties"):
+            if top.open_keys:
                 return True
             candidates = (k for k in top.schema.get("properties", {})
                           if k not in top.seen_keys and self._allowed_types(self._property(top.schema, k)))
@@ -1472,9 +1499,13 @@ class JsonSchemaDFA:
         return (not self.stack and self.mode in _NUMBER_END
                 and self._number_can_end())
 
-    def accepts_token(self, tok_str: str) -> bool:
-        c = self.clone()
-        return c.feed(tok_str)
+    def accepts_token(self, tok_str: str | bytes) -> bool:
+        # A probe does not have to retain the name. Only a boundary token
+        # can finish an open key or require escape or UTF-8 handling.
+        if (self.mode == "string" and self.str_is_key and self.stack[-1].open_keys
+                and not self.pending and isinstance(tok_str, str) and not _JSON_BOUNDARY.search(tok_str)):
+            return not self.dead
+        return self.clone().feed(tok_str)
 
     def _next_forced_chunk(self) -> str:
         """Return the next uniquely-determined JSON syntax/key/const chunk, or '' if branching."""
