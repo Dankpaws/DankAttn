@@ -431,8 +431,7 @@ def _multiple_of(validator, divisor, instance, schema):
 def _compile_pattern(pattern):
     if len(pattern) > 2048 or any(int(n) > 10000 for n in re.findall(r"(?<=[{,])([0-9]+)", pattern)):
         raise ValueError("schema pattern too complex")
-    # A literal or anchored literal needs no regex engine or timeout. Simple
-    # key probes otherwise incur a GIL handoff on every candidate token.
+    # A literal or anchored literal needs no regex engine or timeout.
     if re.fullmatch(r"\^?[a-zA-Z0-9_ -]+", pattern):
         return None
     try:
@@ -446,7 +445,10 @@ def _matches(pattern, text):
     if compiled is None:
         return text.startswith(pattern[1:]) if pattern[0] == "^" else pattern in text
     try:
-        return compiled.search(text, timeout=0.01) is not None
+        # The regex timeout can include time spent waiting to reacquire
+        # the GIL. Keep it for this bounded search so other validators
+        # cannot exhaust a short match's budget during the handoff.
+        return compiled.search(text, concurrent=False, timeout=0.01) is not None
     except TimeoutError as exc:
         raise ValueError("schema pattern timed out") from exc
 

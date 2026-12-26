@@ -297,6 +297,30 @@ class TestGrammarCache(unittest.TestCase):
             self.assertEqual(js._check_fingerprint(schema),
                              js._check_fingerprint(dict(reversed(schema.items()))))
 
+    def test_pattern_deadline_does_not_charge_python_thread_handoffs(self):
+        import json_schema_dfa as js
+
+        pattern = r"^value[0-9]+$"
+        real = js._compile_pattern(pattern)
+        with mock.patch.object(js, "_compile_pattern") as make:
+            search = make.return_value.search
+            search.side_effect = real.search
+            self.assertTrue(js._matches(pattern, "value12"))
+            self.assertFalse(js._matches(pattern, "valuex"))
+            search.assert_called_with("valuex", concurrent=False, timeout=0.01)
+            search.side_effect = TimeoutError()
+            with self.assertRaisesRegex(ValueError, "schema pattern timed out"):
+                js._matches(pattern, "value12")
+
+        start = threading.Barrier(6)
+        def check(offset):
+            start.wait(timeout=10)
+            for i in range(500):
+                self.assertTrue(js._matches(pattern, f"value{offset + i}"))
+                self.assertFalse(js._matches(pattern, f"value{offset + i}x"))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(check, range(6)))
+
     def test_pattern_intersections_have_per_choice_budgets(self):
         letters = "abcdefghij"
         schema = {"type": "object", "additionalProperties": False,
