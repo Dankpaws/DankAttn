@@ -146,7 +146,20 @@ TOOLS = [
 ]
 
 
+class _ByteTok(_ToyTok):
+    def decode(self, ids, skip_special_tokens=False):
+        return b"".join(self._pieces[i] for i in ids).decode("utf-8", "replace")
+
+
 class TestGrammarCache(unittest.TestCase):
+    def test_fragment_mapping_is_part_of_tokenizer_identity(self):
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"):
+            dfa = JsonSchemaDFA({"const": "é"})
+            self.assertTrue(dfa.feed(b'"\xc3'))
+            for tails, expected in (([b"\xa9", b"\xa8"], 2), ([b"\xa8", b"\xa9"], 3)):
+                masker = Q4Masker(_ByteTok([b'"', b"\xc3", *tails]))
+                self.assertEqual(masker.allowed_ids(dfa), [expected])
+
     def test_default_on_and_opt_out(self):
         tok = _toy_tok()
         with mock.patch.dict(os.environ, {}, clear=False):

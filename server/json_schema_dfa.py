@@ -207,6 +207,12 @@ def _token_tables(masker, kind, items, *boundaries, order=None):
     decoded = json.dumps(masker.id_to_str, separators=(",", ":"), ensure_ascii=False)
     digest = hashlib.sha256(decoded.encode("utf-8", "surrogatepass"))
     digest.update(array("I", order if order is not None else (tid for tid, _ in items())))
+    # Distinct partial UTF-8 tokens can have the same decoded replacement
+    # character. Hash their actual bytes once when building the vocabulary.
+    for tid, raw in masker.fragments.items():
+        digest.update(struct.pack("<II", tid, len(raw)))
+        digest.update(raw)
+    digest.update(struct.pack("<I", len(masker.fragments)))
     key = (kind, digest.digest())
     tables = _TOKEN_CLASSES.get(key)
     if tables is None:
