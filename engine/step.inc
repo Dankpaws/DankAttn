@@ -3954,6 +3954,20 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     }
     const bool probed = xh && xh->constrained && !forced_round && !c.empty();
     if (probed) xh->probe(c);  // the front end computes the drafts' masks while the GPU verifies
+    std::vector<std::vector<uint32_t>> pm;
+    bool pm_ready = false;
+    bool xh_unrestricted = false;
+    if (xh && xh->fuse_unrestricted && !forced_round && xmask.empty()) {
+      if (probed) {
+        if (!xh->probe_masks(pm)) { stopped = true; break; }
+        pm_ready = true;
+        xh_unrestricted = pm.size() == c.size();
+        for (size_t r = 0; xh_unrestricted && r < pm.size(); r++)
+          if (!pm[r].empty()) xh_unrestricted = false;
+      } else {
+        xh_unrestricted = true;
+      }
+    }
     const uint32_t E = uint32_t(c.size()), MV = E + 1;
     std::vector<uint32_t> v{x};
     v.insert(v.end(), c.begin(), c.end());
@@ -4006,7 +4020,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     static const float TOL_ENV = getenv("DANKATTN_TOL") ? float(atof(getenv("DANKATTN_TOL"))) : 0.0f;
     const float TOL = (tol_off || xh) ? 0.0f : TOL_ENV;
     static const uint32_t dprof_n_chk = getenv("DANKATTN_DPROF") ? uint32_t(atoi(getenv("DANKATTN_DPROF"))) : 0;
-    const bool fuse_round = SINGLE_SYNC && has_df2 && df2_has_sel && !xh && TOL == 0.0f && !dlog && !dconf &&
+    const bool fuse_round = SINGLE_SYNC && has_df2 && df2_has_sel && (!xh || xh_unrestricted) && TOL == 0.0f && !dlog && !dconf &&
                             !dprof_n_chk && !forced_round && mtl4 && mtl4->enabled && (max_new - n > 1u) &&
                             stop_ids.size() <= 8;
     if (sched) width.observe(Keff);
@@ -4084,6 +4098,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       pending = false;
       a_prev = a;
       x = nt;
+      if (xh && probed && a) xh->accept(a);
       bool go = true;
       for (uint32_t k = 0; k < a && go; k++) go = cb(c[k]) && ++n < max_new;
       if (go) go = cb(nt) && ++n < max_new;
@@ -4166,8 +4181,7 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     uint32_t a = 0;
     bool nt_forced = false;  // exact: nt is a forced token already emitted
     if (xh) {
-      std::vector<std::vector<uint32_t>> pm;
-      if ((probed && !xh->probe_masks(pm)) || xh->cancelled()) { pending = true; a_prev = 0; stopped = true; break; }
+      if ((probed && !pm_ready && !xh->probe_masks(pm)) || xh->cancelled()) { pending = true; a_prev = 0; stopped = true; break; }
       const uint32_t p0 = pos;
       const size_t row_b = size_t(vocab) * 4;
       if (forced_round) {
