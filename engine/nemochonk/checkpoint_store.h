@@ -95,12 +95,16 @@ inline Hash128 hash128_step(uint64_t pack_fp, Hash128 prev, const void* data, si
   return {a, b};
 }
 
+// AR and draft-bearing pages can have the same target K/V but different
+// draft K/V. Draft row i consumes token i+1, including at a page boundary.
 inline std::vector<Hash128> chain_page_hashes(uint64_t pack_fp, const uint32_t* ids, uint32_t n_full_pages,
-                                             uint32_t adapter = 0) {
+                                             uint32_t adapter, bool has_mtp, bool speculative) {
   std::vector<Hash128> out(n_full_pages);
-  Hash128 cur{FORMAT_VER, adapter};
+  const bool shifted = has_mtp && speculative;
+  Hash128 cur{FORMAT_VER, adapter | (uint64_t(has_mtp) << 32) | (uint64_t(shifted) << 33)};
   for (uint32_t p = 0; p < n_full_pages; ++p) {
-    cur = hash128_step(pack_fp, cur, ids + size_t(p) * PAGE_TOKENS, PAGE_TOKENS * sizeof(uint32_t), 0x50414745ull);
+    cur = hash128_step(pack_fp, cur, ids + size_t(p) * PAGE_TOKENS,
+                       (PAGE_TOKENS + uint32_t(shifted)) * sizeof(uint32_t), 0x50414745ull);
     out[p] = cur;
   }
   return out;
@@ -108,9 +112,9 @@ inline std::vector<Hash128> chain_page_hashes(uint64_t pack_fp, const uint32_t* 
 
 inline Hash128 checkpoint_hash(uint64_t pack_fp, const uint32_t* ids, size_t n_tokens,
                                uint32_t mtp_pos, uint32_t pending, bool speculative, bool has_logits,
-                               uint32_t adapter = 0) {
+                               uint32_t adapter, bool has_mtp) {
   uint64_t meta[4] = {uint64_t(n_tokens), uint64_t(mtp_pos), uint64_t(pending),
-                      (uint64_t(speculative) << 1) | uint64_t(has_logits)};
+                      (uint64_t(has_mtp) << 2) | (uint64_t(speculative) << 1) | uint64_t(has_logits)};
   Hash128 h = hash128_step(pack_fp, {FORMAT_VER, adapter}, meta, sizeof(meta), 0x434B5054ull);
   return hash128_step(pack_fp, h, ids, n_tokens * sizeof(uint32_t), 0x544F4B53ull);
 }
@@ -524,10 +528,13 @@ public:
                        uint32_t mtp_pos, uint32_t pending,
                        bool speculative, bool has_logits,
                        bool force = false, uint32_t adapter = 0) {
-    if (!enabled || !n_tokens || (!force && n_tokens < min_tokens)) return false;
+    if (!enabled || !n_tokens || (!force && n_tokens < min_tokens) || n_tokens > (1u << 20) ||
+        n_pages < (n_tokens + PAGE_TOKENS - 1) / PAGE_TOKENS || pending > n_tokens ||
+        (speculative && kv.has_mtp && (!pending || mtp_pos != n_tokens - pending))) return false;
     const auto t0 = std::chrono::steady_clock::now();
 
-    const Hash128 cid = checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending, speculative, has_logits, adapter);
+    const Hash128 cid = checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending, speculative, has_logits,
+                                       adapter, kv.has_mtp);
     // Dirty-tracked zero-wear skip: already durable on disk!
     for (auto& c : ckpts) {
       if (c.id == cid && std::filesystem::exists(c.path)) {
@@ -545,7 +552,7 @@ public:
     if (n_imm_pages > n_pages) return false;
     const uint32_t n_tail_pages = n_pages - n_imm_pages;
 
-    auto page_hashes = chain_page_hashes(pack_fp, ids, n_imm_pages, adapter);
+    auto page_hashes = chain_page_hashes(pack_fp, ids, n_imm_pages, adapter, kv.has_mtp, speculative);
 
     // 1. Persist any missing immutable 256-token pages (deduped across all branches/sessions).
     std::vector<uint8_t> raw_page, comp_page;

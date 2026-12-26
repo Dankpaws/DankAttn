@@ -3195,7 +3195,10 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
       const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp);
       if (dbest && (!best || dbest->ids.size() > best->ids.size() ||
                     (dbest->ids.size() == best->ids.size() && dbest->speculative && !best->speculative && speculative))) {
+        // A restore can recycle unpinned pages before an I/O error. Dropping
+        // its pins cannot undo those writes or restore the old generations.
         if (auto* restored = impl->restore_disk_ckpt(*dbest)) best = restored;
+        else if (best && !impl->ckpt_valid(*best)) best = impl->radix_match(ids, speculative);
       }
     }
     // Count reasons only at actual mount attempts, never during scheduler probes.

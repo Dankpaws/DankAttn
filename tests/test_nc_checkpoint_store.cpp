@@ -100,9 +100,9 @@ int main() {
   assert(st.stats.clean_skips == 1);
   assert(st.stats.bytes_written == wr_before);
 
-  // 3. Branch deduplication: child shares first 512 tokens, diverges at token 512.
+  // 3. Branch deduplication: child shares 512 tokens and their draft successors.
   auto ids2 = ids;
-  ids2[512] = 99999;
+  ids2[513] = 99999;
   assert(st.save_checkpoint(ids2.data(), ids2.size(), src_pids, 3, src.view(), gdp.data(), gdp.size(),
                             526, 3, true, true));
   assert(st.stats.saves == 2);
@@ -160,6 +160,35 @@ int main() {
     assert(reopened.load_checkpoint(*base, dst_pids, 3, dst.view(), gdp_out));
     assert(dst.tk[0][dst_pids[0] * PAGE_TOKENS * TRUNK_K_STRIDE] == original);
     src.tk[0][0] = original;
+  }
+
+  // A draft consumes the next token. Changing ID 512 changes row 511,
+  // so only the first of two complete pages remains shareable.
+  {
+    CheckpointStore mixed;
+    assert(mixed.init((dir / "mixed").string(), 23, 1, 1, false));
+    auto save = [&](const auto& tokens, bool spec) {
+      return mixed.save_checkpoint(tokens.data(), tokens.size(), src_pids, 3, src.view(), gdp.data(), gdp.size(),
+                                   spec ? 526 : 0, spec ? 3 : 1, spec, true);
+    };
+    assert(save(ids, false));
+    const size_t row = 511 * DRAFT_K_STRIDE;
+    src.dk[row] = 42;
+    assert(save(ids, true));
+    assert(mixed.stats.pages_written == 4 && mixed.stats.pages_deduped == 0);
+    auto fork = ids;
+    fork[512]++;
+    src.dk[row] = 99;
+    assert(save(fork, true));
+    assert(mixed.stats.pages_written == 5 && mixed.stats.pages_deduped == 1);
+    CheckpointStore reload;
+    assert(reload.init((dir / "mixed").string(), 23, 1, 1, false));
+    for (const auto* tokens : {&ids, &fork}) {
+      auto hit = reload.match(tokens->data(), tokens->size(), true, true);
+      assert(hit && hit->speculative && reload.load_checkpoint(*hit, dst_pids, 3, dst.view(), gdp_out));
+      const size_t target = (dst_pids[1] * PAGE_TOKENS + 255) * DRAFT_K_STRIDE;
+      assert(dst.dk[target] == (tokens == &ids ? 42 : 99));
+    }
   }
 
   // 6. Corruption detection: flip 1 byte in a page file and verify load_checkpoint rejects it.
