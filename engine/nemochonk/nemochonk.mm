@@ -836,7 +836,7 @@ struct Model::Impl {
   }
   void mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
           Buffer input, Buffer y, bool packed=false, bool down=false, Order order=Joined, bool dense_epi=false,
-          Raw prepared={}, Buffer lora_x=nil);
+          Raw prepared={}, Buffer lora_x=nil, bool relu2_x=false);
   void dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order=Joined);
   std::pair<Buffer,Buffer> moe(const string& p, Buffer shortcut, Buffer x, Buffer packed, Buffer mx=nil);
   void gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffer y, uint32_t cache, bool pf,
@@ -919,7 +919,7 @@ static constexpr uint32_t expert_chunks(uint32_t rows) {
 
 void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                      Buffer input, Buffer y, bool packed, bool down, Order order, bool dense_epi, Raw prepared,
-                     Buffer lora_x) {
+                     Buffer lora_x, bool relu2_x) {
   const bool grouped = bits == 41;
   Buffer raw_lora_x = lora_x ? lora_x : ((!packed && bits != 80 && !grouped) ? input : nil);
   // A sibling cannot implicitly pack into shared frag scratch. Only
@@ -1015,6 +1015,12 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   }
   if (bits != 16 && w.aux.bytes != elems/32) mtl::die("missing exact MX scales");
   Buffer x = packed ? input : frag(input,k,bits!=16,down ? TOP_K : 1);
+  // MXFP8 projections use the packed operand for the base product. The
+  // adapter consumes its original FP32 rows, including the large MMP path.
+  auto add_projection = [&] {
+    if (bits == 80 && !dense_epi && lora_active())
+      apply_lora(name, n, k, raw_lora_x, y, false, Joined, relu2_x);
+  };
   if (M > MAXM && w.pf_codes) {
     Raw xs = prepared.b ? prepared : quant_mx_pf(x,k);
     if (pprof_detail && rec.prof) {
@@ -1026,7 +1032,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
     run(dense_epi ? nc_pf_i8_relu : nc_pf_i8_float,grid(n/32,(M+127)/128),256,
         {xs.b,w.pf_codes,w.pf_scales,y,xs},NcBf16Args{n,k,M,uint32_t(!dense_epi)},5,
         prepared.b ? order : Joined);
-    if (lora_active() && !dense_epi) apply_lora(name, n, k, raw_lora_x, y, false, prepared.b ? order : Joined);
+    add_projection();
     return;
   }
   if (bits == 80 && M <= MAXM) {
@@ -1038,7 +1044,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
                           tile == 5 ? nc_mxfp8_mm_five : nc_mxfp8_mm;
       run(kernel,grid(n/16, use_rows8 ? rows8_tiles : (M+tile-1)/tile),128,{x,w.data,w.aux,y},NcMxArgs{n,k,M},4,order);
     }
-    if (lora_active()) apply_lora(name, n, k, raw_lora_x, y, false, order);
+    add_projection();
     return;
   }
   if (grouped && M == 1) {
@@ -1131,6 +1137,7 @@ void Model::Impl::mm(const string& name, uint32_t bits, uint32_t n, uint32_t k,
   };
   dispatch();
   if (a.ksplit > 1) { a.red=2; dispatch(); }
+  add_projection();
 }
 
 void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer mx, Order order) {
@@ -1145,11 +1152,10 @@ void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer 
     }
   }
   // Fused W1 writes BF16 fragments into dense, leaving its input scratch intact.
-  const bool fused = M > MAXM && fuse_dense && !lora_has_weight(p+"w1") && !lora_has_weight(p+"w2");
+  const bool fused = M > MAXM && fuse_dense &&
+      (!lora_enabled_here() || (!lora_has_weight(p+"w1") && !lora_has_weight(p+"w2")));
   mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil,false,w1_order,fused,{},x);
-  mm(p+"w2",80,D,h,fused ? a : relu_frag(a,h,false),y,true);
-  if (lora_enabled_here() && lora_has_weight(p+"w2"))
-    apply_lora(p+"w2", D, h, a, y, false, Joined, true);
+  mm(p+"w2",80,D,h,fused ? a : relu_frag(a,h,false),y,true,false,Joined,false,{},fused ? nil : a,true);
 }
 
 void Model::Impl::route_scores(const string& p, Buffer shortcut) {
@@ -1537,10 +1543,10 @@ void Model::Impl::attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, B
   }
   auto q=tmp("q",PFM*4096*4), k=tmp("k"), v=tmp("v"), o=tmp("o",PFM*4096*4);
   auto f=mx ? mx : frag(x,D,true);
-  mm(p+"mqa.wq",80,4096,D,f,q,true,false,route.empty() ? Joined : Independent);
-  mm(p+"mqa.wk",80,256,D,f,k,true,false,Joined);
+  mm(p+"mqa.wq",80,4096,D,f,q,true,false,route.empty() ? Joined : Independent,false,{},x);
+  mm(p+"mqa.wk",80,256,D,f,k,true,false,Joined,false,{},x);
   if (overlap) route_plan(route,Independent);
-  mm(p+"mqa.wv",80,256,D,f,v,true,false,Joined);
+  mm(p+"mqa.wv",80,256,D,f,v,true,false,Joined,false,{},x);
   if (da.fp8) run(nc_kv_store_fp8_lanes,grid(da.B,4),32,{k,v,kv.k,kv.v,kv.sk,kv.sv,page_table},da,7);
   else run(nc_kv_store_bf16_lanes,grid(da.B),256,{k,v,kv.k,kv.v,page_table},da,5);
 
