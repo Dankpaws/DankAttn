@@ -8,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 static uint16_t f32_to_bf16(float f) {
