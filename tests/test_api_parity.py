@@ -224,8 +224,12 @@ def _build_test_app(script_fn):
 
 class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
     async def test_disconnect_during_prefill_and_stream_handoff(self):
-        async def exercise(path, payload, version, stream, after_first):
+        from parallel_2d import register_2d_routes
+
+        async def exercise(path, payload, lanes, version, stream, after_first):
             app, eng = _build_test_app(None)
+            if path in ("/v1/infill", "/v1/parallel"):
+                register_2d_routes(app, eng, eng.tok, lambda _: ([1], False), lambda: 1, lambda: 2, "test")
             ef.install_security_middleware(app)
             loop = asyncio.get_running_loop()
             disconnected = asyncio.Event()
@@ -236,7 +240,7 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
                 eng._rid += 1
                 if after_first:
                     cb(ord("Y"))
-                elif eng._rid == payload.get("n", 1):
+                elif eng._rid == lanes:
                     loop.call_soon_threadsafe(disconnected.set)
                 return eng._rid  # Hold the request open until cancelled.
 
@@ -266,17 +270,23 @@ class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
                          headers=[(b"host", b"127.0.0.1"), (b"content-type", b"application/json")])
             await asyncio.wait_for(app(scope, receive, send), 2)
             self.assertTrue(disconnected.is_set())
-            self.assertCountEqual(cancelled, range(1, payload.get("n", 1) + 1))
+            self.assertCountEqual(cancelled, range(1, lanes + 1))
             self.assertFalse(reading)
 
         messages = [dict(role="user", content="hello")]
-        routes = {"/v1/chat/completions": dict(messages=messages, n=2), "/v1/completions": dict(prompt="hi", n=2),
-                  "/v1/messages": dict(messages=messages, max_tokens=8), "/v1/responses": dict(input="hi")}
+        routes = [("/v1/chat/completions", dict(messages=messages, n=2), 2),
+                  ("/v1/completions", dict(prompt="hi", n=2), 2),
+                  ("/v1/messages", dict(messages=messages, max_tokens=8), 1),
+                  ("/v1/responses", dict(input="hi"), 1),
+                  ("/v1/infill", dict(code="[[EDIT:a]]+[[EDIT:b]]"), 2),
+                  ("/v1/parallel", dict(prompt="hi", regions=[dict(id="a"), dict(id="b")]), 2)]
         for version in ("2.3", "2.4"):
-            for path, payload in routes.items():
+            for path, payload, lanes in routes:
                 for stream, after in ((False, False), (True, False), (True, True)):
                     with self.subTest(version=version, path=path, stream=stream, after_first=after):
-                        await exercise(path, payload, version, stream, after)
+                        await exercise(path, payload, lanes, version, stream, after)
+            # A streaming request can wait for a nonstreaming skeleton before its first event.
+            await exercise("/v1/parallel", dict(prompt="plan"), 1, version, True, False)
 
     async def test_first_token_and_disconnect_in_same_turn(self):
         from unittest.mock import AsyncMock, Mock

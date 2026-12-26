@@ -174,6 +174,38 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sp.push(("reasoning", "private")), ("private", ""))
         self.assertEqual(sp.push(("content", "answer")), ("", "answer"))
 
+    async def test_inkling_candidate_collection_and_disconnect(self):
+        from types import SimpleNamespace
+        # Load the candidate collector without starting a worker or reading a pack.
+        path = SERVER / "inkling2_server.py"
+        nodes = [n for n in ast.parse(path.read_text()).body if isinstance(n, ast.AsyncFunctionDef)
+                 and n.name in ("_consume_stage", "_collect_fpr_candidates")]
+        script = [[("cand_sep", 0.5, 0), 65, ("cand_sep", 0.4, 1), 66, {"generated": 2}],
+                  [{"error": "unavailable"}], []]
+        eng = Engine(script)
+        ns = dict(asyncio=asyncio, eng=eng, args=SimpleNamespace(no_spec=False),
+                  Unavailable=ef.Unavailable, while_connected=ef.while_connected)
+        exec(compile(ast.Module(nodes, []), str(path), "exec"), ns)
+        closed = asyncio.Event()
+
+        async def receive():
+            await closed.wait()
+            return {"type": "http.disconnect"}
+
+        async def candidates():
+            return await ns["_collect_fpr_candidates"](
+                [0], 10, 0, 1, 0, 42, 0, None, [], dict(lanes=2, prune=1, quorum=2), SimpleNamespace(receive=receive))
+
+        cands, stats = await candidates()
+        self.assertEqual(cands, [dict(conf=0.5, length=False, toks=[65]), dict(conf=0.4, length=True, toks=[66])])
+        self.assertEqual(stats["generated"], 2)
+        with self.assertRaisesRegex(ef.Unavailable, "unavailable"):
+            await candidates()
+        closed.set()
+        with self.assertRaises(ef.ClientGone):
+            await asyncio.wait_for(candidates(), 1)
+        self.assertEqual(eng.cancelled, [3])
+
     async def test_truncated_tools_never_surface_as_text(self):
         scripts = [tokens("intro" + qt.CALL_OPEN + "<function=x>", length=True), tokens("ok")]
         res = await complete(Engine(), scripts, False)

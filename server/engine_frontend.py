@@ -44,6 +44,18 @@ class OwnedEventStream(StreamingResponse):
         self._release = release
         super().__init__(self._events(), media_type="text/event-stream")
 
+    @classmethod
+    async def with_initial_event(cls, source, *, model_id=None):
+        """Arm a generator's cleanup before headers when its first event is immediate."""
+        first = await anext(source)
+
+        async def events():
+            yield first
+            async for event in source:
+                yield event
+
+        return cls(events(), source.aclose, model_id=model_id)
+
     async def aclose(self):
         release, self._release = self._release, None
         if release is not None:
