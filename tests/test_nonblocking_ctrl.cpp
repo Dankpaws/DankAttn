@@ -109,8 +109,13 @@ static void native_mask_timing() {
   assert(a.turn(in, buf, 11) && a.q->control.parked());
   assert(b.turn(in, buf, 12) && b.token == 7);
   buf.fill(42);
+  const auto other = buf;
+  push(in, 1, {}, true);
+  assert(a.turn(in, buf, 0) && a.q->control.parked() && a.feeds == 0);
+  assert(buf == other && a.q->control.row.size() == V);
   push(in, 1, {});
   assert(a.turn(in, buf, 0) && a.token == 3);
+  assert(buf == other && a.q->control.row.empty());
   // A restricted row still needs logits. A forced token outranks an
   // unrestricted draw even if the forced row had to park.
   push(in, 2, {8});

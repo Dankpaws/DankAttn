@@ -477,8 +477,8 @@ inline bool emit_jump(const Request& req, const std::vector<uint32_t>& ids,
 }
 
 // A true result keeps the lane alive. Only publish out_tok when !parked().
-// On a miss copy the current row once, including after an OPFF feed. Restore
-// into row zero only on resume, outside any joint forward's consumption loop.
+// Save the current row on a miss, including after an OPFF feed. Restore
+// into row zero on resume only if the sampler actually needs the logits.
 template <class EmitFn, class FeedFfFn, class SampleFn>
 inline bool sample_or_jump(
     Inbox& inbox, const Req& req, float* logits, size_t logits_byte_off, uint32_t vocab,
@@ -505,26 +505,28 @@ inline bool sample_or_jump(
         }
         return true;
       }
-      if (!c.row.empty()) {
-        selected = c.selected;
-        logits_byte_off = 0;
-        std::memcpy(logits, c.row.data(), size_t(vocab) * sizeof(float));
-        c.row.clear();
-      }
+      if (!c.row.empty()) selected = c.selected;
       if (is_ff) {
         if (!req.accept_jump(ctrl_ids, vocab)) return false;
         if (ctrl_ids.empty()) continue;
+        c.row.clear();  // The forward below replaces this row.
         std::vector<uint32_t> fed;
         if (!emit_jump(req, ctrl_ids, fed, cap - pos_ref, &length, emit_fn)) return false;
         logits_byte_off = feed_ff_fn(fed);
         if (req.cancel.load()) return false;
         continue;
       }
-    }
-    if (selected == UINT32_MAX && req.forced_token() == UINT32_MAX &&
-        c.native < vocab && constrained && ctrl_ids.empty() && !want_lp && !has_pen) {
-      out_tok = c.native;
-      return true;
+      if (selected == UINT32_MAX && req.forced_token() == UINT32_MAX &&
+          c.native < vocab && ctrl_ids.empty() && !want_lp && !has_pen) {
+        c.row.clear();
+        out_tok = c.native;
+        return true;
+      }
+      if (!c.row.empty()) {
+        logits_byte_off = 0;
+        std::memcpy(logits, c.row.data(), size_t(vocab) * sizeof(float));
+        c.row.clear();
+      }
     }
     float lp_val = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
