@@ -3,6 +3,8 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <span>
+#include <vector>
 
 namespace dankattn::qwen_pf {
 // Remaining rows are outside this feed call. A whole ring of later
@@ -39,8 +41,23 @@ constexpr uint32_t rewind_limit(uint32_t newest, uint32_t feed_end, uint32_t win
   if (synced && ring_survives(written, newest, capacity)) return newest;
   return window && feed_end >= window ? std::min(newest, feed_end - window) : 0;
 }
-constexpr bool need_last(uint64_t remaining, bool speculative, bool df2) {
-  return !remaining || (speculative && !df2);
+// Plain MTP pairs hidden row p with token p+1. A serving cut can know the
+// next token even with trimming and n-gram lookahead disabled.
+constexpr bool need_last(uint64_t remaining, bool speculative, bool df2, uint32_t successor = UINT32_MAX) {
+  return speculative && !df2 ? successor == UINT32_MAX : !remaining;
+}
+inline std::vector<uint32_t> mtp_inputs(std::span<const uint32_t> toks, size_t first, uint32_t count, uint32_t last) {
+  if (!count) return {};
+  std::vector<uint32_t> inputs(count);
+  std::copy_n(toks.data() + first + 1, count - 1, inputs.begin());
+  inputs.back() = first + count < toks.size() ? toks[first + count] : last;
+  return inputs;
+}
+// Fanout copies the driver's last pair unless the entire prefix came from
+// an older request. Only repeat that MTP row when its successor differs or
+// is unknown. All lanes keep the original target-model prefix cut.
+constexpr bool repair_mtp_pair(size_t prefix, size_t reused, uint32_t driver, uint32_t member) {
+  return prefix && (reused == prefix || driver != member);
 }
 
 // A late fork can skip only whole prefill tiles. Keep the sampling anchor

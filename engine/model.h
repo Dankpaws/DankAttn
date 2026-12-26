@@ -660,12 +660,13 @@ struct Model {
   void encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode);
   void encode_attn_lanes_b(Rec& rc, Layer& l, size_t li);
   std::vector<uint32_t> mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
-                                    double* gpu_ms = nullptr);
+                                    double* gpu_ms = nullptr, bool cache_only = false);
   uint32_t last_feed_row = 0;  // final logits row before any native MTP pass
   // A nonzero remaining count promises more prompt rows before any sampling.
-  // The caller must discard an incomplete DF2 ring on cancellation.
+  // The caller must discard an incomplete DF2 ring on cancellation. Supply
+  // mtp_next at a serving cut independently of the optional PLE lookahead.
   uint32_t feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st = nullptr, size_t remaining = 0,
-                PleSlice* ple = nullptr, std::span<const uint32_t> next = {});
+                PleSlice* ple = nullptr, std::span<const uint32_t> next = {}, uint32_t mtp_next = UINT32_MAX);
   ExactHook* exact_hook = nullptr;  // see ExactHook; generate() then needs DFlash2 speculation
   // Optional cooperative yield hooks called between generate() rounds when the GPU is idle,
   // allowing Server::run_pool() to admit and step concurrent pool lanes without waiting for slot 0.
@@ -736,7 +737,7 @@ struct Model {
   uint32_t encode_trunk(Rec& rc, uint32_t M, int mode, uint32_t p0, Output output = Output::Tokens,
                         uint32_t first_layer = 0, bool save_h_tgt = true);
   void encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
-                  int out_slot, uint32_t sample_base = 0);
+                  int out_slot, uint32_t sample_base = 0, bool cache_only = false);
   void copy(Rec& rc, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst, uint32_t dst0, uint32_t rows, uint32_t n,
             bool barrier = true);
   void copy_enc(id<MTLComputeCommandEncoder> e, id<MTLBuffer> src, uint32_t src0, id<MTLBuffer> dst,

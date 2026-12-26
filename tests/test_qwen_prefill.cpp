@@ -4,9 +4,48 @@
 #include "prompt_window.h"
 #include <cassert>
 #include <cstdio>
+#include <numeric>
+
+static void check_mtp_cuts() {
+  using namespace dankattn::qwen_pf;
+  constexpr uint32_t bonus = 42;
+  std::vector<uint32_t> prompt(4097);
+  std::iota(prompt.begin(), prompt.end(), 100u);
+  prompt[2048] = 0;  // Token zero is also a real successor.
+  const auto whole = mtp_inputs(prompt, 0, prompt.size(), bonus);
+  assert(whole[2047] == 0 && whole.back() == bonus);
+  for (uint32_t chunk : {1u, 257u, 1024u, 2048u, 4096u}) for (bool trim : {false, true}) {
+    std::vector<uint32_t> actual;
+    for (size_t i = 0; i < prompt.size(); i += chunk) {
+      const auto end = std::min(i + chunk, prompt.size());
+      const auto toks = std::span(prompt).subspan(i, end - i);
+      const uint32_t successor = end < prompt.size() ? prompt[end] : UINT32_MAX;
+      bool sample = need_last(trim ? prompt.size() - end : 0, true, false, successor);
+      assert(sample == (end == prompt.size()));
+      for (size_t r = 0; r < toks.size(); r += 512) {
+        auto pairs = mtp_inputs(toks, r, std::min<size_t>(512, toks.size() - r), sample ? bonus : successor);
+        actual.insert(actual.end(), pairs.begin(), pairs.end());
+      }
+    }
+    assert(actual == whole);
+  }
+  // Member 1 forks the same trunk, but the token following the prefix differs.
+  for (size_t cut : {0u, 1u, 2048u, 4096u}) {
+    for (size_t reused : {size_t(0), cut}) for (bool diverge : {false, true}) {
+      auto member = prompt;
+      if (diverge) member[cut] = 7;
+      auto pairs = mtp_inputs(std::span(prompt).first(cut), 0, cut, reused == cut ? bonus : prompt[cut]);
+      if (repair_mtp_pair(cut, reused, prompt[cut], member[cut])) pairs.back() = member[cut];
+      auto tail = mtp_inputs(std::span(member).subspan(cut), 0, member.size() - cut, bonus);
+      pairs.insert(pairs.end(), tail.begin(), tail.end());
+      assert(pairs == mtp_inputs(member, 0, member.size(), bonus));
+    }
+  }
+}
 
 int main() {
   using namespace dankattn::qwen_pf;
+  check_mtp_cuts();
   // Reverse worker order so a cross-range dependency cannot pass by accident.
   for (uint32_t p0 : {0u, 3u, 131071u}) for (uint32_t ratio : {1u, 4u, 64u}) {
     constexpr uint32_t rows = 137, rot = 64;
@@ -27,6 +66,8 @@ int main() {
   }
   static_assert(need_last(0, true, true) && need_last(1, true, false));
   static_assert(!need_last(1, true, true) && !need_last(1, false, false));
+  static_assert(need_last(0, true, true, 0) && !need_last(1, true, true, 0));
+  static_assert(!need_last(0, true, false, 0));
   assert(mtp_count(nullptr, 3, 1) == 3);
   assert(mtp_count("0", 3, 1) == 1);  // KLO must always create a first draft.
   assert(mtp_count("0", 2) == 0);     // XN=0 disables extensions.

@@ -355,10 +355,12 @@ uint32_t resume_to(qwen::Model& m, const std::vector<uint32_t>& prefix, size_t d
 }
 
 // Bring m to exactly `prefix` (optionally with MTP pass). Returns the tokens reused.
-uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st, bool with_mtp = false) {
+uint32_t prefill_to(qwen::Model& m, const std::vector<uint32_t>& prefix, qwen::SpecStats* st,
+                    bool with_mtp, uint32_t mtp_next) {
   const uint32_t reused = resume_to(m, prefix, with_mtp ? prefix.size() : 0);
   if (with_mtp) m.mtp_pos = m.pos;
-  if (m.pos < prefix.size()) m.feed(std::vector<uint32_t>(prefix.begin() + m.pos, prefix.end()), with_mtp, st);
+  if (m.pos < prefix.size())
+    m.feed({prefix.begin() + m.pos, prefix.end()}, with_mtp, st, 0, nullptr, {}, mtp_next);
   return reused;
 }
 
@@ -1177,7 +1179,8 @@ struct Server {
       if (prediction.rows >= 64 && chunk.size() >= 64)
         next = {r.q->ids.data() + end, prediction.rows};
     }
-    const uint32_t last = m.feed(chunk, r.spec, &st, remaining, ple, next);
+    const uint32_t mtp_next = end < total ? r.q->ids[end] : UINT32_MAX;
+    const uint32_t last = m.feed(chunk, r.spec, &st, remaining, ple, next, mtp_next);
     if (m.pos < r.df2_ready || (r.skipped_df2 && r.prefilling())) m.df2_synced = false;
     r.pre_ms += float(st.prefill_ms);
     if (!r.prefilling()) {
@@ -1601,7 +1604,7 @@ struct Server {
     const bool use_spec = group_spec_env && lane_spec && drv.has_mtp && (N * 2 <= qwen::VMAX) &&
                           std::all_of(g.begin(), g.end(), [](const ReqP& q) { return (q->flags & 1) != 0; });
     qwen::SpecStats pst;
-    const uint32_t reused = prefill_to(drv, std::vector<uint32_t>(g[0]->ids.begin(), g[0]->ids.begin() + P), &pst, use_spec);
+    const uint32_t reused = prefill_to(drv, {g[0]->ids.begin(), g[0]->ids.begin() + P}, &pst, use_spec, g[0]->ids[P]);
     const double ms_prefix = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (uint32_t k = 1; k < N; k++) lanes[k]->fork_from(drv);
     const double ms_fork = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - ms_prefix;
@@ -1619,6 +1622,12 @@ struct Server {
       if (k) set_sampling(m, *g[k]);
       qwen::SpecStats st;
       if (use_spec) m.mtp_pos = m.pos;
+      if (use_spec && !m.has_df2 && dankattn::qwen_pf::repair_mtp_pair(P, reused, g[0]->ids[P], g[k]->ids[P])) {
+        double ms;
+        m.mtp_pos = uint32_t(P - 1);
+        m.mtp_forward({g[k]->ids[P]}, m.h_last_row, 0, &ms, /*cache_only=*/true);
+        st.prefill_ms += ms;
+      }
       x[k] = m.feed(std::vector<uint32_t>(g[k]->ids.begin() + P, g[k]->ids.end()), use_spec, &st);
       if (use_spec) {
         memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);

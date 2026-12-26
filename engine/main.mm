@@ -537,7 +537,7 @@ int main(int argc, char** argv) {
           for (size_t i = 0; i < T; i += CH) {
             std::vector<uint32_t> c(p.begin() + long(i), p.begin() + long(std::min(T, i + CH)));
             qwen::SpecStats cs;
-            x = m.feed(c, sp, &cs);
+            x = m.feed(c, sp, &cs, 0, nullptr, {}, i + c.size() < T ? p[i + c.size()] : UINT32_MAX);
             cms.push_back(cs.prefill_ms);
             gsum += cs.prefill_ms;
           }

@@ -1990,7 +1990,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
 // row's argmax to draft_out[out_slot] and chains it into ids for the next call; the last
 // row's pre-mixer streams go to seed_h.
 void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuffer> src, uint32_t src0, int slot,
-                       int out_slot, uint32_t sample_base) {
+                       int out_slot, uint32_t sample_base, bool cache_only) {
   if (M == 0 || M * HC > MP) mtl::die("mtp: too many rows");
   if (!cache_fits(mtp_pos + M)) mtl::die("mtp: draft-head KV capacity exceeded");
   nsel = nsel_mtp;
@@ -2034,6 +2034,12 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
   [e dispatchThreads:MTLSizeMake(H * HC, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   uint32_t pending = 0;
   encode_layer(rc, mtp, M, mtp_pos, 0, pending);
+  // Intermediate prompt pairs only populate K/V. The next pair already
+  // has a target hidden row and a known input token.
+  if (cache_only) {
+    mtp_pos += M;
+    return;
+  }
   uint32_t MH = M;
   if (!dec(M)) {  // prefill: every row's streams kept, logits for the last row only
     encode_hc_pre(rc, mtp_mix_norm, M, pending, moe_o);
@@ -2061,15 +2067,16 @@ void Model::encode_mtp(Rec& rc, uint32_t M, const uint32_t* host_toks, id<MTLBuf
 }
 
 std::vector<uint32_t> Model::mtp_forward(const std::vector<uint32_t>& toks, id<MTLBuffer> src, uint32_t src0,
-                                         double* gpu_ms) {
+                                         double* gpu_ms, bool cache_only) {
   const uint32_t M = uint32_t(toks.size());
   ensure_kv_cap(size_t(mtp_pos) + M);
   for (uint32_t r = 0; r < M; r++) ((uint32_t*)nsel_mtp.contents)[r] = 0xFFFFFFFFu;
   Rec rc;
   begin(rc, mtp_profile);
-  encode_mtp(rc, M, toks.data(), src, src0, 1, -1);
+  encode_mtp(rc, M, toks.data(), src, src0, 1, -1, 0, cache_only);
   const double ms = finish(rc, mtp_profile);
   if (gpu_ms) *gpu_ms = ms;
+  if (cache_only) return {};
   const uint32_t MH = !dec(M) ? 1 : M;
   std::vector<uint32_t> out(MH);
   memcpy(out.data(), amax_i.contents, MH * 4);
@@ -3201,15 +3208,14 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
 }
 
 uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats* st, size_t remaining,
-                     PleSlice* ple, std::span<const uint32_t> next) {
-  // Plain MTP consumes the sampled bonus on the last row of each call.
-  const bool need_last = dankattn::qwen_pf::need_last(remaining, with_mtp, has_df2);
+                     PleSlice* ple, std::span<const uint32_t> next, uint32_t mtp_next) {
+  const bool need_last = dankattn::qwen_pf::need_last(remaining, with_mtp, has_df2, mtp_next);
   // New prompts and forced spans invalidate a pending lane proposal, even if
   // they happen to end at the same position with the same sampled anchor.
   df2_lane_pos = UINT32_MAX;
   mtp_lane_origin = 0;
   static const bool PRE_ROWS = !(getenv("DANKATTN_PRE_ROWS") && atoi(getenv("DANKATTN_PRE_ROWS")) == 0);
-  uint32_t last = 0;
+  uint32_t last = with_mtp && !has_df2 && !need_last ? mtp_next : 0;
   size_t i = 0;
   dispatch_group_t grp = nil;
   std::shared_ptr<std::vector<uint16_t>> nx;
@@ -3309,15 +3315,14 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
       } else {
         for (uint32_t r = 0; r < c.size(); r += MP / HC) {
           const uint32_t m = std::min<uint32_t>(MP / HC, uint32_t(c.size()) - r);
-          std::vector<uint32_t> t(m);
-          for (uint32_t k = 0; k < m; k++) {
-            const size_t p = i + r + k + 1;
-            t[k] = p < toks.size() ? toks[p] : last;
-          }
-          auto d = mtp_forward(t, h_tgt, r, &ms);
+          auto t = dankattn::qwen_pf::mtp_inputs(toks, i + r, m, last);
+          const bool cache_only = !need_last || i + r + m < toks.size();
+          auto d = mtp_forward(t, h_tgt, r, &ms, cache_only);
           if (st) st->prefill_ms += ms;
-          seed = d.back();
-          copy_mtp_to_seed(m - 1);
+          if (!cache_only) {
+            seed = d.back();
+            copy_mtp_to_seed(m - 1);
+          }
         }
       }
     }
