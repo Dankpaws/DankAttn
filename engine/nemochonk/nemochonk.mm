@@ -142,6 +142,7 @@ struct Model::Impl {
     uint64_t last_used = 0;
     uint64_t base_ckpt_id = 0;
     uint64_t pinned_ckpt_id = 0;
+    uint32_t lora_id = 0;
   };
   std::vector<Lane> lanes;
   uint32_t prefix_bank(const Lane& l, uint32_t offset) const {
@@ -352,15 +353,99 @@ struct Model::Impl {
   std::shared_ptr<NcVision> vision;
   std::unordered_map<string,Weight> weights;
   struct LoraGpuPair { Buffer A = nil, B = nil; uint32_t n = 0, k = 0, r = 0; };
-  std::unordered_map<string,LoraGpuPair> lora_gpu;
+  struct LoraSlot {
+    std::string name, path;
+    float scale = 1.0f;
+    uint32_t max_r = 0;
+    std::unordered_map<string,LoraGpuPair> pairs;
+  };
+  std::vector<LoraSlot> lora_slots;
+  uint32_t default_lora_slot = 0;
+  std::array<uint32_t, 16> batch_lora_masks{};
   std::unordered_set<string> lora_warned;
   Buffer lora_tmp = nil;
   uint32_t lora_max_r = 0;
   bool lora_decode_only = false;
+  bool in_prefill = false;
   bool lora_think_only = false, lora_think_gate = true;
   bool in_think = false, saved_in_think = false;
-  bool lora_active() const { return !lora_gpu.empty(); }
-  bool lora_enabled_here() const { return lora_active() && lora_think_gate && (!lora_decode_only || M <= MAXM); }
+  bool lora_active() const { return lora_slots.size() > 1; }
+  bool batch_lora_active() const {
+    for (size_t i = 1; i < lora_slots.size() && i < batch_lora_masks.size(); ++i)
+      if (batch_lora_masks[i]) return true;
+    return false;
+  }
+  bool lora_enabled_here() const {
+    return lora_active() && lora_think_gate && (!lora_decode_only || !in_prefill) && batch_lora_active();
+  }
+  bool lora_has_weight(const string& name) const {
+    for (size_t i = 1; i < lora_slots.size() && i < batch_lora_masks.size(); ++i)
+      if (batch_lora_masks[i] && lora_slots[i].pairs.count(name)) return true;
+    return false;
+  }
+  bool dsa_locality = dankattn::env_b_alias("DANKATTN_NC_DSA_LOCALITY", nullptr, false);
+  std::array<Buffer, N_DSA> dsa_loc_sel{};
+  struct DsaLocStats {
+    static constexpr uint32_t GRANS[4] = {16, 32, 64, 256};
+    uint64_t steps = 0;
+    uint64_t pos_sum = 0;
+    uint64_t layer_pages[4] = {};
+    uint64_t union_pages[4] = {};
+    uint64_t overlap_num[4] = {};
+    uint64_t overlap_den[4] = {};
+    std::array<std::vector<uint32_t>, N_DSA> prev[4];
+    void record(const std::array<Buffer, N_DSA>& bufs, uint32_t ctx_len) {
+      ++steps;
+      pos_sum += ctx_len;
+      std::vector<uint32_t> cur, un;
+      for (int g = 0; g < 4; ++g) {
+        const uint32_t gran = GRANS[g];
+        un.clear();
+        for (uint32_t l = 0; l < N_DSA; ++l) {
+          const auto* ids = static_cast<const uint32_t*>(bufs[l].contents);
+          cur.resize(INDEX_TOPK);
+          for (uint32_t i = 0; i < INDEX_TOPK; ++i) cur[i] = ids[i] / gran;
+          std::sort(cur.begin(), cur.end());
+          cur.erase(std::unique(cur.begin(), cur.end()), cur.end());
+          layer_pages[g] += cur.size();
+          un.insert(un.end(), cur.begin(), cur.end());
+          if (!prev[g][l].empty()) {
+            size_t i = 0, j = 0, inter = 0;
+            const auto& pv = prev[g][l];
+            while (i < cur.size() && j < pv.size()) {
+              if (cur[i] == pv[j]) { ++inter; ++i; ++j; }
+              else if (cur[i] < pv[j]) ++i;
+              else ++j;
+            }
+            overlap_num[g] += inter;
+            overlap_den[g] += cur.size();
+          }
+          prev[g][l] = cur;
+        }
+        std::sort(un.begin(), un.end());
+        un.erase(std::unique(un.begin(), un.end()), un.end());
+        union_pages[g] += un.size();
+      }
+      if (steps % 32 == 0) dump("periodic");
+    }
+    void dump(const char* tag) const {
+      if (!steps) return;
+      const double mean_pos = double(pos_sum) / double(steps);
+      fprintf(stderr, "nc_dsa_locality[%s] steps=%llu mean_ctx=%.0f\n",
+              tag, (unsigned long long)steps, mean_pos);
+      for (int g = 0; g < 4; ++g) {
+        const uint32_t gran = GRANS[g];
+        const double total_p = std::max(1.0, std::ceil(mean_pos / double(gran)));
+        const double mean_lp = double(layer_pages[g]) / double(steps * N_DSA);
+        const double mean_un = double(union_pages[g]) / double(steps);
+        const double ov = overlap_den[g] ? (100.0 * double(overlap_num[g]) / double(overlap_den[g])) : 0.0;
+        fprintf(stderr,
+                "  gran=%3u tok: total=%.0f  per_layer=%.1f (%.1f%%)  8L_union=%.1f (%.1f%%)  step_reuse=%.1f%%\n",
+                gran, total_p, mean_lp, 100.0 * mean_lp / total_p,
+                mean_un, 100.0 * mean_un / total_p, ov);
+      }
+    }
+  } dsa_loc_stats;
   std::vector<Buffer> files;
   const Weight* draft_head = nullptr;
   Buffer shortlist_ids = nil;
@@ -459,22 +544,26 @@ struct Model::Impl {
   void apply_lora(const string& name, uint32_t n, uint32_t k, Buffer raw_x, Buffer y, bool bf16_out, Order order,
                   bool relu2_x = false) {
     if (!lora_enabled_here()) return;
-    auto it = lora_gpu.find(name);
-    if (it == lora_gpu.end()) return;
     if (!raw_x) {
-      if (lora_warned.insert(name).second)
+      if (lora_has_weight(name) && lora_warned.insert(name).second)
         fprintf(stderr, "nemochonk LoRA: skipped %s (M=%u, no raw FP32 input buffer)\n", name.c_str(), M);
       return;
     }
-    const auto& lp = it->second;
-    if (lp.n != n || lp.k != k)
-      mtl::die(("LoRA shape mismatch for " + name).c_str());
-    NcLoraArgs la{n, k, M, lp.r};
     (void)order; // Always serialize LoRA down->up because lora_tmp is shared across layers.
-    lora_tmp = tmp("lora_tmp", size_t(PFM) * lora_max_r * sizeof(float));
-    run(relu2_x ? nc_lora_down_relu2 : nc_lora_down, grid(lp.r, M), 128, {raw_x, lp.A, lora_tmp}, la, 3, Joined);
-    run(bf16_out ? nc_lora_up_bf16_out : nc_lora_up_f32,
-        grid((n + 127) / 128, M), 128, {lora_tmp, lp.B, y}, la, 3, Joined);
+    for (size_t id = 1; id < lora_slots.size() && id < batch_lora_masks.size(); ++id) {
+      const uint32_t mask = batch_lora_masks[id];
+      if (!mask) continue;
+      auto it = lora_slots[id].pairs.find(name);
+      if (it == lora_slots[id].pairs.end()) continue;
+      const auto& lp = it->second;
+      if (lp.n != n || lp.k != k)
+        mtl::die(("LoRA shape mismatch for " + name).c_str());
+      NcLoraArgs la{n, k, M, lp.r, mask};
+      lora_tmp = tmp("lora_tmp", size_t(PFM) * lora_max_r * sizeof(float));
+      run(relu2_x ? nc_lora_down_relu2 : nc_lora_down, grid(lp.r, M), 128, {raw_x, lp.A, lora_tmp}, la, 3, Joined);
+      run(bf16_out ? nc_lora_up_bf16_out : nc_lora_up_f32,
+          grid((n + 127) / 128, M), 128, {lora_tmp, lp.B, y}, la, 3, Joined);
+    }
   }
   dankattn::ResidencyKeeper keeper;
 
@@ -672,7 +761,7 @@ struct Model::Impl {
   Buffer combine_moe(const string& p, Order order);
   std::pair<Buffer,Buffer> finish_moe(const string& p, Buffer x, Buffer mx, Order order);
   void attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
-                 bool cache_only=false, const string& route={}, uint32_t kv_base=0);
+                 bool cache_only=false, const string& route={}, uint32_t kv_base=0, uint32_t dsa_layer=N_DSA);
   void attention_lanes(const string& p, Buffer x, Buffer y, KV& kv, Buffer mx, const string& route,
                        const NcDsaLanesArgs& da, bool any_select, uint32_t max_keys);
   void forward_chunk(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next, bool folded);
@@ -957,17 +1046,17 @@ void Model::Impl::dense(const string& p, Buffer x, Buffer y, uint32_t h, Buffer 
   Order w1_order = order;
   if (lora_enabled_here()) {
     const string in_key = p + "in";
-    if (lora_gpu.count(in_key)) {
+    if (lora_has_weight(in_key)) {
       apply_lora(in_key, D, D, x, x, false, Joined);
       mx = nil; // Re-quantize from the LoRA-adjusted input.
       w1_order = Joined;
     }
   }
   // Fused W1 writes BF16 fragments into dense, leaving its input scratch intact.
-  const bool fused = M > MAXM && fuse_dense && !lora_gpu.count(p+"w1") && !lora_gpu.count(p+"w2");
+  const bool fused = M > MAXM && fuse_dense && !lora_has_weight(p+"w1") && !lora_has_weight(p+"w2");
   mm(p+"w1",80,h,D,mx ? mx : x,a,mx != nil,false,w1_order,fused,{},x);
   mm(p+"w2",80,D,h,fused ? a : relu_frag(a,h,false),y,true);
-  if (lora_enabled_here() && lora_gpu.count(p+"w2"))
+  if (lora_enabled_here() && lora_has_weight(p+"w2"))
     apply_lora(p+"w2", D, h, a, y, false, Joined, true);
 }
 
@@ -1191,7 +1280,7 @@ void Model::Impl::gdp(const string& p, Buffer x, Buffer packed, Buffer mx, Buffe
 }
 
 void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_t pos, bool fp8, bool pf, Buffer packed, Buffer mx,
-                            bool cache_only, const string& route, uint32_t kv_base) {
+                            bool cache_only, const string& route, uint32_t kv_base, uint32_t dsa_layer) {
   (void)kv_base;
   const bool overlap = !route.empty() && M <= MAXM;
   const uint32_t pt_lane = lanes.empty() ? 0u : active_lane;
@@ -1227,7 +1316,10 @@ void Model::Impl::attention(const string& p, Buffer x, Buffer y, KV& kv, uint32_
 
   string i=p+"idx.";
   auto qi=tmp("qi"), ki=tmp("ki"), wi=tmp("wi"), norm=tmp("norm");
-  auto q8=tmp("q8"), qs=tmp("qs"), sel=tmp("selected");
+  auto q8=tmp("q8"), qs=tmp("qs");
+  auto sel = (dsa_locality && !pf && M == 1 && dsa_layer < N_DSA && dsa_loc_sel[dsa_layer])
+                 ? dsa_loc_sel[dsa_layer]
+                 : tmp("selected");
   // Index keys survive for future queries. Queries are local to this step
   // and only used when attention actually selects a sparse subset.
   const bool select = !cache_only && pos+M > INDEX_TOPK;
@@ -1447,6 +1539,13 @@ void Model::Impl::forward(Rows ids, bool want_logits, bool pf, Buffer greedy, ui
 }
 
 void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer greedy, uint32_t next, bool folded) {
+  in_prefill = pf;
+  batch_lora_masks.fill(0);
+  {
+    const uint32_t lid = lanes.empty() ? default_lora_slot : lanes[active_lane].lora_id;
+    if (lid > 0 && lid < lora_slots.size() && lid < batch_lora_masks.size())
+      batch_lora_masks[lid] = 0xFFFFFFFFu;
+  }
   if (lora_think_only) lora_think_gate = in_think;
   uint32_t n=uint32_t(ids.size());
   ensure_lane_pages(active_lane, m.pos + n);
@@ -1547,7 +1646,7 @@ void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer gree
     }
     if (block.gdp) gdp(p+"gdp.",x,wide,mixer_mx,update,block.cache,pf,route);
     else attention(p,x,update,slot.trunk[block.cache],m.pos,TRUNK_FP8_KV,pf,wide,mixer_mx,false,route,
-                   lanes.empty() ? 0u : lanes[active_lane].kv_base);
+                   lanes.empty() ? 0u : lanes[active_lane].kv_base, block.cache);
     write(p+"attn_",update);
     if (!block.moe && !block.dense) continue;
     read(p+"ffn_",x,nil,scratch_f,lora_enabled_here());
@@ -1569,7 +1668,7 @@ void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer gree
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (lora_enabled_here() && lora_gpu.count("final.readout"))
+  if (lora_enabled_here() && lora_has_weight("final.readout"))
     apply_lora("final.readout", D, D, h, h, false, Joined);
   const uint32_t logit_rows = folded ? 1 : n;
   constexpr size_t row_bytes = D*sizeof(float);
@@ -1606,6 +1705,8 @@ void Model::Impl::forward_chunk(Rows ids, bool want_logits, bool pf, Buffer gree
     M = n;
   }
   end();
+  if (dsa_locality && !pf && n == 1 && m.pos >= INDEX_TOPK && dsa_loc_sel[0])
+    dsa_loc_stats.record(dsa_loc_sel, m.pos + 1);
   // draft_multi and prompt snapshots consume pending hidden rows from row zero.
   if (folded && next != VOCAB && n > 1)
     memcpy(h.contents,static_cast<const char*>(h.contents)+(n-1)*row_bytes,row_bytes);
@@ -1627,10 +1728,14 @@ void Model::Impl::forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Bu
   da.fp8 = TRUNK_FP8_KV;
   uint32_t max_keys = 0;
   bool any_select = false;
+  in_prefill = false;
+  batch_lora_masks.fill(0);
   for (uint32_t i = 0; i < B; ++i) {
     const uint32_t l = lane_ids[i];
     if (l >= lanes.size()) mtl::die("lane index out of range");
     const auto& L = lanes[l];
+    if (L.lora_id > 0 && L.lora_id < lora_slots.size() && L.lora_id < batch_lora_masks.size())
+      batch_lora_masks[L.lora_id] |= (1u << i);
     if (L.pos >= L.cap || ids[i] >= VOCAB) mtl::die("lane step out of range");
     ensure_lane_pages(l, L.pos + 1);
     ga.lanes[i] = {L.read_base, L.write_base, L.pos, 0};
@@ -1722,7 +1827,7 @@ void Model::Impl::forward_lanes(std::span<const uint32_t> lane_ids, Rows ids, Bu
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (lora_enabled_here() && lora_gpu.count("final.readout"))
+  if (lora_enabled_here() && lora_has_weight("final.readout"))
     apply_lora("final.readout", D, D, h, h, false, Joined);
   mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
   last_logit_row = B - 1;
@@ -1753,6 +1858,8 @@ void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pair
   da.fp8 = TRUNK_FP8_KV;
   uint32_t max_keys = 0;
   bool any_select = false;
+  in_prefill = false;
+  batch_lora_masks.fill(0);
   for (uint32_t i = 0; i < B; ++i) {
     const uint32_t l = lane_ids[i];
     if (l >= lanes.size()) mtl::die("lane index out of range");
@@ -1767,6 +1874,8 @@ void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pair
     for (uint32_t j = 0; j < n; ++j) {
       if (pairs[row] >= VOCAB) mtl::die("invalid verify token");
       if (j >= 2) desc.extra[j-2] = prefix_bank(L, j);
+      if (L.lora_id > 0 && L.lora_id < lora_slots.size() && L.lora_id < batch_lora_masks.size())
+        batch_lora_masks[L.lora_id] |= (1u << row);
       da.lanes[row++] = {L.pos + j, l};
     }
     const uint32_t keys = L.pos + n;
@@ -1857,7 +1966,7 @@ void Model::Impl::forward_lanes_v2(std::span<const uint32_t> lane_ids, Rows pair
   }
   auto h=tmp("hidden");
   read("final.",h);
-  if (lora_enabled_here() && lora_gpu.count("final.readout"))
+  if (lora_enabled_here() && lora_has_weight("final.readout"))
     apply_lora("final.readout", D, D, h, h, false, Joined);
   mm("output.weight",lmhead_bits,VOCAB,D,h,m.logits);
   last_logit_row = total_M - 1;
@@ -2352,7 +2461,8 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   // A single dispatch gate cannot represent unrelated lanes in a batch.
   if (const char* flag = std::getenv("DANKATTN_NC_LORA_THINK_ONLY"); flag && std::string_view(flag) == "1") {
     const char* adapter = std::getenv("DANKATTN_NC_LORA");
-    lora_think_only = adapter && *adapter;
+    const char* adapters = std::getenv("DANKATTN_NC_LORAS");
+    lora_think_only = (adapter && *adapter) || (adapters && *adapters);
     lora_think_gate = !lora_think_only;
   }
   const uint32_t req_lanes = lora_think_only ? 1u : automatic
@@ -2442,26 +2552,75 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   }
   if (total>WIRED_LIMIT) mtl::die("NemoChonk wired budget exceeded");
   fprintf(stderr,"nemochonk %u blocks cap %u wired estimate %.2f GiB\n",layers,m.cap,total/1073741824.);
-  if (const char* lp = std::getenv("DANKATTN_NC_LORA"); lp && *lp) {
+  lora_slots.clear();
+  lora_slots.push_back(LoraSlot{"base", "", 1.0f, 0, {}}); // slot 0 = pure base model
+  auto add_lora_slot = [&](const std::string& alias, const std::string& path, float scale_override) {
+    auto host = nemochonk::lora::load_adapter(path, scale_override);
+    if (!host.active()) return;
+    if (lora_slots.size() >= 16) mtl::die("too many DANKATTN_NC_LORAS adapters (max 15)");
+    LoraSlot sl;
+    sl.name = alias;
+    sl.path = path;
+    sl.scale = scale_override;
+    sl.max_r = host.max_r;
+    lora_max_r = std::max(lora_max_r, host.max_r);
+    for (const auto& [name, ph] : host.pairs) {
+      LoraGpuPair gp;
+      gp.n = ph.n; gp.k = ph.k; gp.r = ph.r;
+      gp.A = m.C.buf(ph.A.size() * sizeof(float));
+      gp.B = m.C.buf(ph.B.size() * sizeof(float));
+      std::memcpy(gp.A.contents, ph.A.data(), ph.A.size() * sizeof(float));
+      std::memcpy(gp.B.contents, ph.B.data(), ph.B.size() * sizeof(float));
+      sl.pairs.emplace(name, gp);
+    }
+    const size_t tmp_bytes = size_t(PFM) * sl.max_r * sizeof(float);
+    const size_t slot_id = lora_slots.size();
+    fprintf(stderr, "nemochonk LoRA[%zu:%s] loaded: %zu target matrices, max_r=%u, scale=%.4f, %.1f MiB (%s)\n",
+            slot_id, alias.c_str(), sl.pairs.size(), sl.max_r, scale_override,
+            (host.total_bytes + tmp_bytes) / 1048576.0, path.c_str());
+    lora_slots.push_back(std::move(sl));
+  };
+  if (const char* llist = std::getenv("DANKATTN_NC_LORAS"); llist && *llist) {
+    float global_scale = 1.0f;
+    if (const char* ls = std::getenv("DANKATTN_NC_LORA_SCALE"); ls && *ls) global_scale = std::strtof(ls, nullptr);
+    std::string_view sv(llist);
+    while (!sv.empty()) {
+      size_t comma = sv.find(',');
+      std::string_view item = comma == std::string_view::npos ? sv : sv.substr(0, comma);
+      sv = comma == std::string_view::npos ? std::string_view{} : sv.substr(comma + 1);
+      while (!item.empty() && item.front() == ' ') item.remove_prefix(1);
+      while (!item.empty() && item.back() == ' ') item.remove_suffix(1);
+      if (item.empty()) continue;
+      size_t eq = item.find('=');
+      std::string alias = eq == std::string_view::npos ? ("lora" + std::to_string(lora_slots.size()))
+                                                       : std::string(item.substr(0, eq));
+      std::string spec = eq == std::string_view::npos ? std::string(item) : std::string(item.substr(eq + 1));
+      float sc = global_scale;
+      size_t at = spec.rfind('@');
+      if (at != std::string::npos && at + 1 < spec.size()) {
+        sc = std::strtof(spec.c_str() + at + 1, nullptr);
+        spec.resize(at);
+      }
+      add_lora_slot(alias, spec, sc);
+    }
+    default_lora_slot = lora_slots.size() > 1 ? 1u : 0u;
+    // Multi-LoRA defaults to decode-only so all adapters share one exact base KV/GDP prefix pool.
+    lora_decode_only = dankattn::env_b_alias("DANKATTN_NC_LORA_DECODE_ONLY", nullptr, lora_slots.size() > 2);
+  } else if (const char* lp = std::getenv("DANKATTN_NC_LORA"); lp && *lp) {
     float scale_override = 1.0f;
     if (const char* ls = std::getenv("DANKATTN_NC_LORA_SCALE"); ls && *ls) scale_override = std::strtof(ls, nullptr);
-    auto host = nemochonk::lora::load_adapter(lp, scale_override);
+    add_lora_slot("default", lp, scale_override);
+    default_lora_slot = lora_slots.size() > 1 ? 1u : 0u;
     lora_decode_only = dankattn::env_b_alias("DANKATTN_NC_LORA_DECODE_ONLY", nullptr, false);
-    if (host.active()) {
-      lora_max_r = host.max_r;
-      size_t tmp_bytes = size_t(PFM) * lora_max_r * sizeof(float);
-      for (const auto& [name, ph] : host.pairs) {
-        LoraGpuPair gp;
-        gp.n = ph.n; gp.k = ph.k; gp.r = ph.r;
-        gp.A = m.C.buf(ph.A.size() * sizeof(float));
-        gp.B = m.C.buf(ph.B.size() * sizeof(float));
-        std::memcpy(gp.A.contents, ph.A.data(), ph.A.size() * sizeof(float));
-        std::memcpy(gp.B.contents, ph.B.data(), ph.B.size() * sizeof(float));
-        lora_gpu.emplace(name, gp);
-      }
-      fprintf(stderr, "nemochonk LoRA loaded: %zu target matrices, max_r=%u, scale=%.4f, %.1f MiB (%s)\n",
-              lora_gpu.size(), lora_max_r, scale_override, (host.total_bytes + tmp_bytes) / 1048576.0, lp);
-    }
+  }
+  if (lora_active()) {
+    for (auto& l : lanes) l.lora_id = default_lora_slot;
+    fprintf(stderr, "nemochonk LoRA policy: slots=%zu default=%u decode_only=%d think_only=%d\n",
+            lora_slots.size() - 1, default_lora_slot, int(lora_decode_only), int(lora_think_only));
+  }
+  if (dsa_locality) {
+    for (uint32_t l = 0; l < N_DSA; ++l)
+      dsa_loc_sel[l] = m.C.buf(INDEX_TOPK * sizeof(uint32_t));
   }
   string root=mtl::tree_root()+"/engine/kernels/";
   core=mtl::slurp(root+"nemochonk.metal");
@@ -2574,9 +2733,13 @@ Model::Impl::Impl(Model& model, const string& dir, bool serving) : m(model) {
   m.gpu.add_buffers(m.C.made);
   if (lora_active()) {
     std::vector<Buffer> lbufs;
-    lbufs.reserve(lora_gpu.size() * 2);
-    for (const auto& [_, gp] : lora_gpu) { lbufs.push_back(gp.A); lbufs.push_back(gp.B); }
+    for (size_t s = 1; s < lora_slots.size(); ++s)
+      for (const auto& [_, gp] : lora_slots[s].pairs) { lbufs.push_back(gp.A); lbufs.push_back(gp.B); }
     m.gpu.add_buffers(lbufs);
+  }
+  if (dsa_locality) {
+    std::vector<Buffer> dbufs(dsa_loc_sel.begin(), dsa_loc_sel.end());
+    m.gpu.add_buffers(dbufs);
   }
   keeper.start({m.gpu.own_rs},1000);
 }
@@ -2584,7 +2747,10 @@ Model::Model(const string& pack,uint32_t capacity,bool serving) : cap(capacity) 
   impl=std::make_unique<Impl>(*this,pack,serving);
   reset();
 }
-Model::~Model() { gpu.wait_copies(); }
+Model::~Model() {
+  gpu.wait_copies();
+  if (impl && impl->dsa_locality) impl->dsa_loc_stats.dump("final");
+}
 
 // Speculative verification rotates the GDP banks. Copy the active bank
 // out of that rotation, and restore into bank zero. KV/index writes only
@@ -3144,6 +3310,15 @@ void Model::set_active_lane(uint32_t lane) {
   if (lane == impl->active_lane) return;
   impl->sync_active_to_lane();
   impl->load_active_from_lane(lane);
+}
+void Model::set_lane_lora(uint32_t lane, uint32_t lora_id) {
+  if (lane >= impl->lanes.size()) mtl::die("set_lane_lora out of range");
+  if (lora_id >= impl->lora_slots.size())
+    mtl::die("set_lane_lora adapter slot out of range");
+  impl->lanes[lane].lora_id = lora_id;
+}
+uint32_t Model::default_lora_id() const {
+  return impl->default_lora_slot;
 }
 void Model::reset_lane(uint32_t lane) {
   set_active_lane(lane);

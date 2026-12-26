@@ -381,6 +381,7 @@ def read_exact(f, n):
 
 
 FLAG_THOUSAND_MINDS = 0x4000
+FLAG_LORA_ID = 0x8000
 OPBM = 0x4D42504F
 RESP_TREE_FRONTIER = 0xFFFFFFF6
 RESP_TREE_LEAF = 0xFFFFFFF5
@@ -812,6 +813,7 @@ class EngineProc:
                         rid, rec["ids"] + gen, rec["max_new"] - len(gen), rec["flags_base"] | (4 if budget else 0),
                         rec["stops"], rec["temp"], rec["top_p"], rec["top_k"], rec["seed"], None, None, budget,
                         rec["min_p"], rec["vision_imgs"], rec["top_logprobs"], rec.get("penalties"), rec.get("prediction"),
+                        lora_id=rec.get("lora_id"),
                     )
                 try:
                     self.engine.stdin.write(pkt)
@@ -924,7 +926,7 @@ class EngineProc:
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
                penalties=None, prediction=None, prediction_workset=False,
-               minds=None, *, foreground=True):
+               minds=None, lora_id=None, *, foreground=True):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -947,6 +949,7 @@ class EngineProc:
             | (256 if has_pen else 0)
             | (512 if pred_arg else 0)
             | (1024 if (pred_arg and prediction_workset) else 0)
+            | (FLAG_LORA_ID if lora_id is not None else 0)
         )
         pen_arg = penalties if has_pen else None
         if minds is not None:
@@ -954,14 +957,15 @@ class EngineProc:
                                      top_k=top_k, min_p=min_p, **minds)
         else:
             req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
-                             group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg)
+                             group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
+                             lora_id=lora_id)
         with self.streams_lock:
             if self.RESUME_MAX and minds is None and not group and not constrained and not has_pen and not strict:
                 self.reqs[rid] = dict(
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
                     top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
-                    top_logprobs=top_logprobs, penalties=pen_arg, prediction=pred_arg, gen=[], thinking=bool(think_budget),
-                    nthink=0, resumes=0, cancelled=False, t0=time.monotonic(),
+                    top_logprobs=top_logprobs, penalties=pen_arg, prediction=pred_arg, lora_id=lora_id, gen=[],
+                    thinking=bool(think_budget), nthink=0, resumes=0, cancelled=False, t0=time.monotonic(),
                 )
             self.streams[rid] = cb
             if foreground and minds is None:
@@ -1111,7 +1115,8 @@ class EngineProc:
                     await asyncio.gather(watcher, return_exceptions=True)
 
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
-              group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None):
+              group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None,
+              lora_id=None):
         """Encode one OPUS request record."""
         req = _opus_base(rid, ids, max_new, flags, stops, temp, top_p, top_k, seed)
         if group:
@@ -1140,6 +1145,8 @@ class EngineProc:
             req = b"".join(parts)
         if prediction:
             req += struct.pack("<I", len(prediction)) + struct.pack(f"<{len(prediction)}I", *prediction)
+        if lora_id is not None:
+            req += struct.pack("<I", int(lora_id))
         return req
 
     def send_mask(self, rid, allowed_ids):
@@ -1678,7 +1685,7 @@ class Watch:
 
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
-                           extra_model_fields=None, encode_fn=None):
+                           extra_model_fields=None, encode_fn=None, extra_models=None):
     # Start indexing Tekken while the native engine loads. A racing request
     # joins the same build via get_vocab_masker's lock.
     if type(tok).__name__ == "Tekken":
@@ -1705,10 +1712,14 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
     def models():
         if eng.state["state"] not in ("up", "sleeping"):
             return unavailable(eng.state["state"])
-        entry = {"id": model_id, "object": "model", "owned_by": "DankAttn", "max_model_len": cap}
-        if extra_model_fields:
-            entry.update(extra_model_fields)
-        return {"object": "list", "data": [entry]}
+        ids = [model_id] + [m for m in (extra_models or ()) if m != model_id]
+        data = []
+        for mid in ids:
+            entry = {"id": mid, "object": "model", "owned_by": "DankAttn", "max_model_len": cap}
+            if extra_model_fields:
+                entry.update(extra_model_fields)
+            data.append(entry)
+        return {"object": "list", "data": data}
 
     @app.get("/v1/load")
     def load():

@@ -22,6 +22,7 @@ constexpr uint32_t MAGIC_FF = 0x4646504Fu;        // 'OPFF' (jump-forward forced
 constexpr uint32_t MAGIC_SPECMASK = 0x4D53504Fu;  // 'OPSM' (speculative verify allowed-token mask batch)
 constexpr uint32_t MAGIC_OPBM = 0x4D42504Fu;      // 'OPBM' (batched tree grammar decisions)
 constexpr uint32_t FLAG_THOUSAND_MINDS = 16384u;  // 0x4000, length-delimited tail on OPUS
+constexpr uint32_t FLAG_LORA_ID = 32768u;         // 0x8000, trailing u32 adapter slot (0=base, 1..N=loaded LoRA)
 
 constexpr uint32_t END = 0xFFFFFFFFu;
 constexpr uint32_t ERR = 0xFFFFFFFEu;
@@ -189,6 +190,7 @@ struct Request {
   std::chrono::steady_clock::time_point arrived = std::chrono::steady_clock::now();
   MindsExt minds;
   PackedMask packed_mask;
+  uint32_t lora_id = 0xFFFFFFFFu;  // 0xFFFFFFFF = engine default, 0 = base, 1..N = named adapter slot
 
   // Only the consuming lane touches this flag. Report the failure at the
   // normal terminal write so the request never gets both ERR and END.
@@ -457,6 +459,11 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     if (!read_minds_ext(out_req.minds, in)) return PacketKind::Eof;
   } else {
     out_req.minds = {};
+  }
+  if (out_req.flags & FLAG_LORA_ID) {
+    if (!rd(&out_req.lora_id, 4, in)) return PacketKind::Eof;
+  } else {
+    out_req.lora_id = 0xFFFFFFFFu;
   }
   return PacketKind::Request;
 }
