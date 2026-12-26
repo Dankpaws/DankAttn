@@ -57,10 +57,10 @@ check() {
 }
 hy4='dankattn-hy4-score dankattn-hy4-score'
 legacy='dankattn-ernie55-score dankattn-ernie55-score dankattn-ernie55-vtest'
-check "build-hy4 build-qwen4 $hy4 prime quant w4"
+check "build-qwen4 prime quant w4"
 check "build-qwen4 prime quant w4" BUILD_TARGET=qwen4
 check "build-all $legacy $hy4 dankattn-inkling2-score dankattn-inkling2-score prime quant w4" BUILD_TARGET=all
-check failed FAIL=score
+check failed FAIL=score BUILD_TARGET=all
 check failed FAIL=quant
 check failed FAIL=prime
 check failed FAIL=ernie BUILD_TARGET=all

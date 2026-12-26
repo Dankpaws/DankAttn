@@ -15,7 +15,7 @@
 #   DANKATTN_VISION_GOLDEN  default: $HOME/qwen4-35b/vision-golden-448x640.bin (if present)
 #   QWEN4_DIR               default: /Volumes/StudioSSD/models/Qwen4-35B-A3B (if present)
 #   PROD_DIR                default: $HOME/dankattn
-#   BUILD_TARGET            active (Qwen4 + Hy4), qwen4, or all (also Inkling and ERNIE)
+#   BUILD_TARGET            active (Qwen4), qwen4, or all (also Hy4, Inkling and ERNIE)
 #   DANKATTN_PRIME_PACK     default: pack-w8mix-cp beside DANKATTN_PACK
 #   HY4_PACK                default: pack-v4-h128-w6 under DANKATTN_PACK_ROOT
 #   RESTORE_PROD            default: 1    (set 0 to skip pausing/restoring prod server)
@@ -102,7 +102,6 @@ echo "================================================================"
 echo "== [1/5] Build ($BUILD_TARGET) =="
 if [ "$BUILD_TARGET" = active ]; then
   sh build.sh qwen4
-  sh build.sh hy4
 else
   sh build.sh "$BUILD_TARGET"
 fi
