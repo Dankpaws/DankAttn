@@ -206,6 +206,55 @@ class TestGrammarCache(unittest.TestCase):
             with self.assertRaises(BadRequest):
                 check({"type": ("string", "integer")})
 
+    def test_large_tool_lists_reuse_only_successful_schema_checks(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest
+        from qwen4_tools import validators_for
+
+        tools = [{"function": {"name": f"fn{i}", "strict": True, "parameters": {
+            "type": "object", "properties": {"n": {"const": i}}, "required": ["n"]}}}
+                 for i in range(100)]
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
+                mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(js._CHECKED_SCHEMAS.capacity)), \
+                mock.patch.object(js.Draft202012Validator, "check_schema",
+                                  wraps=js.Draft202012Validator.check_schema) as check:
+            first = validators_for(tools)
+            second = validators_for(json.loads(json.dumps(tools)))
+            self.assertEqual(check.call_count, len(tools))
+            self.assertIsNot(first["fn0"], second["fn0"])
+            spec = tools[0]["function"]["parameters"]
+            spec["properties"]["n"]["const"] = -1
+            edited = validators_for(tools[:1])
+            self.assertTrue(edited["fn0"].is_valid({"n": -1}))
+            self.assertFalse(first["fn0"].is_valid({"n": -1}))
+            self.assertTrue(second["fn0"].is_valid({"n": 0}))
+            with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="0"):
+                validators_for(tools[:1])
+            self.assertEqual(check.call_count, len(tools) + 2)
+            # A tuple serializes exactly like the valid list in the cache.
+            spec["required"] = ("n",)
+            for _ in range(2):
+                with self.assertRaises(BadRequest):
+                    validators_for(tools[:1])
+            self.assertEqual(check.call_count, len(tools) + 4)
+
+    def test_checked_schemas_keep_supplementary_characters_distinct(self):
+        import json_schema_dfa as js
+        from engine_frontend import BadRequest, parse_chat_params
+        from qwen4_tools import validators_for
+
+        scalar, pair = "\U00010000", "\ud800\udc00"
+        spec = {"required": [scalar, pair]}
+        invalid = {"required": [scalar, scalar]}
+        self.assertEqual(json.dumps(spec), json.dumps(invalid))
+        with mock.patch.dict(os.environ, DANKATTN_GRAMMAR_CACHE="1"), \
+                mock.patch.object(js, "_CHECKED_SCHEMAS", js._LRU(8)):
+            parse_chat_params({"response_format": {"type": "json_schema", "json_schema": {"schema": spec}}})
+            with self.assertRaises(BadRequest):
+                parse_chat_params({"response_format": {"type": "json_schema", "json_schema": {"schema": invalid}}})
+            with self.assertRaises(BadRequest):
+                validators_for([{"function": {"name": "test", "parameters": invalid}}])
+
     def test_pattern_intersections_have_per_choice_budgets(self):
         letters = "abcdefghij"
         schema = {"type": "object", "additionalProperties": False,

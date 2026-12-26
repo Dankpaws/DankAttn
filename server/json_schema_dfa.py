@@ -79,7 +79,9 @@ class _LRU:
 
 
 _GRAMMARS = _LRU(64)
-_CHECKED_SCHEMAS = _LRU(64)
+# Each tool can have its own parameters schema. Retain only the digest and
+# a success marker, so large tool lists fit without keeping requests alive.
+_CHECKED_SCHEMAS = _LRU(512)
 _MASKS = _LRU(4096, max_ids=8 * 1024 * 1024)  # also bound the many 248K-entry free-text masks
 _TOKEN_CLASSES = _LRU(4)
 
@@ -538,11 +540,10 @@ def schema_validator(schema):
             for child in resource.subresources():
                 budget.spend()
                 pending.append((child, resolver.in_subresource(child)))
-        # Repeated strict responses often use the same schema for every
-        # turn. Cache only a successful Draft meta-schema check. The bounded
-        # walk above and all per-request resolver and evaluation state stay
-        # independent, including after a schema is edited in place.
-        cacheable = isinstance(schema, _RequestSchema) and _grammar_cache_enabled() and _wire_schema(schema)
+        # Tool parameters arrive as plain dictionaries. Cache only a
+        # successful Draft meta-schema check, for any JSON-shaped schema.
+        # The bounded walk above and each request's validator stay independent.
+        cacheable = _grammar_cache_enabled() and _wire_schema(schema)
         fingerprint = _fingerprint(schema) if cacheable else None
         if fingerprint is None or _CHECKED_SCHEMAS.get(fingerprint) is None:
             Draft202012Validator.check_schema(schema)
@@ -995,8 +996,10 @@ class _Frame:
 
 
 def _fingerprint(schema: dict) -> bytes:
-    canonical = exact_dumps(schema, sort_keys=True, ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("ascii")).digest()
+    # ASCII JSON escapes spell a supplementary character and two explicit
+    # surrogate code points identically. Draft's uniqueItems distinguishes them.
+    canonical = exact_dumps(schema, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).digest()
 
 
 class JsonSchemaDFA:
