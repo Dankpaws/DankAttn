@@ -1643,6 +1643,7 @@ void Model::reset_synced() {
   mtp_pos = 0;
   mtp_lane_origin = 0;
   mtp_synced = false;
+  mtp_boundary = {};
   df2_ctx_pos = 0;
   df2_valid_len = 0;
   df2_lane_pos = UINT32_MAX;

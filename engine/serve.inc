@@ -1631,12 +1631,6 @@ struct Server {
       if (k) set_sampling(m, *g[k]);
       qwen::SpecStats st;
       if (use_spec) m.mtp_pos = m.pos;
-      if (use_spec && !m.has_df2 && dankattn::qwen_pf::repair_mtp_pair(P, reused, g[0]->ids[P], g[k]->ids[P])) {
-        double ms;
-        m.mtp_pos = uint32_t(P - 1);
-        m.mtp_forward({g[k]->ids[P]}, m.h_last_row, 0, &ms, /*cache_only=*/true);
-        st.prefill_ms += ms;
-      }
       x[k] = m.feed(std::vector<uint32_t>(g[k]->ids.begin() + P, g[k]->ids.end()), use_spec, &st);
       if (use_spec) {
         memcpy(m.seed_h_lane[k].contents, m.seed_h.contents, m.seed_h.length);

@@ -2,6 +2,7 @@
 #pragma once
 #include "core/pack_identity.h"
 #include "core/pack.h"
+#include "core/qwen_prefill.h"
 #include "core/mtl4.h"
 #include "core/burst_edit.h"
 #include "mtl.h"
@@ -383,8 +384,7 @@ struct Model {
   Checkpoint snapshot();                 // recurrent state now (not kept in ckpts)
   void rollback(const Checkpoint& c);
   // Become a copy of `src` at its current position (src.pos <= cap): the attention caches up to src.pos,
-  // the recurrent state and the history. Both must be built on the same pack. MTP state is not copied
-  // (mtp_synced = false), so a speculative request on this slot re-prefills unless it is a lane.
+  // the recurrent state, history and any synchronized draft context. Both must be built on the same pack.
   void fork_from(const Model& src);
   // start from src's history[0:p], where p is src's newest checkpoint at or below `common` (src keeps
   // running: its cache rows below p are final). Returns p, 0 when src has no such checkpoint.
@@ -498,6 +498,7 @@ struct Model {
   bool lane_rows = false;  // a forward_lanes step is being encoded: sampling comes from row_samp only
   id<MTLComputePipelineState> k_sample;
   bool mtp_synced = false;
+  dankattn::qwen_pf::MtpBoundary mtp_boundary;
   static constexpr uint32_t CKPT = 1024;  // checkpoint spacing; older ones thinned to 8192
   size_t ckpt_keep = 8, ckpt_far = 8192, ckpt_pins = 4;
   uint64_t pin_tick = 0;

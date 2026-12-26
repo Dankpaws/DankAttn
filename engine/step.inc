@@ -2228,6 +2228,10 @@ bool Model::restore_ckpt(size_t common) {
   pos = c.pos;
   conv_par = c.conv_par;
   ple_par = c.ple_par;
+  if (mtp_synced) {
+    mtp_boundary = mtp_boundary.checkpoint(pos, history);
+    mtp_pos = pos;
+  }
   history.resize(pos);
   lk.clear_all();
   if (has_df2) {
@@ -2321,6 +2325,7 @@ void Model::fork_from(const Model& src) {
   lk.clear_all();
   mtp_synced = copy_mtp;
   mtp_pos = copy_mtp ? src.mtp_pos : 0;
+  mtp_boundary = copy_mtp ? src.mtp_boundary : dankattn::qwen_pf::MtpBoundary{};
   df2_synced = copy_df2;
   df2_ctx_pos = copy_df2 ? src.df2_ctx_pos : 0;
   df2_valid_len = copy_df2 ? std::min(src.df2_ctx_pos, df2_cap) : 0;
@@ -2580,6 +2585,7 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms, bool all
   history = std::move(toks);
   lk.clear_all();  // rebuilt from history by the next speculative round (lk.sync_history), as after restore_ckpt
   mtp_synced = false;  // the MTP head is not saved: with DFlash2 the slot path does not use it
+  mtp_boundary = {};
   mtp_pos = 0;
   df2_ctx_pos = ring_pos;
   df2_valid_len = with_df2 ? std::min(ring_pos, df2_cap) : 0;
@@ -2684,7 +2690,8 @@ size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
       cp(ck->df2_blob, (size_t(l) * 2 + 1) * n, df2_L[l].v_cache, n);
     }
   }
-  if (has_mtp && mtp.attn) {  // draft-head cache, valid where the source fed with its MTP pass
+  const bool copy_mtp = has_mtp && mtp.attn && src.mtp_synced && P <= src.mtp_pos;
+  if (copy_mtp) {
     kv_copy(bl, src.mtp, src.kv_cap, mtp, P);
     cp(src.mtp.rawk, 0, mtp.rawk, P * ihd * 2);
     cp(src.mtp.bk, 0, mtp.bk, (P / ratio) * ihd * 4);
@@ -2701,8 +2708,9 @@ size_t Model::fork_prefix(Model& src, size_t common, bool copy_df2) {
   for (const auto& s : src.vspans)
     if (s.kv0 < P) vspans.push_back({s.kv0, s.n, s.hm, s.wm, s.hash, nullptr, nullptr});
   lk.clear_all();
-  mtp_synced = false;
-  mtp_pos = 0;
+  mtp_synced = copy_mtp;
+  mtp_pos = copy_mtp ? pos : 0;
+  mtp_boundary = copy_mtp ? src.mtp_boundary.checkpoint(pos, src.history) : dankattn::qwen_pf::MtpBoundary{};
   df2_synced = restore_df2;
   df2_ctx_pos = pos;
   df2_valid_len = restore_df2 ? std::min(pos, df2_cap) : 0;
@@ -3217,6 +3225,14 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
   // they happen to end at the same position with the same sampled anchor.
   df2_lane_pos = UINT32_MAX;
   mtp_lane_origin = 0;
+  // Re-pair a restored or forked prefill row before the first new row
+  // consumes its K/V. A normal sequential cut already has the right token.
+  if (with_mtp && !has_df2 && mtp_synced && !toks.empty() && mtp_boundary.repair(pos, toks.front())) {
+    double ms;
+    mtp_pos = pos - 1;
+    mtp_forward({toks.front()}, h_last_row, 0, &ms, /*cache_only=*/true);
+    if (st) st->prefill_ms += ms;
+  }
   static const bool PRE_ROWS = !(getenv("DANKATTN_PRE_ROWS") && atoi(getenv("DANKATTN_PRE_ROWS")) == 0);
   uint32_t last = with_mtp && !has_df2 && !need_last ? mtp_next : 0;
   size_t i = 0;
@@ -3334,6 +3350,7 @@ uint32_t Model::feed(const std::vector<uint32_t>& toks, bool with_mtp, SpecStats
     if (pos % CKPT == 0) save_ckpt();
   }
   mtp_synced = with_mtp && !has_df2;
+  mtp_boundary = mtp_synced ? dankattn::qwen_pf::MtpBoundary{pos, last} : dankattn::qwen_pf::MtpBoundary{};
   // Never publish a provisional ring to a fork or a cache writer.
   df2_synced = with_mtp && has_df2 && !remaining;
   return last;
@@ -3433,12 +3450,6 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
     const size_t resume = spec && has_df2 ? draft_checkpoint(common, feed_end) : common;
     if ((!spec || has_df2 || mtp_synced) && resume > 0 && restore_ckpt(resume)) {
       reuse = pos;
-      if (spec && !has_df2) {
-        mtp_pos = pos - 1;
-        auto d = mtp_forward({prompt[pos]}, h_last_row, 0);
-        seed = d.back();
-        copy_mtp_to_seed(0);
-      }
     } else {
       reset();
     }

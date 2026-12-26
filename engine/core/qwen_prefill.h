@@ -53,12 +53,21 @@ inline std::vector<uint32_t> mtp_inputs(std::span<const uint32_t> toks, size_t f
   inputs.back() = first + count < toks.size() ? toks[first + count] : last;
   return inputs;
 }
-// Fanout copies the driver's last pair unless the entire prefix came from
-// an older request. Only repeat that MTP row when its successor differs or
-// is unknown. All lanes keep the original target-model prefix cut.
-constexpr bool repair_mtp_pair(size_t prefix, size_t reused, uint32_t driver, uint32_t member) {
-  return prefix && (reused == prefix || driver != member);
-}
+// The pair at end - 1 belongs to the *next* token, which may change when
+// a checkpoint is restored, a prefill is cancelled, or a sibling forks.
+// h_last_row is usable only at the boundary that saved it, never after a
+// later decode. Record the live successor even at the very end of history.
+struct MtpBoundary {
+  uint32_t end = 0, successor = UINT32_MAX;
+
+  constexpr bool repair(uint32_t pos, uint32_t first) const {
+    return pos && pos == end && first != successor;
+  }
+  constexpr MtpBoundary checkpoint(uint32_t at, std::span<const uint32_t> history) const {
+    if (at == end) return *this;
+    return {at, at < history.size() ? history[at] : UINT32_MAX};
+  }
+};
 
 // A late fork can skip only whole prefill tiles. Keep the sampling anchor
 // and, for DF2, enough real prompt rows to rebuild the entire draft window.

@@ -29,13 +29,31 @@ static void check_mtp_cuts() {
     }
     assert(actual == whole);
   }
-  // Member 1 forks the same trunk, but the token following the prefix differs.
+  // A cancelled slice can have a known successor not present in history.
+  // An older checkpoint, in contrast, can read its successor from history.
+  MtpBoundary edge{2048, 99};
+  assert(edge.checkpoint(2048, std::span(prompt).first(2048)).repair(2048, 0));
+  assert(!edge.checkpoint(2048, prompt).repair(2048, 99));
+  assert(!edge.repair(2049, 0));  // A later decode no longer owns that hidden row.
+  assert(!edge.checkpoint(1024, prompt).repair(1024, prompt[1024]));
+  assert(edge.checkpoint(1024, prompt).repair(1024, 0));
+  // A branch can diverge at an earlier restored checkpoint and then
+  // diverge *again* when a member forks the driver's shared prefix.
   for (size_t cut : {0u, 1u, 2048u, 4096u}) {
-    for (size_t reused : {size_t(0), cut}) for (bool diverge : {false, true}) {
+    for (size_t reused : {size_t(0), cut / 2, cut}) for (bool diverge : {false, true}) {
       auto member = prompt;
       if (diverge) member[cut] = 7;
-      auto pairs = mtp_inputs(std::span(prompt).first(cut), 0, cut, reused == cut ? bonus : prompt[cut]);
-      if (repair_mtp_pair(cut, reused, prompt[cut], member[cut])) pairs.back() = member[cut];
+      auto old = prompt;
+      old[reused] = 77;
+      auto pairs = mtp_inputs(std::span(old).first(reused), 0, reused, old[reused]);
+      auto at = MtpBoundary{uint32_t(old.size()), bonus}.checkpoint(uint32_t(reused), old);
+      if (reused < cut) {
+        if (at.repair(uint32_t(reused), prompt[reused])) pairs.back() = prompt[reused];
+        auto middle = mtp_inputs(std::span(prompt).first(cut), reused, cut - reused, prompt[cut]);
+        pairs.insert(pairs.end(), middle.begin(), middle.end());
+        at = {uint32_t(cut), prompt[cut]};
+      }
+      if (at.repair(uint32_t(cut), member[cut])) pairs.back() = member[cut];
       auto tail = mtp_inputs(std::span(member).subspan(cut), 0, member.size() - cut, bonus);
       pairs.insert(pairs.end(), tail.begin(), tail.end());
       assert(pairs == mtp_inputs(member, 0, member.size(), bonus));
