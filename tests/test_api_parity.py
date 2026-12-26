@@ -223,6 +223,74 @@ def _build_test_app(script_fn):
 # ── Tests ────────────────────────────────────────────────────────────────────
 
 class TestEngineDelivery(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_during_prefill_and_stream_handoff(self):
+        async def exercise(path, payload, version, stream, after_first):
+            app, eng = _build_test_app(None)
+            ef.install_security_middleware(app)
+            loop = asyncio.get_running_loop()
+            disconnected = asyncio.Event()
+            cancelled = []
+            eng.cancel = cancelled.append
+
+            def submit(ids, limit, spec, t, p, k, seed, cb, **opts):
+                eng._rid += 1
+                if after_first:
+                    cb(ord("Y"))
+                elif eng._rid == payload.get("n", 1):
+                    loop.call_soon_threadsafe(disconnected.set)
+                return eng._rid  # Hold the request open until cancelled.
+
+            eng.submit = submit
+            data = json.dumps(dict(payload, stream=stream)).encode()
+            body = [{"type": "http.request", "body": data, "more_body": False}]
+            reading = False
+
+            async def receive():
+                nonlocal reading
+                self.assertFalse(reading, "two concurrent ASGI receive owners")
+                if body:
+                    return body.pop()
+                reading = True
+                try:
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+                finally:
+                    reading = False
+
+            async def send(event):
+                if after_first and event["type"] == "http.response.body" and event.get("body"):
+                    disconnected.set()
+
+            scope = dict(type="http", asgi=dict(version="3.0", spec_version=version), http_version="1.1",
+                         method="POST", path=path, query_string=b"", scheme="http",
+                         headers=[(b"host", b"127.0.0.1"), (b"content-type", b"application/json")])
+            await asyncio.wait_for(app(scope, receive, send), 2)
+            self.assertTrue(disconnected.is_set())
+            self.assertCountEqual(cancelled, range(1, payload.get("n", 1) + 1))
+            self.assertFalse(reading)
+
+        messages = [dict(role="user", content="hello")]
+        routes = {"/v1/chat/completions": dict(messages=messages, n=2), "/v1/completions": dict(prompt="hi", n=2),
+                  "/v1/messages": dict(messages=messages, max_tokens=8), "/v1/responses": dict(input="hi")}
+        for version in ("2.3", "2.4"):
+            for path, payload in routes.items():
+                for stream, after in ((False, False), (True, False), (True, True)):
+                    with self.subTest(version=version, path=path, stream=stream, after_first=after):
+                        await exercise(path, payload, version, stream, after)
+
+    async def test_first_token_and_disconnect_in_same_turn(self):
+        from unittest.mock import AsyncMock, Mock
+        request = Request({"type": "http"}, receive=AsyncMock(return_value={"type": "http.disconnect"}))
+        q = asyncio.Queue()
+        q.put_nowait(ord("Y"))
+        eng = Mock()
+        response = await ef.run_chat_completion_n(
+            request, {"stream": True}, eng, [(11, q, ef.Splitter(FakeTokenizer(), False, "", ()))],
+            rid="test", created=0, model_id="test", max_new=8, stop_strs=[],
+            parse_tools_for_sp=None, use_tools=False)
+        self.assertEqual(response.status_code, 499)
+        eng.cancel.assert_called_once_with(11)
+
     async def test_busy_lanes_still_poll_disconnect(self):
         from completion import Choice, records
         from unittest.mock import AsyncMock, patch

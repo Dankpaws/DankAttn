@@ -62,7 +62,17 @@ class OwnedEventStream(StreamingResponse):
 
     async def __call__(self, scope, receive, send):
         try:
-            await super().__call__(scope, receive, send)
+            # Starlette listens for disconnects before ASGI 2.4. On newer
+            # transports it waits for a send failure, which cannot arrive
+            # while the engine is quiet.
+            spec = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
+            if spec >= (2, 4):
+                try:
+                    await while_connected(receive, super().__call__(scope, receive, send))
+                except ClientGone:
+                    return
+            else:
+                await super().__call__(scope, receive, send)
         finally:
             # An unstarted async generator never enters its finally block.
             await self.aclose()
@@ -78,6 +88,38 @@ class BadRequest(Exception):
 
 class ClientGone(Exception):
     pass
+
+
+async def _wait_for_disconnect(receive):
+    # A nonblocking Request.is_disconnected() probe can miss a disconnect
+    # inside HTTP middleware. Keep one read outstanding after body consumption.
+    try:
+        while (await receive())["type"] != "http.disconnect":
+            await asyncio.sleep(0)
+    except OSError:
+        pass  # transport closed
+
+
+async def while_connected(receive, work):
+    """Cancel work on disconnect and relinquish receive before returning."""
+    if receive is None:
+        return await work
+    worker = asyncio.ensure_future(work)
+    watcher = asyncio.create_task(_wait_for_disconnect(receive))
+    try:
+        done, _ = await asyncio.wait((worker, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if worker in done:
+            # Preserve errors (including ASGI 2.4 send failures) even when
+            # receive observes the disconnect in the same event loop turn.
+            result = worker.result()
+            if watcher not in done:
+                return result
+        watcher.result()
+        raise ClientGone
+    finally:
+        worker.cancel()
+        watcher.cancel()
+        await asyncio.gather(worker, watcher, return_exceptions=True)
 
 
 class ModelOutputError(Exception):
@@ -1023,15 +1065,9 @@ class EngineProc:
         start = time.monotonic()
         q = asyncio.Queue()
 
-        # json_body has consumed the request. Through HTTP middleware a
-        # nonblocking is_disconnected() poll may never see a disconnect.
-        # Keep one receive pending even when the tree emits no frames.
         async def watch_disconnect():
             try:
-                while (await request.receive())["type"] != "http.disconnect":
-                    await asyncio.sleep(0)
-            except OSError:
-                pass  # Transport closed.
+                await _wait_for_disconnect(request.receive)
             except Exception as exc:
                 q.put_nowait(exc)
                 return

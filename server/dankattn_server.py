@@ -666,8 +666,8 @@ async def _linear_chat(request, body, p):
     if QWEN4 is not None:
         async def on_end(choice, stats):
             async def submit(prefix, left):
-                if await request.is_disconnected():
-                    raise ClientGone
+                # The enclosing completion watches the connection while
+                # submitting a continuation and owns the ASGI receive call.
                 cb = eng.metered(_make_track(choice.queue, None))
                 try:
                     return await eng.submit_async(prefix, left, spec, temp, top_p, top_k, seed, cb,
