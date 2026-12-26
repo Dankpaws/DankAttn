@@ -502,16 +502,25 @@ static size_t prefill_full(qwen::Model& m, const Req& q, const std::vector<uint3
 // shared logits. Only save later rows when a jump actually occurs.
 template<class Emit>
 static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok, Emit emit, std::deque<uint32_t>& force, bool& length,
-                        size_t pending_bytes = 0, uint32_t selected = UINT32_MAX, double* verify_ms = nullptr) {
-  // Select the forced token on this row to retain logprobs and penalty counts.
-  if (!q.control.parked() && !force.empty()) {
-    selected = force.front();
-    force.pop_front();
-  } else if (observe_only(q)) {
-    if (selected == UINT32_MAX) selected = static_cast<const uint32_t*>(m.amax_i.contents)[off / row_stride(m)];
-    if (selected >= m.vocab) {
-      q.failure = "sampling failed: native token outside the vocabulary";
-      return false;
+                        size_t pending_bytes = 0, uint32_t winner = UINT32_MAX, double* verify_ms = nullptr) {
+  const bool native = native_unrestricted_ok(q);
+  uint32_t selected = UINT32_MAX;
+  if (!q.control.parked()) {
+    q.control.native = UINT32_MAX;
+    // An explicit choice also goes through the sampler for logprobs and penalties.
+    if (!force.empty()) {
+      selected = force.front();
+      force.pop_front();
+    } else if (observe_only(q) || native) {
+      // Joint forwards return the driver's choices by value. Only a local
+      // forward (prefill or slot decode) writes this lane's private amax_i.
+      if (winner == UINT32_MAX) winner = static_cast<const uint32_t*>(m.amax_i.contents)[off / row_stride(m)];
+      if (winner >= m.vocab) {
+        q.failure = "sampling failed: native token outside the vocabulary";
+        return false;
+      }
+      if (native) q.control.native = winner;
+      else selected = winner;
     }
   }
   std::vector<uint8_t> pending;
@@ -521,14 +530,15 @@ static bool sample_full(qwen::Model& m, const Req& q, size_t off, uint32_t& tok,
     size_t last = 0;
     for (size_t i = 0; i < f.size(); i += qwen::MP) {
       double ms = 0;
-      last = m.step({f.begin() + i, f.begin() + std::min(f.size(), i + qwen::MP)}, &ms).size() - 1;
+      const auto choices = m.step({f.begin() + i, f.begin() + std::min(f.size(), i + qwen::MP)}, &ms);
+      last = choices.size() - 1;
+      if (native) q.control.native = choices.back();
       if (verify_ms) *verify_ms += ms;
     }
     return last * row_stride(m);
   };
   const bool sampled = dankattn::sched::sample_or_jump_forward_gpu(
-      inbox_state(), q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok, emit, feed_ff, m.cap, length, m.mtl4, selected,
-      native_unrestricted_ok(q) ? static_cast<const uint32_t*>(m.amax_i.contents) : nullptr);
+      inbox_state(), q, gpu_sampler(), m.C, m.logits, off, m.vocab, 0.0f, m.pos, tok, emit, feed_ff, m.cap, length, m.mtl4, selected);
   if (!pending.empty()) memcpy(next, pending.data(), pending.size());
   return sampled;
 }
@@ -1012,7 +1022,7 @@ struct Server {
   }
   // Sample the current logits row on an exact (constrained/logprobs/penalties) pool lane and emit it.
   // Returns true while the run remains active, false when finished/cancelled.
-  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0, uint32_t selected = UINT32_MAX) {
+  bool exact_sample_and_emit(Run& r, size_t logits_off, size_t pending_bytes = 0, uint32_t winner = UINT32_MAX) {
     qwen::Model& m = *lanes[r.lane];
     auto emit_e = [&](uint32_t t) -> bool {
       {
@@ -1025,7 +1035,7 @@ struct Server {
       return r.n >= r.max_new || m.pos + 2 >= m.cap;
     };
     uint32_t tok = 0;
-    const bool sampled = sample_full(m, *r.q, logits_off, tok, emit_e, r.force, r.length, pending_bytes, selected);
+    const bool sampled = sample_full(m, *r.q, logits_off, tok, emit_e, r.force, r.length, pending_bytes, winner);
     if (!sampled) {
       std::lock_guard<std::mutex> g(out_mu);
       flush();
@@ -1230,8 +1240,7 @@ struct Server {
         const size_t i = indices[start + j];
         Run& r = *runs[i];
         if (r.exact) {
-          const uint32_t selected = observe_only(*r.q) ? choices[j][0] : UINT32_MAX;
-          if (!exact_sample_and_emit(r, j * stride, (count - j - 1) * stride, selected)) done.push_back(i);
+          if (!exact_sample_and_emit(r, j * stride, (count - j - 1) * stride, choices[j][0])) done.push_back(i);
           continue;
         }
         if (r.spec) {  // a plain step skipped a draft position

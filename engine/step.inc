@@ -4205,22 +4205,26 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
       } else {
         uint32_t n_cand = 1u;
         while (n_cand <= E && (!xh->constrained || n_cand <= pm.size())) n_cand++;
+        auto mask_at = [&](uint32_t r) -> const std::vector<uint32_t>* {
+          if (!xh->constrained) return nullptr;
+          return r == 0 ? &xmask : &pm[r - 1];
+        };
         std::vector<uint32_t> g_batch;
-        bool used_batch = false;
-        if (n_cand > 1u) {
-          std::vector<const std::vector<uint32_t>*> allows(n_cand, nullptr);
-          if (xh->constrained) {
-            allows[0] = &xmask;
-            for (uint32_t r = 1u; r < n_cand; r++) allows[r] = (r - 1u < pm.size()) ? &pm[r - 1u] : nullptr;
-          }
-          used_batch = xh->sample_batch(logits, vocab, allows, p0 + 1, n_cand, g_batch);
-        }
+        bool tried_batch = false, used_batch = false;
         for (uint32_t r = 0;; r++) {
-          if (used_batch && r < g_batch.size() && g_batch[r] < vocab) {
-            g[r] = g_batch[r];
-          } else {
-            const std::vector<uint32_t>* allow = r == 0 ? &xmask : (r - 1 < pm.size() ? &pm[r - 1] : nullptr);
-            g[r] = xh->sample(logits, size_t(r) * row_b, allow, p0 + 1 + r, r);
+          const auto* allow = mask_at(r);
+          // The trunk already sampled g[r] with this row's seed. A later
+          // mask must never switch an unrestricted row to a different RNG.
+          // Defer the exact dispatch until a row actually needs it.
+          if (!xh->fuse_unrestricted || (allow && !allow->empty())) {
+            if (!tried_batch && r + 1 < n_cand) {
+              tried_batch = true;
+              std::vector<const std::vector<uint32_t>*> allows(n_cand);
+              for (uint32_t i = 0; i < n_cand; ++i) allows[i] = mask_at(i);
+              used_batch = xh->sample_batch(logits, vocab, allows, p0 + 1, n_cand, g_batch);
+            }
+            g[r] = used_batch && r < g_batch.size() && g_batch[r] < vocab
+                ? g_batch[r] : xh->sample(logits, size_t(r) * row_b, allow, p0 + 1 + r, r);
           }
           if (xh->cancelled()) break;
           if (r < E && g[r] == c[r] && (!xh->constrained || r < pm.size()) && !is_stop(g[r])) continue;
