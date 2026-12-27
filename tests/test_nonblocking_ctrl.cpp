@@ -98,6 +98,38 @@ static void delayed_mask() {
   assert(a.turn(in, buf, 0) && a.token == 6 && a.q->packed_mask.words.empty());
 }
 
+static void native_mask_timing() {
+  sched::Inbox in;
+  Scratch buf;
+  Lane a(in, 1, 64), b(in, 2, 64);
+  // Emulate sampled (non-argmax) choices from a joint forward.
+  a.q->control.native = 3;
+  b.q->control.native = 7;
+  push(in, 2, {});
+  assert(a.turn(in, buf, 11) && a.q->control.parked());
+  assert(b.turn(in, buf, 12) && b.token == 7);
+  buf.fill(42);
+  const auto other = buf;
+  push(in, 1, {}, true);
+  assert(a.turn(in, buf, 0) && a.q->control.parked() && a.feeds == 0);
+  assert(buf == other && a.q->control.row.size() == V);
+  push(in, 1, {});
+  assert(a.turn(in, buf, 0) && a.token == 3);
+  assert(buf == other && a.q->control.row.empty());
+  // A restricted row still needs logits. A forced token outranks an
+  // unrestricted draw even if the forced row had to park.
+  push(in, 2, {8});
+  assert(b.turn(in, buf, 12) && b.token == 8);
+  assert(a.turn(in, buf, 11, 9) && a.q->control.parked());
+  push(in, 1, {});
+  assert(a.turn(in, buf, 0) && a.token == 9);
+  Lane penalized(in, 3);
+  penalized.q->control.native = 3;
+  push(in, 3, {});
+  assert(penalized.turn(in, buf, 11) && penalized.token == 11);
+  assert(penalized.q->seen_counts.at(11) == 1);
+}
+
 static void slot_yield() {
   sched::Inbox in;
   Scratch buf;
@@ -359,6 +391,7 @@ static void stress() {
 
 int main() {
   delayed_mask();
+  native_mask_timing();
   slot_yield();
   wire_cancel();
   jumps();

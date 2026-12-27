@@ -20,11 +20,11 @@ from fastapi.responses import Response, StreamingResponse
 import uvicorn
 
 from engine_frontend import (
-    BadRequest, ClientGone, ConstrainedDriver, EngineProc, PayloadTooLarge, PrefixSplicer, Unavailable, Watch,
+    BadRequest, ClientGone, ConstrainedDriver, EngineProc, OwnedEventStream, PayloadTooLarge, PrefixSplicer, Unavailable,
     add_security_args, api_error, bad_request, effective_tools, env_alias, error_response, format_logprob_entry,
     get_vocab_masker_async, install_security_middleware, is_prediction_workset, json_body, make_jinja_env, make_sse_usage_chunk,
     normalize_messages, num, parse_chat_params, parse_prediction, payload_too_large, register_common_routes,
-    run_chat_completion_n, safe_template_kwargs, unavailable,
+    run_chat_completion_n, safe_template_kwargs, unavailable, while_connected,
 )
 from parallel_2d import register_2d_routes
 
@@ -308,6 +308,22 @@ def _cand_sig(p):
     return (p.content.strip(), json.dumps([c["function"] for c in p.calls], sort_keys=True, ensure_ascii=False))
 
 
+async def _consume_stage(request, eid, queue, on_item):
+    """Read an outline, candidate group or judge pass through END."""
+    async def consume():
+        while True:
+            item = await queue.get()
+            if isinstance(item, dict):
+                return item
+            on_item(item)
+
+    try:
+        return await while_connected(request.receive, consume())
+    except BaseException:
+        eng.cancel(eid)
+        raise
+
+
 async def _collect_fpr_candidates(ids, max_new, temp, top_p, top_k, seed, budget, min_p, extra_stops, fpr, request,
                                   mode_code=1, fpr_suffixes=None):
     """Run C++ FPR in candidate/parallel-fill mode (mode_code=1 or 2): zero-copy Split-KV fork, batched DSpark.
@@ -328,26 +344,17 @@ async def _collect_fpr_candidates(ids, max_new, temp, top_p, top_k, seed, budget
     except struct.error as e:
         cb({"error": str(e)})
         raise BadRequest(f"request does not fit the engine protocol: {e}")
-    watch = Watch(q, request)
     cands = []
-    cur = None
-    stats = None
-    try:
-        while True:
-            item = await watch.get()
-            if isinstance(item, dict):
-                if "error" in item:
-                    raise Unavailable(item["error"])
-                stats = item
-                break
-            if isinstance(item, tuple) and item[0] == "cand_sep":
-                cur = {"conf": item[1], "length": bool(item[2] & 1), "toks": []}
-                cands.append(cur)
-            elif isinstance(item, int) and cur is not None:
-                cur["toks"].append(item)
-    except (ClientGone, asyncio.CancelledError):
-        eng.cancel(eid)
-        raise
+
+    def collect(item):
+        if isinstance(item, tuple) and item[0] == "cand_sep":
+            cands.append({"conf": item[1], "length": bool(item[2] & 1), "toks": []})
+        elif isinstance(item, int) and cands:
+            cands[-1]["toks"].append(item)
+
+    stats = await _consume_stage(request, eid, q, collect)
+    if "error" in stats:
+        raise Unavailable(stats["error"])
     return cands, stats
 
 
@@ -415,24 +422,18 @@ async def chat(request: Request):
         except struct.error as e:
             ocb({"error": str(e)})
             return bad_request(f"request does not fit the engine protocol: {e}")
-        owatch = Watch(oq, request)
-        otoks, st_out = [], {}
+        otoks = []
+
+        def collect_outline(it):
+            if isinstance(it, int) and it not in (END_MSG, EOS):
+                otoks.append(it)
+
         try:
-            while True:
-                it = await owatch.get()
-                if isinstance(it, dict):
-                    if "error" in it:
-                        return error_response(it["error"])
-                    st_out = it
-                    break
-                if isinstance(it, int) and it not in (END_MSG, EOS):
-                    otoks.append(it)
+            st_out = await _consume_stage(request, oeid, oq, collect_outline)
         except ClientGone:
-            eng.cancel(oeid)
             return Response(status_code=499)
-        except asyncio.CancelledError:
-            eng.cancel(oeid)
-            raise
+        if "error" in st_out:
+            return error_response(st_out["error"])
         outline_ms = (time.perf_counter() - t_fast0) * 1000.0
         raw_json = '{"sections":[' + tok.decode(otoks, skip_special_tokens=True).strip()
         sections = []
@@ -569,7 +570,7 @@ async def chat(request: Request):
                     finally:
                         if not done_f:
                             eng.cancel(feid)
-                return StreamingResponse(gen_fast_live(), media_type="text/event-stream")
+                return await OwnedEventStream.with_initial_event(gen_fast_live(), model_id=resp_model)
 
             try:
                 cands, st_fill = await _collect_fpr_candidates(
@@ -696,23 +697,12 @@ async def chat(request: Request):
                 jcb({"error": str(e)})
                 return bad_request(f"request does not fit the engine protocol: {e}")
             jps = InkParser()
-            jwatch = Watch(jq, request)
-            st2 = {}
             try:
-                while True:
-                    it = await jwatch.get()
-                    if isinstance(it, dict):
-                        if "error" in it:
-                            return error_response(it["error"])
-                        st2 = it
-                        break
-                    jps.push(it)
+                st2 = await _consume_stage(request, jeid, jq, jps.push)
             except ClientGone:
-                eng.cancel(jeid)
                 return Response(status_code=499)
-            except asyncio.CancelledError:
-                eng.cancel(jeid)
-                raise
+            if "error" in st2:
+                return error_response(st2["error"])
             jps._close()
             bm = _BOXED_RE.findall(jps.content or jps.reasoning)
             pick = 0

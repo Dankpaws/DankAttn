@@ -13,6 +13,8 @@ import subprocess
 import sys
 import textwrap
 
+import msgspec
+
 if __package__:
     from .minds_grammar import PortfolioConstraintPredicate, PredicatePrunedGrammarDriver
 else:
@@ -51,25 +53,69 @@ def _boxed(text):
     return None
 
 
+def _vote_decimal(text):
+    # Decimal.normalize() rounds to the active context first. Drop only
+    # redundant zeros, even when an answer has hundreds of significant digits.
+    number = Decimal(text)
+    if not number.is_finite():
+        raise ValueError("non-finite JSON number")
+    if not number:
+        return 0
+    sign, digits, exp = number.as_tuple()
+    end = len(digits)
+    while not digits[end - 1]:
+        end -= 1
+    if end != len(digits):
+        number = Decimal((sign, digits[:end], exp + len(digits) - end))
+    # Match ordinary integers without expanding a compact, huge exponent.
+    if number.adjusted() < 16 and number == number.to_integral_value():
+        return int(number)
+    return number
+
+
+def _vote_integer(text):
+    if len(text) > 16 and text.endswith("0"):
+        return _vote_decimal(text)
+    return int(text)
+
+
+def _reject_constant(text):
+    raise ValueError(f"{text} is not a JSON number")
+
+
+_VOTE_DECODER = json.JSONDecoder(parse_float=_vote_decimal, parse_int=_vote_integer, parse_constant=_reject_constant)
+_VOTE_ENCODER = msgspec.json.Encoder(order="sorted", decimal_format="number")
+_JSON_FENCE = re.compile(r"^```(?:json)?|```$", re.I)
+
+
+def _whole_json(text, allow_scalar):
+    text = text.strip()
+    if text.startswith("```"):
+        text = _JSON_FENCE.sub("", text).strip()
+    if not allow_scalar and not text.startswith(("{", "[")):
+        return None
+    try:
+        return _VOTE_ENCODER.encode(_VOTE_DECODER.decode(text)).decode()
+    except (ValueError, ArithmeticError, RecursionError):
+        return None
+
+
 def _json_answer(text, answer_start, *, allow_scalar=False):
-    decoder = json.JSONDecoder()
     if allow_scalar:
-        literal = re.sub(r"^```(?:json)?|```$", "", text[answer_start:].strip(), flags=re.I)
-        try:
-            return json.dumps(decoder.decode(literal.strip()), sort_keys=True, separators=(",", ":"), allow_nan=False)
-        except (ValueError, RecursionError):
-            pass
+        literal = _whole_json(text[answer_start:], True)
+        if literal is not None:
+            return literal
     # Jump over each whole object so a nested value cannot replace its parent.
     last, pos = None, 0
     while match := _JSON_START.search(text, pos):
         pos = match.start()
         try:
-            value, pos = decoder.raw_decode(text, pos)
+            value, pos = _VOTE_DECODER.raw_decode(text, pos)
             # Ignore examples before the final answer, while preserving an
             # answer marker that happens to occur inside a JSON string.
             if pos > answer_start:
-                last = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        except (ValueError, RecursionError):
+                last = _VOTE_ENCODER.encode(value).decode()
+        except (ValueError, ArithmeticError, RecursionError):
             pos += 1
     return last
 
@@ -92,6 +138,12 @@ def extract_answer(text, answer_format="auto"):
     """Canonicalize a final answer. Empty or unparseable explicit formats abstain."""
     if answer_format not in ANSWER_FORMATS:
         raise ValueError(f"answer_format must be one of {ANSWER_FORMATS}")
+    # In a complete JSON answer, "Answer:" and reasoning tags in strings
+    # are data. Only interpret prose markers if the direct parse fails.
+    if answer_format in ("json", "auto"):
+        literal = _whole_json(text, answer_format == "json")
+        if literal is not None:
+            return literal
     text = _visible(text)
     start = max((m.end() for m in _ANSWER.finditer(text)), default=0)
     final = text[start:].strip()
@@ -386,9 +438,11 @@ def constrained_search(leaves, driver, predicate=None):
         score, cost = None, None
         if complete:
             tested += 1
-            score = predicate.score(bits) if predicate else _lp(leaf)
             if predicate:
-                cost = sum(c for c, bit in zip(predicate.costs, bits) if bit == "1")
+                score, cost, objective = predicate.evaluate(bits)
+            else:
+                score = _lp(leaf)
+                objective = (score, 0)
         answer = bits if predicate else leaf["text"]
         feasible = score is not None
         row = dict(node_id=node, answer=answer, text=leaf["text"], count=count, finish_reason=reason,
@@ -396,7 +450,7 @@ def constrained_search(leaves, driver, predicate=None):
         rows.append(row)
         if feasible:
             passed += 1
-            rank = (score, -(cost or 0), count, _lp(leaf), answer)
+            rank = (*objective, count, _lp(leaf), answer)
             if best is None or rank > best:
                 best, winner, winning_row = rank, leaf, row
         elif reason == "pruned" or bits in pruned:

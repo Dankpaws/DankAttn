@@ -289,6 +289,14 @@ class Native(unittest.TestCase):
         self.assertEqual(result["metadata"]["checks"], [["pass", "failed", "failed"]])
         self.engine.run_minds.assert_not_awaited()
 
+    def test_verify_uses_exact_json_numbers(self):
+        result = self.call("verify", candidates=["0.3", "0.30000000000000001", "NaN", "Infinity"],
+                           schema={"type": "number", "multipleOf": .1})
+        self.assertEqual(result["metadata"]["checks"], [["pass", "failed", "failed", "failed"]])
+        r = self.client.post("/v1/native/verify", json=dict(candidates=["1"], schema={"$ref": "#/missing"}))
+        self.assertEqual(r.status_code, 400)
+        self.engine.run_minds.assert_not_awaited()
+
     def test_isolated_checks_and_repair(self):
         self.steps = [["x = 1"], ["x = 2"]]
         result = self.call("repair", candidates=["x = 0"], tests="assert x == 2")

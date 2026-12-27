@@ -46,6 +46,16 @@ class Proxy(unittest.IsolatedAsyncioTestCase):
             yield json.dumps(dict(stream=stream)).encode()
         return self.endpoint(SimpleNamespace(app=self.app, stream=body, receive=receive or asyncio.Event().wait))
 
+    async def test_deep_request_does_not_activate_backend(self):
+        async def body():
+            yield b'{"model":"b","prompt":"hi","extra":'
+            yield b"[" * 256 + b"]" * 256 + b"}"
+
+        with patch.object(self.router, "ensure_model", new_callable=AsyncMock) as ensure:
+            response = await self.endpoint(SimpleNamespace(app=self.app, stream=body))
+            self.assertEqual(response.status_code, 400)
+            ensure.assert_not_awaited()
+
     async def cancel_worker(self, stream):
         entered, release = asyncio.Event(), threading.Event()
         loop = asyncio.get_running_loop()

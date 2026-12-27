@@ -26,7 +26,7 @@ def versions():
     from importlib.metadata import PackageNotFoundError, version
     out = []
     for p in ("fastapi", "starlette", "uvicorn", "opentelemetry-api", "tokenizers", "jinja2", "numpy", "pillow",
-              "huggingface-hub", "jsonschema"):
+              "huggingface-hub", "jsonschema", "msgspec"):
         try:
             out.append(f"{p} {version(p)}")
         except PackageNotFoundError:
@@ -68,7 +68,7 @@ async def get(app, path):
 def main():
     sys.path.insert(0, HERE)
     try:
-        import fastapi, uvicorn, tokenizers, jinja2, numpy, PIL, jsonschema  # noqa: F401
+        import fastapi, uvicorn, tokenizers, jinja2, numpy, PIL, jsonschema, msgspec  # noqa: F401
         from huggingface_hub import snapshot_download  # noqa: F401  (dankattn pull)
     except Exception as e:
         fail("import", e)

@@ -92,7 +92,7 @@ All three runs completed with zero errors. The Dec 13 Qwen4 runs measured pre-re
 
 ## Get started
 
-Requires an Apple Silicon Mac with Metal 4, Xcode Command Line Tools, and **Python 3.11+**. The installer tracks the latest tagged release by default; this README describes `release/2026-12-20-rc` at `fb3e2ad` ([CHANGELOG.md](CHANGELOG.md)).
+Requires an Apple Silicon Mac with Metal 4, Xcode Command Line Tools, and **Python 3.11+**. The installer tracks the latest tagged release by default. This README follows the source tree. See the [changelog](CHANGELOG.md) for changes since the last release.
 
 On Qwen4 root-model startup, the engine checks the GPU's BF16 and INT8 cooperative matrix layouts and stops if either is incompatible. The probe does not validate the FP16 layout used by W16 dense kernels, and the standalone `vtower` command bypasses it. This guard is not an M4 port.
 

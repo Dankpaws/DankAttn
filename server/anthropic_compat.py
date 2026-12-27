@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from decimal import Decimal
 from json_schema_dfa import exact_dumps
 import uuid
 from fastapi import Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 
 def _anthropic_err(status: int, err_type: str, msg: str):
@@ -211,7 +212,7 @@ def openai_to_anthropic(resp: dict, model_id: str) -> dict:
         fn = tc.get("function") or {}
         raw_args = fn.get("arguments", "{}")
         try:
-            inp = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            inp = json.loads(raw_args, parse_float=Decimal) if isinstance(raw_args, str) else raw_args
         except Exception:
             inp = {}
         blocks.append({
@@ -306,7 +307,11 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
         if isinstance(res, JSONResponse):
             return res
         if isinstance(res, dict):
-            return openai_to_anthropic(res, model_id)
+            message = openai_to_anthropic(res, model_id)
+            if any(block["type"] == "tool_use" for block in message["content"]):
+                # FastAPI's default encoder rounds Decimal to float after validation.
+                return Response(exact_dumps(message), media_type="application/json")
+            return message
         if not isinstance(res, StreamingResponse):
             return res
 

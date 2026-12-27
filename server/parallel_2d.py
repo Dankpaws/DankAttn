@@ -18,11 +18,11 @@ regions decoded simultaneously in lockstep via `forward_lanes`):
 import asyncio, json, re, textwrap, time, uuid
 from contextlib import aclosing
 from fastapi import Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 
 from engine_frontend import (
     BadRequest, Splitter, Unavailable, bad_request, json_body, num, payload_too_large, unavailable,
-    PayloadTooLarge,
+    ClientGone, OwnedEventStream, PayloadTooLarge, while_connected,
 )
 
 _HOLE_RE = re.compile(r"\[\[(?:EDIT|MASK):([A-Za-z0-9_.\-]+)\]\]")
@@ -140,9 +140,9 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
                        stop_markers=("<|im_end|>", "<|endoftext|>"), use_group=True):
     """Attach /v1/infill and /v1/parallel routes to the FastAPI app."""
 
-    async def _group_events(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
-                                thinkings: list[bool], max_new: int, temp: float, top_p: float,
-                                top_k: int, seed: int, init_payload: dict, stitch_fn=None):
+    async def _group_events(region_meta: list[dict], prompts_ids: list[list[int]],
+                            thinkings: list[bool], max_new: int, temp: float, top_p: float,
+                            top_k: int, seed: int, init_payload: dict, stitch_fn=None):
         K = len(region_meta)
         loop = asyncio.get_running_loop()
         merged_q: asyncio.Queue = asyncio.Queue()
@@ -193,12 +193,7 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
             try:
                 yield "init", init_payload
                 while len(done_set) < K:
-                    if await request.is_disconnected():
-                        return
-                    try:
-                        idx, item = await asyncio.wait_for(merged_q.get(), timeout=0.5)
-                    except asyncio.TimeoutError:
-                        continue
+                    idx, item = await merged_q.get()
                     if isinstance(item, int):
                         tok_counts[idx] += 1
                         _, d_content = splitters[idx].push(item)
@@ -248,16 +243,19 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
     async def _collect_group(request: Request, region_meta: list[dict], prompts_ids: list[list[int]],
                              thinkings: list[bool], max_new: int, temp: float, top_p: float,
                              top_k: int, seed: int, stitch_fn=None):
-        gen = await _group_events(
-            request, region_meta, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, {}, stitch_fn,
-        )
-        async with aclosing(gen):
-            async for name, payload in gen:
-                if name == "error":
-                    raise Unavailable(payload["error"])
-                if name == "done":
-                    return payload
-        raise Unavailable("region generation interrupted")
+        async def collect():
+            gen = await _group_events(
+                region_meta, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, {}, stitch_fn,
+            )
+            async with aclosing(gen):
+                async for name, payload in gen:
+                    if name == "error":
+                        raise Unavailable(payload["error"])
+                    if name == "done":
+                        return payload
+            raise Unavailable("region generation interrupted")
+
+        return await while_connected(request.receive, collect())
 
     @app.post("/v1/infill")
     async def v1_infill(request: Request):
@@ -327,13 +325,15 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
         try:
             if stream:
                 gen = await _group_events(
-                    request, holes, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload, stitch_fn,
+                    holes, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload, stitch_fn,
                 )
-                return StreamingResponse(_serialize(gen), media_type="text/event-stream")
+                return await OwnedEventStream.with_initial_event(_serialize(gen))
             res = await _collect_group(
                 request, holes, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, stitch_fn,
             )
             return JSONResponse({"id": init_payload["id"], "model": model_id, **res})
+        except ClientGone:
+            return Response(status_code=499)
         except Unavailable as e:
             return unavailable(str(e))
 
@@ -390,6 +390,8 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
                 skel_res = await _collect_group(
                     request, [{"id": "skeleton"}], [s_ids], [s_th], 512, 0.0, 1.0, 0, seed,
                 )
+            except ClientGone:
+                return Response(status_code=499)
             except Unavailable as e:
                 return unavailable(str(e))
             raw = _strip_fences(skel_res["regions"].get("skeleton", "")).strip()
@@ -433,12 +435,14 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
         try:
             if stream:
                 gen = await _group_events(
-                    request, regions, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload,
+                    regions, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed, init_payload,
                 )
-                return StreamingResponse(_serialize(gen), media_type="text/event-stream")
+                return await OwnedEventStream.with_initial_event(_serialize(gen))
             res = await _collect_group(
                 request, regions, prompts_ids, thinkings, max_new, temp, top_p, top_k, seed,
             )
             return JSONResponse({"id": init_payload["id"], "model": model_id, **res})
+        except ClientGone:
+            return Response(status_code=499)
         except Unavailable as e:
             return unavailable(str(e))

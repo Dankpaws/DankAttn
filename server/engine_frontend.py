@@ -2,6 +2,7 @@
 import codecs
 import asyncio, collections, concurrent.futures, hashlib, hmac, itertools, json, math, os, re, struct, subprocess, sys, threading, time, urllib.parse, uuid
 
+from decimal import Decimal
 from functools import lru_cache
 
 import jinja2
@@ -12,8 +13,9 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from anthropic_compat import register_anthropic_routes
-from json_schema_dfa import (WireFloat, token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, pack_u32_ids,
+from json_schema_dfa import (token_bytes, JsonSchemaDFA, MaskIds, VocabMasker, WireFloat, pack_u32_ids,
                              parse_response_format, schema_system_hint, schema_validator, validate_json_schema)
+from request_json import decode_request
 from responses_compat import register_responses_routes
 
 # Until 2026-12 the Qwen engine and its scripts used the OPUS_ prefix. Copy each OPUS_<X> to DANKATTN_<X>
@@ -38,10 +40,23 @@ def env_alias(canonical: str, legacy: str | None = None, default: str = "") -> s
 class OwnedEventStream(StreamingResponse):
     """Release already acquired resources even if sending headers fails."""
 
-    def __init__(self, source, release):
+    def __init__(self, source, release, *, model_id=None):
+        self.model_id = model_id
         self._source = source
         self._release = release
         super().__init__(self._events(), media_type="text/event-stream")
+
+    @classmethod
+    async def with_initial_event(cls, source, *, model_id=None):
+        """Arm a generator's cleanup before headers when its first event is immediate."""
+        first = await anext(source)
+
+        async def events():
+            yield first
+            async for event in source:
+                yield event
+
+        return cls(events(), source.aclose, model_id=model_id)
 
     async def aclose(self):
         release, self._release = self._release, None
@@ -61,7 +76,17 @@ class OwnedEventStream(StreamingResponse):
 
     async def __call__(self, scope, receive, send):
         try:
-            await super().__call__(scope, receive, send)
+            # Starlette listens for disconnects before ASGI 2.4. On newer
+            # transports it waits for a send failure, which cannot arrive
+            # while the engine is quiet.
+            spec = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
+            if spec >= (2, 4):
+                try:
+                    await while_connected(receive, super().__call__(scope, receive, send))
+                except ClientGone:
+                    return
+            else:
+                await super().__call__(scope, receive, send)
         finally:
             # An unstarted async generator never enters its finally block.
             await self.aclose()
@@ -77,6 +102,48 @@ class BadRequest(Exception):
 
 class ClientGone(Exception):
     pass
+
+
+async def _wait_for_disconnect(receive):
+    # A nonblocking Request.is_disconnected() probe can miss a disconnect
+    # inside HTTP middleware. Keep one read outstanding after body consumption.
+    try:
+        while (await receive())["type"] != "http.disconnect":
+            await asyncio.sleep(0)
+    except OSError:
+        pass  # transport closed
+
+
+async def while_connected(receive, work):
+    """Cancel work on disconnect and relinquish receive before returning."""
+    if receive is None:
+        return await work
+    worker = asyncio.ensure_future(work)
+    # A reply or a first event may be buffered already. Give the worker its
+    # first turn before starting a receive through every HTTP middleware.
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+    if worker.done():
+        return worker.result()
+    watcher = asyncio.create_task(_wait_for_disconnect(receive))
+    try:
+        done, _ = await asyncio.wait((worker, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if worker in done:
+            # Preserve errors (including ASGI 2.4 send failures) even when
+            # receive observes the disconnect in the same event loop turn.
+            result = worker.result()
+            if watcher not in done:
+                return result
+        watcher.result()
+        raise ClientGone
+    finally:
+        worker.cancel()
+        watcher.cancel()
+        await asyncio.gather(worker, watcher, return_exceptions=True)
 
 
 class ModelOutputError(Exception):
@@ -142,12 +209,8 @@ def parse_tool_choice(body):
         if not isinstance(name, str) or not name.strip():
             raise BadRequest("tool_choice function must specify a non-empty name")
         name = name.strip()
-        avail = {
-            (t.get("function") or {}).get("name")
-            for t in tools
-            if isinstance(t, dict) and t.get("type") == "function"
-        }
-        if name not in avail:
+        if not any(t.get("type") == "function" and t.get("function", {}).get("name") == name
+                   for t in tools):
             raise BadRequest(f"tool_choice function {name!r} is not in tools")
         return "function", name
     raise BadRequest("tool_choice must be 'auto', 'none', 'required', or {type: 'function', function: {name}}")
@@ -329,17 +392,23 @@ def normalize_messages(body, keep_vision=False, *, object_arguments=False):
         if not isinstance(m, dict):
             raise BadRequest("each message must be an object")
         m = dict(m)
-        if isinstance(m.get("content"), list):
-            if not all(isinstance(p, dict) for p in m["content"]):
-                raise BadRequest("content parts must be objects")
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    raise BadRequest("content parts must be objects")
+                if part.get("type") == "text" and not isinstance(part.get("text"), str):
+                    raise BadRequest("text content parts require a text string")
             if keep_vision and any(
                 p.get("type") in ("image_url", "image", "video_url", "video")
                 or "image_url" in p or "image" in p or "video_url" in p or "video" in p
-                for p in m["content"]
+                for p in content
             ):
-                m["content"] = list(m["content"])
+                m["content"] = list(content)
             else:
-                m["content"] = "".join(p.get("text", "") for p in m["content"] if p.get("type") == "text")
+                m["content"] = "".join(p["text"] for p in content if p.get("type") == "text")
+        elif content is not None and not isinstance(content, str):
+            raise BadRequest("message content must be a string, a list of parts, or null")
         tcs = m.get("tool_calls") or []
         if not isinstance(tcs, list) or not all(isinstance(tc, dict) and isinstance(tc.get("function", {}), dict) for tc in tcs):
             raise BadRequest("tool_calls must be a list of {function: {...}} objects")
@@ -1022,15 +1091,9 @@ class EngineProc:
         start = time.monotonic()
         q = asyncio.Queue()
 
-        # json_body has consumed the request. Through HTTP middleware a
-        # nonblocking is_disconnected() poll may never see a disconnect.
-        # Keep one receive pending even when the tree emits no frames.
         async def watch_disconnect():
             try:
-                while (await request.receive())["type"] != "http.disconnect":
-                    await asyncio.sleep(0)
-            except OSError:
-                pass  # Transport closed.
+                await _wait_for_disconnect(request.receive)
             except Exception as exc:
                 q.put_nowait(exc)
                 return
@@ -1615,10 +1678,6 @@ def safe_template_kwargs(body):
     return {k: v for k, v in kw.items() if k not in _RESERVED_TEMPLATE_KWARGS}
 
 
-def _invalid_constant(value):
-    raise ValueError(f"invalid JSON constant {value}")
-
-
 async def json_body(request: Request, *, return_raw=False):
     max_bytes = getattr(getattr(request.app, "state", None), "max_body_bytes", DEFAULT_MAX_BODY_MB * 1024 * 1024)
     chunks = []
@@ -1630,7 +1689,7 @@ async def json_body(request: Request, *, return_raw=False):
         chunks.append(chunk)
     raw = b"".join(chunks)
     try:
-        body = json.loads(raw, parse_float=WireFloat, parse_constant=_invalid_constant)
+        body = decode_request(raw)
     except (ValueError, RecursionError):
         body = None
     return (body, raw) if return_raw else body
@@ -1648,10 +1707,19 @@ def num(body, key, kind, default, lo=None, hi=None):
     if v is None:
         return default
     try:
-        if isinstance(v, bool) or (kind is int and isinstance(v, float) and not v.is_integer()):
+        if isinstance(v, bool):
             raise ValueError
+        if kind is int and isinstance(v, float):
+            if not v.is_integer():
+                raise ValueError
+            if isinstance(v, WireFloat):
+                # A decimal can round onto an integer or a different seed.
+                # The finite float check above also bounds integer expansion.
+                v = Decimal(v.lexeme)
+                if v != v.to_integral_value():
+                    raise ValueError
         v = kind(v)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, ArithmeticError):
         raise BadRequest(f"{key} must be a{'n integer' if kind is int else ' number'}")
     if (isinstance(v, float) and not math.isfinite(v)) or (lo is not None and v < lo) or (hi is not None and v > hi):
         raise BadRequest(f"{key} {v} is out of range" + (f" [{lo}, {hi}]" if lo is not None and hi is not None else ""))
@@ -1703,7 +1771,7 @@ class Watch:
 
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
-                           extra_model_fields=None, encode_fn=None, extra_models=None):
+                           extra_model_fields=None, encode_fn=None, extra_models=None, resolve_model=None):
     # Start indexing Tekken while the native engine loads. A racing request
     # joins the same build via get_vocab_masker's lock.
     if type(tok).__name__ == "Tekken":
@@ -1876,7 +1944,15 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             return bad_request("empty prompt")
         if prompt_text is None and not all(0 <= x < vocab_n for x in ids):
             return bad_request(f"prompt token IDs must be integers in [0, {vocab_n})")
+        # Every engine needs room for at least one new token. Reject before
+        # starting any choices or committing streaming headers.
+        if len(ids) >= cap:
+            return JSONResponse({"error": {
+                "message": f"The {len(ids)}-token prompt leaves no room for generation in a {cap}-token context.",
+                "type": "invalid_request_error", "param": "prompt", "code": "context_length_exceeded",
+            }}, status_code=400)
         try:
+            selected_model, slot = resolve_model(body) if resolve_model else (model_id, None)
             max_new = num(body, "max_tokens", int, 16, 1, 0xFFFFFFFF)
             temp = num(body, "temperature", float, 1.0, 0.0, 100.0)
             top_p = num(body, "top_p", float, 1.0, 0.0, 1.0)
@@ -1921,6 +1997,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             if len(sids) == 1:
                 extra_stops.append(sids[0])
         penalties = (freq_pen, pres_pen, rep_pen, logit_bias)
+        adapter = {"lora_id": slot} if slot is not None else {}
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
 
@@ -1932,7 +2009,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 # submit_async owns a late result until we take the RID here.
                 eid = await eng.submit_async(
                     ids, max_new, True, temp, top_p, top_k, (seed + i) & ((1 << 64) - 1), cb,
-                    min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties,
+                    min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties, **adapter,
                 )
                 lanes.append((eid, q))
         except BaseException as e:
@@ -1945,7 +2022,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             raise
 
         from completion import complete_text
-        return await complete_text(request, body, eng, lanes, tok, rid, created, model_id,
+        return await complete_text(request, body, eng, lanes, tok, rid, created, selected_model,
                                    max_new, stop_strs, top_lp, echo_prefix, stream_usage_mode)
 
 
@@ -2060,7 +2137,10 @@ class ConstrainedDriver:
         self.masker = masker if masker is not None else get_vocab_masker(tok)
         # dfa: any grammar with JsonSchemaDFA's interface (Qwen4 tool calls: qwen4_grammar.ToolGrammar)
         # Grammar templates may be shared by every choice in the request.
-        self.dfa = dfa.clone() if dfa is not None else JsonSchemaDFA(rf.get("schema"))
+        if isinstance(dfa, JsonSchemaDFA):
+            self.dfa = dfa.for_choice()
+        else:
+            self.dfa = dfa.clone() if dfa is not None else JsonSchemaDFA(rf.get("schema"))
         self.eos_ids = tuple(int(x) for x in eos_ids if x is not None)
         self.in_think = bool(thinking and think_close)
         self.think_close = think_close
@@ -2121,8 +2201,9 @@ class ConstrainedDriver:
         return fp, ff_ids
 
     def _piece(self, dfa, tid, piece):
-        if isinstance(dfa, JsonSchemaDFA) or getattr(dfa, "mode", None) == "vjson":
-            return getattr(self.masker, "fragments", {}).get(tid, piece)
+        raw = getattr(self.masker, "fragments", {}).get(tid)
+        if raw is not None and (isinstance(dfa, JsonSchemaDFA) or getattr(dfa, "accepts_bytes", False)):
+            return raw
         return piece
 
     def _handle_token(self, tok_id: int):

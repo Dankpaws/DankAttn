@@ -1,5 +1,6 @@
 // Portable CPU unit test mirroring attn_rows_pf4_tg_mma's 20-bit block-ID
 // pack/unpack, parallel & serial 4-way merge, and tail-block deduplication.
+#include "../bench/pf4_compare.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -11,6 +12,27 @@
 #include <vector>
 
 namespace {
+
+void verify_comparison() {
+  constexpr uint32_t rows = 5, heads = 2, dim = 32;
+  constexpr uint16_t one = 0x3f80;
+  std::vector<uint16_t> pf4(16 * heads * dim, one), pf2 = pf4;
+  std::vector<double> ref(rows * heads * dim, 1.0);
+  auto pass = [&] { return pf4_test::compare(pf4.data(), pf2.data(), ref.data(), rows, heads, dim).passed(); };
+  // Padding after the last row is intentionally unwritten.
+  pf4[pf4_test::frag_off(rows, 0, heads * dim)] = 0xffff;
+  assert(pass());
+  const auto last = pf4_test::frag_off(rows - 1, heads * dim - 1, heads * dim);
+  for (auto* out : {&pf4, &pf2}) {
+    for (uint16_t bad : {0x7fc0, 0xffff, 0x7f80, 0xff80, 0x4000}) {
+      (*out)[last] = bad;
+      assert(!pass());
+      (*out)[last] = one;
+    }
+  }
+  ref.back() = NAN;
+  assert(!pass());
+}
 
 // Exact TG memory budget check for attn_rows_pf4_tg_mma (Metal limit = 32768 B).
 constexpr size_t kTgBytes =
@@ -226,6 +248,7 @@ void verify_4row_merge_and_tail(uint32_t p0, uint32_t n_valid_rows, bool paralle
 }  // namespace
 
 int main() {
+  verify_comparison();
   verify_roundtrip_key_list();
   std::mt19937 rng(20261217u);
   // Test across 256K boundary, 300K, 512K, 1M, and 4M-4 boundary, all 4 alignments (p0 % 4).

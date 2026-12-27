@@ -220,6 +220,10 @@ static void test_canonical_boundary() {
   IDs d1 = append(make_prompt(9022), 11, 14);
   IDs d2 = append(make_prompt(9022), 22, 14);
   assert(canonical_shared_boundary(d1, d2, 2048, 128) == 8192);
+  assert(canonical_shared_boundary(d1, d2, 2048, 128, 257) == 8449);
+  assert(canonical_shared_boundary(d1, d2, 2048, 128, 8191) == 0);
+  assert(canonical_shared_boundary(d1, d2, 2048, 128, 9023) == 0);
+  assert(canonical_shared_boundary(d1, d1, 2048, 128, 8191) == d1.size());
   assert(canonical_shared_boundary(d1, d1, 2048, 128) == 9036);
   assert(canonical_shared_boundary(make_prompt(1500), append(make_prompt(1500), 9, 5), 2048, 128) == 0);
 }

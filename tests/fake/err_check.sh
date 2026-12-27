@@ -1,29 +1,40 @@
 #!/bin/sh
-# err_check.sh <server.py> [pack_dir]: run the front end on :8399 against the fake engine and assert every error path.
+# err_check.sh <server.py> [pack_dir]: run an isolated front end against the fake engine.
 set -u
 S=$1
 PACK=${2:-${DANKATTN_PACK:?pass a pack dir (only its tokenizer and chat template are read)}}
 PY=${PYTHON:-python3}
-TMP="${TMPDIR:-/tmp}/hcb/fake.$$"
-mkdir -p "$TMP/bin"
-cp "$(dirname "$0")/fake_engine.py" "$TMP/bin/dankattn" && chmod +x "$TMP/bin/dankattn"
+HERE=$(dirname "$0")
+mkdir -p "${TMPDIR:-/tmp}" || exit 1
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/dankattn-fake.XXXXXX") || exit 1
 
 fe=""
 cleanup() {
   [ -n "$fe" ] && kill "$fe" 2>/dev/null && wait "$fe" 2>/dev/null || true
   rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$TMP/bin" && cp "$HERE/fake_engine.py" "$TMP/bin/dankattn" && chmod +x "$TMP/bin/dankattn" || exit 1
+
+fixture_curl() {
+  curl -q --noproxy 127.0.0.1 -s "$@"
+}
 
 fail=0
 start_fe() {
   log="$1"; shift
-  "$@" "$PY" "$S" --pack "$PACK" \
-    --engine "$TMP/bin/dankattn" --port 8399 --cap 4096 > "$log" 2>&1 < /dev/null &
+  "$@" "$PY" "$HERE/loopback.py" "$log.port" "$S" --pack "$PACK" \
+    --engine "$TMP/bin/dankattn" --cap 4096 > "$log" 2>&1 < /dev/null &
   fe=$!
   ready=0
   for i in $(seq 1 60); do
-    if curl -sf -m 1 localhost:8399/v1/models >/dev/null 2>&1; then ready=1; break; fi
+    kill -0 "$fe" 2>/dev/null || break
+    if [ -s "$log.port" ]; then
+      base="http://127.0.0.1:$(cat "$log.port")"
+      if fixture_curl -f -m 1 "$base/v1/models" >/dev/null; then ready=1; break; fi
+    fi
     sleep 0.5
   done
   if [ "$ready" -ne 1 ]; then
@@ -31,6 +42,7 @@ start_fe() {
     tail -n 20 "$log"
     exit 1
   fi
+  echo "fake server ready on $base"
 }
 
 stop_fe() {
@@ -40,7 +52,8 @@ stop_fe() {
 
 req() {  # req <label> <expected_http_code> <body_regex> <json>
   label="$1"; want_code="$2"; want_pat="$3"; payload="$4"
-  code=$(curl -s -m 20 -o "$TMP/body" -w '%{http_code}' localhost:8399/v1/chat/completions -H 'content-type: application/json' -d "$payload")
+  : > "$TMP/body"
+  code=$(fixture_curl -m 20 -o "$TMP/body" -w '%{http_code}' "$base/v1/chat/completions" -H 'content-type: application/json' -d "$payload") || code=000
   body=$(tr '\n' ' ' < "$TMP/body")
   if [ "$code" = "$want_code" ] && printf '%s' "$body" | grep -Eq "$want_pat"; then
     printf 'ok    %-34s %s %s\n' "$label" "$code" "$(printf '%s' "$body" | cut -c1-120)"
@@ -77,12 +90,32 @@ req "crash -> resumed (stream)"      200 'data: \[DONE\]'                "{$M,\"
 req "crashes twice -> error"         503 'engine_unavailable|error'      "{$M,\"max_tokens\":11}"
 req "arrives during restart -> waits" 200 '"choices"'                    "{$M,\"max_tokens\":20}"
 
-# client leaves while held, then verify server recovers cleanly
-curl -s -m 1 -o /dev/null localhost:8399/v1/chat/completions -H 'content-type: application/json' -d "{$M,\"max_tokens\":9}" || true
-for i in $(seq 1 20); do curl -sf -m 1 localhost:8399/v1/models >/dev/null 2>&1 && break; sleep 0.5; done
-sleep 1
-health=$(curl -s localhost:8399/health)
-if printf '%s' "$health" | grep -q '"state":"up"'; then
+# The client leaves while held. Only the replacement worker can pass
+# the health check, even if the old worker is still up on the first poll.
+healthy_pid() {
+  fixture_curl -f -m 1 "$base/health" | "$PY" -c '
+import json, sys
+body = sys.stdin.read()
+if body:
+    h = json.loads(body)
+    if h["state"] == "up":
+        print(h["pid"])
+'
+}
+previous=$(healthy_pid)
+rc=0
+fixture_curl -m 1 -o /dev/null "$base/v1/chat/completions" -H 'content-type: application/json' -d "{$M,\"max_tokens\":9}" || rc=$?
+if [ "$rc" != 28 ]; then
+  echo "FAIL  expected client timeout during restart, curl returned $rc"
+  fail=1
+fi
+for i in $(seq 1 20); do
+  worker=$(healthy_pid)
+  if [ -n "$worker" ] && [ "$worker" != "$previous" ]; then break; fi
+  sleep 0.5
+done
+health="worker $previous -> $worker"
+if [ -n "$previous" ] && [ -n "$worker" ] && [ "$worker" != "$previous" ]; then
   printf 'ok    %-34s %s\n' "health after restarts" "$health"
 else
   printf 'FAIL  %-34s %s\n' "health after restarts" "$health"

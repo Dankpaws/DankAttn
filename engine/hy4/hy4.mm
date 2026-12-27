@@ -1923,7 +1923,7 @@ void Model::pager_ensure_write(uint32_t li, bool lanes, uint32_t M, uint32_t p0)
   gp.resize(colds.size());
   if (!kv_pager_pool.ensure(si, colds.data(), colds.size(), true, false, gp.data(),
                             [&](auto& ops) { return pager_run_io(ops); }))
-    mtl::die("kv_pager: no pool room for the pages this step writes (raise HY4_KV_HOT_MB)");
+    mtl::die("kv_pager: failed to prepare writable pages (backing I/O failed or hot pool exhausted)");
   for (size_t i = 0; i < reqs.size(); i++)
     ((uint32_t*)slots_[reqs[i].first].lat_tab[si].contents)[reqs[i].second] = gp[i];
 }

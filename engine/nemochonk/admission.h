@@ -1,4 +1,5 @@
 #pragma once
+#include "config.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -90,14 +91,33 @@ struct AdmissionCap {
   }
 };
 
-// Avoid a second launch for a short suffix. In particular, a verifier-sized
-// suffix can select different kernels and change an otherwise greedy result.
-// Preserve the same final partial batch as an uninterrupted PFM prefill.
-inline size_t prefill_slice(size_t remaining, size_t target, size_t tail, size_t maximum,
-                            size_t consumed) {
-  if (remaining > target && remaining <= maximum - consumed % maximum && remaining - target <= tail)
-    return remaining;
+// Interleaving can split a solo prefill tile, but must keep its arithmetic.
+// Rows in a wide tile use prefill kernels. A real final 1..MAXM rows use
+// verification kernels, whose accumulation and rounding differ. Preserve
+// that boundary even if the last decoding peer leaves during prefill.
+inline constexpr size_t prefill_slice(size_t remaining, size_t target, size_t tail,
+                                      size_t maximum, size_t consumed) {
+  const size_t window = std::min(remaining, maximum - consumed % maximum);
+  if (window <= target || window - target <= tail) return window;
+  // A hard slice limit cannot absorb the tail. Leave both pieces wide
+  // even if the decoder reserves a final token (TAIL_FOLD=0). The serving
+  // target is at least 64. Moving two fragments preserves its alignment.
+  if (window - target <= MAXM + 1 && target >= 4 * MAXM) return target - 2 * MAXM;
   return target;
+}
+
+// A fork inside a wide tile must leave a wide launch on both sides.
+// Preserve full-tile cuts, including before a genuine verifier-sized tail.
+// If the fork is too close to the start of a tile, share up to its start.
+inline constexpr size_t prefill_fork(size_t common, size_t shorter, size_t origin,
+                                     size_t offset, size_t maximum) {
+  if (origin > offset || common <= offset || common >= shorter) return 0;
+  const size_t base = common - (common - origin) % maximum;
+  const size_t end = base + std::min(shorter - base, maximum);
+  constexpr size_t wide = MAXM + 2; // May need one separate final row.
+  const size_t cut = end - base >= 2 * wide && common - base >= wide
+                       ? std::min(common, end - wide) : base;
+  return cut > offset && cut - offset >= wide ? cut : 0;
 }
 
 // Hardware limits affect only automatic serving. A primary that already

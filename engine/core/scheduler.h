@@ -37,6 +37,9 @@ struct Control {
   std::vector<uint32_t> mask0;
   std::vector<float> row;
   uint32_t selected = UINT32_MAX;
+  // The current row's unmasked sample belongs to this request, including
+  // while parked. A mask or an explicit selection still takes precedence.
+  uint32_t native = UINT32_MAX;
 
   bool parked() const { return wait != Wait::None; }
   int poll(int status, Wait phase, std::chrono::milliseconds timeout, const char** failure) {
@@ -474,14 +477,13 @@ inline bool emit_jump(const Request& req, const std::vector<uint32_t>& ids,
 }
 
 // A true result keeps the lane alive. Only publish out_tok when !parked().
-// On a miss copy the current row once, including after an OPFF feed. Restore
-// into row zero only on resume, outside any joint forward's consumption loop.
+// Save the current row on a miss, including after an OPFF feed. Restore
+// into row zero on resume only if the sampler actually needs the logits.
 template <class EmitFn, class FeedFfFn, class SampleFn>
 inline bool sample_or_jump(
     Inbox& inbox, const Req& req, float* logits, size_t logits_byte_off, uint32_t vocab,
     uint32_t& pos_ref, uint32_t& out_tok, EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn,
-    uint32_t cap, bool& length, uint32_t selected, SampleFn&& sample,
-    const uint32_t* native_amax = nullptr) {
+    uint32_t cap, bool& length, uint32_t selected, SampleFn&& sample) {
   auto& c = req.control;
   const bool constrained = (req.flags & 64u) != 0u;
   const bool want_lp = (req.flags & 128u) != 0u;
@@ -490,7 +492,6 @@ inline bool sample_or_jump(
   for (;;) {
     if (req.cancel) { c.wait = Wait::None; return false; }
     if (pos_ref >= cap) { length = true; return false; }
-    bool resumed_from_park = false;
     if (constrained) {
       bool is_ff = false;
       const int status = c.poll(inbox.try_pop_ctrl(req.rid, req.cancel, is_ff, ctrl_ids),
@@ -504,27 +505,28 @@ inline bool sample_or_jump(
         }
         return true;
       }
-      if (!c.row.empty()) {
-        selected = c.selected;
-        logits_byte_off = 0;
-        std::memcpy(logits, c.row.data(), size_t(vocab) * sizeof(float));
-        c.row.clear();
-        resumed_from_park = true;
-      }
+      if (!c.row.empty()) selected = c.selected;
       if (is_ff) {
         if (!req.accept_jump(ctrl_ids, vocab)) return false;
         if (ctrl_ids.empty()) continue;
+        c.row.clear();  // The forward below replaces this row.
         std::vector<uint32_t> fed;
         if (!emit_jump(req, ctrl_ids, fed, cap - pos_ref, &length, emit_fn)) return false;
         logits_byte_off = feed_ff_fn(fed);
         if (req.cancel.load()) return false;
         continue;
       }
-    }
-    if (!resumed_from_park && selected == UINT32_MAX && req.forced_token() == UINT32_MAX &&
-        native_amax != nullptr && constrained && ctrl_ids.empty() && !want_lp && !has_pen) {
-      out_tok = native_amax[logits_byte_off / (size_t(vocab) * sizeof(float))];
-      return true;
+      if (selected == UINT32_MAX && req.forced_token() == UINT32_MAX &&
+          c.native < vocab && ctrl_ids.empty() && !want_lp && !has_pen) {
+        c.row.clear();
+        out_tok = c.native;
+        return true;
+      }
+      if (!c.row.empty()) {
+        logits_byte_off = 0;
+        std::memcpy(logits, c.row.data(), size_t(vocab) * sizeof(float));
+        c.row.clear();
+      }
     }
     float lp_val = 0.0f;
     std::vector<std::pair<uint32_t, float>> tops;
@@ -544,14 +546,13 @@ inline bool sample_or_jump_forward_gpu(
     id<MTLBuffer> logits_buf, size_t logits_byte_off, uint32_t vocab,
     float default_min_p, uint32_t& pos_ref, uint32_t& out_tok,
     EmitFn&& emit_fn, FeedFfFn&& feed_ff_fn, uint32_t cap, bool& length,
-    Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX,
-    const uint32_t* native_amax = nullptr) {
+    Mtl4Runtime* mtl4 = nullptr, uint32_t selected = UINT32_MAX) {
   return sample_or_jump(inbox, req, static_cast<float*>(logits_buf.contents), logits_byte_off, vocab,
                         pos_ref, out_tok, emit_fn, feed_ff_fn, cap, length, selected,
       [&](size_t off, const auto* ids, float& lp, auto& tops, uint32_t choice) {
         return sample_row_exact(req, gs, C, logits_buf, off, vocab, ids, default_min_p,
                                 pos_ref, lp, tops, mtl4, choice);
-      }, native_amax);
+      });
 }
 #endif
 

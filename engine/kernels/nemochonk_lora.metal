@@ -1,6 +1,6 @@
 // Runtime trunk-only LoRA residual kernels for NemoChonk (v1).
 // Computes y += (x @ A^T) @ B^T in FP32, with (alpha / r) pre-folded into B on load.
-// Only compiled and dispatched when DANKATTN_NC_LORA is set.
+// Only compiled and dispatched when at least one adapter is active.
 
 kernel void nc_lora_down(device const float* x [[buffer(0)]],
                          device const float* A [[buffer(1)]],
@@ -19,6 +19,31 @@ kernel void nc_lora_down(device const float* x [[buffer(0)]],
   device const float* ar = A + size_t(r) * a.K;
   float sum = 0.0f;
   for (uint k = tid; k < a.K; k += 128) sum = fma(xr[k], ar[k], sum);
+  sum = simd_sum(sum);
+  threadgroup float partials[4];
+  if (lane == 0) partials[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) tmp[size_t(m) * a.R + r] = partials[0] + partials[1] + partials[2] + partials[3];
+}
+
+// Wide GDP and routed MoE prefills can write the BF16-rounded activation
+// directly into the base product's fragment. Load that exact value without
+// materializing a second input or changing the reduction order.
+kernel void nc_lora_down_frag(device const bfloat* x [[buffer(0)]],
+                              device const float* A [[buffer(1)]],
+                              device float* tmp [[buffer(2)]],
+                              constant NcLoraArgs& a [[buffer(3)]],
+                              uint2 gid [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  const uint r = gid.x, m = gid.y;
+  if (r >= a.R || m >= a.M) return;
+  if (m < 32 && !(a.row_mask & (1u << m))) return;
+  device const float* ar = A + size_t(r) * a.K;
+  float sum = 0.0f;
+  for (uint k = tid; k < a.K; k += 128)
+    sum = fma(float(x[frag_off(m, k, a.K)]), ar[k], sum);
   sum = simd_sum(sum);
   threadgroup float partials[4];
   if (lane == 0) partials[sg] = sum;

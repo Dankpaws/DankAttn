@@ -117,6 +117,28 @@ class TestMasks(unittest.TestCase):
                 g.feed(self.v.decode([t]))
             self.assertIn(self.eos[0], self.m.allowed_ids(g, self.eos, {}))
 
+    def test_unicode_enum_round_trip(self):
+        import json
+        from engine_frontend import ConstrainedDriver
+        from qwen4_tools import validators_for
+
+        choices = ["🚲", "🧪"]
+        tools = [{"name": "choose", "strict": True, "parameters": {
+            "properties": {"icon": {"type": "string", "enum": choices}}, "required": ["icon"]}}]
+        for value in choices:
+            text = O + f"\n<function=choose>\n<parameter=icon>\n{value}\n</parameter>\n</function>\n" + C
+            ids = self.v.encode(text).ids
+            eng = _StubEng()
+            grammar = ToolGrammar(tools, required=True, parallel=False)
+            driver = ConstrainedDriver(eng, self.v, {}, self.eos, allow_ff=False, masker=self.m, dfa=grammar)
+            driver._handle_start(1)
+            for tid in ids:
+                self.assertIn(tid, eng.masks[-1])
+                driver._handle_token(tid)
+            self.assertIn(self.eos[0], eng.masks[-1])
+            _, calls = parse_content(self.v.decode(ids), tools, validators=validators_for(tools))
+            self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"icon": value})
+
     def test_control_tokens_only(self):
         g = ToolGrammar([W], required=True)
         a = self.m.allowed_ids(g, self.eos, {})

@@ -37,6 +37,7 @@ from types import MappingProxyType
 from typing import Any
 
 import attrs
+import msgspec
 import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validators
 from referencing import Registry
@@ -79,6 +80,9 @@ class _LRU:
 
 
 _GRAMMARS = _LRU(64)
+# Each tool can have its own parameters schema. Retain only the digest and
+# a success marker, so large tool lists fit without keeping requests alive.
+_CHECKED_SCHEMAS = _LRU(512)
 _MASKS = _LRU(4096, max_ids=8 * 1024 * 1024)  # also bound the many 248K-entry free-text masks
 _TOKEN_CLASSES = _LRU(4)
 
@@ -207,6 +211,12 @@ def _token_tables(masker, kind, items, *boundaries, order=None):
     decoded = json.dumps(masker.id_to_str, separators=(",", ":"), ensure_ascii=False)
     digest = hashlib.sha256(decoded.encode("utf-8", "surrogatepass"))
     digest.update(array("I", order if order is not None else (tid for tid, _ in items())))
+    # Distinct partial UTF-8 tokens can have the same decoded replacement
+    # character. Hash their actual bytes once when building the vocabulary.
+    for tid, raw in masker.fragments.items():
+        digest.update(struct.pack("<II", tid, len(raw)))
+        digest.update(raw)
+    digest.update(struct.pack("<I", len(masker.fragments)))
     key = (kind, digest.digest())
     tables = _TOKEN_CLASSES.get(key)
     if tables is None:
@@ -218,7 +228,9 @@ def _mask_ids(masker, dfa, eos_ids, cache):
     prof = getattr(dfa, "_profile", None)
     started = perf_counter_ns() if prof else 0
     grammar_id = getattr(dfa, "_grammar_id", None)
-    if grammar_id is None:
+    if getattr(dfa, "dead", False):
+        out, hit = MaskIds(masker.size), False
+    elif grammar_id is None:
         out, hit = masker._allowed_ids(dfa, eos_ids, cache)
     else:
         if masker._tables is None:  # opt-in after masker construction
@@ -344,8 +356,22 @@ class WireFloat(float):
 def exact_dumps(value, *, sort_keys=False, ensure_ascii=False, separators=(",", ":")):
     """Serialize JSON trees without converting Decimal or wire numbers to binary64."""
     comma, colon = separators
+    # Schema names and string literals dominate this walk. Use the standard
+    # encoder's string primitive directly instead of constructing a JSONEncoder
+    # for every key. Keep the number lexeme and ordering rules below.
+    quote = json.encoder.encode_basestring_ascii if ensure_ascii else json.encoder.encode_basestring
 
     def encode(v):
+        if isinstance(v, str):
+            return quote(v)
+        if v is None:
+            return "null"
+        if v is True:
+            return "true"
+        if v is False:
+            return "false"
+        if type(v) is int:
+            return str(v)
         if isinstance(v, WireFloat):
             return v.lexeme
         if isinstance(v, Decimal):
@@ -354,7 +380,8 @@ def exact_dumps(value, *, sort_keys=False, ensure_ascii=False, separators=(",", 
             return str(v)
         if isinstance(v, dict):
             keys = sorted(v) if sort_keys else v
-            return "{" + comma.join(json.dumps(k, ensure_ascii=ensure_ascii) + colon + encode(v[k]) for k in keys) + "}"
+            return "{" + comma.join((quote(k) if isinstance(k, str) else json.dumps(k, ensure_ascii=ensure_ascii))
+                                    + colon + encode(v[k]) for k in keys) + "}"
         if isinstance(v, (list, tuple)):
             return "[" + comma.join(map(encode, v)) + "]"
         return json.dumps(v, allow_nan=False, ensure_ascii=ensure_ascii)
@@ -406,6 +433,9 @@ def _multiple_of(validator, divisor, instance, schema):
 def _compile_pattern(pattern):
     if len(pattern) > 2048 or any(int(n) > 10000 for n in re.findall(r"(?<=[{,])([0-9]+)", pattern)):
         raise ValueError("schema pattern too complex")
+    # A literal or anchored literal needs no regex engine or timeout.
+    if re.fullmatch(r"\^?[a-zA-Z0-9_ -]+", pattern):
+        return None
     try:
         return regex.compile(pattern, regex.VERSION0)
     except (regex.error, OverflowError, RecursionError) as exc:
@@ -413,8 +443,14 @@ def _compile_pattern(pattern):
 
 
 def _matches(pattern, text):
+    compiled = _compile_pattern(pattern)
+    if compiled is None:
+        return text.startswith(pattern[1:]) if pattern[0] == "^" else pattern in text
     try:
-        return _compile_pattern(pattern).search(text, timeout=0.01) is not None
+        # The regex timeout can include time spent waiting to reacquire
+        # the GIL. Keep it for this bounded search so other validators
+        # cannot exhaust a short match's budget during the handoff.
+        return compiled.search(text, concurrent=False, timeout=0.01) is not None
     except TimeoutError as exc:
         raise ValueError("schema pattern timed out") from exc
 
@@ -452,19 +488,55 @@ _Validator = validators.extend(
 # attrs.evolve preserves the resolver/registry without consulting validator_for.
 _Validator.evolve = attrs.evolve
 
+# Draft's default integer test handles int and integral float, but not
+# Decimal. Carry the exact checker into nested meta-schema resources too.
+_DecimalDraft = validators.extend(Draft202012Validator, type_checker=_Validator.TYPE_CHECKER)
+_DecimalDraft.evolve = attrs.evolve
 
-def _exact_validator(root, schema):
-    exact = _exact_numbers(root)
+
+def _check_draft(exact):
+    # The meta-schema and all its resources use Draft 2020-12. Keep the
+    # same checker throughout, including integral decimals in nested schemas.
+    meta = _DecimalDraft(_DecimalDraft.META_SCHEMA, format_checker=_DecimalDraft.FORMAT_CHECKER)
+    error = next(meta.iter_errors(exact), None)
+    if error is not None:
+        raise SchemaError.create_from(error)
+
+
+def _exact_validator(exact):
     registry = Registry()
     resolver = registry.resolver_with_root(DRAFT202012.create_resource(exact))
-    if schema is not root:
-        exact = _exact_numbers(schema)
-        resolver = resolver.in_subresource(DRAFT202012.create_resource(exact))
     return _Validator(exact, registry=registry, _resolver=_BoundedResolver(resolver))
 
 
-def schema_validator(schema):
-    """Check even references in branches that successful anyOf could skip."""
+def _wire_schema(value):
+    # JSON serialization loses distinctions visible to the Draft validator
+    # for direct Python callers (e.g. a tuple and an array serialize alike).
+    kind = type(value)
+    if kind is str or kind is int or value is None or kind is bool:
+        return True
+    if kind is dict or kind is _RequestSchema:
+        return all(type(k) is str and _wire_schema(v) for k, v in value.items())
+    if kind is list:
+        return all(map(_wire_schema, value))
+    if kind is WireFloat or kind is float:
+        _exact_numbers(value)  # Also check numbers in schemas used only at admission.
+        return True
+    return False
+
+
+def _check_fingerprint(schema):
+    # The native encoder can handle ordinary JSON in one pass. Preserve
+    # exact wire numbers and Python-only strings with the general encoder.
+    try:
+        data = msgspec.json.encode(schema, order="sorted")
+    except (TypeError, UnicodeEncodeError, OverflowError):
+        return _fingerprint(schema)
+    return hashlib.sha256(data).digest()
+
+
+def schema_validator(schema, *, check_only=False):
+    """Check all references. Skip building the result validator only for unenforced calls."""
     try:
         budget = _Budget()
         registry = Registry()  # No remote retrieval.
@@ -499,8 +571,24 @@ def schema_validator(schema):
             for child in resource.subresources():
                 budget.spend()
                 pending.append((child, resolver.in_subresource(child)))
-        Draft202012Validator.check_schema(schema)
-        validator = _exact_validator(schema, schema)
+        # Tool parameters arrive as plain dictionaries. Cache only a
+        # successful Draft meta-schema check, for any JSON-shaped schema.
+        # The bounded walk and any response validator stay request-local.
+        cacheable = _grammar_cache_enabled() and _wire_schema(schema)
+        fingerprint = _check_fingerprint(schema) if cacheable else None
+        checked = fingerprint is not None and _CHECKED_SCHEMAS.get(fingerprint) is not None
+        if checked and check_only:
+            return None
+        # Recover the wire digits once, before either check. The same
+        # request-local tree can serve both the meta-schema and the output.
+        exact = _exact_numbers(schema)
+        if not checked:
+            _check_draft(exact)
+            if fingerprint is not None:
+                _CHECKED_SCHEMAS.put(fingerprint, True)
+        if check_only:
+            return None
+        validator = _exact_validator(exact)
         if isinstance(schema, _RequestSchema):
             schema.validator = validator
         return validator
@@ -518,6 +606,21 @@ def _instance_size(value):
     if isinstance(value, list):
         return 1 + sum(map(_instance_size, value))
     return 1
+
+
+_OUTPUT_JSON = msgspec.json.Decoder(float_hook=Decimal)
+
+
+def valid_json_text(text: str, validator) -> bool:
+    """Check one raw model output with the request's prepared Draft validator.
+
+    A tree may return hundreds of leaves. Parse each unique one directly
+    into exact numbers and reject non-JSON constants before validation.
+    """
+    try:
+        return validator.is_valid(_OUTPUT_JSON.decode(text))
+    except (ValueError, TypeError, ArithmeticError, RecursionError, Unresolvable, re.error):
+        return False
 
 
 def validate_json_schema(val: Any, schema: dict | None, root: dict | None = None) -> tuple[bool, str]:
@@ -572,6 +675,13 @@ def _value_type(value):
 class _Expansion:
     """Compile a bounded graph once. Clones only read it during token probes."""
 
+    # Keep ownership explicit. Materializing __dict__ to copy a cursor
+    # slows subsequent attribute reads in the token probe loop on CPython.
+    _SHARED = ("frozen", "resolver", "root", "lazy_intersections", "root_validator", "impossible", "empty")
+    _MAPS = ("nodes", "allowed", "targets", "scoped", "scopes", "node_bases",
+             "number_validators", "keys", "sources", "property_rules", "combinations", "members")
+    __slots__ = _SHARED + _MAPS + ("budget", "active", "intersection_lock")
+
     def __init__(self, root, *, frozen: bool = False):
         self.frozen = frozen
         self.resolver = Registry().resolver_with_root(DRAFT202012.create_resource(root))
@@ -588,6 +698,7 @@ class _Expansion:
         self.keys = {}
         self.sources = {}
         self.property_rules = {}
+        self.lazy_intersections = False
         self.intersection_lock = threading.RLock()
         self.root_validator = getattr(root, "validator", None)
         self.combinations = {}
@@ -596,6 +707,26 @@ class _Expansion:
         self.empty = _EMPTY if frozen else {}
         self.schema_key(self.empty)
         self.schema_key(self.impossible)
+
+    def for_cursor(self):
+        """Fork only the maps a lazy property intersection can extend.
+
+        Keep the compiled nodes, resolver and initial cost. Choices get
+        independent budgets, while probes of one choice share its memoized
+        intersections and cannot repeatedly spend the same work.
+        """
+        if not self.lazy_intersections:
+            return self
+        graph = _Expansion.__new__(_Expansion)
+        for name in self._SHARED:
+            setattr(graph, name, getattr(self, name))
+        for name in self._MAPS:
+            setattr(graph, name, getattr(self, name).copy())
+        graph.budget = _Budget()
+        graph.budget.remaining = self.budget.remaining
+        graph.active = set()
+        graph.intersection_lock = threading.RLock()
+        return graph
 
     def _wrap_node(self, node):
         return _freeze(node) if self.frozen else node
@@ -606,7 +737,7 @@ class _Expansion:
             if validator is None:
                 source = self.sources.get(id(schema), schema)
                 if self.root_validator is None:
-                    self.root_validator = _exact_validator(self.root, self.root)
+                    self.root_validator = _exact_validator(_exact_numbers(self.root))
                 validator = self.root_validator
                 if source is not self.root:
                     child = _exact_numbers(source)
@@ -677,6 +808,8 @@ class _Expansion:
             node = self.resolve(raw)
             self.types(node)
             self.schema_key(node)
+            if node.get("patternProperties") or id(node) in self.property_rules:
+                self.lazy_intersections = True
             props = node.get("properties") or {}
             self.budget.spend(len(props) + len(node.get("patternProperties", {}))
                               + len(node.get("prefixItems", ())))
@@ -873,7 +1006,16 @@ class _Expansion:
 
 def _resolve_ref(schema, root):
     """Standalone entry point for the tool grammar."""
-    return _Expansion(root).compile(schema)
+    graph = _Expansion(root)
+    node = graph.compile(schema)
+    if "anyOf" in node or "oneOf" in node:
+        # A local reference or const inside a nullable union can declare a
+        # raw string without a top-level type. Reuse the bounded expansion's
+        # inference so the tool parser needn't recursively follow references.
+        types = graph.types(node)
+        if "string" in types and types <= {"string", "null"}:
+            return dict(node, type=sorted(types))
+    return node
 
 
 def _json_program(cached, schema, root=None):
@@ -912,11 +1054,14 @@ class _Frame:
     cur_key: str = ""
     seen_keys: frozenset[str] = frozenset()
     index: int = 0
+    open_keys: bool | None = None
 
 
 def _fingerprint(schema: dict) -> bytes:
-    canonical = exact_dumps(schema, sort_keys=True, ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("ascii")).digest()
+    # ASCII JSON escapes spell a supplementary character and two explicit
+    # surrogate code points identically. Draft's uniqueItems distinguishes them.
+    canonical = exact_dumps(schema, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).digest()
 
 
 class JsonSchemaDFA:
@@ -930,7 +1075,7 @@ class JsonSchemaDFA:
     def __init__(self, schema: dict | None = None, root: dict | None = None, *, _embedded=None):
         template = getattr(schema, "template", None)
         if _embedded is None and template is not None and root is None:
-            self.__dict__.update(template.clone().__dict__)
+            self.__dict__.update(template.for_choice().__dict__)
             return
         if _embedded is None:
             program = _init_grammar(self, "json", (schema, root), _json_program)
@@ -939,6 +1084,9 @@ class JsonSchemaDFA:
             self._grammar_id = self._profile = None
             program = _embedded
         self.root, self.schema, self._graph, self._root_key = program
+        if self._graph.frozen and self._graph.lazy_intersections:
+            self._graph = self._graph.for_cursor()
+            self._graph.root_validator = getattr(schema, "validator", None)
         self.stack: list[_Frame] = []
         self.mode: str = "value"  # "value"|"string"|"str_esc"|"str_u1".."str_u4"|"num_sign"|"num_zero"|"num_int"|"num_dot"|"num_frac"|"num_e"|"num_esign"|"num_exp"|"lit"|"done"
         self.cur_schema: dict = self.schema
@@ -977,6 +1125,11 @@ class JsonSchemaDFA:
             stack_key,
         )
 
+    def for_choice(self) -> "JsonSchemaDFA":
+        cursor = self.clone()
+        cursor._graph = self._graph.for_cursor()
+        return cursor
+
     def clone(self) -> "JsonSchemaDFA":
         c = JsonSchemaDFA.__new__(JsonSchemaDFA)
         c._grammar_id = self._grammar_id
@@ -1013,9 +1166,7 @@ class JsonSchemaDFA:
         if self.str_is_key:
             top = self.stack[-1]
             sch = top.schema
-            if (not self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True)))
-                    and not any(self._allowed_types(self._graph.resolve(v))
-                                for v in sch.get("patternProperties", {}).values())):
+            if not top.open_keys:
                 n = len(self.str_buf)
                 return {'"', '\\'} | {k[n] for k in sch.get("properties") or ()
                                       if k not in top.seen_keys and len(k) > n and k.startswith(self.str_buf)}
@@ -1033,7 +1184,7 @@ class JsonSchemaDFA:
         rules = self._graph.property_rules.get(id(sch))
         if rules is None and not sch.get("patternProperties"):
             return self._graph.resolve(sch.get("properties", {}).get(name, sch.get("additionalProperties", True)))
-        # Intersections for arbitrary keys are interned lazily across choice workers.
+        # Intersections for arbitrary keys are interned lazily across token probes.
         with self._graph.intersection_lock:
             result = True
             for branch in rules.values() if rules else (sch,):
@@ -1049,14 +1200,20 @@ class JsonSchemaDFA:
             self._graph.schema_key(node)
             return node
 
-    def _allowed_key_prefix(self, sch, seen, prefix, closed):
+    def _open_keys(self, sch):
+        """Whether to defer the name check until the closing quote."""
+        if sch.get("maxProperties") == 0:
+            return False
+        return bool(self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True)))) or any(
+            self._allowed_types(self._graph.resolve(v)) for v in sch.get("patternProperties", {}).values())
+
+    def _allowed_key_prefix(self, top, prefix, closed):
+        sch, seen = top.schema, top.seen_keys
         if len(seen) >= sch.get("maxProperties", float("inf")):
             return False
         if closed:
             return prefix not in seen and bool(self._allowed_types(self._property(sch, prefix)))
-        if self._allowed_types(self._graph.resolve(sch.get("additionalProperties", True))):
-            return True
-        if any(self._allowed_types(self._graph.resolve(v)) for v in sch.get("patternProperties", {}).values()):
+        if top.open_keys:
             return True
         if prefix and 0xD800 <= ord(prefix[-1]) <= 0xDBFF:
             return True
@@ -1091,7 +1248,9 @@ class JsonSchemaDFA:
             self.dead = not self._valid_string(False)
             return not self.dead
         top = self.stack[-1]
-        if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=False):
+        # The opening quote already checked maxProperties. Neither the
+        # object schema nor the seen names can change before the key closes.
+        if not top.open_keys and not self._allowed_key_prefix(top, self.str_buf, closed=False):
             self.dead = True
         return not self.dead
 
@@ -1109,7 +1268,7 @@ class JsonSchemaDFA:
             if ch == '"':
                 if self.str_is_key:
                     top = self.stack[-1]
-                    if not self._allowed_key_prefix(top.schema, top.seen_keys, self.str_buf, closed=True):
+                    if not self._allowed_key_prefix(top, self.str_buf, closed=True):
                         self.dead = True
                         return False
                     self.stack[-1] = replace(top, cur_key=self.str_buf,
@@ -1197,7 +1356,11 @@ class JsonSchemaDFA:
                     self._finish_value()
                     return True
                 if top.expect in ("key_or_end", "key") and ch == '"':
-                    if not self._allowed_key_prefix(top.schema, top.seen_keys, "", False):
+                    # Empty objects need no key rules. Resolving an intersection
+                    # can spend part of this choice's schema expansion budget.
+                    if top.open_keys is None:
+                        top = self.stack[-1] = replace(top, open_keys=self._open_keys(top.schema))
+                    if not self._allowed_key_prefix(top, "", False):
                         self.dead = True
                         return False
                     self.mode = "string"
@@ -1210,7 +1373,7 @@ class JsonSchemaDFA:
                     self.mode = "value"
                     return True
                 if top.expect == "comma_or_end" and ch == ",":
-                    if not self._allowed_key_prefix(top.schema, top.seen_keys, "", False):
+                    if not self._allowed_key_prefix(top, "", False):
                         self.dead = True
                         return False
                     self.stack[-1] = replace(top, expect="key")
@@ -1289,6 +1452,8 @@ class JsonSchemaDFA:
         return False
 
     def feed(self, text: str | bytes) -> bool:
+        if self.dead:
+            return False
         tail = b""
         if self.pending or isinstance(text, bytes):
             raw = text if isinstance(text, bytes) else text.encode("utf8", "surrogatepass")
@@ -1303,8 +1468,13 @@ class JsonSchemaDFA:
             if not self.feed_char(ch):
                 return False
         if tail:
-            self.pending = tail
-            self.dead = not self._pending_allowed()
+            return self._feed_tail(tail)
+        return not self.dead
+
+    def _feed_tail(self, tail):
+        """Save the incomplete code point left by strict UTF-8 decoding."""
+        self.pending = tail
+        self.dead = not self._pending_allowed()
         return not self.dead
 
     def _pending_allowed(self):
@@ -1312,7 +1482,7 @@ class JsonSchemaDFA:
             return False
         if self.str_is_key:
             top = self.stack[-1]
-            if top.schema.get("additionalProperties") is not False or top.schema.get("patternProperties"):
+            if top.open_keys:
                 return True
             candidates = (k for k in top.schema.get("properties", {})
                           if k not in top.seen_keys and self._allowed_types(self._property(top.schema, k)))
@@ -1356,9 +1526,13 @@ class JsonSchemaDFA:
         return (not self.stack and self.mode in _NUMBER_END
                 and self._number_can_end())
 
-    def accepts_token(self, tok_str: str) -> bool:
-        c = self.clone()
-        return c.feed(tok_str)
+    def accepts_token(self, tok_str: str | bytes) -> bool:
+        # A probe does not have to retain the name. Only a boundary token
+        # can finish an open key or require escape or UTF-8 handling.
+        if (self.mode == "string" and self.str_is_key and self.stack[-1].open_keys
+                and not self.pending and isinstance(tok_str, str) and not _JSON_BOUNDARY.search(tok_str)):
+            return not self.dead
+        return self.clone().feed(tok_str)
 
     def _next_forced_chunk(self) -> str:
         """Return the next uniquely-determined JSON syntax/key/const chunk, or '' if branching."""

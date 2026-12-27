@@ -49,6 +49,7 @@ struct PleArgs { uint32_t M, split, N, H, HC, par, hist, dil, ksz, mode; };
 constexpr size_t PROF_OPS = dankattn::Rec::PROF_OPS;
 
 struct Rec : dankattn::Rec {
+  DensePath replay = DensePath::Auto;  // a repaired MTP pair keeps its original tile's math
   bool branch_logits = false;  // forward_branches only, scoped to this joint decode
   bool logits_only = false;    // exact verify (!observe): skip native argmax/sample since hook resamples from logits
   bool skip_df2_taps = false;  // prefill/plain steps that will never consume DFlash2 taps
@@ -1020,7 +1021,8 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   // Keep the partial layout paired for both ordinary and lane-batched attention.
   if (big_gpu && attn_mma && dankattn::env_b("DANKATTN_ATTN_PLANAR", true))
     at = "#define ATTN_PLANAR 1\n" + at;
-  if (dankattn::env_b("DANKATTN_ATTN_TILE_SPLITS", false))
+  attn_tile_splits = dankattn::env_b("DANKATTN_ATTN_TILE_SPLITS", false);
+  if (attn_tile_splits)
     at = "#define ATTN_TILE_SPLITS 1\n" + at;
   k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
   k_attn_merge = C.pipe(at, "attn_merge");
@@ -1211,17 +1213,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   // Default to a 512 MiB ceiling (512 rows at 1M context, full tile <= 128K);
   // DANKATTN_QSA_SLAB_ROWS=0 restores uncapped full-tile storage.
   const char* slab_env = getenv("DANKATTN_QSA_SLAB_ROWS");
-  uint32_t sr = M;
-  if (slab_env) {
-    const uint32_t requested = uint32_t(std::max(0, atoi(slab_env)));
-    if (requested) sr = std::min(M, std::max({MAXM, 16u, requested}));
-  } else {
-    const size_t blocks = std::max<size_t>(1, cap / ratio);
-    const size_t cap_words = (512ULL << 20) / sizeof(float);
-    const uint32_t auto_sr = uint32_t((std::min<size_t>(M, (cap_words + blocks - 1) / blocks) + 15u) / 16u * 16u);
-    sr = std::min(M, std::max({MAXM, 16u, auto_sr}));
-  }
-  const size_t words = size_t(sr) * (cap / ratio + 1);
+  const size_t words = dankattn::qsa::score_words(M, MAXM, cap / ratio, slab_env ? std::max(0, atoi(slab_env)) : -1);
   scores = share ? share->scores : C.buf(words * sizeof(float));
   if (scores.length / sizeof(float) < size_t(std::min(M, std::max(MAXM, 16u))) * (cap / ratio))
     mtl::die("QSA score buffer too small for shared decode");
@@ -1269,10 +1261,12 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share,
   nsel = nsel_trunk;
   ple_event = [C.dev newSharedEvent];
   ple_e = C.buf(size_t(M) * H * 2);
-  h_tgt = C.buf(size_t(M) * W * 4);
-  // Only mtp_lanes gathers into hsrc. Its aggregate row count is bounded
-  // by VMAX, independent of the much larger prefill tile used by h_tgt.
-  hsrc = C.buf(size_t(VMAX) * W * 4);
+  // A retired lane keeps up to two pending MTP pairs above the VMAX
+  // rows that joint decode can touch before the lane's next prefill.
+  h_tgt = C.buf(size_t(std::max(M, VMAX + 2)) * W * 4);
+  // Only a joint verify writes this buffer. Pending accept rows survive
+  // prefill or ordinary decode on the driver before the next round.
+  lane_h_tgt = C.buf(size_t(VMAX) * W * 4);
   // encode_mtp() chunks prefill at MP / HC rows and decode/lanes at <= VMAX rows.
   const size_t mtp_h_rows = std::max<size_t>(size_t(VMAX), (size_t(M) + HC - 1u) / HC);
   mtp_h = C.buf(mtp_h_rows * W * 4);
@@ -1652,6 +1646,7 @@ void Model::reset_synced() {
   mtp_pos = 0;
   mtp_lane_origin = 0;
   mtp_synced = false;
+  mtp_boundary = {};
   df2_ctx_pos = 0;
   df2_valid_len = 0;
   df2_lane_pos = UINT32_MAX;
@@ -1671,7 +1666,7 @@ void Model::reset_synced() {
 void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t M,
                uint32_t slots_max, uint32_t xstride, uint32_t ystride, id<MTLComputePipelineState> pipe,
                uint32_t ldx, float xdiv, bool barrier, int epi, id<MTLBuffer> e0, id<MTLBuffer> e1, id<MTLBuffer> e2,
-               uint32_t epiR) {
+               uint32_t epiR, bool input_q8) {
   if (dankattn::audit::on()) {
     dankattn::audit::cur_bytes() = w.bits == 16 ? double(w.N) * w.K * 2
                                                 : (double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2);
@@ -1682,15 +1677,15 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     dense_bytes += b;
     bytes_by_tag[tag] += b;
   }
-  if (use_mmp && !slots_max && !dec(M) && mmp_eligible(M) && (!pipe || epi) && epi <= 2) {
+  const auto path = dense_path(M, rc.replay);
+  if (path == DensePath::Mmp && !slots_max && (!pipe || epi) && epi <= 2) {
     // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
     static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
     static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
     const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
     const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
     const bool use_i8 = !act_fp16 && pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
-    const bool skip_q8 = use_i8 && hnf_q8_ready && (X == hnf) && (w.gs == 128);
-    hnf_q8_ready = false;
+    const bool skip_q8 = use_i8 && input_q8;
     xf_q8_gs = (use_i8 && X == xf) ? w.gs : 0u;
     if (use_i8 && !skip_q8) {
       struct { uint32_t M, K; } qa{M, w.K};
@@ -1733,7 +1728,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N < 2048 && w.K <= 512))) ||
                         (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
   const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
-  if (sm_mode > 0 && sm_shape && !slots_max && dec(M) && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
+  if (sm_mode > 0 && sm_shape && !slots_max && path == DensePath::Decode && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
       !pipe && epi <= 2 && (epi != 2 || HC == 4) && !do_pf_chk) {
     uint32_t s_sgs = w.sgs, s_ks = w.ksplit;
     const uint32_t G = w.K / w.gs;
@@ -1852,7 +1847,7 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
         break;
       }
     }
-  } else if (M <= VMAX && (M == 1 || !slots_max) && !gather_mode && !two && !pf_mm && !mm_ind) {
+  } else if (M <= VMAX && path == DensePath::Decode && (M == 1 || !slots_max) && !gather_mode && !two && !pf_mm && !mm_ind) {
     const bool df2_mm = !df2_kernels.empty() && !pipe && !std::strncmp(tag, "df2.", 4);
     const bool dense_mm = !slots_max && !pipe && !epi && !dense_kernels[0].empty() &&
                           (w.bits == 4 || w.bits == 8) && w.ksplit == 1 && w.sgs > 1 &&
@@ -1929,14 +1924,16 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   }
 }
 
-void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes) {
+bool Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o,
+                          size_t pf_bytes, const Lin* down) {
   static const bool hc_q8_on = !(getenv("DANKATTN_HC_Q8") && atoi(getenv("DANKATTN_HC_Q8")) == 0);
   static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
   static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
-  const bool pf_hct = !dec(M);
-  const bool fuse_q8 = !act_fp16 && pf_hct && hc_q8_on && k_hc_pre_pf_q8 && use_mmp && mmp_eligible(M) && pf_fast && pf_i8 &&
+  const auto path = dense_path(M, rc.replay);
+  const bool pf_hct = path != DensePath::Decode;
+  const bool fuse_q8 = !act_fp16 && path == DensePath::Mmp && hc_q8_on && k_hc_pre_pf_q8 && pf_fast && pf_i8 &&
                        fused_layout && x_i8 && x_sc && !L.empty() && L[0].ahc_dn.gs == 128 &&
-                       mix_dn.gs == 128;
+                       mix_dn.gs == 128 && (!down || (down->gs == 128 && (down->bits == 4 || down->bits == 8)));
   const uint32_t nt = pf_hct ? 256u : hct;
   HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
   id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
@@ -1957,13 +1954,13 @@ void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject,
   [e setBuffer:(inject >= 3 ? assign_pos : slot_of) offset:0 atIndex:11];
   [e setBuffer:sgate offset:0 atIndex:12];
   if (fuse_q8) [e setBuffer:x_sc offset:0 atIndex:13];
-  hnf_q8_ready = fuse_q8;
   if (fuse_q8) xf_q8_gs = 0u;
   if (pf_hct) {
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
   } else {
     [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, nt, pf_bytes)) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
   }
+  return fuse_q8;
 }
 
 // Hyper-connection read-in: (inject the pending block output into h) -> norm -> down/inject
@@ -1974,12 +1971,14 @@ void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uin
   // the step-time delta is that stage's in-situ cost. hc_pre's copy runs without inject (h is already
   // injected, so it rewrites the same hn/hnf); mm.dn/mm.up are pure functions of their inputs.
   static const std::string dup = getenv("DANKATTN_HC_DUP") ? "," + std::string(getenv("DANKATTN_HC_DUP")) + "," : "";
-  encode_hc_pre(rc, norm, M, inject, o, pf_take);
-  if (!dup.empty() && dup.find(",pre,") != std::string::npos) encode_hc_pre(rc, norm, M, 0, nil, 0);
+  // Only the immediately coupled down projection can use this quantization.
+  // Standalone residual injection can be followed by rms_frag rewriting hnf.
+  const bool input_q8 = encode_hc_pre(rc, norm, M, inject, o, pf_take, &dn);
+  if (!dup.empty() && dup.find(",pre,") != std::string::npos) encode_hc_pre(rc, norm, M, 0, nil, 0, &dn);
   if (fused_layout) {
     // down: silu(y / HC) frag in the epilogue; up (streams interleaved): the mix in the epilogue
-    mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R);
-    if (!dup.empty() && dup.find(",dn,") != std::string::npos) mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R);
+    mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R, input_q8);
+    if (!dup.empty() && dup.find(",dn,") != std::string::npos) mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R, input_q8);
     prev_dn_N = dn.N;
     mm(rc, "mm.up", up, df, ymw, M, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 0);
     if (!dup.empty() && dup.find(",up,") != std::string::npos) mm(rc, "mm.up", up, df, ymw, M, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 0);

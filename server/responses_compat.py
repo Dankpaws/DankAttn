@@ -334,7 +334,8 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
                 "object": "response",
                 "created_at": created_at,
                 "status": "in_progress",
-                "model": model_id,
+                # Creation events precede all translated chat chunks.
+                "model": getattr(res, "model_id", None) or model_id,
                 "output": [],
                 "usage": None,
                 "error": None,

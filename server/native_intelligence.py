@@ -8,11 +8,9 @@ import time
 import uuid
 
 from fastapi.responses import StreamingResponse
-from jsonschema import Draft202012Validator, SchemaError
-from referencing import Registry
-from referencing.exceptions import Unresolvable
 
 from engine_frontend import BadRequest, ClientGone, Unavailable
+from json_schema_dfa import schema_validator, valid_json_text
 import minds_solve as solve
 import native_pool
 
@@ -387,18 +385,10 @@ class Job:
         if self.tool == "verify" and self.schema is not None and self.inputs:
             def validate():
                 try:
-                    Draft202012Validator.check_schema(self.schema)
-                except SchemaError as exc:
-                    raise BadRequest(f"invalid schema: {exc.message}") from exc
-                validator = Draft202012Validator(self.schema, registry=Registry())
-                checks = []
-                for value in self.inputs:
-                    try:
-                        valid = validator.is_valid(json.loads(value))
-                    except (ValueError, RecursionError, Unresolvable):
-                        valid = False
-                    checks.append("pass" if valid else "failed")
-                return checks
+                    validator = schema_validator(self.schema)
+                except ValueError as exc:
+                    raise BadRequest(f"invalid schema: {exc}") from exc
+                return ["pass" if valid_json_text(value, validator) else "failed" for value in self.inputs]
             checks = await asyncio.to_thread(validate)
             self.report_checks(checks)
             return

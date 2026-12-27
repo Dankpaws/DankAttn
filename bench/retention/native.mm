@@ -88,6 +88,9 @@ struct Options {
     check(argc >= 5 && argc % 2 && budget && !dir.empty() && !policies.empty() && !output.empty(),
           "usage: <pack> retain prefix.bin questions.jsonl --budget B --policies LIST "
           "--pager-dir DIR [--vocab vocab.bin] [--new 6] --out trials.jsonl");
+    // The library's token-only fallback is IDF. Never label that as a symbol or graph trial.
+    for (const auto& p : policies)
+      check(!vocab.empty() || p.mode < RETAIN_MODE_SYMBOL, p.name + " requires --vocab vocab.bin");
   }
 };
 
@@ -305,7 +308,9 @@ void run(int argc, char** argv) {
   output.exceptions(ios::failbit | ios::badbit);
   check(setenv("DANKATTN_LAZY_KV", "0", 1) == 0, "cannot disable lazy KV");
   qwen::Model m(argv[1], capacity(size_t(n) + 256));
-  auto valid = [&](int32_t token) { return token >= 0 && uint32_t(token) < m.vocab; };
+  auto valid = [&](int32_t token) {
+    return token >= 0 && uint32_t(token) < m.vocab && (pieces.empty() || size_t(token) < pieces.size());
+  };
   check(all_of(prefix.begin(), prefix.end(), valid), "prefix token out of range");
   for (const auto& q : questions)
     check(all_of(q.ids.begin(), q.ids.end(), valid), "query token out of range");

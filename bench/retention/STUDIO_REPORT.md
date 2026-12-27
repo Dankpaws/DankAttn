@@ -71,7 +71,7 @@ Both 16-lane runs requested 1,024 pages with 191 unique (81.34765625% overlap). 
 
 Verified on Mac Studio M5 Ultra (`DANKATTN_MTL4=1 DANKATTN_LAZY_KV=0 DANKATTN_DRAFTER=dflash2`, `reuse-64k`, `N=65536, B=1024`, `policy=graph`, `--gen 128 --queries 4`, ignoring EOS during steady-state timing):
 
-- **Exactness (60/60 trials):** Every single arm across Prime BF16, Prime KV8, and W4 KV8 passed **`exact = yes`** (100% token-for-token match over all 128 generated tokens: `retained_dense_greedy == retained_greedy`, `retained_dense_dflash2 == retained_dense_greedy`, `full_dflash2 == full_greedy`).
+- **Exactness (36/36 comparisons)** across Prime BF16, Prime KV8, and W4 KV8. All 128 generated tokens matched for each pair (`retained_dense_greedy == retained_greedy`, `retained_dense_dflash2 == retained_dense_greedy`, `full_dflash2 == full_greedy`). The 60 archived rows include 24 greedy baselines that compared against themselves. New runs mark these rows with `independent_comparison=false` and a dash in the console.
 - **KV & Pager Payload Shrink:**
   - Prime BF16 (`full` → `retained` → `retained_dense`): `1,679.22 → 33.34 → 27.50 MiB` (`389,120 → 327,680 B/page`, -15.8%; `gather_ms` `0.53 → 0.29 ms`; greedy decode `130.5 → 143.5 → 144.3 tok/s`, **+10.6%**).
   - Prime KV8 (`full` → `retained` → `retained_dense`): `1,016.64 → 20.45 → 14.61 MiB` (**114.9× smaller than full BF16**; `174,080 B/page`, **-55.3% pager payload**; `write_ms` `350.2 → 66.0 ms`, **5.3× faster SSD write**; greedy decode `141.6 tok/s`, `retained_dense_dflash2` up to **`166.5 tok/s`**).
@@ -204,4 +204,4 @@ for kv in 0 1; do
 done
 ```
 
-The five PR 1 desktop receipts pass `check.py`. All four historical `native-*.json` desktop receipts pin an older `pager.cpp`, so `check_reuse.py` currently rejects them. Preserve provenance and run `python3 check_reuse.py rerun` on fresh outputs from the [README desktop reuse procedure](README.md#repeated-queries-through-the-native-pager-2026-12-25). The Studio numbers above come from archived rows. The proposed gates require a separate hardware rerun.
+The five PR 1 desktop receipts pass `check.py`. All four historical `native-*.json` desktop receipts pin older versions of `pager.cpp` and `kv_pager.h`. The checker verifies those source digests for the exact archived receipts and requires current source digests for fresh runs. Run `python3 check_reuse.py rerun` on fresh outputs from the [README desktop reuse procedure](README.md#repeated-queries-through-the-native-pager-2026-12-25). The Studio numbers above come from archived rows. The proposed gates require a separate hardware rerun.

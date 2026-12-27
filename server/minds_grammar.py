@@ -11,12 +11,13 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 
 if __package__:
-    from .json_schema_dfa import JsonSchemaDFA, VocabMasker
+    from .json_schema_dfa import JsonSchemaDFA, VocabMasker, WireFloat
 else:
-    from json_schema_dfa import JsonSchemaDFA, VocabMasker
+    from json_schema_dfa import JsonSchemaDFA, VocabMasker, WireFloat
 
 
 TMG_MAGIC = 0x31474D54
@@ -251,6 +252,7 @@ class MindsGrammarDriver:
             if tokenizer is None:
                 raise ValueError("JSON constraints require a tokenizer")
             self.masker = masker if masker is not None else VocabMasker(tokenizer)
+            self._fragments = getattr(self.masker, "fragments", {})
 
     def decide(self, nodes):
         """Map (id, parent, depth, token) queries to (id, mode, forced, allowed) OPBM rows."""
@@ -283,10 +285,17 @@ class MindsGrammarDriver:
     def _json(self, node, parent, token):
         dfa = (self.grammar if parent is None else parent).clone()
         if parent is not None:
-            piece = self.tokenizer.decode([token], skip_special_tokens=False)
+            # Advance with the same bytes the mask admitted. Decoding one
+            # half of a UTF-8 character in isolation would feed U+FFFD.
+            piece = self._fragments.get(token)
+            if piece is None:
+                piece = self.tokenizer.decode([token], skip_special_tokens=False)
             if token in self.eos_ids or not piece or not dfa.feed(piece):
                 raise ValueError(f"illegal JSON token {token} at grammar node {node}")
-        if dfa.is_complete():
+        # A complete top-level number can still take more digits, a
+        # fraction or an exponent. Let the model choose EOS or continuation.
+        complete = dfa.is_complete()
+        if complete and not (self.eos_ids and dfa.can_extend()):
             return [], []
 
         forced = []
@@ -310,7 +319,7 @@ class MindsGrammarDriver:
             # VocabMasker can accept an EOS token's printable spelling inside
             # a JSON string. The engine would stop immediately on that ID.
             ids = self.masker.allowed_ids(dfa, self.eos_ids, None)
-            allowed = [t for t in ids if t not in self.eos_ids]
+            allowed = list(dict.fromkeys(ids)) if complete else [t for t in ids if t not in self.eos_ids]
             if not allowed:
                 raise ValueError(f"JSON grammar has no legal continuation at node {node}")
             if len(self._mask_cache) >= 256:
@@ -318,6 +327,42 @@ class MindsGrammarDriver:
             self._mask_cache[key] = (dfa, allowed)
         self._states[node] = dfa
         return forced, allowed
+
+
+def _portfolio_units(data, bound):
+    """Compare decimal costs and values in integer units, including the bound.
+
+    Keep the all-integer case unchanged. For finite floating-point inputs
+    use their decimal spellings once, outside the prefix and scoring loops.
+    For example, 0.56 + 0.33 + 0.11 fits an integer budget of 1.
+    """
+    if not isinstance(bound, float) and all(type(x) is int for x in data):
+        return data, bound, None
+
+    def ratio(x):
+        if type(x) is int:
+            return x, 1
+        try:
+            number = Decimal(x.lexeme if isinstance(x, WireFloat) else str(x))
+        except ArithmeticError as exc:
+            raise ValueError("invalid portfolio number") from exc
+        if not x:
+            if number:
+                raise ValueError("portfolio number underflows the floating-point range")
+            return 0, 1
+        return number.as_integer_ratio()
+
+    ratios = [ratio(x) for x in (*data, 0 if bound is None else bound)]
+    scale = math.lcm(*(d for _, d in ratios))
+    *units, limit = (n * (scale // d) for n, d in ratios)
+    # Both feasible and pruned leaves report totals as ordinary JSON numbers.
+    try:
+        for total in (sum(n for n in units if n > 0), sum(n for n in units if n < 0)):
+            if not math.isfinite(total / scale):
+                raise OverflowError
+    except OverflowError as exc:
+        raise ValueError("portfolio totals exceed the floating-point range") from exc
+    return tuple(units), None if bound is None else limit, scale
 
 
 class PortfolioConstraintPredicate:
@@ -334,7 +379,7 @@ class PortfolioConstraintPredicate:
             raise ValueError("provide a portfolio object or keyword arguments")
 
         def number(x):
-            return type(x) is int or (type(x) is float and math.isfinite(x))
+            return type(x) is int or (isinstance(x, float) and math.isfinite(x))
 
         def vector(name):
             data = constraints.get(name)
@@ -365,30 +410,33 @@ class PortfolioConstraintPredicate:
 
         self.conflicts = pairs("conflicts")
         self.requires = pairs("requires")
+        self._costs, self._budget, self._cost_scale = _portfolio_units(self.costs, self.budget)
+        self._values, self._bound, self._value_scale = _portfolio_units(self.values, self.lower_bound)
         # An optimistic bound must allow every remaining loss to be skipped.
         self._remaining = [0] * (size + 1)
         for i in reversed(range(size)):
-            self._remaining[i] = self._remaining[i + 1] + max(0, self.values[i])
+            self._remaining[i] = self._remaining[i + 1] + max(0, self._values[i])
 
     def _value(self, bits):
         if not isinstance(bits, (str, list, tuple)) or len(bits) > len(self.costs):
             return None
-        selected = set()
+        selected = set() if self.conflicts or self.requires else None
         cost = value = 0
         for i, bit in enumerate(bits):
             if bit in ("1", 1):
-                selected.add(i)
-                cost += self.costs[i]
-                if cost > self.budget:
+                if selected is not None:
+                    selected.add(i)
+                cost += self._costs[i]
+                if cost > self._budget:
                     return None
-                value += self.values[i]
+                value += self._values[i]
             elif bit not in ("0", 0):
                 return None
-        if any(i in selected and j in selected for i, j in self.conflicts):
+        if selected and any(i in selected and j in selected for i, j in self.conflicts):
             return None
-        if any(i in selected and j < len(bits) and j not in selected for i, j in self.requires):
+        if selected and any(i in selected and j < len(bits) and j not in selected for i, j in self.requires):
             return None
-        if self.lower_bound is not None and value + self._remaining[len(bits)] <= self.lower_bound:
+        if self._bound is not None and value + self._remaining[len(bits)] <= self._bound:
             return None
         return value
 
@@ -397,11 +445,23 @@ class PortfolioConstraintPredicate:
 
     __call__ = is_prefix_feasible
 
-    def score(self, bits):
-        """Return the objective for a complete feasible selection, including zero."""
+    def _complete_value(self, bits):
         if isinstance(bits, (str, list, tuple)) and len(bits) == len(self.costs):
             return self._value(bits)
         return None
+
+    def _score(self, value):
+        return value if value is None or self._value_scale is None else value / self._value_scale
+
+    def score(self, bits):
+        """Return the objective for a complete feasible selection, including zero."""
+        return self._score(self._complete_value(bits))
+
+    def evaluate(self, bits):
+        """Report normal JSON numbers, but rank by the unrounded totals."""
+        value = self._complete_value(bits)
+        cost = sum(c for c, bit in zip(self._costs, bits) if bit in ("1", 1))
+        return self._score(value), cost if self._cost_scale is None else cost / self._cost_scale, (value, -cost)
 
 
 class PredicatePrunedGrammarDriver(MindsGrammarDriver):

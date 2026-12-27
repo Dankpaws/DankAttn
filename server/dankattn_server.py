@@ -16,9 +16,6 @@ import jinja2
 from tokenizers import Tokenizer
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
-from jsonschema import Draft202012Validator, SchemaError
-from referencing import Registry
-from referencing.exceptions import Unresolvable
 import uvicorn
 
 from engine_frontend import (
@@ -28,7 +25,7 @@ from engine_frontend import (
     get_vocab_masker, json_body, make_jinja_env, MAX_MASK_IDS, minds_prune_mode, normalize_messages, num, payload_too_large,
     queue_callback, register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
 )
-from json_schema_dfa import JsonSchemaDFA, parse_response_format
+from json_schema_dfa import JsonSchemaDFA, exact_dumps, parse_response_format, schema_validator, valid_json_text
 from minds_grammar import MindsGrammarDriver, compile_decisions, compile_enum
 import minds_solve
 import native_intelligence as native
@@ -57,7 +54,8 @@ def default_model_id(pack):
     """Hub repo name of the checkpoint the pack was converted from (manifest source.repo), lowercased:
     Qwen/Qwen4-35B-A3B -> qwen4-35b-a3b. Packs without one keep the old default."""
     try:
-        repo = (json.load(open(os.path.join(pack, "manifest.json"))).get("source") or {}).get("repo") or ""
+        with open(os.path.join(pack, "manifest.json"), encoding="utf-8") as manifest:
+            repo = (json.load(manifest).get("source") or {}).get("repo") or ""
     except (OSError, ValueError):
         repo = ""
     return repo.rsplit("/", 1)[-1].lower() if "/" in repo else "qwen38-flash-next"
@@ -67,7 +65,8 @@ if args.model_id is None:
     args.model_id = default_model_id(args.pack)
 
 tok = Tokenizer.from_file(os.path.join(args.pack, "tokenizer.json"))
-template_src = open(os.path.join(args.pack, "chat_template.jinja")).read()
+with open(os.path.join(args.pack, "chat_template.jinja"), encoding="utf-8") as template_file:
+    template_src = template_file.read()
 template = make_jinja_env().from_string(template_src)
 STOPS = [tok.token_to_id("<|im_end|>"), tok.token_to_id("<|endoftext|>")]
 THINK_END = tok.token_to_id("</think>")
@@ -263,15 +262,17 @@ def _minds_grammar(body, rf):
     encoder = QWEN4.tok.plain if QWEN4 is not None else tok
     if rf:
         schema = rf["schema"]
+        if not isinstance(rf.get("strict", False), bool):
+            raise BadRequest("response_format.json_schema.strict must be a boolean")
         try:
-            Draft202012Validator.check_schema(schema)
-        except SchemaError as e:
-            raise BadRequest(f"invalid response_format schema: {e.message}") from e
+            schema_validator(schema)
+        except ValueError as e:
+            raise BadRequest(f"invalid response_format schema: {e}") from e
         # A string DFA alone doesn't restrict enum values. Compile finite top-level
         # values as their JSON literals, including quotes and escapes.
         if "enum" in schema or "const" in schema:
             values = [schema["const"]] if "const" in schema else schema["enum"]
-            choices = [json.dumps(v, ensure_ascii=False, separators=(",", ":"), allow_nan=False) for v in values]
+            choices = [exact_dumps(v) for v in values]
         else:
             view, masker = (Q4VIEW, Q4MASKER) if QWEN4 is not None else (tok, get_vocab_masker(tok))
             return MindsGrammarDriver(JsonSchemaDFA(schema), tokenizer=view, masker=masker, eos_ids=eos)
@@ -358,7 +359,7 @@ def _minds_output(result, rf):
     choices, by_output, by_leaf = [], {}, {}
     # The incremental DFA handles a subset of JSON Schema. Validate each unique
     # output against the full schema locally, without fetching remote references.
-    validator = Draft202012Validator(rf["schema"], registry=Registry()) if rf else None
+    validator = rf["schema"].validator if rf else None
     for leaf in result["leaves"]:
         ids, reason = leaf["tokens"], leaf["finish_reason"]
         key = (tuple(ids), reason)
@@ -371,11 +372,7 @@ def _minds_output(result, rf):
             if "sum_logprob" in leaf:
                 choice.update(sum_logprob=leaf["sum_logprob"], mean_logprob=leaf["mean_logprob"])
             if validator is not None:
-                try:
-                    valid = validator.is_valid(json.loads(text))
-                except (ValueError, RecursionError, Unresolvable):
-                    valid = False
-                choice["schema"] = {"valid": valid}
+                choice["schema"] = {"valid": valid_json_text(text, validator)}
             choices.append(choice)
         by_leaf[leaf["leaf_id"]] = by_output[key]
     seed_to_choice = [by_leaf[lid] if lid is not None else None for lid in result["seed_to_leaf"]]
@@ -555,7 +552,8 @@ async def _linear_chat(request, body, p):
     tc_mode, tc_name, rf = p["tool_choice_mode"], p["tool_choice_name"], p["response_format"]
     try:
         eff_tools, use_tools, _, _ = effective_tools(body)
-        if QWEN4 is not None:
+        validators = {}
+        if QWEN4 is not None and eff_tools:
             strict_only = os.getenv("DANKATTN_STRICT_TOOL_VALIDATION", "0") != "1"
             validators = await asyncio.to_thread(qwen4_tools.validators_for, eff_tools, strict_only=strict_only)
         ids, thinking, vision_imgs = await asyncio.to_thread(encode_with_vision, body)
@@ -666,8 +664,8 @@ async def _linear_chat(request, body, p):
     if QWEN4 is not None:
         async def on_end(choice, stats):
             async def submit(prefix, left):
-                if await request.is_disconnected():
-                    raise ClientGone
+                # The enclosing completion watches the connection while
+                # submitting a continuation and owns the ASGI receive call.
                 cb = eng.metered(_make_track(choice.queue, None))
                 try:
                     return await eng.submit_async(prefix, left, spec, temp, top_p, top_k, seed, cb,

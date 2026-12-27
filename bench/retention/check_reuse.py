@@ -12,6 +12,10 @@ ARCHIVED = {
     "control": "9d49abb5534fe87d4570d230b0936b8d022ebee582dedfd744f78b2e2545acea",
     "wide": "cd0c1796dad275b04ad6c0d1dd223a4651f92b25b2440dfe7224797304fb3fc7",
 }
+ARCHIVED_PAGER = {
+    "pager.cpp": "8cb0e4e76d03042cbdfb14184ebb68ea642c17e09ae1b0aaa786dfe4769a3bfb",
+    "../../engine/core/kv_pager.h": "d694f6a3178d44632b557862ad30b12652fe30da5e584947ed9d783edec0504d",
+}
 
 root = Path(__file__).resolve().parent
 receipts = Path(sys.argv[1]) if len(sys.argv) > 1 else root
@@ -20,12 +24,14 @@ for name in ("control", "8k", "16k", "wide"):
     raw = (receipts/f"native-{name}.json").read_bytes()
     d = json.loads(raw)
     archived = hashlib.sha256(raw).hexdigest() == ARCHIVED[name]
-    assert "pager.cpp" in d["sources"]
+    assert {"reuse.py", "probe.py", "select.cpp", *ARCHIVED_PAGER} <= d["sources"].keys()
     for path, expected in d["sources"].items():
-        if archived and path == "pager.cpp":
-            print(name, "archived pager.cpp SHA-256", expected)
-            continue
-        assert hashlib.sha256((root/path).read_bytes()).hexdigest() == expected
+        if archived and path in ARCHIVED_PAGER:
+            actual = ARCHIVED_PAGER[path]
+            print(name, "archived", path, "SHA-256", actual)
+        else:
+            actual = hashlib.sha256((root/path).read_bytes()).hexdigest()
+        assert actual == expected, f"{name}: source mismatch for {path}"
     n, b = d["length"], d["budget"]
     assert d["full_bytes"] - d["idle_bytes"] >= d["backing_bytes"]
     assert d["backing_bytes"] * b == d["arena_bytes"] * n
