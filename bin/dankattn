@@ -294,6 +294,13 @@ binary_current() {
     [ "$(head -1 "$1.build-info" 2>/dev/null)" = "$(shasum -a 256 < "$1" | cut -d' ' -f1)" ]
 }
 
+ensure_deps() {
+  py="$(pick_python)"
+  if ! "$py" -c 'import fastapi, msgspec' >/dev/null 2>&1; then
+    die "Python environment ($py) is missing required dependencies (e.g. msgspec). Run: sh $ROOT/tools/setup_venv.sh"
+  fi
+}
+
 ensure_binary() {
   [ ! -f "$ROOT/build/.setup-incomplete" ] || die "Python setup failed. Rerun dankattn update before starting."
   if ! binary_current "$M_BIN" "$(checkout_revision)"; then
@@ -378,6 +385,14 @@ parse_serve_opts() {
   OPT_API_KEY="${DANKATTN_API_KEY:-}"
   OPT_NO_ECO_DRAFT=0
   OPT_PULL=0
+  OPT_CONFIG=""
+  OPT_NO_CONFIG=0
+  OPT_PROFILE=""
+  OPT_NO_SPEC=0
+  OPT_LORA_ARGS=""
+  OPT_LORA_MODE=""
+  OPT_KV_DIR=""
+  OPT_KV_DISK_GIB=""
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -390,6 +405,14 @@ parse_serve_opts() {
       --idle-unload) [ $# -ge 2 ] || die "--idle-unload requires seconds"; OPT_IDLE_UNLOAD="$2"; shift 2 ;;
       --allow-host)  [ $# -ge 2 ] || die "--allow-host requires a hostname"; OPT_ALLOW_HOSTS="${OPT_ALLOW_HOSTS:+$OPT_ALLOW_HOSTS,}$2"; shift 2 ;;
       --api-key)     [ $# -ge 2 ] || die "--api-key requires a value"; OPT_API_KEY="$2"; shift 2 ;;
+      --config)      [ $# -ge 2 ] || die "--config requires a path"; OPT_CONFIG="$2"; shift 2 ;;
+      --no-config)   OPT_NO_CONFIG=1; shift ;;
+      --profile)     [ $# -ge 2 ] || die "--profile requires default|single-stream|multi-agent"; OPT_PROFILE="$2"; shift 2 ;;
+      --no-spec)     OPT_NO_SPEC=1; shift ;;
+      --lora)        [ $# -ge 2 ] || die "--lora requires NAME=PATH[@SCALE]"; OPT_LORA_ARGS="${OPT_LORA_ARGS:+$OPT_LORA_ARGS,}$2"; shift 2 ;;
+      --lora-mode)   [ $# -ge 2 ] || die "--lora-mode requires auto|decode-only|full"; OPT_LORA_MODE="$2"; shift 2 ;;
+      --kv-dir)      [ $# -ge 2 ] || die "--kv-dir requires a path"; OPT_KV_DIR="$2"; shift 2 ;;
+      --kv-disk-gib) [ $# -ge 2 ] || die "--kv-disk-gib requires an integer"; OPT_KV_DISK_GIB="$2"; shift 2 ;;
       --no-eco-draft) OPT_NO_ECO_DRAFT=1; shift ;;
       --pull)        OPT_PULL=1; shift ;;
       *) die "Unknown option: $1" ;;
@@ -397,6 +420,37 @@ parse_serve_opts() {
   done
   if [ -n "$OPT_ALLOW_HOSTS" ]; then export DANKATTN_ALLOW_HOSTS="$OPT_ALLOW_HOSTS"; fi
   if [ -n "$OPT_API_KEY" ]; then export DANKATTN_API_KEY="$OPT_API_KEY"; fi
+}
+
+cli_tools_script() {
+  if [ -f "$ROOT/server/cli_tools.py" ]; then
+    echo "$ROOT/server/cli_tools.py"
+  else
+    echo "$(resolve_root)/server/cli_tools.py"
+  fi
+}
+
+apply_resolved_config() {
+  # Resolves dankattn.toml + env + CLI once via server/cli_tools.py for NemoChonk or explicit --config.
+  py="$(pick_python)"
+  cli_tools="$(cli_tools_script)"
+  set -- "$py" "$cli_tools" emit-shell "$M_NAME" --root "$ROOT"
+  [ -n "$OPT_CONFIG" ] && set -- "$@" --config "$OPT_CONFIG"
+  [ "$OPT_NO_CONFIG" -eq 1 ] && set -- "$@" --no-config
+  [ -n "$OPT_PACK" ] && set -- "$@" --pack "$OPT_PACK"
+  [ -n "$OPT_PORT" ] && set -- "$@" --port "$OPT_PORT"
+  [ -n "$OPT_CAP" ] && set -- "$@" --cap "$OPT_CAP"
+  [ -n "$OPT_LANES" ] && set -- "$@" --lanes "$OPT_LANES"
+  [ -n "$OPT_SIDE_CAP" ] && set -- "$@" --side-cap "$OPT_SIDE_CAP"
+  [ -n "$OPT_IDLE_UNLOAD" ] && set -- "$@" --idle-unload "$OPT_IDLE_UNLOAD"
+  [ -n "$OPT_PROFILE" ] && set -- "$@" --profile "$OPT_PROFILE"
+  [ "$OPT_NO_SPEC" -eq 1 ] && set -- "$@" --no-spec
+  [ -n "$OPT_LORA_ARGS" ] && set -- "$@" --lora "$OPT_LORA_ARGS"
+  [ -n "$OPT_LORA_MODE" ] && set -- "$@" --lora-mode "$OPT_LORA_MODE"
+  [ -n "$OPT_KV_DIR" ] && set -- "$@" --kv-dir "$OPT_KV_DIR"
+  [ -n "$OPT_KV_DISK_GIB" ] && set -- "$@" --kv-disk-gib "$OPT_KV_DISK_GIB"
+  resolved_sh="$("$@")" || exit 1
+  eval "$resolved_sh"
 }
 
 # Keep paths quoted, including local names with spaces or shell patterns.
@@ -441,6 +495,10 @@ cmd_run() {
   model_meta "$model"
   parse_serve_opts "$@"
 
+  if [ "$M_FAMILY" = nemochonk ]; then
+    apply_resolved_config
+    [ -n "$OPT_PACK" ] || OPT_PACK="$RES_PACK"
+  fi
   pack="$(find_pack "$OPT_PACK")"
   ensure_pack "$pack"
   pack=$(CDPATH= cd -P -- "$pack" && pwd)
@@ -489,11 +547,12 @@ cmd_run() {
       cd "$ROOT"
       exec "$py" "$M_SERVER" "$@" ;;
     nemochonk)
-      if [ -n "$OPT_LANES" ]; then export DANKATTN_NC_LANES="$OPT_LANES"; fi
-      pack=$(cd "$pack" && pwd)
+      ensure_deps
+      pack=$(cd "$RES_PACK" && pwd)
       cd "$ROOT"
-      exec "$py" "$M_SERVER" --pack "$pack" --engine "$M_BIN" --port "$port" \
-        --cap "${OPT_CAP:-${NEMOCHONK_CAP:-1048576}}" --idle-unload "$idle" ;;
+      set -- --pack "$pack" --engine "$M_BIN" --port "$RES_PORT" --cap "$RES_CAP" --idle-unload "$RES_IDLE"
+      [ "$RES_NO_SPEC" = "1" ] && set -- "$@" --no-spec
+      exec "$py" "$M_SERVER" "$@" ;;
     ernie55)
       resolve_ernie55_profile
       check_wired_limit 90112
@@ -530,6 +589,10 @@ cmd_serve() {
     exec tail -n 80 -f "$M_LOG"
   fi
 
+  if [ "$M_FAMILY" = nemochonk ]; then
+    apply_resolved_config
+    [ -n "$OPT_PACK" ] || OPT_PACK="$RES_PACK"
+  fi
   if [ "$action" = "start" ]; then
     pack="$(find_pack "$OPT_PACK")"
     ensure_pack "$pack"
@@ -577,11 +640,10 @@ cmd_serve() {
       fi
       exec sh "$ROOT/server/dankattn_serve.sh" "$action" ;;
     nemochonk)
-      export NEMOCHONK_PORT="${OPT_PORT:-${NEMOCHONK_PORT:-$M_DEFAULT_PORT}}" DANKATTN_IDLE_UNLOAD="$idle"
-      export NEMOCHONK_CAP="${OPT_CAP:-${NEMOCHONK_CAP:-1048576}}"
+      export NEMOCHONK_PORT="$RES_PORT" DANKATTN_IDLE_UNLOAD="$RES_IDLE" NEMOCHONK_CAP="$RES_CAP"
       if [ "$action" = start ]; then
-        export NEMOCHONK_PACK="$pack"
-        if [ -n "$OPT_LANES" ]; then export DANKATTN_NC_LANES="$OPT_LANES"; fi
+        ensure_deps
+        export NEMOCHONK_PACK="$RES_PACK"
       fi
       exec sh "$ROOT/server/nemochonk_serve.sh" "$action" ;;
     ernie55)
@@ -700,6 +762,9 @@ cmd_doctor() {
     echo "  Compiler     : MISSING (run: xcode-select --install)"
   fi
   echo "  Python       : $py"
+  if [ -n "${PYTHON:-}" ] && [ -x "$ROOT/.venv/bin/python" ] && [ "$PYTHON" != "$ROOT/.venv/bin/python" ]; then
+    echo "  Note         : PYTHON overrides checkout .venv ($ROOT/.venv/bin/python)"
+  fi
   if [ -x "$ROOT/.venv/bin/python" ]; then
     if sc="$("$ROOT/.venv/bin/python" "$ROOT/server/selfcheck.py" 2>&1)"; then
       echo "  Front end    : OK"
@@ -723,6 +788,10 @@ cmd_doctor() {
     fi
   done
 
+  echo ""
+  if ! "$py" "$(cli_tools_script)" doctor-config; then
+    setup_ok=0
+  fi
   echo ""
   echo "Model Packs & Auto-Sized Profiles:"
   model_status
@@ -783,6 +852,18 @@ Usage:
   dankattn doctor
       Inspect hardware, wired memory limit, toolchain, packs, and auto-sized profiles.
 
+  dankattn config show [<model>] [--overrides] [--json]
+      Show effective next-launch configuration and provenance.
+
+  dankattn config validate [--config <path>]
+      Validate ~/.config/dankattn/dankattn.toml (or an explicit file).
+
+  dankattn config import <file.env> [--model <name>] [--normalize-defaults] [--write]
+      Preview or losslessly import an existing .env file into dankattn.toml.
+
+  dankattn cache status|prune [<model>] [--legacy] [--apply]
+      Inspect SSD cache usage or safely prune orphaned v1 NemoChonk cache files.
+
   dankattn version
       Show installed version and path.
 
@@ -813,6 +894,8 @@ case "$cmd" in
   models|list)       cmd_models ;;
   router)            cmd_router "$@" ;;
   update)            exec sh "$ROOT/update.sh" "$@" ;;
+  config)            exec "$(pick_python)" "$(cli_tools_script)" config "$@" ;;
+  cache)             exec "$(pick_python)" "$(cli_tools_script)" cache "$@" ;;
   doctor)            cmd_doctor ;;
   version|-v|--version) cmd_version ;;
   help|-h|--help)    cmd_help ;;

@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## v2026.12.26
 
-Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/v2026.12.22) cover NemoChonk Prime and the Qwen4 W4 and Prime packs. Hy4 remains retired.
+Changes since [`v2026.12.22`](https://github.com/Dankpaws/DankAttn/releases/tag/v2026.12.22) cover NemoChonk Prime, Qwen4 W4 and Prime, unified `dankattn.toml` configuration, and the experimental `DankAttn Lead v1.0` multi-LoRA adapter. Hy4 remains retired.
+
+### Evergreen configuration & CLI UX
+
+- Added optional declarative configuration via `~/.config/dankattn/dankattn.toml` (or `./dankattn.toml`) using Python stdlib `tomllib`, with strict validation, typo suggestions, and unified defaults across `dankattn run` and `dankattn serve`. Existing `.env` files and `DANKATTN_*` / `DANKATTN_NC_*` environment variables remain fully supported.
+- Added `dankattn config show`, `dankattn config validate`, and lossless `dankattn config import <file.env> [--normalize-defaults] [--write]` with zero-diff launch-plan verification.
+- Added a compact effective-config startup banner, allowlist-redacted `GET /v1/config`, launch-time dependency checks (`msgspec` / `fastapi`), and `dankattn cache status|prune --legacy` for safe cleanup of orphaned NemoChonk SSD v1 files.
+- Published the experimental [`DankAttn Lead v1.0`](https://huggingface.co/Dankpaws/NemoChonk-Nano-95B-A7B-Preview-DankAttn-Lead) LoRA adapter (`scale=1.25`, `DECODE_ONLY=1`, MIT license) designed to pair with `DankAttn Agent v1.0` via multi-LoRA over a shared base KV/GDP prefix pool.
 
 ### NemoChonk Prime
 
