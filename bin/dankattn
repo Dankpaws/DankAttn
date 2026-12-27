@@ -495,6 +495,10 @@ cmd_run() {
   model_meta "$model"
   parse_serve_opts "$@"
 
+  if [ "$M_FAMILY" = nemochonk ]; then
+    apply_resolved_config
+    [ -n "$OPT_PACK" ] || OPT_PACK="$RES_PACK"
+  fi
   pack="$(find_pack "$OPT_PACK")"
   ensure_pack "$pack"
   pack=$(CDPATH= cd -P -- "$pack" && pwd)
@@ -543,7 +547,6 @@ cmd_run() {
       cd "$ROOT"
       exec "$py" "$M_SERVER" "$@" ;;
     nemochonk)
-      apply_resolved_config
       ensure_deps
       pack=$(cd "$RES_PACK" && pwd)
       cd "$ROOT"
@@ -586,6 +589,10 @@ cmd_serve() {
     exec tail -n 80 -f "$M_LOG"
   fi
 
+  if [ "$M_FAMILY" = nemochonk ]; then
+    apply_resolved_config
+    [ -n "$OPT_PACK" ] || OPT_PACK="$RES_PACK"
+  fi
   if [ "$action" = "start" ]; then
     pack="$(find_pack "$OPT_PACK")"
     ensure_pack "$pack"
@@ -633,7 +640,6 @@ cmd_serve() {
       fi
       exec sh "$ROOT/server/dankattn_serve.sh" "$action" ;;
     nemochonk)
-      apply_resolved_config
       export NEMOCHONK_PORT="$RES_PORT" DANKATTN_IDLE_UNLOAD="$RES_IDLE" NEMOCHONK_CAP="$RES_CAP"
       if [ "$action" = start ]; then
         ensure_deps
