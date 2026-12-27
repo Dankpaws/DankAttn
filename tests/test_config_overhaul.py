@@ -275,6 +275,16 @@ class ConfigOverhaulTests(unittest.TestCase):
             data = json.loads(r_show.stdout)
             self.assertEqual(data["settings"]["port"]["value"], 8349)
 
+            # Verify emit-shell propagates TOML provenance metadata cleanly
+            r_emit = subprocess.run(
+                [sys.executable, str(ROOT / "server" / "cli_tools.py"), "emit-shell", "nemochonk", "--config", str(cfg)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_emit.returncode, 0, r_emit.stderr)
+            self.assertIn("_DANKATTN_CONFIG_PATH=", r_emit.stdout)
+            self.assertIn("_DANKATTN_TOML_ENV_KEYS=", r_emit.stdout)
+            self.assertIn("NEMOCHONK_PORT", r_emit.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

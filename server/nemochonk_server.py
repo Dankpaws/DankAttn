@@ -126,18 +126,29 @@ def constrained_callback(driver, deliver):
 
 def create_app(args):
     slots = lora_slots(os.environ.get("DANKATTN_NC_LORAS"), args.model_id)
-    resolved_cfg = resolve_config(
-        model="nemochonk",
-        cli={
-            "pack": args.pack,
-            "port": getattr(args, "port", 8345),
-            "cap": args.cap,
-            "idle_unload": args.idle_unload,
-            "no_spec": args.no_spec,
-            "model_id": args.model_id,
-        },
-        no_config=True,
-    )
+    cfg_hint = os.environ.get("_DANKATTN_CONFIG_PATH") or None
+    if cfg_hint and Path(cfg_hint).is_file():
+        toml_keys = {k for k in os.environ.get("_DANKATTN_TOML_ENV_KEYS", "").split(",") if k}
+        clean_env = {k: v for k, v in os.environ.items() if k not in toml_keys}
+        resolved_cfg = resolve_config(
+            model="nemochonk",
+            cli={"no_spec": args.no_spec} if args.no_spec else {},
+            environ=clean_env,
+            config_path=cfg_hint,
+        )
+    else:
+        resolved_cfg = resolve_config(
+            model="nemochonk",
+            cli={
+                "pack": args.pack,
+                "port": getattr(args, "port", 8345),
+                "cap": args.cap,
+                "idle_unload": args.idle_unload,
+                "no_spec": args.no_spec,
+                "model_id": args.model_id,
+            },
+            no_config=True,
+        )
 
     def resolve_model(body):
         name = body.get("model") or args.model_id

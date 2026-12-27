@@ -148,6 +148,30 @@ def _cmd_emit_shell(args: argparse.Namespace) -> int:
     print(f"RES_CAP={shlex.quote(str(plan.cap))}")
     print(f"RES_IDLE={shlex.quote(str(plan.idle_unload))}")
     print(f"RES_NO_SPEC={'1' if not resolved.settings['speculation'].value else '0'}")
+    if resolved.config_path is not None:
+        print(f"export _DANKATTN_CONFIG_PATH={shlex.quote(str(resolved.config_path))}")
+        toml_env_keys: list[str] = []
+        for skey, ename in (
+            ("pack", "NEMOCHONK_PACK"), ("port", "NEMOCHONK_PORT"), ("cap", "NEMOCHONK_CAP"),
+            ("lanes", "DANKATTN_NC_LANES"), ("resume", "DANKATTN_NC_RESUME"),
+            ("prefix_cache", "DANKATTN_NC_PREFIX"), ("adaptive", "DANKATTN_NC_ADAPTIVE"),
+            ("loras", "DANKATTN_NC_LORAS"), ("lora_decode_only", "DANKATTN_NC_LORA_DECODE_ONLY"),
+            ("ssd_cache.dir", "DANKATTN_NC_KV_DIR"), ("ssd_cache.disk_gib", "DANKATTN_NC_KV_DISK_GIB"),
+            ("ssd_cache.min_tokens", "DANKATTN_NC_KV_MIN_TOKENS"), ("ssd_cache.codec", "DANKATTN_NC_KV_CODEC"),
+        ):
+            s = resolved.settings.get(skey)
+            if s and s.source == "toml":
+                toml_env_keys.append(ename)
+        from config_schema import NC_INTERNAL_FIELDS
+        for ikey, s in resolved.internal.items():
+            if s.source == "toml" and ikey in NC_INTERNAL_FIELDS:
+                toml_env_keys.append(NC_INTERNAL_FIELDS[ikey].env_var)
+        for rk, s in resolved.raw_env.items():
+            if s.source == "toml":
+                toml_env_keys.append(rk)
+        print(f"export _DANKATTN_TOML_ENV_KEYS={shlex.quote(','.join(sorted(set(toml_env_keys))))}")
+    else:
+        print("unset _DANKATTN_CONFIG_PATH _DANKATTN_TOML_ENV_KEYS")
     for k in sorted(plan.unset_env):
         print(f"unset {k}")
     for k, v in sorted(plan.engine_env.items()):
