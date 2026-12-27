@@ -166,6 +166,7 @@ after engine startup for actual capacity.
 | `DANKATTN_NC_PF_SLICE` | 1024 | 256 | Prefill tokens while peers decode, clamped to 64–PFM |
 | `DANKATTN_NC_DECODE_QUANTA` | 3 | 1 | Decode rounds between long slices, 1–16 |
 | `DANKATTN_NC_BRANCH_CACHE` | 1 | 0 | Retain branch boundaries when checkpoints are available |
+| `DANKATTN_NC_ADMIT_SHARED` | 1 | 1 | Charge a pinned, immutable Radix page once across readers |
 | `DANKATTN_NC_LANE_SPEC_MAX_B` | 4 | 2 | Maximum drafting batch, capped by available speculative lanes |
 | `DANKATTN_NC_LANE_ADAPTIVE` | 1 | 0 | Adjust proposals using lane readiness and cost |
 | `DANKATTN_NC_OVERLAP` | 1 for W8 GDP, else 0 | 0 | Overlap independent work |
@@ -178,6 +179,15 @@ lanes, or 17 with explicit lanes. An explicit slice is a hard cap. The
 scheduler shortens a slice when needed so a yield never moves the last
 few tokens of a wide tile onto verification kernels. Tiles start at the
 end of any mounted prefix, even when decoding peers finish early.
+
+Shared-page admission is on by default in paged mode. Set `admit_shared = false`
+under `[models.nemochonk.internal]` in `dankattn.toml` or export
+`DANKATTN_NC_ADMIT_SHARED=0` to charge each reader separately. Both modes
+use Banker's safety check for admission and growth. Sharing requires matching
+adapter and prefill mode, live page generations and compatible KV and draft
+state. See the [N2, N5 and N6 checks](../nemochonk/ARCHITECTURE_AND_PERF.md#concurrent-serving).
+Use `dankattn config show nemochonk` to inspect the value and its source.
+The startup banner and `/v1/config` count explicit internal overrides.
 
 - `DANKATTN_NC_RESUME` defaults to **1 paged, 0 single-slot**. Zero disables
   paged Radix checkpoints. `DANKATTN_NC_CKPT_SLOTS` targets 32 (0 disables,

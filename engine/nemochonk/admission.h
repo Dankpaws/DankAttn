@@ -1,9 +1,14 @@
 #pragma once
+#include "checkpoint_pages.h"
 #include "config.h"
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <cstddef>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace nemochonk {
 
@@ -40,6 +45,142 @@ template<size_t N> struct PageBudget {
     return true;
   }
   void release(size_t lane) { claims[lane] = {}; }
+};
+
+// Grants and limits are logical page counts, as in PageBudget. Only fully
+// immutable pages with validated, pinned identities qualify for sharing.
+// The scheduler owns the pins and must transact changes with the mount.
+template<size_t N> class SharedPageBudget {
+  using Pages = std::span<const PageRef>;
+  struct Claim {
+    uint32_t granted = 0, limit = 0;
+    std::vector<PageRef> shared;
+  };
+  struct Readers {
+    uint64_t gen = 0;
+    std::bitset<N> lanes;
+    bool operator==(const Readers&) const = default;
+  };
+  struct Usage {
+    uint64_t logical = 0, physical = 0;
+    std::vector<Readers> refs;
+    bool operator==(const Usage&) const = default;
+  };
+  std::array<Claim,N> claims_{};
+  Usage usage_;
+
+  // Finishing any feasible lane only increases free space, so least
+  // remaining need first is complete. Walk that order backwards: each
+  // suffix pays for the union of its immutable pages and all private
+  // grants, plus the first finisher's remaining (entirely private) need.
+  // This counts a page until its last reader finishes, even for partially
+  // overlapping prefixes. Build the proposed refcounts off to the side.
+  uint64_t required(size_t lane, uint32_t pages, uint32_t limit, Pages shared, Usage& out) const {
+    struct Step { size_t lane; uint32_t granted, need; Pages shared; };
+    std::array<Step,N> order;
+    for (size_t i = 0; i < N; ++i) {
+      const auto& c = claims_[i];
+      order[i] = i == lane ? Step{i, pages, limit - pages, shared}
+                           : Step{i, c.granted, c.limit - c.granted, c.shared};
+    }
+    std::sort(order.begin(), order.end(), [](const Step& a, const Step& b) { return a.need > b.need; });
+    uint64_t peak = 0;
+    out.refs.resize(usage_.refs.size());
+    for (const auto& s : order) {
+      out.logical += s.granted;
+      out.physical += s.granted - s.shared.size();
+      for (auto [pid, gen] : s.shared) {
+        // A still-pinned pid cannot change generation, even on remount.
+        if (pid >= capacity) return UINT64_MAX;
+        if (pid < usage_.refs.size()) {
+          const auto& old = usage_.refs[pid];
+          if (old.gen != gen && old.lanes.any()) return UINT64_MAX;
+        }
+        if (pid >= out.refs.size()) out.refs.resize(size_t(pid) + 1);
+        auto& r = out.refs[pid];
+        if (r.lanes[s.lane]) return UINT64_MAX;
+        if (r.lanes.none()) {
+          r.gen = gen;
+          ++out.physical;
+        }
+        r.lanes.set(s.lane);
+      }
+      peak = std::max(peak, out.physical + s.need);
+    }
+    return peak;
+  }
+
+public:
+  const uint32_t capacity;
+  explicit SharedPageBudget(uint32_t total) : capacity(total) {}
+
+  uint32_t physical_pages() const { return uint32_t(usage_.physical); }
+  uint64_t logical_pages() const { return usage_.logical; }
+  uint64_t shared_saved_pages() const { return logical_pages() - physical_pages(); }
+  size_t refcount(uint32_t pid) const {
+    return pid < usage_.refs.size() ? usage_.refs[pid].lanes.count() : 0;
+  }
+
+  // Additional physical pages over the current grant (never negative).
+  // UINT32_MAX indicates malformed input. This is not a safety test.
+  uint32_t marginal_pages(size_t lane, uint32_t pages, Pages shared) const {
+    if (lane >= N || pages > capacity || shared.size() > pages) return UINT32_MAX;
+    pages = std::max(pages, claims_[lane].granted);
+    Usage next;
+    if (required(lane, pages, pages, shared, next) == UINT64_MAX) return UINT32_MAX;
+    return next.physical > usage_.physical ? uint32_t(next.physical - usage_.physical) : 0;
+  }
+
+  // Preserve both prefix and high-water mark on shorter verification spans.
+  bool reserve(size_t lane, uint32_t pages, uint32_t limit) {
+    if (lane >= N || pages > limit) return false;
+    const auto& c = claims_[lane];
+    if (pages <= c.granted && limit == c.limit) return true;
+    return reserve_shared(lane, std::max(pages, c.granted), limit, c.shared);
+  }
+
+  // Replace the complete immutable set atomically. A failed proposal
+  // leaves the old grant, limit, identities and reader counts intact.
+  bool reserve_shared(size_t lane, uint32_t pages, uint32_t limit, Pages shared) {
+    if (lane >= N || shared.size() > pages || limit > capacity) return false;
+    auto& c = claims_[lane];
+    pages = std::max(pages, c.granted);
+    if (pages > limit) return false;
+    Usage next;
+    if (required(lane, pages, limit, shared, next) > capacity) return false;
+    if (shared.data() != c.shared.data()) c.shared.assign(shared.begin(), shared.end());
+    c.granted = pages;
+    c.limit = limit;
+    usage_ = std::move(next);
+    return true;
+  }
+
+  bool commit_shared(size_t lane, Pages shared) {
+    if (lane >= N || !claims_[lane].limit) return false;
+    const auto& c = claims_[lane];
+    return reserve_shared(lane, c.granted, c.limit, shared);
+  }
+
+  void release(size_t lane) {
+    if (lane >= N) return;
+    auto& c = claims_[lane];
+    usage_.logical -= c.granted;
+    usage_.physical -= c.granted - c.shared.size();
+    for (auto p : c.shared) {
+      auto& r = usage_.refs[p.pid];
+      r.lanes.reset(lane);
+      if (r.lanes.none()) {
+        r.gen = 0;
+        --usage_.physical;
+      }
+    }
+    c = {};
+  }
+
+  bool safe() const {
+    Usage check;
+    return required(N, 0, 0, {}, check) <= capacity && check == usage_;
+  }
 };
 
 // Lossless anti-thrash admission cap (independent of Banker's PageBudget<N>).

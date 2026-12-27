@@ -174,6 +174,13 @@ struct Model::Impl {
     bool has_logits = true;
     double gd_base = 0;  // eviction inflation when last saved or resumed
     uint32_t gd_hits = 1; // saves and resumes since this slot was filled
+    bool valid_draft() const {
+      return pending && pending <= MAXM && size_t(mtp_pos) + pending == ids.size();
+    }
+    uint32_t writable_from(bool draft) const {
+      // An AR reader never writes the shifted draft labels.
+      return draft && speculative ? mtp_pos : uint32_t(ids.size());
+    }
   };
   std::vector<RadixCkpt> ckpts;
   nemochonk::kvstore::CheckpointStore kv_store;
@@ -309,12 +316,8 @@ struct Model::Impl {
     L.pinned_ckpt_id = c.ckpt_id;
   }
   bool ckpt_valid(const RadixCkpt& c) const {
-    if (c.ids.empty() || c.pages.size() != c.page_gens.size()) return false;
-    for (size_t i = 0; i < c.pages.size(); ++i) {
-      const uint32_t pid = c.pages[i];
-      if (pid >= phys_pages.size() || phys_pages[pid].gen != c.page_gens[i]) return false;
-    }
-    return true;
+    return !c.ids.empty() && c.pages.size() == (c.ids.size() + NC_PAGE_SIZE - 1) / NC_PAGE_SIZE &&
+           checkpoint_pages_valid(*this, c.pages, c.page_gens, c.pages.size());
   }
   RadixCkpt* radix_match(Rows ids, bool speculative, uint32_t adapter = UINT32_MAX) {
     if (adapter == UINT32_MAX) adapter = prompt_adapter(active_lane);
@@ -326,10 +329,19 @@ struct Model::Impl {
           (n == best->ids.size() && best->speculative == speculative))) continue;
       // A draft-capable checkpoint includes the complete target state. AR
       // can mount it too. The reverse direction must disable speculation.
-      if (c.speculative && m.has_mtp && c.mtp_pos + c.pending != n) continue;
+      if (c.speculative && m.has_mtp && !c.valid_draft()) continue;
       if (ckpt_valid(c) && std::equal(c.ids.begin(), c.ids.end(), ids.begin())) best = &c;
     }
     return best;
+  }
+  const kvstore::DiskCkptMeta* preferred_disk_match(Rows ids, bool speculative, uint32_t adapter,
+                                                    const RadixCkpt* ram) const {
+    if (!kv_store.enabled) return nullptr;
+    const auto* disk = kv_store.match(ids.data(), ids.size(), speculative, m.has_mtp, adapter);
+    if (disk && (!ram || disk->ids.size() > ram->ids.size() ||
+        (disk->ids.size() == ram->ids.size() && speculative && disk->speculative && !ram->speculative)))
+      return disk;
+    return nullptr;
   }
   uint32_t alloc_page() {
     while (!free_pages.empty()) {
@@ -3273,15 +3285,11 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     const auto previous = impl->lanes[impl->active_lane].pinned_ckpt_id;
     impl->release_lane_pages_impl(impl->active_lane);
     auto* best = impl->radix_match(ids, speculative);
-    if (impl->kv_store.enabled) {
-      const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp, adapter);
-      if (dbest && (!best || dbest->ids.size() > best->ids.size() ||
-                    (dbest->ids.size() == best->ids.size() && dbest->speculative && !best->speculative && speculative))) {
-        // A restore can recycle unpinned pages before an I/O error. Dropping
-        // its pins cannot undo those writes or restore the old generations.
-        if (auto* restored = impl->restore_disk_ckpt(*dbest)) best = restored;
-        else if (best && !impl->ckpt_valid(*best)) best = impl->radix_match(ids, speculative);
-      }
+    if (const auto* dbest = impl->preferred_disk_match(ids, speculative, adapter, best)) {
+      // A restore can recycle unpinned pages before an I/O error. Dropping
+      // its pins cannot undo those writes or restore the old generations.
+      if (auto* restored = impl->restore_disk_ckpt(*dbest)) best = restored;
+      else if (best && !impl->ckpt_valid(*best)) best = impl->radix_match(ids, speculative);
     }
     // Count reasons only at actual mount attempts, never during scheduler probes.
     // A reason can accompany a partial hit if a longer boundary was unusable.
@@ -3298,7 +3306,7 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
         if (best && n <= best->ids.size()) continue;
         if (!impl->ckpt_valid(c)) stale = true;
         else if (n == ids.size() && !c.has_logits) no_logits = true;
-        else if (c.speculative && has_mtp && c.mtp_pos + c.pending != n) draft = true;
+        else if (c.speculative && has_mtp && !c.valid_draft()) draft = true;
       }
       impl->stats.matched_tokens += matched;
       if (!any) ++impl->stats.absent;
@@ -3313,9 +3321,8 @@ uint32_t Model::resume_prompt(Rows ids, bool speculative) {
     const uint32_t n = uint32_t(best->ids.size());
     auto& L = impl->lanes[impl->active_lane];
     auto* pt = static_cast<uint32_t*>(impl->page_table.contents) + size_t(impl->active_lane) * NC_MAX_PAGES;
-    // AR readers never update draft KV, even when borrowing a speculative checkpoint.
     const bool resume_spec = speculative && best->speculative;
-    const uint32_t writable_from = resume_spec && has_mtp ? best->mtp_pos : n;
+    const uint32_t writable_from = best->writable_from(speculative && has_mtp);
     if (!mount_checkpoint_pages(*impl, L.pages, best->pages, n, writable_from)) {
       std::fill_n(pt, NC_MAX_PAGES, 0u);
       impl->last_resume_was_spec = false;
@@ -3526,12 +3533,39 @@ size_t Model::radix_match_len(Rows ids, bool speculative, uint32_t lora_id) cons
   if (!impl->paged_mode || ids.empty()) return 0;
   const uint32_t adapter = prompt_adapter(lora_id);
   const auto* best = impl->radix_match(ids, speculative, adapter);
-  size_t len = best ? best->ids.size() : 0;
-  if (impl->kv_store.enabled) {
-    if (const auto* dbest = impl->kv_store.match(ids.data(), ids.size(), speculative, has_mtp, adapter))
-      len = std::max(len, dbest->ids.size());
+  if (const auto* disk = impl->preferred_disk_match(ids, speculative, adapter, best)) return disk->ids.size();
+  return best ? best->ids.size() : 0;
+}
+std::vector<PageRef> Model::radix_shared_pages(Rows ids, bool speculative, uint32_t lora_id) const {
+  if (!impl->paged_mode || ids.empty()) return {};
+  if (lora_id != UINT32_MAX && lora_id >= impl->lora_slots.size()) return {};
+  const uint32_t adapter = prompt_adapter(lora_id);
+  const auto* c = impl->radix_match(ids, speculative, adapter);
+  // A disk restore can recycle the RAM match. A target-only hit can only
+  // earn credit for a draft request once the decoder has switched to AR.
+  if (!c || (speculative && !c->speculative) ||
+      impl->preferred_disk_match(ids, speculative, adapter, c)) return {};
+  const auto count = immutable_page_count(c->writable_from(speculative && has_mtp));
+  std::vector<PageRef> refs;
+  refs.reserve(count);
+  for (size_t i = 0; i < count; ++i) refs.push_back({c->pages[i], c->page_gens[i]});
+  return refs;
+}
+std::vector<PageRef> Model::pinned_shared_pages(bool speculative) const {
+  if (!impl->paged_mode) return {};
+  // A duplicate save can select an equivalent checkpoint backed by other
+  // pages. Only the lane's own page table proves which pages it still pins.
+  const auto& pages = impl->lanes[impl->active_lane].pages;
+  const auto count = immutable_page_count(speculative && has_mtp ? std::min(pos, mtp_pos) : pos);
+  if (count > pages.size()) return {};
+  std::vector<PageRef> refs;
+  refs.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const auto pid = pages[i];
+    if (pid >= impl->phys_pages.size() || !impl->phys_pages[pid].pin) return {};
+    refs.push_back({pid, impl->phys_pages[pid].gen});
   }
-  return len;
+  return refs;
 }
 uint64_t Model::radix_revision() const {
   return impl->next_ckpt_id;

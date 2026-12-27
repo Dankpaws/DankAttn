@@ -166,7 +166,8 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
 // - Batches 2..L ready AR decode lanes into a single m.step_lanes() GPU pass.
 // - Interleaves chunked prefill slices (DANKATTN_NC_PF_SLICE under contention, PFM when solo).
 // - Uses nonblocking try_pop_ctrl() so constrained lanes never stall sibling lanes.
-static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSampler& sampler) {
+static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSampler& sampler,
+                           SharedPageBudget<MAXM>& budget) {
   using namespace dankattn;
   using Clock = std::chrono::steady_clock;
   const uint32_t nlanes = m.lane_count();
@@ -248,13 +249,17 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
   std::vector<ActiveLane> lanes(nlanes);
   for (uint32_t i = 0; i < nlanes; ++i) lanes[i].lane = i;
 
-  PageBudget<MAXM> budget{m.pool_total_pages()};
-  auto reserve = [&](uint32_t lane, const sched::Req& q, uint32_t count, size_t span) {
+  const bool admit_shared = checkpoints && env_b_alias("DANKATTN_NC_ADMIT_SHARED", nullptr, true);
+  auto reserve = [&](uint32_t lane, const sched::Req& q, uint32_t count, size_t span,
+                     std::span<const PageRef> shared = {}) {
     const size_t max_new = std::min<size_t>(q.max_new, primary_cap - q.ids.size());
     auto pages = [&](size_t out) {
       return uint32_t((q.ids.size() + out + NC_PAGE_SIZE - 1) / NC_PAGE_SIZE);
     };
-    return budget.reserve(lane, pages(std::min(max_new, count + span)), pages(max_new));
+    const auto grant = pages(std::min(max_new, count + span));
+    if (!shared.empty()) return budget.reserve_shared(lane, grant, pages(max_new), shared);
+    // Growth keeps the committed identities and the grant high-water mark.
+    return budget.reserve(lane, grant, pages(max_new));
   };
 
   // Same bound the plain path uses before deferring another hidden row.
@@ -286,35 +291,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     rebuild_shortlist(m, lanes);
     shortlist_dirty = false;
   };
-  auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
-    if (!L.occupied) return;
+  auto release_lane = [&](ActiveLane& L) {
     if (coalesce_on) coalesce.retire({L.lane, L.generation});
-    if (!err.empty()) {
-      m.set_active_lane(L.lane);
-      m.discard_prompt();
-      proto::send_err(L.q->rid, err);
-      in.forget(L.q->rid);
-    } else {
-      if (L.q->cancel || L.closed || L.invalid) {
-        m.set_active_lane(L.lane);
-        m.discard_prompt();
-      } else if (checkpoints && L.q->imgs.empty() && L.dec && L.dec->history.size() == m.lane_pos(L.lane) &&
-                 L.dec->history.size() > L.q->ids.size() && m.cache_generated_rows(L.lane) &&
-                 (!L.dec->speculate || !m.has_mtp || m.has_lane_hidden(L.lane, L.dec->pending))) {
-        // Save assistant-end Radix checkpoint so follow-up turns skip re-prefilling generated output.
-        m.set_active_lane(L.lane);
-        restore(L);
-        const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
-        m.save_prompt(L.dec->history, save_pnd, L.dec->speculate, false);
-      }
-      if (L.dec) report_timing(*L.q, L.start, *L.dec);
-      sched::finish_request(in, *L.q, L.reused, L.count, L.dec ? L.dec->rounds : 0,
-                            L.dec ? L.dec->accepted : 0, L.count >= L.max_new, L.pms, L.start,
-                            FAMILY, "lane", int(L.lane));
-    }
     m.release_lane_pages(L.lane);
     budget.release(L.lane);
-    lane_released = true;
     L.occupied = false;
     L.generation = 0;
     L.order = 0;
@@ -326,6 +306,51 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     L.has_saved_logits = false;
     L.has_saved_greedy = false;
     L.prefilling = L.have_anchor = L.ctrl_ready = L.waiting_ctrl = L.jump = L.invalid = L.closed = false;
+  };
+
+  // resume_prompt replaces the previous pins, even on a miss. Before any
+  // cold allocation, replace the entire proposal with the actual mount (an
+  // empty set is a private reservation). Neither admission nor a waiting
+  // follower has emitted anything, so a failed replacement can safely retry.
+  auto commit_mount = [&](ActiveLane& L, size_t queue_index) {
+    if (!admit_shared || budget.commit_shared(L.lane,
+        m.pinned_shared_pages(L.spec && m.last_resumed_spec()))) return true;
+    auto q = L.q;
+    release_lane(L);
+    std::lock_guard lock(in.mu);
+    in.queue.insert(in.queue.begin() + ptrdiff_t(queue_index), q);
+    return false;
+  };
+  auto publish_prompt = [&](ActiveLane& L, Rows ids, bool logits) {
+    const uint32_t pending = L.dec->speculate ? L.dec->pending : 1u;
+    m.save_prompt(ids, pending, L.dec->speculate, logits);
+    // Publication can only extend the lane's immutable prefix. Register the
+    // leader before a new arrival or a coalesced follower tries to share it.
+    if (admit_shared && !budget.commit_shared(L.lane, m.pinned_shared_pages(L.dec->speculate)))
+      mtl::die("invalid paged checkpoint publication");
+  };
+  auto finish_lane = [&](ActiveLane& L, const std::string& err = {}) {
+    if (!L.occupied) return;
+    if (!err.empty()) {
+      proto::send_err(L.q->rid, err);
+      in.forget(L.q->rid);
+    } else {
+      if (!L.q->cancel && !L.closed && !L.invalid && checkpoints && L.q->imgs.empty() && L.dec &&
+          L.dec->history.size() == m.lane_pos(L.lane) && L.dec->history.size() > L.q->ids.size() &&
+          m.cache_generated_rows(L.lane) &&
+          (!L.dec->speculate || !m.has_mtp || m.has_lane_hidden(L.lane, L.dec->pending))) {
+        // Save assistant-end Radix checkpoint so follow-up turns skip re-prefilling generated output.
+        m.set_active_lane(L.lane);
+        restore(L);
+        publish_prompt(L, L.dec->history, false);
+      }
+      if (L.dec) report_timing(*L.q, L.start, *L.dec);
+      sched::finish_request(in, *L.q, L.reused, L.count, L.dec ? L.dec->rounds : 0,
+                            L.dec ? L.dec->accepted : 0, L.count >= L.max_new, L.pms, L.start,
+                            FAMILY, "lane", int(L.lane));
+    }
+    release_lane(L);
+    lane_released = true;
   };
 
   auto emit_tok = [&](ActiveLane& L, uint32_t t, bool flush_now = true) -> bool {
@@ -408,13 +433,11 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
     bool retry_fifo = false;
     while (std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return !lane.occupied; })) {
       unsigned busy = 0, filling = 0;
-      uint64_t granted = 0;
       for (const auto& L : lanes) {
         busy += L.occupied ? 1u : 0u;
         filling += (L.occupied && L.prefilling) ? 1u : 0u;
       }
-      for (const auto& c : budget.claims) granted += c.granted;
-      const bool cap_ok = cap.allow(busy, filling, granted, budget.capacity);
+      const bool cap_ok = cap.allow(busy, filling, budget.physical_pages(), budget.capacity);
 
       sched::ReqP q;
       {
@@ -514,7 +537,13 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       }
       // Keep admission FIFO under memory pressure. Retrying every queued
       // million-token prompt on every decode iteration can itself stall decode.
-      if (!reserve(uint32_t(chosen), *q, 0, MAXM)) {
+      const bool requested = (q->flags & 1u) != 0;
+      const bool constrained = (q->flags & 64u) != 0;
+      const auto mode = paged_spec(requested, constrained, nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),
+                                   uint32_t(chosen), m.spec_lane_limit(), lane_spec_max_b >= 2, any_occupied);
+      const auto shared = admit_shared && q->imgs.empty()
+          ? m.radix_shared_pages(q->ids, mode == PagedSpec::Mtp, q->lora_id) : std::vector<PageRef>{};
+      if (!reserve(uint32_t(chosen), *q, 0, MAXM, shared)) {
         if (pick_offset > 0) {
           // Retry the head through normal validation and lane selection. No
           // request state or validation result can cross the failed grant.
@@ -522,7 +551,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           continue;
         }
         validated_waiter = q;
-        // The head cannot fit. Only a release or cancellation can unblock FIFO.
+        // Retry after scheduler progress, including a new shared publication.
         return SIZE_MAX;
       }
       {
@@ -534,7 +563,6 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         }
         in.queue.erase(in.queue.begin() + ptrdiff_t(pick_idx));
       }
-      cap.committed(pick_offset);
       validated_waiter.reset();
       auto& L = lanes[uint32_t(chosen)];
       L.occupied = true;
@@ -549,20 +577,17 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       L.blocked = false;
       L.deferred = false;
       L.count = L.thoughts = L.anchor = L.row = L.reused = 0;
-      L.constrained = (q->flags & 64u) != 0;
+      L.constrained = constrained;
       L.thinking = (q->flags & 4u) != 0;
       L.gpu_greedy = q->temp <= 0.0f && !L.constrained && !(q->flags & 128u) &&
           q->rep_pen == 1.0f && q->pres_pen == 0.0f && q->freq_pen == 0.0f && q->logit_bias.empty();
       const uint32_t lcap = m.lane_capacity(L.lane);
       L.max_new = std::min(q->max_new, lcap - uint32_t(q->ids.size()));
-      const bool requested = (q->flags & 1u) != 0;
       if (requested && L.constrained && !warned_constrained && nc_opt_in("DANKATTN_NC_CONSTRAINED")) {
         fprintf(stderr, "nemochonk paged verification lacks mask support, falling back to AR "
                         "for constrained requests despite DANKATTN_NC_CONSTRAINED=1\n");
         warned_constrained = true;
       }
-      const auto mode = paged_spec(requested, L.constrained, nc_opt_in("DANKATTN_NC_LOOKUP_ONLY"),
-                                   L.lane, m.spec_lane_limit(), lane_spec_max_b >= 2, any_occupied);
       L.have_anchor = L.ctrl_ready = L.waiting_ctrl = L.jump = L.invalid = L.closed = false;
       L.has_saved_logits = L.has_saved_greedy = false;
       L.mask.clear();
@@ -578,6 +603,8 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       L.dec = std::make_unique<Decoder>(m, mode == PagedSpec::Mtp, L.gpu_greedy,
           q->imgs.empty() ? Rows(q->ids) : Rows{}, mode == PagedSpec::Lookup);
       L.spec = L.dec->speculate; // Radix mounts must use the same cache mode as Decoder.
+      if (!commit_mount(L, pick_idx)) return SIZE_MAX;
+      cap.committed(pick_offset);
       if (!m.pos && !L.spec && q->imgs.empty()) {
         const uint32_t forked = m.fork_shared_prefix(L.lane, q->ids);
         if (forked) {
@@ -1071,9 +1098,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (match >= 128 && match > L.prompt_off) {
           m.set_active_lane(L.lane);
           const uint32_t pnd = m.resume_prompt(L.q->ids, L.spec);
+          if (!pnd) m.reset();
+          if (!commit_mount(L, 0)) continue;
           if (!pnd) {
             // A failed private tail allocation also released the old mount.
-            m.reset();
             L.reused = L.prompt_off = L.prefill_origin = L.planned_fork = 0;
             L.dec->history.clear();
             L.dec->pending = 0;
@@ -1188,11 +1216,10 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
         if (L.q->imgs.empty() && L.prompt_off >= 128 && (L.prompt_off == shared_boundary || (publish && L.prompt_off == end)) &&
             L.prompt_off < L.q->ids.size()) {
           snapshot(L);
-          const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
           // Only a completed, independently finalized slice has a valid output
           // row. Otherwise radix_match falls back to the longest strict ancestor.
           const bool finalized = publish && save_logits && res.consumed == suffix.size();
-          m.save_prompt(Rows(L.q->ids).first(L.prompt_off), save_pnd, L.dec->speculate, finalized);
+          publish_prompt(L, Rows(L.q->ids).first(L.prompt_off), finalized);
           if (coalesce_on) {
             coalesce.publish({L.lane, L.generation}, L.prompt_off,
                 [&](PrefixCoalesce<MAXM>::Ticket, size_t) { return true; });
@@ -1206,8 +1233,7 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
           snapshot(L);
           L.pms = std::chrono::duration<double, std::milli>(Clock::now() - L.start).count();
           if (checkpoints && L.q->imgs.empty()) {
-            const uint32_t save_pnd = L.dec->speculate ? L.dec->pending : 1u;
-            m.save_prompt(L.q->ids, save_pnd, L.dec->speculate);
+            publish_prompt(L, L.q->ids, true);
             if (coalesce_on) {
               coalesce.publish({L.lane, L.generation}, L.prompt_off,
                   [&](PrefixCoalesce<MAXM>::Ticket, size_t) { return true; });
@@ -1273,7 +1299,8 @@ static int serve(Model& m) {
   dankattn::proto::put(ready_id, dankattn::proto::READY, true);
 #ifdef __OBJC__
   if (m.lane_count() > 1) {
-    int rc = serve_multilane(m, in, sampler);
+    SharedPageBudget<MAXM> budget{m.pool_total_pages()};
+    int rc = serve_multilane(m, in, sampler, budget);
     in.join();
     return rc;
   }

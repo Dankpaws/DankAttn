@@ -1,4 +1,5 @@
 #include "nemochonk/admission.h"
+#include <bit>
 #include <cassert>
 
 using namespace nemochonk;
@@ -21,7 +22,220 @@ static void check_slices(size_t n, size_t width, size_t spill, size_t maximum, b
   }
 }
 
+static void check_siblings() {
+  constexpr uint32_t prefix = immutable_page_count(512u << 10);
+  constexpr uint32_t tail = (32u << 10) / NC_PAGE_SIZE;
+  constexpr uint32_t grant = prefix + tail;
+  static_assert(prefix == 2048 && tail == 128);
+  std::vector<PageRef> refs;
+  for (uint32_t i = 0; i < prefix; ++i) refs.push_back({i, (1ull << 40) + i});
+  SharedPageBudget<8> b{8192};
+  PageBudget<8> conservative{8192};
+  AdmissionCap cap{8, 8, true};
+  for (size_t i = 0; i < 8; ++i) {
+    assert(cap.allow(i, i, b.physical_pages(), b.capacity));
+    assert(!cap.tight);
+    assert(conservative.reserve(i, grant, grant + tail) == (i < 3));
+    assert(b.marginal_pages(i, grant, refs) == (i ? tail : grant));
+    assert(b.reserve_shared(i, grant, grant + tail, refs));
+    assert(b.refcount(0) == i + 1 && b.refcount(prefix - 1) == i + 1);
+    assert(b.safe());
+  }
+  assert(b.physical_pages() == 3072 && b.logical_pages() == 17408);
+  assert(b.shared_saved_pages() == 14336);
+  assert(!cap.allow(7, 0, b.logical_pages(), b.capacity) && cap.tight);
+  assert(cap.allow(7, 0, b.physical_pages(), b.capacity) && !cap.tight);
+  for (size_t i = 0; i < 8; ++i) {
+    assert(b.reserve(i, grant + tail, grant + tail));
+    assert(b.reserve(i, grant, grant + tail)); // shorter verification span
+    assert(b.physical_pages() == 3072 + (i + 1) * tail);
+  }
+  for (size_t i = 0; i < 8; ++i) {
+    b.release(i);
+    assert(b.refcount(0) == 7 - i && b.safe());
+    assert(b.physical_pages() == (i == 7 ? 0 : prefix + (7 - i) * 2 * tail));
+  }
+}
+
+// Independent oracle: reconstruct the physical footprint from scratch for
+// each remaining subset, then try every possible next finisher. Bits 0 and
+// 1 represent two distinct immutable pages, even when held by one reader.
+struct Request {
+  uint32_t mask, pages, limit;
+};
+
+static bool can_finish(std::span<const Request> requests, uint32_t capacity, unsigned live) {
+  if (!live) return true;
+  uint32_t used = 0, shared = 0;
+  for (size_t i = 0; i < requests.size(); ++i) {
+    if (!(live & (1u << i))) continue;
+    used += requests[i].pages - std::popcount(requests[i].mask);
+    shared |= requests[i].mask;
+  }
+  used += std::popcount(shared);
+  for (size_t i = 0; i < requests.size(); ++i) {
+    if (!(live & (1u << i))) continue;
+    if (used + requests[i].limit - requests[i].pages <= capacity &&
+        can_finish(requests, capacity, live ^ (1u << i))) return true;
+  }
+  return false;
+}
+
+template<size_t N>
+static void check_order(const std::array<Request,N>& requests, uint32_t capacity) {
+  SharedPageBudget<N> b{capacity};
+  uint32_t logical = 0, physical = 0, seen = 0;
+  for (size_t i = 0; i < N; ++i) {
+    const auto [mask, pages, limit] = requests[i];
+    std::array<PageRef,2> refs{};
+    size_t n = 0;
+    for (uint32_t pid = 0; pid < 2; ++pid)
+      if (mask & (1u << pid)) refs[n++] = {pid, 7};
+    const bool expected = can_finish(requests, capacity, (1u << (i + 1)) - 1);
+    const bool ok = b.reserve_shared(i, pages, limit, std::span(refs).first(n));
+    assert(ok == expected && b.safe());
+    if (ok) {
+      logical += pages;
+      physical += pages - std::popcount(seen & mask);
+      seen |= mask;
+    }
+    assert(b.logical_pages() == logical && b.physical_pages() == physical);
+    if (!ok) {
+      // Adding another lane cannot make an unsafe subset feasible.
+      assert(!can_finish(requests, capacity, (1u << N) - 1));
+      return;
+    }
+  }
+  auto grown = requests;
+  grown.back().pages = grown.back().limit;
+  const bool expected = can_finish(grown, capacity, (1u << N) - 1);
+  assert(b.reserve(N - 1, grown.back().pages, grown.back().limit) == expected);
+  const uint32_t delta = expected ? grown.back().pages - requests.back().pages : 0;
+  assert(b.logical_pages() == logical + delta && b.physical_pages() == physical + delta);
+  assert(b.safe());
+}
+
+static void check_shared_orders() {
+  std::vector<Request> options;
+  for (uint32_t mask = 0; mask < 4; ++mask)
+    for (uint32_t pages = std::max(1, std::popcount(mask)); pages <= 3; ++pages)
+      for (uint32_t limit = pages; limit <= 5; ++limit)
+        options.push_back({mask, pages, limit});
+  for (auto a : options)
+    for (auto b : options)
+      for (auto c : options) check_order(std::array{a, b, c}, 5);
+
+  // Lanes 0..3 share A, lanes 2..5 share B. Enumerate all combinations
+  // of 0..2 pages of outstanding growth and vary available headroom.
+  for (uint32_t code = 0; code < 729; ++code) {
+    std::array<Request,6> requests;
+    uint32_t needs = code;
+    for (size_t i = 0; i < requests.size(); ++i) {
+      const uint32_t mask = i < 2 ? 1 : i < 4 ? 3 : 2;
+      const uint32_t pages = 1 + std::popcount(mask);
+      requests[i] = {mask, pages, pages + needs % 3};
+      needs /= 3;
+    }
+    for (uint32_t capacity = 8; capacity <= 10; ++capacity) check_order(requests, capacity);
+  }
+}
+
+static void check_publication() {
+  const std::array<PageRef,2> ab{{{0, 7}, {1, 8}}}, ac{{{0, 7}, {2, 9}}};
+  SharedPageBudget<3> b{6};
+  assert(!b.commit_shared(0, ab));
+  assert(b.reserve(0, 3, 5) && b.reserve(1, 2, 2));
+  assert(b.commit_shared(0, ab) && b.physical_pages() == 5);
+  assert(b.commit_shared(1, ab) && b.physical_pages() == 3);
+  assert(b.reserve(1, 3, 5) && b.physical_pages() == 4);
+  assert(b.marginal_pages(1, 3, ab) == 0 && b.marginal_pages(1, 3, ac) == 1);
+  // The replacement fits now, but neither reader could reach its limit.
+  assert(!b.commit_shared(1, ac) && !b.commit_shared(1, {}));
+  assert(!b.reserve_shared(1, 4, 6, ac));
+  assert(b.physical_pages() == 4 && b.logical_pages() == 6 && b.safe());
+  assert(b.refcount(1) == 2 && b.refcount(2) == 0);
+  assert(b.reserve(0, 4, 5) && !b.reserve(1, 4, 5));
+  assert(b.physical_pages() == 5 && b.safe());
+  assert(b.reserve(0, 5, 5));
+  b.release(0);
+  b.release(0); // cancellation cleanup is idempotent
+  assert(b.physical_pages() == 3 && b.refcount(1) == 1);
+  assert(b.commit_shared(1, ac) && !b.refcount(1) && b.refcount(2) == 1);
+  assert(b.commit_shared(1, {}) && b.shared_saved_pages() == 0);
+  assert(b.reserve(1, 5, 5) && b.safe());
+  b.release(1);
+  assert(!b.physical_pages() && !b.logical_pages() && b.safe());
+}
+
+static void check_provenance() {
+  constexpr uint32_t boundary = 2 * NC_PAGE_SIZE;
+  static_assert(immutable_page_count(0) == 0 && immutable_page_count(boundary) == 2);
+  static_assert(immutable_page_count(boundary - 1) == 1); // pending shifted label
+  static_assert(immutable_page_count(boundary + 1) == 2);
+  struct Pool {
+    struct Page { uint32_t pin = 0; uint64_t gen = 7, last_used = 0; };
+    std::array<Page,5> phys_pages{};
+    uint64_t page_clock = 0;
+    uint32_t alloc_page() {
+      for (uint32_t pid = 0; pid < phys_pages.size(); ++pid)
+        if (!phys_pages[pid].pin) { ++phys_pages[pid].gen; return pid; }
+      return UINT32_MAX;
+    }
+    void copy_page_tokens(uint32_t, uint32_t, uint32_t) { assert(false); }
+  } pool;
+  std::array<uint32_t,3> src{0, 1, 2};
+  std::array<uint64_t,3> gens{7, 7, 7};
+  assert(checkpoint_pages_valid(pool, src, gens, 3));
+  assert(!checkpoint_pages_valid(pool, src, gens, 4));
+  assert(!checkpoint_pages_valid(pool, src, std::span(gens).first(2), 2));
+  src[2] = 5;
+  assert(!checkpoint_pages_valid(pool, src, gens, 3));
+  src[2] = 2;
+  pool.phys_pages[2].gen += 1ull << 32;
+  assert(checkpoint_pages_valid(pool, src, gens, 2));
+  assert(!checkpoint_pages_valid(pool, src, gens, 3)); // stale copy source
+  gens[2] = pool.phys_pages[2].gen;
+
+  SharedPageBudget<3> b{5};
+  const std::array<PageRef,2> old{{{0, 7}, {3, 7}}}, dup{{{0, 7}, {0, 7}}};
+  const std::array<PageRef,1> recycled{{{0, 8}}}, invalid{{{5, 7}}};
+  assert(b.reserve_shared(0, 3, 3, old) && b.reserve_shared(1, 3, 3, old));
+  pool.phys_pages[0].pin = pool.phys_pages[3].pin = 2;
+  assert(!b.reserve_shared(2, 1, 1, recycled));
+  assert(!b.commit_shared(0, recycled) && !b.commit_shared(0, dup));
+  assert(!b.commit_shared(0, invalid) && !b.reserve_shared(2, 1, 2, old));
+  assert(!b.reserve(3, 1, 1) && !b.reserve(2, 2, 1) && !b.reserve(2, 1, 6));
+  assert(b.marginal_pages(0, 3, dup) == UINT32_MAX);
+
+  // Stage a remount without dropping old pins. Both writable pages need
+  // copies, but only one scratch page is available. Undo the provisional
+  // claim synchronously, before any other lane can spend the difference.
+  const auto prefix = std::span(old).first(immutable_page_count(boundary - 1));
+  assert(checkpoint_pages_valid(pool, src, gens, prefix.size()));
+  assert(b.commit_shared(0, prefix) && b.physical_pages() == 5);
+  std::vector<uint32_t> staged;
+  assert(checkpoint_pages_valid(pool, src, gens, src.size()));
+  assert(!mount_checkpoint_pages(pool, staged, src, boundary + 1, boundary - 1));
+  assert(staged.empty() && pool.phys_pages[4].gen == 8);
+  assert(b.commit_shared(0, old) && b.physical_pages() == 4 && b.safe());
+  for (uint32_t i = 0; i < 5; ++i) {
+    assert(pool.phys_pages[i].pin == (i == 0 || i == 3 ? 2u : 0u));
+    assert(b.refcount(i) == pool.phys_pages[i].pin);
+  }
+  b.release(0);
+  b.release(1);
+  pool.phys_pages[0].pin = pool.phys_pages[3].pin = 0;
+  assert(pool.alloc_page() == 0);
+  assert(!checkpoint_pages_valid(pool, src, gens, 1));
+  assert(b.reserve_shared(2, 1, 1, recycled) && b.safe());
+}
+
 int main() {
+  check_siblings();
+  check_shared_orders();
+  check_publication();
+  check_provenance();
+
   constexpr uint64_t MiB = 1ull << 20;
   assert(automatic_lanes(0, 42, 20) == 1);
   assert(automatic_lanes(4096*MiB, 3800*MiB, 64*MiB) == 1);

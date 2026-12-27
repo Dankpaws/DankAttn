@@ -24,6 +24,7 @@ from config_schema import (
     FORBIDDEN_TOML_ENV_VARS,
     LORA_ITEM_KEYS,
     MODEL_BY_NAME,
+    NC_ADMISSION_FIELDS,
     NC_INTERNAL_BY_ENV,
     NC_INTERNAL_FIELDS,
     NC_SSD_CACHE_KEYS,
@@ -182,7 +183,7 @@ def _check_unknown_keys(table: Mapping[str, Any], allowed: frozenset[str], prefi
             raise ConfigError(f"{path}: unknown key '{dotted}'.{hint}")
 
 
-def _validate_internal_value(spec: InternalFieldSpec, val: Any, dotted: str, path: Path) -> Any:
+def _validate_internal_value(spec: InternalFieldSpec, val: Any, dotted: str, path: Path | str) -> Any:
     if spec.kind == "bool":
         if not isinstance(val, bool):
             raise ConfigError(f"{path}: {dotted} must be a boolean (got {type(val).__name__})")
@@ -407,6 +408,11 @@ def _validate_model_section(mval: Mapping[str, Any], mspec: ModelSpec, prefix: s
                 raise ConfigError(f"{path}: {prefix}.env.{k} must be a string")
             if k in FORBIDDEN_TOML_ENV_VARS:
                 raise ConfigError(f"{path}: {prefix}.env.{k} is forbidden in dankattn.toml (set via process environment)")
+            spec = NC_INTERNAL_BY_ENV.get(k)
+            if mspec.family == "nemochonk" and spec and spec.key in NC_ADMISSION_FIELDS:
+                if spec.key in mval.get("internal", {}):
+                    raise ConfigError(f"{path}: {prefix}.env.{k} conflicts with {prefix}.internal.{spec.key}")
+                parse_nc_internal_env(spec, v, source=f"{path}: {prefix}.env")
 
 
 def _expand_path(raw: str, base_dir: Path | None = None) -> Path:
@@ -462,6 +468,26 @@ def _resolve_qwen_auto_cap(model_name: str, ram_gb: int, manifest: Mapping[str, 
 
 def _parse_bool_env(val: str) -> bool:
     return val.strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def parse_nc_internal_env(spec: InternalFieldSpec, raw: str, *, source: str = "environment") -> Any:
+    """Use the same conversion for live overrides and .env migration."""
+    val = raw.strip().lower()
+    if spec.kind == "bool":
+        if spec.key in NC_ADMISSION_FIELDS and val not in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+            raise ConfigError(f"{source}: {spec.env_var} must be a boolean (0 or 1)")
+        return _parse_bool_env(val)
+    if spec.kind in ("int", "uint32"):
+        try:
+            number = int(val)
+        except ValueError as exc:
+            raise ConfigError(f"{source}: {spec.env_var} must be an integer") from exc
+        if spec.key in NC_ADMISSION_FIELDS:
+            return _validate_internal_value(spec, number, spec.env_var, source)
+        return number
+    if spec.kind == "float":
+        return float(val)
+    return val
 
 
 def _fmt_bool_env(val: bool) -> str:
@@ -560,6 +586,7 @@ def resolve_config(
             toml_model_key = k
             break
     toml_server = toml_data.get("server", {})
+    toml_env = dict(toml_model.get("env", {}))
 
     settings: dict[str, Setting] = {}
     internal: dict[str, Setting] = {}
@@ -854,19 +881,22 @@ def resolve_config(
                 Diagnostic("NC_SSD_SINGLE_SLOT", "warn", "SSD cache is inactive when NemoChonk runs in single-slot mode (lanes=1).")
             )
 
-        # Tier-3 internal overrides (env > TOML [models.nemochonk.internal] > Prime v2 serving default for mtp_lmhead)
+        # Tier-3 internal overrides. Resolve legacy admission entries once, with their original provenance.
         toml_int = toml_model.get("internal", {})
         for ikey, ispec in NC_INTERNAL_FIELDS.items():
-            if ispec.env_var in env and env[ispec.env_var].strip() != "":
-                raw_v = env[ispec.env_var].strip()
-                parsed: Any = _parse_bool_env(raw_v) if ispec.kind == "bool" else (
-                    int(raw_v) if ispec.kind in ("int", "uint32") else (
-                        float(raw_v) if ispec.kind == "float" else raw_v.lower()
-                    )
-                )
+            admission = ikey in NC_ADMISSION_FIELDS
+            legacy = toml_env.pop(ispec.env_var, None) if admission else None
+            raw = env.get(ispec.env_var)
+            if raw is not None and (admission or raw.strip()):
+                parsed = parse_nc_internal_env(ispec, raw)
                 internal[ikey] = Setting(parsed, "env", ispec.env_var, True)
             elif ikey in toml_int:
                 internal[ikey] = Setting(toml_int[ikey], "toml", f"models.{toml_model_key}.internal.{ikey}", True)
+            elif legacy is not None:
+                parsed = parse_nc_internal_env(ispec, legacy)
+                internal[ikey] = Setting(parsed, "toml", f"models.{toml_model_key}.env.{ispec.env_var}", True)
+            elif ikey == "admit_shared" and settings["lanes"].value != 1:
+                internal[ikey] = Setting(True, "engine", "paged default", False)
             elif ikey == "mtp_lmhead" and pack_variant == "prime-v2":
                 # Unified Tier-1 serving default for Prime v2 across run/serve/router!
                 internal[ikey] = Setting("32k", "profile", "prime-v2-default", False)
@@ -878,7 +908,7 @@ def resolve_config(
                 warnings.append(Diagnostic(ispec.warn_code, "warn", ispec.warn_message or ""))
 
     # Raw env escape hatch from TOML [models.<m>.env]
-    for rk, rv in toml_model.get("env", {}).items():
+    for rk, rv in toml_env.items():
         if rk in env:
             raw_env_map[rk] = Setting(env[rk], "env", rk, True)
         else:
@@ -965,6 +995,8 @@ def build_launch_plan(resolved: ResolvedConfig, *, root: Path | None = None) -> 
 
         # Internal overrides + unified Prime v2 mtp_lmhead=32k default
         for ikey, s in resolved.internal.items():
+            if s.source == "engine":
+                continue  # Leave paged defaults to the engine after automatic lane sizing.
             ispec = NC_INTERNAL_FIELDS[ikey]
             if ispec.kind == "bool":
                 engine_env[ispec.env_var] = _fmt_bool_env(bool(s.value))
