@@ -1,4 +1,5 @@
 #pragma once
+#include "checkpoint_pages.h"
 #include "config.h"
 #include "../core/mtl4.h"
 #include "../core/proto.h"
@@ -72,6 +73,10 @@ struct Model {
   uint32_t lane_pos(uint32_t lane) const;
   size_t lane_prefix_match(uint32_t lane, Rows ids, bool speculative) const;
   size_t radix_match_len(Rows ids, bool speculative, uint32_t lora_id = UINT32_MAX) const;
+  // A probe neither pins nor restores. Reconcile with the active lane after
+  // every mount or publication, including private copies and cold misses.
+  std::vector<PageRef> radix_shared_pages(Rows ids, bool speculative, uint32_t lora_id) const;
+  std::vector<PageRef> pinned_shared_pages(bool speculative) const;
   uint64_t radix_revision() const;
   bool last_resumed_spec() const;
   uint32_t pool_available_pages() const;

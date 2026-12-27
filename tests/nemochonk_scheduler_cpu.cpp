@@ -43,13 +43,23 @@ using std::string;
   std::vector<float> scores, hidden;
   std::vector<unsigned char> draft_memory;
   std::atomic<bool>* cancel_during_step = nullptr;
+  const SharedPageBudget<MAXM>* budget = nullptr;
+  size_t max_batch = 0;
+  uint64_t max_saved = 0, max_logical = 0;
   std::vector<uint32_t> table, state, conv, winners;
   Buffer tmp(const char* name) {
     assert(std::string_view(name) == "hidden");
     return {hidden.data(), hidden.size()*sizeof(float)};
   }
-  void tag_forward(bool pf, size_t count) {
+  void tag_forward(bool pf, size_t count, size_t offset = 0) {
 #include "gate.inc"
+    if (budget) {
+      assert(budget->safe());
+      assert(budget->physical_pages() >= total_pages - avail_pages());
+      for (uint32_t i = 0; i < total_pages; ++i) assert(budget->refcount(i) <= phys_pages[i].pin);
+      max_saved = std::max(max_saved, budget->shared_saved_pages());
+      max_logical = std::max(max_logical, budget->logical_pages());
+    }
     if (cancel_during_step) {
       cancel_during_step->store(true);
       cancel_during_step = nullptr;
@@ -57,13 +67,13 @@ using std::string;
     auto& tag = state.at(active_lane);
     if (lora_enabled_here()) tag = lanes[active_lane].lora_id;
     const unsigned token = 100 + tag;
-    for (size_t r = 0; r < count; ++r) {
+    for (size_t r = offset; r < offset + count; ++r) {
       auto* row = scores.data()+r*VOCAB;
       std::fill_n(row, VOCAB, 0.0f);
       row[token] = 1;
       winners[r] = token;
     }
-    last_logit_row = unsigned(count-1);
+    last_logit_row = unsigned(offset+count-1);
   }
   Impl(Model& parent) : m(parent) {}
 };
@@ -73,7 +83,8 @@ Model::Model(const std::string& fixture, uint32_t capacity, bool)
     : impl(std::make_unique<Impl>(*this)), cap(capacity) {
   auto& p = *impl;
   p.paged_mode = !fixture.starts_with("solo-");
-  p.lora_decode_only = fixture == "decode-only-assistant" || fixture == "control-shared-prompt" ||
+  p.lora_decode_only = fixture == "shared-decode-only" ||
+      fixture == "decode-only-assistant" || fixture == "control-shared-prompt" ||
       fixture.starts_with("solo-decode-") || fixture.starts_with("paged-decode-");
   p.lora_slots.resize(3);
   p.default_lora_slot = 1;
@@ -86,7 +97,7 @@ Model::Model(const std::string& fixture, uint32_t capacity, bool)
     lane.cap = cap;
     lane.gdp_base = lane.read_base = lane.write_base = i;
   }
-  if (fixture.starts_with("coalesce-mtp-")) {
+  if (fixture.starts_with("coalesce-mtp-") || fixture.starts_with("shared-mtp-")) {
     has_mtp = true;
     p.spec_lanes = 2;
     p.draft_memory.resize(cap * (512*2 + 128 + 4));
@@ -143,11 +154,17 @@ Rows Model::restored_greedy() {
   return Rows(impl->winners).first(1);
 }
 Rows Model::step_lanes(Rows lanes, Rows ids, bool greedy) {
-  assert(lanes.size() == 1);
-  set_active_lane(lanes[0]);
-  if (greedy) return step_greedy(ids);
-  step(ids);
-  return {};
+  assert(!lanes.empty() && lanes.size() == ids.size() && lanes.size() <= MAXM);
+  impl->max_batch = std::max(impl->max_batch, lanes.size());
+  for (size_t i = 0; i < lanes.size(); ++i) {
+    set_active_lane(lanes[i]);
+    validate(ids.subspan(i, 1), cap-pos, 1);
+    impl->ensure_lane_pages(lanes[i], pos + 1);
+    impl->tag_forward(false, 1, i);
+    ++pos;
+    impl->sync_active_to_lane();
+  }
+  return greedy ? Rows(impl->winners).first(lanes.size()) : Rows{};
 }
 std::string Model::images(Rows, const std::vector<dankattn::proto::VisImg>& imgs, const std::atomic<bool>*) {
   assert(imgs.empty());
@@ -191,8 +208,14 @@ int main(int argc, char** argv) {
   using namespace nemochonk;
   assert(argc == 2);
   const std::string mode = argv[1];
+  if (mode.starts_with("shared-")) {
+    if (mode != "shared-default") setenv("DANKATTN_NC_ADMIT_SHARED", mode == "shared-off" ? "0" : "1", 1);
+    setenv("DANKATTN_NC_CACHE_STATS", "1", 1);
+  }
   // By default, four physical pages of 256 tokens. Coalescing needs longer prompts.
-  Model m(mode, mode.starts_with("coalesce-") ? 4*PFM : 1024);
+  Model m(mode, mode.starts_with("coalesce-") ? 4*PFM :
+                mode == "shared-coalesce" ? 6*NC_PAGE_SIZE :
+                mode == "shared-mtp-valid" || mode == "shared-growth" ? 5*NC_PAGE_SIZE : 1024);
   sched::Inbox in;
   in.closed = true; // EOF after all inputs, so unexpected control waits return.
   GpuSampler sampler;
@@ -209,8 +232,14 @@ int main(int argc, char** argv) {
     return r;
   };
   auto run = [&] {
-    if (m.lane_count() > 1) serve_multilane(m, in, sampler);
-    else {
+    if (m.lane_count() > 1) {
+      SharedPageBudget<MAXM> budget{m.pool_total_pages()};
+      m.impl->budget = &budget;
+      const int rc = serve_multilane(m, in, sampler, budget);
+      assert(rc == 0);
+      assert(budget.safe() && !budget.physical_pages() && !budget.logical_pages());
+      m.impl->budget = nullptr;
+    } else {
       while (!in.queue.empty()) {
         auto r = in.queue.front();
         in.queue.pop_front();
@@ -219,9 +248,84 @@ int main(int argc, char** argv) {
     }
     assert(in.live.empty() && in.queue.empty());
     for (auto& p : m.impl->phys_pages) assert(!p.pin);
+    for (auto& lane : m.impl->lanes) assert(lane.pages.empty() && !lane.pinned_ckpt_id);
     for (auto& ckpt : m.impl->ckpts) assert(!ckpt.active_refs);
   };
-  if (mode.starts_with("priority-") || mode == "control-fifo") {
+  if (mode == "shared-private-fallback") {
+    // One writable source fills the last page. COW must fail, but the
+    // original grant covers a full cold prefill after dropping all pins.
+    push(2, Tokens(800, 42), 1);
+    run();
+    push(0, Tokens(832, 42), 1, false, 5);
+    run();
+    assert(m.impl->stats.mount_failed == 1 && !m.impl->max_saved);
+  } else if (mode.starts_with("shared-")) {
+    // Each sibling needs three pages. With four available, both fit only
+    // if they share two full pages and have separate writable tails.
+    auto& p = *m.impl;
+    const bool cold = mode == "shared-publish" || mode == "shared-coalesce";
+    const bool draft = m.has_mtp && mode != "shared-mtp-ar";
+    const bool grow = mode == "shared-growth";
+    const bool retry = mode == "shared-retry";
+    const bool stale = mode == "shared-stale" || mode == "shared-disk-failure";
+    const bool other = mode == "shared-adapter" || mode == "shared-decode-only";
+    const bool serial = mode == "shared-off" || mode == "shared-adapter" || stale ||
+                        mode == "shared-mtp-ar" || mode == "shared-mtp-tail" || retry;
+    if (mode == "shared-coalesce") setenv("DANKATTN_NC_COALESCE", "1", 1);
+    Tokens prefix(retry || mode == "shared-mtp-valid" ? 544 : 512, 42);
+    Tokens a = prefix;
+    // With five pages only one of two readers can grow to a fourth
+    // logical page until the first finisher releases its private tail.
+    a.resize(grow ? 748 : prefix.size()+32, 53);
+    Tokens b = a;
+    if (!cold) {
+      b[prefix.size()] = 57;
+      auto warm = push(2, prefix, 1);
+      if (draft) warm->flags |= 1u;
+      run();
+      assert(m.radix_shared_pages(a, false, 1).size() == 2);
+      if (other) assert(m.radix_shared_pages(b, false, 2).size() == (mode == "shared-adapter" ? 0 : 2));
+      if (m.has_mtp) {
+        // A folded tail has one pending shifted label. At exactly 512
+        // tokens the second target page is still writable by an MTP reader.
+        const size_t expected = !draft ? 0 : mode == "shared-mtp-tail" ? 1 : 2;
+        assert(m.radix_shared_pages(b, true, 1).size() == expected);
+      }
+      if (mode == "shared-stale") {
+        p.ensure_lane_pages(0, 3*NC_PAGE_SIZE);
+        const auto victim = p.lanes[0].pages.back();
+        m.release_lane_pages(0);
+        assert(victim == p.ckpts[0].pages.front() && !p.ckpt_valid(p.ckpts[0]));
+      } else if (mode == "shared-disk-failure") {
+        // A preferred disk hit with a missing manifest recycles a RAM page
+        // before failing. No prefix may be credited or mounted from it.
+        auto& disk = p.kv_store.ckpts.emplace_back();
+        disk.ids = a;
+        disk.has_logits = true;
+        disk.adapter = 1;
+        p.kv_store.enabled = true;
+        assert(m.radix_match_len(a, false, 1) == a.size());
+      }
+      if (stale) assert(m.radix_shared_pages(a, false, 1).empty());
+    }
+    const unsigned count = draft ? 1 : grow ? 24 : 5;
+    auto first = push(0, a, 1, false, count);
+    auto second = push(1, b, other ? 2 : 1, false, count);
+    if (draft) first->flags |= 1u;
+    if (m.has_mtp) second->flags |= 1u;
+    if (mode == "shared-cancel") p.cancel_during_step = &second->cancel;
+    run();
+    if (retry) {
+      // Protecting the original tail during COW needs a fifth temporary
+      // page. The second mount must roll back and wait for the first lane.
+      assert(p.stats.mount_failed && p.stats.partial == 2);
+    }
+    if (mode == "shared-disk-failure") assert(p.kv_store.stats.restore_failures == 1);
+    if (mode == "shared-mtp-ar") assert(!m.last_resumed_spec());
+    assert(p.max_logical == (serial ? 3 : grow ? 7 : 6));
+    assert(p.max_saved == (serial ? 0 : 2));
+    if (!draft) assert(p.max_batch == (serial || second->cancel ? 1 : 2));
+  } else if (mode.starts_with("priority-") || mode == "control-fifo") {
     setenv("DANKATTN_NC_ADMIT_PREFIX", mode == "control-fifo" ? "0" : "1", 1);
     const bool reverse = mode == "priority-reverse";
     Tokens warm(mode == "priority-fits" ? 280 : 640, 42);

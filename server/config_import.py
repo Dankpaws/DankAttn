@@ -14,7 +14,7 @@ import shutil
 import tempfile
 from typing import Any, Mapping
 
-from config import ConfigError, build_launch_plan, load_and_validate_toml, resolve_config
+from config import build_launch_plan, load_and_validate_toml, parse_nc_internal_env, resolve_config
 from config_schema import (
     DEAD_ENV_VARS,
     FORBIDDEN_TOML_ENV_VARS,
@@ -218,14 +218,7 @@ def import_env_to_toml(
                 ssd_lines.append(f"codec = {_toml_str(val)}")
             elif key in NC_INTERNAL_BY_ENV:
                 spec = NC_INTERNAL_BY_ENV[key]
-                if spec.kind == "bool":
-                    v = val.strip().lower() not in ("", "0", "false", "no", "off")
-                elif spec.kind in ("int", "uint32"):
-                    v = int(val)
-                elif spec.kind == "float":
-                    v = float(val)
-                else:
-                    v = val.lower()
+                v = parse_nc_internal_env(spec, val, source=str(env_path))
                 internal_lines.append(f"{spec.key} = {_toml_scalar(v)}")
             elif key.startswith(("DANKATTN_", "NEMOCHONK_")):
                 raw_env_lines.append(f"{key} = {_toml_str(val)}")

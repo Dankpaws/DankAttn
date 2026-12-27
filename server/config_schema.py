@@ -209,6 +209,15 @@ class InternalFieldSpec:
 
 NC_MTP_LMHEAD_CHOICES = ("0", "bf16", "auto", "1", "mxfp4", "nf4", "w4", "16k", "32k", "64k")
 
+# These scheduler controls were previously only available through [models.nemochonk.env].
+NC_ADMISSION_FIELDS: dict[str, InternalFieldSpec] = {
+    "admit_max": InternalFieldSpec("admit_max", "DANKATTN_NC_ADMIT_MAX", "int", 1, 16),
+    "admit_prefills": InternalFieldSpec("admit_prefills", "DANKATTN_NC_ADMIT_PREFILLS", "int", 1, 16),
+    "admit_adaptive": InternalFieldSpec("admit_adaptive", "DANKATTN_NC_ADMIT_ADAPTIVE", "bool"),
+    "admit_prefix": InternalFieldSpec("admit_prefix", "DANKATTN_NC_ADMIT_PREFIX", "bool"),
+    "admit_shared": InternalFieldSpec("admit_shared", "DANKATTN_NC_ADMIT_SHARED", "bool"),
+}
+
 NC_INTERNAL_FIELDS: dict[str, InternalFieldSpec] = {
     "resume_slots": InternalFieldSpec("resume_slots", "DANKATTN_NC_RESUME_SLOTS", "int", 1, 4),
     "overlap": InternalFieldSpec("overlap", "DANKATTN_NC_OVERLAP", "bool"),
@@ -235,6 +244,7 @@ NC_INTERNAL_FIELDS: dict[str, InternalFieldSpec] = {
     "ckpt_slots": InternalFieldSpec("ckpt_slots", "DANKATTN_NC_CKPT_SLOTS", "int", 0, 64),
     "pf_slice": InternalFieldSpec("pf_slice", "DANKATTN_NC_PF_SLICE", "int", 64, 8192),
     "decode_quanta": InternalFieldSpec("decode_quanta", "DANKATTN_NC_DECODE_QUANTA", "int", 1, 16),
+    **NC_ADMISSION_FIELDS,
     "pool_tokens": InternalFieldSpec("pool_tokens", "DANKATTN_NC_POOL_TOKENS", "int", 256, None),
     "side_cap": InternalFieldSpec("side_cap", "DANKATTN_NC_SIDE_CAP", "int", 1, 1048576),
     "lora_think_only": InternalFieldSpec("lora_think_only", "DANKATTN_NC_LORA_THINK_ONLY", "bool"),
@@ -264,6 +274,7 @@ NC_AUTO_REDUNDANT_DEFAULTS: dict[str, tuple[str, str]] = {
     "NEMOCHONK_CAP": ("1048576", "matches default 1M context"),
     "NEMOCHONK_PORT": ("8345", "matches default NemoChonk port"),
     "DANKATTN_NC_PREFIX": ("1", "enabled by default"),
+    "DANKATTN_NC_ADMIT_SHARED": ("1", "enabled by default in paged mode"),
     "DANKATTN_NC_RESUME_SLOTS": ("3", "matches default single-slot resume count"),
     "DANKATTN_NC_FOURTH_MARGIN": ("0", "matches default fourth-token margin"),
     "DANKATTN_NC_LANE_DEPTH": ("1", "matches default lane depth"),

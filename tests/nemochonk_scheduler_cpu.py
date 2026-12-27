@@ -128,7 +128,45 @@ def check(exe):
         print("PASS" if ok else "FAIL", mode, f"rid={rid} tokens={tokens[rid]} reused={reuse[rid]}",
               f"expected={expect_tokens} max_reused={max_reuse}")
         fails += not ok
-    print(f"{len(cases)} scheduler cases, {fails} behavioral failures")
+    shared = [
+        # mode, first and second sibling's exact reused token counts
+        ("shared-off", 512, 512),
+        ("shared-on", 512, 512),
+        ("shared-default", 512, 512),
+        ("shared-growth", 512, 512),
+        ("shared-publish", 0, 544),
+        ("shared-coalesce", 0, 544),
+        ("shared-adapter", 512, 0),
+        ("shared-decode-only", 512, 512),
+        ("shared-stale", 0, 0),
+        ("shared-disk-failure", 0, 0),
+        ("shared-mtp-ar", 512, 512),
+        ("shared-mtp-tail", 512, 512),
+        ("shared-mtp-valid", 544, 544),
+        ("shared-retry", 544, 544),
+        ("shared-private-fallback", 0, None),
+        ("shared-cancel", 512, 512),
+    ]
+    for mode, first, second in shared:
+        tokens, reuse = run(exe, mode)
+        count = {"shared-mtp-tail": 1, "shared-mtp-valid": 1, "shared-growth": 24}.get(mode, 5)
+        expected = {0: [101] * count, 1: [101] * count}
+        expected_reuse = {0: first, 1: second}
+        if mode not in ("shared-publish", "shared-coalesce"):
+            expected[2] = [101]
+            expected_reuse[2] = 0
+        if second is None:
+            del expected[1], expected_reuse[1]
+        if mode == "shared-decode-only":
+            expected = {0: [100] + [101]*4, 1: [100] + [102]*4, 2: [100]}
+        if mode == "shared-adapter":
+            expected[1] = [102]*5
+        if mode == "shared-cancel":
+            expected[1] = []
+        ok = tokens == expected and reuse == expected_reuse
+        print("PASS" if ok else "FAIL", mode, f"tokens={tokens} reused={reuse}")
+        fails += not ok
+    print(f"{len(cases)+len(shared)} scheduler cases, {fails} behavioral failures")
     return int(fails > 0)
 
 

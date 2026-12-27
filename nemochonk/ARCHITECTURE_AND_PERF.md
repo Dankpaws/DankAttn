@@ -478,14 +478,27 @@ When retiring lanes it rebuilds the draft shortlist from active histories.
 The engine allocates Metal buffers once. A request takes physical KV pages
 as it advances. Every lane has the same logical context limit. The scheduler
 charges each full prompt, including queued prefill slices, plus enough output
-space for the next verification or forced span. Shared pages count against
-each reader's grant. This can delay a very large group even if all readers
-ultimately share a prefix. No decision depends on a future cache hit.
+space for the next verification or forced span. With shared-page Radix
+admission, readers of the same pinned, immutable physical page share one
+charge. Writable tails and future cache hits receive no credit. Set
+`admit_shared = false` under `[models.nemochonk.internal]` or
+`DANKATTN_NC_ADMIT_SHARED=0` to charge every reader separately.
 
-Before admission and at each growth boundary, the scheduler tries to finish
-the request needing the fewest additional pages. If it fits, the simulation
-returns its pages and tests the next request. A failed test leaves the
-previous grants intact. New requests wait in order under memory pressure.
+Sharing preserves the checkpoint provenance checks.
+
+- **N2** binds prompt and assistant boundaries to the producing adapter and
+  prefill mode. Decode-only adapters can share base prompt rows.
+- **N5** checks physical page IDs and allocation generations again after a
+  failed or short SSD restore before reusing a RAM checkpoint.
+- **N6** binds reuse to actual KV contents and draft mode, including the
+  shifted successor for draft rows. Target-only checkpoints omit draft data.
+
+At admission and each growth boundary, Banker's safety check requires a
+completion order even if every request uses its full output allowance.
+The simulation finishes the request needing the fewest additional pages
+first and reclaims a shared page only after its last reader finishes.
+A failed check leaves previous grants intact. New requests wait under
+memory pressure.
 A running request can wait at a page boundary with its state intact. This
 assumes clients eventually send required grammar masks or cancel. Images
 require lane zero. Cancelling or finishing returns a lane's grant.
@@ -544,6 +557,7 @@ eviction order across restarts.
 | `DANKATTN_NC_KV_MIN_TOKENS` | `1024` | Disk | Minimum prefix length for ordinary saves. |
 | `DANKATTN_NC_KV_CODEC` | LZ4 | Disk | Set to `raw` to skip compression. |
 | `DANKATTN_NC_COALESCE` | `0` | Paged, opt-in | Share a cold prompt prefix between simultaneous text requests. |
+| `DANKATTN_NC_ADMIT_SHARED` | `1` | Paged | Count each pinned, immutable Radix page once across readers. Single-slot serving ignores this setting. |
 | `DANKATTN_NC_ADMIT_PREFIX` | `0` | Paged, opt-in | Prefer a warm prefix within a bounded queue window. Fall back to FIFO if the preferred request cannot reserve pages. |
 | `DANKATTN_NC_LANES` | Automatic for serving | `1..16` | Explicit lane count subject to the engine budget. `1` selects the single-slot path. |
 | `DANKATTN_NC_POOL_TOKENS` | 2,097,152 at caps ≥65,536, else cap × lanes | Paged | Target pool, rounded to 256 tokens, at least one context, up to 4,194,304 tokens and limited by memory. |
