@@ -326,13 +326,17 @@ def mongrel_kv_capabilities(policy: MongrelKVServerPolicy | None) -> dict[str, A
                 recr_layers.append(idx)
             else:
                 attn_layers.append(idx)
+    has_local_bfp = bool(
+        policy.pack_dir
+        and (Path(policy.pack_dir) / "mindfall_base_fingerprint.json").exists()
+    )
     return {
         "supports_mongrel_kv": True,
         "supports_mongrel_kv_hybrid": True,
         "mongrel_kv_format": "mhsp",
         "mongrel_kv_attn_layers": attn_layers,
         "mongrel_kv_recr_layers": recr_layers,
-        "mongrel_kv_page_cache": True,
+        "mongrel_kv_page_cache": policy.hmac_key is None and not has_local_bfp,
     }
 
 
@@ -533,18 +537,39 @@ def normalize_mongrel_kv_request(
             raise MongrelKVRequestError(
                 "mongrel_kv.strict_bolt_geometry must be a boolean"
             )
+        exp_crc32 = raw_mk.get("expected_crc32")
+        if exp_crc32 is not None and (
+            isinstance(exp_crc32, bool) or not isinstance(exp_crc32, (int, str))
+        ):
+            raise MongrelKVRequestError(
+                "mongrel_kv.expected_crc32 must be an integer or hex string"
+            )
+        for str_key in (
+            "expected_sha256",
+            "expected_system_prompt_sha256",
+            "expected_base_fingerprint",
+            "expected_tokenizer_fingerprint",
+            "expected_adapter_fingerprint",
+        ):
+            sval = raw_mk.get(str_key)
+            if sval is not None and not isinstance(sval, str):
+                raise MongrelKVRequestError(f"mongrel_kv.{str_key} must be a string")
+        tenant_id = raw_mk.get("tenant_id")
+        if tenant_id is not None:
+            if not isinstance(tenant_id, str) or "\x00" in tenant_id or len(tenant_id) > 256:
+                raise MongrelKVRequestError("mongrel_kv.tenant_id must be a valid string")
         return MongrelKVRequestOptions(
             page=page or "",
             page_handle=handle,
             pos_offset=pos_offset,
-            expected_crc32=raw_mk.get("expected_crc32"),
+            expected_crc32=exp_crc32,
             expected_sha256=raw_mk.get("expected_sha256"),
             expected_system_prompt_sha256=raw_mk.get("expected_system_prompt_sha256"),
             expected_base_fingerprint=raw_mk.get("expected_base_fingerprint"),
             expected_tokenizer_fingerprint=raw_mk.get("expected_tokenizer_fingerprint"),
             expected_adapter_fingerprint=raw_mk.get("expected_adapter_fingerprint"),
             strict_bolt_geometry=strict_bolt,
-            tenant_id=raw_mk.get("tenant_id"),
+            tenant_id=tenant_id,
         )
 
     if flat_page is not None and flat_handle is not None:
@@ -553,11 +578,15 @@ def normalize_mongrel_kv_request(
         raise MongrelKVRequestError(
             "mongrel_kv_pos_offset requires mongrel_kv, mongrel_kv_page, or mongrel_kv_page_handle"
         )
+    flat_tenant = body.get("tenant_id")
+    if flat_tenant is not None:
+        if not isinstance(flat_tenant, str) or "\x00" in flat_tenant or len(flat_tenant) > 256:
+            raise MongrelKVRequestError("tenant_id must be a valid string")
     return MongrelKVRequestOptions(
         page=flat_page or "",
         page_handle=flat_handle,
         pos_offset=0 if flat_offset is None else flat_offset,
-        tenant_id=body.get("tenant_id") if isinstance(body.get("tenant_id"), str) else None,
+        tenant_id=flat_tenant,
     )
 
 

@@ -190,7 +190,15 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
     oc = body.get("output_config")
     if isinstance(oc, dict) and isinstance(oc.get("effort"), str):
         oai["reasoning_effort"] = oc["effort"]  # low / medium / high / max
-    for mk_key in ("mongrel_kv", "mongrel_kv_page", "mongrel_kv_pages", "mongrel_kv_pos_offset"):
+    for mk_key in (
+        "mongrel_kv",
+        "mongrel_kv_page",
+        "mongrel_kv_page_handle",
+        "mongrelkv_page_handle",
+        "mongrel_kv_pages",
+        "mongrel_kv_pos_offset",
+        "tenant_id",
+    ):
         if mk_key in body and body[mk_key] is not None:
             oai[mk_key] = body[mk_key]
     return oai

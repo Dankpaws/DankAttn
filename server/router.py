@@ -141,6 +141,10 @@ DEFAULT_SPECS = [
 ]
 
 
+def _is_qwen4_spec(spec: dict) -> bool:
+    return os.path.basename(spec.get("server", "")) == "dankattn_server.py"
+
+
 class ModelRouter:
     def __init__(self, models: list[dict], python_bin: str, idle_unload_s: float = 0.0,
                  mongrel_kv_dir: str = "", mongrel_kv_hmac_key: str = "",
@@ -249,7 +253,7 @@ class ModelRouter:
         env = {**spec.get("env", {}), **os.environ}
         for key in ("DANKATTN_API_KEY", "OPUS_API_KEY"):
             env.pop(key, None)
-        is_qwen4_backend = os.path.basename(spec.get("server", "")) == "dankattn_server.py"
+        is_qwen4_backend = _is_qwen4_spec(spec)
         if is_qwen4_backend and self.mongrel_kv_dir:
             cmd += ["--enable-mongrel-kv-dir", self.mongrel_kv_dir]
             if self.mongrel_kv_hmac_key_file:
@@ -356,12 +360,22 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
         active_spec = router.models.get(router.active_id) if router.active_id else None
         is_qwen4 = active_spec is not None and _is_qwen4_spec(active_spec)
         mk_on = bool(router.mongrel_kv_dir) and is_qwen4
+        has_local_bfp = bool(
+            active_spec
+            and active_spec.get("pack")
+            and os.path.exists(os.path.join(active_spec["pack"], "mindfall_base_fingerprint.json"))
+        )
         return {
             "model_alias": router.active_id or "",
             "supports_mongrel_kv": mk_on,
             "supports_mongrel_kv_hybrid": mk_on,
             "mongrel_kv_format": "mhsp" if mk_on else "",
-            "mongrel_kv_page_cache": mk_on and router.mongrel_kv_hmac_key is None and not router.mongrel_kv_hmac_key_file,
+            "mongrel_kv_page_cache": (
+                mk_on
+                and not router.mongrel_kv_hmac_key
+                and not router.mongrel_kv_hmac_key_file
+                and not has_local_bfp
+            ),
         }
 
     @app.get("/v1/models")
@@ -518,7 +532,7 @@ def main():
     add_security_args(ap)
     args = ap.parse_args()
 
-    if args.enable_mongrel_kv_dir or args.mongrel_kv_hmac_key_file:
+    if args.enable_mongrel_kv_dir or args.mongrel_kv_hmac_key or args.mongrel_kv_hmac_key_file:
         from mongrel_kv_bridge import MongrelKVServerPolicy
         try:
             MongrelKVServerPolicy.from_cli(

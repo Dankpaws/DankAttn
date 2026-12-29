@@ -1432,6 +1432,91 @@ class TestDankAttnMongrelKV(unittest.TestCase):
                 200,
             )
 
+    def test_pr_review_regressions(self) -> None:
+        """Regressions for router /props, Anthropic handle forwarding, and strict option typing."""
+        import anthropic_compat
+        from mongrel_kv_bridge import (
+            MongrelKVRequestError,
+            MongrelKVServerPolicy,
+            mongrel_kv_capabilities,
+            normalize_mongrel_kv_request,
+        )
+        import router as router_mod
+
+        # 1. router.py GET /props must not raise NameError and must report page_cache truthfully.
+        with tempfile.TemporaryDirectory() as td:
+            pack_dir = Path(td) / "qwen4-pack"
+            pack_dir.mkdir()
+            specs = [
+                {
+                    "id": "qwen4-35b-a3b",
+                    "server": "/opt/dankattn/server/dankattn_server.py",
+                    "engine": "/opt/dankattn/build/dankattn",
+                    "pack": str(pack_dir),
+                    "port": 18081,
+                },
+                {
+                    "id": "nemochonk-120b",
+                    "server": "/opt/dankattn/server/nemochonk_server.py",
+                    "engine": "/opt/dankattn/build/nemochonk",
+                    "pack": str(pack_dir),
+                    "port": 18082,
+                },
+            ]
+            rt = router_mod.ModelRouter(specs, sys.executable, mongrel_kv_dir=td)
+            rt.active_id = "qwen4-35b-a3b"
+            rc = TestClient(router_mod.build_app(rt), base_url="http://127.0.0.1")
+            p = rc.get("/props")
+            self.assertEqual(p.status_code, 200, p.text)
+            self.assertTrue(p.json()["supports_mongrel_kv"])
+            self.assertTrue(p.json()["mongrel_kv_page_cache"])
+
+            # HMAC key disables resident page cache in both router /props and bridge capabilities.
+            rt_hmac = router_mod.ModelRouter(
+                specs, sys.executable, mongrel_kv_dir=td, mongrel_kv_hmac_key="secret"
+            )
+            rt_hmac.active_id = "qwen4-35b-a3b"
+            p_hmac = TestClient(router_mod.build_app(rt_hmac), base_url="http://127.0.0.1").get("/props")
+            self.assertEqual(p_hmac.status_code, 200)
+            self.assertTrue(p_hmac.json()["supports_mongrel_kv"])
+            self.assertFalse(p_hmac.json()["mongrel_kv_page_cache"])
+
+            pol_hmac = MongrelKVServerPolicy.from_cli(
+                allowed_dir=td, hmac_key="secret", supported_arch="qwen4", pack_dir=str(pack_dir)
+            )
+            self.assertFalse(mongrel_kv_capabilities(pol_hmac)["mongrel_kv_page_cache"])
+
+            # Non-Qwen4 active model fails closed in router /props.
+            rt.active_id = "nemochonk-120b"
+            p_nc = rc.get("/props")
+            self.assertEqual(p_nc.status_code, 200)
+            self.assertFalse(p_nc.json()["supports_mongrel_kv"])
+            self.assertFalse(p_nc.json()["mongrel_kv_page_cache"])
+
+        # 2. Anthropic translation preserves resident page handles and tenant_id.
+        oai = anthropic_compat.anthropic_to_openai(
+            {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "mongrel_kv_page_handle": "mkp_abc123",
+                "tenant_id": "tenant-a",
+            },
+            "qwen4-35b-a3b",
+        )
+        self.assertEqual(oai.get("mongrel_kv_page_handle"), "mkp_abc123")
+        self.assertEqual(oai.get("tenant_id"), "tenant-a")
+
+        # 3. Malformed option types fail closed with MongrelKVRequestError (HTTP 400, never 500).
+        for bad in (
+            {"mongrel_kv": {"page": "a.mhsp", "tenant_id": 123}},
+            {"mongrel_kv": {"page": "a.mhsp", "tenant_id": "bad\x00tenant"}},
+            {"mongrel_kv": {"page": "a.mhsp", "expected_crc32": True}},
+            {"mongrel_kv": {"page": "a.mhsp", "expected_sha256": 999}},
+            {"mongrel_kv_page": "a.mhsp", "tenant_id": "bad\x00tenant"},
+        ):
+            with self.assertRaises(MongrelKVRequestError):
+                normalize_mongrel_kv_request(bad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

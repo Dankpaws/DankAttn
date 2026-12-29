@@ -282,7 +282,8 @@ bool hydrate_qwen4_slot(const Qwen4Geometry& geom,
     set_err(out_err, "MHSP header geometry mismatches loaded Qwen4 pack");
     return false;
   }
-  if (n_pos == 0 || size_t(n_pos) + suffix_len + 9u > size_t(geom.cap)) {
+  if (n_pos == 0 || geom.cap < 9u || size_t(n_pos) > size_t(geom.cap) - 9u ||
+      suffix_len > size_t(geom.cap) - 9u - size_t(n_pos)) {
     set_err(out_err, "MHSP n_pos + prompt suffix exceeds serving context capacity");
     return false;
   }

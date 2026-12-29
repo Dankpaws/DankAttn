@@ -2103,6 +2103,8 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
             prepare_mongrel_kv_request,
         )
         if has_mongrel_kv_fields(body):
+            if slot is not None:
+                return bad_request("MongrelKV injection cannot be combined with LoRA adapters")
             if n_choices != 1:
                 return bad_request("MongrelKV injection requires n=1 on /v1/completions")
             try:
