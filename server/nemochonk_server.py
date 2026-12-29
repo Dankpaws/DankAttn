@@ -199,6 +199,9 @@ def create_app(args):
             body = await json_body(request)
             if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
                 return bad_request("messages must be a non-empty list")
+            from mongrel_kv_bridge import has_mongrel_kv_fields
+            if has_mongrel_kv_fields(body):
+                return bad_request("MongrelKV is not supported on NemoChonk")
             model_id, lora_id = resolve_model(body)
             p = parse_chat_params(body, default_temp=1.0, default_top_p=1.0, default_min_p=MIN_P)
             ids, images = await asyncio.to_thread(encode, body)

@@ -244,6 +244,13 @@ static void admit_requests(hy4::Model& m, std::vector<Active>& active, std::vect
           it = in.queue.erase(it);
           continue;
         }
+        if (cand->flags & dankattn::proto::FLAG_MONGREL_KV) {
+          error(cand->rid, "MongrelKV is not supported on Hy4");
+          in.live.erase(cand->rid);
+          in.mask_q.erase(cand->rid);
+          it = in.queue.erase(it);
+          continue;
+        }
         if (const std::string why = dankattn::proto::bad_token_ids(*cand, m.vocab); !why.empty()) {
           error(cand->rid, why);
           in.live.erase(cand->rid);

@@ -451,6 +451,7 @@ def read_exact(f, n):
 
 FLAG_THOUSAND_MINDS = 0x4000
 FLAG_LORA_ID = 0x8000
+FLAG_MONGREL_KV = 0x10000
 OPBM = 0x4D42504F
 RESP_TREE_FRONTIER = 0xFFFFFFF6
 RESP_TREE_LEAF = 0xFFFFFFF5
@@ -995,7 +996,7 @@ class EngineProc:
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
                penalties=None, prediction=None, prediction_workset=False,
-               minds=None, lora_id=None, *, foreground=True):
+               minds=None, lora_id=None, mongrel_kv=None, *, foreground=True):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -1007,6 +1008,8 @@ class EngineProc:
             fp, pp, rp, lb = penalties
             has_pen = (fp != 0.0) or (pp != 0.0) or (rp != 1.0) or bool(lb)
         pred_arg = list(prediction) if prediction else None
+        if mongrel_kv is not None:
+            spec = False
         flags_base = (
             (1 if spec else 0)
             | (2 if group else 0)
@@ -1019,6 +1022,7 @@ class EngineProc:
             | (512 if pred_arg else 0)
             | (1024 if (pred_arg and prediction_workset) else 0)
             | (FLAG_LORA_ID if lora_id is not None else 0)
+            | (FLAG_MONGREL_KV if mongrel_kv is not None else 0)
         )
         pen_arg = penalties if has_pen else None
         if minds is not None:
@@ -1027,9 +1031,17 @@ class EngineProc:
         else:
             req = self._pack(rid, ids, max_new, flags_base | (4 if think_budget else 0), stops, temp, top_p, top_k, seed,
                              group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, pen_arg, pred_arg,
-                             lora_id=lora_id)
+                             lora_id=lora_id, mongrel_kv=mongrel_kv)
         with self.streams_lock:
-            if self.RESUME_MAX and minds is None and not group and not constrained and not has_pen and not strict:
+            if (
+                self.RESUME_MAX
+                and minds is None
+                and mongrel_kv is None
+                and not group
+                and not constrained
+                and not has_pen
+                and not strict
+            ):
                 self.reqs[rid] = dict(
                     ids=list(ids), max_new=max_new, flags_base=flags_base, stops=stops, temp=temp, top_p=top_p,
                     top_k=top_k, seed=seed, think_budget=think_budget, min_p=min_p, vision_imgs=vision_imgs,
@@ -1179,7 +1191,7 @@ class EngineProc:
 
     def _pack(self, rid, ids, max_new, flags, stops, temp, top_p, top_k, seed,
               group, fpr_suffixes, think_budget, min_p, vision_imgs, top_logprobs, penalties=None, prediction=None,
-              lora_id=None):
+              lora_id=None, mongrel_kv=None):
         """Encode one OPUS request record."""
         req = _opus_base(rid, ids, max_new, flags, stops, temp, top_p, top_k, seed)
         if group:
@@ -1210,6 +1222,9 @@ class EngineProc:
             req += struct.pack("<I", len(prediction)) + struct.pack(f"<{len(prediction)}I", *prediction)
         if lora_id is not None:
             req += struct.pack("<I", int(lora_id))
+        if mongrel_kv is not None:
+            pos_offset, wire_bytes = mongrel_kv
+            req += struct.pack("<II", int(pos_offset), len(wire_bytes)) + bytes(wire_bytes)
         return req
 
     def send_mask(self, rid, allowed_ids):
@@ -1531,6 +1546,18 @@ def add_security_args(ap):
         "--max-body-mb", type=int, default=int(os.environ.get("DANKATTN_MAX_BODY_MB", str(DEFAULT_MAX_BODY_MB))),
         help=f"maximum HTTP request body size in MiB (default: {DEFAULT_MAX_BODY_MB}; env DANKATTN_MAX_BODY_MB)",
     )
+    ap.add_argument(
+        "--enable-mongrel-kv-dir", default=os.environ.get("DANKATTN_MONGREL_KV_DIR", ""),
+        help="opt-in allowlisted directory for MongrelKV binary memory pages (env DANKATTN_MONGREL_KV_DIR; default: disabled)",
+    )
+    ap.add_argument(
+        "--mongrel-kv-hmac-key", default=os.environ.get("DANKATTN_MONGREL_KV_HMAC_KEY", ""),
+        help="optional in-memory HMAC-SHA256 verification key for MongrelKV manifests (env DANKATTN_MONGREL_KV_HMAC_KEY)",
+    )
+    ap.add_argument(
+        "--mongrel-kv-hmac-key-file", default=os.environ.get("DANKATTN_MONGREL_KV_HMAC_KEY_FILE", ""),
+        help="optional 0600 key file containing HMAC-SHA256 verification key for MongrelKV manifests (env DANKATTN_MONGREL_KV_HMAC_KEY_FILE)",
+    )
 
 
 def _normalize_host(raw: str) -> str:
@@ -1772,7 +1799,11 @@ class Watch:
 
 def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_fn, render_fn, tok,
                            extra_model_fields=None, encode_fn=None, extra_models=None, resolve_model=None,
-                           config_fn=None):
+                           config_fn=None, mongrel_kv_policy=None, mongrel_kv_policy_fn=None):
+    from mongrel_kv_bridge import MongrelKVPageStore, mongrel_kv_capabilities
+    app.state.mongrel_kv_page_store = MongrelKVPageStore()
+    def _mk_policy():
+        return mongrel_kv_policy_fn() if mongrel_kv_policy_fn is not None else mongrel_kv_policy
     # Start indexing Tekken while the native engine loads. A racing request
     # joins the same build via get_vocab_masker's lock.
     if type(tok).__name__ == "Tekken":
@@ -1794,6 +1825,69 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
     def health():
         st = dict(eng.state, since=round(time.time() - eng.state["since"], 1))
         return JSONResponse(st, status_code=200 if eng.state["state"] in ("up", "sleeping") else 503)
+
+    @app.get("/props")
+    def props():
+        mk_caps = mongrel_kv_capabilities(_mk_policy())
+        return {
+            "model_alias": model_id,
+            "default_generation_settings": {"n_ctx": cap},
+            "total_slots": int(lanes_fn()),
+            **mk_caps,
+        }
+
+    @app.post("/v1/mongrelkv/pages")
+    async def register_mongrelkv_page(request: Request):
+        import base64
+        from mongrel_kv_bridge import MongrelKVRequestError
+        try:
+            body = await json_body(request)
+        except PayloadTooLarge as e:
+            return payload_too_large(str(e))
+        if not isinstance(body, dict):
+            return bad_request("the request body must be a JSON object")
+        b64 = body.get("page_b64") or body.get("page_base64")
+        if not isinstance(b64, str) or not b64:
+            return bad_request("page_b64 is required")
+        try:
+            raw = base64.b64decode(b64.encode("ascii"), validate=True)
+        except Exception:
+            return bad_request("invalid RFC 4648 base64 payload")
+        hdr_tenant = request.headers.get("X-Tenant-Id") or ""
+        body_tenant = body.get("tenant_id") or ""
+        if not isinstance(body_tenant, str):
+            return bad_request("tenant_id must be a string")
+        if hdr_tenant and body_tenant and hdr_tenant != body_tenant:
+            return bad_request("X-Tenant-Id conflicts with tenant_id")
+        tenant = hdr_tenant or body_tenant
+        try:
+            entry = await asyncio.to_thread(
+                app.state.mongrel_kv_page_store.register,
+                raw,
+                policy=_mk_policy(),
+                tenant_id=tenant,
+                handle=body.get("handle"),
+            )
+        except MongrelKVRequestError as exc:
+            return bad_request(str(exc))
+        return {
+            "handle": entry.handle,
+            "format": entry.page_format,
+            "sha256": entry.sha256,
+            "crc32": f"{entry.crc32:08x}",
+            "n_tokens": entry.n_pos,
+            "bytes": len(entry.wire_bytes),
+        }
+
+    @app.delete("/v1/mongrelkv/pages/{handle}")
+    def delete_mongrelkv_page(handle: str, request: Request):
+        pol = _mk_policy()
+        if pol is None or not pol.allowed_dir or pol.supported_arch != "qwen4":
+            return bad_request("MongrelKV page cache is disabled or unsupported on this server")
+        tenant = request.headers.get("X-Tenant-Id") or ""
+        if not app.state.mongrel_kv_page_store.delete(tenant, handle):
+            return JSONResponse({"error": {"message": "page handle not found", "type": "invalid_request_error"}}, status_code=404)
+        return {"deleted": True, "handle": handle}
 
     @app.get("/v1/models")
     def models():
@@ -2001,6 +2095,32 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
 
         echo = bool(body.get("echo", False))
         echo_prefix = (prompt_text if prompt_text is not None else tok.decode(ids, skip_special_tokens=False)) if echo else ""
+
+        mk_arg = None
+        from mongrel_kv_bridge import (
+            MongrelKVRequestError,
+            has_mongrel_kv_fields,
+            prepare_mongrel_kv_request,
+        )
+        if has_mongrel_kv_fields(body):
+            if n_choices != 1:
+                return bad_request("MongrelKV injection requires n=1 on /v1/completions")
+            try:
+                prepared_mk = await asyncio.to_thread(
+                    prepare_mongrel_kv_request,
+                    body,
+                    _mk_policy(),
+                    model_key=selected_model,
+                    num_prompt_tokens=len(ids),
+                    is_chat=False,
+                    page_store=getattr(app.state, "mongrel_kv_page_store", None),
+                    tenant_header=request.headers.get("X-Tenant-Id"),
+                )
+            except MongrelKVRequestError as exc:
+                return bad_request(str(exc))
+            if prepared_mk is not None:
+                mk_arg = (prepared_mk.pos_offset, prepared_mk.wire_bytes)
+
         try:
             await asyncio.to_thread(eng.ensure_awake)
         except Unavailable as e:
@@ -2012,6 +2132,8 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 extra_stops.append(sids[0])
         penalties = (freq_pen, pres_pen, rep_pen, logit_bias)
         adapter = {"lora_id": slot} if slot is not None else {}
+        if mk_arg is not None:
+            adapter["mongrel_kv"] = mk_arg
         rid, created = "cmpl-" + uuid.uuid4().hex[:16], int(time.time())
         loop = asyncio.get_running_loop()
 
@@ -2022,7 +2144,7 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
                 cb = eng.metered(queue_callback(loop, q))
                 # submit_async owns a late result until we take the RID here.
                 eid = await eng.submit_async(
-                    ids, max_new, True, temp, top_p, top_k, (seed + i) & ((1 << 64) - 1), cb,
+                    ids, max_new, mk_arg is None, temp, top_p, top_k, (seed + i) & ((1 << 64) - 1), cb,
                     min_p=min_p, extra_stops=extra_stops, top_logprobs=top_lp, penalties=penalties, **adapter,
                 )
                 lanes.append((eid, q))

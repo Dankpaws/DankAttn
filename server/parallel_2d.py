@@ -267,6 +267,11 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
             return payload_too_large(str(e))
         except BadRequest as e:
             return bad_request(str(e))
+        from mongrel_kv_bridge import MongrelKVRequestError, reject_unsupported_mongrel_kv_fields
+        try:
+            reject_unsupported_mongrel_kv_fields(body, endpoint="/v1/infill")
+        except MongrelKVRequestError as e:
+            return bad_request(str(e))
 
         code = body.get("code")
         if not isinstance(code, str) or not code.strip():
@@ -346,6 +351,11 @@ def register_2d_routes(app, eng, tok, encode_fn, next_gid_fn, max_lanes_fn, mode
         except PayloadTooLarge as e:
             return payload_too_large(str(e))
         except BadRequest as e:
+            return bad_request(str(e))
+        from mongrel_kv_bridge import MongrelKVRequestError, reject_unsupported_mongrel_kv_fields
+        try:
+            reject_unsupported_mongrel_kv_fields(body, endpoint="/v1/parallel")
+        except MongrelKVRequestError as e:
             return bad_request(str(e))
 
         prompt = str(body.get("prompt") or "").strip()

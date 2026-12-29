@@ -31,6 +31,21 @@ nc_pfm_flag() {
   [ "$mem" -ge 68719476736 ] 2>/dev/null && echo "-DDANKATTN_NC_PFM=4096"
 }
 
+# Optional canonical MongrelKV C header (https://github.com/VisorCraft/MongrelKV).
+# Auto-discovers MONGRELKV_INCLUDE_DIR, ../mongrelkv/c, or third_party/mongrelkv/c.
+mongrelkv_flags() {
+  if [ -n "${MONGRELKV_INCLUDE_DIR:-}" ] && [ -f "$MONGRELKV_INCLUDE_DIR/mongrelkv.h" ]; then
+    echo "-DDANKATTN_HAS_MONGRELKV=1 -I$MONGRELKV_INCLUDE_DIR"
+    return
+  fi
+  for d in "../mongrelkv/c" "third_party/mongrelkv/c"; do
+    if [ -f "$d/mongrelkv.h" ]; then
+      echo "-DDANKATTN_HAS_MONGRELKV=1 -I$d"
+      return
+    fi
+  done
+}
+
 # Automatic launches retain manual flags. Automatic updates additionally
 # compare the compiler configuration. An explicit target always forces a build.
 mode=force
@@ -106,7 +121,7 @@ target="${1:-all}"
 # Legacy compatibility: `sh build.sh build/dankattn [flags...]`
 case "$target" in
   */*)
-    build_one "$target" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
+    build_one "$target" $(mongrelkv_flags) "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/core/mongrelkv_impl.cpp engine/main.mm $FRAMEWORKS
     exit 0
     ;;
 esac
@@ -125,7 +140,7 @@ case "$target" in
     build_one "build/dankattn-inkling2" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $FRAMEWORKS -framework IOKit
     build_one "build/dankattn-ernie55"  "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
     build_one "build/dankattn-nemochonk" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS -lcompression
-    build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
+    build_one "build/dankattn"          $(mongrelkv_flags) "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/core/mongrelkv_impl.cpp engine/main.mm $FRAMEWORKS
     ;;
   hy4)
     build_one "${out:-build/dankattn-hy4}" "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
@@ -140,7 +155,7 @@ case "$target" in
     build_one "${out:-build/dankattn-nemochonk}" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS -lcompression
     ;;
   qwen4|flash|opus)
-    build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
+    build_one "${out:-build/dankattn}" $(mongrelkv_flags) "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/core/mongrelkv_impl.cpp engine/main.mm $FRAMEWORKS
     ;;
   bench)
     build_one "build/quant_test"    "$@" bench/quant_test.mm $FRAMEWORKS

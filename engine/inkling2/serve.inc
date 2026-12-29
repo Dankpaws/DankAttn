@@ -804,6 +804,7 @@ static void admit_requests(ink2::Model& m, std::vector<Active>& active, std::vec
     std::string why;
     if (q->cancel.load()) why = "";
     else if ((q->flags & 2) && n_lanes < 2) why = "inkling2: FPR requires at least two lanes";
+    else if (q->flags & dankattn::proto::FLAG_MONGREL_KV) why = "inkling2: MongrelKV is not supported by this engine";
     else if (q->flags & 32) why = "inkling2: image input is not supported by this engine";
     else if (q->ids.empty()) why = "empty prompt";
     else if (std::string bad = dankattn::proto::bad_token_ids(*q, m.vocab_valid); !bad.empty()) why = std::move(bad);

@@ -282,6 +282,17 @@ def register_responses_routes(app, model_id: str, json_body_fn, payload_too_larg
             return payload_too_large_fn(str(e))
         if not isinstance(body, dict):
             return _resp_err(400, "invalid_request_error", "the request body must be a JSON object")
+        from mongrel_kv_bridge import (
+            MongrelKVRequestError,
+            escape_untrusted_cache_salt,
+            reject_unsupported_mongrel_kv_fields,
+        )
+        try:
+            reject_unsupported_mongrel_kv_fields(body, endpoint="/v1/responses")
+        except MongrelKVRequestError as e:
+            return _resp_err(400, "invalid_request_error", str(e))
+        if isinstance(body.get("prompt_cache_key"), str):
+            body["prompt_cache_key"] = escape_untrusted_cache_salt(body["prompt_cache_key"])
         try:
             oai_body = responses_to_chat(body, model_id)
         except ValueError as e:

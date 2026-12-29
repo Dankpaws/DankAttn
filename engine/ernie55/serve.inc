@@ -262,6 +262,7 @@ static void admit_requests(ernie55::Model& m, std::vector<Active>& active, std::
                            std::to_string(m.slots_.size()) + " lanes");
           continue;
         }
+        if (c->flags & dankattn::proto::FLAG_MONGREL_KV) { drop_req(in, it, "ERNIE-5.5 engine does not support MongrelKV"); continue; }
         if (c->flags & 32u) { drop_req(in, it, "ERNIE-5.5 text engine does not support vision inputs"); continue; }
         if (c->ids.empty()) { drop_req(in, it, "empty prompt"); continue; }
         if (const std::string why = dankattn::proto::bad_token_ids(*c, m.vocab); !why.empty()) { drop_req(in, it, why); continue; }

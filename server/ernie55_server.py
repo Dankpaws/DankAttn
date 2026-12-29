@@ -417,6 +417,9 @@ async def chat(request: Request):
         return bad_request("the request body must be JSON")
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return bad_request("messages must be a non-empty list")
+    from mongrel_kv_bridge import has_mongrel_kv_fields
+    if has_mongrel_kv_fields(body):
+        return bad_request("MongrelKV is not supported on ERNIE-5.5")
     try:
         p = parse_chat_params(body, default_max_new=4096, default_temp=1.0, default_top_p=0.95, default_top_k=0)
     except BadRequest as e:

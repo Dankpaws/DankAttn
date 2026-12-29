@@ -368,6 +368,9 @@ async def chat(request: Request):
         return bad_request("the request body must be JSON")
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return bad_request("messages must be a non-empty list")
+    from mongrel_kv_bridge import has_mongrel_kv_fields
+    if has_mongrel_kv_fields(body):
+        return bad_request("MongrelKV is not supported on Inkling-2")
     try:
         fpr = parse_fpr_opts(body)
         p = parse_chat_params(

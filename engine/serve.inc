@@ -41,6 +41,7 @@
 // end-of-thinking token, the `force` tokens (the front end's closing text) are fed and emitted in place of
 // the model's next tokens, and the answer follows.
 #include "core/config.h"
+#include "core/mongrelkv.h"
 #include "core/pcache.h"
 #include "core/scheduler.h"
 #include "core/qwen_plan.h"
@@ -56,6 +57,7 @@ namespace serve {
 
 using dankattn::proto::END;
 using dankattn::proto::ERR;
+using dankattn::proto::FLAG_MONGREL_KV;
 using dankattn::proto::FLAG_THOUSAND_MINDS;
 using dankattn::proto::OpbmControl;
 using dankattn::proto::READY;
@@ -286,6 +288,188 @@ static void serve_minds(qwen::Model& model, Req& q) {
       ~Reset() { model.lp_full = false; model.reset(); }
     } reset{model};
     finish_minds(q, dankattn::minds::run_thousand_minds(model, mreq), model.eos);
+  } catch (const std::exception& e) {
+    error(q, e.what());
+  }
+}
+
+// Serve one isolated Qwen4 request hydrated from a verified MHSP v1/v2 page.
+// Runs strictly solo on slot 0, bypasses SSD prefix-cache reads/writes and
+// speculation, and wipes the slot via RAII before returning.
+static void serve_mongrel_kv(qwen::Model& m, Req& q) {
+  if (q.ids.empty() || !q.max_new) {
+    error(q, "empty prompt or max_tokens 0");
+    return;
+  }
+  uint32_t peek_n_pos = 0;
+  std::string err;
+  if (!dankattn::mongrelkv::peek_mhsp_n_pos(
+          q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(), &peek_n_pos, &err)) {
+    error(q, err);
+    return;
+  }
+  if (size_t(peek_n_pos) + q.ids.size() + 9u > size_t(m.cap)) {
+    error(q, "MHSP prefix + prompt exceeds context capacity of " + std::to_string(m.cap));
+    return;
+  }
+  const uint32_t avail_out = uint32_t(size_t(m.cap) - size_t(peek_n_pos) - q.ids.size() - 8u);
+  const uint32_t max_new = std::min(q.max_new, avail_out);
+  if (!max_new) {
+    error(q, "MHSP prefix + prompt leaves no room for generation");
+    return;
+  }
+
+  try {
+    pcache().wait_save();
+    pcache().wait_load();
+    if (pcache().on && m.pos > 0) pcache().save(m);
+    m.reset();
+    m.vspans.clear();
+    m.branch_pts.clear();
+    struct ResetGuard {
+      qwen::Model& m;
+      ~ResetGuard() {
+        m.exact_hook = nullptr;
+        m.lp_full = false;
+        m.reset();
+        m.vspans.clear();
+        m.branch_pts.clear();
+      }
+    } guard_reset{m};
+
+    m.ensure_kv_cap(std::min<size_t>(
+        m.cap, size_t(peek_n_pos) + q.ids.size() + max_new + qwen::MAXM));
+
+    dankattn::mongrelkv::Qwen4Geometry geom;
+    geom.H = m.H;
+    geom.HC = m.HC;
+    geom.nL = m.nL;
+    geom.vocab = m.vocab;
+    geom.nkv = m.nkv;
+    geom.hd = m.hd;
+    geom.ihd = m.ihd;
+    geom.ratio = m.ratio;
+    geom.nk = m.nk;
+    geom.nv = m.nv;
+    geom.dk = m.dk;
+    geom.dv = m.dv;
+    geom.dconv = 4u;
+    geom.ple_conv_k = 4u;
+    geom.ple_ngram = m.ngram ? m.ngram->ngram_size : 3u;
+    geom.cap = m.cap;
+    geom.is_attn.resize(m.nL);
+    geom.is_ple.resize(m.nL);
+
+    dankattn::mongrelkv::Qwen4SlotView view;
+    view.layers.resize(m.nL);
+    view.h_last_row = m.h_last_row ? static_cast<float*>(m.h_last_row.contents) : nullptr;
+    view.h_last_row_bytes = m.h_last_row ? m.h_last_row.length : 0u;
+    view.kv_cap = m.kv_cap;
+    view.kv8 = m.kv8;
+    for (uint32_t i = 0; i < m.nL; ++i) {
+      const qwen::Layer& l = m.L[i];
+      geom.is_attn[i] = l.attn ? 1u : 0u;
+      geom.is_ple[i] = l.ple ? 1u : 0u;
+      auto& lv = view.layers[i];
+      if (l.S) { lv.S = static_cast<float*>(l.S.contents); lv.S_bytes = l.S.length; }
+      if (l.convh) { lv.convh = static_cast<float*>(l.convh.contents); lv.convh_bytes = l.convh.length; }
+      if (l.Kc) { lv.Kc = l.Kc.contents; lv.Kc_bytes = l.Kc.length; }
+      if (l.Vc) { lv.Vc = l.Vc.contents; lv.Vc_bytes = l.Vc.length; }
+      if (l.rawk) { lv.rawk = static_cast<uint16_t*>(l.rawk.contents); lv.rawk_bytes = l.rawk.length; }
+      if (l.bk) { lv.bk = static_cast<float*>(l.bk.contents); lv.bk_bytes = l.bk.length; }
+      if (l.plehist) { lv.plehist = static_cast<float*>(l.plehist.contents); lv.plehist_bytes = l.plehist.length; }
+    }
+
+    dankattn::mongrelkv::HydratedQwen4Info hinfo;
+    if (!dankattn::mongrelkv::hydrate_qwen4_slot(
+            geom, view, q.mongrel_kv.payload.data(), q.mongrel_kv.payload.size(),
+            q.mongrel_kv.pos_offset, q.ids.size(), &hinfo, &err)) {
+      error(q, err);
+      return;
+    }
+
+    m.pos = hinfo.n_pos;
+    m.conv_par = 0;
+    m.ple_par = 0;
+    m.history = std::move(hinfo.tok_hist);
+    m.mtp_synced = false;
+    m.df2_synced = false;
+    m.df2_valid_len = 0;
+    m.df2_ctx_pos = 0;
+    m.df2_lane_pos = UINT32_MAX;
+    m.lk.clear_all();
+    m.set_vision({});
+    set_sampling(m, q);
+
+    qwen::SpecStats st;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool length = false;
+    uint32_t n = 0;
+    dankattn::sched::LoopGuard guard;
+    static const uint32_t loop_guard_lim = dankattn::CommonConfig::load(nullptr).loop_guard;
+
+    if (needs_full_sampler(q)) {
+      m.lp_full = true;
+      std::deque<uint32_t> force;
+      size_t off = prefill_full(m, q, q.ids, st);
+      auto emit = [&](uint32_t t) -> bool {
+        {
+          std::lock_guard<std::mutex> g(out_mu);
+          put(q.rid, t);
+        }
+        if (q.cancel || dankattn::sched::is_stop_token(m.eos, q, t)) return true;
+        n++;
+        if (guard.push(t, loop_guard_lim)) { length = true; return true; }
+        if (n >= max_new || m.pos + 2 >= m.cap) { length = true; return true; }
+        return false;
+      };
+      for (;;) {
+        uint32_t tok = 0;
+        if (!sample_full(m, q, off, tok, emit, force, length, 0, UINT32_MAX, &st.verify_ms)) break;
+        if (q.control.parked()) {
+          yield_control(m, q);
+          continue;
+        }
+        const bool stop = emit(tok);
+        flush();
+        if (stop || q.cancel) break;
+        double ms = 0;
+        m.step({tok}, &ms);
+        off = 0;
+      }
+      m.lp_full = false;
+    } else {
+      uint32_t tok = m.feed(q.ids, /*with_mtp=*/false, &st);
+      for (;;) {
+        {
+          std::lock_guard<std::mutex> g(out_mu);
+          put(q.rid, tok);
+          flush();
+        }
+        if (q.cancel || dankattn::sched::is_stop_token(m.eos, q, tok)) break;
+        n++;
+        if (guard.push(tok, loop_guard_lim)) { length = true; break; }
+        if (n >= max_new || m.pos + 2 >= m.cap) { length = true; break; }
+        tok = m.feed({tok}, /*with_mtp=*/false, nullptr);
+      }
+    }
+
+    const float wall = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count() * 1e3f;
+    fprintf(stderr, "dankattn: mongrel_kv mhsp_v%u hydrated %u tokens (qsa=%u gdn=%u) + suffix %zu -> gen %u, prefill %.0f ms, wall %.0f ms\n",
+            hinfo.version, hinfo.n_pos, hinfo.populated_qsa, hinfo.populated_gdn,
+            q.ids.size(), n, st.prefill_ms, double(wall));
+    {
+      std::lock_guard<std::mutex> g(out_mu);
+      if (q.failure) {
+        dankattn::proto::send_err(q.rid, q.failure);
+      } else if (q.invalid_jump) {
+        dankattn::proto::send_err(q.rid, "jump-forward token outside the vocabulary");
+      } else {
+        const uint32_t total_prompt = uint32_t(size_t(hinfo.n_pos) + q.ids.size());
+        dankattn::proto::send_end(q.rid, hinfo.n_pos, total_prompt, n, n, 0u,
+                                  length ? 1u : 0u, float(st.prefill_ms), wall);
+      }
+    }
   } catch (const std::exception& e) {
     error(q, e.what());
   }
@@ -683,6 +867,12 @@ struct Server {
       if (q->flags & ~supported) why = "incompatible OPUS flags for Thousand Minds";
       if ((q->minds.options & ~3u) || q->minds.batch_width > 16) why = "invalid Thousand Minds options or batch width";
     }
+    if (why.empty() && (q->flags & FLAG_MONGREL_KV)) {
+      constexpr uint32_t supported = FLAG_MONGREL_KV | 8u | 16u | 64u | 128u | 256u;
+      if (q->flags & ~supported) why = "incompatible OPUS flags for MongrelKV (disable speculation, groups, vision, thinking budget, prediction, and LoRA)";
+      else if (q->mongrel_kv.payload.empty()) why = "empty MongrelKV payload";
+      else if (q->mongrel_kv.pos_offset != 0u) why = "non-zero pos_offset is unsupported for MHSP pages";
+    }
     if (why.empty()) return false;
     out.emplace_back(q, std::move(why));
     return true;
@@ -743,7 +933,7 @@ struct Server {
   }
   // crowded: other lone requests are already waiting, so this one would queue behind them on a slot
   bool to_lane(const Req& q, bool crowded) const {
-    if (q.flags & FLAG_THOUSAND_MINDS) return false;
+    if (q.flags & (FLAG_THOUSAND_MINDS | FLAG_MONGREL_KV)) return false;
     if (!pool || lanes.empty() || !fits_lane(q, lanes.back()->cap)) return false;
     if (!q.imgs.empty()) return false;        // image rows prefill on a slot (forward), not in joint steps
     const int ln = lane_of(q);
@@ -1787,7 +1977,7 @@ struct Server {
     // Trees also drain active lanes before taking over their shared scratch.
     // No request may keep a stale wide-lane assignment across reclamation.
     auto full_slot = [&](const Req& q) {
-      return (q.flags & FLAG_THOUSAND_MINDS) || (lending && !loan.fits_slot(q));
+      return (q.flags & (FLAG_THOUSAND_MINDS | FLAG_MONGREL_KV)) || (lending && !loan.fits_slot(q));
     };
     auto draining = [&]() {
       return !slot_q.empty() && full_slot(*slot_q.back());
@@ -1886,7 +2076,8 @@ struct Server {
         }
         // If pool lanes are running and slot 0 needs an SSD pcache save/load, run it asynchronously
         // while lanes keep decoding instead of blocking the pool loop.
-        if (!runs.empty() && !slots.empty() && pcache().on && q->imgs.empty() && !q->cancel) {
+        if (!runs.empty() && !slots.empty() && pcache().on && q->imgs.empty() && !q->cancel &&
+            !(q->flags & FLAG_MONGREL_KV)) {
           qwen::Model& m0 = *slots[0];
           const uint32_t c0 = uint32_t(common_vis(m0, *q));
           uint32_t keep = 0;
@@ -1909,6 +2100,9 @@ struct Server {
         if (q->cancel) drop(q);
         else if (q->flags & FLAG_THOUSAND_MINDS) {
           serve_minds(*slots[0], *q);
+          forget(q->rid);
+        } else if (q->flags & FLAG_MONGREL_KV) {
+          serve_mongrel_kv(*slots[0], *q);
           forget(q->rid);
         } else {
           auto has_work = [&]() -> bool {
@@ -1981,6 +2175,7 @@ struct Server {
         lone_q.pop_front();
         if (q->cancel) cancel_queued(*q);
         else if (q->flags & FLAG_THOUSAND_MINDS) serve_minds(*slots[0], *q);
+        else if (q->flags & FLAG_MONGREL_KV) serve_mongrel_kv(*slots[0], *q);
         else lone(*q);
         forget(q->rid);
       }

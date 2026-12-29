@@ -185,9 +185,14 @@ def anthropic_to_openai(body: dict, default_model: str) -> dict:
             oai["enable_thinking"] = True
             if isinstance(thinking.get("budget_tokens"), int):
                 oai["thinking_budget"] = thinking["budget_tokens"]
+        elif thinking.get("type") == "adaptive":
+            oai["thinking"] = thinking
     oc = body.get("output_config")
     if isinstance(oc, dict) and isinstance(oc.get("effort"), str):
         oai["reasoning_effort"] = oc["effort"]  # low / medium / high / max
+    for mk_key in ("mongrel_kv", "mongrel_kv_page", "mongrel_kv_pages", "mongrel_kv_pos_offset"):
+        if mk_key in body and body[mk_key] is not None:
+            oai[mk_key] = body[mk_key]
     return oai
 
 
@@ -278,6 +283,24 @@ def register_anthropic_routes(app, model_id: str, render_fn, tok, json_body_fn, 
             return payload_too_large_fn(str(e))
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
             return _anthropic_err(400, "invalid_request_error", "messages must be a non-empty list")
+
+        from mongrel_kv_bridge import (
+            MongrelKVRequestError,
+            enforce_chat_thinking_disabled,
+            extract_anthropic_system_prompt,
+            has_mongrel_kv_fields,
+            messages_contain_multimodal_media,
+        )
+        if has_mongrel_kv_fields(body):
+            try:
+                extract_anthropic_system_prompt(body.get("system"))
+                if messages_contain_multimodal_media(body.get("messages")):
+                    raise MongrelKVRequestError(
+                        "MongrelKV injection cannot be combined with multimodal media inputs"
+                    )
+                enforce_chat_thinking_disabled(body)
+            except MongrelKVRequestError as exc:
+                return _anthropic_err(400, "invalid_request_error", str(exc))
 
         # Locate the app's own /v1/chat/completions endpoint handler
         chat_endpoint = None

@@ -29,6 +29,7 @@ static void request(Model& m, dankattn::sched::Inbox& in, dankattn::sched::Req& 
     proto::send_err(q.rid, reason);
     in.forget(q.rid);
   };
+  if (q.flags & proto::FLAG_MONGREL_KV) return error("MongrelKV is not supported on NemoChonk");
   auto bad = proto::bad_token_ids(q, VOCAB);
   if (!bad.empty()) return error(bad);
   if (q.ids.empty() || q.ids.size() >= capacity) return error("prompt outside context capacity");
@@ -481,7 +482,9 @@ static int serve_multilane(Model& m, dankattn::sched::Inbox& in, dankattn::GpuSa
       }
       retry_fifo = false;
       // The reader only appends. Requests are immutable apart from cancellation.
-      auto bad = validated_waiter.lock() == q ? std::string{} : proto::bad_token_ids(*q, VOCAB);
+      auto bad = (q->flags & proto::FLAG_MONGREL_KV)
+                     ? std::string("MongrelKV is not supported on NemoChonk")
+                     : (validated_waiter.lock() == q ? std::string{} : proto::bad_token_ids(*q, VOCAB));
       if (!bad.empty() || q->ids.empty() || q->ids.size() >= primary_cap ||
           std::any_of(q->force.begin(), q->force.end(), [](uint32_t t){ return t >= VOCAB; })) {
         {

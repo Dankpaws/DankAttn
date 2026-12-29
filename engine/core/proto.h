@@ -23,6 +23,7 @@ constexpr uint32_t MAGIC_SPECMASK = 0x4D53504Fu;  // 'OPSM' (speculative verify 
 constexpr uint32_t MAGIC_OPBM = 0x4D42504Fu;      // 'OPBM' (batched tree grammar decisions)
 constexpr uint32_t FLAG_THOUSAND_MINDS = 16384u;  // 0x4000, length-delimited tail on OPUS
 constexpr uint32_t FLAG_LORA_ID = 32768u;         // 0x8000, trailing u32 adapter slot (0=base, 1..N=loaded LoRA)
+constexpr uint32_t FLAG_MONGREL_KV = 65536u;      // 0x10000, length-delimited MongrelKV page tail on OPUS
 
 constexpr uint32_t END = 0xFFFFFFFFu;
 constexpr uint32_t ERR = 0xFFFFFFFEu;
@@ -141,6 +142,11 @@ struct MindsExt {
   std::vector<uint64_t> seeds;
 };
 
+struct MongrelKvExt {
+  uint32_t pos_offset = 0;
+  std::vector<uint8_t> payload;
+};
+
 struct OpbmControl {
   struct Node {
     uint32_t node_id = 0, mode = 0;
@@ -191,6 +197,7 @@ struct Request {
   MindsExt minds;
   PackedMask packed_mask;
   uint32_t lora_id = 0xFFFFFFFFu;  // 0xFFFFFFFF = engine default, 0 = base, 1..N = named adapter slot
+  MongrelKvExt mongrel_kv;
 
   // Only the consuming lane touches this flag. Report the failure at the
   // normal terminal write so the request never gets both ERR and END.
@@ -230,6 +237,7 @@ inline constexpr uint32_t MAX_PRED = 262144u;
 inline constexpr uint32_t MAX_MASK_IDS = 1u << 20;   // 1M vocab IDs
 inline constexpr uint32_t MAX_SPEC_MASKS = 64u;
 inline constexpr uint32_t MAX_OPBM_BYTES = 256u << 20;  // bound aggregate storage for a batched mask reply
+inline constexpr uint32_t MAX_MONGREL_KV_BYTES = 256u << 20;  // 256 MiB ceiling matching MongrelKV spec
 
 inline bool read_minds_ext(MindsExt& ext, FILE* in) {
   constexpr uint32_t v1_bytes = 24u, v2_bytes = 32u;  // fixed fields including n_seeds
@@ -464,6 +472,15 @@ inline PacketKind read_packet(Request& out_req, uint32_t& out_ctrl_rid,
     if (!rd(&out_req.lora_id, 4, in)) return PacketKind::Eof;
   } else {
     out_req.lora_id = 0xFFFFFFFFu;
+  }
+  if (out_req.flags & FLAG_MONGREL_KV) {
+    uint32_t mh[2] = {0, 0};  // pos_offset, payload_bytes
+    if (!rd(mh, 8, in) || mh[1] == 0u || mh[1] > MAX_MONGREL_KV_BYTES) return PacketKind::Eof;
+    out_req.mongrel_kv.pos_offset = mh[0];
+    out_req.mongrel_kv.payload.resize(mh[1]);
+    if (!rd(out_req.mongrel_kv.payload.data(), mh[1], in)) return PacketKind::Eof;
+  } else {
+    out_req.mongrel_kv = {};
   }
   return PacketKind::Request;
 }

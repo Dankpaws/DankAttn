@@ -142,7 +142,9 @@ DEFAULT_SPECS = [
 
 
 class ModelRouter:
-    def __init__(self, models: list[dict], python_bin: str, idle_unload_s: float = 0.0):
+    def __init__(self, models: list[dict], python_bin: str, idle_unload_s: float = 0.0,
+                 mongrel_kv_dir: str = "", mongrel_kv_hmac_key: str = "",
+                 mongrel_kv_hmac_key_file: str = ""):
         self.models: dict[str, dict] = {}
         self.alias_map: dict[str, str] = {}
         for m in models:
@@ -152,6 +154,9 @@ class ModelRouter:
                 self.alias_map[a] = m["id"]
         self.python_bin = python_bin
         self.idle_unload_s = idle_unload_s
+        self.mongrel_kv_dir = (mongrel_kv_dir or "").strip()
+        self.mongrel_kv_hmac_key = mongrel_kv_hmac_key or ""
+        self.mongrel_kv_hmac_key_file = (mongrel_kv_hmac_key_file or "").strip()
         self.active_id: str | None = None
         self.proc: subprocess.Popen | None = None
         self.inflight = 0
@@ -244,6 +249,22 @@ class ModelRouter:
         env = {**spec.get("env", {}), **os.environ}
         for key in ("DANKATTN_API_KEY", "OPUS_API_KEY"):
             env.pop(key, None)
+        is_qwen4_backend = os.path.basename(spec.get("server", "")) == "dankattn_server.py"
+        if is_qwen4_backend and self.mongrel_kv_dir:
+            cmd += ["--enable-mongrel-kv-dir", self.mongrel_kv_dir]
+            if self.mongrel_kv_hmac_key_file:
+                cmd += ["--mongrel-kv-hmac-key-file", self.mongrel_kv_hmac_key_file]
+                env.pop("DANKATTN_MONGREL_KV_HMAC_KEY", None)
+            elif self.mongrel_kv_hmac_key:
+                # Pass raw HMAC key via child env rather than process-visible argv.
+                env["DANKATTN_MONGREL_KV_HMAC_KEY"] = self.mongrel_kv_hmac_key
+        else:
+            for key in (
+                "DANKATTN_MONGREL_KV_DIR",
+                "DANKATTN_MONGREL_KV_HMAC_KEY",
+                "DANKATTN_MONGREL_KV_HMAC_KEY_FILE",
+            ):
+                env.pop(key, None)
         self.proc = subprocess.Popen(cmd, env=env, start_new_session=True)
         try:
             if not await asyncio.to_thread(self._wait_ready_sync, spec["port"]):
@@ -329,6 +350,19 @@ def build_app(router: ModelRouter, allow_hosts=(), api_key="", max_body_mb=128) 
     @app.get("/health")
     def health():
         return {"state": "up", "active_model": router.active_id, "models": list(router.models.keys())}
+
+    @app.get("/props")
+    def props():
+        active_spec = router.models.get(router.active_id) if router.active_id else None
+        is_qwen4 = active_spec is not None and _is_qwen4_spec(active_spec)
+        mk_on = bool(router.mongrel_kv_dir) and is_qwen4
+        return {
+            "model_alias": router.active_id or "",
+            "supports_mongrel_kv": mk_on,
+            "supports_mongrel_kv_hybrid": mk_on,
+            "mongrel_kv_format": "mhsp" if mk_on else "",
+            "mongrel_kv_page_cache": mk_on and router.mongrel_kv_hmac_key is None and not router.mongrel_kv_hmac_key_file,
+        }
 
     @app.get("/v1/models")
     def models():
@@ -484,8 +518,27 @@ def main():
     add_security_args(ap)
     args = ap.parse_args()
 
+    if args.enable_mongrel_kv_dir or args.mongrel_kv_hmac_key_file:
+        from mongrel_kv_bridge import MongrelKVServerPolicy
+        try:
+            MongrelKVServerPolicy.from_cli(
+                allowed_dir=args.enable_mongrel_kv_dir,
+                hmac_key=args.mongrel_kv_hmac_key,
+                hmac_key_file=args.mongrel_kv_hmac_key_file,
+                supported_arch="qwen4",
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
+
     models = discover_models(os.path.expanduser(args.models_dir), args.config)
-    router = ModelRouter(models, sys.executable, idle_unload_s=args.idle_unload)
+    router = ModelRouter(
+        models,
+        sys.executable,
+        idle_unload_s=args.idle_unload,
+        mongrel_kv_dir=args.enable_mongrel_kv_dir,
+        mongrel_kv_hmac_key=args.mongrel_kv_hmac_key,
+        mongrel_kv_hmac_key_file=args.mongrel_kv_hmac_key_file,
+    )
     app = build_app(router, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 

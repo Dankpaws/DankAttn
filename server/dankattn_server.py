@@ -28,6 +28,14 @@ from engine_frontend import (
 from json_schema_dfa import JsonSchemaDFA, exact_dumps, parse_response_format, schema_validator, valid_json_text
 from minds_grammar import MindsGrammarDriver, compile_decisions, compile_enum
 import minds_solve
+from mongrel_kv_bridge import (
+    MongrelKVRequestError,
+    MongrelKVServerPolicy,
+    enforce_chat_thinking_disabled,
+    has_mongrel_kv_fields,
+    prepare_mongrel_kv_request,
+    reject_unsupported_mongrel_kv_fields,
+)
 import native_intelligence as native
 from parallel_2d import register_2d_routes
 
@@ -223,12 +231,25 @@ def parse_tools(text, enabled=True):
 
 app = FastAPI()
 install_security_middleware(app, allow_hosts=args.allow_host, api_key=args.api_key, max_body_mb=args.max_body_mb)
+try:
+    MONGREL_KV_POLICY = MongrelKVServerPolicy.from_cli(
+        allowed_dir=args.enable_mongrel_kv_dir,
+        hmac_key=args.mongrel_kv_hmac_key,
+        hmac_key_file=args.mongrel_kv_hmac_key_file,
+        supported_arch="qwen4",
+        pack_dir=args.pack,
+        cap=args.cap,
+    )
+except ValueError as _mk_exc:
+    ap.error(str(_mk_exc))
 register_common_routes(
     app, eng, args.model_id, args.cap, lambda: max(LANES, 1), render, tok,
     extra_model_fields={"capabilities": {"native_intelligence": True, "synchronized_start": LANES > 1, "max_group": LANES, "vision": VISION, "parallel_2d": LANES >= 2,
                                            "infill": LANES >= 1, "max_choices": 16,
                                            "structured_outputs": QWEN4 is not None}},
     encode_fn=lambda body: encode(body)[0],
+    mongrel_kv_policy=MONGREL_KV_POLICY,
+    mongrel_kv_policy_fn=lambda: MONGREL_KV_POLICY,
 )
 register_2d_routes(
     app, eng, tok, encode, lambda: next(gids), lambda: LANES, args.model_id,
@@ -328,6 +349,8 @@ def _minds_prompt(body, is_chat):
 def _minds_params(body, is_chat):
     if not isinstance(body, dict):
         raise BadRequest("the request body must be a JSON object")
+    if has_mongrel_kv_fields(body):
+        raise BadRequest("MongrelKV injection is not supported on /v1/minds endpoints")
     if any(body.get(key) for key in ("stream", "start_group", "prediction", "logprobs")):
         raise BadRequest("Minds does not support streaming, start_group, prediction or logprobs")
     seeds = _minds_seeds(body)
@@ -468,6 +491,7 @@ async def minds_solve_request(request: Request):
 
 async def _native(request, tool, body, *, chat_body=None, chat_params=None, http_response=None):
     try:
+        reject_unsupported_mongrel_kv_fields(body, endpoint="/v1/native")
         job = native.Job(tool, body, engine=eng, encode=_minds_params, decode=_minds_output,
                          cap=args.cap, request=request)
         if job.tests is not None and os.getenv("DANKATTN_MINDS_ALLOW_CODE") != "1":
@@ -517,6 +541,8 @@ async def chat(request: Request, response: Response = None):
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
         return bad_request("messages must be a non-empty list")
     if "minds" in body:
+        if has_mongrel_kv_fields(body):
+            return bad_request("MongrelKV injection cannot be combined with minds mode")
         options = body.pop("minds")
         if not isinstance(options, dict) or "messages" in options or "prompt" in options:
             return bad_request("minds must be an options object, with messages at the top level")
@@ -533,6 +559,8 @@ async def chat(request: Request, response: Response = None):
     if job is None:
         result = await _linear_chat(request, body, p)
     else:
+        if has_mongrel_kv_fields(body):
+            return bad_request("MongrelKV injection cannot be combined with native tool routing")
         result = await _native(request, *job, chat_body=body, chat_params=p, http_response=response)
     # The Responses and Anthropic adapters call this handler directly. They
     # translate dictionaries and pass JSONResponse errors through unchanged.
@@ -550,6 +578,22 @@ async def _linear_chat(request, body, p):
     top_lp, penalties = p["top_logprobs"], p["penalties"]
     stop_strs, stream_usage_mode = p["stop_strs"], p["stream_usage_mode"]
     tc_mode, tc_name, rf = p["tool_choice_mode"], p["tool_choice_name"], p["response_format"]
+    mk_active = has_mongrel_kv_fields(body)
+    if mk_active:
+        if p["n"] != 1:
+            return bad_request("MongrelKV injection requires n=1")
+        try:
+            enforce_chat_thinking_disabled(body)
+        except MongrelKVRequestError as e:
+            return bad_request(str(e))
+        # Ensure chat templates never enter <think> implicitly on MongrelKV requests.
+        body = dict(body)
+        body["reasoning_effort"] = "off"
+        body["enable_thinking"] = False
+        ctk = dict(body.get("chat_template_kwargs") or {}) if isinstance(body.get("chat_template_kwargs"), dict) else {}
+        ctk["enable_thinking"] = False
+        ctk["reasoning_effort"] = "off"
+        body["chat_template_kwargs"] = ctk
     try:
         eff_tools, use_tools, _, _ = effective_tools(body)
         validators = {}
@@ -561,9 +605,30 @@ async def _linear_chat(request, body, p):
         return bad_request(str(e))
     except jinja2.exceptions.TemplateError as e:
         return bad_request(f"chat template: {e}")
-    spec = not args.no_spec
+
+    prepared_mk = None
+    if mk_active:
+        if thinking:
+            return bad_request("MongrelKV pages require enable_thinking=false")
+        if vision_imgs:
+            return bad_request("MongrelKV injection cannot be combined with multimodal media inputs")
+        try:
+            prepared_mk = await asyncio.to_thread(
+                prepare_mongrel_kv_request,
+                body,
+                MONGREL_KV_POLICY,
+                model_key=args.model_id,
+                messages=body.get("messages"),
+                num_prompt_tokens=len(ids),
+                is_chat=True,
+                page_store=getattr(app.state, "mongrel_kv_page_store", None),
+                tenant_header=request.headers.get("X-Tenant-Id"),
+            )
+        except MongrelKVRequestError as e:
+            return bad_request(str(e))
+    spec = (not args.no_spec) and (prepared_mk is None)
     budget = 0
-    if thinking:
+    if thinking and prepared_mk is None:
         if tb is not None:
             budget = tb
         elif not QWEN4_EFFORT and body.get("reasoning_effort") in EFFORT_BUDGET:
@@ -605,7 +670,7 @@ async def _linear_chat(request, body, p):
     strict = body.get("dankattn_strict", body.get("opus_strict")) is True
     fp, pp, rp, lb = penalties
     can_continue = not (grp or n_choices > 1 or dfa is not None or strict or top_lp is not None
-                        or fp or pp or rp != 1.0 or lb or pred_ids)
+                        or fp or pp or rp != 1.0 or lb or pred_ids or prepared_mk is not None)
     lanes = []
     cdrvs = []
     try:
@@ -634,7 +699,8 @@ async def _linear_chat(request, body, p):
             eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
                                          group=grp, think_budget=budget, strict=strict,
                                          min_p=min_p, extra_stops=extra_stops, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
-                                         vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws)
+                                         vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws,
+                                         mongrel_kv=(prepared_mk.pos_offset, prepared_mk.wire_bytes) if prepared_mk is not None else None)
             if cdrv is not None:
                 cdrvs.append(cdrv)
                 cdrv.start(eid)
