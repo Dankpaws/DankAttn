@@ -1854,9 +1854,10 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         except Exception:
             return bad_request("invalid RFC 4648 base64 payload")
         hdr_tenant = request.headers.get("X-Tenant-Id") or ""
-        body_tenant = body.get("tenant_id") or ""
-        if not isinstance(body_tenant, str):
+        raw_body_tenant = body.get("tenant_id")
+        if raw_body_tenant is not None and not isinstance(raw_body_tenant, str):
             return bad_request("tenant_id must be a string")
+        body_tenant = raw_body_tenant or ""
         if hdr_tenant and body_tenant and hdr_tenant != body_tenant:
             return bad_request("X-Tenant-Id conflicts with tenant_id")
         tenant = hdr_tenant or body_tenant
@@ -1885,6 +1886,8 @@ def register_common_routes(app, eng: EngineProc, model_id: str, cap: int, lanes_
         if pol is None or not pol.allowed_dir or pol.supported_arch != "qwen4":
             return bad_request("MongrelKV page cache is disabled or unsupported on this server")
         tenant = request.headers.get("X-Tenant-Id") or ""
+        if "\x00" in tenant or len(tenant) > 256:
+            return bad_request("invalid X-Tenant-Id header")
         if not app.state.mongrel_kv_page_store.delete(tenant, handle):
             return JSONResponse({"error": {"message": "page handle not found", "type": "invalid_request_error"}}, status_code=404)
         return {"deleted": True, "handle": handle}

@@ -729,6 +729,8 @@ def enforce_chat_thinking_disabled(body: Mapping[str, Any]) -> bool:
         _check_effort_disabled(
             ctk.get("reasoning_effort"), "chat_template_kwargs.reasoning_effort"
         )
+        _check_effort_disabled(ctk.get("effort"), "chat_template_kwargs.effort")
+        _check_effort_disabled(ctk.get("effort_name"), "chat_template_kwargs.effort_name")
         tm = ctk.get("thinking_mode")
         if (
             tm is not None
@@ -742,23 +744,66 @@ def enforce_chat_thinking_disabled(body: Mapping[str, Any]) -> bool:
                 f"MongrelKV pages require thinking disabled (got chat_template_kwargs.thinking_mode={tm!r})"
             )
         ct_th = ctk.get("thinking")
-        if (
-            ct_th is not None
-            and ct_th is not False
-            and (
+        if ct_th is not None and ct_th is not False:
+            if isinstance(ct_th, Mapping):
+                ttype = ct_th.get("type")
+                if not isinstance(ttype, str) or ttype.strip().lower() != "disabled":
+                    raise MongrelKVRequestError(
+                        f"MongrelKV pages require thinking disabled (got chat_template_kwargs.thinking={ct_th!r})"
+                    )
+                _check_budget_disabled(
+                    ct_th.get("budget_tokens"), "chat_template_kwargs.thinking.budget_tokens"
+                )
+            elif (
                 not isinstance(ct_th, str)
                 or ct_th.strip().lower() not in _DISABLED_THINKING_MODES
+            ):
+                raise MongrelKVRequestError(
+                    f"MongrelKV pages require thinking disabled (got chat_template_kwargs.thinking={ct_th!r})"
+                )
+        ct_rsn = ctk.get("reasoning")
+        if ct_rsn is not None and ct_rsn is not False:
+            if not isinstance(ct_rsn, Mapping) or not ct_rsn:
+                raise MongrelKVRequestError(
+                    f"MongrelKV pages require reasoning disabled (got chat_template_kwargs.reasoning={ct_rsn!r})"
+                )
+            if ct_rsn.get("enabled") not in (None, False):
+                raise MongrelKVRequestError(
+                    "MongrelKV pages require chat_template_kwargs.reasoning.enabled=false"
+                )
+            _check_effort_disabled(
+                ct_rsn.get("effort"), "chat_template_kwargs.reasoning.effort"
             )
-        ):
-            raise MongrelKVRequestError(
-                f"MongrelKV pages require thinking disabled (got chat_template_kwargs.thinking={ct_th!r})"
+            _check_budget_disabled(
+                ct_rsn.get("max_tokens"), "chat_template_kwargs.reasoning.max_tokens"
+            )
+            _check_budget_disabled(
+                ct_rsn.get("budget_tokens"), "chat_template_kwargs.reasoning.budget_tokens"
+            )
+            ct_sum = ct_rsn.get("summary")
+            if ct_sum is not None and (
+                not isinstance(ct_sum, str) or ct_sum.strip().lower() != "none"
+            ):
+                raise MongrelKVRequestError(
+                    f"MongrelKV pages require chat_template_kwargs.reasoning.summary disabled (got {ct_sum!r})"
+                )
+        ct_oc = ctk.get("output_config")
+        if ct_oc is not None:
+            if not isinstance(ct_oc, Mapping):
+                raise MongrelKVRequestError(
+                    "chat_template_kwargs.output_config must be a JSON object"
+                )
+            _check_effort_disabled(
+                ct_oc.get("effort"), "chat_template_kwargs.output_config.effort"
             )
         for bkey in (
             "thinking_budget",
             "thinking_token_budget",
             "thinking_budget_tokens",
+            "max_thinking_tokens",
             "reasoning_max_tokens",
             "reasoning_budget_tokens",
+            "budget_tokens",
         ):
             _check_budget_disabled(
                 ctk.get(bkey),
@@ -789,6 +834,10 @@ def enforce_chat_thinking_disabled(body: Mapping[str, Any]) -> bool:
             raise MongrelKVRequestError(
                 f"MongrelKV pages require reasoning disabled (got reasoning={reasoning!r})"
             )
+        if reasoning.get("enabled") not in (None, False):
+            raise MongrelKVRequestError(
+                "MongrelKV pages require reasoning.enabled=false"
+            )
         _check_effort_disabled(reasoning.get("effort"), "reasoning.effort")
         _check_budget_disabled(reasoning.get("max_tokens"), "reasoning.max_tokens")
         _check_budget_disabled(
@@ -815,6 +864,7 @@ def enforce_chat_thinking_disabled(body: Mapping[str, Any]) -> bool:
         "max_thinking_tokens",
         "reasoning_max_tokens",
         "reasoning_budget_tokens",
+        "budget_tokens",
     ):
         _check_budget_disabled(body.get(bkey), bkey)
 
@@ -1083,10 +1133,13 @@ def prepare_mongrel_kv_request(
         effective_system_prompt = extract_chat_system_prompt(messages)
 
     effective_tenant = opts.tenant_id or ""
-    if tenant_header:
-        if effective_tenant and effective_tenant != tenant_header:
-            raise MongrelKVRequestError("X-Tenant-Id header conflicts with mongrel_kv.tenant_id")
-        effective_tenant = tenant_header
+    if tenant_header is not None:
+        if not isinstance(tenant_header, str) or "\x00" in tenant_header or len(tenant_header) > 256:
+            raise MongrelKVRequestError("invalid X-Tenant-Id header")
+        if tenant_header:
+            if effective_tenant and effective_tenant != tenant_header:
+                raise MongrelKVRequestError("X-Tenant-Id header conflicts with mongrel_kv.tenant_id")
+            effective_tenant = tenant_header
 
     try:
         if opts.page_handle is not None:

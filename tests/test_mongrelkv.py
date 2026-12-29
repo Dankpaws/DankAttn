@@ -1517,6 +1517,51 @@ class TestDankAttnMongrelKV(unittest.TestCase):
             with self.assertRaises(MongrelKVRequestError):
                 normalize_mongrel_kv_request(bad)
 
+        # 4. Pass 2 regressions: reasoning.enabled=True, nested chat_template_kwargs.{reasoning,output_config,effort,budget},
+        #    top-level budget_tokens, and malformed X-Tenant-Id headers MUST fail closed.
+        from mongrel_kv_bridge import enforce_chat_thinking_disabled, prepare_mongrel_kv_request
+
+        for bad_think in (
+            {"reasoning": {"enabled": True}},
+            {"budget_tokens": 128},
+            {"chat_template_kwargs": {"reasoning": {"enabled": True}}},
+            {"chat_template_kwargs": {"reasoning": {"effort": "high"}}},
+            {"chat_template_kwargs": {"reasoning": {}}},
+            {"chat_template_kwargs": {"output_config": {"effort": "medium"}}},
+            {"chat_template_kwargs": {"output_config": "high"}},
+            {"chat_template_kwargs": {"effort": "low"}},
+            {"chat_template_kwargs": {"effort_name": "high"}},
+            {"chat_template_kwargs": {"max_thinking_tokens": 64}},
+            {"chat_template_kwargs": {"budget_tokens": 64}},
+            {"chat_template_kwargs": {"thinking": {"type": "enabled"}}},
+            {"chat_template_kwargs": {"thinking": {"type": "disabled", "budget_tokens": 64}}},
+        ):
+            with self.assertRaises(MongrelKVRequestError, msg=f"Failed to reject {bad_think}"):
+                enforce_chat_thinking_disabled(bad_think)
+
+        enforce_chat_thinking_disabled(
+            {
+                "reasoning": {"enabled": False, "effort": "none"},
+                "chat_template_kwargs": {
+                    "enable_thinking": False,
+                    "thinking": {"type": "disabled"},
+                    "reasoning": {"enabled": False, "effort": "none"},
+                    "output_config": {"effort": "none"},
+                },
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            pol = MongrelKVServerPolicy.from_cli(allowed_dir=td, supported_arch="qwen4")
+            for bad_hdr in ("bad\x00tenant", "t" * 257):
+                with self.assertRaises(MongrelKVRequestError):
+                    prepare_mongrel_kv_request(
+                        {"mongrel_kv_page": "missing.mhsp"},
+                        pol,
+                        model_key="qwen4",
+                        tenant_header=bad_hdr,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
