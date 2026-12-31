@@ -16,7 +16,9 @@
 
 static std::vector<uint32_t> read_ids_bin(const std::string& p) { return dankattn::cli::read_ids(p); }
 
+#include "../core/cache_crypto.h"
 int main(int argc, char** argv) {
+  dankattn::crypto::disable_core_dumps();
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
     if (argc < 3) {

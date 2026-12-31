@@ -10,7 +10,43 @@ cd "$(dirname "$0")"
 
 CXX="${CXX:-clang++}"
 CXXFLAGS="-std=c++20 -fobjc-arc -O2 -Wno-deprecated-declarations"
-FRAMEWORKS="-framework Metal -framework Foundation"
+FRAMEWORKS="-framework Metal -framework Foundation -framework Security"
+CRYPTO_LIB="build/libcache_crypto.a"
+
+build_crypto() {
+  mkdir -p build
+  python3 - "$CRYPTO_LIB" engine/core/cache_crypto.swift <<'CRYPTO_BUILD'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+out = Path(sys.argv[1])
+src = Path(sys.argv[2])
+stamp = Path(str(out) + ".sha256")
+src_hash = hashlib.sha256(src.read_bytes()).hexdigest()
+
+with open(str(out) + ".lock", "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if out.exists() and stamp.exists() and stamp.read_text().strip() == src_hash:
+        sys.exit(0)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".crypto-") as tmp:
+        obj = Path(tmp) / "cache_crypto.o"
+        lib = Path(tmp) / out.name
+        rc = subprocess.call(["swiftc", "-O", "-target", "arm64-apple-macos14.0", "-parse-as-library", "-emit-object", str(src), "-o", str(obj)])
+        if rc:
+            sys.exit(rc)
+        rc = subprocess.call(["ar", "rcs", str(lib), str(obj)])
+        if rc:
+            sys.exit(rc)
+        os.replace(lib, out)
+        stamp.write_text(src_hash + "\n")
+        print("built", out)
+CRYPTO_BUILD
+}
 
 # Prefill rows per step (DANKATTN_MP, compile time). 4096 on Macs with >= 64 GB: on the 64-core M5 Ultra it
 # prefills 9-13% faster than 2048 (Qwen4-35B-A3B, 8K-32K, measured 2026-12-04) for +2.6 GiB of buffers.
@@ -106,7 +142,8 @@ target="${1:-all}"
 # Legacy compatibility: `sh build.sh build/dankattn [flags...]`
 case "$target" in
   */*)
-    build_one "$target" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
+    build_crypto
+    build_one "$target" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $CRYPTO_LIB $FRAMEWORKS
     exit 0
     ;;
 esac
@@ -121,31 +158,38 @@ fi
 
 case "$target" in
   all)
-    build_one "build/dankattn-hy4"      "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
-    build_one "build/dankattn-inkling2" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $FRAMEWORKS -framework IOKit
-    build_one "build/dankattn-ernie55"  "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
-    build_one "build/dankattn-nemochonk" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS -lcompression
-    build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
+    build_crypto
+    build_one "build/dankattn-hy4"      "$@" engine/hy4/hy4.mm engine/hy4/main.mm $CRYPTO_LIB $FRAMEWORKS
+    build_one "build/dankattn-inkling2" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $CRYPTO_LIB $FRAMEWORKS -framework IOKit
+    build_one "build/dankattn-ernie55"  "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $CRYPTO_LIB $FRAMEWORKS
+    build_one "build/dankattn-nemochonk" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $CRYPTO_LIB $FRAMEWORKS -lcompression
+    build_one "build/dankattn"          "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $CRYPTO_LIB $FRAMEWORKS
     ;;
   hy4)
-    build_one "${out:-build/dankattn-hy4}" "$@" engine/hy4/hy4.mm engine/hy4/main.mm $FRAMEWORKS
+    build_crypto
+    build_one "${out:-build/dankattn-hy4}" "$@" engine/hy4/hy4.mm engine/hy4/main.mm $CRYPTO_LIB $FRAMEWORKS
     ;;
   inkling2)
-    build_one "${out:-build/dankattn-inkling2}" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $FRAMEWORKS -framework IOKit
+    build_crypto
+    build_one "${out:-build/dankattn-inkling2}" "$@" engine/inkling2/inkling2.mm engine/inkling2/main.mm $CRYPTO_LIB $FRAMEWORKS -framework IOKit
     ;;
   ernie55)
-    build_one "${out:-build/dankattn-ernie55}" "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $FRAMEWORKS
+    build_crypto
+    build_one "${out:-build/dankattn-ernie55}" "$@" engine/ernie55/ernie55.mm engine/ernie55/main.mm $CRYPTO_LIB $FRAMEWORKS
     ;;
   nemochonk)
-    build_one "${out:-build/dankattn-nemochonk}" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $FRAMEWORKS -lcompression
+    build_crypto
+    build_one "${out:-build/dankattn-nemochonk}" $(nc_pfm_flag "$@") "$@" engine/nemochonk/nemochonk.mm engine/nemochonk/vision.mm engine/nemochonk/main.mm $CRYPTO_LIB $FRAMEWORKS -lcompression
     ;;
   qwen4|flash|opus)
-    build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $FRAMEWORKS
+    build_crypto
+    build_one "${out:-build/dankattn}" "$@" engine/model.mm engine/ngram.mm engine/qvision.mm engine/main.mm $CRYPTO_LIB $FRAMEWORKS
     ;;
   bench)
+    build_crypto
     build_one "build/quant_test"    "$@" bench/quant_test.mm $FRAMEWORKS
     build_one "build/kv_radix_test" "$@" bench/kv_radix_test.mm $FRAMEWORKS
-    build_one "build/kv_pager_test" "$@" bench/kv_pager_test.mm $FRAMEWORKS
+    build_one "build/kv_pager_test" "$@" bench/kv_pager_test.mm $CRYPTO_LIB $FRAMEWORKS
     build_one "build/mtl4_floor"    "$@" bench/mtl4_floor.mm $FRAMEWORKS
     build_one "build/sample_test"   "$@" bench/sample_test.mm $FRAMEWORKS
     build_one "build/qsa_select_test" "$@" bench/qsa_select_test.mm $FRAMEWORKS
