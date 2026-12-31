@@ -182,16 +182,18 @@ FAMILY_MODEL_KEYS: dict[str, frozenset[str]] = {
         "side_cap", "kv8", "thinking_budget", "ssd_cache",
     }),
     "inkling2": COMMON_MODEL_KEYS | frozenset({
-        "side_cap", "power", "eco_draft", "thinking_budget",
+        "side_cap", "power", "eco_draft", "thinking_budget", "ssd_cache",
     }),
     "hy4": COMMON_MODEL_KEYS | frozenset({
-        "side_cap", "thinking_budget",
+        "side_cap", "thinking_budget", "ssd_cache",
     }),
-    "ernie55": COMMON_MODEL_KEYS,
+    "ernie55": COMMON_MODEL_KEYS | frozenset({
+        "ssd_cache",
+    }),
 }
 
-NC_SSD_CACHE_KEYS = frozenset({"enabled", "dir", "disk_gib", "min_tokens", "codec"})
-QWEN_SSD_CACHE_KEYS = frozenset({"enabled", "dir", "disk_gb", "free_gb"})
+NC_SSD_CACHE_KEYS = frozenset({"enabled", "dir", "disk_gib", "min_tokens", "codec", "encrypt"})
+QWEN_SSD_CACHE_KEYS = frozenset({"enabled", "dir", "disk_gb", "free_gb", "encrypt"})
 LORA_ITEM_KEYS = frozenset({"name", "path", "scale"})
 
 
@@ -253,7 +255,7 @@ DEAD_ENV_VARS: dict[str, str] = {
 
 # Env vars that must never be stored in TOML [models.<m>.env]
 FORBIDDEN_TOML_ENV_VARS = frozenset({
-    "DANKATTN_API_KEY", "OPUS_API_KEY",
+    "DANKATTN_API_KEY", "OPUS_API_KEY", "DANKATTN_CACHE_KEY_HEX",
     "PYTHON", "PATH", "HOME", "DANKATTN_HOME",
     "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "PYTHONPATH",
     "_DANKATTN_NC_REPORT",

@@ -33,7 +33,9 @@ static void prefill(hy4::Model& m, const std::vector<uint32_t>& ids, double* ms,
   if (ms) *ms = t;
 }
 
+#include "../core/cache_crypto.h"
 int main(int argc, char** argv) {
+  dankattn::crypto::disable_core_dumps();
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   // HY4_QOS=1 (default on): run the engine thread (it commits every command buffer) at user-interactive QoS
   // to avoid 16.7 / 33 ms 60 Hz frame-boundary GPU-queue stalls on short draft command buffers (100% bit-exact).

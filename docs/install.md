@@ -206,7 +206,45 @@ prefill settings. File identity and timestamps are captured on open to avoid rea
 again. Copying or touching a shard can cause a cold start. Stop the server before modifying mapped
 files. The engine checks a CRC32C checksum on restore and falls back to prefill after a failed read.
 
-Snapshots contain token IDs and model state that can reveal conversation content. They are
-unencrypted. Set `DANKATTN_PCACHE=0` before starting the server to prevent SSD caching. This
-leaves existing data in place. To clear Qwen4 snapshots, stop servers using that root and
-remove only the `dankattn.q4p` subdirectory. Check separately for legacy files in the root.
+Snapshots contain token IDs and model state that can reveal conversation content. Legacy
+prefix-cache snapshots (`.q4p`/`.hy4p`/`.inkp`/`.e5p`) are unencrypted; set `DANKATTN_PCACHE=0`
+before starting the server to prevent SSD prefix caching (this leaves existing data in place).
+To clear Qwen4 snapshots, stop servers using that root and remove only the `dankattn.q4p`
+subdirectory. Check separately for legacy files in the root.
+
+### Encrypted SSD KV cache & spill storage
+
+NemoChonk's persistent SSD KV pool (`DANKATTN_NC_KV_DIR`) and `HY4_KV_PAGER`'s unlinked spill
+file are **encrypted by default** with hardware-accelerated **AES-256-GCM** and **HKDF-SHA384 /
+HMAC-SHA384** via Apple CryptoKit:
+
+- **Persistent key (NemoChonk SSD KV):** Stored automatically in macOS Keychain
+  (`com.dankattn.cache` / `ssd-cache-master-v1`, `ThisDeviceOnly`, never synced to iCloud) for
+  cross-restart warm restores. Cache directories are created mode `0700` under `v2-<fp>-enc-<key_fp>/`.
+- **Ephemeral key (`HY4_KV_PAGER`):** Random 256-bit key in RAM per process launch; cryptographically
+  shredded on exit.
+- **Per-model opt-out in `dankattn.toml`:**
+  ```toml
+  [models.nemochonk.ssd_cache]
+  dir = "~/.local/share/dankattn/nemochonk-kv"
+  encrypt = false
+  ```
+- **Environment override:** Set `DANKATTN_CACHE_ENCRYPT=0` to disable encryption (or `1` to force it).
+  For headless CI or custom key injection, `DANKATTN_CACHE_KEY_HEX` accepts a 64-hex-character
+  32-byte key (forbidden in `dankattn.toml`). If encryption is enabled and Keychain access fails,
+  the store fails closed and refuses to write plaintext.
+
+#### Upgrading from earlier versions
+
+- **Zero config breakage:** Existing `dankattn.toml` and `.env` files continue to work without edits.
+- **Safe side-by-side cache migration:** Encrypted caches write to `v2-<fp>-enc-<key_fp>/`, leaving
+  pre-upgrade plaintext `v2-<fp>/` directories untouched so downgrading or opting out (`encrypt = false`)
+  remains lossless. Once you are happy with the upgrade, reclaim the old plaintext cache space with:
+  ```sh
+  dankattn cache status nemochonk
+  dankattn cache prune nemochonk --plaintext --apply
+  ```
+- **Headless / LaunchDaemon Macs:** If the macOS login keychain is locked at boot, the inference server
+  still starts and serves normally using in-RAM KV while refusing plaintext SSD writes. Run
+  `dankattn doctor` to check keychain readiness, or either unlock the login keychain, supply
+  `DANKATTN_CACHE_KEY_HEX` from a secret manager, or opt out per model via `ssd_cache.encrypt = false`.

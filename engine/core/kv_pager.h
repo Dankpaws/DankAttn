@@ -17,6 +17,7 @@
 //     ensure() keeps it through its own I/O (no half-loaded page is ever visible), and read_block_bytes
 //     reads the backing file outside it (an idle slot's on-disk pages do not change).
 #pragma once
+#include "cache_crypto.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -54,16 +55,80 @@ class KvPager {
     int fd = -1;
     off_t offset = 0;
     bool is_write = false;
+    const dankattn::crypto::Context* crypto = nullptr;
+    size_t page_bytes = 0;
     std::vector<iovec> iov;
     size_t bytes() const {
       size_t n = 0;
       for (const auto& v : iov) n += v.iov_len;
       return n;
     }
+    size_t disk_bytes() const {
+      if (!crypto || !page_bytes) return bytes();
+      return iov.size() * (page_bytes + dankattn::crypto::AEAD_OVERHEAD);
+    }
   };
 
-  // Executes one IoOp exactly (handles short transfers). Usable from any thread.
+  static bool xfer_all(int fd, void* buf, size_t len, off_t off, bool is_write) {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t left = len;
+    while (left > 0) {
+      const ssize_t n = is_write ? ::pwrite(fd, p, left, off) : ::pread(fd, p, left, off);
+      if (n <= 0) return false;
+      p += size_t(n);
+      off += off_t(n);
+      left -= size_t(n);
+    }
+    return true;
+  }
+
+  // Executes one IoOp exactly (handles short transfers and optional per-page AES-256-GCM). Usable from any thread.
   static bool run_one(const IoOp& op) {
+    if (op.crypto && op.page_bytes > 0) {
+      const size_t stride = op.page_bytes + dankattn::crypto::AEAD_OVERHEAD;
+      if (op.is_write) {
+        // Every encrypted spill page is a full page_bytes payload -> page_bytes + 28 ciphertext.
+        std::vector<uint8_t> plain(op.page_bytes);
+        size_t off_in_page = 0;
+        for (const auto& iv : op.iov) {
+          if (off_in_page + iv.iov_len > op.page_bytes) return false;
+          std::memcpy(plain.data() + off_in_page, iv.iov_base, iv.iov_len);
+          off_in_page += iv.iov_len;
+        }
+        if (off_in_page != op.page_bytes) return false;
+        std::vector<uint8_t> sealed(stride);
+        const uint64_t aad_off = uint64_t(op.offset);
+        if (!op.crypto->seal_into("dankattn/v1/kv-pager", &aad_off, sizeof(aad_off),
+                                  plain.data(), op.page_bytes, sealed.data(), sealed.size()))
+          return false;
+        return xfer_all(op.fd, sealed.data(), sealed.size(), op.offset, true);
+      } else {
+        const size_t n_pages = op.iov.size();
+        if (n_pages == 0) return true;
+        std::vector<uint8_t> sealed(n_pages * stride);
+        if (!xfer_all(op.fd, sealed.data(), sealed.size(), op.offset, false)) return false;
+        std::vector<uint8_t> plain;
+        for (size_t i = 0; i < n_pages; ++i) {
+          const uint64_t aad_off = uint64_t(op.offset) + uint64_t(i) * stride;
+          if (op.iov[i].iov_len == op.page_bytes) {
+            if (!op.crypto->open_into("dankattn/v1/kv-pager", &aad_off, sizeof(aad_off),
+                                      sealed.data() + i * stride, stride,
+                                      static_cast<uint8_t*>(op.iov[i].iov_base), op.page_bytes))
+              return false;
+          } else if (op.iov[i].iov_len < op.page_bytes) {
+            plain.resize(op.page_bytes);
+            if (!op.crypto->open_into("dankattn/v1/kv-pager", &aad_off, sizeof(aad_off),
+                                      sealed.data() + i * stride, stride,
+                                      plain.data(), op.page_bytes))
+              return false;
+            std::memcpy(op.iov[i].iov_base, plain.data(), op.iov[i].iov_len);
+          } else {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
     std::vector<iovec> v = op.iov;
     size_t idx = 0;
     off_t off = op.offset;
@@ -107,6 +172,9 @@ class KvPager {
   uint32_t ovf_ = 0;                 // overflow pages
   uint32_t num_cold_ = 0;            // cold pages per layer
   size_t page_bytes_ = 0;
+  size_t disk_page_bytes_ = 0;
+  bool encrypt_ = false;
+  dankattn::crypto::Context crypto_;
   uint8_t* arena_ = nullptr;
   int fd_ = -1;
   Stats stats_{};
@@ -124,8 +192,9 @@ class KvPager {
   std::vector<uint32_t> call_stamp_;  // [num_cold] dedupe of misses within one ensure call
 
   off_t disk_off(uint32_t s, uint32_t cold) const {
-    return off_t((uint64_t(s) * num_cold_ + cold) * page_bytes_);
+    return off_t((uint64_t(s) * num_cold_ + cold) * disk_page_bytes_);
   }
+  const dankattn::crypto::Context* io_crypto() const { return encrypt_ ? &crypto_ : nullptr; }
   uint8_t* pool_ptr(uint32_t s, uint32_t h) const { return arena_ + (size_t(s) * pool_ + h) * page_bytes_; }
   uint8_t* ovf_ptr(uint32_t o) const { return arena_ + (size_t(n_layers_) * pool_ + o) * page_bytes_; }
 
@@ -163,7 +232,7 @@ class KvPager {
     off_t end = 0;
     for (size_t i = 0; i < ops.size(); ++i) {
       auto& op = ops[i];
-      const off_t next = op.offset + off_t(op.bytes());
+      const off_t next = op.offset + off_t(op.disk_bytes());
       if (count && end == op.offset && ops[count - 1].iov.size() < 256) {
         auto& last = ops[count - 1].iov;
         last.insert(last.end(), op.iov.begin(), op.iov.end());
@@ -213,10 +282,13 @@ class KvPager {
   uint32_t global_of(uint32_t s, uint32_t h) const { return s * pool_ + h; }
 
   // `arena` is the CPU view of one shared MTLBuffer of arena_bytes_for(...) bytes.
+  // encrypt_opt: <0 reads DANKATTN_CACHE_ENCRYPT (default on), 0 = plaintext opt-out, >0 = ephemeral AES-256-GCM.
   bool init(uint32_t n_layers, uint32_t page_shift, uint32_t pool_pages, uint32_t ovf_pages, uint32_t num_cold_blocks,
-            size_t row_bytes, uint8_t* arena, const std::string& backing_dir = "") {
+            size_t row_bytes, uint8_t* arena, const std::string& backing_dir = "", int encrypt_opt = -1) {
     std::lock_guard<std::mutex> g(mu_);
     close_backing();
+    crypto_.reset();
+    encrypt_ = false;
     if (n_layers == 0 || page_shift > 7 || pool_pages == 0 || num_cold_blocks == 0 || row_bytes == 0 || !arena)
       return false;
     n_layers_ = n_layers;
@@ -226,6 +298,18 @@ class KvPager {
     ovf_ = ovf_pages;
     num_cold_ = num_cold_blocks * ppb_;
     page_bytes_ = (size_t(1) << page_shift) * row_bytes;
+    const bool want_enc = (encrypt_opt < 0) ? dankattn::crypto::cache_encrypt_enabled() : (encrypt_opt != 0);
+    if (want_enc) {
+      std::string err;
+      if (!crypto_.init_ephemeral(&err)) {
+        std::fprintf(stderr, "kv_pager: ephemeral encryption init failed: %s\n", err.c_str());
+        return false;
+      }
+      encrypt_ = true;
+      disk_page_bytes_ = page_bytes_ + dankattn::crypto::AEAD_OVERHEAD;
+    } else {
+      disk_page_bytes_ = page_bytes_;
+    }
     arena_ = arena;
     stats_ = {};
 
@@ -386,6 +470,8 @@ class KvPager {
           w.fd = fd_;
           w.offset = disk_off(s, ls.hot_to_cold[h]);
           w.is_write = true;
+          w.crypto = io_crypto();
+          w.page_bytes = page_bytes_;
           w.iov.push_back({pool_ptr(s, h), page_bytes_});
           writes.push_back(std::move(w));
         }
@@ -405,6 +491,8 @@ class KvPager {
         IoOp r;
         r.fd = fd_;
         r.offset = disk_off(s, c);
+        r.crypto = io_crypto();
+        r.page_bytes = page_bytes_;
         r.iov.push_back({dst, page_bytes_});
         reads.push_back(std::move(r));
       }
@@ -506,6 +594,8 @@ class KvPager {
       IoOp r;
       r.fd = fd_;
       r.offset = disk;
+      r.crypto = io_crypto();
+      r.page_bytes = page_bytes_;
       r.iov.push_back({d + o, len});
       if (!run_one(r)) return false;
     }
@@ -536,17 +626,39 @@ class KvPager {
       w.fd = fd_;
       w.offset = disk_off(s, c);
       w.is_write = true;
-      w.iov.push_back({const_cast<uint8_t*>(p + o), len});
-      std::vector<uint8_t> zeros;
-      if (len < page_bytes_ && !ls.cold_on_disk[c]) {
-        zeros.resize(page_bytes_ - len);
-        w.iov.push_back({zeros.data(), zeros.size()});
+      w.crypto = io_crypto();
+      w.page_bytes = page_bytes_;
+      std::vector<uint8_t> existing;
+      if (len < page_bytes_ && ls.cold_on_disk[c] && encrypt_) {
+        existing.resize(page_bytes_);
+        IoOp r;
+        r.fd = fd_;
+        r.offset = disk_off(s, c);
+        r.crypto = io_crypto();
+        r.page_bytes = page_bytes_;
+        r.iov.push_back({existing.data(), page_bytes_});
+        if (!run_one(r)) return false;
+        std::memcpy(existing.data(), p + o, len);
+        w.iov.push_back({existing.data(), page_bytes_});
+      } else {
+        w.iov.push_back({const_cast<uint8_t*>(p + o), len});
+        std::vector<uint8_t> zeros;
+        if (len < page_bytes_ && (!ls.cold_on_disk[c] || encrypt_)) {
+          zeros.resize(page_bytes_ - len);
+          w.iov.push_back({zeros.data(), zeros.size()});
+        }
+        if (!run_one(w)) return false;
+        if (ovf_layer_ == s) ovf_stamp_[c] = 0;
+        ls.cold_on_disk[c] = 1;
+        stats_.pwrite_pages++;
+        stats_.pwrite_bytes += len + zeros.size();
+        continue;
       }
       if (!run_one(w)) return false;
       if (ovf_layer_ == s) ovf_stamp_[c] = 0;
       ls.cold_on_disk[c] = 1;
       stats_.pwrite_pages++;
-      stats_.pwrite_bytes += len + zeros.size();
+      stats_.pwrite_bytes += page_bytes_;
     }
     return true;
   }

@@ -98,14 +98,30 @@ check_cpp() {
   trap 'rm -f "$tmpbin"' EXIT
   rc=0
   # On macOS also test the actual speculative OPFF consumer with CPU stubs.
+  extra_env=""
   if [ "$1" = tests/test_token_ids.cpp ] && [ "$(uname -s)" = Darwin ]; then
     set -- -x objective-c++ -fobjc-arc -framework Metal -framework Foundation "$1"
-  elif [ "$1" = tests/test_nc_checkpoint_store.cpp ] && [ "$(uname -s)" = Darwin ]; then
-    set -- "$1" -lcompression
+  elif [ "$1" = tests/test_kv_pager.cpp ] || [ "$1" = tests/test_nc_checkpoint_store.cpp ] || [ "$1" = tests/test_cache_crypto.cpp ]; then
+    tname="$1"
+    if [ "$(uname -s)" = Darwin ]; then
+      if [ ! -f build/libcache_crypto.a ]; then
+        sh build.sh nemochonk >/dev/null 2>&1 || return 1
+      fi
+      if [ "$tname" = tests/test_kv_pager.cpp ]; then
+        set -- "$tname" build/libcache_crypto.a -framework Security -framework Foundation
+      else
+        set -- "$tname" build/libcache_crypto.a -framework Security -framework Foundation -lcompression
+      fi
+    else
+      set -- "$tname" engine/core/cache_crypto_openssl.cpp -lcrypto -pthread
+    fi
+    if [ "$tname" = tests/test_nc_checkpoint_store.cpp ]; then
+      extra_env="DANKATTN_CACHE_ENCRYPT=0"
+    fi
   elif [ "$1" = tests/test_nonblocking_ctrl.cpp ]; then
     set -- "$1" -pthread
   fi
-  "$CXX" -std=c++20 -O2 -Iengine "$@" -o "$tmpbin" && "$tmpbin" || rc=$?
+  "$CXX" -std=c++20 -O2 -Iengine "$@" -o "$tmpbin" && env ${extra_env:+"$extra_env"} "$tmpbin" || rc=$?
   rm -f "$tmpbin"
   trap - EXIT
   return "$rc"
@@ -117,7 +133,7 @@ run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py t
 run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
 run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
 
-for t in tests/test_nonblocking_ctrl.cpp tests/test_kv_pager.cpp tests/test_nc_checkpoint_store.cpp tests/nemochonk_lora.cpp \
+for t in tests/test_nonblocking_ctrl.cpp tests/test_kv_pager.cpp tests/test_nc_checkpoint_store.cpp tests/test_cache_crypto.cpp tests/nemochonk_lora.cpp \
          tests/test_nc_release_fixes.cpp tests/test_nc_coding_suffix.cpp tests/test_nc_admission.cpp tests/test_nc_coalesce.cpp \
          tests/test_token_ids.cpp tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp \
          tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp \

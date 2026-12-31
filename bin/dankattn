@@ -861,8 +861,8 @@ Usage:
   dankattn config import <file.env> [--model <name>] [--normalize-defaults] [--write]
       Preview or losslessly import an existing .env file into dankattn.toml.
 
-  dankattn cache status|prune [<model>] [--legacy] [--apply]
-      Inspect SSD cache usage or safely prune orphaned v1 NemoChonk cache files.
+  dankattn cache status|prune [<model>] [--legacy] [--plaintext] [--apply]
+      Inspect SSD cache usage or safely prune orphaned v1 / pre-upgrade plaintext v2 cache files.
 
   dankattn version
       Show installed version and path.
