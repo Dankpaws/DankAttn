@@ -1,6 +1,10 @@
 // Shared typed environment-variable helpers for DankAttn engines.
 #pragma once
+#ifdef __APPLE__
 #include <crt_externs.h>
+#else
+#include <unistd.h>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +20,12 @@ namespace dankattn {
 // unless that is already set, so old scripts and kill switches keep working; one stderr line names them.
 inline void adopt_legacy_env() {
   std::vector<std::pair<std::string, std::string>> found;
-  for (char** e = *_NSGetEnviron(); e && *e; e++) {
+#ifdef __APPLE__
+  char** env = *_NSGetEnviron();
+#else
+  char** env = environ;
+#endif
+  for (char** e = env; e && *e; e++) {
     if (strncmp(*e, "OPUS_", 5) != 0) continue;
     const char* eq = strchr(*e, '=');
     if (eq) found.emplace_back(std::string(*e + 5, size_t(eq - *e - 5)), std::string(eq + 1));

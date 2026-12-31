@@ -29,6 +29,8 @@ class CacheStats:
     v2_bytes: int
     unknown_files: int
     symlinks_skipped: int
+    v2_encrypted_dirs: tuple[Path, ...] = ()
+    v2_plaintext_dirs: tuple[Path, ...] = ()
 
 
 def _is_v1_cache_file(path: Path, expected_magic: bytes) -> bool:
@@ -56,6 +58,8 @@ def inspect_nemochonk_cache(cache_root: Path) -> CacheStats:
     v1_files: list[Path] = []
     v1_bytes = 0
     v2_dirs: list[Path] = []
+    v2_encrypted_dirs: list[Path] = []
+    v2_plaintext_dirs: list[Path] = []
     v2_files = 0
     v2_bytes = 0
     unknown = 0
@@ -88,6 +92,10 @@ def inspect_nemochonk_cache(cache_root: Path) -> CacheStats:
             continue
         if entry.is_dir() and entry.name.startswith("v2-"):
             v2_dirs.append(entry)
+            if "-enc-" in entry.name:
+                v2_encrypted_dirs.append(entry)
+            else:
+                v2_plaintext_dirs.append(entry)
             for dirpath, _dirnames, filenames in os.walk(entry, followlinks=False):
                 for fn in filenames:
                     fp = Path(dirpath) / fn
@@ -110,6 +118,8 @@ def inspect_nemochonk_cache(cache_root: Path) -> CacheStats:
         v2_bytes=v2_bytes,
         unknown_files=unknown,
         symlinks_skipped=symlinks,
+        v2_encrypted_dirs=tuple(v2_encrypted_dirs),
+        v2_plaintext_dirs=tuple(v2_plaintext_dirs),
     )
 
 
@@ -126,9 +136,12 @@ def _fmt_bytes(num: int) -> str:
 def format_cache_status(stats: CacheStats) -> str:
     if not stats.exists:
         return f"Cache root   {stats.root} (not created)"
+    enc_note = ""
+    if stats.v2_dirs:
+        enc_note = f" ({len(stats.v2_encrypted_dirs)} encrypted, {len(stats.v2_plaintext_dirs)} plaintext)"
     lines = [
         f"Cache root   {stats.root}",
-        f"V2 active    {len(stats.v2_dirs)} fingerprint dir(s), {stats.v2_files} file(s), {_fmt_bytes(stats.v2_bytes)}",
+        f"V2 active    {len(stats.v2_dirs)} fingerprint dir(s){enc_note}, {stats.v2_files} file(s), {_fmt_bytes(stats.v2_bytes)}",
         f"V1 legacy    {len(stats.v1_files)} file(s), {_fmt_bytes(stats.v1_bytes)} reclaimable",
     ]
     if stats.unknown_files:
@@ -138,7 +151,53 @@ def format_cache_status(stats: CacheStats) -> str:
     if stats.v1_files:
         lines.append("")
         lines.append("Run `dankattn cache prune nemochonk --legacy --apply` (with NemoChonk stopped) to remove v1 files.")
+    if stats.v2_plaintext_dirs:
+        lines.append("")
+        lines.append("Run `dankattn cache prune nemochonk --plaintext --apply` (with NemoChonk stopped) to remove pre-upgrade plaintext v2 dirs.")
     return "\n".join(lines)
+
+
+def prune_plaintext_v2(cache_root: Path, *, apply: bool = False) -> tuple[CacheStats, int, int]:
+    """Preview or delete pre-upgrade plaintext v2-<fp> directories (never touches -enc- dirs).
+
+    Returns (stats, deleted_files, deleted_bytes). Refuses symlinks and only deletes
+    verified .ncp/.ncc/.tmp files inside pages/, ckpts/, and tmp/.
+    """
+    stats = inspect_nemochonk_cache(cache_root)
+    if not apply or not stats.v2_plaintext_dirs:
+        return stats, 0, 0
+
+    deleted = 0
+    deleted_bytes = 0
+    for v2_dir in stats.v2_plaintext_dirs:
+        if v2_dir.is_symlink() or not v2_dir.is_dir() or "-enc-" in v2_dir.name:
+            continue
+        for sub, suffixes in (("pages", (".ncp",)), ("ckpts", (".ncc",)), ("tmp", (".tmp",))):
+            d = v2_dir / sub
+            if d.is_symlink() or not d.is_dir():
+                continue
+            for entry in list(d.iterdir()):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if not any(entry.name.endswith(s) for s in suffixes):
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                    entry.unlink()
+                    deleted += 1
+                    deleted_bytes += sz
+                except OSError:
+                    pass
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        try:
+            v2_dir.rmdir()
+        except OSError:
+            pass
+
+    return stats, deleted, deleted_bytes
 
 
 def prune_legacy_v1(cache_root: Path, *, apply: bool = False) -> tuple[CacheStats, int, int]:

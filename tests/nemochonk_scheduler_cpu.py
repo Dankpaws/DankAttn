@@ -47,9 +47,16 @@ def build(work):
          cut(model, "uint32_t Model::fork_shared_prefix(", "// Like step_prefill_with_mtp"))
     emit("serve.inc", serve[:serve.index("static int serve(Model&")])
     exe = work / "scheduler"
+    if sys.platform == "darwin":
+        crypto_lib = ROOT / "build/libcache_crypto.a"
+        if not crypto_lib.exists():
+            subprocess.run(["sh", str(ROOT / "build.sh"), "nemochonk"], cwd=ROOT, check=True)
+        crypto_args = [str(crypto_lib), "-framework", "Security", "-framework", "Foundation", "-lcompression"]
+    else:
+        crypto_args = [str(ROOT / "engine/core/cache_crypto_openssl.cpp"), "-lcrypto"]
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O1", "-pthread",
                     *shlex.split(os.environ.get("CXXFLAGS", "")), "-I", ROOT, "-I", work,
-                    HERE / "nemochonk_scheduler_cpu.cpp", "-o", exe, *(["-lcompression"] if sys.platform == "darwin" else [])], check=True)
+                    HERE / "nemochonk_scheduler_cpu.cpp", *crypto_args, "-o", exe], check=True)
     return exe
 
 
@@ -57,6 +64,7 @@ def run(exe, mode):
     # Keep the recorded scenarios independent of the caller's engine profile.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DANKATTN_", "_DANKATTN_"))}
     env["DANKATTN_GPU_SAMPLE"] = "0"
+    env["DANKATTN_CACHE_ENCRYPT"] = "0"
     result = subprocess.run([exe, mode], capture_output=True, env=env, timeout=12)
     if result.returncode:
         raise RuntimeError(result.stderr.decode())

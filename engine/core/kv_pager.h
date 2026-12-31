@@ -17,6 +17,7 @@
 //     ensure() keeps it through its own I/O (no half-loaded page is ever visible), and read_block_bytes
 //     reads the backing file outside it (an idle slot's on-disk pages do not change).
 #pragma once
+#include "cache_crypto.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -37,6 +38,7 @@ class KvPager {
   static constexpr uint32_t BLOCK_TOKENS = 128;
 
   struct Stats {
+    uint64_t staged = 0;         // cold pages read before GPU selection
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t overflow = 0;       // misses placed in the overflow region
@@ -54,16 +56,104 @@ class KvPager {
     int fd = -1;
     off_t offset = 0;
     bool is_write = false;
+    const dankattn::crypto::Context* crypto = nullptr;
+    size_t page_bytes = 0;
     std::vector<iovec> iov;
     size_t bytes() const {
       size_t n = 0;
       for (const auto& v : iov) n += v.iov_len;
       return n;
     }
+    size_t disk_bytes() const {
+      if (!crypto || !page_bytes) return bytes();
+      return iov.size() * (page_bytes + dankattn::crypto::AEAD_OVERHEAD);
+    }
   };
 
-  // Executes one IoOp exactly (handles short transfers). Usable from any thread.
+  static bool xfer_all(int fd, void* buf, size_t len, off_t off, bool is_write) {
+    auto* p = static_cast<uint8_t*>(buf);
+    size_t left = len;
+    while (left > 0) {
+      const ssize_t n = is_write ? ::pwrite(fd, p, left, off) : ::pread(fd, p, left, off);
+      if (n <= 0) return false;
+      p += size_t(n);
+      off += off_t(n);
+      left -= size_t(n);
+    }
+    return true;
+  }
+
+  // Executes one IoOp exactly (handles short transfers and optional per-page AES-256-GCM). Usable from any thread.
   static bool run_one(const IoOp& op) {
+    if (op.crypto && op.page_bytes > 0) {
+      const size_t stride = op.page_bytes + dankattn::crypto::AEAD_OVERHEAD;
+      if (op.is_write) {
+        const size_t total_plain = op.bytes();
+        if (total_plain == 0 || (total_plain % op.page_bytes) != 0) return false;
+        const size_t n_pages = total_plain / op.page_bytes;
+        std::vector<uint8_t> sealed(n_pages * stride);
+        std::vector<uint8_t> page_buf;
+        size_t iv_idx = 0, iv_off = 0;
+        for (size_t p = 0; p < n_pages; ++p) {
+          const uint8_t* src_ptr = nullptr;
+          if (iv_off == 0 && op.iov[iv_idx].iov_len >= op.page_bytes) {
+            src_ptr = static_cast<const uint8_t*>(op.iov[iv_idx].iov_base);
+            if (op.iov[iv_idx].iov_len == op.page_bytes) {
+              ++iv_idx;
+            } else {
+              iv_off += op.page_bytes;
+            }
+          } else {
+            page_buf.resize(op.page_bytes);
+            size_t copied = 0;
+            while (copied < op.page_bytes && iv_idx < op.iov.size()) {
+              const size_t avail = op.iov[iv_idx].iov_len - iv_off;
+              const size_t take = std::min(op.page_bytes - copied, avail);
+              std::memcpy(page_buf.data() + copied,
+                          static_cast<const uint8_t*>(op.iov[iv_idx].iov_base) + iv_off, take);
+              copied += take;
+              iv_off += take;
+              if (iv_off == op.iov[iv_idx].iov_len) {
+                ++iv_idx;
+                iv_off = 0;
+              }
+            }
+            if (copied != op.page_bytes) return false;
+            src_ptr = page_buf.data();
+          }
+          const uint64_t aad_off = uint64_t(op.offset) + uint64_t(p) * stride;
+          if (!op.crypto->seal_into("dankattn/v1/kv-pager", &aad_off, sizeof(aad_off),
+                                    src_ptr, op.page_bytes, sealed.data() + p * stride, stride))
+            return false;
+        }
+        return xfer_all(op.fd, sealed.data(), sealed.size(), op.offset, true);
+      } else {
+        const size_t n_pages = op.iov.size();
+        if (n_pages == 0) return true;
+        std::vector<uint8_t> sealed(n_pages * stride);
+        if (!xfer_all(op.fd, sealed.data(), sealed.size(), op.offset, false)) return false;
+        std::vector<uint8_t> plain;
+        for (size_t i = 0; i < n_pages; ++i) {
+          const uint64_t aad_off = uint64_t(op.offset) + uint64_t(i) * stride;
+          if (op.iov[i].iov_len == op.page_bytes) {
+            if (!op.crypto->open_into("dankattn/v1/kv-pager", &aad_off, sizeof(aad_off),
+                                      sealed.data() + i * stride, stride,
+                                      static_cast<uint8_t*>(op.iov[i].iov_base), op.page_bytes))
+              return false;
+          } else if (op.iov[i].iov_len < op.page_bytes) {
+            plain.resize(op.page_bytes);
+            if (!op.crypto->open_into("dankattn/v1/kv-pager", &aad_off, sizeof(aad_off),
+                                      sealed.data() + i * stride, stride,
+                                      plain.data(), op.page_bytes))
+              return false;
+            std::memcpy(op.iov[i].iov_base, plain.data(), op.iov[i].iov_len);
+          } else {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
     std::vector<iovec> v = op.iov;
     size_t idx = 0;
     off_t off = op.offset;
@@ -89,6 +179,7 @@ class KvPager {
 
  private:
   struct LayerState {
+    uint64_t unmapped = 0;
     std::vector<uint32_t> cold_to_hot;  // [num_cold] -> local pool page or INVALID
     std::vector<uint8_t> cold_on_disk;  // [num_cold] -> 1 if the backing file holds its bytes
     std::vector<uint32_t> hot_to_cold;  // [pool]     -> cold page or INVALID
@@ -107,6 +198,9 @@ class KvPager {
   uint32_t ovf_ = 0;                 // overflow pages
   uint32_t num_cold_ = 0;            // cold pages per layer
   size_t page_bytes_ = 0;
+  size_t disk_page_bytes_ = 0;
+  bool encrypt_ = false;
+  dankattn::crypto::Context crypto_;
   uint8_t* arena_ = nullptr;
   int fd_ = -1;
   Stats stats_{};
@@ -115,17 +209,56 @@ class KvPager {
 
   // Per-resolve scratch. The engine owns the cursors. A prefix writer can
   // retire a lookup under mu_ without recycling its in-flight arena slot.
+  uint32_t ovf_base_ = 0;
   uint32_t ovf_used_ = 0;
   uint32_t ovf_epoch_ = 1;
+  uint32_t batch_io_ = 0;
   std::vector<uint32_t> ovf_stamp_;  // [num_cold] -> epoch it was placed in overflow (per layer: keyed by s, see ovf_layer_)
   std::vector<uint32_t> ovf_slot_;   // [num_cold] -> overflow page
   uint32_t ovf_layer_ = INVALID;
   uint32_t call_epoch_ = 1;
   std::vector<uint32_t> call_stamp_;  // [num_cold] dedupe of misses within one ensure call
 
-  off_t disk_off(uint32_t s, uint32_t cold) const {
-    return off_t((uint64_t(s) * num_cold_ + cold) * page_bytes_);
+  struct Page {
+    off_t offset;
+    uint8_t* ptr;
+  };
+
+  std::vector<IoOp> transfers(std::vector<Page>& pages, bool write) const {
+    std::vector<IoOp> jobs;
+    if (pages.empty()) return jobs;
+    const bool merge = !write || (batch_io_ & 1);
+    const auto less = [](const Page& a, const Page& b) { return a.offset < b.offset; };
+    if (merge && !std::is_sorted(pages.begin(), pages.end(), less))
+      std::sort(pages.begin(), pages.end(), less);
+    size_t cap = merge ? 256 : 1;
+    if (batch_io_ & 4) cap = std::min(cap, std::max<size_t>(1, 524288u / page_bytes_));
+    size_t i = 0;
+    while (i < pages.size()) {
+      const size_t start = i;
+      auto& job = jobs.emplace_back();
+      job.fd = fd_;
+      job.is_write = write;
+      job.offset = pages[i].offset;
+      job.crypto = io_crypto();
+      job.page_bytes = page_bytes_;
+      job.iov.push_back({pages[i++].ptr, page_bytes_});
+      while (i < pages.size() && i - start < cap && pages[i].offset == pages[i - 1].offset + off_t(disk_page_bytes_)) {
+        auto& prev = job.iov.back();
+        auto* dst = pages[i++].ptr;
+        if (!encrypt_ && (batch_io_ & 2) && static_cast<uint8_t*>(prev.iov_base) + prev.iov_len == dst)
+          prev.iov_len += page_bytes_;
+        else
+          job.iov.push_back({dst, page_bytes_});
+      }
+    }
+    return jobs;
   }
+
+  off_t disk_off(uint32_t s, uint32_t cold) const {
+    return off_t((uint64_t(s) * num_cold_ + cold) * disk_page_bytes_);
+  }
+  const dankattn::crypto::Context* io_crypto() const { return encrypt_ ? &crypto_ : nullptr; }
   uint8_t* pool_ptr(uint32_t s, uint32_t h) const { return arena_ + (size_t(s) * pool_ + h) * page_bytes_; }
   uint8_t* ovf_ptr(uint32_t o) const { return arena_ + (size_t(n_layers_) * pool_ + o) * page_bytes_; }
 
@@ -163,7 +296,7 @@ class KvPager {
     off_t end = 0;
     for (size_t i = 0; i < ops.size(); ++i) {
       auto& op = ops[i];
-      const off_t next = op.offset + off_t(op.bytes());
+      const off_t next = op.offset + off_t(op.disk_bytes());
       if (count && end == op.offset && ops[count - 1].iov.size() < 256) {
         auto& last = ops[count - 1].iov;
         last.insert(last.end(), op.iov.begin(), op.iov.end());
@@ -213,19 +346,36 @@ class KvPager {
   uint32_t global_of(uint32_t s, uint32_t h) const { return s * pool_ + h; }
 
   // `arena` is the CPU view of one shared MTLBuffer of arena_bytes_for(...) bytes.
+  // encrypt_opt: <0 reads DANKATTN_CACHE_ENCRYPT (default on), 0 = plaintext opt-out, >0 = ephemeral AES-256-GCM.
   bool init(uint32_t n_layers, uint32_t page_shift, uint32_t pool_pages, uint32_t ovf_pages, uint32_t num_cold_blocks,
-            size_t row_bytes, uint8_t* arena, const std::string& backing_dir = "") {
+            size_t row_bytes, uint8_t* arena, const std::string& backing_dir = "", uint32_t batch_io = 0,
+            int encrypt_opt = -1) {
     std::lock_guard<std::mutex> g(mu_);
     close_backing();
+    crypto_.reset();
+    encrypt_ = false;
     if (n_layers == 0 || page_shift > 7 || pool_pages == 0 || num_cold_blocks == 0 || row_bytes == 0 || !arena)
       return false;
     n_layers_ = n_layers;
+    batch_io_ = batch_io;
     page_shift_ = page_shift;
     ppb_ = BLOCK_TOKENS >> page_shift;
     pool_ = pool_pages;
     ovf_ = ovf_pages;
     num_cold_ = num_cold_blocks * ppb_;
     page_bytes_ = (size_t(1) << page_shift) * row_bytes;
+    const bool want_enc = (encrypt_opt < 0) ? dankattn::crypto::cache_encrypt_enabled() : (encrypt_opt != 0);
+    if (want_enc) {
+      std::string err;
+      if (!crypto_.init_ephemeral(&err)) {
+        std::fprintf(stderr, "kv_pager: ephemeral encryption init failed: %s\n", err.c_str());
+        return false;
+      }
+      encrypt_ = true;
+      disk_page_bytes_ = page_bytes_ + dankattn::crypto::AEAD_OVERHEAD;
+    } else {
+      disk_page_bytes_ = page_bytes_;
+    }
     arena_ = arena;
     stats_ = {};
 
@@ -262,6 +412,7 @@ class KvPager {
     ovf_stamp_.assign(num_cold_, 0);
     ovf_slot_.assign(num_cold_, 0);
     call_stamp_.assign(num_cold_, 0);
+    ovf_base_ = 0;
     ovf_used_ = 0;
     ovf_layer_ = INVALID;
     return true;
@@ -270,12 +421,53 @@ class KvPager {
   // Start a synchronized resolve: the GPU waits for the caller, and every earlier layer's attention is done,
   // so the overflow region can be reused.
   void begin_resolve() {
+    ovf_base_ = 0;
     ovf_used_ = 0;
+    ovf_layer_ = INVALID;
     if (++ovf_epoch_ == 0) {
       std::lock_guard<std::mutex> g(mu_);
       std::fill(ovf_stamp_.begin(), ovf_stamp_.end(), 0u);
       ovf_epoch_ = 1;
     }
+  }
+
+  template <typename RunIo>
+  bool stage_prefix(uint32_t s, const std::vector<uint32_t>& blocks, uint32_t tokens,
+                    size_t budget, RunIo&& run_io) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (s >= n_layers_ || tokens > uint64_t(blocks.size()) * BLOCK_TOKENS) return false;
+    const uint32_t free = ovf_ - ovf_used_;
+    const uint32_t start = ovf_ ? (ovf_base_ + ovf_used_) % ovf_ : 0;
+    ovf_base_ = start;
+    ovf_used_ = 0;
+    ovf_layer_ = s;
+    if (++ovf_epoch_ == 0) {
+      std::fill(ovf_stamp_.begin(), ovf_stamp_.end(), 0u);
+      ovf_epoch_ = 1;
+    }
+    const size_t limit = std::min<size_t>(free, budget / page_bytes_);
+    if (!limit) return true;
+    const auto& ls = layers_[s];
+    std::vector<Page> pending;
+    const uint32_t pages = tokens >> page_shift_;
+    for (uint32_t pg = 0; pg < pages && ovf_used_ < limit; ++pg) {
+      const uint32_t b = blocks[pg / ppb_];
+      if (b >= num_cold_ / ppb_) return false;
+      const uint32_t c = cold_page(b, pg % ppb_);
+      if (ls.cold_to_hot[c] != INVALID || !ls.cold_on_disk[c] || ovf_stamp_[c] == ovf_epoch_) continue;
+      const uint32_t o = (ovf_base_ + ovf_used_++) % ovf_;
+      ovf_stamp_[c] = ovf_epoch_;
+      ovf_slot_[c] = o;
+      pending.push_back({disk_off(s, c), ovf_ptr(o)});
+    }
+    if (pending.empty()) return true;
+    stats_.staged += pending.size();
+    stats_.pread_pages += pending.size();
+    stats_.pread_bytes += pending.size() * page_bytes_;
+    stats_.overflow_peak = std::max(stats_.overflow_peak, ovf_used_);
+    auto reads = transfers(pending, false);
+    stats_.pread_ops += reads.size();
+    return run_io(reads);
   }
 
   // Discard a recycled radix block's pages in every layer (its old bytes must not come back).
@@ -291,6 +483,7 @@ class KvPager {
         if (h != INVALID) {
           lru_unlink(ls, h);
           ls.cold_to_hot[c] = INVALID;
+          ++ls.unmapped;
           ls.hot_to_cold[h] = INVALID;
           ls.hot_dirty[h] = 0;
           // a pinned page stays pinned (unpin_all clears the flag); it just holds nothing
@@ -320,6 +513,40 @@ class KvPager {
     if (s >= n_layers_ || cold >= num_cold_) return INVALID;
     const uint32_t h = layers_[s].cold_to_hot[cold];
     return h == INVALID ? INVALID : global_of(s, h);
+  }
+
+  struct PrefixBinding {
+    uint64_t unmapped = 0;
+    const uint32_t* table = nullptr;
+    uint32_t layer = INVALID, pages = 0;
+  };
+
+  bool map_resident_prefix(uint32_t s, const std::vector<uint32_t>& blocks, uint32_t tokens,
+                           uint32_t* table, PrefixBinding* bound = nullptr) const {
+    std::lock_guard<std::mutex> g(mu_);
+    if (s >= n_layers_ || !table || !tokens || tokens > uint64_t(blocks.size()) * BLOCK_TOKENS)
+      return false;
+    const uint32_t pages = 1u + ((tokens - 1u) >> page_shift_);
+    if (pages > pool_) return false;
+    const auto& ls = layers_[s];
+    uint32_t page = 0;
+    if (bound && bound->layer == s && bound->table == table && bound->unmapped == ls.unmapped) {
+      if (pages <= bound->pages) return true;
+      page = bound->pages;
+    }
+    while (page < pages) {
+      const uint32_t block = blocks[page / ppb_];
+      if (block >= num_cold_ / ppb_) return false;
+      const uint32_t start = block * ppb_;
+      for (uint32_t sub = page % ppb_; sub < ppb_ && page < pages; ++sub, ++page) {
+        const uint32_t h = ls.cold_to_hot[start + sub];
+        if (h == INVALID) return false;
+        const uint32_t address = global_of(s, h);
+        if (table[page] != address) table[page] = address;
+      }
+    }
+    if (bound) *bound = {ls.unmapped, table, s, pages};
+    return true;
   }
 
   // Make every page in `colds` readable by the GPU for layer `s`; out[i] = its global arena page, or INVALID
@@ -371,7 +598,7 @@ class KvPager {
     // 2) Reserve destinations in free-list, LRU and then overflow order.
     // Hold the lock and leave the mappings intact until writeback succeeds.
     // Replaying that order below needs no per-miss journal or page copies.
-    std::vector<IoOp> writes, reads;
+    std::vector<Page> dirty, pending;
     size_t free_left = ls.free_hot.size(), in_pool = 0;
     uint32_t victim = ls.head, overflow_end = ovf_used_;
     for (uint32_t c : miss) {
@@ -382,12 +609,7 @@ class KvPager {
         h = victim;
         victim = ls.next[h];
         if (ls.hot_dirty[h]) {
-          IoOp w;
-          w.fd = fd_;
-          w.offset = disk_off(s, ls.hot_to_cold[h]);
-          w.is_write = true;
-          w.iov.push_back({pool_ptr(s, h), page_bytes_});
-          writes.push_back(std::move(w));
+          dirty.push_back({disk_off(s, ls.hot_to_cold[h]), pool_ptr(s, h)});
         }
       }
       uint8_t* dst;
@@ -395,23 +617,20 @@ class KvPager {
         dst = pool_ptr(s, h);
         in_pool++;
       } else if (allow_overflow && !mark_dirty && overflow_end < ovf_) {
-        dst = ovf_ptr(overflow_end++);
+        dst = ovf_ptr((ovf_base_ + overflow_end++) % ovf_);
       } else {
         // Read-only callers accept an unmapped suffix. A write needs every page.
         if (mark_dirty) return false;
         break;
       }
       if (ls.cold_on_disk[c]) {
-        IoOp r;
-        r.fd = fd_;
-        r.offset = disk_off(s, c);
-        r.iov.push_back({dst, page_bytes_});
-        reads.push_back(std::move(r));
+        pending.push_back({disk_off(s, c), dst});
       }
     }
     // A failed write can be retried from the original, still-dirty hot pages.
-    const size_t write_pages = writes.size(), read_pages = reads.size();
-    coalesce(reads);
+    const size_t write_pages = dirty.size(), read_pages = pending.size();
+    auto writes = transfers(dirty, true);
+    auto reads = transfers(pending, false);
     if (!writes.empty() && !run_io(writes)) return false;
     stats_.pwrite_pages += write_pages;
     stats_.pwrite_bytes += write_pages * page_bytes_;
@@ -419,6 +638,7 @@ class KvPager {
       const uint32_t h = ls.head, old = ls.hot_to_cold[h];
       if (ls.hot_dirty[h]) ls.cold_on_disk[old] = 1;
       ls.cold_to_hot[old] = INVALID;
+      ++ls.unmapped;
       lru_unlink(ls, h);
       stats_.evictions++;
       return h;
@@ -463,9 +683,10 @@ class KvPager {
     stats_.overflow_peak = std::max(stats_.overflow_peak, overflow_end);
     for (size_t i = in_pool; ovf_used_ < overflow_end; ++i) {
       const uint32_t c = miss[i];
-      if (!ls.cold_on_disk[c]) std::memset(ovf_ptr(ovf_used_), 0, page_bytes_);
+      const uint32_t o = (ovf_base_ + ovf_used_++) % ovf_;
+      if (!ls.cold_on_disk[c]) std::memset(ovf_ptr(o), 0, page_bytes_);
       ovf_stamp_[c] = ovf_epoch_;
-      ovf_slot_[c] = ovf_used_++;
+      ovf_slot_[c] = o;
     }
     for (size_t i = 0; i < n; i++) {
       if (out[i] != INVALID) continue;
@@ -506,6 +727,8 @@ class KvPager {
       IoOp r;
       r.fd = fd_;
       r.offset = disk;
+      r.crypto = io_crypto();
+      r.page_bytes = page_bytes_;
       r.iov.push_back({d + o, len});
       if (!run_one(r)) return false;
     }
@@ -536,17 +759,39 @@ class KvPager {
       w.fd = fd_;
       w.offset = disk_off(s, c);
       w.is_write = true;
-      w.iov.push_back({const_cast<uint8_t*>(p + o), len});
-      std::vector<uint8_t> zeros;
-      if (len < page_bytes_ && !ls.cold_on_disk[c]) {
-        zeros.resize(page_bytes_ - len);
-        w.iov.push_back({zeros.data(), zeros.size()});
+      w.crypto = io_crypto();
+      w.page_bytes = page_bytes_;
+      std::vector<uint8_t> existing;
+      if (len < page_bytes_ && ls.cold_on_disk[c] && encrypt_) {
+        existing.resize(page_bytes_);
+        IoOp r;
+        r.fd = fd_;
+        r.offset = disk_off(s, c);
+        r.crypto = io_crypto();
+        r.page_bytes = page_bytes_;
+        r.iov.push_back({existing.data(), page_bytes_});
+        if (!run_one(r)) return false;
+        std::memcpy(existing.data(), p + o, len);
+        w.iov.push_back({existing.data(), page_bytes_});
+      } else {
+        w.iov.push_back({const_cast<uint8_t*>(p + o), len});
+        std::vector<uint8_t> zeros;
+        if (len < page_bytes_ && (!ls.cold_on_disk[c] || encrypt_)) {
+          zeros.resize(page_bytes_ - len);
+          w.iov.push_back({zeros.data(), zeros.size()});
+        }
+        if (!run_one(w)) return false;
+        if (ovf_layer_ == s) ovf_stamp_[c] = 0;
+        ls.cold_on_disk[c] = 1;
+        stats_.pwrite_pages++;
+        stats_.pwrite_bytes += len + zeros.size();
+        continue;
       }
       if (!run_one(w)) return false;
       if (ovf_layer_ == s) ovf_stamp_[c] = 0;
       ls.cold_on_disk[c] = 1;
       stats_.pwrite_pages++;
-      stats_.pwrite_bytes += len + zeros.size();
+      stats_.pwrite_bytes += page_bytes_;
     }
     return true;
   }

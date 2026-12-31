@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "server"))
 
-from cache_manage import MAGIC_CKPT, MAGIC_PAGE, inspect_nemochonk_cache, prune_legacy_v1
+from cache_manage import MAGIC_CKPT, MAGIC_PAGE, format_cache_status, inspect_nemochonk_cache, prune_legacy_v1, prune_plaintext_v2
 from config import ConfigError, HardwareInfo, build_launch_plan, load_and_validate_toml, resolve_config
 from config_import import import_env_to_toml, write_toml_atomically
 from effective_config import build_http_config_payload, format_config_show, format_startup_banner
@@ -284,6 +284,71 @@ class ConfigOverhaulTests(unittest.TestCase):
             self.assertIn("_DANKATTN_CONFIG_PATH=", r_emit.stdout)
             self.assertIn("_DANKATTN_TOML_ENV_KEYS=", r_emit.stdout)
             self.assertIn("NEMOCHONK_PORT", r_emit.stdout)
+
+    def test_ssd_cache_encrypt_default_and_toml_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Default: ssd_cache.encrypt is opt-in (True)
+            cfg_default = Path(td) / "default.toml"
+            cfg_default.write_text(
+                'version = 1\n[models.nemochonk.ssd_cache]\ndir = "/tmp/nc-kv"\n',
+                encoding="utf-8",
+            )
+            res_def = resolve_config(model="nemochonk", config_path=cfg_default, environ={})
+            self.assertTrue(res_def.settings["ssd_cache.encrypt"].value)
+            self.assertFalse(res_def.settings["ssd_cache.encrypt"].explicit)
+
+            # Per-model TOML opt-out: encrypt = false -> propagates DANKATTN_CACHE_ENCRYPT=0
+            cfg_off = Path(td) / "optout.toml"
+            cfg_off.write_text(
+                'version = 1\n[models.nemochonk.ssd_cache]\ndir = "/tmp/nc-kv"\nencrypt = false\n',
+                encoding="utf-8",
+            )
+            res_off = resolve_config(model="nemochonk", config_path=cfg_off, environ={})
+            self.assertFalse(res_off.settings["ssd_cache.encrypt"].value)
+            self.assertTrue(res_off.settings["ssd_cache.encrypt"].explicit)
+            plan_off = build_launch_plan(res_off)
+            self.assertEqual(plan_off.engine_env.get("DANKATTN_CACHE_ENCRYPT"), "0")
+
+            # Env override wins over TOML opt-out
+            res_env = resolve_config(model="nemochonk", config_path=cfg_off, environ={"DANKATTN_CACHE_ENCRYPT": "1"})
+            self.assertTrue(res_env.settings["ssd_cache.encrypt"].value)
+            plan_env = build_launch_plan(res_env)
+            self.assertEqual(plan_env.engine_env.get("DANKATTN_CACHE_ENCRYPT"), "1")
+
+            # Raw key hex must be forbidden in TOML [models.<m>.env]
+            cfg_bad = Path(td) / "badkey.toml"
+            cfg_bad.write_text(
+                'version = 1\n[models.nemochonk.env]\nDANKATTN_CACHE_KEY_HEX = "deadbeef"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                resolve_config(model="nemochonk", config_path=cfg_bad, environ={})
+
+    def test_cache_manage_reports_encrypted_and_plaintext_v2_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "v2-12345-enc-aabbccdd" / "pages").mkdir(parents=True)
+            (root / "v2-12345-enc-aabbccdd" / "pages" / "a.ncp").write_bytes(b"x" * 64)
+            (root / "v2-12345" / "pages").mkdir(parents=True)
+            (root / "v2-12345" / "pages" / "b.ncp").write_bytes(b"y" * 32)
+            stats = inspect_nemochonk_cache(root)
+            self.assertEqual(len(stats.v2_encrypted_dirs), 1)
+            self.assertEqual(len(stats.v2_plaintext_dirs), 1)
+            text = format_cache_status(stats)
+            self.assertIn("1 encrypted, 1 plaintext", text)
+            self.assertIn("--plaintext --apply", text)
+
+            # Dry-run leaves plaintext dir intact
+            _, del_dry, _ = prune_plaintext_v2(root, apply=False)
+            self.assertEqual(del_dry, 0)
+            self.assertTrue((root / "v2-12345" / "pages" / "b.ncp").exists())
+
+            # Apply deletes plaintext v2 dir while keeping encrypted v2 dir untouched
+            _, del_apply, del_bytes = prune_plaintext_v2(root, apply=True)
+            self.assertEqual(del_apply, 1)
+            self.assertEqual(del_bytes, 32)
+            self.assertFalse((root / "v2-12345").exists())
+            self.assertTrue((root / "v2-12345-enc-aabbccdd" / "pages" / "a.ncp").exists())
 
 
 if __name__ == "__main__":

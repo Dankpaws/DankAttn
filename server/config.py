@@ -367,6 +367,8 @@ def _validate_model_section(mval: Mapping[str, Any], mspec: ModelSpec, prefix: s
                 raise ConfigError(f"{path}: {prefix}.ssd_cache.min_tokens must be a positive integer")
             if "codec" in sc and sc["codec"] not in ("lz4", "raw"):
                 raise ConfigError(f"{path}: {prefix}.ssd_cache.codec must be 'lz4' or 'raw'")
+            if "encrypt" in sc and not isinstance(sc["encrypt"], bool):
+                raise ConfigError(f"{path}: {prefix}.ssd_cache.encrypt must be a boolean")
             # Conflict check: explicitly enabled SSD cache with lanes = 1
             ssd_enabled = sc.get("enabled", "dir" in sc)
             if ssd_enabled and mval.get("lanes") == 1:
@@ -374,7 +376,7 @@ def _validate_model_section(mval: Mapping[str, Any], mspec: ModelSpec, prefix: s
                     f"{path}: {prefix}.ssd_cache cannot be enabled with lanes = 1 "
                     "(NemoChonk SSD cache requires paged multi-lane mode)"
                 )
-        elif mspec.family == "qwen":
+        elif mspec.family in ("qwen", "hy4", "inkling2", "ernie55"):
             _check_unknown_keys(sc, QWEN_SSD_CACHE_KEYS, f"{prefix}.ssd_cache", path)
             if "enabled" in sc and not isinstance(sc["enabled"], bool):
                 raise ConfigError(f"{path}: {prefix}.ssd_cache.enabled must be a boolean")
@@ -384,6 +386,8 @@ def _validate_model_section(mval: Mapping[str, Any], mspec: ModelSpec, prefix: s
                 raise ConfigError(f"{path}: {prefix}.ssd_cache.disk_gb must be a positive integer")
             if "free_gb" in sc and (not _is_int(sc["free_gb"]) or sc["free_gb"] < 0):
                 raise ConfigError(f"{path}: {prefix}.ssd_cache.free_gb must be an integer >= 0")
+            if "encrypt" in sc and not isinstance(sc["encrypt"], bool):
+                raise ConfigError(f"{path}: {prefix}.ssd_cache.encrypt must be a boolean")
 
     if "internal" in mval:
         itbl = mval["internal"]
@@ -877,6 +881,20 @@ def resolve_config(
             if setting.explicit and ispec.warn_code and setting.value:
                 warnings.append(Diagnostic(ispec.warn_code, "warn", ispec.warn_message or ""))
 
+    # SSD cache encryption (opt-in by default across all families; opt-out per model via
+    # [models.<m>.ssd_cache] encrypt = false or DANKATTN_CACHE_ENCRYPT=0).
+    toml_ssd_common = toml_model.get("ssd_cache", {})
+    if env.get("DANKATTN_CACHE_ENCRYPT", "").strip():
+        settings["ssd_cache.encrypt"] = Setting(
+            _parse_bool_env(env["DANKATTN_CACHE_ENCRYPT"]), "env", "DANKATTN_CACHE_ENCRYPT", True,
+        )
+    elif isinstance(toml_ssd_common, dict) and "encrypt" in toml_ssd_common:
+        settings["ssd_cache.encrypt"] = Setting(
+            bool(toml_ssd_common["encrypt"]), "toml", f"models.{toml_model_key}.ssd_cache.encrypt", True,
+        )
+    else:
+        settings["ssd_cache.encrypt"] = Setting(True, "profile", "default", False)
+
     # Raw env escape hatch from TOML [models.<m>.env]
     for rk, rv in toml_model.get("env", {}).items():
         if rk in env:
@@ -981,6 +999,10 @@ def build_launch_plan(resolved: ResolvedConfig, *, root: Path | None = None) -> 
         if q_lanes > 0:
             engine_env["DANKATTN_LANE_CAP"] = str(resolved.settings["side_cap"].value)
             engine_env["DANKATTN_POOL"] = "1"
+
+    enc_s = resolved.settings.get("ssd_cache.encrypt")
+    if enc_s is not None and (enc_s.explicit or not enc_s.value):
+        engine_env["DANKATTN_CACHE_ENCRYPT"] = _fmt_bool_env(bool(enc_s.value))
 
     for rk, rs in resolved.raw_env.items():
         engine_env[rk] = str(rs.value)

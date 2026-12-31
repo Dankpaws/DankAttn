@@ -155,6 +155,8 @@ class KvRadixPool {
     return blk;
   }
 
+  bool shared(uint32_t blk) const { return blk < num_blocks_ && refcnt_[blk] > 1; }
+
   void pin_block(uint32_t blk) {
     if (blk < num_blocks_) {
       refcnt_[blk]++;

@@ -252,7 +252,9 @@ static int ltest(ernie55::Model& m, const std::vector<uint32_t>& a, const std::v
   return na == 0 && nb == 0 ? 0 : 1;
 }
 
+#include "../core/cache_crypto.h"
 int main(int argc, char** argv) {
+  dankattn::crypto::disable_core_dumps();
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
     if (argc < 3) {

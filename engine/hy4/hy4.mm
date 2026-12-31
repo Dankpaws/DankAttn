@@ -1,6 +1,7 @@
 #define DANKATTN_MTL4_IMPL
 #include "hy4.h"
 #include "../core/runtime.h"
+#include "../core/gpu_sample.h"
 #include "../mm_args.h"
 #include <cmath>
 #include <fcntl.h>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <set>
 
@@ -23,11 +25,15 @@ namespace hy4 {
 using dankattn::host_now;
 using dankattn::jload;
 
+#include "dfly21.inc"
+
 // opgap CLI: a skip list that can change between steps (",op," form); empty = HY4_SKIP
 std::string& skip_override() { static std::string s; return s; }
 uint64_t ops_encoded() { return dankattn::Rec::op_count(); }
 
 struct Rec : dankattn::Rec {
+  // A short changed suffix can still be part of a prefill fragment.
+  bool suffix_prefill = false;
   Rec() {
     conc = cfg().conc;
     static const std::string skip = getenv("HY4_SKIP") ? "," + std::string(getenv("HY4_SKIP")) + "," : "";
@@ -97,6 +103,25 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots,
   }
 }
 
+static void attn_tile_defs(std::map<std::string, std::string>& defs, bool sparse, uint32_t pf_flags=0) {
+  uint32_t opt = pf_flags ? pf_flags : env_u(sparse ? "HY4_ATTN_DSA" : "HY4_ATTN_SWA", 0);
+  if (pf_flags) defs["H4_PREFILL"] = "1";
+  if (opt & 131072) defs["H4_CLAMP_KEYS"] = "1";
+  if ((env_u("HY4_VERIFY_DENSE",0) & 256) || (env_u("HY4_PF_KV",0)&2048))
+    defs["H4_QFRAG"] = "1";
+  if (opt & 1) defs["H4_GATHER_TILE"] = "1";
+  if (opt & 2) defs["H4_REDUCE_TILE"] = "1";
+  if (opt & 4) defs["H4_KV_REUSE"] = "1";
+  if (opt & 512) defs["H4_STATIC_STEPS"] = "1";
+  if (opt & 1024) defs["H4_UNROLL_V"] = "1";
+  if ((opt & 65542u) == 65542u && defs.at("ATT_KV8") != "2" && env_b("HY4_ATT_LOCAL_MAX", true))
+    defs["H4_NATURAL_V"] = "1";
+}
+
+static bool parallel_tiles(bool sparse) {
+  return (sparse ? cfg().dsa_tile_max : cfg().swa_tile_max) && env_b("HY4_ATT_LOCAL_MAX", true);
+}
+
 id<MTLComputePipelineState> Model::pipe(const std::string& k) const {
   auto it = P.find(k);
   if (it == P.end()) mtl::die(("no pipeline " + k).c_str());
@@ -112,6 +137,9 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     for (unsigned char c : mb) { h ^= c; h *= 1099511628211ull; }
     fingerprint = h;
   }
+  const uint32_t target_files = uint32_t([man[@"files"] count]);
+  df21 = !hy4::cfg().no_dfly && !hy4::cfg().dfly21_dir.empty();
+  if (df21) man = attach_dfly21(man, hy4::cfg().dfly21_dir);
   NSDictionary* cfg = man[@"config"];
   H = [cfg[@"hidden_size"] unsignedIntValue];
   HC = [cfg[@"hc_mult"] unsignedIntValue];
@@ -183,23 +211,38 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     if (td[@"file"]) text_files.insert([td[@"file"] unsignedIntValue]);
     if (td[@"sfile"]) text_files.insert([td[@"sfile"] unsignedIntValue]);
   }
-  uint32_t fi = 0;
+  const auto mapped_start = host_now();
   for (NSString* f in man[@"files"]) {
-    std::string fn = [f UTF8String];
+    const std::string fn = [f UTF8String];
     mtl::check_pack_filename(fn);
-    std::string p = dir + "/" + fn;
-    size_t fsz = 0;
-    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, fsz, MAP_SHARED);
+    const uint32_t fi = uint32_t(files.size());
+    const std::string& folder = fi == target_files ? hy4::cfg().dfly21_dir : dir;
+    size_t length = 0;
+    auto b = dankattn::mmap_file(C.dev, folder + "/" + fn, length, MAP_SHARED);
+    files.push_back(b);
     if (text_files.empty() || text_files.count(fi)) {
       [rs addAllocation:b];
-      total += fsz;
+      total += length;
     }
-    files.push_back(b);
-    fi++;
   }
+  const auto resident_start = host_now();
   [rs commit];
-  [rs requestResidency];
-  [C.q addResidencySet:rs];
+  // The mapping is immutable. Only CPU-side setup and pipeline creation
+  // may run before this future is joined and the set attached to the queue.
+  const bool overlap = env_b("HY4_MAP_ASYNC",false);
+  auto resident = [rs] {
+    @autoreleasepool {
+      [rs requestResidency];
+      return host_now();
+    }
+  };
+  std::future<double> waiting;
+  double ready_time = 0;
+  if (overlap) waiting = std::async(std::launch::async, resident);
+  else {
+    ready_time = resident();
+    [C.q addResidencySet:rs];
+  }
 
   NSString* dname = [C.dev name];
   const bool big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
@@ -250,8 +293,18 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     if (![lt[i] isEqualToString:@"sliding_attention"]) sparse_idx[i] = int(n_sparse++);
   }
   kv_pool_cap = cap;
+  if ((swa_rows != 1024 && swa_rows != 2048 && swa_rows != RING) || window + MAXM > swa_rows)
+    mtl::die("invalid HY4_SWA_ROWS");
   if (paged_kv && hy4::cfg().kv_pool_cap > cap) {
     kv_pool_cap = (hy4::cfg().kv_pool_cap + 127u) & ~127u;
+  }
+  if (kv_pager && hy4::cfg().pcache_dir == "0" && hy4::cfg().bk_slab) {
+    // On the serving profile the engine thread owns allocations. A
+    // background prefix importer instead uses the dense key buffers.
+    bk_slab = hy4::cfg().bk_slab;
+    if (bk_slab < 128 || bk_slab > (1u << 22) || (bk_slab & (bk_slab - 1)))
+      mtl::die("HY4_BK_SLAB must be a power of two between 128 and 4194304 tokens");
+    bk_chunks.resize(nL);
   }
   if (kv_pager && n_sparse > 0) {
     // page size: a power of two in [8, 128] tokens
@@ -278,6 +331,14 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     // Overflow: the most pages one sparse layer can need in one synchronized resolve beyond its pool (a prefill
     // chunk can select every page of the context; so can many verify rows across lanes).
     pg_ovf = total_pages > pg_pool ? total_pages - pg_pool + wr_pages : 0u;
+    // The overflow arena is reusable between sparse layers. One prefill has
+    // only one lane. A multi-lane verify has at most MAXM rows across all
+    // slots, each selecting at most SELMAX positions. Reserve that entire
+    // upper bound, independent of how many resident pages are pinned.
+    if (hy4::cfg().kv_bounded && !hy4::cfg().dense_attn) {
+      const uint32_t bound = std::max(cap >> pg_shift, MAXM * SELMAX);
+      pg_ovf = std::min(pg_ovf, bound);
+    }
     fprintf(stderr,
             "hy4: kv_pager ON: %u-token pages, pool %u pages/layer x %u layers = %.1f MB (floor %u pages, HY4_KV_HOT_MB %u), "
             "overflow %u pages = %.1f MB, backing %u pages/layer\n",
@@ -323,10 +384,16 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       } else {
         l.lat = C.buf(size_t(paged_kv ? kv_pool_cap : cap) * lat_row(l));
       }
-      l.tokring = C.buf(size_t(TOKR) * 128 * 4);
-      l.bk = C.buf(size_t((paged_kv ? kv_pool_cap : cap) / 4) * 128 * 2);
+      l.tokring = C.buf(size_t(tok_rows) * 128 * 4);
+      if (bk_slab) {
+        const size_t count = (size_t(kv_pool_cap) + bk_slab - 1) / bk_slab;
+        bk_chunks[i].resize(count);
+        l.bk = C.buf(count * sizeof(uint64_t));
+      } else {
+        l.bk = C.buf(size_t((paged_kv ? kv_pool_cap : cap) / 4) * 128 * 2);
+      }
     } else {
-      l.lat = C.buf(size_t(RING) * 576 * 2);
+      l.lat = C.buf(size_t(swa_rows) * 576 * 2);
     }
     if (l.dense) {
       l.mlp_gu = lin(d + ".mlp.gu");
@@ -378,6 +445,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     // For block-gated AttentiveCorrection (trained for exact block=6), keep trained block unless HY4_DBLOCK overrides.
     if (hy4::cfg().dblock) dblock = std::min<uint32_t>(MAXM, hy4::cfg().dblock);
     else if (!df_has_ac) dblock = std::min<uint32_t>(MAXM, std::max(dblock, 8u));
+    if (df21 && (dblock < 2 || dblock > 8)) mtl::die("DFly2.1 requires HY4_DBLOCK in [2,8]");
     mask_id = [dfm[@"mask_token_id"] unsignedIntValue];
     dff = [dfm[@"intermediate"] unsignedIntValue];
     dhci = [dfm[@"correction_intermediate"] unsignedIntValue];
@@ -412,9 +480,20 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       d.post_norm = raw(n + ".attn.post_norm"); d.in_norm = raw(n + ".in_norm"); d.post_ln = raw(n + ".post_ln");
       if (d.tl >= nL || !L[d.tl].sparse) mtl::die("dfly: target layer is not a sparse layer of this pack");
     }
-    df_eh = lin("DF.eh"); df_hcgu = lin("DF.hc.gu"); df_hcdn = lin("DF.hc.dn"); lm_head_w4 = lin("lm_head_w4");
+    df_eh = lin("DF.eh");
+    if (df21) {
+      df_conf = raw("DF.confidence.weight"); df_bias = raw("DF.confidence.bias");
+      df_gate1 = raw("DF.gate1"); df_gate2 = raw("DF.gate2");
+      df_hchn = raw("DF.lc.hnorm"); df_hcen = raw("DF.lc.enorm");
+      df_hcgu = lin("DF.lc.gu"); df_hcdn = lin("DF.lc.dn");
+      df_lcout = lin("DF.lc.out"); df_lcscale = raw("DF.lc.slot_scale");
+      fprintf(stderr, "hy4: DFly2.1 W8 with shared target head, block %u, rank 128\n", dblock);
+    } else {
+      df_hcgu = lin("DF.hc.gu"); df_hcdn = lin("DF.hc.dn"); lm_head_w4 = lin("lm_head_w4");
+      df_hchn = raw("DF.hc.hnorm"); df_hcen = raw("DF.hc.enorm");
+    }
     df_enorm = raw("DF.enorm"); df_hnorm = raw("DF.hnorm"); df_gate = raw("DF.gate");
-    df_hchn = raw("DF.hc.hnorm"); df_hcen = raw("DF.hc.enorm"); df_norm = raw("DF.norm");
+    df_norm = raw("DF.norm");
     if (df_has_ac) {
       df_ac_src = dfm[@"ac_source_layer"] ? [dfm[@"ac_source_layer"] unsignedIntValue] : uint32_t(D.size() - 1);
       df_ac_nh = D[df_ac_src].nh;
@@ -500,14 +579,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     if (hy4::cfg().eng_pf_nocache) fcntl(eng_fd_pf, F_NOCACHE, 1);
     eng_off = off;
     eng_seen.reset(new std::atomic<uint8_t>[(off + eng_rows * eng_row_bytes) / 16384 + 2]());
-    if (hy4::cfg().eng_cache_mb > 0) {
-      eng_cache_stride = 8 + eng_row_bytes;  // uint32_t seq + uint32_t row + eng_row_bytes (4B-aligned)
-      const size_t max_bytes = size_t(hy4::cfg().eng_cache_mb) * 1024 * 1024;
-      size_t slots = 1024;
-      while (slots * 2 * eng_cache_stride <= max_bytes) slots *= 2;
-      eng_cache_mask = slots - 1;
-      eng_cache_buf.reset(new uint8_t[slots * eng_cache_stride]());
-    }
+    eng_cache.init(size_t(hy4::cfg().eng_cache_mb) << 20u, eng_row_bytes);
   }
 
   // kernels: compile only the mm2/mmp/mmpg (bits, gs) variants actually used by this pack's tensors
@@ -561,8 +633,9 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       reg(df_ac_o, false, false, false); reg(df_ac_o, true, false, false);
       reg(df_ac_bgate, false, false, false); reg(df_ac_bgate, true, false, false);
     }
-    reg(lm_head_w4, false, false, false);
-    reg(lm_head_w4, true, false, false);  // GPU-gated draft head uses grouped mm2 with 1 slot
+    const Lin& readout = df21 ? df_lcout : lm_head_w4;
+    reg(readout, false, false, false);
+    reg(readout, true, false, false);  // GPU-gated draft head uses grouped mm2 with 1 slot
   }
   if (has_vision) {
     reg(v_patch_w, false, true, false);
@@ -575,7 +648,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   auto mk = [&](std::pair<uint32_t, uint32_t> bg) { return "w" + std::to_string(bg.first) + "g" + std::to_string(bg.second); };
   // HY4_PF / HY4_PF_GRP: k-steps of weights in flight per simdgroup in decode / verify mm2 (all, grouped only);
   // load scheduling only, so the bits are unchanged
-  auto pfd = [](std::map<std::string, std::string> d, bool grp) {
+  const bool direct_down = env_b("HY4_DIRECT_DN", false);
+  auto pfd = [this, direct_down](std::map<std::string, std::string> d, bool grp) {
     const char* e = grp && getenv("HY4_PF_GRP") ? getenv("HY4_PF_GRP") : getenv("HY4_PF");
     if (e) d["PF"] = e;
     // HY4_PF_BG="bits:gs:pf,...": prefetch depth for grouped pipelines of one format (load order only)
@@ -590,6 +664,9 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
       }
     }
     if (getenv("HY4_XFIRST") && atoi(getenv("HY4_XFIRST"))) d["XFIRST"] = "1";  // load order only: bits unchanged
+    if (grp && direct_down && d.at("WBITS") == "4" && !d.count("EPI")) d["HY4_DIRECT_W4"] = "1";
+    if (const auto mode = env_u("HY4_W4_BIAS",0); mode && d.at("WBITS") == "4")
+      d["H4_W4_BIAS"] = std::to_string(mode);
     if (hy4::cfg().xmask) d["XMASK"] = "1";  // dead rows zero-filled: stored bits unchanged
     return d;
   };
@@ -601,20 +678,205 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     P[mk(bg) + "grp"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}}, true));
   for (auto bg : need_grp_epi3)
     P[mk(bg) + "grp_epi3"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"EPI", "3"}, {"SWIGLU_LIMIT", lim}}, true));
+  // Gate/up shares the fixed-K routed kernel with Qwen. Its masked slice join
+  // sums only live rows, in the same four-slice order as the generic mm2.
+  if (expert_gu_) {
+    for (const char* rows : {"8", "16"}) {
+      auto defs = pfd({{"WBITS", "4"}, {"GS", "64"}, {"GROUPED", "1"}, {"EPI", "3"},
+                       {"SWIGLU_LIMIT", lim}, {"ONE_K", "1536"}, {"ONE_SG", "4"},
+                       {"ONE_SP", "1"}, {"EXPERT_ROWS", rows}}, true);
+      if (!defs.count("PF")) defs["PF"] = "2";
+      P[std::string("h4_gu_") + rows] = C.pipe(mm2, "mm2", defs);
+    }
+  }
+  if (expert_dn_) {
+    // Exactly two equal K slices, merged in the same order as the
+    // original two dispatch partitions. No atomics or FP32 temp buffer.
+    for (auto bg : need_grp) {
+      if ((bg.first != 4 && bg.first != 6) || bg.second != 128) continue;
+      for (const char* rows : {"8", "16"}) {
+        auto defs = pfd({{"WBITS", std::to_string(bg.first)}, {"GS", "128"}, {"GROUPED", "1"},
+                         {"ONE_K", "1536"}, {"ONE_SG", "2"}, {"ONE_SP", "1"}, {"EXPERT_ROWS", rows}}, true);
+        if (!defs.count("PF")) defs["PF"] = "2";
+        P[mk(bg) + "h4_dn_" + rows] = C.pipe(mm2, "mm2", defs);
+      }
+    }
+  }
+  // DFly2.1's correction matrix has a 3072-column hidden input,
+  // then 3072 columns supplied by the previous proposal's embedding.
+  if (df21 && hy4::cfg().dfly_split && df_hcgu.sgs == 6 && df_hcgu.ksplit == 1) {
+    std::map<std::string,std::string> defs = {{"WBITS","8"},{"GS","128"},{"ONE_K","6144"},
+        {"ONE_SG","3"},{"ONE_SP","1"},{"VERIFY_ROWS","16"},{"H4_LC_SPLIT","1"},
+        {"PF",std::to_string(std::min(4u,hy4::cfg().dfly_split))},{"XMASK","1"}};
+    P["dl_hidden_gu"] = C.pipe(mm2,"mm2",defs);
+    defs["H4_LC_SPLIT"] = "2";
+    defs["GROUPED"] = "1";
+    P["dl_token_gu"] = C.pipe(mm2,"mm2",defs);
+  }
   for (auto bg : need_grp_epi3_nc)
     P[mk(bg) + "grp_epi3_nc"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"EPI", "3"}}, true));
   for (auto bg : need_grp_epi5)
     P[mk(bg) + "grp_epi5"] = C.pipe(mm2, "mm2", pfd({{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"EPI", "5"}}, true));
   for (auto bg : need_mmp)
     P[mk(bg) + "mmp"] = C.pipe(mm2, "mmp", {{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"MMP_FAST", "1"}, {"MMP_NF", mnf}});
+  if (pf_w8_) {
+    for (auto bg : need_mmp) {
+      if (bg.first != 8 || bg.second != 128) continue;
+      std::map<std::string, std::string> defs = {
+          {"WBITS", "8"}, {"GS", "128"}, {"MMP_FAST", "1"}, {"MMP_NF", "2"},
+          {"HY4_PF_ALIGNED", "1"}};
+      if (pf_w8_ & 2) defs["HY4_PF_WEIGHTS"] = "1";
+      if (pf_w8_ & 4) defs["HY4_PF_HALF4"] = "1";
+      if (pf_w8_ & 8) defs["HY4_PF_DOUBLE"] = "1";
+      if (pf_w8_ & 16) defs["HY4_PF_XLOAD"] = "1";
+      if (pf_dense_ch_ == 2 || pf_dense_ch_ == 4)
+        defs["H4_PF_CH"] = std::to_string(pf_dense_ch_);
+      if (pf_w8_ & 32) defs["H4_PF_SCALES"] = "1";
+      if (pf_w8_ & 64) defs["H4_PF_UNROLL"] = "1";
+      P[mk(bg) + "mmp_aligned"] = C.pipe(mm2, "mmp", defs);
+    }
+  }
   for (auto bg : need_mmp_epi3)
     P[mk(bg) + "mmp_epi3"] = C.pipe(mm2, "mmp", {{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"EPI", "3"}, {"MMP_FAST", "1"}, {"MMP_NF", mnf}});
+  // Hy4.1 attention uses two head counts. Preserve the original K splits
+  // while using the shared short-row reduction kernel on its W8 projections.
+  for (const char* rows : {"8", "16"}) {
+    auto make = [&](const char* key, const char* k, const char* sg, const char* sp) {
+      auto defs = pfd({{"WBITS","8"},{"GS","128"},{"ONE_K",k},{"ONE_SG",sg},
+                        {"ONE_SP",sp},{"VERIFY_ROWS",rows}}, false);
+      if (std::string_view(key).starts_with("h4_prepare")) {
+        defs["H4_PREPARE"] = "1";
+        if (hy4::cfg().index_flags & 512) defs["H4_PACK_IQ"] = "1";
+      }
+      P[std::string(key) + rows] = C.pipe(mm2, "mm2", defs);
+    };
+    // DF2.1 and layer zero use one dense 9216-wide feed-forward block.
+    // Keep the existing 2-way gate/up and 6 x 2 down partition.
+    const uint32_t dd = hy4::cfg().dfly_dense;
+    if (dd & 2u) {
+      auto defs = pfd({{"WBITS","8"},{"GS","128"},{"ONE_K","3072"},{"ONE_SG","2"},
+                       {"ONE_SP","1"},{"EPI","3"},{"VERIFY_ROWS",rows}}, false);
+      P[std::string("h4_ff_gu_")+rows] = C.pipe(mm2,"mm2",defs);
+    }
+    if (dd & 4u) make("h4_ff_dn_", "9216", "6", "2");
+    for (bool correction : {false,true}) {
+      if (!(dd & (correction ? 16u : 8u))) continue;
+      auto defs = pfd({{"WBITS","8"},{"GS","128"},{"ONE_K",correction ? "128":"3072"},
+                       {"ONE_SG","1"},{"ONE_SP","1"},{"VERIFY_ROWS",rows},{"H4_HEAD_REGS","1"}},correction);
+      if (correction) defs["GROUPED"]="1";
+      P[std::string(correction ? "h4_ff_lc_":"h4_ff_base_")+rows] = C.pipe(mm2,"mm2",defs);
+    }
+    if (dense_more_ & 1) {
+      make("h4_query2_", "1024", "2", "1");
+      make("h4_query4_", "1024", "4", "1");
+    }
+    if (dense_more_ & 512) {
+      make("h4_prepare2_", "1024", "2", "1");
+      make("h4_prepare4_", "1024", "4", "1");
+    }
+    const bool local = dense_more_ & 32;
+    if (dense_more_ & (2|8))
+      make("h4_dense8_", "3072", local ? "8" : "1", local ? "1" : "8");
+    if (dense_more_ & 4)
+      make("h4_dense6_", "3072", local ? "6" : "1", local ? "1" : "6");
+    if (dense_more_ & 16) {
+      make("h4_o8_", "8192", local ? "8" : "1", local ? "1" : "8");
+      make("h4_o16_", "16384", local ? "8" : "1", local ? "1" : "8");
+    }
+    for (const char* sg : {"1","2","3","4"}) {
+      const bool key = *sg == '1' || *sg == '3';
+      if (!(dense_more_ & (key ? 64u : 128u))) continue;
+      auto defs = pfd({{"WBITS","8"},{"GS",key ? "64":"128"},{"GROUPED","1"},
+                       {"ONE_K",key ? "192":"512"},{"ONE_SG",sg},{"ONE_SP","1"},
+                       {"VERIFY_ROWS",rows}}, true);
+      if (!key) defs["EPI"] = "5";
+      else if ((dense_more_ & 256u) && kv_mode != 2u) defs["H4_QFRAG"] = "1";
+      P[std::string("h4_kv") + sg + "_" + rows] = C.pipe(mm2, "mm2", defs);
+    }
+    if (dense_gate_) {
+      make("h4_gate2_", "3072", "2", "1");
+      make("h4_gate4_", "3072", "4", "1");
+    }
+    if (dense_out_) {
+      make("h4_out8_", "8192", "1", "8");
+      make("h4_out16_", "16384", "1", "8");
+    }
+  }
+  const bool direct_pf = env_b("HY4_DIRECT_PF", false);
+  if (LAT != 1536 || I != 1536 || grpmmp_nf_ != 2 ||
+      (tiny_nf != 4 && tiny_nf != 8)) tiny_limit = 0;
+  // The dispatch list changes shape for every routed layer together.
+  // Reject partially compatible packs before allocating any pipelines.
+  for (const auto& layer : L) {
+    if (!tiny_limit) break;
+    if (layer.dense) continue;
+    const auto valid = [](const Lin& w, unsigned n) {
+      return (w.bits == 4 || w.bits == 6) && w.K == 1536 && w.N == n &&
+             w.gs >= 32 && w.gs % 32 == 0 && w.K % w.gs == 0;
+    };
+    if (!valid(layer.moe_gu,3072) || !valid(layer.moe_dn,1536)) tiny_limit = 0;
+  }
+  auto routed_prefill = [&](const auto& bg, bool gu, bool tiny=false) {
+    std::map<std::string, std::string> defs = {
+        {"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)},
+        {"GROUPED", "1"}, {"MMP_CH", gch}, {"MMP_FAST", "1"}, {"MMP_NF", gnf}};
+    if (const auto mode = env_u("HY4_W4_PF_BIAS",0); mode && bg.first == 4)
+      defs["H4_W4_BIAS"] = std::to_string(mode);
+    if (direct_pf && bg.first == 4) defs["HY4_DIRECT_W4"] = "1";
+    const uint32_t pfg = env_u(gu ? "HY4_PFG_GU" : "HY4_PFG_DN", env_u("HY4_PFG", 0));
+    const bool fixed = LAT == 1536 && I == 1536;
+    if (pfg && fixed && grpmmp_nf_ == 2 &&
+        (gch_ == 2 || gch_ == 4 || gch_ == 6 || gch_ == 8)) {
+      if ((pfg & 128)) defs["H4_EXP_XFIRST"] = "1";
+      if ((pfg & 256)) defs["H4_EXP_XALL"] = "1";
+      if (pfg & 512) defs["H4_EXP_UNROLL"] = "1";
+      if (pfg & 1024) defs["H4_EXP_SCALES"] = "1";
+      defs["HY4_EXP_K"] = "1536";
+      if (pfg & 2) defs["HY4_EXP_PIPE"] = "1";
+      if (pfg & 4) defs["HY4_EXP_DB"] = "1";
+      if (pfg & 8) defs["HY4_EXP_2X"] = "1";
+      if (pfg & 16) defs["HY4_EXP_VEC"] = "1";
+      if ((pfg & 96)) {
+        defs["H4_EXP_REG"] = std::to_string((pfg >> 5) & 3u);
+        if (pfg & 2048) defs["H4_SKIP_HALF"] = "1";
+      }
+    }
+    if (tiny) {
+      // One tile of up to sixteen routes. Group adjacent output
+      // fragments so every SIMD group has useful work even at M=17.
+      defs["H4_EXP_REG"] = "3";
+      defs["MMP_NF"] = std::to_string(tiny_nf);
+      defs["MMP_CH"] = "1";
+      defs["H4_TINY"] = "1";
+      defs.erase("HY4_EXP_PIPE");
+    }
+    if (gu) { defs["EPI"] = "3"; defs["SWIGLU_LIMIT"] = lim; }
+    return C.pipe(mm2, "mmpg", defs);
+  };
   for (auto bg : need_grpmmp) {
-    P[mk(bg) + "grpmmp"] = C.pipe(mm2, "mmpg", {{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"MMP_CH", gch}, {"MMP_FAST", "1"}, {"MMP_NF", gnf}});
+    P[mk(bg) + "grpmmp"] = routed_prefill(bg, false);
+    if (tiny_limit && (bg.first == 4 || bg.first == 6))
+      P[mk(bg) + "grpmmp_tiny"] = routed_prefill(bg, false, true);
     P[mk(bg) + "grpmmp_cx"] = C.pipe(mm2, "mmpg", {{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"CONTIG_X", "1"}, {"MMP_CH", "8"}, {"MMP_FAST", "1"}, {"MMP_NF", "2"}});
   }
   for (auto bg : need_grpmmp_cx_epi5)
     P[mk(bg) + "grpmmp_cx_epi5"] = C.pipe(mm2, "mmpg", {{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"CONTIG_X", "1"}, {"MMP_CH", "8"}, {"MMP_FAST", "1"}, {"MMP_NF", "2"}, {"EPI", "5"}});
+  // RC1's per-head projections use 6 and 16 K fragments. Cooperative
+  // load groups divide those exactly, including the final prefill tile.
+  if (pf_kv_ && mmp_nf_==2) for (bool value : {false,true}) {
+    const uint32_t groups = (pf_kv_ >> (value ? 4 : 0)) & 15u;
+    const uint32_t k = value ? 512 : 192;
+    if (!groups || groups%2 || groups>8 || (k/32)%(groups/2)) continue;
+    std::map<std::string,std::string> defs = {{"WBITS","8"},{"GS",value?"128":"64"},
+        {"GROUPED","1"},{"CONTIG_X","1"},{"MMP_CH",std::to_string(groups)},
+        {"HY4_EXP_K",std::to_string(k)},{"H4_EXP_UNROLL","1"},{"MMP_FAST","1"},{"MMP_NF","2"}};
+    if (value) defs["EPI"] = "5";
+    else if ((pf_kv_&2048) && kv_mode!=2) defs["H4_GROUP_Q"] = "1";
+    if (pf_kv_&256) defs["HY4_EXP_DB"] = "1";
+    if (pf_kv_&512) defs["HY4_EXP_PIPE"] = "1";
+    defs[pf_kv_&1024 ? "H4_EXP_SCALES":"HY4_EXP_VEC"] = "1";
+    P[value?"h4_pf_vb":"h4_pf_kb"] = C.pipe(mm2,"mmpg",defs);
+  }
   if (hy4::cfg().mm1 || hy4::cfg().mm1_draft) {
     auto add_mm1 = [&](std::pair<uint32_t, uint32_t> bg, const char* suf, std::map<std::string, std::string> defs) {
       if (bg.first != 4 && bg.first != 8) return;
@@ -629,8 +891,12 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     for (auto bg : need_grp_epi3_nc) add_mm1(bg, "mm1grp_f3_nc", {{"GROUPED", "1"}, {"MM1_GATED", "1"}, {"FUSE", "3"}});
     for (auto bg : need_grp_epi5) add_mm1(bg, "mm1grp_f1", {{"GROUPED", "1"}, {"MM1_GATED", "1"}, {"FUSE", "1"}});
   }
-  for (auto bg : need_grpmmp_epi3)
-    P[mk(bg) + "grpmmp_epi3"] = C.pipe(mm2, "mmpg", {{"WBITS", std::to_string(bg.first)}, {"GS", std::to_string(bg.second)}, {"GROUPED", "1"}, {"EPI", "3"}, {"SWIGLU_LIMIT", lim}, {"MMP_CH", gch}, {"MMP_FAST", "1"}, {"MMP_NF", gnf}});
+  for (auto bg : need_grpmmp_epi3) {
+    P[mk(bg) + "grpmmp_epi3"] = routed_prefill(bg, true);
+    if (tiny_limit && (bg.first == 4 || bg.first == 6))
+      P[mk(bg) + "grpmmp_epi3_tiny"] = routed_prefill(bg, true, true);
+  }
+  if (solo_moe_ && topk == 16) P["h4_combine_solo"] = C.pipe(hk, "h4_combine_solo");
   for (const char* k : {"h4_embed", "h4_embed_vis", "h4_hc_1pass", "h4_hc_part", "h4_hc_fin", "h4_rms", "h4_q_prep",
                         "h4_idx_topk", "h4_attn_merge", "h4_gate", "h4_route", "h4_plan", "h4_combine",
                         "h4_eng_rows", "h4_eng_rows_q4", "h4_eng_mix", "h4_argmax", "h4_plan_lists", "h4_combine_c",
@@ -640,12 +906,60 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
                         "h4_ac_blk0_in", "h4_ac_in_lanes", "h4_ac_sel_lanes", "h4_draft_corr2",
                         "h4_sample", "h4_sample_tol", "h4_pick_p", "h4_dgate"})
     P[k] = C.pipe(hk, k);
+  if (hy4::cfg().index_tg != 256 && hy4::cfg().index_tg != 512 && hy4::cfg().index_tg != 1024)
+    mtl::die("HY4_INDEX_TG must be 256, 512 or 1024");
+  if (const uint32_t mode = hy4::cfg().index_flags) {
+    P["h4_idx_topk"] = C.pipe(hk, "h4_idx_topk", {{"H4_INDEX", std::to_string(mode)}});
+    // Keeping eight pairs of bitmap words in registers saves a second
+    // pass on long inputs. Use the smaller kernel below 32K.
+    if (mode & 8192u)
+      P["h4_idx_short"] = C.pipe(hk, "h4_idx_topk", {{"H4_INDEX", std::to_string(mode & ~8192u)}});
+  }
+  if (hy4::cfg().route_merge) {
+    P["h4_route_fast"] = C.pipe(hk, hy4::cfg().route_merge == 1 ? "h4_route_bitonic" : "h4_route_sorted");
+  }
+  if (parallel_tiles(false) || parallel_tiles(true)) {
+    if (hy4::cfg().tile_ntg != 128 && hy4::cfg().tile_ntg != 256 && hy4::cfg().tile_ntg != 512)
+      mtl::die("HY4_TILE_NTG must be 128, 256 or 512");
+    std::map<std::string, std::string> defs;
+    if (env_b("HY4_TILE_HINT", false)) defs["H4_HINT_ACC"] = "1";
+    P["h4_merge_tiles"] = C.pipe(hk, "h4_merge_tiles", defs);
+    if (hy4::cfg().tile_adapt > 1) {
+      defs["H4_NTILES"] = "2";
+      P["h4_merge_pair"] = C.pipe(hk, "h4_merge_tiles", defs);
+      defs["H4_NTILES"] = "4";
+      P["h4_merge_quad"] = C.pipe(hk, "h4_merge_tiles", defs);
+    }
+  }
+  if (const uint32_t hc = env_u("HY4_HC_3072", 0); hc && H == 3072 && HC == 4 && HC_NP == 12) {
+    const std::map<std::string, std::string> defs = {{"HC_3072", std::to_string(hc)}};
+    if (hc & 1) {
+      auto fin = defs;
+      hc_pack_ = env_b("HY4_HC_PACK", false);
+      if (hc_pack_) fin["H4_HC_PACK"] = "1";
+      P["h4_hc_fin"] = C.pipe(hk, "h4_hc_fin", fin);
+    }
+    if (hy4::cfg().hc_post)
+      P["h4_hc_post"] = C.pipe(hk, "h4_hc_part", {{"H4_HC_POST", std::to_string(hy4::cfg().hc_post)}});
+    if (hc & 2) P["h4_hc_part"] = C.pipe(hk, "h4_hc_part", defs);
+    if (hc & 4) P["h4_hc_1pass"] = C.pipe(hk, "h4_hc_1pass", defs);
+  }
   {
     std::map<std::string, std::string> pdefs;
     if (paged_kv) pdefs["PAGED_KV"] = "1";
     if (kv_pager) pdefs["LAT_SHIFT"] = std::to_string(pg_shift);
+    if (bk_slab) pdefs["H4_BK_GROUPS"] = std::to_string(bk_slab / 4u) + "u";
+    if (hy4::cfg().index_flags) pdefs["H4_INDEX"] = std::to_string(hy4::cfg().index_flags);
+    if (hy4::cfg().write_reg) pdefs["H4_WRITE_REG"] = "1";
     for (const char* k : {"h4_attn_in", "h4_idx_pool", "h4_idx_score_mma"})
       P[k] = C.pipe(hk, k, pdefs);
+    if (hy4::cfg().index_flags & 512u) P["h4_q_prep"] = C.pipe(hk, "h4_q_prep", pdefs);
+    if (hy4::cfg().index_flags & (32u|128u|256u)) {
+      if (hy4::cfg().index_flags & (32u|256u))
+        pdefs["H4_PAIRED_SCORE"] = hy4::cfg().index_flags & 256u ? "4" : "2";
+      if (hy4::cfg().index_flags & 128u) pdefs["H4_SCORE_FLIP"] = "1";
+      P["h4_idx_pf"] = C.pipe(hk, "h4_idx_score_mma", pdefs);
+    }
     if (kv_pager) P["h4_pg_mark"] = C.pipe(hk, "h4_pg_mark");
   }
   if (has_vision) {
@@ -657,18 +971,54 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   {
     const bool loc_max = hy4::env_b("HY4_ATT_LOCAL_MAX", true);
     std::map<std::string, std::string> sdefs = {{"ATT_SLIDING", "1"}, {"ATT_KV8", "0"}};
+    attn_tile_defs(sdefs, false);
     if (loc_max) sdefs["ATT_LOCAL_MAX"] = "1";
     P["h4_attn_mma_swa"] = C.pipe(hk, "h4_attn_mma", sdefs);
+    if (parallel_tiles(false)) {
+      sdefs["H4_SPLIT_TILES"] = "1";
+      P["h4_attn_mma_swa_tiles"] = C.pipe(hk, "h4_attn_mma", sdefs);
+    }
     std::map<std::string, std::string> ddefs = {{"ATT_SLIDING", "0"}, {"ATT_KV8", std::to_string(kv_mode)}};
+    attn_tile_defs(ddefs, true);
     if (loc_max) ddefs["ATT_LOCAL_MAX"] = "1";
     if (paged_kv) ddefs["PAGED_KV"] = "1";
     if (kv_pager) ddefs["LAT_SHIFT"] = std::to_string(pg_shift);
     P["h4_attn_mma_dsa"] = C.pipe(hk, "h4_attn_mma", ddefs);
+    for (bool sparse : {false,true}) {
+      const uint32_t mode = sparse ? hy4::cfg().pf_attn_dsa : hy4::cfg().pf_attn_swa;
+      if (!mode) continue;
+      std::map<std::string,std::string> flags = {{"ATT_SLIDING",sparse?"0":"1"},
+                                                 {"ATT_KV8",sparse?std::to_string(kv_mode):"0"}};
+      if (loc_max) flags["ATT_LOCAL_MAX"] = "1";
+      if (paged_kv && sparse) flags["PAGED_KV"] = "1";
+      if (kv_pager && sparse) flags["LAT_SHIFT"] = std::to_string(pg_shift);
+      attn_tile_defs(flags,sparse,mode);
+      P[sparse?"h4_pf_dsa":"h4_pf_swa"] = C.pipe(hk,"h4_attn_mma",flags);
+    }
+    if (latent_limit && kv_pager && kv_mode == 1) {
+      latent_limit = std::min({latent_limit, cap, 131072u});
+      expanded_lat = C.buf(size_t(latent_limit) * 1152u);
+      P["h4_lat_expand"] = C.pipe(hk,"h4_lat_expand",ddefs);
+      auto expanded = ddefs;
+      expanded.erase("PAGED_KV");
+      expanded["ATT_KV8"] = "0";
+      P["h4_attn_expanded"] = C.pipe(hk,"h4_attn_mma",expanded);
+    }
+    if (parallel_tiles(true)) {
+      ddefs["H4_SPLIT_TILES"] = "1";
+      P["h4_attn_mma_dsa_tiles"] = C.pipe(hk, "h4_attn_mma", ddefs);
+    }
   }
 
   // scratch (M <= MR rows; non-overlapping Engram / Attention / FFN phases alias in scratch_heap)
   if (hy4::cfg().dense_attn) selmax = cap;
   MR = std::max<uint32_t>(MAXM, hy4::cfg().mp / 16 * 16);
+  if (window > RING || MR > RING - window)
+    mtl::die("HY4_MP exceeds the sliding attention ring");
+  if (MR + window > swa_rows) {
+    P["h4_swa_stage"] = C.pipe(hk, "h4_swa_stage");
+    swa_stage = C.buf(size_t(RING) * 1152);
+  }
   const uint32_t MRp = MR;
   auto B = [&](size_t n) { return C.buf(n); };
   auto A16 = [](size_t n) -> size_t { return ((n ? n : 16) + 16383) & ~size_t(16383); };
@@ -707,7 +1057,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   const size_t sz_Yin = size_t(MRp) * Nin * 4;
   const size_t sz_qa_frag = size_t(MRp) * 1024 * 2;
   const size_t sz_sel = size_t(MRp) * selmax * 4;
-  const size_t sz_part = size_t(MAXM) * max_splits * nhmax * 514 * 4;
+  const size_t tile_rows = std::min(MAXM, std::max(hy4::cfg().swa_tile_max, hy4::cfg().dsa_tile_max));
+  const size_t sz_part = std::max(size_t(MAXM) * max_splits, tile_rows * 8u * 8u) * nhmax * 514 * 4;
 
   const size_t off_Yg = 0;
   const size_t off_slotA = off_Yg + A16(sz_Yg);
@@ -800,6 +1151,15 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   nslots = B(16);
   slot_of = B(E * 4);
   rmask = B(E * 4 * 4);
+  if (solo_moe_ && topk == 16) {
+    // One row has exactly topk distinct experts. Immutable plan metadata
+    // stays separate from the scratch written by multi-row steps.
+    nslots_solo = B(16);
+    ((uint32_t*)nslots_solo.contents)[0] = topk;
+    rmask_solo = B(topk * 4 * sizeof(uint32_t));
+    memset(rmask_solo.contents, 0, rmask_solo.length);
+    for (uint32_t i = 0; i < topk; ++i) ((uint32_t*)rmask_solo.contents)[i * 4] = 1;
+  }
   // 3-buffer Engram ring: up to 2 chunks in flight on GPU + 1 active pf_job prefetch without race
   for (uint32_t r = 0; r < 3; r++) {
     eng_rows_ring[r] = B(size_t(std::max(n_eng, 1u)) * MRp * 16 * eng_row_bytes);
@@ -812,13 +1172,25 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   eng_live_pf = eng_live_ring[1];
   logits = B(size_t(MAXM) * lm_head.N * 4);
   amax = B(MAXM * 4);
+  if (hy4::cfg().batch_sample) {
+    if (lm_head.N != vocab || hy4::cfg().tol != 0.0f)
+      mtl::die("HY4_BATCH_SAMPLE requires the exact, unpadded target head");
+    const std::string src = mtl::slurp(mtl::tree_root() + "/engine/kernels/sampling.metal");
+    const std::map<std::string, std::string> defs{{"DANK_SAMPLING_STANDALONE","1"}, {"DANK_SAMPLING_ROWS","1"}};
+    P["sample_rows"] = C.pipe(src, "dank_sample_rows", defs);
+    if (hy4::cfg().target_pick) {
+      P["sample_parts"] = C.pipe(src, "dank_sample_parts", defs);
+      P["sample_merge"] = C.pipe(src, "dank_sample_merge", defs);
+      target_parts = B(size_t(MAXM) * 256 * 8);
+    }
+  }
   tol_sub = B(16);
   memset(tol_sub.contents, 0, 16);
   if (has_vision) vis_idx_b = B(MRp * 4);
   nsel = B(MRp * 4);
   mmpart = B(size_t(64) << 20);
   counters = B(size_t(1) << 22);
-  roff = B(E * 4); rcnt = B(E * 4); rlist = B(size_t(MRp) * topk * 4); cidx = B(size_t(MRp) * topk * 4);
+  roff = B(E * 4); rcnt = B(E * 4); rlist = B(crow * 4); cidx = B(size_t(MRp) * topk * 4);
   wtile = B((E + size_t(MRp) * topk / 16 + 16) * 4); moe_ind = B(32);
   hcpart = B(size_t(MRp) * HC_NP * 18 * 4);
   head_slots = B(nhmax * 4);
@@ -829,6 +1201,12 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   if (has_dfly) {
     dx = B(size_t(MAXM) * H * 4); dh = B(size_t(MAXM) * H * 4); de = B(size_t(H) * 4);
     dfrag2 = B(size_t(MAXM) * 2 * H * 2);
+    if (df21) {
+      df_base = B(size_t(MAXM) * vocab * 4);
+      if (P.count("dl_hidden_gu")) dl_hidden = B(size_t(MAXM) * 2 * H * 4);
+      dconf = B(size_t(MAXM) * MAXM * 4);
+      if (hy4::cfg().dfly_pick) dl_parts = B(size_t(MAXM) * 256 * 8);
+    }
     dsel = B(size_t(MAXM) * DSELMAX * 4); dnsel = B(MAXM * 4);
     rope_draft = B(MAXM * 64 * 4); dids = B(MAXM * 4);
     dout = B(size_t(MAXM) * MAXM * 4); dprob = B(size_t(MAXM) * MAXM * 4); dpmax = B(size_t(MAXM) * MAXM * 4); dmarg = B(size_t(MAXM) * MAXM * 4);
@@ -855,7 +1233,8 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
   ((uint32_t*)nslots64.contents)[0] = 64;
   nslots0 = B(16);
   memset(nslots0.contents, 0, 16);
-  moestat = B(size_t(nL) * 4);
+  if (hy4::env_b("HY4_ROUTE_HIST",false)) P["h4_route_counts"] = C.pipe(hk,"h4_route_counts");
+  moestat = B(size_t(nL) * 4 * (P.count("h4_route_counts") ? E+1u : 1u));
   memset(moestat.contents, 0, size_t(nL) * 4);
   {  // slot 0: the buffers just allocated
     Slot s0;
@@ -870,7 +1249,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
         for (uint32_t li = 0; li < nL; li++)
           if (L[li].sparse) sparse_lr = lat_row(L[li]);
         if (!kv_pager_pool.init(n_sparse, pg_shift, pg_pool, pg_ovf, kv_pool_cap / 128, sparse_lr,
-                                (uint8_t*)pg_arena.contents, hy4::cfg().kv_pager_dir)) {
+                                (uint8_t*)pg_arena.contents, hy4::cfg().kv_pager_dir, hy4::cfg().kv_batch_io)) {
           mtl::die("kv_pager: failed to initialize the NVMe backing store");
         }
         s0.lat_tab.resize(n_sparse);
@@ -896,7 +1275,17 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     }
     slots_.push_back(s0);
   }
-  C.flush_shader_cache();
+  // Avoid a shader compilation stall between the first and second token.
+  if (df21) ensure_lane_pipes();
+  else C.flush_shader_cache();
+  const double wait_start = host_now();
+  if (waiting.valid()) {
+    ready_time = waiting.get();
+    [C.q addResidencySet:rs];
+  }
+  fprintf(stderr,"hy4: shard readers 0 stride 1 map %.1f ms residency %.1f ms, async %d wait %.1f ms\n",
+          (resident_start-mapped_start)*1000,(ready_time-resident_start)*1000,
+          int(overlap),(host_now()-wait_start)*1000);
   row_lane_b = B(MAXM * 4);
   row_pos_b = B(MAXM * 4);
   samp_rows_b = B(MAXM * 32);
@@ -943,7 +1332,7 @@ Model::Model(const std::string& pack, uint32_t capacity) : dir(pack), cap(capaci
     fprintf(stderr, "hy4: Metal 4 command encoding enabled (DANKATTN_MTL4=1, %zu tracked bufs)\n", C.made.size());
   }
   residency.start({rs, slot_rs, mtl4.own_rs}, hy4::cfg().residency_ms);
-  for (uint64_t v : {uint64_t(PREFIX_LAYOUT), uint64_t(kv_mode), uint64_t(window), uint64_t(RING), uint64_t(TOKR), uint64_t(nL)}) {
+  for (uint64_t v : {uint64_t(PREFIX_LAYOUT), uint64_t(kv_mode), uint64_t(window), uint64_t(swa_rows), uint64_t(tok_rows), uint64_t(nL)}) {
     fingerprint ^= v + 0x9E3779B97F4A7C15ull + (fingerprint << 6) + (fingerprint >> 2);
   }
   mapped_bytes = total;
@@ -958,15 +1347,39 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
                id<MTLBuffer> e0, uint32_t epiR, uint32_t ldx, bool rm, bool barrier, id<MTLBuffer> e1) {
   const bool grouped = sl != nil;
   const bool epi5 = !epi3 && e1 != nil;
-  if (M > MAXM) {
+  if (M > MAXM || rc.suffix_prefill) {
     // prefill: mmp (dense) / mmpg (grouped over row lists; CONTIG_X + CH=8 for per-head kb/vb)
     const bool contig_x = grouped && !rm && ldx == 1 && !epi3;
     std::string k = "w" + std::to_string(w.bits) + "g" + std::to_string(w.gs) +
                     (contig_x ? "grpmmp_cx" : (grouped ? "grpmmp" : "mmp")) +
                     (epi3 ? "_epi3" : (epi5 ? "_epi5" : ""));
-    const uint32_t CH = (grouped && !contig_x) ? gch_ : 8, rows = M;
+    const bool aligned = pf_w8_ && !grouped && !epi3 && !epi5 && w.bits == 8 && w.gs == 128 &&
+                         w.N % 64 == 0 && w.K % 128 == 0;
+    if (aligned) k += "_aligned";
+    const bool narrow = aligned && (pf_dense_ch_ == 2 || pf_dense_ch_ == 4);
+    uint32_t CH = (grouped && !contig_x) ? gch_ : narrow ? pf_dense_ch_ : 8u;
+    const uint32_t rows = M;
+    if (pf_kv_ && contig_x && w.bits==8) {
+      if (!epi5 && !strcmp(tag,"mm.kb") && w.gs==64 && w.N==512 && w.K==192 && P.count("h4_pf_kb")) {
+        k="h4_pf_kb"; CH=pf_kv_&15;
+      } else if (epi5 && !strcmp(tag,"mm.vb") && w.gs==128 && w.N==256 && w.K==512 && P.count("h4_pf_vb")) {
+        k="h4_pf_vb"; CH=(pf_kv_>>4)&15;
+      }
+    }
     const uint32_t nf_tg = (grouped && !contig_x) ? grpmmp_nf_ : mmp_nf_;
     const uint32_t gx = (w.N / 32 + nf_tg - 1) / nf_tg;
+    // A 16x128 tile gathers four consecutive K fragments cooperatively.
+    // One group per N fragment so all four groups work on a short expert.
+    uint32_t threads = 32 * (nf_tg == 4 ? 4u : CH);
+    if (grouped && rm && nf_tg == 2 && LAT == 1536 && I == 1536 &&
+        (gch_ == 2 || gch_ == 4 || gch_ == 6 || gch_ == 8)) {
+      const auto pfg = env_u(epi3 ? "HY4_PFG_GU" : "HY4_PFG_DN", env_u("HY4_PFG", 0));
+      if ((pfg & 96) == 96) threads *= 2;
+    }
+    if (grouped && rm && M <= tiny_limit) {
+      k += "_tiny";
+      threads = 32 * tiny_nf;
+    }
     MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, 0, w.sgs, ldx, 1.0f, 0, epiR, epi5 ? epiR : H, epi5 ? 0u : HC};
     a.rm = (grouped && rm) ? 1u : 0u;
     if (grouped) {
@@ -1002,10 +1415,10 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     }
     if (a.rm) {
       [e dispatchThreadgroupsWithIndirectBuffer:moe_ind indirectBufferOffset:(ldx == 0 ? 0 : 12)
-                          threadsPerThreadgroup:MTLSizeMake(32 * CH, 1, 1)];
+                          threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     } else {
       [e dispatchThreadgroups:MTLSizeMake(gx, (rows + 16 * CH - 1) / (16 * CH), grouped ? nz : 1)
-         threadsPerThreadgroup:MTLSizeMake(32 * CH, 1, 1)];
+         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     }
     return;
   }
@@ -1060,7 +1473,74 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
   }
   std::string k = "w" + std::to_string(w.bits) + "g" + std::to_string(w.gs) + (grouped ? "grp" : "") +
                   (epi3 ? (grouped && ldx == 3 ? "_epi3_nc" : "_epi3") : (epi5 ? "_epi5" : ""));
-  id<MTLComputePipelineState> p = pipe(k);
+  const bool live_gu = expert_gu_ && grouped && rm && epi3 && ldx == 1 && X == lat_frag &&
+                       M <= 16 && w.bits == 4 && w.gs == 64 && w.K == 1536 && w.N == 3072 &&
+                       w.sgs == 4 && w.ksplit == 1 && (!strcmp(tag, "mm.moe_gu") || !strcmp(tag, "probe.gu"));
+  const bool live_dn = expert_dn_ && grouped && rm && !epi3 && !epi5 && ldx == 1 && X == act &&
+                       M <= 16 && (w.bits == 4 || w.bits == 6) && w.gs == 128 && w.K == 1536 && w.N == 1536 &&
+                       w.sgs == 1 && w.ksplit == 2 && (!strcmp(tag, "mm.moe_dn") || !strcmp(tag, "probe.dn"));
+  if (live_dn) k = "w" + std::to_string(w.bits) + "g128h4_dn_" + (M <= 8 ? "8" : "16");
+  const uint32_t dd = cfg().dfly_dense;
+  const bool draft_attention = df21 && (dd & 1u) && tag[0]=='d' && tag[1]=='l' && tag[2]=='_';
+  auto shape = [&](const char* target, const char* draft) {
+    return !strcmp(tag,target) || (draft_attention && !strcmp(tag,draft));
+  };
+  const char* small = nullptr;
+  if (!grouped && !epi3 && !epi5 && w.bits == 8 && w.gs == 128 && M <= 16) {
+    if (dense_gate_ && w.K == 3072 && w.ksplit == 1 && shape("mm.gate","dl_gate")) {
+      if (w.sgs == 2) small = "h4_gate2_";
+      if (w.sgs == 4) small = "h4_gate4_";
+    } else if (dense_out_ && w.sgs == 1 && w.ksplit == 8 && shape("mm.o","dl_o")) {
+      if (w.K == 8192) small = "h4_out8_";
+      if (w.K == 16384) small = "h4_out16_";
+    }
+  }
+  const bool prepare = e0 == qn_frag && !epi3 && !epi5 && shape("mm.qb","dl_qb");
+  bool local = false;
+  if (dense_more_ && w.bits == 8 && !epi3 && M <= 16) {
+    if (!grouped && !epi5 && w.gs == 128) {
+      if (prepare) {
+        small = w.sgs == 2 ? "h4_prepare2_" : "h4_prepare4_";
+      } else if ((dense_more_ & 1) && w.K == 1024 && w.ksplit == 1 && shape("mm.qb","dl_qb")) {
+        if (w.sgs == 2) small = "h4_query2_";
+        if (w.sgs == 4) small = "h4_query4_";
+      } else if (w.sgs == 1 && w.ksplit > 1) {
+        const char* key = nullptr;
+        if (w.K == 3072) {
+          if ((dense_more_ & 2) && w.ksplit == 8 && shape("mm.attn_in","dl_attn_in")) key = "h4_dense8_";
+          if ((dense_more_ & 4) && w.ksplit == 6 && !strcmp(tag,"mm.moe_in")) key = "h4_dense6_";
+          if ((dense_more_ & 8) && w.ksplit == 8 && !strcmp(tag,"mm.moe_out")) key = "h4_dense8_";
+        } else if ((dense_more_ & 16) && w.ksplit == 8 && shape("mm.o","dl_o")) {
+          if (w.K == 8192) key = "h4_o8_";
+          if (w.K == 16384) key = "h4_o16_";
+        }
+        if (key) { small = key; local = dense_more_ & 32; }
+      }
+    } else if (grouped && !rm && w.ksplit == 1) {
+      if ((dense_more_ & 64) && !epi5 && w.gs == 64 && w.K == 192 && shape("mm.kb","dl_kb")) {
+        if (w.sgs == 1) small = "h4_kv1_";
+        if (w.sgs == 3) small = "h4_kv3_";
+      } else if ((dense_more_ & 128) && epi5 && w.gs == 128 && w.K == 512 && shape("mm.vb","dl_vb")) {
+        if (w.sgs == 2) small = "h4_kv2_";
+        if (w.sgs == 4) small = "h4_kv4_";
+      }
+    }
+  }
+  if (dd && w.bits==8 && w.gs==128 && !epi5 && M<=16) {
+    if (!grouped && w.K==3072 && w.N==18432 && w.sgs==2 && w.ksplit==1 && epi3 &&
+        (dd & 2u) && (!strcmp(tag,"dl_mlp_gu") || !strcmp(tag,"mm.mlp_gu"))) small="h4_ff_gu_";
+    if (!grouped && w.K==9216 && w.N==3072 && w.sgs==6 && w.ksplit==2 && !epi3 &&
+        (dd & 4u) && (!strcmp(tag,"dl_mlp_dn") || !strcmp(tag,"mm.mlp_dn"))) small="h4_ff_dn_";
+    if (w.sgs==1 && w.ksplit==1 && !epi3) {
+      if (!grouped && w.K==3072 && (dd & 8u) &&
+          (!strcmp(tag,"dl_base") || !strcmp(tag,"mm.lm_head"))) small="h4_ff_base_";
+      if (grouped && w.K==128 && (dd & 16u) && df21 && !strcmp(tag,"dl_head")) small="h4_ff_lc_";
+    }
+  }
+  if (small) k = std::string(small) + (M <= 8 ? "8" : "16");
+  const bool lc = dl_hidden && Y == dl_hidden;
+  if (lc) k = grouped ? "dl_token_gu" : "dl_hidden_gu";
+  id<MTLComputePipelineState> p = live_gu ? pipe(M <= 8 ? "h4_gu_8" : "h4_gu_16") : pipe(k);
   const uint32_t RB = grouped ? 1 : (M + 15) / 16;
   const uint32_t NZ = grouped ? nz : RB;
   MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, w.ksplit * M * w.N, ystride, w.sgs, 0, 1.0f,
@@ -1071,14 +1551,21 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     a.wstride = uint32_t(size_t(w.N) * w.K * w.bits / 8 / wunit);
     a.sstride = uint32_t(size_t(w.N) * (w.K / w.gs));
   }
+  if (lc) a.ldx = ldx;
+  id<MTLBuffer> extra = mmpart;
+  if (prepare) {
+    e1 = draft_attention ? rope_draft : epiR == 64 ? rope_swa : rope_dsa;
+    extra = qr;
+  }
+  id<MTLBuffer> row_mask = a.rm ? (ns == nslots_solo ? rmask_solo : rmask) : counters;
   if (size_t(NZ) * w.ksplit * (grouped ? M : RB * 16) * w.N * 4 > mmpart.length) mtl::die("mm: partials buffer too small");
   id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
   [e setComputePipelineState:p];
   if (rc.mtl4_e) {
     id<MTLBuffer> bufs[16] = {
         w.w, w.s, X, mmpart, Y, nil, (grouped ? sl : slots), (grouped ? ns : nslots),
-        counters, (e0 ? e0 : mmpart), (e1 ? e1 : mmpart), mmpart, mmpart,
-        counters, counters, (a.rm ? rmask : counters)};
+        counters, (e0 ? e0 : mmpart), (e1 ? e1 : mmpart), extra, mmpart,
+        counters, counters, row_mask};
     NSUInteger offs[16] = {w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     mtl4.bind_baked(bufs, offs, 16u, 5u, &a, sizeof a);
   } else {
@@ -1093,11 +1580,16 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     [e setBuffer:counters offset:0 atIndex:8];
     [e setBuffer:(e0 ? e0 : mmpart) offset:0 atIndex:9];
     [e setBuffer:(e1 ? e1 : mmpart) offset:0 atIndex:10];
-    [e setBuffer:mmpart offset:0 atIndex:11];
+    [e setBuffer:extra offset:0 atIndex:11];
     [e setBuffer:mmpart offset:0 atIndex:12];
     [e setBuffer:counters offset:0 atIndex:13];
     [e setBuffer:counters offset:0 atIndex:14];
-    [e setBuffer:(a.rm ? rmask : counters) offset:0 atIndex:15];
+    [e setBuffer:row_mask offset:0 atIndex:15];
+  }
+  if (lc) {
+    [e setThreadgroupMemoryLength:size_t(3) * M * 32 * sizeof(float) atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(w.N / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(96, 1, 1)];
+    return;
   }
   uint32_t nft = 1;
   // HY4_GRP_TGSG: minimum simdgroups per threadgroup for grouped (MoE) decode matmuls (default 4); grouping only
@@ -1118,10 +1610,21 @@ void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBu
     return v;
   }();
   if (grouped) for (auto& r : tgsg_bg) if (r[0] == w.bits && r[1] == w.gs) tgsg = r[2];
-  while (w.sgs * nft < tgsg && (w.N / 32) % (nft * 2) == 0) nft *= 2;
-  const size_t red_rows = (M <= 8u) ? 8u : 16u;
-  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(w.sgs) * nft * 32 * red_rows * 4 : 16) atIndex:0];
-  [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ) threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
+  const uint32_t sgs = local ? w.ksplit : live_dn ? 2u : w.sgs;
+  while (sgs * nft < tgsg && (w.N / 32) % (nft * 2) == 0) nft *= 2;
+  if (small) {
+    const auto split = local ? 1u : w.ksplit;
+    if (split > 1) nft = 1;
+    [e setThreadgroupMemoryLength:(size_t(sgs) * nft * 32 * M * 4) atIndex:0];
+    const auto grid = split > 1 ? MTLSizeMake(split, w.N / 32 / nft, 1)
+                                : MTLSizeMake(w.N / 32 / nft, 1, NZ);
+    [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(32 * sgs * nft, 1, 1)];
+    return;
+  }
+  const size_t red_rows = (live_gu || live_dn) ? M : (M <= 8u ? 8u : 16u);
+  [e setThreadgroupMemoryLength:(sgs > 1 ? size_t(sgs) * nft * 32 * red_rows * 4 : 16) atIndex:0];
+  [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, live_dn ? 1 : w.ksplit, NZ)
+     threadsPerThreadgroup:MTLSizeMake(32 * sgs * nft, 1, 1)];
 }
 
 static void rope_rows(const double* inv, const std::vector<uint32_t>& pos, float* out) {
@@ -1200,41 +1703,6 @@ struct IoPool {
   }
 };
 
-static inline size_t eng_cache_bucket(uint64_t row, size_t mask) {
-  uint64_t h = row * 0x9e3779b97f4a7c15ull;
-  h ^= h >> 32;
-  return size_t(h) & mask;
-}
-
-bool Model::eng_cache_get(uint64_t row, uint8_t* dst) const {
-  if (!eng_cache_mask) return false;
-  const uint8_t* slot = eng_cache_buf.get() + eng_cache_bucket(row, eng_cache_mask) * eng_cache_stride;
-  auto* seq = reinterpret_cast<const std::atomic<uint32_t>*>(slot);
-  const uint32_t s1 = seq->load(std::memory_order_acquire);
-  if ((s1 & 1u) || s1 == 0) return false;
-  uint32_t tag;
-  memcpy(&tag, slot + 4, 4);
-  if (tag != uint32_t(row)) return false;
-  memcpy(dst, slot + 8, eng_row_bytes);
-  std::atomic_thread_fence(std::memory_order_acquire);
-  return seq->load(std::memory_order_relaxed) == s1;
-}
-
-void Model::eng_cache_put(uint64_t row, const uint8_t* src) {
-  if (!eng_cache_mask) return;
-  uint8_t* slot = eng_cache_buf.get() + eng_cache_bucket(row, eng_cache_mask) * eng_cache_stride;
-  auto* seq = reinterpret_cast<std::atomic<uint32_t>*>(slot);
-  uint32_t s = seq->load(std::memory_order_relaxed);
-  if (s & 1u) return;
-  if (!seq->compare_exchange_strong(s, s + 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
-  const uint32_t tag = uint32_t(row);
-  memcpy(slot + 4, &tag, 4);
-  memcpy(slot + 8, src, eng_row_bytes);
-  uint32_t next = s + 2;
-  if (next == 0) next = 2;  // reserve 0 for empty slot
-  seq->store(next, std::memory_order_release);
-}
-
 void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint8_t* dst, uint32_t dst_r0, bool allow_warm,
                              const uint32_t* dst_rows) {
   // rows[] is [engram layer][row][16], the upload buffer's order. The table sits on SSD and every row is
@@ -1257,15 +1725,15 @@ void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint
   misses.reserve(rows.size());
   for (size_t i = 0; i < rows.size(); i++) {
     uint8_t* d = at(i);
-    if (eng_cache_get(rows[i], d)) continue;
+    if (eng_cache.get(rows[i], d)) continue;
     if (wp && warm(pg(i, 0)) && warm(pg(i, 1))) {
       memcpy(d, eng_tab + rows[i] * rb, rb);
-      eng_cache_put(rows[i], d);
+      eng_cache.put(rows[i], d);
     } else {
       misses.push_back({rows[i], uint32_t(i)});
     }
   }
-  const int rfd = (!allow_warm && eng_fd_pf >= 0) ? eng_fd_pf : eng_fd;
+  const int rfd = ((!allow_warm || (cfg().eng_io & 1)) && eng_fd_pf >= 0) ? eng_fd_pf : eng_fd;
   if (eng_warm && allow_warm && !misses.empty()) {
     for (const auto& m : misses) {
       eng_seen[pg(m.i, 0)].store(cur, std::memory_order_relaxed);
@@ -1291,11 +1759,11 @@ void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint
       const auto& gr = groups[g];
       uint8_t* d0 = at(misses[gr.start].i);
       if (pread(rfd, d0, rb, off_t(eng_off + gr.row * rb)) != ssize_t(rb)) memcpy(d0, eng_tab + gr.row * rb, rb);
-      eng_cache_put(gr.row, d0);
+      eng_cache.put(gr.row, d0);
       for (uint32_t k = 1; k < gr.count; k++) memcpy(at(misses[gr.start + k].i), d0, rb);
     };
     if (ng <= 1) { for (size_t g = 0; g < ng; g++) do_group(g); return; }
-    if (ng <= 2048) {
+    if (ng <= 2048 || (cfg().eng_io & 2)) {
       static IoPool& pool = *new IoPool(cfg().io_pool);
       static std::mutex pool_mu;
       std::lock_guard<std::mutex> g(pool_mu);
@@ -1317,7 +1785,7 @@ void Model::engram_read_rows(const std::vector<uint64_t>& rows, uint32_t M, uint
     const size_t i = misses[j].i;
     uint8_t* d = at(i);
     if (pread(rfd, d, rb, off_t(eng_off + rows[i] * rb)) != ssize_t(rb)) memcpy(d, eng_tab + rows[i] * rb, rb);
-    eng_cache_put(rows[i], d);
+    eng_cache.put(rows[i], d);
   };
   if (n <= 1) { for (size_t i = 0; i < n; i++) one(i); return; }
   if (n <= 2048) {
@@ -1421,7 +1889,10 @@ void Model::engram_rows(uint32_t M, const uint32_t* toks) {
   if (!n_eng) return;
   const size_t p0 = history.size() - M;
   if (pf_job.valid()) {
-    pf_job.wait();
+    // wait() leaves a future valid indefinitely, disabling every later
+    // anchor prefetch on a worker that has seen a multi-chunk prompt.
+    if (cfg().eng_consume) pf_job.get();
+    else pf_job.wait();
     if (pf_p0 == p0 && pf_toks.size() == M && std::equal(pf_toks.begin(), pf_toks.end(), toks)) {
       eng_ring_idx = (eng_ring_idx + 1u) % 3u;
       eng_rows_b = eng_rows_ring[eng_ring_idx];
@@ -1469,11 +1940,7 @@ void Model::engram_rows(uint32_t M, const uint32_t* toks) {
   engram_fetch(history, p0 + r0, nM, (uint8_t*)eng_rows_b.contents, (uint32_t*)eng_live.contents, 0, n_eng, r0);
 }
 
-void Model::truncate(uint32_t n) {
-  if (mtl4.enabled) mtl4.wait_pending();
-  if (n >= pos) return;
-  if (!can_truncate(n)) mtl::die("truncate: past the sliding rings (needs a checkpoint or a re-prefill)");
-  pos = n;
+void Model::trim_history(uint32_t n) {
   history.resize(n);
   if (pos3d.size() > n) pos3d.resize(n);
   if (pos3d.empty()) mrope_delta = 0;
@@ -1481,16 +1948,88 @@ void Model::truncate(uint32_t n) {
     const Pos3D& b = pos3d.back();
     mrope_delta = int32_t(std::max({b.t, b.h, b.w}) + 1u) - int32_t(n);
   }
+}
+
+void Model::truncate(uint32_t n) {
+  if (mtl4.enabled) mtl4.wait_pending();
+  if (n >= pos) return;
+  if (!can_truncate(n)) mtl::die("truncate: past the sliding rings (needs a checkpoint or a re-prefill)");
+  pos = n;
+  trim_history(n);
   drop_ckpts_above(n);
-  if (paged_kv && cur_slot >= 0 && cur_slot < int(slots_.size())) {
-    const uint32_t keep_blks = (n + 127u) / 128u;
-    auto& blks = slots_[cur_slot].kv_blocks;
+  trim_kv_blocks(n);
+}
+
+// A partial block must become private before either lane resumes. The
+// caller drained both lanes. Only share full blocks across GPU steps.
+void Model::share_kv_prefix(const Slot& donor, uint32_t n) {
+  auto& dst = slots_[cur_slot];
+  const size_t count = (n + 127u) / 128u;
+  if (!paged_kv || &dst == &donor || !dst.kv_blocks.empty() || n > donor.pos ||
+      n > dst.cap || donor.kv_blocks.size() < count)
+    mtl::die("invalid paged text fork");
+  {
     std::lock_guard<std::mutex> g(kv_pool_mu);
-    while (blks.size() > keep_blks) {
-      kv_pool.release_block(blks.back());
-      blks.pop_back();
-    }
+    dst.bindings.clear();
+    dst.kv_blocks.assign(donor.kv_blocks.begin(), donor.kv_blocks.begin() + count);
+    for (uint32_t blk : dst.kv_blocks) kv_pool.pin_block(blk);
+    std::copy(dst.kv_blocks.begin(), dst.kv_blocks.end(), (uint32_t*)dst.kv_tab.contents);
   }
+  if (n % 128) trim_kv_blocks(n);
+}
+
+void Model::trim_kv_blocks(uint32_t n) {
+  if (!paged_kv || cur_slot < 0 || cur_slot >= int(slots_.size())) return;
+  auto& sl = slots_[cur_slot];
+  auto& blocks = sl.kv_blocks;
+  const uint32_t keep = (n + 127u) / 128u;
+  std::lock_guard<std::mutex> g(kv_pool_mu);
+  if (blocks.size() > keep) sl.bindings.clear();
+  while (blocks.size() > keep) {
+    kv_pool.release_block(blocks.back());
+    blocks.pop_back();
+  }
+  // A rewind into the middle of a shared block must not overwrite the
+  // sibling's sparse latents or index keys. Clone just the visible rows.
+  if (!(n % 128) || blocks.empty() || !kv_pool.shared(blocks.back())) return;
+  const uint32_t src = blocks.back(), dst = kv_pool.alloc_block();
+  if (dst == dankattn::KvRadixPool::INVALID_BLOCK) mtl::die("no free block for paged rewind");
+  if (bk_slab) ensure_index_slab(dst);
+  if (kv_pager) kv_pager_pool.invalidate_block(dst);
+  std::vector<uint8_t> bytes;
+  for (size_t i=0; i<L.size(); ++i) {
+    const Layer& l = L[i];
+    if (!l.sparse) continue;
+    const size_t size = 128 * lat_row(l);
+    if (kv_pager) {
+      const size_t used = (n % 128) * lat_row(l);
+      bytes.resize(used);
+      if (!kv_pager_pool.read_block_bytes(sparse_idx[i], src, bytes.data(), used))
+        mtl::die("failed to read paged block on rewind");
+      if (cfg().slot_cache & 4) {
+        // Pin the destination as an ordinary write. The whole model is
+        // idle here. Avoid a write followed by a read of the copied tail.
+        uint32_t colds[16], gp[16];
+        const uint32_t count = ((n % 128) + (1u << pg_shift) - 1) >> pg_shift;
+        for (uint32_t q=0; q<count; ++q) colds[q] = kv_pager_pool.cold_page(dst,q);
+        if (!kv_pager_pool.ensure(sparse_idx[i], colds, count, true, false, gp,
+                                  [&](auto& ops) { return pager_run_io(ops); }))
+          mtl::die("failed to allocate paged block on rewind");
+      }
+      if (!kv_pager_pool.write_block_bytes(sparse_idx[i], dst, bytes.data(), used))
+        mtl::die("failed to write paged block on rewind");
+    } else {
+      auto* lat = (uint8_t*)l.lat.contents;
+      memcpy(lat + size_t(dst)*size, lat + size_t(src)*size, (n % 128) * lat_row(l));
+    }
+    const size_t keys = ((n % 128 + 3) / 4) * 128u * 2u;
+    memcpy(index_keys(l.bk, i, dst), index_keys(l.bk, i, src), keys);
+  }
+  if (kv_pager && (cfg().slot_cache & 4)) kv_pager_pool.unpin_all();
+  kv_pool.release_block(src);
+  sl.bindings.clear();
+  blocks.back() = dst;
+  ((uint32_t*)sl.kv_tab.contents)[keep - 1] = dst;
 }
 
 // ring rows of positions [p0, p0 + n) <-> a contiguous blob (two blits when the range wraps)
@@ -1506,7 +2045,7 @@ static void ring_copy(Enc bl, id<MTLBuffer> ring, uint32_t ringN, size_t row, id
   }
 }
 
-void Model::save_ckpt() {
+void Model::save_ckpt(bool synchronous) {
   if (mtl4.enabled) mtl4.wait_pending();
   if (!ckpts.empty() && ckpts.back().pos == pos) return;
   const uint32_t nw = std::min(pos, window), nt = std::min(pos, 4u);
@@ -1536,10 +2075,11 @@ void Model::save_ckpt() {
     mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/false, /*prof=*/false);
     size_t off = 0;
     for (auto& l : L) {
-      if (l.sparse) { ring_copy(mtl4.cur_enc, l.tokring, TOKR, 512, c.b, off, pos - nt, nt, true); off += size_t(4) * 512; }
-      else { ring_copy(mtl4.cur_enc, l.lat, RING, 1152, c.b, off, pos - nw, nw, true); off += size_t(window) * 1152; }
+      if (l.sparse) { ring_copy(mtl4.cur_enc, l.tokring, tok_rows, 512, c.b, off, pos - nt, nt, true); off += size_t(4) * 512; }
+      else { ring_copy(mtl4.cur_enc, l.lat, swa_rows, 1152, c.b, off, pos - nw, nw, true); off += size_t(window) * 1152; }
     }
-    mtl4.commit_async();
+    if (synchronous) mtl4.commit_and_wait();
+    else mtl4.commit_async();
     ckpts.push_back(c);
     return;
   }
@@ -1547,17 +2087,22 @@ void Model::save_ckpt() {
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   size_t off = 0;
   for (auto& l : L) {
-    if (l.sparse) { ring_copy(bl, l.tokring, TOKR, 512, c.b, off, pos - nt, nt, true); off += size_t(4) * 512; }
-    else { ring_copy(bl, l.lat, RING, 1152, c.b, off, pos - nw, nw, true); off += size_t(window) * 1152; }
+    if (l.sparse) { ring_copy(bl, l.tokring, tok_rows, 512, c.b, off, pos - nt, nt, true); off += size_t(4) * 512; }
+    else { ring_copy(bl, l.lat, swa_rows, 1152, c.b, off, pos - nw, nw, true); off += size_t(window) * 1152; }
   }
   [bl endEncoding];
   [cb commit];
+  if (synchronous) {
+    [cb waitUntilCompleted];
+    if (cb.error) mtl::die("save_ckpt: command buffer failed", cb.error);
+  }
   ckpts.push_back(c);
 }
 
-uint32_t Model::resume(const std::vector<uint32_t>& prompt) {
+uint32_t Model::resume(const std::vector<uint32_t>& prompt, uint32_t replay) {
   uint32_t common = 0;
-  const uint32_t lim = std::min<uint32_t>(uint32_t(history.size()), uint32_t(prompt.size()) - 1);
+  const uint32_t n = uint32_t(prompt.size());
+  const uint32_t lim = std::min<uint32_t>(uint32_t(history.size()), n - std::min(n, replay));
   while (common < lim && history[common] == prompt[common]) common++;
   if (can_truncate(common)) { truncate(common); return common; }
   drop_ckpts_above(common);
@@ -1566,7 +2111,8 @@ uint32_t Model::resume(const std::vector<uint32_t>& prompt) {
   restore_rings(c);
   pos = c.pos;
   ring_floor = c.pos;
-  history.resize(c.pos);
+  trim_history(c.pos);
+  trim_kv_blocks(c.pos);
   return c.pos;
 }
 
@@ -1588,8 +2134,8 @@ void Model::restore_rings(const Ckpt& c) {
     mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone, /*record_ts=*/false, /*prof=*/false);
     size_t off = 0;
     for (auto& l : L) {
-      if (l.sparse) { ring_copy(mtl4.cur_enc, l.tokring, TOKR, 512, c.b, off, c.pos - nt, nt, false); off += size_t(4) * 512; }
-      else { ring_copy(mtl4.cur_enc, l.lat, RING, 1152, c.b, off, c.pos - nw, nw, false); off += size_t(window) * 1152; }
+      if (l.sparse) { ring_copy(mtl4.cur_enc, l.tokring, tok_rows, 512, c.b, off, c.pos - nt, nt, false); off += size_t(4) * 512; }
+      else { ring_copy(mtl4.cur_enc, l.lat, swa_rows, 1152, c.b, off, c.pos - nw, nw, false); off += size_t(window) * 1152; }
     }
     mtl4.commit_and_wait();
     return;
@@ -1598,8 +2144,8 @@ void Model::restore_rings(const Ckpt& c) {
   id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
   size_t off = 0;
   for (auto& l : L) {
-    if (l.sparse) { ring_copy(bl, l.tokring, TOKR, 512, c.b, off, c.pos - nt, nt, false); off += size_t(4) * 512; }
-    else { ring_copy(bl, l.lat, RING, 1152, c.b, off, c.pos - nw, nw, false); off += size_t(window) * 1152; }
+    if (l.sparse) { ring_copy(bl, l.tokring, tok_rows, 512, c.b, off, c.pos - nt, nt, false); off += size_t(4) * 512; }
+    else { ring_copy(bl, l.lat, swa_rows, 1152, c.b, off, c.pos - nw, nw, false); off += size_t(window) * 1152; }
   }
   [bl endEncoding];
   [cb commit];
@@ -1667,7 +2213,7 @@ bool Model::save_prefix_snap(const PrefixSnap& snap, const std::string& path, do
   const uint32_t sp = snap.pos, rf = snap.ring_floor;
   if (sp == 0 || window != 512 || snap.history.size() < sp) return false;
   // ring rows valid at pos: back to where a live truncation could still reach, and not below ring_floor's
-  const uint32_t back = RING - MR;  // pos - (RING - window - MR) - window
+  const uint32_t back = std::min(swa_rows, RING - MR);  // pos - (RING - window - MR) - window
   const uint32_t lo_s = std::max<int64_t>(0, std::max<int64_t>(int64_t(sp) - back, rf ? int64_t(rf) - window : 0));
   const uint32_t lo_t = std::max<int64_t>(0, std::max<int64_t>(int64_t(sp) - back, rf ? int64_t(rf) - 4 : 0));
   PrefixHdr h;
@@ -1689,7 +2235,7 @@ bool Model::save_prefix_snap(const PrefixSnap& snap, const std::string& path, do
     if (l.sparse) {
       const size_t lr = lat_row(l);
       const size_t a = size_t(sp) * lr, b = size_t((sp + 3) / 4) * 256;
-      ok = ring_xfer(fd, snap.tokring[li], TOKR, 512, lo_t, h.nt, off, true);
+      ok = ring_xfer(fd, snap.tokring[li], tok_rows, 512, lo_t, h.nt, off, true);
       if (ok && paged_kv) {
         const uint32_t nblk = (sp + 127u) / 128u;
         const uint32_t ng = (sp + 3u) / 4u;
@@ -1704,12 +2250,12 @@ bool Model::save_prefix_snap(const PrefixSnap& snap, const std::string& path, do
           if (kv_pager) {
             ok = kv_pager_pool.read_block_bytes(uint32_t(sparse_idx[li]), phys, tmp_blk.data(), size_t(rows) * lr) &&
                  xfer(fd, tmp_blk.data(), size_t(rows) * lr, lat_off + off_t(size_t(bi) * 128u * lr), true) &&
-                 xfer(fd, (uint8_t*)snap.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                 xfer(fd, index_keys(snap.bk[li], li, phys), size_t(grps) * 256u,
                       bk_off + off_t(size_t(bi) * 32u * 256u), true);
           } else {
             ok = xfer(fd, (uint8_t*)snap.lat[li].contents + size_t(phys) * 128u * lr, size_t(rows) * lr,
                       lat_off + off_t(size_t(bi) * 128u * lr), true) &&
-                 xfer(fd, (uint8_t*)snap.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                 xfer(fd, index_keys(snap.bk[li], li, phys), size_t(grps) * 256u,
                       bk_off + off_t(size_t(bi) * 32u * 256u), true);
           }
         }
@@ -1719,7 +2265,7 @@ bool Model::save_prefix_snap(const PrefixSnap& snap, const std::string& path, do
       }
       off += off_t(size_t(h.nt) * 512 + a + b);
     } else {
-      ok = ring_xfer(fd, snap.lat[li], RING, 1152, lo_s, h.nw, off, true);
+      ok = ring_xfer(fd, snap.lat[li], swa_rows, 1152, lo_s, h.nw, off, true);
       off += off_t(size_t(h.nw) * 1152);
     }
   }
@@ -1760,7 +2306,7 @@ bool Model::load_prefix_into(int slot, const std::string& path, PrefixLoad& out)
   fcntl(fd, F_NOCACHE, 1);
   PrefixHdr h;
   if (!xfer(fd, &h, sizeof h, 0, false) || h.magic != PrefixHdr{}.magic || h.layout != PREFIX_LAYOUT || h.fp != fingerprint ||
-      h.nL != nL || h.pos == 0 || h.pos + 1 >= scap || h.nw > h.pos || h.nt > h.pos || h.nw > RING || h.nt > TOKR || window != 512) {
+      h.nL != nL || h.pos == 0 || h.pos + 1 >= scap || h.nw > h.pos || h.nt > h.pos || h.nw > swa_rows || h.nt > tok_rows || window != 512) {
     close(fd);
     return false;
   }
@@ -1779,7 +2325,7 @@ bool Model::load_prefix_into(int slot, const std::string& path, PrefixLoad& out)
     if (l.sparse) {
       const size_t lr = lat_row(l);
       const size_t a = size_t(h.pos) * lr, b = size_t((h.pos + 3) / 4) * 256;
-      ok = ring_xfer(fd, sl.tokring[li], TOKR, 512, h.pos - h.nt, h.nt, off, false);
+      ok = ring_xfer(fd, sl.tokring[li], tok_rows, 512, h.pos - h.nt, h.nt, off, false);
       if (ok && paged_kv) {
         const uint32_t nblk = (h.pos + 127u) / 128u;
         const uint32_t ng = (h.pos + 3u) / 4u;
@@ -1794,12 +2340,12 @@ bool Model::load_prefix_into(int slot, const std::string& path, PrefixLoad& out)
           if (kv_pager) {
             ok = xfer(fd, tmp_blk.data(), size_t(rows) * lr, lat_off + off_t(size_t(bi) * 128u * lr), false) &&
                  kv_pager_pool.write_block_bytes(uint32_t(sparse_idx[li]), phys, tmp_blk.data(), size_t(rows) * lr) &&
-                 xfer(fd, (uint8_t*)sl.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                 xfer(fd, index_keys(sl.bk[li], li, phys), size_t(grps) * 256u,
                       bk_off + off_t(size_t(bi) * 32u * 256u), false);
           } else {
             ok = xfer(fd, (uint8_t*)sl.lat[li].contents + size_t(phys) * 128u * lr, size_t(rows) * lr,
                       lat_off + off_t(size_t(bi) * 128u * lr), false) &&
-                 xfer(fd, (uint8_t*)sl.bk[li].contents + size_t(phys) * 32u * 256u, size_t(grps) * 256u,
+                 xfer(fd, index_keys(sl.bk[li], li, phys), size_t(grps) * 256u,
                       bk_off + off_t(size_t(bi) * 32u * 256u), false);
           }
         }
@@ -1809,7 +2355,7 @@ bool Model::load_prefix_into(int slot, const std::string& path, PrefixLoad& out)
       }
       off += off_t(size_t(h.nt) * 512 + a + b);
     } else {
-      ok = ring_xfer(fd, sl.lat[li], RING, 1152, h.pos - h.nw, h.nw, off, false);
+      ok = ring_xfer(fd, sl.lat[li], swa_rows, 1152, h.pos - h.nw, h.nw, off, false);
       off += off_t(size_t(h.nw) * 1152);
     }
   }
@@ -1825,7 +2371,7 @@ bool Model::load_prefix_into(int slot, const std::string& path, PrefixLoad& out)
 
 uint32_t Model::apply_prefix_load(int slot, PrefixLoad&& pl) {
   use_slot(slot);
-  if (pf_job.valid()) pf_job.wait();
+  if (pf_job.valid()) { if (cfg().eng_consume) pf_job.get(); else pf_job.wait(); }
   if (anchor_job.valid()) anchor_job.wait();
   if (anchor_lanes_job.valid()) anchor_lanes_job.wait();
   anchor_p0 = ~size_t(0);
@@ -1848,6 +2394,34 @@ uint32_t Model::load_prefix(const std::string& path, double* ms) {
   return apply_prefix_load(cur_slot, std::move(pl));
 }
 
+uint8_t* Model::index_keys(id<MTLBuffer> table, size_t li, uint32_t block) const {
+  const uint32_t blocks = bk_slab / 128u;
+  if (blocks) {
+    table = bk_chunks[li][block / blocks];
+    block %= blocks;
+  }
+  return (uint8_t*)table.contents + size_t(block) * 32u * 256u;
+}
+
+// Called with kv_pool_mu held before publishing the block. One slab is
+// 64 bytes per token per sparse layer, including every BF16 index key.
+void Model::ensure_index_slab(uint32_t block) {
+  const size_t slab = block / (bk_slab / 128u);
+  const size_t n = std::min<size_t>(bk_slab, kv_pool_cap - slab * bk_slab);
+  for (size_t li = 0; li < L.size(); ++li) {
+    if (!L[li].sparse) continue;
+    auto& b = bk_chunks[li][slab];
+    if (b) return;  // first sparse layer is present iff all are present
+    b = C.buf(n * 64u);
+    [slot_rs addAllocation:b];
+    ((uint64_t*)L[li].bk.contents)[slab] = b.gpuAddress;
+  }
+  [slot_rs commit];
+  [slot_rs requestResidency];
+  fprintf(stderr, "hy4: index keys slab %zu, %zu tokens, %.2f GB allocated\n",
+          slab, n, C.allocated / 1e9);
+}
+
 void Model::ensure_kv_blocks(int slot, uint32_t need_pos) {
   if (!paged_kv || slot < 0 || slot >= int(slots_.size())) return;
   Slot& s = slots_[slot];
@@ -1857,6 +2431,7 @@ void Model::ensure_kv_blocks(int slot, uint32_t need_pos) {
   while (s.kv_blocks.size() < need_blks) {
     const uint32_t blk = kv_pool.alloc_block();
     if (blk == dankattn::KvRadixPool::INVALID_BLOCK) mtl::die("paged_kv: physical KV block pool exhausted");
+    if (bk_slab) ensure_index_slab(blk);
     if (kv_pager) kv_pager_pool.invalidate_block(blk);
     tab[s.kv_blocks.size()] = blk;
     s.kv_blocks.push_back(blk);
@@ -1875,6 +2450,9 @@ id<MTLBuffer> Model::lat_tab_for(int slot, uint32_t li) const {
 Model::~Model() {
   if (!kv_pager || !kv_pager_pool.active()) return;
   const auto st = kv_pager_pool.stats();
+  if (st.staged) fprintf(stderr, "hy4: kv_pager staged: %llu pages in %.1f ms\n",
+                         (unsigned long long)st.staged, pg_ahead_ms);
+  if (pg_resident) fprintf(stderr, "hy4: kv_pager resident: %llu layer splits avoided\n", (unsigned long long)pg_resident);
   fprintf(stderr,
           "hy4: kv_pager stats: %llu resolves, host wait %.1f ms, resolve %.1f ms (%.3f ms each) | hits %llu misses %llu "
           "overflow %llu (peak %u pages) evictions %llu | read %llu pages in %llu ops (%.1f MB), wrote %llu pages (%.1f MB)\n",
@@ -1923,9 +2501,36 @@ void Model::pager_ensure_write(uint32_t li, bool lanes, uint32_t M, uint32_t p0)
   gp.resize(colds.size());
   if (!kv_pager_pool.ensure(si, colds.data(), colds.size(), true, false, gp.data(),
                             [&](auto& ops) { return pager_run_io(ops); }))
-    mtl::die("kv_pager: failed to prepare writable pages (backing I/O failed or hot pool exhausted)");
+    mtl::die("kv_pager: could not map write pages (insufficient pool capacity or backing I/O failure)");
   for (size_t i = 0; i < reqs.size(); i++)
     ((uint32_t*)slots_[reqs[i].first].lat_tab[si].contents)[reqs[i].second] = gp[i];
+}
+
+// Each sparse layer has a private hot pool, separate from overflow. After the
+// writes are pinned, a wholly resident prefix covers every possible choice of
+// the unchanged sparse indexer. A cold page in any lane keeps the usual split.
+bool Model::pager_resident(uint32_t li, bool lanes, uint32_t M, uint32_t p0) {
+  const auto si = uint32_t(sparse_idx[li]);
+  auto resident = [&](uint32_t sl, uint32_t end) {
+    if (sl >= slots_.size() || end > slots_[sl].cap) return false;
+    auto& slot = slots_[sl];
+    auto* table = (uint32_t*)slot.lat_tab[si].contents;
+    if (cfg().kv_binding && slot.bindings.empty()) slot.bindings.resize(slot.lat_tab.size());
+    auto* bound = cfg().kv_binding ? &slot.bindings[si] : nullptr;
+    return kv_pager_pool.map_resident_prefix(si, slot.kv_blocks, end, table, bound);
+  };
+  if (lanes) {
+    const auto* rl = (const uint32_t*)row_lane_b.contents;
+    const auto* rp = (const uint32_t*)row_pos_b.contents;
+    for (uint32_t i = 0; i < M;) {
+      const uint32_t sl = rl[i];
+      uint32_t end = 0;
+      do { end = std::max(end, rp[i++] + 1); } while (i < M && rl[i] == sl);
+      if (!resident(sl, end)) return false;
+    }
+  } else if (!resident(cur_slot, p0 + M)) return false;
+  ++pg_resident;
+  return true;
 }
 
 // Map a selection the host already holds (drafter: the source row's top-k from a finished step). Best effort
@@ -1964,7 +2569,7 @@ void Model::pager_ensure_sel(uint32_t li, int slot, const uint32_t* sel, uint32_
 // After a sparse layer's top-k: mark the pages it selected, then split the step so the GPU waits for the host
 // to page them in. The host keeps encoding; it resolves this layer at the next split (or before waiting for the
 // step), by when the GPU has normally reached the split already.
-void Model::pager_split(Rec& rc, uint32_t li, bool lanes, uint32_t M, id<MTLBuffer> sel_b, id<MTLBuffer> nsel_b) {
+void Model::pager_split(Rec& rc, uint32_t li, bool lanes, uint32_t M, uint32_t p0, id<MTLBuffer> sel_b, id<MTLBuffer> nsel_b) {
   struct { uint32_t M, selmax, shift, words, lanes, slot; } a{M, selmax, pg_shift, pg_words, lanes ? 1u : 0u,
                                                              uint32_t(std::max(cur_slot, 0))};
   id<MTLComputeCommandEncoder> e = rc.op("pg_mark");
@@ -1993,6 +2598,15 @@ void Model::pager_split(Rec& rc, uint32_t li, bool lanes, uint32_t M, id<MTLBuff
   pg_pend.lanes = lanes;
   pg_pend.sig = sig;
   pg_pend.ack = ack;
+  pg_pend.staged = !lanes && M >= 1024 && cfg().kv_ahead_mb && (p0 >> pg_shift) >= pg_pool;
+  if (pg_pend.staged) {
+    const double t = host_now();
+    if (!kv_pager_pool.stage_prefix(uint32_t(sparse_idx[li]), slots_[cur_slot].kv_blocks, p0,
+                                    size_t(cfg().kv_ahead_mb) << 20,
+                                    [&](auto& ops) { return pager_run_io(ops); }))
+      mtl::die("kv_pager: prefix read failed");
+    pg_ahead_ms += (host_now() - t) * 1e3;
+  }
 }
 
 void Model::pager_drain() {
@@ -2023,7 +2637,7 @@ void Model::pager_drain() {
 void Model::pager_resolve(const PgPending& p) {
   const uint32_t si = uint32_t(sparse_idx[p.li]);
   const uint32_t ppb = kv_pager_pool.pages_per_block();
-  kv_pager_pool.begin_resolve();
+  if (!p.staged) kv_pager_pool.begin_resolve();
   int lane_list[MAXM];
   uint32_t nl = 0;
   if (p.lanes) {
@@ -2088,6 +2702,7 @@ void Model::release_kv_blocks(int slot) {
   if (!paged_kv || slot < 0 || slot >= int(slots_.size())) return;
   std::lock_guard<std::mutex> g(kv_pool_mu);
   kv_pool.release_blocks(slots_[slot].kv_blocks);
+  slots_[slot].bindings.clear();
   slots_[slot].kv_blocks.clear();
 }
 
@@ -2098,8 +2713,8 @@ int Model::add_slot(uint32_t capacity) {
   s.cap = capacity;
   for (size_t li = 0; li < L.size(); li++) {
     auto& l = L[li];
-    id<MTLBuffer> la = (paged_kv && l.sparse) ? slots_[0].lat[li] : C.buf(size_t(l.sparse ? capacity : RING) * lat_row(l));
-    id<MTLBuffer> tr = l.sparse ? C.buf(size_t(TOKR) * 128 * 4) : nil;
+    id<MTLBuffer> la = (paged_kv && l.sparse) ? slots_[0].lat[li] : C.buf(size_t(l.sparse ? capacity : swa_rows) * lat_row(l));
+    id<MTLBuffer> tr = l.sparse ? C.buf(size_t(tok_rows) * 128 * 4) : nil;
     id<MTLBuffer> bk = (paged_kv && l.sparse) ? slots_[0].bk[li] : (l.sparse ? C.buf(size_t(capacity / 4) * 128 * 2) : nil);
     s.lat.push_back(la);
     s.tokring.push_back(tr);
@@ -2151,9 +2766,9 @@ int Model::add_slot(uint32_t capacity) {
   if (!lane_tab.empty()) rebuild_lane_tables();
   if (kv_pager && n_sparse > 0) {
     // the drafter maps every lane's selection without a GPU sync, so it needs this many pool pages per layer
-    const uint32_t sel_tok = hy4::cfg().dense_attn ? cap : SELMAX, wr = (MAXM >> pg_shift) + 2u;
+    const uint32_t wr = (MAXM >> pg_shift) + 2u;
     uint32_t need = 0;
-    for (const Slot& x : slots_) need += std::min(sel_tok, x.cap >> pg_shift) + wr;
+    for (const Slot& x : slots_) need += draft_selection_pages(x.cap) + wr;
     static bool warned = false;
     if (need > pg_pool && !warned) {
       warned = true;
@@ -2172,6 +2787,7 @@ void Model::save_dfly_src(int slot, uint32_t row) {
   for (size_t di = 0; di < D.size(); di++) {
     const Layer& t = L[D[di].tl];
     const uint32_t n = ((const uint32_t*)t.lnsel.contents)[row];
+    if (n > selmax) mtl::die("draft source selection exceeds slot capacity");
     ((uint32_t*)s.df_lnsel[di].contents)[0] = n;
     if (n) memcpy(s.df_lsel[di].contents, (const uint32_t*)t.lsel.contents + size_t(row) * selmax, size_t(n) * 4);
   }
@@ -2181,7 +2797,7 @@ void Model::save_dfly_src(int slot, uint32_t row) {
 void Model::use_slot(int i) {
   if (i == cur_slot) return;
   if (mtl4.enabled) mtl4.wait_pending();
-  if (pf_job.valid()) pf_job.wait();
+  if (pf_job.valid()) { if (cfg().eng_consume) pf_job.get(); else pf_job.wait(); }
   if (anchor_job.valid()) anchor_job.wait();
   anchor_p0 = ~size_t(0);
   pf_toks.clear();
@@ -2204,12 +2820,12 @@ uint32_t Model::common_with(int i, const std::vector<uint32_t>& prompt) const {
 
 struct HcArgs { uint32_t M, H, inject, mode; float eps, hc_eps, mag; uint32_t ynorm = 0; };
 struct RmsArgs { uint32_t M, D, ldi, off, ldo, want_f, want_frag; float eps; uint32_t fo = 0, fk = 0; };
-struct KvArgs { uint32_t M, Nin, p0, ring, sparse, ikoff, iwoff, kvoff; float eps; float iw_scale; uint32_t kv8; };
+struct KvArgs { uint32_t M, Nin, p0, ring, sparse, ikoff, iwoff, kvoff; float eps; float iw_scale; uint32_t kv8; uint32_t tok_mask = TOKR - 1; };
 struct QArgs { uint32_t M, nh, Nq, sparse, rs; };
-struct PoolArgs { uint32_t M, p0; float eps; };
+struct PoolArgs { uint32_t M, p0; float eps; uint32_t tok_mask; };
 struct ScoreArgs { uint32_t M, p0, dense_max, gmax, row0; };
 struct TopArgs { uint32_t M, p0, dense_max, gmax, ktop, selmax, row0; };
-struct AttnArgs { uint32_t M, nh, p0, sliding, window, ring, splits, selmax; float scale; uint32_t rs; uint32_t kv8; uint32_t direct = 0, rsf = 0; };
+struct AttnArgs { uint32_t M, nh, p0, sliding, window, ring, splits, selmax; float scale; uint32_t rs; uint32_t kv8; uint32_t direct = 0, rsf = 0, tshift = 3, qfrag = 0; };
 struct MergeArgs { uint32_t M, nh, splits, rs, kv_mode; };
 struct GateArgs { uint32_t M, nh, rs; };
 struct RouteArgs { uint32_t M, E, topk, Nin, lat, I; float scale; };
@@ -2219,6 +2835,33 @@ struct WhtArgs { uint32_t M, I; };
 struct EngRowArgs { uint32_t M; float eps; };
 struct EngMixArgs { uint32_t M, H; float eps; };
 struct ArgArgs { uint32_t M, N; };
+using BatchSample = dankattn::GpuSampler::Args;
+static BatchSample sample_args(uint32_t V, uint32_t p, uint64_t seed, float temp, float top_p, uint32_t top_k, float min_p) {
+  return BatchSample{V, 0, 0, 0, temp > 0 ? temp : 0.0f, (top_p > 0 && top_p <= 1) ? top_p : 1.0f, top_k,
+                     min_p > 0 ? min_p : 0.0f, uint32_t(seed), uint32_t(seed >> 32), p, UINT32_MAX};
+}
+static void sample_batch(Model& m, Rec& rc, const BatchSample* rows, uint32_t n) {
+  const uint32_t parts = std::min(256u, cfg().target_pick);
+  const bool full = parts && std::all_of(rows, rows+n, [](const BatchSample& a) {
+    return !a.use_mask && !a.want_lp && a.selected >= a.V && !a.top_k && a.top_p == 1 && !a.min_p &&
+           (a.temp == 0 || (a.temp >= 0.01f && std::isfinite(a.temp)));
+  });
+  auto e = rc.op(full ? "sample_parts" : "sample_rows");
+  [e setComputePipelineState:m.pipe(full ? "sample_parts" : "sample_rows")];
+  [e setBuffer:m.logits offset:0 atIndex:0];
+  [e setBuffer:(full ? m.target_parts : m.amax) offset:0 atIndex:1];
+  [e setBytes:rows length:sizeof(BatchSample) * n atIndex:2];
+  if (full) {
+    [e setBytes:&parts length:sizeof parts atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(parts,n,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    e = rc.op("sample_merge");
+    [e setComputePipelineState:m.pipe("sample_merge")];
+    [e setBuffer:m.target_parts offset:0 atIndex:0];
+    [e setBuffer:m.amax offset:0 atIndex:1];
+    [e setBytes:&parts length:sizeof parts atIndex:2];
+  }
+  [e dispatchThreadgroups:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(full ? 256 : 1024,1,1)];
+}
 struct SampArgs { uint32_t M, N, p0, s0, s1; float inv_t; float lmin; float top_p; uint32_t top_k; };
 struct ListArgs { uint32_t M, topk, E, tile_rows, gx_gu, gx_dn; };
 struct CombCArgs { uint32_t M, topk, lat; };
@@ -2233,7 +2876,7 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
   const Raw* yn = inject ? ynorm_pending : nullptr;
   ynorm_pending = nullptr;
   a.ynorm = yn ? 1u : 0u;
-  if (M > MAXM && H <= 4096) {
+  if ((M > MAXM || rc.suffix_prefill) && H <= 4096) {
     e = rc.op(tag);
     [e setComputePipelineState:pipe("h4_hc_1pass")];
     [e setBuffer:h offset:0 atIndex:0];
@@ -2250,7 +2893,9 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
   }
   const uint32_t np = HC_NP;
   e = rc.op(tag);
-  [e setComputePipelineState:pipe("h4_hc_part")];
+  const bool fused = H == 3072 && HC == 4 && np == 12 && cfg().hc_post && yn &&
+                     !mode && inject && P.count("h4_hc_post");
+  [e setComputePipelineState:pipe(fused ? "h4_hc_post" : "h4_hc_part")];
   [e setBuffer:h offset:0 atIndex:0];
   [e setBuffer:(yn ? Yo : y) offset:0 atIndex:1];
   [e setBuffer:postp offset:0 atIndex:2];
@@ -2271,7 +2916,7 @@ void Model::hc_read(Rec& rc, const Raw& fn, const Raw& base, const Raw& scale, c
   [e setBuffer:post offset:0 atIndex:7];
   [e setBytes:&a length:sizeof a atIndex:8];
   [e setBytes:&np length:4 atIndex:9];
-  [e dispatchThreadgroups:MTLSizeMake(np, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [e dispatchThreadgroups:MTLSizeMake(np, M, 1) threadsPerThreadgroup:MTLSizeMake(hc_pack_ ? 64 : 256, 1, 1)];
   }
 }
 
@@ -2281,22 +2926,46 @@ void Model::ensure_lane_pipes() {
   std::map<std::string, std::string> ldefs = {{"LANES", "1"}};
   if (paged_kv) ldefs["PAGED_KV"] = "1";
   if (kv_pager) ldefs["LAT_SHIFT"] = std::to_string(pg_shift);
+  if (bk_slab) ldefs["H4_BK_GROUPS"] = std::to_string(bk_slab / 4u) + "u";
+  if (hy4::cfg().index_flags) ldefs["H4_INDEX"] = std::to_string(hy4::cfg().index_flags);
+  if (hy4::cfg().write_reg) ldefs["H4_WRITE_REG"] = "1";
   for (const char* k : {"h4_attn_in", "h4_idx_pool", "h4_idx_score_mma"})
     P[std::string(k) + "_lanes"] = C.pipe(hk, k, ldefs);
-  P["h4_idx_topk_lanes"] = C.pipe(hk, "h4_idx_topk", {{"LANES", "1"}});
+  P["h4_idx_topk_lanes"] = C.pipe(hk, "h4_idx_topk", ldefs);
+  if (hy4::cfg().index_flags & 8192u) {
+    auto small = ldefs;
+    small["H4_INDEX"] = std::to_string(hy4::cfg().index_flags & ~8192u);
+    P["h4_idx_short_lanes"] = C.pipe(hk, "h4_idx_topk", small);
+  }
   {
     const bool loc_max = hy4::env_b("HY4_ATT_LOCAL_MAX", true);
     std::map<std::string, std::string> sdefs = {{"LANES", "1"}, {"ATT_SLIDING", "1"}, {"ATT_KV8", "0"}};
+    attn_tile_defs(sdefs, false);
     if (loc_max) sdefs["ATT_LOCAL_MAX"] = "1";
     P["h4_attn_mma_swa_lanes"] = C.pipe(hk, "h4_attn_mma", sdefs);
+    if (parallel_tiles(false)) {
+      sdefs["H4_SPLIT_TILES"] = "1";
+      P["h4_attn_mma_swa_lanes_tiles"] = C.pipe(hk, "h4_attn_mma", sdefs);
+    }
     std::map<std::string, std::string> ddefs = {{"LANES", "1"}, {"ATT_SLIDING", "0"}, {"ATT_KV8", std::to_string(kv_mode)}};
+    attn_tile_defs(ddefs, true);
     if (loc_max) ddefs["ATT_LOCAL_MAX"] = "1";
     if (paged_kv) ddefs["PAGED_KV"] = "1";
     if (kv_pager) ddefs["LAT_SHIFT"] = std::to_string(pg_shift);
     P["h4_attn_mma_dsa_lanes"] = C.pipe(hk, "h4_attn_mma", ddefs);
+    if (parallel_tiles(true)) {
+      ddefs["H4_SPLIT_TILES"] = "1";
+      P["h4_attn_mma_dsa_lanes_tiles"] = C.pipe(hk, "h4_attn_mma", ddefs);
+    }
   }
   P["h4_sample_lanes"] = C.pipe(hk, "h4_sample_lanes");
   if (has_dfly) {
+    if (df21)
+      for (const char* k : {"h4_draft_fuse012", "h4_lc_scale", "h4_lc_add"}) P[k] = C.pipe(hk, k);
+    if (df21 && (cfg().dfly_fuse & 2u))
+      P["h4_lc_stop"] = C.pipe(hk, "h4_lc_scale", {{"H4_CUT_HEAD", "1"}});
+    if (df21 && cfg().dfly_pick)
+      for (const char* k : {"h4_lc_parts", "h4_lc_winner"}) P[k] = C.pipe(hk, k);
     for (const char* k : {"h4_draft_eh_rms", "h4_draft_eh_add", "h4_dsel_lanes",
                           "h4_draft_corr", "h4_pick_p_lanes", "h4_dgate_lanes"})
       P[k] = C.pipe(hk, k);
@@ -2362,7 +3031,7 @@ void Model::engram_fetch_lanes(const std::vector<const std::vector<uint32_t>*>& 
 void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0, bool first, bool lanes, uint32_t max_pos, bool save_lsel) {
   const float feps = 1.1920929e-07f;
   id<MTLComputeCommandEncoder> e;
-  const bool pf = M > MAXM;                          // prefill chunk: mmp / mmpg, one key split
+  const bool pf = M > MAXM || rc.suffix_prefill;  // mmp / mmpg, one key split
   const uint32_t rsf = pf ? (M + 15) / 16 * 16 : 16;  // per-head frag rows
   const uint32_t rsy = pf ? M : 16;                  // per-head f32 output rows
   auto hc = [&](const Raw& fn, const Raw& base, const Raw& scale, const Raw& nw, id<MTLBuffer> postp, id<MTLBuffer> post,
@@ -2414,10 +3083,40 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, !ov_gate);
   }
   const uint32_t Nin = l.in.N, kvoff = l.in.rows.at("kva").first;
-  if (kv_pager && l.sparse) pager_ensure_write(li, lanes, M, p0);
+  // Before writing a chunk that could displace its own keys, stage just
+  // the preceding window. The temporary ring is shared by sequential
+  // prefill layers. No decode lane ever aliases this storage.
+  const bool staged = !l.sparse && !lanes && M + window > swa_rows;
+  const uint32_t ring = l.sparse ? 0u : (staged ? RING : swa_rows);
+  id<MTLBuffer> lat = staged ? swa_stage : l.lat;
+  // Only the preceding three token keys can be needed by the next
+  // complete indexer group. The two ring kinds use disjoint layers.
+  const bool token_stage = l.sparse && !lanes && M + 3 > tok_rows;
+  const uint32_t tm = (token_stage ? TOKR : tok_rows) - 1u;
+  id<MTLBuffer> keys_ring = token_stage ? swa_stage : l.tokring;
+  auto transfer_swa = [&](uint32_t last, uint32_t count, bool restore) {
+    if (!count) return;
+    const uint32_t capacity = l.sparse ? tok_rows : swa_rows;
+    id<MTLBuffer> store = l.sparse ? l.tokring : l.lat;
+    struct { uint32_t first, from, to, width; } a{
+        last - count, restore ? RING : capacity, restore ? capacity : RING, l.sparse ? 32u : 72u};
+    auto cp = rc.op(restore ? "swa_save" : "swa_stage");
+    [cp setComputePipelineState:pipe("h4_swa_stage")];
+    [cp setBuffer:(restore ? swa_stage : store) offset:0 atIndex:0];
+    [cp setBuffer:(restore ? store : swa_stage) offset:0 atIndex:1];
+    [cp setBytes:&a length:sizeof a atIndex:2];
+    [cp dispatchThreadgroups:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+  };
+  if (staged) transfer_swa(p0, std::min(p0,window), false);
+  if (token_stage) transfer_swa(p0, std::min(p0,3u), false);
+  bool needs_resolve = kv_pager && l.sparse;
+  if (needs_resolve) {
+    pager_ensure_write(li, lanes, M, p0);
+    if (cfg().kv_resident && pager_resident(li, lanes, M, p0)) needs_resolve = false;
+  }
   {
-    KvArgs a{M, Nin, p0, l.sparse ? 0u : RING, l.sparse ? 1u : 0u, l.sparse ? l.in.rows.at("idxk").first : 0,
-             l.sparse ? l.in.rows.at("idxw").first : 0, kvoff, eps, 1.0f / sqrtf(16.0f * 128.0f), l.kv_mode};
+    KvArgs a{M, Nin, p0, ring, l.sparse ? 1u : 0u, l.sparse ? l.in.rows.at("idxk").first : 0,
+             l.sparse ? l.in.rows.at("idxw").first : 0, kvoff, eps, 1.0f / sqrtf(16.0f * 128.0f), l.kv_mode, tm};
     e = rc.op("attn_in");
     [e setComputePipelineState:pipe(lanes ? "h4_attn_in_lanes" : "h4_attn_in")];
     [e setBuffer:Yin offset:0 atIndex:0];
@@ -2425,8 +3124,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     if (l.sparse) setb(e, l.idx_k_norm, 3); else setb(e, l.qa_norm, 3);
     [e setBuffer:(l.sparse ? rope_dsa : rope_swa) offset:0 atIndex:4];
     [e setBuffer:qa_frag offset:0 atIndex:5];
-    [e setBuffer:l.lat offset:0 atIndex:6];
-    [e setBuffer:(l.sparse ? l.tokring : iw) offset:0 atIndex:7];
+    [e setBuffer:lat offset:0 atIndex:6];
+    [e setBuffer:(l.sparse ? keys_ring : iw) offset:0 atIndex:7];
     [e setBuffer:iw offset:0 atIndex:8];
     [e setBytes:&a length:sizeof a atIndex:9];
     if (lanes) {
@@ -2438,13 +3137,33 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     }
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
-  mm(rc, "mm.qb", l.qb, qa_frag, Yq, M);
+  // The 64-head sliding and 32-head sparse projections are aligned
+  // to the 32-column tiles, including the sparse indexer's 16 heads.
+  const bool prepare = !pf && (dense_more_ & 512u) && !(M == 1 && cfg().mm1) &&
+                       l.qb.K == 1024 && l.qb.bits == 8 && l.qb.gs == 128 &&
+                       l.qb.ksplit == 1 && (l.qb.sgs == 2 || l.qb.sgs == 4) &&
+                       (l.sparse ? (l.nh == 32 && l.qb.N == 10240) : (l.nh == 64 && l.qb.N == 16384));
+  if (prepare) mm(rc, "mm.qb", l.qb, qa_frag, iq, M, nil, nil, 0, 0, 0, false, qn_frag, l.nh);
+  else mm(rc, "mm.qb", l.qb, qa_frag, Yq, M);
+  // Many query/head tiles share each key during prefill. Lift its
+  // int8 * FP16 -> BF16 conversion out of the attention loop when
+  // all causal pages are resident and can be translated safely.
+  const bool expanded = l.sparse && pf && !lanes && !needs_resolve && expanded_lat &&
+                        p0 + M <= latent_limit && p0 + M <= M * 64u;
+  if (expanded) {
+    e = rc.op("lat_expand", false);
+    [e setComputePipelineState:pipe("h4_lat_expand")];
+    [e setBuffer:lat offset:0 atIndex:0];
+    [e setBuffer:expanded_lat offset:0 atIndex:1];
+    [e setBuffer:lat_tab_for(cur_slot, li) offset:0 atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(p0 + M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+  }
   if (l.sparse) {
     // idx_pool depends only on tokring (from attn_in), so it overlaps with mm.qb
-    PoolArgs pa{M, p0, eps};
+    PoolArgs pa{M, p0, eps, tm};
     e = rc.op("idx_pool", false);
     [e setComputePipelineState:pipe(lanes ? "h4_idx_pool_lanes" : "h4_idx_pool")];
-    [e setBuffer:l.tokring offset:0 atIndex:0];
+    [e setBuffer:keys_ring offset:0 atIndex:0];
     setb(e, l.idx_kvp, 1); setb(e, l.idx_kgp, 2); setb(e, l.idx_ape, 3); setb(e, l.idx_key_norm, 4);
     [e setBuffer:rope_pool offset:0 atIndex:5];
     [e setBuffer:l.bk offset:0 atIndex:6];
@@ -2458,7 +3177,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     }
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   }
-  {
+  if (token_stage) transfer_swa(p0 + M, std::min(M,tok_rows), true);
+  if (!prepare) {
     QArgs a{M, l.nh, l.qb.N, l.sparse ? 1u : 0u, rsf};
     e = rc.op("q_prep");
     [e setComputePipelineState:pipe("h4_q_prep")];
@@ -2481,10 +3201,19 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       const uint32_t mb = std::min(SB, M - r0);
       const uint32_t top_pos = lanes ? max_pos : (p0 + r0 + mb - 1);
       const bool scored = top_pos >= dense_max;
+      // A row of temporary keys only needs to cover the visible prefix.
+      const uint32_t stride = (cfg().index_flags & 64u) ?
+          std::min(gmax, ((top_pos / 4 + 31u) & ~31u)) : gmax;
       if (scored) {
-        ScoreArgs sa{M, p0, dense_max, gmax, r0};
+        // At short prefixes the extra accumulators cost more than reading
+        // the same key twice. Use the normal one-row grid there. At 32K+
+        // use the measured prefill grid, still one query at a time in decode.
+        const bool pack_rows = pf && !lanes && mb >= 16 && top_pos + 1 >= 32768u;
+        const auto opt = pack_rows ? cfg().index_flags : 0u;
+        ScoreArgs sa{M, p0, dense_max, stride, r0};
         e = rc.op("idx_score", r0 > 0);  // r0 == 0 overlaps with mm.kb
-        [e setComputePipelineState:pipe(lanes ? "h4_idx_score_mma_lanes" : "h4_idx_score_mma")];
+        [e setComputePipelineState:pipe(lanes ? "h4_idx_score_mma_lanes" :
+             (opt & (32u|128u|256u)) ? "h4_idx_pf" : "h4_idx_score_mma")];
         [e setBuffer:iq offset:0 atIndex:0];
         [e setBuffer:iw offset:0 atIndex:1];
         [e setBuffer:l.bk offset:0 atIndex:2];
@@ -2497,13 +3226,18 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
         } else if (paged_kv) {
           [e setBuffer:slots_[cur_slot].kv_tab offset:0 atIndex:15];
         }
-        [e dispatchThreadgroups:MTLSizeMake(((top_pos + 1) / 4 + 255) / 256, mb, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        uint32_t tiles = ((top_pos + 1) / 4 + 255) / 256;
+        uint32_t queries = (opt & 256u) ? (mb+3u)/4 : (opt & 32u) ? (mb+1u)/2 : mb;
+        if (opt & 128u) std::swap(tiles, queries);
+        [e dispatchThreadgroups:MTLSizeMake(tiles, queries, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
       // DFly2 target layers keep every decode row's selection in l.lsel (lane steps too: joint speculation
       // drafts each lane from its row of the last lane step)
-      TopArgs ta{M, p0, dense_max, gmax, gtopk - 1, selmax, r0};
+      TopArgs ta{M, p0, dense_max, stride, gtopk - 1, selmax, r0};
       e = rc.op("idx_topk", scored || r0 > 0);  // dense r0 == 0 overlaps with mm.kb
-      [e setComputePipelineState:pipe(lanes ? "h4_idx_topk_lanes" : "h4_idx_topk")];
+      const bool small = top_pos < 32768u && (cfg().index_flags & 8192u);
+      [e setComputePipelineState:pipe(small ? (lanes ? "h4_idx_short_lanes" : "h4_idx_short")
+                                             : (lanes ? "h4_idx_topk_lanes" : "h4_idx_topk"))];
       [e setBuffer:scores offset:0 atIndex:0];
       [e setBuffer:((l.lsel && !pf) ? l.lsel : sel) offset:0 atIndex:1];
       [e setBuffer:((l.lnsel && !pf) ? l.lnsel : nsel) offset:0 atIndex:2];
@@ -2514,7 +3248,12 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
         [e setBuffer:row_lane_b offset:0 atIndex:13];
         [e setBuffer:row_pos_b offset:0 atIndex:14];
       }
-      [e dispatchThreadgroups:MTLSizeMake(mb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      // Short score arrays do not fill a 1024-thread reduction. Let
+      // each thread cover fewer stripes once the bound is active.
+      const uint32_t grid = cfg().index_tg;
+      const bool short_row = top_pos < 32768u && (cfg().index_flags & 1024u);
+      const uint32_t ntg = short_row ? std::min(grid,512u) : grid;
+      [e dispatchThreadgroups:MTLSizeMake(mb, 1, 1) threadsPerThreadgroup:MTLSizeMake(ntg, 1, 1)];
     }
     if (save_lsel && l.lsel && pf && !lanes) {  // DFly2 only needs the last prefill row's selection (at row 0 of the 16-row l.lsel)
       if (rc.mtl4_e) {
@@ -2531,23 +3270,41 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       }
     }
     // KV pager: the GPU waits here until the host has paged in what this layer selected; the host keeps encoding
-    if (kv_pager) pager_split(rc, li, lanes, M, (l.lsel && !pf) ? l.lsel : sel, (l.lnsel && !pf) ? l.lnsel : nsel);
+    if (needs_resolve) pager_split(rc, li, lanes, M, p0, (l.lsel && !pf) ? l.lsel : sel, (l.lnsel && !pf) ? l.lnsel : nsel);
   }
   {
     // fixed per layer type for every decode M (verify rows keep decode bits); sliding layers see <= 512 keys
     // (sweep 2026-11-18, 3k context: 8 / 16 beat 32 / 32 by 0.4 / 3.9 / 4.4 ms at 1 / 4 / 6 rows)
     const uint32_t splits = pf ? 1 : (l.sparse ? cfg().as_dsa : cfg().as_swa);
-    AttnArgs a{M, l.nh, p0, l.sparse ? 0u : 1u, window, l.sparse ? 0u : RING, splits, selmax, 1.0f / 16.0f, rsy, l.kv_mode};
+    AttnArgs a{M, l.nh, p0, l.sparse ? 0u : 1u, window, ring, splits, selmax, 1.0f / 16.0f, rsy, l.kv_mode};
     const bool direct = pf;  // prefill: the one split's merge inside the attention kernel
     a.direct = direct ? 1u : 0u;
     a.rsf = rsf;
-    e = rc.op("attn");
+    a.qfrag = !pf && !(M == 1 && cfg().mm1) && (dense_more_ & 320u) == 320u && kv_mode != 2u &&
+              l.kb.bits == 8 && l.kb.gs == 64 && l.kb.K == 192 && l.kb.ksplit == 1 &&
+              (l.kb.sgs == 1 || l.kb.sgs == 3);
+    if (pf && (pf_kv_&2048) && kv_mode!=2 && l.kb.bits==8 && l.kb.gs==64 &&
+        l.kb.N==512 && l.kb.K==192 && P.count("h4_pf_kb")) a.qfrag = 1;
+    e = rc.op(cfg().attn_profile ? (l.sparse ? "attn_dsa" : "attn_swa") : "attn");
     const char* ap = l.sparse ? (lanes ? "h4_attn_mma_dsa_lanes" : "h4_attn_mma_dsa")
                               : (lanes ? "h4_attn_mma_swa_lanes" : "h4_attn_mma_swa");
-    [e setComputePipelineState:pipe(ap)];
+    // For short prompts each split can have fewer than eight 32-key
+    // tiles. Omit only empty tiles, preserving the original split count.
+    const uint32_t end = lanes ? max_pos+1 : p0+M;
+    const uint32_t keys = std::min(end, l.sparse ? selmax : window);
+    const bool tiles = !pf && M <= (l.sparse ? cfg().dsa_tile_max : cfg().swa_tile_max) &&
+                       splits <= 8 && (l.sparse ? selmax : window) <= splits * 256 &&
+                       l.kv_mode != 2 && parallel_tiles(l.sparse) &&
+                       (!cfg().tile_adapt || keys > splits*32u);
+    if (tiles && cfg().tile_adapt > 1)
+      a.tshift = keys <= splits*64u ? 1u : keys <= splits*128u ? 2u : 3u;
+    const auto pmode = pf && !expanded && !lanes ? (l.sparse ? cfg().pf_attn_dsa : cfg().pf_attn_swa) : 0u;
+    if (pmode) ap = l.sparse ? "h4_pf_dsa" : "h4_pf_swa";
+    [e setComputePipelineState:pipe(tiles ? std::string(ap) + "_tiles" :
+                                    expanded ? "h4_attn_expanded" : ap)];
     [e setBuffer:qlat offset:0 atIndex:0];
     [e setBuffer:qr offset:0 atIndex:1];
-    [e setBuffer:l.lat offset:0 atIndex:2];
+    [e setBuffer:(expanded ? expanded_lat : lat) offset:0 atIndex:2];
     [e setBuffer:((l.lsel && !pf) ? l.lsel : sel) offset:0 atIndex:3];
     [e setBuffer:((l.lnsel && !pf) ? l.lnsel : nsel) offset:0 atIndex:4];
     [e setBuffer:part offset:0 atIndex:5];
@@ -2558,21 +3315,25 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBuffer:lane_tab[li] offset:0 atIndex:12];
       [e setBuffer:row_lane_b offset:0 atIndex:13];
       [e setBuffer:row_pos_b offset:0 atIndex:14];
-    } else if (paged_kv && l.sparse) {
+    } else if (paged_kv && l.sparse && !expanded) {
       [e setBuffer:lat_tab_for(cur_slot, li) offset:0 atIndex:15];
     }
-    [e dispatchThreadgroups:MTLSizeMake(l.nh / 16, M, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    uint32_t nx = l.nh / 16u, ny = M;
+    [e dispatchThreadgroups:MTLSizeMake(nx, ny, splits * (tiles ? (1u << a.tshift) : 1u)) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (staged) transfer_swa(p0 + M, std::min(M,swa_rows), true);
     if (defer_gate)
       mm(rc, "mm.gate", l.gate, xn_frag, Yg, M, nil, nil, 0, 0, 0, false, nil, 0, 1, false, false);
     if (!direct) {
     MergeArgs ma{M, l.nh, splits, rsf, l.kv_mode};
     e = rc.op("attn_merge");
-    [e setComputePipelineState:pipe("h4_attn_merge")];
+    const char* merge = a.tshift == 1u ? "h4_merge_pair" : a.tshift == 2u ? "h4_merge_quad" : "h4_merge_tiles";
+    const uint32_t threads = tiles ? cfg().tile_ntg : 128u;
+    [e setComputePipelineState:pipe(tiles ? merge : "h4_attn_merge")];
     [e setBuffer:part offset:0 atIndex:0];
     setb(e, l.sinks, 1);
     [e setBuffer:ofrag offset:0 atIndex:2];
     [e setBytes:&ma length:sizeof ma atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(l.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(l.nh, M, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     }
   }
   if (cfg().fuse_gate) {
@@ -2602,6 +3363,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     rms(Yo, l.mlp_post, y, H, H, 0, "mlp_post_norm");
     return;
   }
+  const bool solo = M == 1 && nslots_solo != nil && !moe_probe;
   if (moe_probe & 512) mm(rc, "probe.moe_in", l.moe_in, xn_frag, Ym, M);
   mm(rc, "mm.moe_in", l.moe_in, xn_frag, Ym, M);
   {
@@ -2613,7 +3375,8 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
                        : (moe_probe & 65536) ? "h4_route_p17" : nullptr;
     for (int rep = rprobe ? 0 : 1; rep < 2; rep++) {
     e = rc.op(rep ? "route" : "probe.route");
-    [e setComputePipelineState:pipe(rep ? (route2 ? "h4_route_m" : "h4_route") : rprobe)];
+    const char* route = cfg().route_merge ? "h4_route_fast" : (route2 ? "h4_route_m" : "h4_route");
+    [e setComputePipelineState:pipe(rep ? route : rprobe)];
     [e setBuffer:Ym offset:0 atIndex:0];
     setb(e, l.moe_bias, 1);
     [e setBuffer:topi offset:0 atIndex:2];
@@ -2624,9 +3387,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
     [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     }
     if (pf) {
-      const uint32_t gx_gu = (l.moe_gu.N / 32 + grpmmp_nf_ - 1) / grpmmp_nf_;
-      const uint32_t gx_dn = (l.moe_dn.N / 32 + grpmmp_nf_ - 1) / grpmmp_nf_;
-      ListArgs la{M, topk, E, 16 * gch_, gx_gu, gx_dn};
+      const uint32_t nf = M <= tiny_limit ? tiny_nf : grpmmp_nf_;
+      const uint32_t ch = M <= tiny_limit ? 1 : gch_;
+      const uint32_t gx_gu = (l.moe_gu.N / 32 + nf - 1) / nf;
+      const uint32_t gx_dn = (l.moe_dn.N / 32 + nf - 1) / nf;
+      ListArgs la{M, topk, E, 16 * ch, gx_gu, gx_dn};
       e = rc.op("plan_lists");
       [e setComputePipelineState:pipe("h4_plan_lists")];
       [e setBuffer:topi offset:0 atIndex:0];
@@ -2640,7 +3405,7 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBuffer:wtile offset:0 atIndex:8];
       [e setBuffer:moe_ind offset:0 atIndex:9];
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-    } else {
+    } else if (!solo) {
       PlanArgs pa{M, topk, E};
       for (int rep = (moe_probe & 128) ? 0 : 1; rep < 2; rep++) {
       e = rc.op(rep ? "plan" : "probe.plan");
@@ -2653,6 +3418,16 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       [e setBuffer:rmask offset:0 atIndex:5];
       [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
       }
+    }
+    if ((moe_probe & 16) && pf && P.count("h4_route_counts")) {
+      const uint32_t first = nL + E*li;
+      e = rc.op("probe.hist");
+      [e setComputePipelineState:pipe("h4_route_counts")];
+      [e setBuffer:nslots offset:0 atIndex:0];
+      [e setBuffer:rcnt offset:0 atIndex:1];
+      [e setBuffer:moestat offset:0 atIndex:2];
+      [e setBytes:&first length:sizeof first atIndex:3];
+      [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(E, 1, 1)];
     }
     if (moe_probe & 16) {
       const uint32_t idx = li;
@@ -2707,23 +3482,35 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
       mm(rc, "probe.gu", probe_w(l.moe_gu, &Layer::moe_gu), lat_frag, Ygu, M, slots, probe_ns, smax, 0, 16 * 2 * I, true, act, I, 1, true);
       mm(rc, "probe.dn", probe_w(l.moe_dn, &Layer::moe_dn), act, yd, M, slots, probe_ns, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true, false);
     }
-    mm(rc, "mm.moe_gu", l.moe_gu, lat_frag, Ygu, M, slots, nslots, smax, 0, 16 * 2 * I, true, act, I, 1, true);
+    // At M=1 topi is already an exact slot list in accumulation order.
+    id<MTLBuffer> ids = solo ? topi : slots;
+    id<MTLBuffer> count = solo ? nslots_solo : nslots;
+    mm(rc, "mm.moe_gu", l.moe_gu, lat_frag, Ygu, M, ids, count, smax, 0, 16 * 2 * I, true, act, I, 1, true);
     if (moe_dn_had == 128) {
       WhtArgs wa{M, I};
       e = rc.op("wht128");
       [e setComputePipelineState:pipe("h4_wht128_dec")];
       [e setBuffer:act offset:0 atIndex:0];
-      [e setBuffer:nslots offset:0 atIndex:1];
-      [e setBuffer:rmask offset:0 atIndex:2];
+      [e setBuffer:count offset:0 atIndex:1];
+      [e setBuffer:(solo ? rmask_solo : rmask) offset:0 atIndex:2];
       [e setBytes:&wa length:sizeof wa atIndex:3];
       [e dispatchThreadgroups:MTLSizeMake(I / 128, smax, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (moe_probe & 2)
       mm(rc, "probe.dn", probe_w(l.moe_dn, &Layer::moe_dn), act, yd, M, slots, probe_ns, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true);
-    mm(rc, "mm.moe_dn", l.moe_dn, act, yd, M, slots, nslots, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true);
+    mm(rc, "mm.moe_dn", l.moe_dn, act, yd, M, ids, count, smax, (I / 32) * 64, 16 * LAT, false, nil, 0, 1, true);
     CombArgs a{M, topk, LAT, 16 * LAT};
     for (int rep = (moe_probe & 256) ? 0 : 1; rep < 2; rep++) {
     e = rc.op(rep ? "combine" : "probe.combine");
+    if (solo) {
+      [e setComputePipelineState:pipe("h4_combine_solo")];
+      [e setBuffer:yd offset:0 atIndex:0];
+      [e setBuffer:topw offset:0 atIndex:1];
+      [e setBuffer:mo_frag offset:0 atIndex:2];
+      [e setBytes:&a length:sizeof a atIndex:3];
+      [e dispatchThreads:MTLSizeMake(LAT, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      break;
+    }
     [e setComputePipelineState:pipe("h4_combine")];
     [e setBuffer:yd offset:0 atIndex:0];
     [e setBuffer:topi offset:0 atIndex:1];
@@ -2743,10 +3530,11 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t li, uint32_t M, uint32_t p0
 std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu_ms, std::vector<float>* logits_out,
                                   std::map<std::string, double>* profile,
                                   const float* vis_embeds, uint32_t n_vis, const int32_t* vis_idx,
-                                  const Pos3D* pos3d_in, bool need_head, bool async_ok) {
+                                  const Pos3D* pos3d_in, bool need_head, bool async_ok, bool suffix_prefill) {
   const uint32_t M = uint32_t(toks.size());
   if (M == 0 || M > MR) mtl::die("step: too many rows (HY4_MP)");
-  if (logits_out && M > MAXM) mtl::die("step: all-row logits only for <= 16 rows");
+  const bool pf = suffix_prefill || M > MAXM;
+  if (logits_out && pf) mtl::die("step: all-row logits only for decode");
   if (pos + M > cap) mtl::die("step: KV capacity exceeded");
   if (paged_kv) ensure_kv_blocks(cur_slot, pos + M);
   const uint32_t p0 = pos;
@@ -2754,7 +3542,9 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   double h_commit0 = 0;
   mtl::last_use() = mtl::now_s();
   const bool has_vis_in = (vis_embeds && n_vis > 0 && vis_idx);
-  const bool use_m4 = mtl4.enabled && !has_vis_in;
+  const bool vis_m4 = has_vis_in && cfg().stage_vision_m4(mtl4.enabled, vis_idx_b != nil);
+  const bool use_m4 = mtl4.enabled && (!has_vis_in || vis_m4);
+  if (vis_m4) mtl4.wait_pending();
   if (use_m4) {
     mtl4.ensure_cur_slot_idle();
     const uint32_t bs = mtl4.cur_slot;
@@ -2774,6 +3564,31 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   // For decode/verify steps (M <= MAXM) without a prefill prefetch job, kick off Engram row fetches
   // immediately so they overlap with RoPE setup and embed+L0 encoding; at i == 1 we only flush the
   // Metal 4 command buffer if the fetch is still waiting on cold SSD I/O.
+  // A cold first chunk needs only the first Engram before layer 1.
+  // Schedule the others in use order, overlapping them with layers
+  // 1..10, 11..20 and 21..30. Each layer owns a separate upload range.
+  const bool staged = cfg().eng_stage && !cfg().eng_sync && n_eng > 1 && M > MAXM &&
+                      !pf_job.valid() && kv_pager && use_m4 && !L[0].eng;
+  // A cancelled speculative round may have left an unused anchor in
+  // the upload range reserved for our next prefill. Join its reader
+  // before prefetch_next can write into the same range.
+  if (cfg().eng_consume && anchor_lanes_job.valid()) {
+    anchor_lanes_job.get();
+    anchor_lanes_meta.clear();
+  }
+  if (staged && anchor_job.valid()) {
+    anchor_job.get();
+    anchor_p0 = ~size_t(0);
+  }
+  auto fetch_stage = [&](uint32_t stage) {
+    auto* dst = static_cast<uint8_t*>(eng_rows_b.contents);
+    auto* live = stage ? nullptr : static_cast<uint32_t*>(eng_live.contents);
+    return std::async(std::launch::async, [this, stage, p0, M, dst, live] {
+      engram_fetch(history, p0, M, dst, live, stage, stage + 1u);
+    });
+  };
+  std::future<void> stage_job;
+  if (staged) stage_job = fetch_stage(0);
   std::future<void> eng_early;
   if (n_eng && M <= MAXM && !pf_job.valid() && !cfg().eng_sync) {
     const uint32_t* tptr = toks.data();
@@ -2813,11 +3628,27 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
   rope_rows_3d(inv_dsa, pp3, (float*)rope_dsa.contents);
   rope_rows_3d(inv_dsa, pg3, (float*)rope_pool.contents);
 
-  id<MTLBuffer> vis_buf = nil;
-  if (has_vis_in) {
+  id<MTLBuffer> vis_buf = nil, vis_index = vis_idx_b;
+  if (vis_m4) {
+    // Only this chunk's image rows are consumed by h4_embed_vis. The y
+    // scratch has M*H floats and is dead until the subsequent layers.
+    // Reuse that resident allocation across image turns and chunks.
+    auto* index = static_cast<int32_t*>(vis_idx_b.contents);
+    auto* out = static_cast<float*>(y.contents);
+    uint32_t count = 0;
+    for (uint32_t r = 0; r < M; ++r) {
+      const auto i = vis_idx[r];
+      if (i < 0) { index[r] = -1; continue; }
+      if (uint32_t(i) >= n_vis) mtl::die("step: vision embedding offset out of bounds");
+      memcpy(out + size_t(count) * H, vis_embeds + size_t(i) * H, size_t(H) * 4);
+      index[r] = int32_t(count++);
+    }
+    if (count) vis_buf = y;
+  } else if (has_vis_in) {
     vis_buf = [C.dev newBufferWithBytes:vis_embeds length:size_t(n_vis) * H * 4 options:MTLResourceStorageModeShared];
-    if (!vis_idx_b) vis_idx_b = C.buf(MR * 4);
-    memcpy(vis_idx_b.contents, vis_idx, M * 4);
+    // A transient M3 fallback must never qualify a later turn for M4.
+    if (!vis_index) vis_index = C.buf(MR * 4);
+    memcpy(vis_index.contents, vis_idx, M * 4);
   }
 
   Rec rc;
@@ -2854,7 +3685,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
       [e setBuffer:ids offset:0 atIndex:0];
       setb(e, embed, 1);
       [e setBuffer:vis_buf offset:0 atIndex:2];
-      [e setBuffer:vis_idx_b offset:0 atIndex:3];
+      [e setBuffer:vis_index offset:0 atIndex:3];
       [e setBuffer:h offset:0 atIndex:4];
       [e setBytes:&a length:sizeof a atIndex:5];
     } else {
@@ -2866,8 +3697,33 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
     }
     [e dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
+  auto prefetch_next = [&] {
+    if (!next_hint.empty() && next_hint.size() <= MR) {
+      // RC1 hashes bigrams and trigrams. At most two prior IDs are needed.
+      const size_t back = std::min<size_t>(2, history.size());
+      auto ctx = std::make_shared<std::vector<uint32_t>>(history.end() - back, history.end());
+      ctx->insert(ctx->end(), next_hint.begin(), next_hint.end());
+      pf_toks = std::move(next_hint);
+      pf_p0 = history.size();
+      const uint32_t nm = uint32_t(pf_toks.size());
+      auto* d = static_cast<uint8_t*>(eng_rows_pf.contents);
+      auto* lv = static_cast<uint32_t*>(eng_live_pf.contents);
+      pf_job = std::async(std::launch::async, [this, ctx, back, nm, d, lv] { engram_fetch(*ctx, back, nm, d, lv); });
+    }
+    next_hint.clear();
+  };
   for (uint32_t i = 0; i < nL; i++) {
-    if (n_eng && (i == 1 || (i == 0 && L[0].eng))) {
+    if (staged && L[i].eng) {
+      const double t0 = host_now();
+      if (stage_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) commit_now();
+      stage_job.get();
+      const uint32_t next = L[i].eng_slot + 1;
+      if (next < n_eng) stage_job = fetch_stage(next);
+      else prefetch_next();
+      const double dt = (host_now() - t0) * 1e3;
+      eng_wait_ms += dt;
+      if (cfg().time_rows) fprintf(stderr, "engram rows: %u tokens, %.1f ms (L%u)\n", M, dt, i);
+    } else if (!staged && n_eng && (i == 1 || (i == 0 && L[0].eng))) {
       const bool trows = cfg().time_rows;
       auto r0 = std::chrono::steady_clock::now();
       if (eng_early.valid()) {
@@ -2882,19 +3738,7 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
         if (i == 1 && !pf_ready) commit_now();
         engram_rows(M, toks.data());
       }
-      if (!next_hint.empty() && next_hint.size() <= MR) {
-        // the next chunk's rows, fetched while the GPU runs this one (its context: history + next_hint)
-        pf_toks = next_hint;
-        pf_p0 = history.size();
-        auto ctx = std::make_shared<std::vector<uint32_t>>(history);
-        ctx->insert(ctx->end(), next_hint.begin(), next_hint.end());
-        const uint32_t nm = uint32_t(next_hint.size());
-        uint8_t* d = (uint8_t*)eng_rows_pf.contents;
-        uint32_t* lv = (uint32_t*)eng_live_pf.contents;
-        const size_t q0 = pf_p0;
-        pf_job = std::async(std::launch::async, [this, ctx, q0, nm, d, lv] { engram_fetch(*ctx, q0, nm, d, lv); });
-      }
-      next_hint.clear();
+      prefetch_next();
       eng_wait_ms += std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count() * 1e3;
       if (trows) fprintf(stderr, "engram rows: %u tokens, %.1f ms\n", M, std::chrono::duration<double>(std::chrono::steady_clock::now() - r0).count() * 1e3);
     } else if (L[i].eng && eng_rest.valid()) {
@@ -2908,13 +3752,15 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
     } else if (!use_m4 && chunk_layers && i > 1 && i % chunk_layers == 0) {
       commit_now();
     }
+    rc.suffix_prefill = suffix_prefill;
     encode_layer(rc, L[i], i, M, p0, i == 0, false, 0, need_head);
   }
+  rc.suffix_prefill = false;
   // prefill: only the last row goes through the head (its streams moved to row 0 first);
   // intermediate prefill chunks (need_head == false) skip hc_head, lm_head, and argmax completely.
-  const uint32_t MH = need_head ? (M > MAXM ? 1 : M) : 0;
+  const uint32_t MH = need_head ? (pf ? 1 : M) : 0;
   if (need_head) {
-    if (M > MAXM) {
+    if (pf && M > 1) {
       if (use_m4) {
         mtl4.copy_buffers({
             {h, size_t(M - 1) * HC * H * 4, h, 0, size_t(HC) * H * 4},
@@ -2936,27 +3782,35 @@ std::vector<uint32_t> Model::step(const std::vector<uint32_t>& toks, double* gpu
     {
       ArgArgs a{MH, lm_head.N};
       SampArgs sa{MH, lm_head.N, p0 + M - MH, uint32_t(seed), uint32_t(seed >> 32), temp > 0 ? 1.0f / temp : 1.0f, min_p > 0 ? logf(min_p) : -INFINITY, top_p, top_k};
-      e = rc.op("argmax");
-      if (cfg().tol > 0.0f && M > 1 && M <= MAXM) {  // EXPERIMENT HY4_TOL: near-tie draft acceptance (not exact)
-        struct TolArgs { uint32_t M, N, p0, s0, s1; float inv_t, lmin, top_p; uint32_t top_k; float tol; uint32_t samp; };
-        TolArgs ta{MH, lm_head.N, sa.p0, sa.s0, sa.s1, sa.inv_t, sa.lmin, sa.top_p, sa.top_k, cfg().tol, temp > 0 ? 1u : 0u};
-        [e setComputePipelineState:pipe("h4_sample_tol")];
-        [e setBuffer:logits offset:0 atIndex:0];
-        [e setBuffer:amax offset:0 atIndex:1];
-        [e setBytes:&ta length:sizeof ta atIndex:2];
-        [e setBuffer:ids offset:0 atIndex:3];
-        [e setBuffer:tol_sub offset:0 atIndex:4];
+      if (cfg().batch_sample && temp > 0.0f) {
+        BatchSample rows[MAXM];
+        for (uint32_t r = 0; r < MH; ++r)
+          rows[r] = sample_args(vocab, sa.p0 + r, seed, temp, top_p, top_k, min_p);
+        sample_batch(*this, rc, rows, MH);
       } else {
-        [e setComputePipelineState:pipe(temp > 0 ? "h4_sample" : "h4_argmax")];
-        [e setBuffer:logits offset:0 atIndex:0];
-        [e setBuffer:amax offset:0 atIndex:1];
-        if (temp > 0) [e setBytes:&sa length:sizeof sa atIndex:2]; else [e setBytes:&a length:sizeof a atIndex:2];
+        e = rc.op("argmax");
+        if (cfg().tol > 0.0f && M > 1 && !pf) {  // EXPERIMENT HY4_TOL: near-tie draft acceptance (not exact)
+          struct TolArgs { uint32_t M, N, p0, s0, s1; float inv_t, lmin, top_p; uint32_t top_k; float tol; uint32_t samp; };
+          TolArgs ta{MH, lm_head.N, sa.p0, sa.s0, sa.s1, sa.inv_t, sa.lmin, sa.top_p, sa.top_k, cfg().tol, temp > 0 ? 1u : 0u};
+          [e setComputePipelineState:pipe("h4_sample_tol")];
+          [e setBuffer:logits offset:0 atIndex:0];
+          [e setBuffer:amax offset:0 atIndex:1];
+          [e setBytes:&ta length:sizeof ta atIndex:2];
+          [e setBuffer:ids offset:0 atIndex:3];
+          [e setBuffer:tol_sub offset:0 atIndex:4];
+        } else {
+          [e setComputePipelineState:pipe(temp > 0 ? "h4_sample" : "h4_argmax")];
+          [e setBuffer:logits offset:0 atIndex:0];
+          [e setBuffer:amax offset:0 atIndex:1];
+          if (temp > 0) [e setBytes:&sa length:sizeof sa atIndex:2]; else [e setBytes:&a length:sizeof a atIndex:2];
+        }
+        [e dispatchThreadgroups:MTLSizeMake(MH, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
       }
-      [e dispatchThreadgroups:MTLSizeMake(MH, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     }
   } else {
     ynorm_pending = nullptr;
   }
+  note_swa_end(pos + M, ring_floor);
   if (use_m4) {
     if (async_ok && !need_head && !gpu_ms && !profile && !kv_pager && !vis_buf) {
       mtl4.commit_async();
@@ -3028,6 +3882,7 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
   std::vector<const std::vector<uint32_t>*> rhist;
   std::vector<size_t> rpos_sz;
   std::vector<SampRow> srows;
+  std::vector<BatchSample> exact_rows;
   uint32_t max_pos = 0;
   for (const auto& b : batches) {
     if (b.slot < 0 || b.slot >= int(slots_.size())) mtl::die("step_lanes: invalid slot");
@@ -3062,7 +3917,9 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
       pg3.push_back(sp3[p / 4 * 4]);
       rhist.push_back(&sh);
       max_pos = std::max(max_pos, p);
-      srows.push_back(SampRow{lm_head.N, p, uint32_t(b.seed), uint32_t(b.seed >> 32),
+      if (cfg().batch_sample)
+        exact_rows.push_back(sample_args(vocab, p, b.seed, b.temp, b.top_p, b.top_k, b.min_p));
+      else srows.push_back(SampRow{lm_head.N, p, uint32_t(b.seed), uint32_t(b.seed >> 32),
                               b.temp > 0 ? 1.0f / b.temp : -1.0f, b.min_p > 0 ? logf(b.min_p) : -INFINITY,
                               b.top_p, b.top_k});
     }
@@ -3073,7 +3930,7 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
   memcpy(ids.contents, toks.data(), M * 4);
   memcpy(row_lane_b.contents, rlane.data(), M * 4);
   memcpy(row_pos_b.contents, rpos.data(), M * 4);
-  memcpy(samp_rows_b.contents, srows.data(), M * sizeof(SampRow));
+  if (!cfg().batch_sample) memcpy(samp_rows_b.contents, srows.data(), M * sizeof(SampRow));
   rope_rows_3d(inv_swa, rpos3, (float*)rope_swa.contents);
   rope_rows_3d(inv_dsa, rpos3, (float*)rope_dsa.contents);
   rope_rows_3d(inv_dsa, pg3, (float*)rope_pool.contents);
@@ -3170,7 +4027,9 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
   }
   hc_read(rc, hch_fn, hch_base, hch_scale, norm, post_f, post_a, 1, 1, M, "hc_head");
   mm(rc, "mm.lm_head", lm_head, xn_frag, logits, M);
-  {
+  if (cfg().batch_sample) {
+    sample_batch(*this, rc, exact_rows.data(), M);
+  } else {
     e = rc.op("sample_lanes");
     [e setComputePipelineState:pipe("h4_sample_lanes")];
     [e setBuffer:logits offset:0 atIndex:0];
@@ -3205,6 +4064,7 @@ std::vector<uint32_t> Model::step_lanes(const std::vector<LaneBatch>& batches, d
   for (const auto& b : batches) {
     uint32_t& sp = (b.slot == cur_slot) ? pos : slots_[b.slot].pos;
     sp += uint32_t(b.toks.size());
+    note_swa_end(sp, b.slot == cur_slot ? ring_floor : slots_[b.slot].ring_floor);
   }
   std::vector<uint32_t> out(M);
   memcpy(out.data(), amax.contents, M * 4);
@@ -3223,6 +4083,14 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
                                    std::map<std::string, double>* profile, bool cut) {
   if (!has_dfly) mtl::die("draft: pack has no DFly2 drafter");
   const double h_entry = host_now();
+  if (df21) {
+    DraftReq rq{cur_slot, anchor, src_x, src_s, dblock - 1, temp, min_p, top_p, top_k, seed};
+    auto rows = draft_lanes({rq}, gpu_ms, cut, profile);
+    last_probs = std::move(rows[0].probs);
+    last_pmax = std::move(rows[0].pmax);
+    last_marg = std::move(rows[0].marg);
+    return std::move(rows[0].toks);
+  }
   const uint32_t W = dblock, p = pos;
   if (p + W > cap) return {};
   if (paged_kv) ensure_kv_blocks(cur_slot, p + W);
@@ -3506,7 +4374,7 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
   for (uint32_t s2 = 0; s2 + 1 < W; s2++) {
     id<MTLBuffer> gb = dgate[gate ? s2 : 0];
     {
-      struct { uint32_t n, H, s2; float eps; } ha{1, H, s2, eps};
+      struct { uint32_t n, H, s2; float eps; uint32_t first; } ha{1, H, s2, eps, 1};
       e = rc.op("d_hc_in");
       [e setComputePipelineState:pipe("h4_draft_hc_in")];
       [e setBuffer:dh offset:0 atIndex:0];
@@ -3737,7 +4605,9 @@ std::vector<uint32_t> Model::draft(uint32_t anchor, uint32_t src_x, uint32_t src
   return out;
 }
 
-std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& reqs, double* gpu_ms, bool cut) {
+std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& reqs, double* gpu_ms, bool cut,
+                                                std::map<std::string, double>* profile) {
+  const double h_entry = host_now();
   if (!has_dfly) mtl::die("draft_lanes: pack has no DFly2 drafter");
   const uint32_t n = uint32_t(reqs.size());
   std::vector<DraftRes> res(n);
@@ -3758,7 +4628,9 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
     const uint32_t sp = (rq.slot == cur_slot) ? pos : slots_[rq.slot].pos;
     const uint32_t scap = (rq.slot == cur_slot) ? cap : slots_[rq.slot].cap;
     const uint32_t md = (sp + 2 <= scap) ? std::min({rq.max_drafts, dblock - 1, scap - sp - 1}) : 0u;
-    const uint32_t Wj = md + 1;
+    // DFly2.1 samples from the anchor itself. Reserve one row even for an
+    // empty lane so that the batched fusion read stays in bounds.
+    const uint32_t Wj = df21 ? std::max(1u, md) : md + 1;
     // the block's rows write latents at sp .. sp + md: their radix blocks must exist (paged KV), like draft()
     if (paged_kv) ensure_kv_blocks(rq.slot, sp + Wj);
     row0[j] = uint32_t(dids_v.size());
@@ -3799,7 +4671,7 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       const uint64_t ts = use_saved ? slots_[rq.slot].df_lsel[di].gpuAddress : t.lsel.gpuAddress;
       const uint64_t tn = use_saved ? slots_[rq.slot].df_lnsel[di].gpuAddress : t.lnsel.gpuAddress;
       const uint32_t sr = use_saved ? 0u : rq.src_s;
-      for (uint32_t q = 0; q <= maxd[j]; q++)
+      for (uint32_t q = 0; q < (df21 ? std::max(1u, maxd[j]) : maxd[j] + 1); q++)
         dr[m++] = DselLaneRowHost{ts, tn, sr, lane_p[j], q, 0};
     }
   }
@@ -3834,6 +4706,11 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       const uint32_t tl = D[di].tl;
       const Layer& t = L[tl];
       pager_ensure_write(tl, true, M, 0);
+      // Only skip the selection scan if all lanes are resident and no
+      // later draft layer needs to evict anything from this pool.
+      if (cfg().kv_draft && df21 && sparse_idx[tl] >= 0 &&
+          std::count_if(D.begin(), D.end(), [=](const auto& l) { return l.tl == tl; }) == 1 &&
+          pager_resident(tl, true, M, 0)) continue;
       for (uint32_t j = 0; j < n; j++) {
         const auto& rq = reqs[j];
         const bool saved = (rq.src_s == ~0u);
@@ -3845,13 +4722,32 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       }
     }
   }
+  const uint32_t parts = std::min(256u, cfg().dfly_pick);
+  // The sidecar only supplies candidates. A filtered request may use
+  // the same full-vocabulary proposal kernel as an ordinary request.
+  // Keep its target filters, grammar, seed and absolute position intact.
+  const auto filtered = [](const DraftReq& q) {
+    return q.temp > 0 && (q.min_p > 0 || q.top_p < 1 || q.top_k != 0);
+  };
+  const uint32_t full = cfg().proposal_full;
+  const bool fast_pick = df21 && cfg().dfly_conf && parts &&
+                         (full || std::none_of(reqs.begin(), reqs.end(), filtered));
   // Per-(step, lane) SampRow descriptors
   for (uint32_t s2 = 0; s2 < max_D; s2++) {
     SampRow* sr = (SampRow*)dl_samp_b.contents + size_t(s2) * MAXM;
     for (uint32_t j = 0; j < n; j++) {
       const auto& rq = reqs[j];
-      sr[j] = SampRow{lm_head_w4.N, lane_p[j] + s2, uint32_t(rq.seed), uint32_t(rq.seed >> 32),
-                      rq.temp > 0 ? 1.0f / rq.temp : -1.0f, rq.min_p > 0 ? logf(rq.min_p) : -INFINITY,
+      // Couple proposals to the target's Gumbel noise, changing only
+      // the sidecar's score scale. Target temperature is untouched.
+      const float scale = cfg().proposal_temp_scale;
+      float temp = df21 && scale > 0 && std::isfinite(scale) ? rq.temp * scale : rq.temp;
+      if (fast_pick && full && filtered(rq)) {
+        if (rq.top_k == 1) temp = 0;
+        else if (full == 2) temp *= 0.9f;
+        else if (full == 3) temp *= 0.75f;
+      }
+      sr[j] = SampRow{vocab, lane_p[j] + s2, uint32_t(rq.seed), uint32_t(rq.seed >> 32),
+                      temp > 0 ? 1.0f / temp : -1.0f, rq.min_p > 0 ? logf(rq.min_p) : -INFINITY,
                       rq.top_p, rq.top_k};
     }
   }
@@ -3862,16 +4758,18 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
   if (use_m4) {
     m4_t0 = host_now();
     rc.mtl4 = &mtl4;
+    rc.prof = profile != nullptr;
     mtl4.fb_tag = "draft_lanes";
     rc.mtl4_e = mtl4.begin(/*auto_barrier=*/false, MTL4VisibilityOptionNone,
-                           /*record_ts=*/(gpu_ms != nullptr), /*prof=*/false);
+                           /*record_ts=*/(gpu_ms != nullptr), /*prof=*/rc.prof);
   } else {
+    rc.prof = profile != nullptr;
     rc.cb = [C.q commandBuffer];
   }
   id<MTLComputeCommandEncoder> e;
-  auto rms = [&](id<MTLBuffer> X, uint32_t MR_, const Raw& w, id<MTLBuffer> Yf, id<MTLBuffer> frag) {
+  auto rms = [&](id<MTLBuffer> X, uint32_t MR_, const Raw& w, id<MTLBuffer> Yf, id<MTLBuffer> frag, bool barrier = true) {
     RmsArgs a{MR_, H, H, 0, H, Yf ? 1u : 0u, frag ? 1u : 0u, eps, 0, 0};
-    e = rc.op("dl_rms");
+    e = rc.op("dl_rms", barrier);
     [e setComputePipelineState:pipe("h4_rms")];
     [e setBuffer:X offset:0 atIndex:0];
     setb(e, w, 1);
@@ -3917,7 +4815,11 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
   {
     struct { uint32_t n, H; } a{n, H};
     e = rc.op("dl_eh_add");
-    [e setComputePipelineState:pipe("h4_draft_eh_add")];
+    [e setComputePipelineState:pipe(df21 ? "h4_draft_fuse012" : "h4_draft_eh_add")];
+    if (df21) {
+      setb(e, df_gate1, 5); setb(e, df_gate2, 6);
+      [e setBuffer:dl_maxd_b offset:0 atIndex:7];
+    }
     [e setBuffer:dx offset:0 atIndex:0];
     [e setBuffer:Yo offset:0 atIndex:1];
     setb(e, df_gate, 2);
@@ -3951,8 +4853,13 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       [e setBuffer:row_pos_b offset:0 atIndex:14];
       [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    mm(rc, "dl_qb", d.qb, qa_frag, Yq, M);
-    {
+    const bool specialize = df21 && (cfg().dfly_dense & 1u) && !(M==1 && cfg().mm1);
+    if (specialize && (dense_more_ & 512u) && d.qb.ksplit==1 &&
+        (d.qb.sgs==2 || d.qb.sgs==4) && d.nh==32 && d.qb.K==1024 &&
+        d.qb.N==8192 && d.qb.gs==128 && d.qb.bits==8) {
+      mm(rc,"dl_qb",d.qb,qa_frag,iq,M,nil,nil,0,0,0,false,qn_frag,d.nh);
+    } else {
+      mm(rc, "dl_qb", d.qb, qa_frag, Yq, M);
       QArgs a{M, d.nh, d.qb.N, 0, 16};
       e = rc.op("dl_q_prep");
       [e setComputePipelineState:pipe("h4_q_prep")];
@@ -3982,6 +4889,8 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       AttnArgs a{M, d.nh, 0, 0, window, 0, as_draft, DSELMAX, 1.0f / 16.0f, 16, t.kv_mode};
       a.direct = d_direct ? 1u : 0u;
       a.rsf = 16;
+      a.qfrag = specialize && (dense_more_ & 320u)==320u && kv_mode!=2u && d.kb.K==192 &&
+                d.kb.bits==8 && d.kb.gs==64 && d.kb.ksplit==1 && (d.kb.sgs==1 || d.kb.sgs==3);
       e = rc.op("dl_attn");
       [e setComputePipelineState:pipe("h4_attn_mma_dsa_lanes")];
       [e setBuffer:qlat offset:0 atIndex:0];
@@ -4110,11 +5019,20 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       add(dx, Yo, M);
     }
   }
-  rms(dx, M, df_norm, dh, nil);
+  rms(dx, M, df_norm, dh, df21 ? xn_frag : nil);
+  const bool early_hc = df21 && !df_has_ac && (cfg().dfly_fuse & 1u);
+  const bool stop = df21 && !df_has_ac && cfg().dfly_conf && (cfg().dfly_fuse & 2u) &&
+                    cut && n == 1 && draft_cut > 0 && max_D < MAXM;
+  if (df21) mm(rc, "dl_base", lm_head, xn_frag, df_base, M);
+  if (dl_hidden) {
+    // First three ordered K partitions, once over all draft rows.
+    rms(dh, M, df_hchn, nil, dfrag2, !early_hc);
+    mm(rc, "dl_hidden_gu", df_hcgu, dfrag2, dl_hidden, M);
+  }
 
   // ---- Step C: batched hidden correction (+ optional AttentiveCorrection) + draft head across all n lanes
-  const bool gate = draft_cut > 0;
-  const Lin& dhd = cfg().dhead_w8 ? lm_head : lm_head_w4;
+  const bool gate = df21 || draft_cut > 0;
+  const Lin& dhd = df21 ? df_lcout : (cfg().dhead_w8 ? lm_head : lm_head_w4);
   if (df_has_ac && df_ac_gated) {
     struct { uint32_t n, H; float eps; } a0{n, H, eps};
     e = rc.op("dl_ac_blk0_in");
@@ -4143,8 +5061,8 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
   for (uint32_t s2 = 0; s2 < max_D; s2++) {
     id<MTLBuffer> gb = dgate[gate ? s2 : 0];
     {
-      struct { uint32_t n, H, s2; float eps; } a{n, H, s2, eps};
-      e = rc.op("dl_hc_in");
+      struct { uint32_t n, H, s2; float eps; uint32_t first; } a{n, H, s2, eps, df21 ? 0u : 1u};
+      e = rc.op("dl_hc_in", !early_hc || s2 || dl_hidden);
       [e setComputePipelineState:pipe("h4_draft_hc_in")];
       [e setBuffer:dh offset:0 atIndex:0];
       setb(e, embed, 1); setb(e, df_hchn, 2); setb(e, df_hcen, 3);
@@ -4158,7 +5076,11 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
       [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     if (gate) {
-      mm(rc, "dl_hc_gu", df_hcgu, dfrag2, Ymlp, n, head_slots, gb, 1, 0, 0, true, mlp_frag, dhci, 3);
+      if (dl_hidden)
+        mm(rc, "dl_token_gu", df_hcgu, dfrag2, dl_hidden, n, head_slots, gb, 1, 0, 0, true, mlp_frag, dhci,
+           s2, false, true, dl_row0_b);
+      else
+        mm(rc, "dl_hc_gu", df_hcgu, dfrag2, Ymlp, n, head_slots, gb, 1, 0, 0, true, mlp_frag, dhci, 3);
       mm(rc, "dl_hc_dn", df_hcdn, mlp_frag, Yo, n, head_slots, gb, 1);
     } else {
       mm(rc, "dl_hc_gu", df_hcgu, dfrag2, Ymlp, n, nil, nil, 0, 0, 0, true, mlp_frag, dhci);
@@ -4290,6 +5212,28 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
         [e setBytes:&a length:sizeof a atIndex:7];
         [e dispatchThreads:MTLSizeMake(H, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
+    } else if (df21) {
+      e = rc.op("dl_lc_scale");
+      [e setComputePipelineState:pipe(stop ? "h4_lc_stop" : "h4_lc_scale")];
+      [e setBuffer:Yo offset:0 atIndex:0];
+      setb(e, df_lcscale, 1);
+      [e setBuffer:xn_frag offset:0 atIndex:2];
+      [e setBuffer:dl_maxd_b offset:0 atIndex:3];
+      [e setBuffer:gb offset:0 atIndex:4];
+      [e setBytes:&s2 length:4 atIndex:5];
+      [e setBuffer:dh offset:0 atIndex:6];
+      [e setBuffer:dl_row0_b offset:0 atIndex:7];
+      setb(e, df_conf, 8); setb(e, df_bias, 9);
+      [e setBuffer:dconf offset:(stop ? 0 : size_t(s2) * MAXM * 4) atIndex:10];
+      if (stop) {
+        struct { uint32_t stride; float cut; } sa{MAXM, draft_cut};
+        [e setBuffer:dgate[s2+1] offset:0 atIndex:11];
+        [e setBytes:&sa length:sizeof sa atIndex:12];
+        // The first proposal is mandatory. Lower-confidence suffixes
+        // are already excluded by the same ordered product on the host.
+        if (s2 && (cfg().dfly_fuse & 4u)) gb = dgate[s2+1];
+      }
+      [e dispatchThreads:MTLSizeMake(128, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
       struct { uint32_t n, H, s2; } a{n, H, s2};
       e = rc.op("dl_corr");
@@ -4305,25 +5249,60 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
     }
     if (gate) mm(rc, "dl_head", dhd, xn_frag, logits, n, head_slots, gb, 1);
     else mm(rc, "dl_head", dhd, xn_frag, logits, n);
-    {
-      e = rc.op("dl_pick");
-      [e setComputePipelineState:pipe("h4_pick_p_lanes")];
+    if (fast_pick) {
+      struct { uint32_t parts, s2; } a{parts, s2};
+      e = rc.op("dl_pick_parts");
+      [e setComputePipelineState:pipe("h4_lc_parts")];
       [e setBuffer:logits offset:0 atIndex:0];
+      [e setBuffer:df_base offset:0 atIndex:1];
+      [e setBuffer:dl_row0_b offset:0 atIndex:2];
+      [e setBuffer:dl_maxd_b offset:0 atIndex:3];
+      [e setBuffer:gb offset:0 atIndex:4];
+      [e setBytes:&a length:sizeof a atIndex:5];
+      [e setBuffer:dl_samp_b offset:size_t(s2) * MAXM * sizeof(SampRow) atIndex:6];
+      [e setBuffer:dl_parts offset:0 atIndex:7];
+      [e dispatchThreadgroups:MTLSizeMake(parts, n, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      e = rc.op("dl_pick_winner");
+      [e setComputePipelineState:pipe("h4_lc_winner")];
+      [e setBuffer:dl_parts offset:0 atIndex:0];
       [e setBuffer:dout offset:size_t(s2) * MAXM * 4 atIndex:1];
-      [e setBuffer:dl_samp_b offset:size_t(s2) * MAXM * sizeof(SampRow) atIndex:2];
-      [e setBuffer:dprob offset:size_t(s2) * MAXM * 4 atIndex:3];
-      [e setBuffer:dpmax offset:size_t(s2) * MAXM * 4 atIndex:4];
-      [e setBuffer:gb offset:0 atIndex:5];
-      [e setBuffer:dl_maxd_b offset:0 atIndex:6];
-      [e setBytes:&s2 length:4 atIndex:7];
-      [e setBuffer:dmarg offset:size_t(s2) * MAXM * 4 atIndex:8];
-      [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      [e setBuffer:gb offset:0 atIndex:2];
+      [e setBuffer:dl_maxd_b offset:0 atIndex:3];
+      [e setBytes:&a length:sizeof a atIndex:4];
+      [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+      if (df21) {
+        struct { uint32_t n, V, s2; } a{n, vocab, s2};
+        e = rc.op("dl_lc_add");
+        [e setComputePipelineState:pipe("h4_lc_add")];
+        [e setBuffer:logits offset:0 atIndex:0];
+        [e setBuffer:df_base offset:0 atIndex:1];
+        [e setBuffer:dl_row0_b offset:0 atIndex:2];
+        [e setBuffer:dl_maxd_b offset:0 atIndex:3];
+        [e setBuffer:gb offset:0 atIndex:4];
+        [e setBytes:&a length:sizeof a atIndex:5];
+        [e dispatchThreads:MTLSizeMake(vocab, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+      {
+        e = rc.op("dl_pick");
+        [e setComputePipelineState:pipe("h4_pick_p_lanes")];
+        [e setBuffer:logits offset:0 atIndex:0];
+        [e setBuffer:dout offset:size_t(s2) * MAXM * 4 atIndex:1];
+        [e setBuffer:dl_samp_b offset:size_t(s2) * MAXM * sizeof(SampRow) atIndex:2];
+        [e setBuffer:dprob offset:size_t(s2) * MAXM * 4 atIndex:3];
+        [e setBuffer:dpmax offset:size_t(s2) * MAXM * 4 atIndex:4];
+        [e setBuffer:gb offset:0 atIndex:5];
+        [e setBuffer:dl_maxd_b offset:0 atIndex:6];
+        [e setBytes:&s2 length:4 atIndex:7];
+        [e setBuffer:dmarg offset:size_t(s2) * MAXM * 4 atIndex:8];
+        [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      }
     }
-    if (gate && s2 + 1 < max_D) {
+    if (gate && !stop && s2 + 1 < max_D) {
       struct { uint32_t n_lanes, step, stride; float cut; } ga{n, s2 + 1, MAXM, draft_cut};
       e = rc.op("dl_gate");
       [e setComputePipelineState:pipe("h4_dgate_lanes")];
-      [e setBuffer:dprob offset:0 atIndex:0];
+      [e setBuffer:(df21 && cfg().dfly_conf ? dconf : dprob) offset:0 atIndex:0];
       [e setBuffer:dl_maxd_b offset:0 atIndex:1];
       [e setBuffer:dgate[s2 + 1] offset:0 atIndex:2];
       [e setBytes:&ga length:sizeof ga atIndex:3];
@@ -4334,12 +5313,16 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
     double m4_gpu_ms = -1.0;
     mtl4.commit_and_wait(&m4_gpu_ms);
     if (kv_pager) kv_pager_pool.unpin_all();
-    if (gpu_ms) *gpu_ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((host_now() - m4_t0) * 1e3);
+    const double ms = (m4_gpu_ms >= 0.0) ? m4_gpu_ms : ((host_now() - m4_t0) * 1e3);
+    if (gpu_ms) *gpu_ms = ms;
+    last_dlat = {0.0, 0.0, 0.0, ms, std::max(0.0, (host_now() - h_entry) * 1e3 - ms)};
+    if (profile) mtl4.resolve_prof(*profile);
   } else {
     if (rc.e) [rc.e endEncoding];
     [rc.cb commit];
     [rc.cb waitUntilCompleted];
     if (rc.cb.error) mtl::die("draft_lanes: command buffer failed", rc.cb.error);
+    if (profile) rc.resolve(*profile);
     if (kv_pager) kv_pager_pool.unpin_all();
     if (gpu_ms) *gpu_ms = mtl::gpu_seconds(rc.cb) * 1e3;
   }
@@ -4348,17 +5331,21 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
   const float* pp = (const float*)dprob.contents;
   const float* pm = (const float*)dpmax.contents;
   const float* pg = (const float*)dmarg.contents;
+  const float* pc = df21 ? (const float*)dconf.contents : nullptr;
+  if (df21 && n == 1) last_conf.resize(maxd[0]);
   for (uint32_t j = 0; j < n; j++) {
     const uint32_t md = maxd[j];
     res[j].toks.resize(md);
     res[j].probs.resize(md);
-    res[j].pmax.resize(md);
-    res[j].marg.resize(md);
+    if (!fast_pick) { res[j].pmax.resize(md); res[j].marg.resize(md); }
     for (uint32_t s2 = 0; s2 < md; s2++) {
       res[j].toks[s2] = po[s2 * MAXM + j];
-      res[j].probs[s2] = pp[s2 * MAXM + j];
-      res[j].pmax[s2] = pm[s2 * MAXM + j];
-      res[j].marg[s2] = pg[s2 * MAXM + j];
+      res[j].probs[s2] = (pc && cfg().dfly_conf ? pc : pp)[s2 * MAXM + j];
+      if (pc && n == 1) last_conf[s2] = pc[s2 * MAXM];
+      if (!fast_pick) {
+        res[j].pmax[s2] = pm[s2 * MAXM + j];
+        res[j].marg[s2] = pg[s2 * MAXM + j];
+      }
     }
     if (cut && md > 0) {
       size_t k_gpu = md;
@@ -4368,11 +5355,15 @@ std::vector<Model::DraftRes> Model::draft_lanes(const std::vector<DraftReq>& req
         while (k < md && c * res[j].probs[k] >= draft_cut) { c *= res[j].probs[k]; k++; }
         k_gpu = std::max<size_t>(k, 1);
       }
+      // Calibrate only after the original confidence gate. Any suffix
+      // the GPU skipped remains outside the eligible set.
+      const float power = cfg().confidence_power;
+      if (df21 && cfg().dfly_conf && power != 1.0f && power > 0 && std::isfinite(power))
+        for (size_t k = 0; k < k_gpu; ++k) res[j].probs[k] = std::pow(res[j].probs[k], power);
       const size_t keep = select_draft_k(res[j].probs, k_gpu, n);
       res[j].toks.resize(keep);
       res[j].probs.resize(keep);
-      res[j].pmax.resize(keep);
-      res[j].marg.resize(keep);
+      if (!fast_pick) { res[j].pmax.resize(keep); res[j].marg.resize(keep); }
     }
   }
   return res;

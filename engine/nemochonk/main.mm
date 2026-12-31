@@ -847,7 +847,9 @@ static int kv_check(const char* pack, uint32_t cap) {
 }
 } // namespace nemochonk
 
+#include "../core/cache_crypto.h"
 int main(int argc, char** argv) {
+  dankattn::crypto::disable_core_dumps();
   using namespace nemochonk;
   @autoreleasepool {
     if (argc < 3) mtl::die("usage: dankattn-nemochonk PACK MODE [ids.bin|tokens.json] [count|out.safetensors]");

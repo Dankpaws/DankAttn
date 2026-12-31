@@ -1,5 +1,43 @@
 # DankAttn (Hy4) Architecture, Benchmarks & Optimization Log
 
+## Hy4.1-Flash RC1 on M5 Ultra
+
+RC1 uses 42 layers. The first FFN is dense and each subsequent FFN routes to 16 of 512 experts. The 30 sliding-window layers and 12 sparse layers have different head counts and access patterns. Use separate prefill and decode settings. Keep Metal's precise math mode, the pack's existing group widths, the accumulation order and the target KV representation when comparing exact builds.
+
+### Proposal and target
+
+`HY4_DFLY21_DIR` selects a separate `dankattn-hy41-dfly21-sidecar-v1` directory with a W8 shard. Leave `HY4_NO_DFLY` **unset** to load it. `engine/hy4/dfly21.inc` checks the source revision, shapes, indices and byte ranges. The five dense layers use the target's selections and latent KV from layers 25, 29, 33, 37 and 41. The draft shares the target embedding and output weights. The verifier samples each proposed position with the target's own seed and filters, stopping at the first mismatch. Proposal confidence and prefix lookup only affect the work submitted. For a target-only HTTP control add `--no-spec`.
+
+### Image drafting on RC1
+
+Set `HY4_VISION_DFLY=1` to opt in. It supersedes `HY4_VISION_DRAFT` and defaults `HY4_VISION_M4` to 1. The ViT finishes on its own queue before the CPU stages embeddings. Image prefill, checkpoint and draft then use the same queue. With Metal 4 active, disabling staging or missing the resident index keeps image requests target-only. Keep `HY4_TOL=0`.
+
+For canonical retries set `HY4_VISION_CACHE=1 HY4_CANONICAL=1 HY4_PROMPT_ROW=1 HY4_PF_TAIL=1 HY4_PF_SUFFIX=1 HY4_PCACHE=0`. Compare against the same launch with `--no-spec`, then add `HY4_FRESH_PROMPTS=1` for a second control. Keep the image flags on for both controls so mixed batches use identical prefill arithmetic. Check image draft time and accepted rows on long answers, plus exact streamed tokens, finish reasons and logprobs on cold images, retries, changed pixels and grids, two-image turns and concurrent text.
+
+### Serving and replay
+
+* Use the frontend and engine from the same checkout. `HY4_TOOL_BITS` adds the OPSB speculative mask packet, with an ordered ID list or packed bitset for each row. `HY4_TOOL_CACHE` and `HY4_JSON_MASKS` accelerate transitions on the existing DFAs. Verify the masks against exhaustive scans with the actual RC1 tokenizer.
+* `HY4_CANONICAL` and `HY4_PF_TAIL` distinguish rows evaluated by prefill and decode. Re-ingest an incompatible suffix. `HY4_PROMPT_ROW` keeps the final FP32 logits and the draft inputs so an exact retry can use a fresh seed, grammar and penalties. Use `HY4_FRESH_PROMPTS=1` as a control. An image hit must also match the image inputs.
+* Paged slots may share physical prefix blocks. `HY4_KV_ADMIT` reserves room for the full completion and verification tail. Size `HY4_KV_POOL_CAP` for the combined workload. The individual context limit can be larger than the simultaneous fair share.
+* Check text, tools, images, cancellation and parallel requests independently. A correct greedy sample can still hide a changed score or a late stream.
+
+### Measurement
+
+Run `sh tests/ci_hy4_cpu.sh` on Linux or macOS for offline serving and pager checks. Set `PYTHON` to the frontend interpreter and `HY41_TEST_PACK` to the RC1 directory for tokenizer and template coverage. This command does not start a model. The broader `tests/ci_cpu.sh` also needs the distribution's installer, additional model packages and integration tests.
+
+Build with `sh build.sh hy4`. Give `build/dankattn-hy4` a pack directory and a test mode. Use the same little-endian uint32 token file for each build.
+
+| Mode and arguments | What to check |
+|---|---|
+| `score ids.bin /dev/null` | The digest covers raw FP32 logits. Set `HY4_SCORE_PREFILL` to exercise an aligned prefill before the measured suffix. |
+| `vtest ids.bin 16` | Each verification row matches a separate step. |
+| `ntest ids.bin 3` | Independent and joint logits match with three configured lanes. |
+| `forktest ids.bin 3` | Checkpoint restore and donor rewrites preserve child logits with a paged pool. |
+| `bench ids.bin 1,3,5,8,16` | Compare wall time by block length, separating prefill. |
+| `pfsweep ids.bin 17,128,512,2048` | Compare prefill wall time and final-row hashes on fresh prefixes. |
+
+`HY4_ROUTE_HIST=1` reports per-layer expert reuse aggregated over each block. The CLI records kernel profiles separately from timed repetitions. On a single speculative HTTP stream the counter adds GPU work, so pair its per-round counts with a replay using the same input, output, sampling parameters and accepted draft count with counters off. A one-read estimate of distinct linear weights and scales excludes activation traffic, cache effects, KV transfers, paging and Engram reads. Report physical controller measurements separately.
+
 ## Serving at `fb3e2ad`
 
 `dankattn pull hy4` selects the active `pack-v4-h128-w6`. The v3 pack

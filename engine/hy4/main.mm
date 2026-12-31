@@ -6,6 +6,7 @@
 #include "hy4.h"
 #include "../core/cli.h"
 #include <map>
+#include <bit>
 #include <tuple>
 #include "spec.inc"
 #include "serve.inc"
@@ -20,10 +21,11 @@ static void prefill(hy4::Model& m, const std::vector<uint32_t>& ids, double* ms,
   double t = 0;
   if (!chunk) chunk = m.MR;
   const bool want_async = hy4::env_b("HY4_PF_ASYNC", true);
-  for (size_t i = 0; i < ids.size(); i += chunk) {
-    const bool last = (i + chunk >= ids.size());
-    std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(ids.size(), i + chunk));
-    if (!last) m.next_hint.assign(ids.begin() + i + chunk, ids.begin() + std::min(ids.size(), i + 2 * chunk));
+  for (size_t i = 0, n; i < ids.size(); i += n) {
+    n = hy4::prefill_count(ids.size(), ids.size() - i, chunk);
+    const bool last = (i + n >= ids.size());
+    std::vector<uint32_t> c(ids.begin() + i, ids.begin() + i + n);
+    if (!last) m.next_hint.assign(ids.begin() + i + n, ids.begin() + std::min(ids.size(), i + n + chunk));
     double g = 0;
     const bool use_async = want_async && !last && !ms;
     m.step(c, ms ? &g : nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr,
@@ -33,13 +35,17 @@ static void prefill(hy4::Model& m, const std::vector<uint32_t>& ids, double* ms,
   if (ms) *ms = t;
 }
 
+#include "forktest.inc"
+
+#include "../core/cache_crypto.h"
 int main(int argc, char** argv) {
+  dankattn::crypto::disable_core_dumps();
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   // HY4_QOS=1 (default on): run the engine thread (it commits every command buffer) at user-interactive QoS
   // to avoid 16.7 / 33 ms 60 Hz frame-boundary GPU-queue stalls on short draft command buffers (100% bit-exact).
   if (hy4::env_b("HY4_QOS", true)) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   @autoreleasepool {
-    if (argc < 3) { fprintf(stderr, "usage: dankattn-hy4 <pack> serve | score|gen|spec|prof|pprof|vtest|ptest <ids.bin> ...\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: dankattn-hy4 <pack> serve | score|score-batch|gen|spec|prof|pprof|vtest|ptest <ids.bin> ...\n"); return 2; }
     const std::string mode = argv[2];
     if (mode == "serve") {  // dankattn-hy4 <pack> serve  (HY4_CAP tokens)
       hy4::Model m(argv[1], getenv("HY4_CAP") ? atoi(getenv("HY4_CAP")) : 262144);
@@ -78,10 +84,130 @@ int main(int argc, char** argv) {
       cmp("ref_w8  ", ref_w8);
       return 0;
     }
+    if (mode == "score" && argc < 5) return 2;
+    if (mode == "score-batch" && (argc < 5 || (argc - 3) % 2)) {
+      fprintf(stderr, "score-batch expects pairs of <ids.bin> <logits.f16>\n");
+      return 2;
+    }
     auto ids = read_ids(argv[3]);
     const uint32_t cap = getenv("HY4_CAP") ? atoi(getenv("HY4_CAP")) : 32768;
     hy4::Model m(argv[1], cap);
     if (getenv("HY4_TEMP")) { m.temp = float(atof(getenv("HY4_TEMP"))); m.seed = getenv("HY4_SEED") ? strtoull(getenv("HY4_SEED"), nullptr, 10) : 1; }
+    if (mode == "forktest") return fork_test(m, ids);
+    const bool want_counts = hy4::env_b("HY4_ROUTE_HIST",false);
+    // Attribute work on exactly the rows used for the route-count
+    // measurement. Timed repetitions never enable per-kernel timestamps.
+    auto report_ops = [](uint32_t rows, const std::map<std::string,double>& profile) {
+      for (const auto& [name,ms] : profile)
+        fprintf(stderr,"cost %u %s %.6f\n",rows,name.c_str(),ms);
+    };
+    auto route_counts = [&](uint32_t rows) {
+      const auto* st = static_cast<const uint32_t*>(m.moestat.contents);
+      uint32_t experts = 0, routes = 0, groups[5] = {}, shapes[7] = {};
+      uint64_t bytes[6] = {};
+      for (uint32_t li = 0; li < m.nL; li++) {
+        const auto& layer = m.L[li];
+        if (layer.dense) continue;
+        const uint64_t cost = layer.expert_bytes();
+        experts += st[li];
+        bytes[0] += cost * st[li];
+        if (rows <= hy4::MAXM) continue;
+        uint32_t active = 0, sum = 0;
+        for (uint32_t i=0; i<m.E; ++i) {
+          const uint32_t n = st[m.nL+li*m.E+i];
+          if (!n) continue;
+          sum += n;
+          ++active;
+          ++shapes[n <= 4 ? 0 : n <= 8 ? 1 : n<=16 ? 2 : n<=32 ? 3 : n<=64 ? 4 : n<=128 ? 5 : 6];
+          for (uint32_t j=0; j<5; ++j) {
+            const uint32_t tile = j == 4 ? 128u : 16u*(j+1);
+            const uint32_t count = (n + tile-1)/tile;
+            groups[j] += count;
+            bytes[j+1] += cost*count;
+          }
+        }
+        if (active != st[li] || sum != rows*m.topk) mtl::die("route count mismatch");
+        routes += sum;
+      }
+      fprintf(stderr,"routes %u active %u total %u tiles",rows,experts,routes);
+      for (auto g : groups) fprintf(stderr," %u",g);
+      fprintf(stderr," bytes");
+      for (auto b : bytes) fprintf(stderr," %llu",(unsigned long long)b);
+      fprintf(stderr," sizes");
+      for (auto t : shapes) fprintf(stderr," %u",t);
+      fprintf(stderr,"\n");
+    };
+    if (mode == "suffix") {
+      // Compare the last FP32 row and sixteen subsequent decode rows
+      // with the same input evaluated as a single prefill. Rewind over
+      // the suffix and those rows before each alternative partition.
+      const uint32_t n = argc>4 ? uint32_t(atoi(argv[4])) : 1024;
+      if (n < 64 || ids.size() < n+16 || m.MR < n) return 2;
+      std::vector<uint32_t> prefix(ids.begin(),ids.begin()+n);
+      std::vector<uint32_t> tail(ids.begin()+n,ids.begin()+n+16);
+      std::vector<float> next, got;
+      m.step(prefix);
+      const size_t bytes = size_t(m.vocab)*sizeof(float);
+      std::vector<uint8_t> ref(bytes);
+      memcpy(ref.data(),m.logits.contents,bytes);
+      m.step(tail,nullptr,&next);
+      for (uint32_t k : {1u,2u,3u,4u,5u,6u,7u,8u,9u,10u,11u,12u,13u,14u,15u,16u,17u,32u}) {
+        if (!m.can_truncate(n-k)) return 3;
+        m.truncate(n-k);
+        const auto t0 = std::chrono::steady_clock::now();
+        m.step({ids.begin()+n-k,ids.begin()+n},nullptr,nullptr,nullptr,
+               nullptr,0,nullptr,nullptr,true,false,k<=hy4::MAXM);
+        const auto ms = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count()*1e3;
+        const bool match = !memcmp(ref.data(),m.logits.contents,bytes);
+        m.step(tail,nullptr,&got);
+        const bool future = got.size()==next.size() && !memcmp(got.data(),next.data(),next.size()*sizeof(float));
+        fprintf(stderr,"suffix %u of %u %.3f ms current %d next %d\n",k,n,ms,int(match),int(future));
+        if (!match || !future) return 1;
+      }
+      return 0;
+    }
+    if (mode == "pfsweep") {
+      // Independent fresh prefixes. A profiled warm-up precedes three
+      // unprofiled measurements; reset and fingerprinting are excluded.
+      const std::string rl = argc > 4 ? argv[4] : "17,48,96,192,256,512,1024";
+      for (size_t s=0; s<rl.size();) {
+        const size_t end=std::min(rl.size(),rl.find(',',s));
+        const uint32_t count=uint32_t(atoi(rl.substr(s,end-s).c_str()));
+        if (count <= hy4::MAXM || count > m.MR || count > ids.size())
+          mtl::die("pfsweep: input must fit in a single prefill chunk");
+        s=end+1;
+        std::vector<uint32_t> rows(ids.begin(),ids.begin()+count);
+        std::map<std::string,double> pr;
+        uint64_t ref=0;
+        double elapsed[3]={};
+        for (int rep=-1;rep<3;++rep) {
+          m.reset();
+          const auto t0=std::chrono::steady_clock::now();
+          double gpu=0;
+          if (want_counts && rep<0) m.moe_probe = 16;
+          m.step(rows,&gpu,nullptr,rep<0?&pr:nullptr);
+          if (want_counts && rep<0) {
+            route_counts(count);
+            report_ops(count,pr);
+            m.moe_probe = 0;
+          }
+          const double dt=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count()*1e3;
+          const auto* p=static_cast<const unsigned char*>(m.logits.contents);
+          uint64_t hash=14695981039346656037ull;
+          for (size_t j=0;j<m.vocab*sizeof(float);++j) { hash^=p[j]; hash*=1099511628211ull; }
+          if (rep<0) ref=hash;
+          else {
+            if (hash!=ref) mtl::die("pfsweep: repeated logits differ");
+            elapsed[rep]=dt;
+          }
+        }
+        std::sort(elapsed,elapsed+3);
+        fprintf(stderr,"pfsweep %u rows wall %.3f %.3f %.3f gu %.3f dn %.3f attn %.3f logits %016llx\n",
+                count,elapsed[0],elapsed[1],elapsed[2],pr["mm.moe_gu"],pr["mm.moe_dn"],pr["attn"],
+                (unsigned long long)ref);
+      }
+      return 0;
+    }
     if (mode == "bench") {
       // dankattn-hy4 <pack> bench <ids.bin> [rows,...]: prefill the prompt in MR-row chunks (GPU tok/s), then the
       // mean GPU and wall ms of an R-row step after it (verify-sized steps, truncated back), 3 warm + 10 timed
@@ -100,6 +226,18 @@ int main(int argc, char** argv) {
         const uint32_t R = atoi(rl.substr(s, e - s).c_str());
         s = e + 1;
         std::vector<uint32_t> rows(ids.end() - 16, ids.end() - 16 + R);
+        if (want_counts) {
+          m.moe_probe = 16;
+          m.step(rows);
+          route_counts(R);
+          m.truncate(p);
+          m.moe_probe = 0;
+          std::map<std::string,double> pr;
+          double prof_ms=0.;
+          m.step(rows,&prof_ms,nullptr,&pr);
+          report_ops(R,pr);
+          m.truncate(p);
+        }
         for (int w = 0; w < 3; w++) { m.step(rows); m.truncate(p); }
         double g = 0, gt = 0;
         auto t0 = std::chrono::steady_clock::now();
@@ -109,23 +247,31 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
-    if (mode == "score") {
-      // HY4_SCORE_PREFILL=N: positions < N go through the prefill path (MR-row chunks); their logits are
-      // written as zeros, so the file keeps one row per position
-      const size_t np = getenv("HY4_SCORE_PREFILL") ? std::min<size_t>(atoi(getenv("HY4_SCORE_PREFILL")), ids.size()) / 16 * 16 : 0;
-      std::vector<float> lg;
-      const auto res = dankattn::cli::run_score(
-          argv[4], ids, size_t(m.vocab), np, hy4::MAXM,
-          [&](size_t npre, double*) {
-            prefill(m, std::vector<uint32_t>(ids.begin(), ids.begin() + npre), nullptr);
-          },
-          [&](const std::vector<uint32_t>& c, double* ms, const float** out_p, size_t* out_n) {
-            m.step(c, ms, &lg);
-            *out_p = lg.data();
-            *out_n = lg.size();
-          });
-      fprintf(stderr, "scored %zu tokens, GPU %.1f ms, logits hash %016llx\n",
-              ids.size(), res.gpu_ms, (unsigned long long)res.hash);
+    if (mode == "score" || mode == "score-batch") {
+      // Independent chunks share the model load, never their sequence state.
+      for (int a = 3; a < (mode == "score" ? 5 : argc); a += 2) {
+        if (a > 3) {
+          m.reset();
+          ids = read_ids(argv[a]);
+        }
+        if (ids.empty() || ids.size() > m.cap) mtl::die("score: invalid chunk length");
+        // HY4_SCORE_PREFILL=N: positions < N go through the prefill path (MR-row chunks); their logits are
+        // written as zeros, so the file keeps one row per position
+        const size_t np = getenv("HY4_SCORE_PREFILL") ? std::min<size_t>(atoi(getenv("HY4_SCORE_PREFILL")), ids.size()) / 16 * 16 : 0;
+        std::vector<float> lg;
+        const auto res = dankattn::cli::run_score(
+            argv[a+1], ids, size_t(m.vocab), np, hy4::MAXM,
+            [&](size_t npre, double*) {
+              prefill(m, std::vector<uint32_t>(ids.begin(), ids.begin() + npre), nullptr);
+            },
+            [&](const std::vector<uint32_t>& c, double* ms, const float** out_p, size_t* out_n) {
+              m.step(c, ms, &lg);
+              *out_p = lg.data();
+              *out_n = lg.size();
+            });
+        fprintf(stderr, "scored %zu tokens, GPU %.1f ms, logits hash %016llx\n",
+                ids.size(), res.gpu_ms, (unsigned long long)res.hash);
+      }
     } else if (mode == "gen") {
       const uint32_t n = argc > 4 ? atoi(argv[4]) : 64;
       double pms;
@@ -308,9 +454,10 @@ int main(int argc, char** argv) {
       // reference: the same prefill (the whole prompt in MR-row chunks), then plain decoding
       std::vector<uint32_t> ref;
       uint32_t t = 0;
-      for (size_t i = 0; i < ids.size(); i += m.MR) {
-        if (i + m.MR < ids.size()) m.next_hint.assign(ids.begin() + i + m.MR, ids.begin() + std::min(ids.size(), i + 2 * m.MR));
-        t = m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min(ids.size(), i + m.MR))).back();
+      for (size_t i = 0, step; i < ids.size(); i += step) {
+        step = hy4::prefill_count(ids.size(), ids.size() - i, m.MR);
+        if (i + step < ids.size()) m.next_hint.assign(ids.begin() + i + step, ids.begin() + std::min(ids.size(), i + step + m.MR));
+        t = m.step(std::vector<uint32_t>(ids.begin() + i, ids.begin() + std::min(ids.size(), i + step))).back();
       }
       double plain = 0;
       ref.push_back(t);
@@ -318,9 +465,10 @@ int main(int argc, char** argv) {
       m.reset();
       // prefill the whole prompt; its last chunk leaves the source row for the first draft
       uint32_t b = 0, sx = 0, ss = 0;
-      for (size_t i = 0; i < ids.size(); i += m.MR) {
-        std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(ids.size(), i + m.MR));
-        if (i + m.MR < ids.size()) m.next_hint.assign(ids.begin() + i + m.MR, ids.begin() + std::min(ids.size(), i + 2 * m.MR));
+      for (size_t i = 0, step; i < ids.size(); i += step) {
+        step = hy4::prefill_count(ids.size(), ids.size() - i, m.MR);
+        std::vector<uint32_t> c(ids.begin() + i, ids.begin() + std::min(ids.size(), i + step));
+        if (i + step < ids.size()) m.next_hint.assign(ids.begin() + i + step, ids.begin() + std::min(ids.size(), i + step + m.MR));
         auto o = m.step(c);
         b = o.back();
         sx = ss = c.size() > hy4::MAXM ? 0 : uint32_t(c.size()) - 1;
@@ -336,7 +484,8 @@ int main(int argc, char** argv) {
       while (out.size() < n) {
         const auto r0 = std::chrono::steady_clock::now();
         const double g0 = sp.st.draft_ms + sp.st.verify_ms, e0 = m.eng_wait_ms;
-        sp.round(m, b, sx, ss, out, [&](uint32_t t) { return t == m.eos; });
+        sp.round(m, b, sx, ss, out, [&](uint32_t t) { return t == m.eos; },
+                 nullptr, n - uint32_t(out.size()));
         const auto r1 = std::chrono::steady_clock::now();
         const double w = std::chrono::duration<double>(r1 - r0).count() * 1e3;
         rt.push_back({std::chrono::duration<double>(r0 - t0).count() * 1e3, w, w - (sp.st.draft_ms + sp.st.verify_ms - g0),
@@ -472,8 +621,12 @@ int main(int argc, char** argv) {
       m.truncate(p - back);
       m.step(tail, nullptr, &a2);
       m.reset();
-      for (auto& l : m.L)  // no stale rows can help
-        for (id<MTLBuffer> b : {l.lat, l.tokring, l.bk}) if (b) memset(b.contents, 0x5A, b.length);
+      for (auto& l : m.L) {  // no stale rows can help
+        for (id<MTLBuffer> b : {l.lat, l.tokring}) if (b) memset(b.contents, 0x5A, b.length);
+        if (!m.bk_slab && l.bk) memset(l.bk.contents, 0x5A, l.bk.length);
+      }
+      for (auto& chunks : m.bk_chunks)
+        for (id<MTLBuffer> b : chunks) if (b) memset(b.contents, 0x5A, b.length);
       if (m.load_prefix(path, &lms) != p) { fprintf(stderr, "ctest: load failed\n"); return 1; }
       m.step(tail, nullptr, &b);
       m.truncate(p - back);

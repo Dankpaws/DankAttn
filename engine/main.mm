@@ -255,7 +255,9 @@ int run_spec_bench(int argc, char** argv);
 int run_capsule_build(int argc, char** argv);
 int run_capsule_query(int argc, char** argv);
 #endif
+#include "core/cache_crypto.h"
 int main(int argc, char** argv) {
+  dankattn::crypto::disable_core_dumps();
   dankattn::adopt_legacy_env();  // OPUS_* -> DANKATTN_* before anything reads the environment
   @autoreleasepool {
     if (argc < 3) { fprintf(stderr, "usage: dankattn <pack> score|gen|minds|spec|vtest|prof|serve ...\n"); return 2; }

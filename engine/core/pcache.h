@@ -40,14 +40,15 @@ inline bool cache_name(const std::string& name, const std::string& ext) {
 // Called with exclusive ownership of the cache child directory. Leave foreign files alone.
 template <typename Entry, typename LoadFn>
 inline bool scan_dir(const std::string& dir, const std::string& ext,
-                     std::vector<Entry>& ents, uint64_t& clock, size_t& out_total, LoadFn&& load_fn) {
+                     std::vector<Entry>& ents, uint64_t& clock, size_t& out_total, LoadFn&& load_fn,
+                     bool (*matches)(const std::string&, const std::string&) = cache_name) {
   DIR* d = opendir(dir.c_str());
   if (!d) return false;
   std::vector<std::pair<double, Entry>> found;
   while (dirent* de = readdir(d)) {
     const std::string n = de->d_name;
-    const bool stale = cache_name(n, ext + ".tmp");
-    if (!stale && !cache_name(n, ext)) continue;
+    const bool stale = matches(n, ext + ".tmp");
+    if (!stale && !matches(n, ext)) continue;
     Entry en;
     en.path = dir + "/" + n;
     struct stat st{};

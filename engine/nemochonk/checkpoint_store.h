@@ -1,6 +1,8 @@
 #pragma once
+#include "../core/cache_crypto.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +12,8 @@
 #include <fstream>
 #include <span>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -128,10 +132,20 @@ inline Hash128 checkpoint_hash(uint64_t pack_fp, const uint32_t* ids, size_t n_t
   return hash128_step(pack_fp, h, ids, n_tokens * sizeof(uint32_t), 0x544F4B53ull);
 }
 
+constexpr uint32_t PAGE_FLAG_HAS_MTP   = 1u << 0;
+constexpr uint32_t PAGE_FLAG_LZ4       = 1u << 1;
+constexpr uint32_t PAGE_FLAG_ENCRYPTED = 1u << 2;
+
+constexpr uint32_t CKPT_FLAG_SPEC      = 1u << 0;
+constexpr uint32_t CKPT_FLAG_LOGITS    = 1u << 1;
+constexpr uint32_t CKPT_FLAG_HAS_MTP   = 1u << 2;
+constexpr uint32_t CKPT_FLAG_LZ4_BODY  = 1u << 3;
+constexpr uint32_t CKPT_FLAG_ENCRYPTED = 1u << 4;
+
 struct PageHeader {
   uint32_t magic = PAGE_MAGIC;
   uint32_t version = FORMAT_VER;
-  uint32_t flags = 0; // bit 0: has_mtp, bit 1: lz4
+  uint32_t flags = 0; // bit 0: has_mtp, bit 1: lz4, bit 2: encrypted (AES-256-GCM)
   uint32_t n_dsa = TRUNK_LAYERS;
   uint32_t page_size = PAGE_TOKENS;
   uint32_t subblock_size = SUBBLOCK_TOKENS;
@@ -145,7 +159,7 @@ struct PageHeader {
 struct CkptHeader {
   uint32_t magic = CKPT_MAGIC;
   uint32_t version = FORMAT_VER;
-  uint32_t flags = 0; // bit 0: speculative, bit 1: has_logits, bit 2: has_mtp, bit 3: lz4_body
+  uint32_t flags = 0; // bit 0: spec, bit 1: logits, bit 2: has_mtp, bit 3: lz4_body, bit 4: encrypted
   uint32_t n_tokens = 0;
   uint32_t n_imm_pages = 0;
   uint32_t tail_tokens = 0;
@@ -170,17 +184,20 @@ struct CkptHeader {
 
   bool valid_layout(uint64_t fp, uint64_t file_bytes) const {
     if (magic != CKPT_MAGIC || version != FORMAT_VER || pack_fp != fp || page_size != PAGE_TOKENS ||
-        (flags & ~15u) || !n_tokens || n_tokens > (1u << 20) || pending > n_tokens || pending > 16) return false;
+        (flags & ~31u) || !n_tokens || n_tokens > (1u << 20) || pending > n_tokens || pending > 16) return false;
     const bool draft = (flags & 5u) == 5u;
     if (draft && (!pending || mtp_pos != n_tokens - pending)) return false;
     if (n_imm_pages != (draft ? mtp_pos : n_tokens) / PAGE_TOKENS ||
         tail_tokens != n_tokens - n_imm_pages * PAGE_TOKENS ||
         tail_kv_bytes != tail_raw_bytes(tail_tokens, flags & 4u)) return false;
-    const uint64_t header = sizeof(*this) + n_tokens * sizeof(uint32_t) + n_imm_pages * sizeof(Hash128);
+    const bool enc = (flags & CKPT_FLAG_ENCRYPTED) != 0;
+    const uint64_t aead = enc ? dankattn::crypto::AEAD_OVERHEAD : 0;
+    const uint64_t header = sizeof(*this) + n_tokens * sizeof(uint32_t) + n_imm_pages * sizeof(Hash128) + aead;
     if (header > file_bytes || stored_body_bytes != file_bytes - header ||
-        gdp_bytes > UINT64_MAX - tail_kv_bytes) return false;
+        stored_body_bytes < aead || gdp_bytes > UINT64_MAX - tail_kv_bytes) return false;
     const uint64_t raw = gdp_bytes + tail_kv_bytes;
-    return flags & 8u ? stored_body_bytes && stored_body_bytes < raw : stored_body_bytes == raw;
+    const uint64_t plain_body = stored_body_bytes - aead;
+    return (flags & CKPT_FLAG_LZ4_BODY) ? (plain_body && plain_body < raw) : (plain_body == raw);
   }
 };
 
@@ -443,20 +460,38 @@ public:
   uint64_t quota_bytes = 64ull << 30;
   uint32_t min_tokens = 1024;
   bool use_lz4 = true;
+  bool encrypt = true;
   bool enabled = false;
+  dankattn::crypto::Context crypto;
   uint64_t clock = 0;
   uint64_t total_bytes = 0;
   std::vector<DiskCkptMeta> ckpts;
   std::unordered_map<Hash128, uint64_t, Hash128Hasher> page_sizes;
   StoreStats stats;
 
+  // encrypt_opt: <0 reads DANKATTN_CACHE_ENCRYPT (default on), 0 = plaintext opt-out, >0 = encrypted.
   bool init(const std::string& dir, uint64_t fingerprint, uint64_t quota_gib = 64,
-            uint32_t min_toks = 1024, bool lz4 = true) {
+            uint32_t min_toks = 1024, bool lz4 = true, int encrypt_opt = -1) {
     if (dir.empty()) return false;
     namespace fs = std::filesystem;
-    // Quota collection operates on one pack's files. A different pack or
-    // format in the same cache directory must not lose its backing pages.
-    root = fs::path(dir) / ("v" + std::to_string(FORMAT_VER) + "-" + std::to_string(fingerprint));
+    enabled = false;
+    crypto.reset();
+    encrypt = (encrypt_opt < 0) ? dankattn::crypto::cache_encrypt_enabled() : (encrypt_opt != 0);
+    std::string dir_name = "v" + std::to_string(FORMAT_VER) + "-" + std::to_string(fingerprint);
+    if (encrypt) {
+      std::string err;
+      if (!crypto.init_persistent(&err)) {
+        // Fail closed: never silently downgrade to plaintext when encryption is enabled.
+        std::fprintf(stderr, "nc_kv_store: cache encryption init failed (refusing plaintext fallback): %s\n",
+                     err.c_str());
+        return false;
+      }
+      dir_name += "-enc-" + crypto.key_fp_hex();
+    }
+    // Quota collection operates on one pack's files. A different pack,
+    // format, or key in the same cache directory must not lose its backing pages.
+    const fs::path base(dir);
+    root = base / dir_name;
     pages_dir = root / "pages";
     ckpts_dir = root / "ckpts";
     tmp_dir = root / "tmp";
@@ -471,11 +506,29 @@ public:
     if (ec) return false;
     fs::create_directories(tmp_dir, ec);
     if (ec) return false;
+    ::chmod(base.c_str(), 0700);
+    ::chmod(root.c_str(), 0700);
+    ::chmod(pages_dir.c_str(), 0700);
+    ::chmod(ckpts_dir.c_str(), 0700);
+    ::chmod(tmp_dir.c_str(), 0700);
     // Clean any interrupted staging files.
     for (auto& e : fs::directory_iterator(tmp_dir, ec)) fs::remove(e.path(), ec);
     enabled = true;
     scan_disk();
     return true;
+  }
+
+  // Key on-disk page and checkpoint IDs via HMAC-SHA384 when encryption is enabled so
+  // filenames do not reveal unkeyed prompt hashes while preserving deterministic dedup.
+  Hash128 disk_id(Hash128 raw) const {
+    if (!encrypt) return raw;
+    uint64_t buf[2] = {raw.h0, raw.h1};
+    uint8_t mac[48] = {};
+    if (!crypto.hmac_sha384("dankattn/v1/nc-id", buf, sizeof(buf), mac)) return raw;
+    Hash128 out{};
+    std::memcpy(&out.h0, mac, 8);
+    std::memcpy(&out.h1, mac + 8, 8);
+    return out;
   }
 
   std::filesystem::path page_path(const Hash128& h) const {
@@ -503,12 +556,14 @@ public:
     std::vector<std::pair<fs::file_time_type, size_t>> recency;
     std::error_code ec;
 
+    const uint64_t max_page_file = sizeof(PageHeader) + page_raw_bytes(true) +
+                                   (encrypt ? dankattn::crypto::AEAD_OVERHEAD : 0);
     for (auto& e : fs::directory_iterator(pages_dir, ec)) {
       if (!e.is_regular_file() || e.path().extension() != ".ncp") continue;
       Hash128 h{};
       if (!parse_hex128(e.path().stem().string(), h)) continue;
       uint64_t sz = e.file_size(ec);
-      if (!ec && sz > sizeof(PageHeader) && sz <= sizeof(PageHeader) + page_raw_bytes(true)) {
+      if (!ec && sz > sizeof(PageHeader) && sz <= max_page_file) {
         page_sizes[h] = sz;
         total_bytes += sz;
       }
@@ -524,6 +579,8 @@ public:
       if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) continue;
       const uint64_t bytes = e.file_size(ec);
       if (ec || !hdr.valid_layout(pack_fp, bytes)) continue;
+      const bool file_enc = (hdr.flags & CKPT_FLAG_ENCRYPTED) != 0;
+      if (file_enc != encrypt) continue;
       DiskCkptMeta m;
       m.id = id;
       m.path = e.path();
@@ -540,13 +597,25 @@ public:
       m.gdp_bytes = hdr.gdp_bytes;
       m.ids.resize(hdr.n_tokens);
       m.page_hashes.resize(hdr.n_imm_pages);
-      if (!in.read(reinterpret_cast<char*>(m.ids.data()), size_t(hdr.n_tokens) * sizeof(uint32_t))) continue;
-      if (hdr.n_imm_pages &&
-          !in.read(reinterpret_cast<char*>(m.page_hashes.data()), size_t(hdr.n_imm_pages) * sizeof(Hash128)))
-        continue;
-      if (hdr.index_hash != hdr.checksum(id, m.page_hashes) ||
-          id != checkpoint_hash(pack_fp, m.ids.data(), m.ids.size(), m.mtp_pos, m.pending, m.speculative,
-                                m.has_logits, m.adapter, m.has_mtp)) continue;
+      const size_t ids_bytes = size_t(hdr.n_tokens) * sizeof(uint32_t);
+      const size_t ph_bytes = size_t(hdr.n_imm_pages) * sizeof(Hash128);
+      if (file_enc) {
+        std::vector<uint8_t> idx_sealed(ids_bytes + ph_bytes + dankattn::crypto::AEAD_OVERHEAD);
+        if (!in.read(reinterpret_cast<char*>(idx_sealed.data()), idx_sealed.size())) continue;
+        std::vector<uint8_t> idx_plain;
+        if (!crypto.open("dankattn/v1/nc-ckpt-idx", &hdr, sizeof(hdr),
+                         idx_sealed.data(), idx_sealed.size(), idx_plain) ||
+            idx_plain.size() != ids_bytes + ph_bytes)
+          continue;
+        std::memcpy(m.ids.data(), idx_plain.data(), ids_bytes);
+        if (ph_bytes) std::memcpy(m.page_hashes.data(), idx_plain.data() + ids_bytes, ph_bytes);
+      } else {
+        if (!in.read(reinterpret_cast<char*>(m.ids.data()), ids_bytes)) continue;
+        if (ph_bytes && !in.read(reinterpret_cast<char*>(m.page_hashes.data()), ph_bytes)) continue;
+      }
+      const Hash128 expect_id = disk_id(checkpoint_hash(pack_fp, m.ids.data(), m.ids.size(), m.mtp_pos,
+                                                        m.pending, m.speculative, m.has_logits, m.adapter, m.has_mtp));
+      if (hdr.index_hash != hdr.checksum(id, m.page_hashes) || id != expect_id) continue;
       bool all_pages_present = true;
       for (const auto& ph : m.page_hashes) {
         if (!page_sizes.count(ph)) { all_pages_present = false; break; }
@@ -634,8 +703,9 @@ public:
         }
       }
     }
-    const auto cid = replacing ? replacing->id : checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending,
-                                                                speculative, has_logits, adapter, kv.has_mtp);
+    const auto cid = replacing ? replacing->id
+                               : disk_id(checkpoint_hash(pack_fp, ids, n_tokens, mtp_pos, pending,
+                                                         speculative, has_logits, adapter, kv.has_mtp));
     if (!replacing) {
       for (auto& c : ckpts)
         if (c.id == cid) { replacing = &c; break; }
@@ -671,7 +741,7 @@ public:
       return it != page_sizes.end() && std::filesystem::file_size(page_path(h), ec) == it->second && !ec;
     };
     uint32_t deduped = 0;
-    std::vector<uint8_t> raw_page, comp_page;
+    std::vector<uint8_t> raw_page, comp_page, enc_page;
     for (uint32_t p = 0; p < n_imm_pages; ++p) {
       const uint32_t pid = phys_pids[p];
       const Hash128 prefix = page_hashes[p];
@@ -685,7 +755,7 @@ public:
       }
       pack_full_page(kv, pid, raw_page);
       const auto digest = fnv1a_64(raw_page.data(), raw_page.size());
-      ph = page_id(pack_fp, prefix, digest);
+      ph = disk_id(page_id(pack_fp, prefix, digest));
       if (live) *live = {page_gens[p], prefix, ph};
       if (page_present(ph)) {
         ++deduped;
@@ -697,16 +767,27 @@ public:
       const size_t payload_sz = compressed ? comp_page.size() : raw_page.size();
 
       PageHeader phdr{};
-      phdr.flags = (kv.has_mtp ? 1u : 0u) | (used_lz4 ? 2u : 0u);
+      phdr.flags = (kv.has_mtp ? PAGE_FLAG_HAS_MTP : 0u) |
+                   (used_lz4 ? PAGE_FLAG_LZ4 : 0u) |
+                   (encrypt ? PAGE_FLAG_ENCRYPTED : 0u);
       phdr.raw_bytes = raw_page.size();
-      phdr.stored_bytes = payload_sz;
+      phdr.stored_bytes = payload_sz + (encrypt ? dankattn::crypto::AEAD_OVERHEAD : 0);
       phdr.payload_hash = digest;
       phdr.pack_fp = pack_fp;
       phdr.id = ph;
 
+      const uint8_t* write_ptr = payload_ptr;
+      size_t write_sz = payload_sz;
+      if (encrypt) {
+        if (!crypto.seal("dankattn/v1/nc-page", &phdr, sizeof(phdr), payload_ptr, payload_sz, enc_page))
+          return false;
+        write_ptr = enc_page.data();
+        write_sz = enc_page.size();
+      }
+
       const auto dst = page_path(ph);
-      if (!atomic_write_two(dst, &phdr, sizeof(phdr), payload_ptr, payload_sz)) return false;
-      const uint64_t fsz = sizeof(phdr) + payload_sz;
+      if (!atomic_write_two(dst, &phdr, sizeof(phdr), write_ptr, write_sz)) return false;
+      const uint64_t fsz = sizeof(phdr) + write_sz;
       if (auto existing = page_sizes.find(ph); existing != page_sizes.end()) total_bytes -= existing->second;
       page_sizes[ph] = fsz;
       total_bytes += fsz;
@@ -735,7 +816,9 @@ public:
     const size_t body_sz = body_comp ? comp_body.size() : raw_body.size();
 
     CkptHeader chdr{};
-    chdr.flags = (speculative ? 1u : 0u) | (has_logits ? 2u : 0u) | (kv.has_mtp ? 4u : 0u) | (body_lz4 ? 8u : 0u);
+    chdr.flags = (speculative ? CKPT_FLAG_SPEC : 0u) | (has_logits ? CKPT_FLAG_LOGITS : 0u) |
+                 (kv.has_mtp ? CKPT_FLAG_HAS_MTP : 0u) | (body_lz4 ? CKPT_FLAG_LZ4_BODY : 0u) |
+                 (encrypt ? CKPT_FLAG_ENCRYPTED : 0u);
     chdr.n_tokens = uint32_t(n_tokens);
     chdr.n_imm_pages = n_imm_pages;
     chdr.tail_tokens = tail_tokens;
@@ -745,28 +828,49 @@ public:
     chdr.pack_fp = pack_fp;
     chdr.gdp_bytes = gdp_bytes;
     chdr.tail_kv_bytes = tail_kv.size();
-    chdr.stored_body_bytes = body_sz;
+    chdr.stored_body_bytes = body_sz + (encrypt ? dankattn::crypto::AEAD_OVERHEAD : 0);
     chdr.payload_hash = body_hash;
     chdr.index_hash = chdr.checksum(cid, page_hashes);
 
     const auto cdst = ckpt_path(cid);
     const auto ctmp = tmp_dir / (cid.hex() + ".ncc.tmp");
+    uint64_t csz = 0;
     {
       std::ofstream out(ctmp, std::ios::binary | std::ios::trunc);
       if (!out) return false;
+      ::chmod(ctmp.c_str(), 0600);
       out.write(reinterpret_cast<const char*>(&chdr), sizeof(chdr));
-      out.write(reinterpret_cast<const char*>(ids), size_t(n_tokens) * sizeof(uint32_t));
-      if (n_imm_pages)
-        out.write(reinterpret_cast<const char*>(page_hashes.data()), size_t(n_imm_pages) * sizeof(Hash128));
-      out.write(reinterpret_cast<const char*>(body_ptr), body_sz);
+      if (encrypt) {
+        const size_t ids_bytes = size_t(n_tokens) * sizeof(uint32_t);
+        const size_t ph_bytes = size_t(n_imm_pages) * sizeof(Hash128);
+        std::vector<uint8_t> idx_plain(ids_bytes + ph_bytes);
+        std::memcpy(idx_plain.data(), ids, ids_bytes);
+        if (ph_bytes) std::memcpy(idx_plain.data() + ids_bytes, page_hashes.data(), ph_bytes);
+        std::vector<uint8_t> idx_sealed, body_sealed;
+        if (!crypto.seal("dankattn/v1/nc-ckpt-idx", &chdr, sizeof(chdr),
+                         idx_plain.data(), idx_plain.size(), idx_sealed) ||
+            !crypto.seal("dankattn/v1/nc-ckpt-body", &chdr, sizeof(chdr),
+                         body_ptr, body_sz, body_sealed)) {
+          out.close();
+          std::filesystem::remove(ctmp, ec);
+          return false;
+        }
+        out.write(reinterpret_cast<const char*>(idx_sealed.data()), idx_sealed.size());
+        out.write(reinterpret_cast<const char*>(body_sealed.data()), body_sealed.size());
+        csz = sizeof(chdr) + idx_sealed.size() + body_sealed.size();
+      } else {
+        out.write(reinterpret_cast<const char*>(ids), size_t(n_tokens) * sizeof(uint32_t));
+        if (n_imm_pages)
+          out.write(reinterpret_cast<const char*>(page_hashes.data()), size_t(n_imm_pages) * sizeof(Hash128));
+        out.write(reinterpret_cast<const char*>(body_ptr), body_sz);
+        csz = sizeof(chdr) + size_t(n_tokens) * sizeof(uint32_t) +
+              size_t(n_imm_pages) * sizeof(Hash128) + body_sz;
+      }
       out.flush();
-      if (!out) { std::error_code ec; std::filesystem::remove(ctmp, ec); return false; }
+      if (!out) { std::error_code rm_ec; std::filesystem::remove(ctmp, rm_ec); return false; }
     }
     std::filesystem::rename(ctmp, cdst, ec);
     if (ec) { std::filesystem::remove(ctmp, ec); return false; }
-
-    const uint64_t csz = sizeof(chdr) + size_t(n_tokens) * sizeof(uint32_t) +
-                         size_t(n_imm_pages) * sizeof(Hash128) + body_sz;
     total_bytes += csz;
     stats.bytes_written += csz;
     ++stats.saves;
@@ -843,47 +947,108 @@ public:
         chdr.n_tokens != meta.ids.size() || chdr.n_imm_pages != meta.n_imm_pages ||
         chdr.adapter != meta.adapter || (expected_gdp_bytes && chdr.gdp_bytes != expected_gdp_bytes))
       return failed();
-    const size_t skip_bytes = size_t(chdr.n_tokens) * sizeof(uint32_t) + size_t(chdr.n_imm_pages) * sizeof(Hash128);
+    const bool file_enc = (chdr.flags & CKPT_FLAG_ENCRYPTED) != 0;
+    if (file_enc != encrypt) return failed();
+    const size_t skip_bytes = size_t(chdr.n_tokens) * sizeof(uint32_t) +
+                              size_t(chdr.n_imm_pages) * sizeof(Hash128) +
+                              (file_enc ? dankattn::crypto::AEAD_OVERHEAD : 0);
     in.seekg(std::streamoff(sizeof(chdr) + skip_bytes), std::ios::beg);
     std::vector<uint8_t> stored_body(chdr.stored_body_bytes);
     if (!in.read(reinterpret_cast<char*>(stored_body.data()), stored_body.size())) return failed();
     stats.bytes_read += sizeof(chdr) + skip_bytes + stored_body.size();
 
+    if (file_enc) {
+      std::vector<uint8_t> dec_body;
+      if (!crypto.open("dankattn/v1/nc-ckpt-body", &chdr, sizeof(chdr),
+                       stored_body.data(), stored_body.size(), dec_body))
+        return failed();
+      stored_body.swap(dec_body);
+    }
+
     std::vector<uint8_t> raw_body;
-    const bool body_lz4 = (chdr.flags & 8u) != 0;
+    const bool body_lz4 = (chdr.flags & CKPT_FLAG_LZ4_BODY) != 0;
     if (!body_lz4) raw_body.swap(stored_body);
     else if (!maybe_lz4_decompress(stored_body.data(), stored_body.size(),
                                    size_t(chdr.gdp_bytes + chdr.tail_kv_bytes), true, raw_body)) return failed();
     if (fnv1a_64(raw_body.data(), raw_body.size()) != chdr.payload_hash) return failed();
 
     // 2. Read and verify all immutable 256-token pages directly into destination physical pages.
+    // Parallelize across up to 8 threads when restoring multiple pages to keep AEAD + LZ4 within <5 ms.
     const auto prefixes = chain_page_prefixes(pack_fp, meta.ids.data(), meta.n_imm_pages,
                                               meta.adapter, meta.has_mtp, meta.speculative);
-    std::vector<uint8_t> stored_page, raw_page;
-    for (uint32_t p = 0; p < meta.n_imm_pages; ++p) {
+    std::atomic<int64_t> first_bad{-1};
+    std::atomic<uint64_t> total_page_bytes_read{0};
+    auto load_one_page = [&](uint32_t p, std::vector<uint8_t>& stored_page,
+                             std::vector<uint8_t>& dec_page, std::vector<uint8_t>& raw_page) -> bool {
       const auto& id = meta.page_hashes[p];
       const auto ppath = page_path(id);
       std::ifstream pin(ppath, std::ios::binary);
-      if (!pin) return failed(&id);
+      if (!pin) return false;
       PageHeader phdr{};
-      if (!pin.read(reinterpret_cast<char*>(&phdr), sizeof(phdr)) ||
-          phdr.magic != PAGE_MAGIC || phdr.version != FORMAT_VER || phdr.pack_fp != pack_fp ||
-          phdr.id != id || page_id(pack_fp, prefixes[p], phdr.payload_hash) != id ||
+      if (!pin.read(reinterpret_cast<char*>(&phdr), sizeof(phdr))) return false;
+      const bool page_enc = (phdr.flags & PAGE_FLAG_ENCRYPTED) != 0;
+      const size_t aead = page_enc ? dankattn::crypto::AEAD_OVERHEAD : 0;
+      if (phdr.magic != PAGE_MAGIC || phdr.version != FORMAT_VER || phdr.pack_fp != pack_fp ||
+          phdr.id != id || disk_id(page_id(pack_fp, prefixes[p], phdr.payload_hash)) != id ||
           phdr.n_dsa != TRUNK_LAYERS || phdr.page_size != PAGE_TOKENS ||
-          phdr.subblock_size != SUBBLOCK_TOKENS || (phdr.flags & ~3u) ||
-          bool(phdr.flags & 1u) != kv.has_mtp || phdr.raw_bytes != page_raw_bytes(kv.has_mtp) ||
-          !phdr.stored_bytes || phdr.stored_bytes > phdr.raw_bytes) return failed(&id);
+          phdr.subblock_size != SUBBLOCK_TOKENS || (phdr.flags & ~7u) ||
+          page_enc != encrypt || bool(phdr.flags & PAGE_FLAG_HAS_MTP) != kv.has_mtp ||
+          phdr.raw_bytes != page_raw_bytes(kv.has_mtp) ||
+          phdr.stored_bytes <= aead || (phdr.stored_bytes - aead) > phdr.raw_bytes)
+        return false;
       stored_page.resize(phdr.stored_bytes);
-      if (!pin.read(reinterpret_cast<char*>(stored_page.data()), stored_page.size())) return failed(&id);
-      stats.bytes_read += sizeof(phdr) + stored_page.size();
-      const auto* data = &stored_page;
-      if (phdr.flags & 2u) {
-        if (!maybe_lz4_decompress(stored_page.data(), stored_page.size(), size_t(phdr.raw_bytes), true, raw_page))
-          return failed(&id);
+      if (!pin.read(reinterpret_cast<char*>(stored_page.data()), stored_page.size())) return false;
+      total_page_bytes_read.fetch_add(sizeof(phdr) + stored_page.size(), std::memory_order_relaxed);
+      const std::vector<uint8_t>* payload = &stored_page;
+      if (page_enc) {
+        if (!crypto.open("dankattn/v1/nc-page", &phdr, sizeof(phdr),
+                         stored_page.data(), stored_page.size(), dec_page))
+          return false;
+        payload = &dec_page;
+      }
+      const std::vector<uint8_t>* data = payload;
+      if (phdr.flags & PAGE_FLAG_LZ4) {
+        if (!maybe_lz4_decompress(payload->data(), payload->size(), size_t(phdr.raw_bytes), true, raw_page))
+          return false;
         data = &raw_page;
       }
-      if (data->size() != phdr.raw_bytes || fnv1a_64(data->data(), data->size()) != phdr.payload_hash ||
-          !unpack_full_page(data->data(), data->size(), kv, dst_pids[p])) return failed(&id);
+      return data->size() == phdr.raw_bytes &&
+             fnv1a_64(data->data(), data->size()) == phdr.payload_hash &&
+             unpack_full_page(data->data(), data->size(), kv, dst_pids[p]);
+    };
+
+    const uint32_t n_threads = (meta.n_imm_pages >= 4) ? std::min<uint32_t>(8u, meta.n_imm_pages) : 1u;
+    if (n_threads == 1u) {
+      std::vector<uint8_t> stored_page, dec_page, raw_page;
+      for (uint32_t p = 0; p < meta.n_imm_pages; ++p) {
+        if (!load_one_page(p, stored_page, dec_page, raw_page)) {
+          first_bad.store(p, std::memory_order_relaxed);
+          break;
+        }
+      }
+    } else {
+      std::atomic<uint32_t> next_p{0};
+      std::vector<std::thread> workers;
+      workers.reserve(n_threads);
+      for (uint32_t t = 0; t < n_threads; ++t) {
+        workers.emplace_back([&]() {
+          std::vector<uint8_t> stored_page, dec_page, raw_page;
+          while (first_bad.load(std::memory_order_relaxed) < 0) {
+            const uint32_t p = next_p.fetch_add(1, std::memory_order_relaxed);
+            if (p >= meta.n_imm_pages) break;
+            if (!load_one_page(p, stored_page, dec_page, raw_page)) {
+              int64_t expected = -1;
+              first_bad.compare_exchange_strong(expected, int64_t(p), std::memory_order_relaxed);
+              break;
+            }
+          }
+        });
+      }
+      for (auto& w : workers) w.join();
+    }
+    stats.bytes_read += total_page_bytes_read.load(std::memory_order_relaxed);
+    if (first_bad.load(std::memory_order_relaxed) >= 0) {
+      return failed(&meta.page_hashes[size_t(first_bad.load(std::memory_order_relaxed))]);
     }
 
     // 3. Unpack optional partial tail KV + GDP snapshot.
@@ -962,6 +1127,7 @@ private:
     {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       if (!out) return false;
+      ::chmod(tmp.c_str(), 0600);
       if (alen) out.write(reinterpret_cast<const char*>(a), alen);
       if (blen) out.write(reinterpret_cast<const char*>(b), blen);
       out.flush();

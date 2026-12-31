@@ -201,6 +201,76 @@ struct DankSampleOut {
   float top_lps[24];
 };
 
+#ifdef DANK_SAMPLING_ROWS
+// With full support, argmax needs no normalization. Distribute the exact
+// same seeded draws over groups and use the smallest token ID on ties.
+struct SamplePart { float value; uint id; };
+inline SamplePart sample_reduce(SamplePart v, threadgroup SamplePart* tmp, ushort tid, ushort ntg) {
+  const ushort lane = tid & 31;
+  float high = simd_max(v.value);
+  uint winner = simd_min(v.value == high ? v.id : 0xffffffffu);
+  if (lane == 0) tmp[tid >> 5] = SamplePart{high, winner};
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  SamplePart group = lane < ntg / 32 ? tmp[lane] : SamplePart{-INFINITY, 0xffffffffu};
+  high = simd_max(group.value);
+  winner = simd_min(group.value == high ? group.id : 0xffffffffu);
+  return SamplePart{high, winner};
+}
+
+kernel void dank_sample_parts(device const float* logits [[buffer(0)]], device SamplePart* partial [[buffer(1)]],
+                              constant DankSampleArgs* rows [[buffer(2)]], constant uint& parts [[buffer(3)]],
+                              uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                              ushort2 shape [[threads_per_threadgroup]]) {
+  threadgroup SamplePart tmp[32];
+  constant DankSampleArgs& a = rows[tg.y];
+  device const float* r = logits + size_t(tg.y) * a.V;
+  const bool sample = a.temp > 0.0f;
+  const float it = sample ? 1.0f / a.temp : 1.0f;
+  SamplePart best{-INFINITY, 0xffffffffu};
+  for (uint i = tg.x * shape.x + tid; i < a.V; i += parts * shape.x) {
+    const float val = r[i];
+    if (!isfinite(val)) continue;
+    const float ls = val * it;
+    if (ls == INFINITY) { best = SamplePart{INFINITY, 0xffffffffu}; break; }
+    if (!isfinite(ls)) continue;
+    const float g = sample ? ls + gumbel(a.s0, a.s1, a.pos, i) : val;
+    if (g > best.value) best = SamplePart{g, i};
+  }
+  SamplePart p = sample_reduce(best, tmp, tid, shape.x);
+  if (!tid) partial[tg.y * parts + tg.x] = p;
+}
+
+kernel void dank_sample_merge(device const SamplePart* partial [[buffer(0)]], device uint* choices [[buffer(1)]],
+                              constant uint& parts [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                              ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]]) {
+  threadgroup SamplePart tmp[32];
+  SamplePart v = tid < parts ? partial[row * parts + tid] : SamplePart{-INFINITY, 0xffffffffu};
+  SamplePart p = sample_reduce(v, tmp, tid, ntg);
+  if (!tid) choices[row] = p.id;
+}
+
+// Unconstrained server verification. One threadgroup per independently
+// seeded row, preserving the scalar GPU sampler's math and tie breaking.
+kernel void dank_sample_rows(device const float* logits [[buffer(0)]],
+                             device uint* choices [[buffer(1)]],
+                             constant DankSampleArgs* rows [[buffer(2)]],
+                             uint row [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+  const DankSampleArgs a = rows[row];
+  device const float* r = logits + size_t(row) * a.V;
+  device const uint* mask = nullptr;
+#elif defined(DANK_EXACT_ROWS)
+kernel void dank_sample_exact_rows(device const float* logits [[buffer(0)]],
+                                   device const uint* masks [[buffer(1)]],
+                                   device DankSampleOut* results [[buffer(2)]],
+                                   constant DankSampleArgs* rows [[buffer(3)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]]) {
+  const DankSampleArgs a = rows[row];
+  device const float* r = logits + size_t(row) * a.V;
+  device const uint* mask = masks + size_t(row) * ((a.V + 31) / 32);
+  device DankSampleOut* out = results + row;
+#else
 // One threadgroup (1024 threads) per row: GPU masked sampler + exact logprobs / top-K logprobs.
 // Eliminates the 800 KB logits memcpy and 200k-element CPU scan on OPMK and logprobs requests,
 // and batches speculative verify rows into a single GPU dispatch.
@@ -214,6 +284,7 @@ kernel void dank_sample_masked_lp(device const float* logits [[buffer(0)]],
   device const float* r = logits + size_t(row) * a.logits_stride;
   device const uint* mask = masks + size_t(row) * a.mask_words;
   device DankSampleOut* out = outs + row;
+#endif
   constexpr ushort NTG = 1024;
   threadgroup float sh_v[32];
   threadgroup uint sh_i[32];
@@ -296,6 +367,9 @@ kernel void dank_sample_masked_lp(device const float* logits [[buffer(0)]],
     chosen = sh_i[0];
   }
 
+#ifdef DANK_SAMPLING_ROWS
+  if (tid == 0) choices[row] = chosen;
+#else
   // Pass 3: exact log-softmax logprob + top-K logprobs over the (masked) distribution.
   float chosen_lp = 0.0f;
   uint n_out = 0u;
@@ -356,6 +430,7 @@ kernel void dank_sample_masked_lp(device const float* logits [[buffer(0)]],
     out->chosen_lp = chosen_lp;
     out->n_top = n_out;
   }
+#endif
 }
 
 #endif  // DANK_SAMPLING_STANDALONE

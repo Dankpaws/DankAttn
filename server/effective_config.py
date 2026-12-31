@@ -90,7 +90,9 @@ def format_startup_banner(
         if ssd_dir:
             gib = resolved.settings["ssd_cache.disk_gib"].value
             mtok = resolved.settings["ssd_cache.min_tokens"].value
-            ssd_txt = f"SSD requested={gib} GiB · min={mtok:,}"
+            enc_s = resolved.settings.get("ssd_cache.encrypt")
+            enc_txt = "encrypted" if (enc_s is None or enc_s.value) else "plaintext"
+            ssd_txt = f"SSD requested={gib} GiB · min={mtok:,} · {enc_txt}"
         else:
             ssd_txt = "SSD off (RAM only)"
         lines.append(f"  Cache      prefix={pref} · {ckpt_txt} · {ssd_txt}")
@@ -147,10 +149,12 @@ def build_http_config_payload(
     if resolved.family == "nemochonk":
         configured["prefix_cache"] = bool(resolved.settings["prefix_cache"].value)
         ssd_req = bool(resolved.settings["ssd_cache.dir"].value)
+        enc_s = resolved.settings.get("ssd_cache.encrypt")
         configured["ssd_cache"] = {
             "requested": ssd_req,
             "disk_gib": int(resolved.settings["ssd_cache.disk_gib"].value) if ssd_req else None,
             "min_tokens": int(resolved.settings["ssd_cache.min_tokens"].value) if ssd_req else None,
+            "encrypted": True if enc_s is None else bool(enc_s.value),
         }
         configured["loras"] = {
             "count": len(resolved.loras),

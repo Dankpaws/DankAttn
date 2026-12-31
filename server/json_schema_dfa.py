@@ -122,8 +122,19 @@ def _readonly(*args, **kwargs):
 
 # Retain isinstance(..., dict/list) and JSON encoding for existing schema helpers.
 class _FrozenDict(dict):
-    __slots__ = ()
+    __slots__ = ("_mask_scope",)
     __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _readonly
+
+    @property
+    def mask_scope(self):
+        try:
+            return self._mask_scope
+        except AttributeError:
+            import hashlib
+            schema = json.dumps(self, sort_keys=True, separators=(",", ":"))
+            val = hashlib.sha256(schema.encode()).digest()
+            object.__setattr__(self, "_mask_scope", val)
+            return val
 
 
 class _FrozenList(list):
