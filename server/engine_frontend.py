@@ -2405,7 +2405,9 @@ class Hy4StreamToolParser:
     AV_CLOSE = "</arg_value:opensource>"
     AV_HOLD = len("</arg_value:opensource>") - 1
 
-    def __init__(self):
+    def __init__(self, string_fields=(), *, live_strings=False):
+        self.live_strings = live_strings
+        self.string_fields = string_fields
         self.buf = ""
         self.state = "outside"  # outside | name | args | key | val_wait | val
         self.call_idx = -1
@@ -2483,6 +2485,7 @@ class Hy4StreamToolParser:
                 if end < 0:
                     break
                 name = s[:end]
+                self.call_name = name
                 self.buf = s[end:]
                 self.call_idx += 1
                 self.arg_count = 0
@@ -2518,6 +2521,7 @@ class Hy4StreamToolParser:
                 if i < 0:
                     break
                 key = self.buf[:i].strip()
+                self.call_key = key
                 self.buf = self.buf[i + len(self.AK_CLOSE):]
                 prefix = ("," if self.arg_count > 0 else "") + json.dumps(key, ensure_ascii=False) + ":"
                 self.arg_count += 1
@@ -2533,6 +2537,9 @@ class Hy4StreamToolParser:
                     break
                 self.buf = self.buf[i + len(self.AV_OPEN):]
                 self.val_mode = "decide"
+                if (self.call_name, self.call_key) in self.string_fields:
+                    self.val_mode = "stream_str"
+                    self._emit_arg(out, '"')
                 self.val_buf = ""
                 self.state = "val"
 
@@ -2553,10 +2560,15 @@ class Hy4StreamToolParser:
                     self.val_buf = ""
                     self.state = "args"
                 else:
-                    if len(self.buf) <= self.AV_HOLD:
+                    end = len(self.buf) - self.AV_HOLD
+                    if self.live_strings and self.val_mode == "stream_str":
+                        # The close tag starts with its only '<'. Keep just
+                        # a possible unfinished tag and stream the safe part.
+                        n = self.buf.rfind("<", max(0, end))
+                        end = n if n >= 0 and self.AV_CLOSE.startswith(self.buf[n:]) else len(self.buf)
+                    if end <= 0:
                         break
-                    safe = self.buf[:-self.AV_HOLD]
-                    self.buf = self.buf[-self.AV_HOLD:]
+                    safe, self.buf = self.buf[:end], self.buf[end:]
                     if self.val_mode == "stream_str":
                         self._emit_arg(out, self._esc_inner(safe))
                     else:

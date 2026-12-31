@@ -146,7 +146,8 @@ class ToolMasks:
             node._buf = _residual(node._buf, node.VAL_CLOSE)
         # DFA.cache_key is local to one request. Include all selected tools
         # and the EOS policy before sharing across independent drivers.
-        key = (node.tools.mask_scope, node.cache_key(), tuple(eos_ids))
+        scope = getattr(node.tools, "mask_scope", node.tools)
+        key = (scope, node.cache_key(), tuple(eos_ids))
         with self.lock:
             if key in self.states:
                 self.states.move_to_end(key)
