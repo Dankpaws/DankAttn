@@ -1,4 +1,6 @@
 """Bounded, tokenizer-local caches for the Hy4.1 tool-call DFA."""
+import hashlib
+import json
 from collections import OrderedDict
 from functools import lru_cache
 import re
@@ -146,7 +148,9 @@ class ToolMasks:
             node._buf = _residual(node._buf, node.VAL_CLOSE)
         # DFA.cache_key is local to one request. Include all selected tools
         # and the EOS policy before sharing across independent drivers.
-        scope = getattr(node.tools, "mask_scope", node.tools)
+        scope = getattr(node.tools, "mask_scope", None)
+        if scope is None:
+            scope = hashlib.sha256(json.dumps(node.tools, sort_keys=True, separators=(",", ":")).encode()).digest()
         key = (scope, node.cache_key(), tuple(eos_ids))
         with self.lock:
             if key in self.states:
