@@ -125,6 +125,12 @@ class _FrozenDict(dict):
     __slots__ = ()
     __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _readonly
 
+    @property
+    def mask_scope(self):
+        import hashlib
+        schema = json.dumps(self, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(schema.encode()).digest()
+
 
 class _FrozenList(list):
     __slots__ = ()
