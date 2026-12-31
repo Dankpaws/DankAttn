@@ -188,8 +188,10 @@ struct DankSampleArgs {
   uint s0, s1;         // seed lo/hi
   uint pos;            // token position
   uint selected;       // < V: logprobs for the token already sampled by the model
+#if !defined(DANK_SAMPLING_ROWS) && !defined(DANK_EXACT_ROWS)
   uint logits_stride;  // float stride between rows (0 for single row)
   uint mask_words;     // uint32 stride between row masks (0 for single row)
+#endif
 };
 
 struct DankSampleOut {
