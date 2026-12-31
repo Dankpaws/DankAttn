@@ -8,7 +8,8 @@
 #include "../core/mtl4.h"
 #include "../core/pack.h"
 #include "../mtl.h"
-#include "config.h"
+#include "prefill.h"
+#include "engram_cache.h"
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -21,8 +22,6 @@
 #include <tuple>
 
 namespace hy4 {
-
-constexpr uint32_t MAXM = 16;     // rows of a decode / verify step (mm2); more rows go through mmp / mmpg
 
 // Fan-out-aware expected-tok/ms draft length selector (exactness-preserving: only trims k in 0..max_k).
 // Models Hy4's 512-expert top-16 MoE verify cost T(M) = t0 + c_moe * (1 - (496/512)^M) + t_draft
@@ -60,6 +59,13 @@ struct Layer {
   Lin mlp_gu, mlp_dn;
   Raw mlp_post;
   Lin moe_in, moe_gu, moe_dn, moe_out;
+  // One distinct routed expert, including its per-group FP16 scales.
+  uint64_t expert_bytes() const {
+    auto size = [](const Lin& w) -> uint64_t {
+      return uint64_t(w.N)*w.K*(w.bits*w.gs+16)/(8*w.gs);
+    };
+    return size(moe_gu) + size(moe_dn);
+  }
   Raw moe_bias, moe_norm;
   Lin eng_kv;
   Raw eng_bias, eng_lnorm, eng_nk, eng_nq, eng_gamma, eng_hcs;
@@ -126,13 +132,7 @@ struct Model {
   // through the pool. Pages older than ~8 s may have been evicted and go through pread. HY4_ENG_WARM=0 off.
   std::unique_ptr<std::atomic<uint8_t>[]> eng_seen;
   bool eng_warm = cfg().eng_warm;
-  // Userspace lock-free direct-mapped Engram row cache (seqlock per slot, 0 = disabled via HY4_ENG_CACHE_MB=0).
-  // Stride is 68 B for u4_g32 (seq + row + 60 B) or 104 B for fp8 (seq + row + 96 B).
-  std::unique_ptr<uint8_t[]> eng_cache_buf;
-  size_t eng_cache_mask = 0;    // (power-of-2 slots) - 1; 0 when disabled
-  size_t eng_cache_stride = 0;
-  bool eng_cache_get(uint64_t row, uint8_t* dst) const;
-  void eng_cache_put(uint64_t row, const uint8_t* src);
+  EngramCache eng_cache;
   // Prefill: the next chunk's rows are fetched while the GPU runs this one. A caller that knows the next
   // chunk sets next_hint before step(); the step after uses the prefetched rows if its tokens match.
   std::vector<uint32_t> next_hint;
@@ -155,9 +155,12 @@ struct Model {
   void prefetch_anchors_lanes(const std::vector<AnchorLaneReq>& reqs);
 
   // DFly2 drafter
-  bool has_dfly = false, df_moe = false, df_has_ac = false, df_ac_gated = false;
+  bool has_dfly = false, df21 = false, df_moe = false, df_has_ac = false, df_ac_gated = false;
   std::vector<DLayer> D;
   Lin df_eh, df_hcgu, df_hcdn, lm_head_w4;
+  Lin df_lcout;
+  Raw df_gate1, df_gate2, df_lcscale, df_conf, df_bias;
+  id<MTLBuffer> df_base = nil, dconf = nil, dl_parts = nil, dl_hidden = nil;
   Lin df_ac_in, df_ac_qb, df_ac_kb, df_ac_vb, df_ac_o, df_ac_bgate;
   Raw df_enorm, df_hnorm, df_gate, df_hchn, df_hcen, df_norm;
   Raw df_ac_qa_norm, df_ac_kva_norm, df_ac_sinks, df_ac_bsink, df_ac_brel, df_ac_bgbias;
@@ -168,6 +171,7 @@ struct Model {
   id<MTLBuffer> dx, dh, de, dfrag2, dsel, dnsel, rope_draft, dids, dout, dprob, dpmax, dmarg;
   id<MTLBuffer> ac_blk, ac_bg, ac_nh_gate, dl_ac_rope, dl_ac_sel_b, dl_ac_rlane;
   id<MTLBuffer> dl_eh_b, dl_row0_b, dl_maxd_b, dl_anchor_b, dl_dsel_b, dl_samp_b;
+  std::vector<float> last_conf;
   std::vector<float> last_probs;  // the last draft's per-token probabilities (draft head)
   std::vector<float> last_pmax;   // and each draft distribution's top probability
   std::vector<float> last_marg;   // and the chosen token's (Gumbel-perturbed when sampling) score margin over the runner-up
@@ -191,7 +195,8 @@ struct Model {
     std::vector<uint32_t> toks;
     std::vector<float> probs, pmax, marg;
   };
-  std::vector<DraftRes> draft_lanes(const std::vector<DraftReq>& reqs, double* gpu_ms = nullptr, bool cut = true);
+  std::vector<DraftRes> draft_lanes(const std::vector<DraftReq>& reqs, double* gpu_ms = nullptr, bool cut = true,
+                                    std::map<std::string, double>* profile = nullptr);
 
   // Vision tower (optional pack overlay: man["vision"], ~500 MB W8g128, 0 persistent scratch)
   bool has_vision = false;
@@ -215,7 +220,7 @@ struct Model {
   id<MTLHeap> scratch_heap = nil;
   id<MTLResidencySet> slot_rs = nil;
   std::vector<id<MTLBuffer>> lane_tab;  // per layer: LaneState[slots_.size()] GPU address table
-  id<MTLBuffer> row_lane_b, row_pos_b, samp_rows_b;
+  id<MTLBuffer> row_lane_b, row_pos_b, samp_rows_b, target_parts = nil;
   bool lane_pipes_ready = false;
   id<MTLBuffer> ids_s[2] = {}, rope_swa_s[2] = {}, rope_dsa_s[2] = {}, rope_pool_s[2] = {};
   id<MTLBuffer> eng_rows_ring[3] = {}, eng_live_ring[3] = {};
@@ -230,14 +235,43 @@ struct Model {
   id<MTLBuffer> nslots0, moestat;
   uint32_t moe_probe = 0;
   uint32_t MR = 1024;
+  // Long prefills use one full-sized transient ring for all layers.
+  // Each slot retains its actual sliding history and a rollback margin.
+  const uint32_t swa_rows = env_u("HY4_SWA_ROWS", RING);
+  const uint32_t tok_rows = env_b("HY4_TOKEN_RING", false) ? swa_rows : TOKR;
+  id<MTLBuffer> swa_stage = nil, expanded_lat = nil;
+  uint32_t latent_limit = env_u("HY4_LAT_EXPAND",0);
+  void note_swa_end(uint32_t end, uint32_t& floor) const {
+    if (swa_rows != RING && end > swa_rows) floor = std::max(floor, end - swa_rows + window);
+  }
   uint32_t gch_ = cfg().gch;  // prefill grouped matmul: simdgroups per threadgroup
+  uint32_t tiny_limit = env_u("HY4_PF_TINY",0);
+  const uint32_t tiny_nf = env_u("HY4_TINY_NF",4);
   uint32_t mmp_nf_ = 2u;
+  const uint32_t pf_w8_ = env_u("HY4_PF_W8", 0);
+  const uint32_t pf_kv_ = env_u("HY4_PF_KV", 0);
+  const uint32_t pf_dense_ch_ = env_u("HY4_PF_CH", 8);
+  // Optional target-only specializations. DFly2 and attention-head matmuls retain their paths.
+  bool hc_pack_ = false;  // four-channel HC final pass on the 3072-wide model
+  const uint32_t dense_more_ = env_u("HY4_VERIFY_DENSE", 0);
+  const bool dense_gate_ = env_b("HY4_DENSE_GATE", false);
+  const bool dense_out_ = env_b("HY4_DENSE_OUT", false);
+  const bool expert_gu_ = env_b("HY4_EXPERT_GU", false) && cfg().xmask;
+  const bool expert_dn_ = env_b("HY4_EXPERT_DN", false) && cfg().xmask;
+  const bool solo_moe_ = env_b("HY4_SOLO_MOE", false);
+  id<MTLBuffer> nslots_solo = nil, rmask_solo = nil;
   uint32_t grpmmp_nf_ = gch_ >= 2 ? 2u : 1u;
   uint32_t selmax = SELMAX;  // selection list stride (HY4_DENSE: the capacity)
   uint32_t kv_mode = cfg().kv_mode();  // sparse layers' latent caches: 0=bf16, 1=kv8 (default), 2=tq4 (HY4_KV4=1)
   bool paged_kv = cfg().paged_kv || cfg().kv_pager;  // shared 128-token paged KV block pool + radix prefix tree
   bool kv_pager = cfg().kv_pager;                    // indexer-driven on-demand lat residency (wired bk + hot lat <-> NVMe)
   uint32_t kv_pool_cap = 0;                          // total pooled bk/cold tokens across all slots
+  // Index keys never change allocation after first touch and do not have
+  // to be copied on growth. Slot tables see a stable GPU address directory.
+  uint32_t bk_slab = 0;
+  std::vector<std::vector<id<MTLBuffer>>> bk_chunks;
+  void ensure_index_slab(uint32_t block);
+  uint8_t* index_keys(id<MTLBuffer> table, size_t li, uint32_t block) const;
   uint32_t n_sparse = 0;
   std::vector<int> sparse_idx;                       // layer li -> 0..n_sparse-1 (or -1 for SWA)
   dankattn::KvRadixPool kv_pool;
@@ -246,6 +280,14 @@ struct Model {
   // KV pager (HY4_KV_PAGER): sparse layers' latent rows live in one wired arena (per-layer LRU pools + a shared
   // overflow region) addressed by per-slot page tables of 2^pg_shift-token pages; the rest is on NVMe.
   uint32_t pg_shift = 7;                             // lat page = 2^pg_shift tokens (HY4_KV_PAGE, pager only)
+  // h4_idx_topk emits up to 511 aligned four-token groups and a
+  // partial final group. All pager pages are aligned to >=8 tokens.
+  uint32_t draft_selection_pages(uint32_t capacity) const {
+    const auto max_pages = (capacity + (1u << pg_shift) - 1u) >> pg_shift;
+    if (cfg().dense_attn) return max_pages;
+    const bool grouped = ratio == 4 && gtopk == SELMAX / 4;
+    return std::min(grouped ? gtopk : SELMAX, max_pages);
+  }
   uint32_t pg_pool = 0, pg_ovf = 0;                  // pool pages per sparse layer, overflow pages
   id<MTLBuffer> pg_arena = nil;                      // the shared latent arena (bound as every sparse layer's lat)
   id<MTLBuffer> pg_bits = nil;                       // [slots][pg_words] page-mark bitmap (h4_pg_mark)
@@ -255,22 +297,27 @@ struct Model {
   struct PgPending {                                 // a sparse layer whose selection the host has not resolved yet
     bool on = false;
     uint32_t li = 0, M = 0;
-    bool lanes = false;
+    bool lanes = false, staged = false;
     uint64_t sig = 0, ack = 0;
   } pg_pend;
   std::vector<id<MTLCommandBuffer>> pg_sent;         // Metal 3: command buffers the pager split off this step
   double pg_wait_ms = 0, pg_resolve_ms = 0;          // per-process totals (host waits for the GPU / resolves)
-  uint64_t pg_resolves = 0;
+  uint64_t pg_resolves = 0, pg_resident = 0;
+  double pg_ahead_ms = 0;
+  bool pager_resident(uint32_t li, bool lanes, uint32_t M, uint32_t p0);
   std::vector<uint32_t> pg_scratch_c, pg_scratch_g;
   std::vector<std::pair<int, uint32_t>> pg_scratch_r;
   void ensure_kv_blocks(int slot, uint32_t need_pos);
   void commit_kv_blocks(int slot);
+  struct Slot;
+  void share_kv_prefix(const Slot& donor, uint32_t n);
+  void trim_kv_blocks(uint32_t n);
   void release_kv_blocks(int slot);
   bool pager_run_io(std::vector<dankattn::KvPager::IoOp>& ops);
   void pager_ensure_write(uint32_t li, bool lanes, uint32_t M, uint32_t p0);
   // encode-time read of a selection the host already has (drafter): best effort, never overflow
   void pager_ensure_sel(uint32_t li, int slot, const uint32_t* sel, uint32_t n);
-  void pager_split(Rec& rc, uint32_t li, bool lanes, uint32_t M, id<MTLBuffer> sel_b, id<MTLBuffer> nsel_b);
+  void pager_split(Rec& rc, uint32_t li, bool lanes, uint32_t M, uint32_t p0, id<MTLBuffer> sel_b, id<MTLBuffer> nsel_b);
   void pager_drain();                                // resolve the pending layer (before waiting on the step)
   void pager_resolve(const PgPending& p);
   void pager_check_sent();                           // Metal 3: errors / timing of split-off buffers
@@ -302,7 +349,7 @@ struct Model {
                              const float* vis_embeds = nullptr, uint32_t n_vis = 0,
                              const int32_t* vis_idx = nullptr,
                              const Pos3D* pos3d_in = nullptr,
-                             bool need_head = true, bool async_ok = false);
+                             bool need_head = true, bool async_ok = false, bool suffix_prefill = false);
   // Multi-lane batched decode / joint-verify step (total rows across batches <= MAXM).
   // Each batch appends toks to its slot's history/pos and returns one sampled/argmax token per row.
   struct LaneBatch {
@@ -316,6 +363,11 @@ struct Model {
                                    std::vector<float>* logits_out = nullptr);
   void reset() {
     if (mtl4.enabled) mtl4.wait_pending();
+    if (cfg().eng_consume) {
+      if (pf_job.valid()) pf_job.get();
+      pf_toks.clear();
+      next_hint.clear();
+    }
     if (anchor_job.valid()) anchor_job.wait();
     if (anchor_lanes_job.valid()) anchor_lanes_job.wait();
     anchor_p0 = ~size_t(0);
@@ -329,6 +381,7 @@ struct Model {
   // the rings hold only the rows that came with it (before 2026-11-19 a truncation below a restored
   // checkpoint read stale ring rows)
   void truncate(uint32_t n);
+  void trim_history(uint32_t n);
   uint32_t ring_floor = 0;
   bool can_truncate(uint32_t n) const { return n <= pos && pos - n <= RING - window - MR && n >= ring_floor; }
   // the tokens resume(prompt) would keep, without changing anything
@@ -336,11 +389,12 @@ struct Model {
   // Checkpoints: what positions < pos depend on besides the sparse layers' full caches: each sliding
   // layer's last `window` latent rows and each sparse layer's last 4 indexer token keys.
   struct Ckpt { uint32_t pos; id<MTLBuffer> b; };
+  void restore_shared_ring(const Ckpt& c) { restore_rings(c); }
   std::vector<Ckpt> ckpts;
   id<MTLBuffer> tol_sub = nil;  // EXPERIMENT HY4_TOL: cumulative near-tie substitutions (uint32 at [0])
   uint32_t tol_subs() const { return tol_sub ? ((const uint32_t*)tol_sub.contents)[0] : 0u; }
   size_t max_ckpts = 8;
-  void save_ckpt();
+  void save_ckpt(bool synchronous = false);
   // Checkpoint buffers (~17.7 MB each) are recycled through ckpt_free instead of reallocated: under Metal 4
   // C.track keeps every C.buf() alive in C.made, so a fresh buffer per checkpoint leaked one per request
   // (2026-11-30: +0.3 GB/min of GPU allocation under load, the wired-memory cliff, swap and OOMs).
@@ -355,7 +409,7 @@ struct Model {
   // Make the cache hold the longest prefix of `prompt` it can (at most prompt.size() - 1 tokens, so the
   // last one is always fed): truncate, else restore the newest usable checkpoint, else start over.
   // Returns the tokens kept.
-  uint32_t resume(const std::vector<uint32_t>& prompt);
+  uint32_t resume(const std::vector<uint32_t>& prompt, uint32_t replay = 1);
   // Conversation slots: every per-conversation buffer (latent caches and rings, indexer keys) plus the
   // position, history and checkpoints. Weights and step scratch are shared; switching swaps pointers.
   struct Slot {
@@ -367,6 +421,7 @@ struct Model {
     std::vector<id<MTLBuffer>> lat, tokring, bk;
     std::vector<uint32_t> kv_blocks;    // physical block IDs in kv_pool when paged_kv is enabled
     id<MTLBuffer> kv_tab = nil;         // [cap / 128] uint32 bk page table on GPU when paged_kv is enabled
+    std::vector<dankattn::KvPager::PrefixBinding> bindings;
     std::vector<id<MTLBuffer>> lat_tab; // [n_sparse] per-sparse-layer hot lat page tables when kv_pager is enabled
     // Saved DFly2 source state (~52 KB/slot): last accepted xf row + target layers' lsel/lnsel rows,
     // so interleaved prefill chunks or other slots' steps never invalidate this slot's drafter source.

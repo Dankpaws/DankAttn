@@ -129,7 +129,12 @@ inline ExactSpecResult run_exact_spec_round(
   const uint32_t mrows = uint32_t(v.size());
   res.mrows = mrows;
   double gms = 0.0;
-  verify_step(v, &gms);
+  // Adapters that batch independent draws may consume the same controls
+  // as the scalar path. Stop, rollback and publication still run in order.
+  if constexpr (requires { verify_step(v, &gms, mask0, spec_masks); })
+    verify_step(v, &gms, mask0, spec_masks);
+  else
+    verify_step(v, &gms);
   res.verify_ms = gms;
 
   if (q.cancel) {
