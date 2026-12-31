@@ -151,7 +151,53 @@ def format_cache_status(stats: CacheStats) -> str:
     if stats.v1_files:
         lines.append("")
         lines.append("Run `dankattn cache prune nemochonk --legacy --apply` (with NemoChonk stopped) to remove v1 files.")
+    if stats.v2_plaintext_dirs:
+        lines.append("")
+        lines.append("Run `dankattn cache prune nemochonk --plaintext --apply` (with NemoChonk stopped) to remove pre-upgrade plaintext v2 dirs.")
     return "\n".join(lines)
+
+
+def prune_plaintext_v2(cache_root: Path, *, apply: bool = False) -> tuple[CacheStats, int, int]:
+    """Preview or delete pre-upgrade plaintext v2-<fp> directories (never touches -enc- dirs).
+
+    Returns (stats, deleted_files, deleted_bytes). Refuses symlinks and only deletes
+    verified .ncp/.ncc/.tmp files inside pages/, ckpts/, and tmp/.
+    """
+    stats = inspect_nemochonk_cache(cache_root)
+    if not apply or not stats.v2_plaintext_dirs:
+        return stats, 0, 0
+
+    deleted = 0
+    deleted_bytes = 0
+    for v2_dir in stats.v2_plaintext_dirs:
+        if v2_dir.is_symlink() or not v2_dir.is_dir() or "-enc-" in v2_dir.name:
+            continue
+        for sub, suffixes in (("pages", (".ncp",)), ("ckpts", (".ncc",)), ("tmp", (".tmp",))):
+            d = v2_dir / sub
+            if d.is_symlink() or not d.is_dir():
+                continue
+            for entry in list(d.iterdir()):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if not any(entry.name.endswith(s) for s in suffixes):
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                    entry.unlink()
+                    deleted += 1
+                    deleted_bytes += sz
+                except OSError:
+                    pass
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        try:
+            v2_dir.rmdir()
+        except OSError:
+            pass
+
+    return stats, deleted, deleted_bytes
 
 
 def prune_legacy_v1(cache_root: Path, *, apply: bool = False) -> tuple[CacheStats, int, int]:

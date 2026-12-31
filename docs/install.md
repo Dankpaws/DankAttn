@@ -233,3 +233,18 @@ HMAC-SHA384** via Apple CryptoKit:
   For headless CI or custom key injection, `DANKATTN_CACHE_KEY_HEX` accepts a 64-hex-character
   32-byte key (forbidden in `dankattn.toml`). If encryption is enabled and Keychain access fails,
   the store fails closed and refuses to write plaintext.
+
+#### Upgrading from earlier versions
+
+- **Zero config breakage:** Existing `dankattn.toml` and `.env` files continue to work without edits.
+- **Safe side-by-side cache migration:** Encrypted caches write to `v2-<fp>-enc-<key_fp>/`, leaving
+  pre-upgrade plaintext `v2-<fp>/` directories untouched so downgrading or opting out (`encrypt = false`)
+  remains lossless. Once you are happy with the upgrade, reclaim the old plaintext cache space with:
+  ```sh
+  dankattn cache status nemochonk
+  dankattn cache prune nemochonk --plaintext --apply
+  ```
+- **Headless / LaunchDaemon Macs:** If the macOS login keychain is locked at boot, the inference server
+  still starts and serves normally using in-RAM KV while refusing plaintext SSD writes. Run
+  `dankattn doctor` to check keychain readiness, or either unlock the login keychain, supply
+  `DANKATTN_CACHE_KEY_HEX` from a secret manager, or opt out per model via `ssd_cache.encrypt = false`.

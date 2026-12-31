@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from cache_manage import format_cache_status, inspect_nemochonk_cache, prune_legacy_v1
+from cache_manage import format_cache_status, inspect_nemochonk_cache, prune_legacy_v1, prune_plaintext_v2
 from config import (
     ConfigError,
     build_launch_plan,
@@ -91,16 +91,21 @@ def _cmd_cache(args: argparse.Namespace) -> int:
     if args.cache_action == "status":
         print(format_cache_status(inspect_nemochonk_cache(cache_root)))
         return 0
-    if not args.legacy:
-        print("error: specify --legacy to prune orphaned v1 NemoChonk cache files.", file=sys.stderr)
+    if not args.legacy and not args.plaintext:
+        print("error: specify --legacy (v1 files) and/or --plaintext (pre-upgrade plaintext v2 dirs).", file=sys.stderr)
         return 2
-    stats, deleted, deleted_bytes = prune_legacy_v1(cache_root, apply=args.apply)
     if not args.apply:
+        stats = inspect_nemochonk_cache(cache_root)
         print(format_cache_status(stats))
-        if stats.v1_files:
-            print("\nPreview only. Re-run with --apply to delete the legacy v1 files above.")
+        if (args.legacy and stats.v1_files) or (args.plaintext and stats.v2_plaintext_dirs):
+            print("\nPreview only. Re-run with --apply to delete the selected cache files above.")
         return 0
-    print(f"Deleted {deleted} legacy v1 file(s) ({deleted_bytes:,} bytes) from {stats.root}.")
+    if args.legacy:
+        stats, deleted, deleted_bytes = prune_legacy_v1(cache_root, apply=True)
+        print(f"Deleted {deleted} legacy v1 file(s) ({deleted_bytes:,} bytes) from {stats.root}.")
+    if args.plaintext:
+        stats, deleted, deleted_bytes = prune_plaintext_v2(cache_root, apply=True)
+        print(f"Deleted {deleted} plaintext v2 file(s) ({deleted_bytes:,} bytes) from {stats.root}.")
     return 0
 
 
@@ -158,6 +163,7 @@ def _cmd_emit_shell(args: argparse.Namespace) -> int:
             ("loras", "DANKATTN_NC_LORAS"), ("lora_decode_only", "DANKATTN_NC_LORA_DECODE_ONLY"),
             ("ssd_cache.dir", "DANKATTN_NC_KV_DIR"), ("ssd_cache.disk_gib", "DANKATTN_NC_KV_DISK_GIB"),
             ("ssd_cache.min_tokens", "DANKATTN_NC_KV_MIN_TOKENS"), ("ssd_cache.codec", "DANKATTN_NC_KV_CODEC"),
+            ("ssd_cache.encrypt", "DANKATTN_CACHE_ENCRYPT"),
         ):
             s = resolved.settings.get(skey)
             if s and s.source == "toml":
@@ -202,12 +208,31 @@ def _cmd_doctor_config(args: argparse.Namespace) -> int:
             return 1
         print(f"  LoRA         : {len(resolved.loras)} configured, paths readable")
     kv_dir = resolved.settings.get("ssd_cache.dir")
+    enc_s = resolved.settings.get("ssd_cache.encrypt")
+    enc_on = True if enc_s is None else bool(enc_s.value)
     if kv_dir and kv_dir.value:
         stats = inspect_nemochonk_cache(Path(str(kv_dir.value)))
+        mode_txt = "encrypted (Keychain)" if enc_on else "plaintext (opt-out)"
+        notes: list[str] = []
         if stats.v1_files:
-            print(f"  SSD cache    : {len(stats.v1_files)} legacy v1 file(s) reclaimable (`dankattn cache prune nemochonk --legacy`)")
-        else:
-            print(f"  SSD cache    : {kv_dir.value}")
+            notes.append(f"{len(stats.v1_files)} legacy v1 file(s) reclaimable (`dankattn cache prune nemochonk --legacy`)")
+        if enc_on and stats.v2_plaintext_dirs:
+            notes.append(f"{len(stats.v2_plaintext_dirs)} pre-upgrade plaintext v2 dir(s) reclaimable (`dankattn cache prune nemochonk --plaintext`)")
+        suffix = (" — " + "; ".join(notes)) if notes else ""
+        print(f"  SSD cache    : {kv_dir.value} [{mode_txt}]{suffix}")
+        if enc_on and sys.platform == "darwin" and not os.environ.get("DANKATTN_CACHE_KEY_HEX"):
+            import subprocess
+            try:
+                r = subprocess.run(
+                    ["security", "show-keychain-info"],
+                    capture_output=True, text=True, timeout=2, check=False,
+                )
+                if r.returncode != 0:
+                    print("  [warn] KEYCHAIN_LOCKED: macOS login keychain appears locked. "
+                          "Unlock it (`security unlock-keychain`), set DANKATTN_CACHE_KEY_HEX, "
+                          "or opt out in dankattn.toml (`ssd_cache.encrypt = false`).")
+            except (OSError, subprocess.SubprocessError):
+                pass
     for w in resolved.warnings:
         print(f"  [{w.level}] {w.code}: {w.message}")
     return 0
@@ -249,6 +274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_cache.add_argument("--config", default=None)
     p_cache.add_argument("--no-config", action="store_true")
     p_cache.add_argument("--legacy", action="store_true")
+    p_cache.add_argument("--plaintext", action="store_true")
     p_cache.add_argument("--apply", action="store_true")
 
     # Internal launcher helper

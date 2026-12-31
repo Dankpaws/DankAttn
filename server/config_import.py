@@ -216,6 +216,9 @@ def import_env_to_toml(
                 ssd_lines.append(f"min_tokens = {int(val)}")
             elif key == "DANKATTN_NC_KV_CODEC":
                 ssd_lines.append(f"codec = {_toml_str(val)}")
+            elif key == "DANKATTN_CACHE_ENCRYPT":
+                enc_b = val.strip().lower() not in ("", "0", "false", "no", "off")
+                ssd_lines.append(f"encrypt = {'true' if enc_b else 'false'}")
             elif key in NC_INTERNAL_BY_ENV:
                 spec = NC_INTERNAL_BY_ENV[key]
                 if spec.kind == "bool":

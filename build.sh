@@ -14,6 +14,14 @@ FRAMEWORKS="-framework Metal -framework Foundation -framework Security"
 CRYPTO_LIB="build/libcache_crypto.a"
 
 build_crypto() {
+  if [ ! -f engine/core/cache_crypto.swift ]; then
+    CRYPTO_LIB=""
+    return 0
+  fi
+  if ! command -v swiftc >/dev/null 2>&1; then
+    echo "error: swiftc is required to build Apple CryptoKit cache encryption (install Xcode Command Line Tools)" >&2
+    exit 1
+  fi
   mkdir -p build
   python3 - "$CRYPTO_LIB" engine/core/cache_crypto.swift <<'CRYPTO_BUILD'
 import fcntl

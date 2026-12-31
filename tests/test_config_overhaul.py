@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "server"))
 
-from cache_manage import MAGIC_CKPT, MAGIC_PAGE, format_cache_status, inspect_nemochonk_cache, prune_legacy_v1
+from cache_manage import MAGIC_CKPT, MAGIC_PAGE, format_cache_status, inspect_nemochonk_cache, prune_legacy_v1, prune_plaintext_v2
 from config import ConfigError, HardwareInfo, build_launch_plan, load_and_validate_toml, resolve_config
 from config_import import import_env_to_toml, write_toml_atomically
 from effective_config import build_http_config_payload, format_config_show, format_startup_banner
@@ -336,6 +336,19 @@ class ConfigOverhaulTests(unittest.TestCase):
             self.assertEqual(len(stats.v2_plaintext_dirs), 1)
             text = format_cache_status(stats)
             self.assertIn("1 encrypted, 1 plaintext", text)
+            self.assertIn("--plaintext --apply", text)
+
+            # Dry-run leaves plaintext dir intact
+            _, del_dry, _ = prune_plaintext_v2(root, apply=False)
+            self.assertEqual(del_dry, 0)
+            self.assertTrue((root / "v2-12345" / "pages" / "b.ncp").exists())
+
+            # Apply deletes plaintext v2 dir while keeping encrypted v2 dir untouched
+            _, del_apply, del_bytes = prune_plaintext_v2(root, apply=True)
+            self.assertEqual(del_apply, 1)
+            self.assertEqual(del_bytes, 32)
+            self.assertFalse((root / "v2-12345").exists())
+            self.assertTrue((root / "v2-12345-enc-aabbccdd" / "pages" / "a.ncp").exists())
 
 
 if __name__ == "__main__":
